@@ -339,6 +339,7 @@ pub struct User32State {
     priv live_hwnds: Vec<u64>
     priv queues: Map<u64, Vec<Msg>>
     priv timers: Vec<UgaTimer>
+    priv delayed: DelayedQueue
 }
 
 priv fn register_builtin_system_class(
@@ -403,6 +404,7 @@ pub fn User32State.new() -> User32State {
         live_hwnds: Vec.new()
         queues: Map.new()
         timers: Vec.new()
+        delayed: w26_delayed_queue_new()
     }
     register_builtin_system_classes(mut state)
     state
@@ -1171,8 +1173,8 @@ pub fn has_queued_message_matching(state: User32State, caller_tid: u64, wake_mas
             0x0010u32 // QS_TIMER
         } else if m == 0x0312u32 {
             0x0080u32 // QS_HOTKEY
-        } else if m >= 0x0245u32 && m <= 0x0247u32 {
-            0x0400u32 // QS_POINTER -> QS_RAWINPUT / QS_POSTMESSAGE
+        } else if m >= 0x0245u32 && m <= 0x024Au32 {
+            0x1400u32 // QS_POINTER | QS_RAWINPUT
         } else {
             0x0008u32 // QS_POSTMESSAGE
         }
@@ -1225,6 +1227,7 @@ pub fn peek_message_w_for_tid(
         return WIN32_FALSE
     }
     let eff_tid = if caller_tid == 0 { 1 } else { caller_tid }
+    w26_promote_delayed_msgs(mut state)
     if hwnd != 0 && hwnd != HWND_THREAD_MESSAGES {
         let .Some(win_tid) = (match state.get_window(hwnd) {
             .Some(win) => .Some(win.owner_tid)

@@ -420,6 +420,9 @@ priv fn t4s_dispatch_d2(
             t4_ok2(mut rep, if gh != 0u64 { 1u64 } else { 0u64 }, gh)
         }
         0xD9u64 => {
+            if (req.flags & 1u16) != 0u16 {
+                return t4s_w26f_promote_pointer(ctx, req, mut rep)
+            }
             let pid = t4s_lo32_u(req.a0)
             let fl = t4s_lo32_u(req.a1)
             let _ = t4s_with_state(ctx) { mut st => st.promoted_ptrs.insert(pid, fl) }
@@ -436,46 +439,25 @@ priv fn t4s_dispatch_d2(
 
         // Input / Pointer / Gesture / HID / PTP / Touch (`0xD7`, `0xDA..=0xFE`)
         0xD7u64 => {
-            let _ = t4s_with_state(ctx) { mut st => st.auto_promote_mip = req.a0 != 0u64 }
+            let en = req.a0 != 0u64
+            let _ = t4s_with_state(ctx) { mut st => st.auto_promote_mip = en }
+            let tid = t4_cur_tid(ctx.h).to_u64()
+            let _ = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_U32_SLOT41_PTR_OP_VA, [8u64, tid, if en { 1u64 } else { 0u64 }])
             t4_ok(mut rep, 1u64)
         }
         0xDAu64 => {
-            let v = t4s_with_state(ctx) { mut st => if st.auto_promote_mip { 1u64 } else { 0u64 } } ?? 0u64
-            t4_ok(mut rep, v)
-        }
-        0xDBu64 => {
-            let tid = t4s_lo32_u(req.a0)
-            let k = "${t4s_lo32_u(req.a1)}:${t4s_lo32_u(req.a2)}"
-            let _ = t4s_with_state(ctx) { mut st => st.delegate_cap.insert(k.clone(), (0u64, 1u64, tid)) }
-            t4_ok(mut rep, 1u64)
-        }
-        0xDCu64 => {
-            let tid = t4s_lo32_u(req.a0)
-            let holds = t4s_with_state(ctx) { mut st =>
-                for k in st.delegate_cap.keys_view() {
-                    if st.delegate_cap.lookup(k.clone()) is .Some((hw, _, ot)) {
-                        if ot == tid && (hw == 0u64 || hw == req.a1) {
-                            break true
-                        }
-                    }
-                } else { false }
-            } ?? false
-            t4_ok(mut rep, if holds { 1u64 } else { 0u64 })
-        }
-        0xDDu64 => {
-            let k = "${t4s_lo32_u(req.a0)}:${t4s_lo32_u(req.a1)}"
-            let hit = t4s_with_state(ctx) { mut st => st.delegate_cap.lookup(k.clone()) } ?? .None
-            match hit {
-                .Some((hw, gen, ot)) => {
-                    if req.a2 != 0u64 && ot != t4s_lo32_u(req.a3) {
-                        t4_ok(mut rep, 0u64)
-                    } else {
-                        t4s_ok4(mut rep, 1u64, hw, gen, ot.to_u64())
-                    }
-                }
-                .None => t4_ok(mut rep, 0u64)
+            let tid = t4_cur_tid(ctx.h).to_u64()
+            let r = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_U32_SLOT41_PTR_OP_VA, [9u64, tid]) ?? 0u64
+            if r != 0u64 {
+                t4_ok(mut rep, 1u64)
+            } else {
+                win32_rt_base.tls_set_last_error(50u32)
+                t4_ok(mut rep, 0u64)
             }
         }
+        0xDBu64 => t4s_w26f_delegate_commit_capture(ctx, req, mut rep)
+        0xDCu64 => t4s_w26f_delegate_holds_frame(ctx, req, mut rep)
+        0xDDu64 => t4s_w26f_delegate_peek_capture(ctx, req, mut rep)
         0xDEu64 => t4_ok(mut rep, 1u64)
         0xDFu64 => {
             let live = t4s_with_state(ctx) { mut st =>
@@ -487,12 +469,8 @@ priv fn t4s_dispatch_d2(
         }
         0xE0u64 => t4s_discard_pointer_frame(ctx, req, mut rep)
         0xE1u64 => {
-            let prev = t4s_with_state(ctx) { mut st =>
-                let p = st.numpad_force
-                st.numpad_force = t4s_lo32_i(req.a0)
-                p
-            } ?? 0i32
-            t4_ok(mut rep, prev.to_i64().cast_unsigned())
+            let prev = t4s_w26f_set_numpad_force(ctx, t4s_lo32_i(req.a0))
+            t4_ok(mut rep, prev)
         }
         0xE2u64 => {
             let tid = t4s_lo32_u(req.a1)
@@ -543,8 +521,7 @@ priv fn t4s_dispatch_d2(
                 t4s_with_uga<u32>(ctx.h) { mut u => win32_user_gdi_advapi.t4_window_owner_tid(u, req.a0) } ?? 0u32
             } else { 0u32 }
             if otid != 0u32 && otid != t4_cur_tid(ctx.h) {
-                win32_rt_base.tls_set_last_error(5u32)
-                return t4_ok(mut rep, 0u64)
+                return t4_ok2(mut rep, 0u64, 5u64)
             }
             let r = t4s_with_win(ctx, req.a0) { mut w =>
                 w.modern_kbd = req.a1 != 0u64
@@ -592,11 +569,15 @@ priv fn t4s_dispatch_d2(
             t4_ok(mut rep, r)
         }
         0xECu64 => {
+            let pid = t4s_lo32_u(req.a0)
             let hit = t4s_with_state<Option<Vec<u8>>>(ctx) { mut st =>
-                if st.ptr_prop_id.get_view(t4s_lo32_u(req.a0)) is .Some(g) { .Some(g.to_owned()) } else { .None }
+                if st.ptr_prop_id.get_view(pid) is .Some(g) { .Some(g.to_owned()) } else { .None }
             } ?? .None
-            let .Some(guid) = hit else { return t4_ok(mut rep, 0u64) }
-            let ok = guid.len() >= 16u64 && t4s_wr_guest(req.a1, guid.view_of()[0u64..16u64])
+            if hit is .Some(guid) {
+                let ok = guid.len() >= 16u64 && t4s_wr_guest(req.a1, guid.view_of()[0u64..16u64])
+                return t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+            }
+            let ok = t4s_w26f_pointer_prop_id(ctx, pid, req.a1)
             t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
         }
         0xEDu64 => {
@@ -607,33 +588,31 @@ priv fn t4s_dispatch_d2(
             let mods = t4s_lo32_u(req.a2)
             let vk = t4s_lo32_u(req.a3)
             if vk == 0u32 || (mods & (0xFFFF_FFFFu32 ^ 0x400Fu32)) != 0u32 {
-                win32_rt_base.tls_set_last_error(87u32)
-                return t4_ok(mut rep, 0u64)
+                return t4_ok2(mut rep, 0u64, 87u64)
             }
             if req.a4 != 0u64 {
                 let live_t = t4s_with_uga<bool>(ctx.h) { mut u => u.user32.is_live_window(req.a4) } ?? true
                 if !live_t {
-                    win32_rt_base.tls_set_last_error(1400u32)
-                    return t4_ok(mut rep, 0u64)
+                    return t4_ok2(mut rep, 0u64, 1400u64)
                 }
             }
             let hk_key = "${req.a0}:${t4s_lo32_i(req.a1)}"
             let base_m = mods & 0xFu32
-            let dup = t4s_with_state<bool>(ctx) { mut st =>
+            let (dup, cnt) = t4s_with_state<(bool, u64)>(ctx) { mut st =>
                 for k in st.hotkeys.keys_view() {
                     if k != hk_key {
                         if st.hotkeys.lookup(k) is .Some((em, evk, _)) && (em & 0xFu32) == base_m && evk == vk {
-                            return true
+                            return (true, st.hotkeys.len())
                         }
                     }
                 }
                 st.hotkeys.insert(hk_key.clone(), (mods, vk, req.a4))
-                false
-            } ?? false
+                (false, st.hotkeys.len())
+            } ?? (false, 0u64)
             if dup {
-                win32_rt_base.tls_set_last_error(1409u32)
-                return t4_ok(mut rep, 0u64)
+                return t4_ok2(mut rep, 0u64, 1409u64)
             }
+            t4s_w26f_sync_hotkey_count(ctx, cnt)
             t4_ok(mut rep, 1u64)
         }
         0xEFu64 => t4_ok(mut rep, 1u64)
@@ -652,7 +631,26 @@ priv fn t4s_dispatch_d2(
         0xF1u64 => {
             let tid = t4_cur_tid(ctx.h)
             let is_tp = t4s_with_state(ctx) { mut st => st.touchpad_tids.contains(tid) } ?? false
-            t4_ok(mut rep, if is_tp { 1u64 } else { 0u64 })
+            let cap_ok = if is_tp {
+                true
+            } else {
+                let dh = shard_table_direct_handle(ctx.shards)
+                if dh != 0u64 {
+                    if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+                        let key = wave_shared_handle_key(0x260E_0013u64, tid.to_u64())
+                        let hit = sh.with { tbl =>
+                            if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+                                let h0 = value.entries.contains(key)
+                                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                                h0
+                            } else { false }
+                        }
+                        port_wave_abi.shared_table_release(move sh)
+                        hit
+                    } else { false }
+                } else { false }
+            }
+            t4_ok(mut rep, if cap_ok { 1u64 } else { 0u64 })
         }
         0xF2u64 => t4s_w26_input_ptp_devices(ctx, req, mut rep)
         0xF3u64 => {
@@ -702,9 +700,12 @@ priv fn t4s_dispatch_d2(
                 if req.a0 != 0u64 { let _ = st.dead_ptr_devices.insert(req.a0) }
                 st.ptr_devices.remove(req.a0).is_some()
             } ?? false
+            if req.subop == 0xF6u64 && req.a0 != 0u64 {
+                t4s_w26f_on_pointer_device_removed(ctx, req.a0)
+            }
             t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
         }
-        0xF7u64 => t4_ok(mut rep, 0u64)
+        0xF7u64 => t4s_w26f_pointer_pipeline_op(ctx, req, mut rep)
         0xF8u64 => {
             let _ = t4s_with_state(ctx) { mut st => let _ = st.touchpad_regs.remove(req.a0) }
             t4_ok(mut rep, 1u64)

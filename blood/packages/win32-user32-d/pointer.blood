@@ -197,6 +197,20 @@ pub fn pointer_store_frame(mut ps: PointerState, move frame: PointerFrame) -> u6
     h
 }
 
+/// Return `tid`'s currently active pointer frame handle (`0` if none).
+pub fn pointer_get_current_frame(state: User32DState, tid: u32) -> u64 {
+    state.pointer.current_frame.lookup(tid) ?? 0u64
+}
+
+/// Restore `tid`'s currently active pointer frame handle without touching QPC timestamps.
+pub fn pointer_set_current_frame_raw(mut state: User32DState, tid: u32, fh: u64) {
+    if fh == 0u64 {
+        let _ = state.pointer.current_frame.remove(tid)
+    } else {
+        state.pointer.current_frame.insert(tid, fh)
+    }
+}
+
 /// Mark `frame_handle` (or `0` to clear) as the calling thread's current frame.
 pub fn touch_accept_frame(mut state: User32DState, frame_handle: u64) needs { port_guest_mem.GuestMemSys, User32DHost } {
     let tid = current_tid()
@@ -605,6 +619,27 @@ pub fn pointer_mouse_enabled(state: User32DState) -> bool needs { port_guest_mem
 
 pub fn api_is_mouse_in_pointer_enabled(state: User32DState) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
     bool_to_i32(pointer_mouse_enabled(state))
+}
+
+/// Set per-thread `NtUserAutoPromoteMouseInPointer` flag for `tid`.
+pub fn set_auto_promote_mouse_in_pointer(mut state: User32DState, tid: u32, enable: bool) {
+    if enable {
+        state.pointer.auto_promote.insert(tid, true)
+    } else {
+        let _ = state.pointer.auto_promote.remove(tid)
+    }
+}
+
+/// `NtUserPromoteMouseInPointer` for `tid` (matches `pointer.rs::promote_mouse_in_pointer`).
+pub fn promote_mouse_in_pointer(mut state: User32DState, tid: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if state.pointer.policy != POLICY_ENABLED
+        && !(state.pointer.thread_enabled.lookup(tid) ?? false)
+        && !(state.pointer.auto_promote.lookup(tid) ?? false)
+    {
+        return WIN32_FALSE
+    }
+    state.pointer.auto_promote.insert(tid, true)
+    WIN32_TRUE
 }
 
 /// Ordinal `#2656` (`EnableMouseInPointerForWindow`, `-noname`).

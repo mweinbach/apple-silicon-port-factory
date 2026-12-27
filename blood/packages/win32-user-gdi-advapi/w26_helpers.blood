@@ -535,3 +535,277 @@ pub fn t4_input_target_tid(state: UserGdiAdvapiState, is_mouse: bool) -> u32 {
     let hwnd = input_target_hwnd(state, is_mouse)
     if hwnd == 0u64 { 0u32 } else { t4_window_owner_tid(state, hwnd) }
 }
+
+/// Return the owner thread ID of the window targeted by a mouse wheel event
+/// (`0` when no window is targeted; caller falls back to current TID).
+pub fn t4_wheel_target_tid(state: UserGdiAdvapiState, wheel_hover: bool) -> u32 {
+    let hwnd = input_target_hwnd(state, true)
+    let wh = if wheel_hover {
+        match t4_hit_test_window_at(state, state.ext.cursor_x, state.ext.cursor_y) {
+            .Some((h, _)) => h
+            .None => hwnd
+        }
+    } else {
+        hwnd
+    }
+    if wh != 0u64 { t4_window_owner_tid(state, wh) } else { 0u32 }
+}
+
+/// Return active Win32 `MOD_*` mask (`ALT=1, CONTROL=2, SHIFT=4, WIN=8`).
+pub fn t4_current_modifiers(state: UserGdiAdvapiState) -> u32 {
+    let m: u32 = 0u32
+    let ks = state.ext.key_state
+    if ((ks[0x12u64] | ks[0xA4u64] | ks[0xA5u64]) & 0x80u8) != 0u8 { m |= 1u32 }
+    if ((ks[0x11u64] | ks[0xA2u64] | ks[0xA3u64]) & 0x80u8) != 0u8 { m |= 2u32 }
+    if ((ks[0x10u64] | ks[0xA0u64] | ks[0xA1u64]) & 0x80u8) != 0u8 { m |= 4u32 }
+    if ((ks[0x5Bu64] | ks[0x5Cu64]) & 0x80u8) != 0u8 { m |= 8u32 }
+    m
+}
+
+/// Return `true` iff `vk` is currently held down in `state.ext.key_state`.
+pub fn t4_is_key_down(state: UserGdiAdvapiState, vk: u8) -> bool {
+    (state.ext.key_state[vk.to_u64()] & 0x80u8) != 0u8
+}
+
+/// Post `WM_HOTKEY` (`0x0312`) for `(hwnd, id, mods, vk)`.
+pub fn t4_post_hotkey(
+    mut state: UserGdiAdvapiState,
+    hwnd: u64,
+    id: i32,
+    mods: u32,
+    vk: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let wp = id.cast_unsigned().to_u64()
+    let lp = (mods & 0xFFFFu32).to_u64() | ((vk & 0xFFFFu32).to_u64() << 16u32)
+    let _ = post_message_w(mut state.user32, hwnd, 0x0312u32, wp, lp)
+}
+
+/// Return the `HBITMAP` currently selected into a local DC (`0` if none).
+pub fn t4_selected_bitmap(state: UserGdiAdvapiState, hdc: u64) -> u64 {
+    match state.gdi32.dc_sel.lookup(hdc) {
+        .Some(sel) => sel.bitmap
+        .None => 0u64
+    }
+}
+
+/// Return the current guest cursor position in screen pixels.
+pub fn t4_cursor_pos(state: UserGdiAdvapiState) -> (i32, i32) {
+    (state.ext.cursor_x, state.ext.cursor_y)
+}
+
+/// Synthesize and post a promoted mouse message for an active pointer contact
+/// (matches `crates/win32-rt/src/user32/input/inject.rs::post_promoted_pointer_mouse`).
+/// Returns `(true, extra_info)` on success, `(false, 0)` on invalid target.
+pub fn t4_promote_pointer_mouse(
+    mut state: UserGdiAdvapiState,
+    target: u64,
+    pointer_flags: u32,
+    kind: u32,
+    sx: i32,
+    sy: i32,
+    pointer_id: u32,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    if target == 0u64 || !state.user32.is_live_window(target) {
+        return (false, 0u64)
+    }
+    let (clx, cly) = screen_to_client_pt(state, target, sx, sy)
+    let (code, btn_mask): (u32, u32) = if (pointer_flags & 0x0001_0000u32) != 0u32 {
+        (0x0201u32, 0x0001u32) // WM_LBUTTONDOWN, MK_LBUTTON
+    } else if (pointer_flags & 0x0004_0000u32) != 0u32 {
+        (0x0202u32, 0u32) // WM_LBUTTONUP
+    } else {
+        (0x0200u32, if (pointer_flags & 0x0000_0004u32) != 0u32 { 0x0001u32 } else { 0u32 })
+    }
+    let touch_bit: u64 = if kind == 2u32 { 0x80u64 } else { 0u64 }
+    let extra: u64 = 0xFF51_5700u64 | touch_bit | (pointer_id.to_u64() & 0x7Fu64)
+    let ts = monotonic_time_ms()
+    let wp = (btn_mask | current_mouse_wparam(state.ext)).to_u64()
+    let lp = pack_point_lparam(clx, cly)
+    let otid = t4_window_owner_tid(state, target)
+    let tid = if otid != 0u32 { otid.to_u64() } else { current_tid() }
+    let _ = post_message_with_time_for_tid(mut state.user32, tid, target, code, wp, lp, ts, sx, sy)
+    (true, extra)
+}
+
+// ---------------------------------------------------------------------------
+// Delayed cross-thread pointer/gesture queue (`zero_palm294`) & msg helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct DelayedMsg {
+    pub token: u64
+    pub ready_ms: u64
+    pub tid: u64
+    pub msg: Msg
+}
+
+priv struct DelayedQueue {
+    priv msgs: Vec<DelayedMsg>
+    priv promoted: Vec<u64>
+}
+
+priv fn w26_delayed_queue_new() -> DelayedQueue {
+    DelayedQueue { msgs: [], promoted: [] }
+}
+
+priv fn w26_delayed_mark_promoted(mut dq: DelayedQueue, token: u64) {
+    for i in 0u64..dq.promoted.len() {
+        if dq.promoted[i] == token { return }
+    }
+    if dq.promoted.len() >= 256u64 {
+        let _ = dq.promoted.try_remove(0u64)
+    }
+    dq.promoted.push(token)
+}
+
+priv fn w26_delayed_take_promoted(mut dq: DelayedQueue, token: u64) -> bool {
+    for i in 0u64..dq.promoted.len() {
+        if dq.promoted[i] == token {
+            let _ = dq.promoted.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn w26_promote_delayed_msgs(mut state: User32State) needs { port_guest_mem.GuestMemSys } {
+    if state.delayed.msgs.is_empty() { return }
+    let now = monotonic_time_ms().to_u64()
+    let ready: Vec<DelayedMsg> = []
+    let kept: Vec<DelayedMsg> = []
+    let old = std.mem.take(mut state.delayed.msgs)
+    for i in 0u64..old.len() {
+        let dm = old[i]
+        if now >= dm.ready_ms {
+            ready.push(dm)
+        } else {
+            kept.push(dm)
+        }
+    }
+    state.delayed.msgs = move kept
+    for i in 0u64..ready.len() {
+        let dm = ready[i]
+        w26_delayed_mark_promoted(mut state.delayed, dm.token)
+        let ok = dm.msg.hwnd == 0u64 || state.is_live_window(dm.msg.hwnd)
+        if ok {
+            let t = if dm.tid == 0u64 { 1u64 } else { dm.tid }
+            let q = match state.queues.remove(t) {
+                .Some(existing) => move existing
+                .None => []
+            }
+            q.push(dm.msg)
+            state.queues.insert(t, move q)
+        }
+    }
+}
+
+/// Public entry for `uga_w25_msg_wait_ready` to flush due delayed messages.
+pub fn t4_promote_delayed_msgs(mut state: User32State) needs { port_guest_mem.GuestMemSys } {
+    w26_promote_delayed_msgs(mut state)
+}
+
+/// Stage a delayed message tagged with `token` due after `delay_ms` milliseconds.
+pub fn t4_delayed_push(
+    mut state: User32State,
+    token: u64,
+    delay_ms: u64,
+    tid: u64,
+    msg: Msg,
+) needs { port_guest_mem.GuestMemSys } {
+    if state.delayed.msgs.len() >= 1024u64 { return }
+    let now = monotonic_time_ms().to_u64()
+    state.delayed.msgs.push(DelayedMsg {
+        token
+        ready_ms: std.u64.saturating_add(now, delay_ms)
+        tid
+        msg
+    })
+}
+
+/// Cancel staged delayed messages for `token`.
+/// Returns `true` if the token has NOT already been promoted (safe for caller to deliver),
+/// or `false` if it was already promoted into the target queue (do not double-deliver).
+pub fn t4_delayed_cancel(mut state: User32State, token: u64) -> bool {
+    if w26_delayed_take_promoted(mut state.delayed, token) {
+        return false
+    }
+    if state.delayed.msgs.is_empty() { return true }
+    let i: u64 = 0u64
+    while i < state.delayed.msgs.len() {
+        if state.delayed.msgs[i].token == token {
+            let _ = state.delayed.msgs.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    true
+}
+
+/// Return `true` iff `tid`'s queue contains a message matching `(hwnd, min_m, max_m, remove_msg)`.
+pub fn t4_has_matching_queued_msg(
+    state: User32State,
+    tid: u64,
+    hwnd: u64,
+    min_m: u32,
+    max_m: u32,
+    remove_msg: u32,
+) -> bool {
+    let eff_tid = if tid == 0u64 { 1u64 } else { tid }
+    let .Some(q) = state.queues.get_view(eff_tid) else { return false }
+    for i in 0u64..q.len() {
+        let m = q[i]
+        if msg_matches_filter(m, hwnd, min_m, max_m) && msg_matches_remove_qs(m.message, remove_msg) {
+            return true
+        }
+    }
+    false
+}
+
+/// Snapshot the queued `Msg` entries for `tid` (used for delegate capture discard).
+pub fn t4_snapshot_queue_msgs(state: User32State, tid: u64) -> Vec<Msg> {
+    let eff_tid = if tid == 0u64 { 1u64 } else { tid }
+    let .Some(q) = state.queues.get_view(eff_tid) else { return [] }
+    let out: Vec<Msg> = Vec.with_capacity(q.len())
+    for i in 0u64..q.len() { out.push(q[i]) }
+    move out
+}
+
+/// Remove queued `Msg` entries matching `(hwnd, message, wparam, lparam, time)` once per drop spec.
+pub fn t4_drop_queued_msgs(mut state: User32State, tid: u64, drops: [Msg]) {
+    if drops.is_empty() { return }
+    let eff_tid = if tid == 0u64 { 1u64 } else { tid }
+    let .Some(q) = state.queues.remove(eff_tid) else { return }
+    let used: Vec<bool> = Vec.with_capacity(drops.len())
+    for _ in 0u64..drops.len() { used.push(false) }
+    let kept: Vec<Msg> = Vec.with_capacity(q.len())
+    for i in 0u64..q.len() {
+        let m = q[i]
+        let matched = false
+        for di in 0u64..drops.len() {
+            if !used[di] {
+                let d = drops[di]
+                if m.hwnd == d.hwnd && m.message == d.message && m.wparam == d.wparam && m.lparam == d.lparam && m.time == d.time {
+                    used[di] = true
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched { kept.push(m) }
+    }
+    state.queues.insert(eff_tid, move kept)
+}
+
+/// Return `true` iff the UGA clipboard currently has an owner or any staged format.
+pub fn t4_clipboard_has_data_or_owner(state: UserGdiAdvapiState) -> bool {
+    state.ext.clipboard_owner != 0u64 || !state.ext.clipboard_formats.is_empty()
+}
+
+/// Return `true` iff any live UGA `SetTimer` entry carries callback `proc_va`.
+pub fn t4_has_timer_callback(state: UserGdiAdvapiState, proc_va: u64) -> bool {
+    if proc_va == 0u64 { return false }
+    for i in 0u64..state.user32.timers.len() {
+        if state.user32.timers[i].proc_va == proc_va { return true }
+    }
+    false
+}

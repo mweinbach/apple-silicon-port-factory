@@ -22,16 +22,36 @@ priv const W26_SHK_CONSOLE_CARET: u64 = 0x2604_0005u64
 priv const W26_SHK_DRAG_ACTIVE: u64 = 0x2604_0006u64
 priv const W26_SHK_ACT_FILTER_CNT: u64 = 0x2604_0007u64
 priv const W26_SHK_DX_BM_DC: u64 = 0x2604_0009u64
+priv const W26_SHK_SPRITE_ACTIVE: u64 = 0x2609_0001u64
+priv const W26_SHK_NUMPAD_FORCE: u64 = 0x260E_0001u64
+priv const W26_SHK_INJECT_SRC_OVR: u64 = 0x260E_0002u64
+priv const W26_SHK_SPI_WIN_INI: u64 = 0x260E_0003u64
+priv const W26_SHK_GLASS_USED: u64 = 0x260E_0004u64
+priv const W26_SHK_HOTKEY_COUNT: u64 = 0x260E_0005u64
+priv const W26_SHK_INPUT_SRC_CNT: u64 = 0x260E_0006u64
+priv const W26_SHK_CON_OWNER_ACTIVE: u64 = 0x260E_000Bu64
+priv const W26_SHK_CON_OWNER_MAP: u64 = 0x260E_000Du64
+priv const W26_SHK_PTR_EXTRA_INFO: u64 = 0x250C_0002u64
 
 // Paired Wave 26 Slice 3 `wwin32u` internal bridge VAs (guarded by `contains`).
 priv const W26_VA_WIN32U_CONSOLE_CARET: u64 = 0xFFFF_4000_5002_0040u64
 priv const W26_VA_WIN32U_ON_MSG_PUMP: u64 = 0xFFFF_4000_5002_0060u64
+priv const W26_VA_WIN32U_SPRITE_OWNS_BM: u64 = 0xFFFF_4000_5002_0070u64
+priv const W26_VA_WIN32U_SPRITE_DC_DEL: u64 = 0xFFFF_4000_5002_0080u64
+priv const W26_VA_WIN32U_CON_KEY_RSV: u64 = 0xFFFF_4000_5002_00A0u64
+priv const W26_VA_WIN32U_CURSOR_CHG: u64 = 0xFFFF_4000_5002_00B0u64
 priv const W26_VA_WIN32U_FALLBACK_FG: u64 = 0xFFFF_4000_5202_0010u64
 priv const W26_VA_WIN32U_FILTER_SKIP: u64 = 0xFFFF_4000_5202_0020u64
+priv const W26_VA_SHELL_SCALE_NOTIFY: u64 = 0xFFFF_4000_6302_0020u64
 
+priv const W26_ID_GET_WINDOW_THREAD_PID: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 14u32
+priv const W26_ID_TO_UNICODE: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 33u32
+priv const W26_ID_REGISTER_HOTKEY: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 53u32
+priv const W26_ID_UNREGISTER_HOTKEY: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 54u32
 priv const W26_ID_BEGIN_PAINT: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 57u32
 priv const W26_ID_END_PAINT: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 58u32
 priv const W26_ID_GET_GUI_THREAD_INFO: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 84u32
+priv const W26_ID_DISPLAY_CONFIG_SET: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 95u32
 
 priv const W26_RDW_SHOW_INITIAL: u64 = 0x0485u64 // RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME
 priv const W26_MAX_RAW_HID_IN: u64 = 65536u64
@@ -55,21 +75,105 @@ priv fn w26_monitor_work_origin(
     (wx, wy)
 }
 
+priv fn w26_sprite_is_active() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    match w25_shared_get(W26_SHK_SPRITE_ACTIVE, 0u64) {
+        .Some((sp, bm)) => sp != 0u64 || bm != 0u64
+        .None => false
+    }
+}
+
+priv fn w26_sprite_owns_bitmap(hbm: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    if hbm == 0u64 { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    let owned = (w2d_call_gdi_a(W26_VA_WIN32U_SPRITE_OWNS_BM, hbm, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
+    win32_rt_base.tls_set_last_error(saved)
+    owned
+}
+
 priv fn w26_pre_dispatch_extra(
+    h: RunnerHandle,
     id: u32,
     rcx: u64,
     rdx: u64,
+    _r8: u64,
+    r9: u64,
+    a: win32_user_gdi_advapi.Win64Args,
 ) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
     if rcx != 0u64 {
         if id == win32_user_gdi_advapi.EXPORT_DELETE_DC {
             if w25_shared_get(W26_SHK_DX_BM_DC, rcx) is .Some((_, 1u64)) {
                 return .Some(0u64)
             }
+        } else if id == win32_user_gdi_advapi.EXPORT_DELETE_OBJECT {
+            if w26_sprite_is_active() && w26_sprite_owns_bitmap(rcx) {
+                return .Some(0u64)
+            }
         } else if id == W2D_ID_SELECT_OBJECT && rdx != 0u64 {
             if w25_shared_get(W26_SHK_DX_BM_DC, rcx) is .Some((hbm, 1u64)) && rdx != hbm {
                 return .Some(0u64)
             }
+            if w26_sprite_is_active() {
+                if w26_sprite_owns_bitmap(rdx) { return .Some(0u64) }
+                let cur_bm = with_uga_slot(h) { mut slot =>
+                    if !slot.is_empty() { win32_user_gdi_advapi.t4_selected_bitmap(slot[0], rcx) } else { 0u64 }
+                }
+                if cur_bm == 0u64 && !win32_user_gdi_advapi.is_hdc_handle(rcx) && !w2d_is_gdi_a_locked() {
+                    let saved = win32_rt_base.tls_get_last_error()
+                    let rep = port_wave_abi.WaveHostRep.zero()
+                    if wave_call_export(h, "gdi32.dll", "GetCurrentObject", [rcx, 7u64], mut rep) == port_wave_abi.WAVE_HOST_OK {
+                        cur_bm = rep.r0
+                    }
+                    win32_rt_base.tls_set_last_error(saved)
+                }
+                if cur_bm != 0u64 && w26_sprite_owns_bitmap(cur_bm) { return .Some(0u64) }
+            }
         }
+    }
+    if id == W26_ID_GET_WINDOW_THREAD_PID && rcx != 0u64 {
+        if w25_shared_get(W26_SHK_CON_OWNER_ACTIVE, 0u64) is .Some((cnt, _)) && cnt > 0u64 {
+            if w25_shared_get(W26_SHK_CON_OWNER_MAP, rcx) is .Some((packed, _)) && packed != 0u64 {
+                let ctid = packed & 0xFFFF_FFFFu64
+                let cpid = (packed >> 32u32) & 0xFFFF_FFFFu64
+                if ctid != 0u64 && w26d_is_thread_alive(h, ctid) {
+                    if rdx != 0u64 { port_guest_mem.GuestMemSys.wr_u32(rdx, cpid.to_u32()) }
+                    return .Some(ctid)
+                }
+                let _ = w2d_shared_take(W26_SHK_CON_OWNER_MAP, rcx)
+            }
+        }
+        return .None
+    }
+    if id == W26_ID_TO_UNICODE {
+        if w25_shared_get(W26_SHK_NUMPAD_FORCE, w26_tid_key()) is .Some((v, _)) && v != 0u64 {
+            if win32_user_gdi_advapi.forced_numpad_char((rcx & 0xFFFF_FFFFu64).to_u32(), (rdx & 0xFFFF_FFFFu64).to_u32()) is .Some(ch) {
+                let n = win32_user_gdi_advapi.write_forced_numpad_char(r9, a.arg_i32(4), ch)
+                return .Some(n.to_i64().cast_unsigned())
+            }
+        }
+        return .None
+    }
+    if id == W26_ID_REGISTER_HOTKEY {
+        return .Some(w26_register_hotkey(h, rcx, (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed(), (_r8 & 0xFFFF_FFFFu64).to_u32(), (r9 & 0xFFFF_FFFFu64).to_u32()))
+    }
+    if id == W26_ID_UNREGISTER_HOTKEY {
+        return .Some(w26_unregister_hotkey(h, rcx, (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()))
+    }
+    if id == win32_user_gdi_advapi.EXPORT_SYSTEM_PARAMETERS_INFO_A || id == win32_user_gdi_advapi.EXPORT_SYSTEM_PARAMETERS_INFO_W {
+        let act = (rcx & 0xFFFF_FFFFu64).to_u32()
+        if act == 0x009Fu32 || act == 0x00A6u32 {
+            w26d_save_hw_dpi_once(h)
+            w2d_shared_set(W26_SHK_SPI_WIN_INI, w26_tid_key(), r9 & 0xFFFF_FFFFu64, 0u64)
+        }
+        return .None
+    }
+    if id == W26_ID_DISPLAY_CONFIG_SET && rcx != 0u64 {
+        if (try port_guest_mem.probe_ld32(rcx)).ok() == .Some(0xFFFF_FFFCu32) {
+            w26d_save_hw_dpi_once(h)
+        }
+        return .None
+    }
+    if id == W25_ID_SEND_INPUT && rcx > 0u64 && rdx != 0u64 && a.arg_i32(2) == 40i32 {
+        return w26_send_input_pre(h, rcx & 0xFFFF_FFFFu64, rdx)
     }
     .None
 }
@@ -211,6 +315,9 @@ priv fn w26_destroy_window_post(
     let _ = w2d_shared_take(W26_SHK_WIN_BAND, hwnd)
     let _ = w2d_shared_take(W26_SHK_WIN_PROC_ANSI, hwnd)
     let _ = w2d_shared_take(W26_SHK_PRINT_REDIRECTED, hwnd)
+    let _ = w2d_shared_take(W26_SHK_CON_OWNER_MAP, hwnd)
+    w26d_on_window_destroyed(h, hwnd)
+    w26_unregister_hotkeys_for_hwnd(hwnd)
     let _ = w2d_call_gdi_a(W26_VA_WIN32U_FALLBACK_FG, hwnd, 0u64, 0u64, 0u64, 0u64)
     w26a_clear_ptr_times_for_cur_tid()
     if was_fg {
@@ -416,11 +523,16 @@ priv fn w26a_clear_ptr_times_for_cur_tid() needs { RunnerHostServices, RunnerBas
 }
 
 priv fn w26_peek_promote_mouse(
+    h: RunnerHandle,
     msg_va: u64,
     rm: u64,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
     if msg_va == 0u64 || (rm & 1u64) == 0u64 { return }
+    w26_peek_apply_input_tags(h, msg_va)
     let msg = port_guest_mem.GuestMemSys.rd_u32(msg_va + 8u64)
+    if msg >= 0x0241u32 && msg <= 0x0257u32 {
+        w26d_peek_pointer_removed(h, msg_va)
+    }
     if msg >= 0x0241u32 && msg <= 0x0257u32 && w25_shared_get(W26_SHK_PTR_TIMES_ACTIVE, 0u64).is_some() {
         let pid = port_guest_mem.GuestMemSys.rd_u64(msg_va + 16u64) & 0xFFFFu64
         if pid != 0u64 {
@@ -855,4 +967,444 @@ priv fn w26a_maximize_window_post(
         )
     }
     win32_rt_base.tls_set_last_error(saved)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 26 Slice 14 helpers: hotkeys, WH_MOUSE_LL, input source, glass, DPI, sprite
+// ---------------------------------------------------------------------------
+
+priv fn w26_peek_needs_tag() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    match w25_shared_get(W26_SHK_INPUT_SRC_CNT, 0u64) {
+        .Some((v, _)) => v != 0u64
+        .None => false
+    }
+}
+
+priv fn w26_on_cursor_state_changed() needs { RunnerHostServices, RunnerBaseLayers } {
+    if w25_shared_get(W26_SHK_GLASS_USED, 0u64) is .Some((v, _)) && v != 0u64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = w2d_call_gdi_a(W26_VA_WIN32U_CURSOR_CHG, 0u64, 0u64, 0u64, 0u64, 0u64)
+        win32_rt_base.tls_set_last_error(saved)
+    }
+}
+
+priv fn w26_show_cursor_post(
+    h: RunnerHandle,
+    rax: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let cnt = (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let vis = cnt >= 0i32
+    let seed = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_get_active_cursor(slot[0]) } else { 0u64 }
+    }
+    let _ = w25_with_t4s<u64>({ mut st =>
+        if !st.cur_cursor_has && seed != 0u64 { st.cur_cursor = seed }
+        st.cur_cursor_vis = vis
+        st.cur_cursor_has = true
+        if vis { st.cursor_hidden_no_cap = false }
+        1u64
+    })
+    w26_on_cursor_state_changed()
+}
+
+priv fn w26_register_hotkey(
+    h: RunnerHandle,
+    hwnd: u64,
+    hk_id: i32,
+    mods: u32,
+    vk: u32,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd != 0u64 {
+        let live = with_uga_slot(h) { mut slot => !slot.is_empty() && slot[0].user32.is_live_window(hwnd) }
+        if !live {
+            win32_rt_base.tls_set_last_error(1400u32)
+            return 0u64
+        }
+    }
+    if vk == 0u32 || (mods & (0xFFFF_FFFFu32 ^ 0x400Fu32)) != 0u32 {
+        win32_rt_base.tls_set_last_error(87u32)
+        return 0u64
+    }
+    let key = "$hwnd:$hk_id"
+    let base_m = mods & 0xFu32
+    let (dup, cnt) = w25_with_t4s<(bool, u64)>({ mut st =>
+        for k in st.hotkeys.keys_view() {
+            if k != key {
+                if st.hotkeys.lookup(k) is .Some((em, evk, _)) && (em & 0xFu32) == base_m && evk == vk {
+                    return (true, st.hotkeys.len())
+                }
+            }
+        }
+        st.hotkeys.insert(key.clone(), (mods, vk, 0u64))
+        (false, st.hotkeys.len())
+    }) ?? (false, 0u64)
+    if dup {
+        win32_rt_base.tls_set_last_error(1409u32)
+        return 0u64
+    }
+    w2d_shared_set(W26_SHK_HOTKEY_COUNT, 0u64, cnt, 0u64)
+    1u64
+}
+
+priv fn w26_unregister_hotkey(
+    h: RunnerHandle,
+    hwnd: u64,
+    hk_id: i32,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd != 0u64 {
+        let live = with_uga_slot(h) { mut slot => !slot.is_empty() && slot[0].user32.is_live_window(hwnd) }
+        if !live {
+            win32_rt_base.tls_set_last_error(1400u32)
+            return 0u64
+        }
+    }
+    let key = "$hwnd:$hk_id"
+    let (ok, cnt) = w25_with_t4s<(bool, u64)>({ mut st =>
+        let rm = st.hotkeys.remove(key.clone()).is_some()
+        (rm, st.hotkeys.len())
+    }) ?? (false, 0u64)
+    if !ok {
+        win32_rt_base.tls_set_last_error(1419u32)
+        return 0u64
+    }
+    w2d_shared_set(W26_SHK_HOTKEY_COUNT, 0u64, cnt, 0u64)
+    1u64
+}
+
+priv fn w26_unregister_hotkeys_for_hwnd(hwnd: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if !(w25_shared_get(W26_SHK_HOTKEY_COUNT, 0u64) is .Some((n, _)) && n > 0u64) { return }
+    let pfx = "$hwnd:"
+    let cnt = w25_with_t4s<u64>({ mut st =>
+        let drop: Vec<str> = []
+        for k in st.hotkeys.keys_view() {
+            if k.starts_with(pfx) { drop.push(k.clone()) }
+        }
+        for i in 0u64..drop.len() { let _ = st.hotkeys.remove(drop[i]) }
+        st.hotkeys.len()
+    }) ?? 0u64
+    w2d_shared_set(W26_SHK_HOTKEY_COUNT, 0u64, cnt, 0u64)
+}
+
+priv fn w26_parse_hk_key(k: str) -> Option<(u64, i32)> {
+    let .Ok(pos) = try k.find(":") else { return .None }
+    let hw_opt: Option<u64> = try std.num.parse_u64(k[0u64..pos])
+    let .Some(hw) = hw_opt else { return .None }
+    let id_opt: Option<i64> = try std.num.parse_i64(k[(pos + 1u64)..k.len()])
+    let .Some(id64) = id_opt else { return .None }
+    .Some((hw, id64.to_i32()))
+}
+
+priv fn w26_mouse_ll_hook_blocks(
+    h: RunnerHandle,
+    mflags: u32,
+    mdata: u32,
+    mtime: u32,
+    mextra: u64,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let (cx, cy) = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_cursor_pos(slot[0]) } else { (0i32, 0i32) }
+    }
+    let .Some(pg) = acquire_burst_page(h) else { return false }
+    defer release_burst_page(h, pg)
+    let saved = win32_rt_base.tls_get_last_error()
+    let msgs: Vec<(u32, u32)> = []
+    if (mflags & 0x0001u32) != 0u32 { msgs.push((0x0200u32, 0u32)) }
+    if (mflags & 0x0002u32) != 0u32 { msgs.push((0x0201u32, 0u32)) }
+    if (mflags & 0x0004u32) != 0u32 { msgs.push((0x0202u32, 0u32)) }
+    if (mflags & 0x0008u32) != 0u32 { msgs.push((0x0204u32, 0u32)) }
+    if (mflags & 0x0010u32) != 0u32 { msgs.push((0x0205u32, 0u32)) }
+    if (mflags & 0x0020u32) != 0u32 { msgs.push((0x0207u32, 0u32)) }
+    if (mflags & 0x0040u32) != 0u32 { msgs.push((0x0208u32, 0u32)) }
+    if (mflags & 0x0800u32) != 0u32 { msgs.push((0x020Au32, (mdata & 0xFFFFu32) << 16u32)) }
+    if (mflags & 0x1000u32) != 0u32 { msgs.push((0x020Eu32, (mdata & 0xFFFFu32) << 16u32)) }
+    let blocked = false
+    for i in 0u64..msgs.len() {
+        let (wm, md) = msgs[i]
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 0u64, cx.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 4u64, cy.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 8u64, md)
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 12u64, 1u32) // LLMHF_INJECTED
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 16u64, mtime)
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 20u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u64(pg.0 + 24u64, mextra)
+        if (w25_call_u32(27u64, 2u64, wm.to_u64(), pg.0, 0u64, 0u64) ?? 0u64) != 0u64 {
+            blocked = true
+            break
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    blocked
+}
+
+priv fn w26_enqueue_input_src(
+    target_tid: u32,
+    msg: u32,
+    dev: u32,
+    org: u32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if target_tid == 0u32 { return }
+    let _ = w25_with_t4s<u64>({ mut st =>
+        let q = st.input_src_q.remove(target_tid) ?? []
+        if q.len() >= 128u64 { let _ = q.try_remove(0u64) }
+        q.push((msg, dev, org))
+        st.input_src_q.insert(target_tid, move q)
+        1u64
+    })
+    w2d_shared_set(W26_SHK_INPUT_SRC_CNT, 0u64, 1u64, 0u64)
+}
+
+priv fn w26_send_input_pre(
+    h: RunnerHandle,
+    cnt: u64,
+    inputs_va: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if cnt == 0u64 || cnt > 4096u64 { return .None }
+    let tk = w26_tid_key()
+    let tid32 = (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
+    let has_hk = w25_shared_get(W26_SHK_HOTKEY_COUNT, 0u64) is .Some((n, _)) && n > 0u64
+    let has_ptp = w26d_flag_set(0x260E_0012u64, 0u64)
+    let has_ll = w25_has_hook(14i32, tid32)
+    let src_ovr = w25_shared_get(W26_SHK_INJECT_SRC_OVR, tk)
+    let need = has_ll || src_ovr.is_some()
+    if !need {
+        for i in 0u64..cnt {
+            let va = inputs_va + i * 40u64
+            let ty = port_guest_mem.GuestMemSys.rd_u32(va)
+            if ty == 0u32 && (port_guest_mem.GuestMemSys.rd_u32(va + 20u64) & 0x1800u32) != 0u32 {
+                need = true
+                break
+            }
+            if ty == 1u32 && (has_hk || has_ptp) {
+                need = true
+                break
+            }
+        }
+    }
+    if !need { return .None }
+    if w26a_send_input_if_blocked(h, cnt, inputs_va) is .Some(rv) { return .Some(rv) }
+    let wheel_hover = (w25_with_t4s<u32>({ mut st => st.wheel_routing_mode }) ?? 0u32) != 0u32
+    let (wdev, worg): (u32, u32) = match src_ovr {
+        .Some((v, _)) => (((v >> 32u32) & 0xFFFF_FFFFu64).to_u32(), (v & 0xFFFF_FFFFu64).to_u32())
+        .None => (2u32, 2u32) // IMDT_MOUSE, IMO_INJECTED
+    }
+    let injected: u64 = 0u64
+    for i in 0u64..cnt {
+        let va = inputs_va + i * 40u64
+        let ty = port_guest_mem.GuestMemSys.rd_u32(va)
+        if ty == 0u32 {
+            let mdata = port_guest_mem.GuestMemSys.rd_u32(va + 16u64)
+            let mflags = port_guest_mem.GuestMemSys.rd_u32(va + 20u64)
+            let mtime = port_guest_mem.GuestMemSys.rd_u32(va + 24u64)
+            let mextra = port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
+            if has_ll && w26_mouse_ll_hook_blocks(h, mflags, mdata, mtime, mextra) {
+                injected += 1u64
+                continue
+            }
+            if (mflags & 0x1800u32) != 0u32 {
+                let ttid0 = with_uga_slot(h) { mut slot =>
+                    if !slot.is_empty() { win32_user_gdi_advapi.t4_wheel_target_tid(slot[0], wheel_hover) } else { 0u32 }
+                }
+                let ttid = if ttid0 != 0u32 { ttid0 } else { tid32 }
+                if (mflags & 0x0800u32) != 0u32 { w26_enqueue_input_src(ttid, 0x020Au32, wdev, worg) }
+                if (mflags & 0x1000u32) != 0u32 { w26_enqueue_input_src(ttid, 0x020Eu32, wdev, worg) }
+            }
+            let r = with_uga_slot(h) { mut slot =>
+                if !slot.is_empty() { win32_user_gdi_advapi.send_input_with_wheel_mode(mut slot[0], 1u32, va, 40i32, wheel_hover) } else { 0u64 }
+            }
+            injected += r
+            continue
+        }
+        if ty == 1u32 && has_ptp {
+            let vk_p = port_guest_mem.GuestMemSys.rd_u32(va + 8u64) & 0xFFFFu32
+            let kf_p = port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+            if (kf_p & 0x0006u32) == 0u32 && vk_p != 0u32 && vk_p <= 0xFFu32 {
+                let sl_p = win32_rt_base.tls_get_last_error()
+                let _ = w2d_call_gdi_a(T4S_WIN32U_E_PALM_LIFE_VA, 5u64, vk_p.to_u64(), 0u64, 0u64, 0u64)
+                win32_rt_base.tls_set_last_error(sl_p)
+            }
+        }
+        if ty == 1u32 && has_hk {
+            let vk32 = port_guest_mem.GuestMemSys.rd_u32(va + 8u64) & 0xFFFFu32
+            let kflags = port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+            let is_up = (kflags & 0x0002u32) != 0u32
+            let is_uni = (kflags & 0x0004u32) != 0u32
+            if !is_up && !is_uni && vk32 != 0u32 && vk32 <= 0xFFu32 {
+                let vk8 = vk32.to_u8()
+                let (mods, was_down, focus) = with_uga_slot(h) { mut slot =>
+                    if !slot.is_empty() {
+                        (
+                            win32_user_gdi_advapi.t4_current_modifiers(slot[0]),
+                            win32_user_gdi_advapi.t4_is_key_down(slot[0], vk8),
+                            win32_user_gdi_advapi.t4_get_focus_or_fg_hwnd(slot[0]),
+                        )
+                    } else { (0u32, false, 0u64) }
+                }
+                let hit = w25_with_t4s<Option<(u64, i32, u64, bool)>>({ mut st =>
+                    let mod_bypass = focus != 0u64
+                        && st.win_extra.get_view(focus) is .Some(we)
+                        && we.modern_kbd
+                    for k in st.hotkeys.keys_view() {
+                        if st.hotkeys.lookup(k.clone()) is .Some((em, evk, tgt)) {
+                            if (em & 0xFu32) == mods && evk == vk32 {
+                                if (em & 0x4000u32) != 0u32 && was_down { return .None }
+                                if w26_parse_hk_key(k) is .Some((rhw, hid)) {
+                                    return .Some((rhw, hid, tgt, mod_bypass))
+                                }
+                            }
+                        }
+                    }
+                    .None
+                }) ?? .None
+                if hit is .Some((rhw, hid, tgt, mod_bypass)) && !mod_bypass {
+                    let con_rsv = vk8 == 0x2Cu8 && focus != 0u64
+                        && (w2d_call_gdi_a(W26_VA_WIN32U_CON_KEY_RSV, focus, 0x2Cu64, if (mods & 1u32) != 0u32 { 1u64 } else { 0u64 }, 0u64, 0u64) ?? 0u64) != 0u64
+                    if !con_rsv {
+                        let dest = if tgt != 0u64 { tgt } else { rhw }
+                        with_uga_slot(h) { mut slot =>
+                            if !slot.is_empty() {
+                                win32_user_gdi_advapi.record_key_event(mut slot[0], vk8, true)
+                                win32_user_gdi_advapi.t4_post_hotkey(mut slot[0], dest, hid, mods, vk32)
+                            }
+                        }
+                        injected += 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        let r = with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { win32_user_gdi_advapi.send_input_with_wheel_mode(mut slot[0], 1u32, va, 40i32, wheel_hover) } else { 0u64 }
+        }
+        injected += r
+    }
+    if injected > 0u64 {
+        notify_uga_msg_wake(h)
+        w25b_note_send_input_move(h, injected, inputs_va)
+    }
+    .Some(injected)
+}
+
+priv fn w26_peek_apply_input_tags(
+    h: RunnerHandle,
+    msg_va: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if !w26_peek_needs_tag() { return }
+    let msg_hwnd = port_guest_mem.GuestMemSys.rd_u64(msg_va)
+    let msg = port_guest_mem.GuestMemSys.rd_u32(msg_va + 8u64)
+    let saved = win32_rt_base.tls_get_last_error()
+    if msg == 0x020Au32 || msg == 0x020Eu32 {
+        let tid32 = (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
+        let src = w25_with_t4s<Option<(u32, u32)>>({ mut st =>
+            let .Some(q) = st.input_src_q.remove(tid32) else { return .None }
+            let found: Option<(u32, u32)> = .None
+            for i in 0u64..q.len() {
+                if q[i].0 == msg {
+                    found = .Some((q[i].1, q[i].2))
+                    let _ = q.try_remove(i)
+                    break
+                }
+            }
+            if !q.is_empty() { st.input_src_q.insert(tid32, move q) }
+            found
+        }) ?? .None
+        if src is .Some((dev, org)) {
+            let _ = w25_call_u32(40u64, tid32.to_u64(), dev.to_u64(), org.to_u64(), 0u64, 0u64)
+        }
+    }
+    if msg >= 0x0200u32 && msg <= 0x020Eu32 && msg_hwnd != 0u64 {
+        if w2d_shared_take(W26_SHK_PTR_EXTRA_INFO, msg_hwnd) is .Some((extra, _, _)) {
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let _ = wave_call_export(h, "user32.dll", "SetMessageExtraInfo", [extra], mut rep)
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_notify_dpi_changed(
+    h: RunnerHandle,
+    send_setting_change: bool,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let ok_enter = w25_with_t4s<bool>({ mut st =>
+        if st.dpi_notify_depth >= 4u32 { return false }
+        st.dpi_notify_depth += 1u32
+        true
+    }) ?? false
+    if !ok_enter { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let cur_dpi = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_display_info(slot[0]).2 } else { 96u32 }
+    }
+    w26_sync_shell_misc_dpi(h, cur_dpi)
+    if W2Dispatch.call_w2_shard_contains(WSHARD_SHELL, W26_VA_SHELL_SCALE_NOTIFY) {
+        let _ = w26_call_shard_va4(WSHARD_SHELL, W26_VA_SHELL_SCALE_NOTIFY, 0u64, 0u64, 0u64, 0u64)
+    }
+    if send_setting_change {
+        let hwnds = with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { win32_user_gdi_advapi.t4_top_level_windows(slot[0].user32) } else { [] }
+        }
+        let rep = port_wave_abi.WaveHostRep.zero()
+        for i in 0u64..hwnds.len() {
+            let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnds[i], 0x001Au64, 0x009Fu64, 0u64], mut rep)
+        }
+    }
+    let _ = w25_with_t4s<u64>({ mut st =>
+        if st.dpi_notify_depth > 0u32 { st.dpi_notify_depth -= 1u32 }
+        1u64
+    })
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_post_dispatch_extra(
+    h: RunnerHandle,
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+    rax: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if id == win32_user_gdi_advapi.EXPORT_DELETE_DC && (rax & 0xFFFF_FFFFu64) != 0u64 && rcx != 0u64 {
+        if w26_sprite_is_active() {
+            let saved = win32_rt_base.tls_get_last_error()
+            let removed = w2d_call_gdi_a(W26_VA_WIN32U_SPRITE_DC_DEL, rcx, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+            if removed != 0u64 {
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let _ = wave_call_export(h, "gdi32.dll", "DeleteObject", [removed], mut rep)
+            }
+            win32_rt_base.tls_set_last_error(saved)
+        }
+        return
+    }
+    if id == win32_user_gdi_advapi.EXPORT_SYSTEM_PARAMETERS_INFO_A || id == win32_user_gdi_advapi.EXPORT_SYSTEM_PARAMETERS_INFO_W {
+        let act = (rcx & 0xFFFF_FFFFu64).to_u32()
+        if act == 0x009Fu32 || act == 0x00A6u32 {
+            let win_ini = match w2d_shared_take(W26_SHK_SPI_WIN_INI, w26_tid_key()) {
+                .Some((v, _, _)) => v
+                .None => 0u64
+            }
+            if (rax & 0xFFFF_FFFFu64) != 0u64 && (win_ini & 1u64) != 0u64 {
+                let step = (rdx & 0xFFFF_FFFFu64).to_u32().cast_signed()
+                let _ = w25_with_t4s<u64>({ mut st =>
+                    st.dpi_override_step = step
+                    st.dpi_override_all = act == 0x00A6u32
+                    st.disp_dpi_gen = std.u32.wrapping_add(st.disp_dpi_gen, 1u32)
+                    1u64
+                })
+                w26_notify_dpi_changed(h, true)
+            }
+        }
+        return
+    }
+    if id == W26_ID_DISPLAY_CONFIG_SET && (rax & 0xFFFF_FFFFu64) == 0u64 && rcx != 0u64 {
+        if port_guest_mem.GuestMemSys.rd_u32(rcx) == 0xFFFF_FFFCu32 {
+            let src_id = port_guest_mem.GuestMemSys.rd_u32(rcx + 16u64)
+            let step = port_guest_mem.GuestMemSys.rd_u32(rcx + 20u64).cast_signed()
+            if src_id == 0u32 {
+                let _ = w25_with_t4s<u64>({ mut st =>
+                    st.dpi_override_step = step
+                    st.disp_dpi_gen = std.u32.wrapping_add(st.disp_dpi_gen, 1u32)
+                    1u64
+                })
+                w26_notify_dpi_changed(h, false)
+            }
+        }
+    }
 }

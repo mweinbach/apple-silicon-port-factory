@@ -327,17 +327,24 @@ priv fn t4s_dispatch_c(
         }
         0x76u64 => {
             let step = t4s_lo32_i(req.a0)
-            if step < -2i32 || step > 4i32 { return t4_ok(mut rep, 87u64) }
+            if step < 0i32 || step > 7i32 { return t4_ok(mut rep, 87u64) }
+            let all_m = req.a1 != 0u64
+            t4s_w26f_save_hw_dpi_once(ctx)
             let _ = t4s_with_state(ctx) { mut st =>
                 st.dpi_override_step = step
-                st.dpi_override_all = req.a1 != 0u64
+                st.dpi_override_all = all_m
                 st.disp_dpi_gen = std.u32.wrapping_add(st.disp_dpi_gen, 1u32)
             }
+            let _ = t4s_with_uga(ctx.h) { mut u =>
+                win32_user_gdi_advapi.t4_apply_dpi_override(mut u, step, all_m)
+            }
+            w26_sync_shell_misc_dpi(ctx.h, win32_user_gdi_advapi.ccd_dpi_for_step(step))
+            let _ = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, W26_VA_SHELL_SCALE_NOTIFY, [])
             t4_ok(mut rep, 0u64)
         }
         0x77u64 => {
             let cur = t4s_with_state(ctx) { mut st => st.dpi_override_step } ?? 0i32
-            t4s_ok4(mut rep, 1u64, (-2i64).cast_unsigned(), cur.to_i64().cast_unsigned(), 4u64)
+            t4s_ok4(mut rep, 1u64, 0u64, cur.to_i64().cast_unsigned(), 7u64)
         }
         _ if s >= 0x78u64 && s <= 0xAFu64 => t4s_dispatch_c2(ctx, req, mut rep)
         _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
@@ -359,12 +366,12 @@ priv fn t4s_dispatch_c2(
         0x7Au64 => t4s_drag_get_dock(ctx, req, mut rep)
         0x7Bu64 => t4s_drag_set_dock(ctx, req, mut rep)
         0x7Cu64 => t4s_drag_bind_dock(ctx, req, mut rep)
-        0x7Du64 => t4_ok(mut rep, 0u64)
+        0x7Du64 => t4s_w26f_send_swm_callout_timeout(ctx, req, mut rep)
         0x7Eu64 => t4s_w26_delegate_move_size(ctx, req, mut rep)
         0x7Fu64 => t4s_w26_on_begin_size_drag(ctx, req, mut rep)
         0x80u64 => {
             let k = "${req.a0}:${req.a1}"
-            let _ = t4s_with_state(ctx) { mut st =>
+            let has_dock = t4s_with_state<bool>(ctx) { mut st =>
                 if st.drags_by_key.remove(k.clone()) is .Some(rec0) {
                     let rec = move rec0
                     rec.pt_x = t4s_lo32_i(req.a2)
@@ -373,21 +380,28 @@ priv fn t4s_dispatch_c2(
                     rec.min_y = t4s_hi32_i(req.a3)
                     rec.max_x = t4s_lo32_i(req.a4)
                     rec.max_y = t4s_hi32_i(req.a4)
+                    let hd = rec.has_dock
                     st.drags_by_tid.insert(rec.tid, t4s_clone_drag(rec))
                     st.drags_by_key.insert(k.clone(), move rec)
-                }
+                    hd
+                } else { false }
+            } ?? false
+            if has_dock {
+                t4s_w26f_on_move_drag_motion(ctx, req.a0, req.a1, req.a2, req.a3, req.a4)
             }
             t4_ok(mut rep, 1u64)
         }
         0x81u64 => {
             let k = "${req.a0}:${req.a1}"
-            let hit = t4s_with_state<Option<T4sRect>>(ctx) { mut st =>
-                if st.drags_by_key.get_view(k.clone()) is .Some(rec) {
-                    if rec.has_dock && rec.dock.has_preview {
-                        .Some(rec.dock.preview)
-                    } else { .None }
+            let lims = t4s_with_state<Option<(u64, u64, T4sRect)>>(ctx) { mut st =>
+                if st.drags_by_key.get_view(k.clone()) is .Some(rec) && rec.has_dock && rec.dock.has_preview {
+                    .Some((t4s_pack_i(rec.min_x, rec.min_y), t4s_pack_i(rec.max_x, rec.max_y), rec.dock.preview))
                 } else { .None }
             } ?? .None
+            let hit: Option<T4sRect> = match lims {
+                .Some((mn, mx, fb)) => t4s_w26f_validate_custom_dock_drop(ctx, req.a0, req.a1, mn, mx, fb)
+                .None => .None
+            }
             match hit {
                 .Some(pr) => t4s_ok3(mut rep, 1u64, t4s_pack_i(pr.l, pr.t), t4s_pack_i(pr.r, pr.b))
                 .None => t4_ok(mut rep, 0u64)
@@ -1225,7 +1239,7 @@ priv fn t4s_spi_scaling(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut re
     }
     if act == 0x009Fu32 {
         let step = t4s_lo32_i(req.a1)
-        if step < -2i32 || step > 4i32 { return t4_ok(mut rep, 0u64) }
+        if step < 0i32 || step > 7i32 { return t4_ok(mut rep, 0u64) }
         let _ = t4s_with_state(ctx) { mut st => st.dpi_override_step = step }
         return t4_ok(mut rep, 1u64)
     }

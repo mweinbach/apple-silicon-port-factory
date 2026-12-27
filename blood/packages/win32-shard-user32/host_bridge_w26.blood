@@ -746,3 +746,359 @@ priv fn wbw26_win32u_drag_limits(
         win32_user32_c.Point { x: wb_lo32_i(rep.r2), y: wb_lo32_i(rep.r2 >> 32u32) },
     ))
 }
+
+priv fn wbw26_slot40_set_input_source(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    tid: u32,
+    dev: u32,
+    org: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let meta = new_lease_meta()
+    let lctx = LeaseCtx_user32_core { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+    let prev = provide { SlotLease_user32_core(move lctx), WaveUser32CoreHost(sh.share()) } {
+        if win32_user32_core.User32CoreStateLease.take() is .Some(sc) {
+            let p = if !sc.destroyed {
+                win32_user32_core.set_input_source(mut sc, tid, dev, org)
+            } else {
+                (0u32, 0u32)
+            }
+            win32_user32_core.User32CoreStateLease.put(move sc)
+            (p.0.to_u64() << 32u32) | p.1.to_u64()
+        } else {
+            0u64
+        }
+    }
+    std.sync.Shared.release(move meta)
+    prev
+}
+
+priv const W26_SHK_PALM_ACTIVE: u64 = 0x260E_0007u64
+priv const W26_SHK_EDGY_ACTIVE: u64 = 0x260E_0008u64
+priv const W26_SHK_DELEGATE_ACTIVE: u64 = 0x260E_0009u64
+priv const W26_SHK_QUEUE_ATTACHED: u64 = 0x260E_0010u64
+
+priv fn wbw26_sh_set_direct(kind: u64, key: u64, val: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    req.a3 = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn wbw26_sh_rem_direct(kind: u64, key: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn wbw26_sync_attach_links(st: win32_user32_d.User32DState, from: u32, to: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if from != 0u32 {
+        if win32_user32_d.tid_has_attach_link(st.groups.links, from) {
+            wbw26_sh_set_direct(W26_SHK_QUEUE_ATTACHED, from.to_u64(), 1u64)
+        } else {
+            wbw26_sh_rem_direct(W26_SHK_QUEUE_ATTACHED, from.to_u64())
+        }
+    }
+    if to != 0u32 && to != from {
+        if win32_user32_d.tid_has_attach_link(st.groups.links, to) {
+            wbw26_sh_set_direct(W26_SHK_QUEUE_ATTACHED, to.to_u64(), 1u64)
+        } else {
+            wbw26_sh_rem_direct(W26_SHK_QUEUE_ATTACHED, to.to_u64())
+        }
+    }
+    if st.groups.links.is_empty() {
+        wbw26_sh_rem_direct(W26_SHK_QUEUE_ATTACHED, 0u64)
+    } else {
+        wbw26_sh_set_direct(W26_SHK_QUEUE_ATTACHED, 0u64, 1u64)
+    }
+}
+
+priv fn wbw26_pointer_pipeline_flags() -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let fl: u32 = 0u32
+    if wbw26_sh_get_u64(W26_SHK_PALM_ACTIVE, 0u64) is .Some(v) && v != 0u64 { fl |= 1u32 }
+    if wbw26_sh_get_u64(W26_SHK_EDGY_ACTIVE, 0u64) is .Some(v) && v != 0u64 { fl |= 2u32 }
+    if wbw26_sh_get_u64(W26_SHK_DELEGATE_ACTIVE, 0u64) is .Some(v) && v != 0u64 { fl |= 4u32 }
+    fl
+}
+
+priv fn wbw26_pointer_palm_eval(
+    source: u64,
+    token: u64,
+    is_pen: bool,
+    contacts: [win32_user32_d.PointerContact],
+    hwnds: [u64],
+    tids: [u32],
+) -> win32_user32_d.HostPalmResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let nc = std.num.min(contacts.len(), 64u64)
+    let nt = std.num.min(std.num.min(hwnds.len(), tids.len()), 64u64)
+    let b = std.bytes.Bytes.with_capacity(32u64 + nc * 16u64 + nt * 16u64)
+    b.push_u64_le(source)
+    b.push_u64_le(token)
+    b.push_u32_le(if is_pen { 1u32 } else { 0u32 })
+    b.push_u32_le(nc.to_u32())
+    b.push_u32_le(nt.to_u32())
+    b.push_u32_le(0u32)
+    for i in 0u64..nc {
+        let p = contacts[i].info()
+        b.push_u32_le(p.id)
+        b.push_u32_le(p.flags)
+        b.push_u32_le(p.pixel.x.cast_unsigned())
+        b.push_u32_le(p.pixel.y.cast_unsigned())
+    }
+    for i in 0u64..nt {
+        b.push_u64_le(hwnds[i])
+        b.push_u32_le(tids[i])
+        b.push_u32_le(0u32)
+    }
+    let in_raw = std.bytes.Bytes.into_vec(move b)
+    let ea: [u64; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, out_raw) = wb3f_op_buf(
+        port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE,
+        0xF7u64,
+        4u16,
+        ea,
+        in_raw.view_of(),
+        256u64,
+        2048u64,
+        mut rep,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 || out_raw.len() < 24u64 {
+        return win32_user32_d.HostPalmResult {}
+    }
+    let ov = out_raw.view_of()
+    let plan = wb_v2_rd_u32_le(ov, 0u64) ?? 0u32
+    let delay_ms = wb_v2_rd_u32_le(ov, 4u64) ?? 0u32
+    let ns = (wb_v2_rd_u32_le(ov, 8u64) ?? 0u32).to_u64()
+    let nd = (wb_v2_rd_u32_le(ov, 12u64) ?? 0u32).to_u64()
+    let nr = (wb_v2_rd_u32_le(ov, 16u64) ?? 0u32).to_u64()
+    let off = 24u64
+    let supp_ids: Vec<u32> = Vec.with_capacity(ns)
+    for _ in 0u64..ns {
+        if off + 4u64 > ov.len() { break }
+        supp_ids.push(wb_v2_rd_u32_le(ov, off) ?? 0u32)
+        off += 4u64
+    }
+    let to_dispatch: Vec<u64> = Vec.with_capacity(nd)
+    for _ in 0u64..nd {
+        if off + 8u64 > ov.len() { break }
+        to_dispatch.push(wb_v2_rd_u64_le(ov, off) ?? 0u64)
+        off += 8u64
+    }
+    let to_drop: Vec<u64> = Vec.with_capacity(nr)
+    for _ in 0u64..nr {
+        if off + 8u64 > ov.len() { break }
+        to_drop.push(wb_v2_rd_u64_le(ov, off) ?? 0u64)
+        off += 8u64
+    }
+    win32_user32_d.HostPalmResult {
+        plan, delay_ms, supp_ids: move supp_ids, to_dispatch: move to_dispatch, to_drop: move to_drop,
+    }
+}
+
+priv fn wbw26_pointer_edgy_eval(
+    contacts: [win32_user32_d.PointerContact],
+    dev_w: i32,
+    dev_h: i32,
+    buf_len: u64,
+    buf_epoch: u64,
+) -> win32_user32_d.HostEdgyResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let nc = std.num.min(contacts.len(), 64u64)
+    let b = std.bytes.Bytes.with_capacity(32u64 + nc * 40u64)
+    b.push_u32_le(nc.to_u32())
+    b.push_u32_le(dev_w.cast_unsigned())
+    b.push_u32_le(dev_h.cast_unsigned())
+    b.push_u32_le(0u32)
+    b.push_u64_le(buf_len)
+    b.push_u64_le(buf_epoch)
+    for i in 0u64..nc {
+        let p = contacts[i].info()
+        b.push_u32_le(p.kind)
+        b.push_u32_le(p.id)
+        b.push_u32_le(p.flags)
+        b.push_u32_le(p.time)
+        b.push_u64_le(p.source)
+        b.push_u32_le(p.metric.x.cast_unsigned())
+        b.push_u32_le(p.metric.y.cast_unsigned())
+        b.push_u32_le(p.raw_metric.x.cast_unsigned())
+        b.push_u32_le(p.raw_metric.y.cast_unsigned())
+    }
+    let in_raw = std.bytes.Bytes.into_vec(move b)
+    let ea: [u64; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb3f_op_call(
+        port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE,
+        0xF7u64,
+        5u16,
+        ea,
+        in_raw.view_of(),
+        mut rep,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r3 == 0u64 {
+        return win32_user32_d.HostEdgyResult { epoch: buf_epoch }
+    }
+    let fl = wb_lo32(rep.r0)
+    win32_user32_d.HostEdgyResult {
+        buffered: (fl & 1u32) != 0u32
+        flush_buffered: (fl & 2u32) != 0u32
+        has_retarget: (fl & 4u32) != 0u32
+        retarget_hwnd: rep.r1
+        retarget_pid: wb_lo32(rep.r0 >> 32u32)
+        epoch: rep.r2
+    }
+}
+
+priv fn wbw26_pointer_capture_and_delay(
+    op: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    data: [u8],
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let fl: u16 = match op {
+        0u32 => 2u16
+        1u32 => 6u16
+        2u32 => 7u16
+        3u32 => 8u16
+        5u32 => 1u16
+        _ => return 0u64
+    }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb3f_op_call(
+        port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE,
+        0xF7u64,
+        fl,
+        [a0, a1, a2, a3],
+        data,
+        mut rep,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+}
+
+priv fn wbw26_slot41_pointer_op(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    let meta = new_lease_meta()
+    let lctx = LeaseCtx_user32_d { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+    let rv = provide { SlotLease_user32_d(move lctx), WaveUser32DHost(sh.share()) } {
+        if win32_user32_d.User32DStateLease.take() is .Some(sd) {
+            let r: u64 = match op {
+                0u64 => { win32_user32_d.touch_accept_frame(mut sd, a0); 1u64 }
+                1u64 => { win32_user32_d.touch_w26_set_frame_flag(mut sd, a0, wb_lo32(a1), wb_lo32(a2)); 1u64 }
+                2u64 => {
+                    let disp: Vec<u64> = []
+                    let drop: Vec<u64> = []
+                    if a0 != 0u64 {
+                        let nd = std.num.min(port_guest_mem.GuestMemSys.rd_u32(a0).to_u64(), 120u64)
+                        let nr = std.num.min(port_guest_mem.GuestMemSys.rd_u32(a0 + 4u64).to_u64(), 120u64)
+                        let p = a0 + 8u64
+                        for i in 0u64..nd { disp.push(port_guest_mem.GuestMemSys.rd_u64(p + i * 8u64)) }
+                        p += nd * 8u64
+                        for i in 0u64..nr { drop.push(port_guest_mem.GuestMemSys.rd_u64(p + i * 8u64)) }
+                    }
+                    let fb: Vec<(u32, u32)> = []
+                    if win32_user32_d.touch_w26_flush_palm_tokens(mut sd, disp.view_of(), drop.view_of(), mut fb) { 1u64 } else { 0u64 }
+                }
+                3u64 => {
+                    let fb: Vec<(u32, u32)> = []
+                    win32_user32_d.touch_w26_edgy_teardown(mut sd, wb_lo32(a0), mut fb)
+                    1u64
+                }
+                4u64 => win32_user32_d.touch_w26_down_frame_id(sd, a0, wb_lo32(a1)).to_u64()
+                5u64 => win32_user32_d.pointer_get_current_frame(sd, wb_lo32(a0))
+                6u64 => { win32_user32_d.pointer_set_current_frame_raw(mut sd, wb_lo32(a0), a1); 1u64 }
+                7u64 => {
+                    let (pids, pbytes) = win32_user32_d.touch_w26_on_window_destroyed(mut sd, a0)
+                    if a1 != 0u64 {
+                        let np = std.num.min(pids.len(), 128u64)
+                        let nb = std.num.min(pbytes.len(), 1500u64)
+                        port_guest_mem.GuestMemSys.wr_u32(a1, np.to_u32())
+                        port_guest_mem.GuestMemSys.wr_u32(a1 + 4u64, nb.to_u32())
+                        let p = a1 + 8u64
+                        for i in 0u64..np { port_guest_mem.GuestMemSys.wr_u32(p + i * 4u64, pids[i]) }
+                        p += np * 4u64
+                        for i in 0u64..nb {
+                            let _ = (try port_guest_mem.wr_u8(p + i, pbytes[i])).is_ok()
+                        }
+                    }
+                    1u64
+                }
+                8u64 => { win32_user32_d.set_auto_promote_mouse_in_pointer(mut sd, wb_lo32(a0), a1 != 0u64); 1u64 }
+                9u64 => wb_i32(win32_user32_d.promote_mouse_in_pointer(mut sd, wb_lo32(a0)))
+                _ => 0u64
+            }
+            win32_user32_d.User32DStateLease.put(move sd)
+            r
+        } else {
+            0u64
+        }
+    }
+    std.sync.Shared.release(move meta)
+    win32_rt_base.tls_set_last_error(saved)
+    rv
+}
+
+priv fn wbw26_has_timer_callback(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    proc_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if proc_va == 0u64 { return 0u64 }
+    let meta = new_lease_meta()
+    let lctx = LeaseCtx_user32_core { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+    let rv = provide { SlotLease_user32_core(move lctx), WaveUser32CoreHost(sh.share()) } {
+        if win32_user32_core.User32CoreStateLease.take() is .Some(sc) {
+            let found = false
+            let keys = sc.threads.keys_view()
+            for ki in 0u64..keys.len() {
+                if sc.threads.get_view(keys[ki]) is .Some(ts) {
+                    for ti in 0u64..ts.timers.len() {
+                        if ts.timers[ti].message == 0x0113u32 && ts.timers[ti].proc_va == proc_va {
+                            found = true
+                            break
+                        }
+                    }
+                }
+                if found { break }
+            }
+            win32_user32_core.User32CoreStateLease.put(move sc)
+            if found { 1u64 } else { 0u64 }
+        } else { 0u64 }
+    }
+    std.sync.Shared.release(move meta)
+    rv
+}

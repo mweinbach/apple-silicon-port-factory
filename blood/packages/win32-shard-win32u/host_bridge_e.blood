@@ -215,7 +215,9 @@ priv layer WaveWin32uFHost(
     fn do_init_message_pump_hook() -> i32 { wb_i32(wb3e_comp_u64(0xC4u64, 0u16, [1u64])) } // live
     fn do_uninit_message_pump_hook() -> i32 { wb_i32(wb3e_comp_u64(0xC4u64, 0u16, [0u64])) } // live
     fn set_thread_state(st: i32, mask: i32) -> u32 { wb_u32(wb3e_comp_u64(0xC1u64, 0u16, [wb_i32_u64(st), wb_i32_u64(mask)])) } // live
-    fn validate_timer_callback(proc_va: u64) -> i32 { if wb_is_valid_cb(proc_va) { 1i32 } else { 0i32 } } // live
+    fn validate_timer_callback(proc_va: u64) -> i32 {
+        wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 9u64, [proc_va]) ?? 0u64)
+    } // live
     fn query_thread_user_flags(tid: u32) -> u32 { wb_w2f_get_thr_flags(tid) } // live
     fn set_thread_user_flags(tid: u32, val: u64) -> bool { wb_w2f_set_thr_flags(tid, val) } // live
     fn coremsg_init_or_get_iocp(create: bool) -> u64 { wb_w2f_dup_coremsg_iocp(wb_w2f_coremsg_iocp(create)) } // live
@@ -274,17 +276,21 @@ priv layer WaveWin32uFHost(
     } // live
     fn clipboard_has_data_or_owner() -> bool {
         (wb_call("user32.dll", "GetClipboardOwner", []) ?? 0u64) != 0u64
+            || (wb_call("user32.dll", "CountClipboardFormats", []) ?? 0u64) != 0u64
+            || (wb_fwd(port_wave_abi.WAVE_OP_USER32_CLIPBOARD, 8u64, []) ?? 0u64) != 0u64
     } // live
     fn enable_per_monitor_menu_scaling() -> i32 { let ea: [u64; 0] = []; wb_i32(wb3e_comp_u64(0x71u64, 0u16, ea)) } // live
     fn mn_drag_leave() -> i32 { let ea: [u64; 0] = []; wb_i32(wb3e_comp_u64(0x9Cu64, 0u16, ea)) } // live
     fn mn_drag_hit(pt: win32_win32u_f.Point, cy: i32) -> Option<(u64, u64, u32, u32)> { wb3e_mn_drag_hit(pt, cy) } // live
-    fn is_valid_user_handle(h: u64) -> bool { wb_is_window(h) } // live
+    fn is_valid_user_handle(h: u64) -> bool {
+        wb_is_window(h) || (wb_call("user32.dll", "IsMenu", [h]) ?? 0u64) != 0u64
+    } // live
     fn dde_monitor_error(t: [u32], p: [u8]) -> u32 { wb3e_dde_monitor_error(t, p) } // live
     fn set_auto_rotation(enable: bool) -> i32 {
-        wb_i32(wb_call("user32.dll", "SetDisplayAutoRotationPreferences", [if enable { 1u64 } else { 0u64 }]) ?? 0u64)
+        wb_i32(wb5f_call_va(0xFFFF_4000_2702_01F0u64, [9u64, if enable { 1u64 } else { 0u64 }]) ?? 0u64)
     } // live
-    fn set_convertible_slate_override(v: i32) { let _ = wb_shared_reg_le(WB_SHK_W2F_SLATE_OVR, 0u64, wb_i32_u64(v), 0u64) } // live
-    fn set_system_docked_override(v: i32) { let _ = wb_shared_reg_le(WB_SHK_W2F_DOCKED_OVR, 0u64, wb_i32_u64(v), 0u64) } // live
+    fn set_convertible_slate_override(v: i32) { wb26b_sh_set(WB_SHK_W2F_SLATE_OVR, 0u64, wb_i32_u64(v)) } // live
+    fn set_system_docked_override(v: i32) { wb26b_sh_set(WB_SHK_W2F_DOCKED_OVR, 0u64, wb_i32_u64(v)) } // live
     fn same_desktop(tid_a: u32, tid_b: u32) -> bool { wb_same_desktop(tid_a, tid_b) } // live
     fn on_input_desktop() -> bool { wb_is_interactive() } // live
     fn input_desktop_id() -> Option<u64> { wb_w2f_input_desktop_id() } // live

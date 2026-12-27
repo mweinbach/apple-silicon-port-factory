@@ -16,6 +16,94 @@ priv const W3C_PASSTHROUGH: u64 = 0x1_0000_0000u64
 priv const W3C_SHK_BYPASS: u64 = 0x2505_0080u64
 priv const W3C_SHK_ABORT_BUSY: u64 = 0x2505_0081u64
 priv const W3C_SHK_GFX_BUSY: u64 = 0x2505_0082u64
+priv const W26_SHK_DXVA2_HPM_PARENT: u64 = 0x260E_000Eu64
+priv const W26_SHK_DXVA2_SAVED_BRIGHT: u64 = 0x260E_000Fu64
+priv const W26_SHK_DXVA2_CUR_BRIGHT: u64 = 0x260E_0011u64
+
+priv fn w26_dxva2_id(va: u64) -> Option<u64> {
+    if va < win32_gdiplus.DISPATCH_BASE { return .None }
+    let delta = va - win32_gdiplus.DISPATCH_BASE
+    if (delta & (win32_gdiplus.DISPATCH_STRIDE - 1u64)) != 0u64 { return .None }
+    let id = delta / win32_gdiplus.DISPATCH_STRIDE
+    let base = win32_gdiplus.GDIPLUS_EXPORT_COUNT + win32_gdiplus.DCOMP_EXPORT_COUNT
+    if id >= base && id < base + 12u64 { .Some(id - base) } else { .None }
+}
+
+priv fn w26_dxva2_pre_dispatch(
+    did: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if did == 8u64 {
+        if rdx == 0u64 || r8 == 0u64 || r9 == 0u64 {
+            win32_rt_base.tls_set_last_error(87u32)
+            return .Some(0u64)
+        }
+        if rcx == 0u64 || w25_shared_get(W26_SHK_DXVA2_HPM_PARENT, rcx).is_none() {
+            win32_rt_base.tls_set_last_error(6u32)
+            return .Some(0u64)
+        }
+        let cur = match w25_shared_get(W26_SHK_DXVA2_CUR_BRIGHT, rcx) {
+            .Some((v, _)) => (v & 0xFFFF_FFFFu64).to_u32()
+            .None => 75u32
+        }
+        port_guest_mem.GuestMemSys.wr_u32(rdx, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(r8, cur)
+        port_guest_mem.GuestMemSys.wr_u32(r9, 100u32)
+        return .Some(1u64)
+    }
+    if did == 10u64 {
+        let val = rdx & 0xFFFF_FFFFu64
+        if val > 100u64 {
+            win32_rt_base.tls_set_last_error(87u32)
+            return .Some(0u64)
+        }
+        if rcx == 0u64 || w25_shared_get(W26_SHK_DXVA2_HPM_PARENT, rcx).is_none() {
+            win32_rt_base.tls_set_last_error(6u32)
+            return .Some(0u64)
+        }
+        w2d_shared_set(W26_SHK_DXVA2_CUR_BRIGHT, rcx, val, 0u64)
+        return .Some(1u64)
+    }
+    .None
+}
+
+priv fn w26_dxva2_post_dispatch(
+    va: u64,
+    rax: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(did) = w26_dxva2_id(va) else { return false }
+    if (rax & 0xFFFF_FFFFu64) == 0u64 { return true }
+    if did == 3u64 && (rdx & 0xFFFF_FFFFu64) >= 1u64 && r8 != 0u64 && rcx != 0u64 {
+        let hpm = port_guest_mem.GuestMemSys.rd_u64(r8)
+        if hpm != 0u64 {
+            w2d_shared_set(W26_SHK_DXVA2_HPM_PARENT, hpm, rcx, 0u64)
+            let saved_b = match w25_shared_get(W26_SHK_DXVA2_SAVED_BRIGHT, rcx) {
+                .Some((v, _)) => v
+                .None => 75u64
+            }
+            w2d_shared_set(W26_SHK_DXVA2_CUR_BRIGHT, hpm, saved_b, 0u64)
+        }
+    } else if did == 4u64 && rcx != 0u64 {
+        let _ = w2d_shared_take(W26_SHK_DXVA2_HPM_PARENT, rcx)
+        let _ = w2d_shared_take(W26_SHK_DXVA2_CUR_BRIGHT, rcx)
+    } else if did == 5u64 && rcx > 0u64 && rdx != 0u64 {
+        let n = std.num.min(rcx & 0xFFFF_FFFFu64, 64u64)
+        for i in 0u64..n {
+            let hpm = port_guest_mem.GuestMemSys.rd_u64(rdx + i * 264u64)
+            if hpm != 0u64 {
+                let _ = w2d_shared_take(W26_SHK_DXVA2_HPM_PARENT, hpm)
+                let _ = w2d_shared_take(W26_SHK_DXVA2_CUR_BRIGHT, hpm)
+            }
+        }
+    }
+    true
+}
 
 priv fn w3c_call_gdid2d(
     va: u64,
@@ -88,6 +176,9 @@ priv fn w3c_gdiplus_pre_dispatch(
     x2: u64,
     x3: u64,
 ) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if w26_dxva2_id(va) is .Some(did) {
+        return w26_dxva2_pre_dispatch(did, rcx, rdx, r8, r9)
+    }
     let .Some(id) = w3c_gdiplus_id(va) else { return .None }
     if id == 19u64 && rcx != 0u64 && w2d_shared_exists(W3C_SHK_ABORT_BUSY, rcx) {
         return .Some(4u64) // GP_OBJECT_BUSY
@@ -108,6 +199,7 @@ priv fn w3c_gdiplus_post_dispatch(
     r8: u64,
     r9: u64,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
+    if w26_dxva2_post_dispatch(va, rax, rcx, rdx, r8) { return }
     if (rax & 0xFFFF_FFFFu64) != 0u64 { return }
     let .Some(id) = w3c_gdiplus_id(va) else { return }
     if !w3c_needs_post(id) { return }

@@ -1129,14 +1129,20 @@ priv fn wbw25a2_dispatch_int_bridge(
             .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
         }
         27u64 => {
-            provide { WaveUser32BHost(sh.share()) } {
+            let rv: u64 = provide { WaveUser32BHost(sh.share()) } {
                 if req.rcx == 0u64 {
                     win32_user32_b.dispatch_callwndproc_unlocked(req.rdx, wb_lo32(req.r8), req.r9, a.arg(4u64).cast_signed(), true)
+                    1u64
                 } else if req.rcx == 1u64 {
                     win32_user32_b.dispatch_getmessage_unlocked(req.rdx, req.r8 != 0u64)
+                    1u64
+                } else if req.rcx == 2u64 {
+                    win32_user32_b.dispatch_mouse_ll_unlocked(req.rdx, req.r8).cast_unsigned()
+                } else {
+                    0u64
                 }
             }
-            .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
+            .Replied(port_wave_abi.WaveCallReply.continue_rax(rv))
         }
         28u64 => {
             .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw25a2_dispatch_xthread_send(sh, req.rcx)))
@@ -1171,6 +1177,15 @@ priv fn wbw25a2_dispatch_int_bridge(
                 win32_user32_b.User32BStateLease.put(move sb)
                 return .Replied(port_wave_abi.WaveCallReply.continue_rax(wb_i32(r)))
             }
+            if req.rcx == 9u64 {
+                let .Some(sb) = win32_user32_b.User32BStateLease.take() else { return .StateUnavailable }
+                let r = win32_user32_b.set_auto_rotation(mut sb, req.rdx != 0u64)
+                win32_user32_b.User32BStateLease.put(move sb)
+                return .Replied(port_wave_abi.WaveCallReply.continue_rax(wb_i32(r)))
+            }
+            if req.rcx == 15u64 {
+                return .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_has_timer_callback(sh, req.rdx)))
+            }
             .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw25a2_dlg_proc_slot(sh, req.rcx, req.rdx, req.r8, req.r9, a.arg(4u64))))
         }
         32u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot32_enable_mip_thread(sh)))
@@ -1181,6 +1196,8 @@ priv fn wbw25a2_dispatch_int_bridge(
         37u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot37_wow_control(sh, req.rcx, req.rdx, req.r8, req.r9, a.arg(4u64))))
         38u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot38_queue_status_ro(sh, req.rcx)))
         39u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot39_pointer_touchpad_info(sh, req.rcx, req.r8, req.r9, a.arg(4u64))))
+        40u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot40_set_input_source(sh, wb_lo32(req.rcx), wb_lo32(req.rdx), wb_lo32(req.r8))))
+        41u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot41_pointer_op(sh, req.rcx, req.rdx, req.r8, req.r9)))
         _ => .Fallback
     }
 }

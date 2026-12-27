@@ -1,0 +1,833 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 26 Slice 14 `0x1903` compositor-state helpers for `port_runner`
+/// (split from `wave_host_t4_state_e.blood` to stay well under 1,500 LOC).
+/// - `0x7D` `send_swm_callout_timeout` (`WM_SHELLWINDOWMANAGEMENTCALLOUT`).
+/// - `0x80` / `0x81` `win32-win32u-f` custom-dock motion & drop validation.
+/// - `0xD9` (`flags=1`) real `NtUserPromotePointer` via `GetPointerInfo`.
+/// - `0xE1` per-thread `NtUserForceEnableNumpadTranslation` mirror.
+/// - `0xEC` `NtUserGetPointerProprietaryId` splitmix64 RFC-4122 v4 GUID.
+namespace port_runner
+
+// Reserved Wave 26 Slice 14 shared-handle kinds (`0x260E_0001..=0x260E_00FF`).
+priv const T4S_SHK_W26_NUMPAD_FORCE: u64 = 0x260E_0001u64
+priv const T4S_SHK_W26_HOTKEY_COUNT: u64 = 0x260E_0005u64
+priv const T4S_SHK_W26_INPUT_SRC_CNT: u64 = 0x260E_0006u64
+priv const T4S_SHK_W25_PTR_EXTRA_INFO: u64 = 0x250C_0002u64
+
+priv const T4S_WIN32U_F_DRAG_MOTION_VA: u64 = 0xFFFF_4000_5502_0060u64
+priv const T4S_WIN32U_F_VALIDATE_DROP_VA: u64 = 0xFFFF_4000_5502_0070u64
+priv const T4S_WM_SWM_CALLOUT: u64 = 0x0341u64
+
+priv fn t4s_w26f_shared_set(
+    ctx: WaveHostCtx,
+    kind: u64,
+    key: u64,
+    val: u64,
+    flags: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = t4g_with_shared(ctx) { mut tbl =>
+        let sk = wave_shared_handle_key(kind, key)
+        tbl.entries.insert(sk, WaveSharedHandleEntry {
+            native_val: val
+            flags
+            extra: []
+        })
+    }
+}
+
+priv fn t4s_w26f_sync_hotkey_count(ctx: WaveHostCtx, count: u64) needs { port_guest_mem.GuestMemSys } {
+    t4s_w26f_shared_set(ctx, T4S_SHK_W26_HOTKEY_COUNT, 0u64, count, 0u64)
+}
+
+priv fn t4s_w26f_set_numpad_force(
+    ctx: WaveHostCtx,
+    enable: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let tid = t4_cur_tid(ctx.h).to_u64()
+    let tk = if tid != 0u64 { tid } else { 1u64 }
+    let nv: u64 = if enable != 0i32 { 1u64 } else { 0u64 }
+    let prev = t4g_with_shared<u64>(ctx) { mut tbl =>
+        let sk = wave_shared_handle_key(T4S_SHK_W26_NUMPAD_FORCE, tk)
+        let old = match tbl.entries.get_view(sk.clone()) {
+            .Some(e) => if e.native_val != 0u64 { 1u64 } else { 0u64 }
+            .None => 0u64
+        }
+        if nv != 0u64 {
+            tbl.entries.insert(sk, WaveSharedHandleEntry { native_val: 1u64, flags: 0u64, extra: [] })
+        } else {
+            let _ = tbl.entries.remove(sk)
+        }
+        old
+    } ?? 0u64
+    let _ = t4s_with_state(ctx) { mut st => st.numpad_force = enable }
+    prev
+}
+
+// ---------------------------------------------------------------------------
+// `0x7D` / `0x80` / `0x81`: `zero_async298` custom dock callout & validation
+// ---------------------------------------------------------------------------
+
+priv fn t4s_w26f_copy_rect(dst_va: u64, src: [u8], off: u64) needs { port_guest_mem.GuestMemSys } {
+    let r0 = wave_rd_u32_le(src, off + 0u64) ?? 0u32
+    let r1 = wave_rd_u32_le(src, off + 4u64) ?? 0u32
+    let r2 = wave_rd_u32_le(src, off + 8u64) ?? 0u32
+    let r3 = wave_rd_u32_le(src, off + 12u64) ?? 0u32
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 0u64, r0)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 4u64, r1)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 8u64, r2)
+    port_guest_mem.GuestMemSys.wr_u32(dst_va + 12u64, r3)
+}
+
+priv fn t4s_w26f_push_guest_rect(mut b: std.bytes.Bytes, src_va: u64) needs { port_guest_mem.GuestMemSys } {
+    b.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(src_va + 0u64))
+    b.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(src_va + 4u64))
+    b.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(src_va + 8u64))
+    b.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(src_va + 12u64))
+}
+
+priv fn t4s_w26f_send_swm_callout_timeout(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let ch = req.a0
+    let rt = t4s_lo32_u(req.a1)
+    let dh = req.a4
+    let did = req.a5
+    let tm = t4s_lo32_u(req.a6)
+    if ch == 0u64 { return t4_ok(mut rep, 0u64) }
+    let .Some(in_raw) = t4_read_in(req, 96u64) else { return t4_ok(mut rep, 0u64) }
+    if in_raw.len() < 84u64 { return t4_ok(mut rep, 0u64) }
+    let otid = t4s_with_uga<u32>(ctx.h) { mut u => win32_user_gdi_advapi.t4_window_owner_tid(u, ch) } ?? 0u32
+    if otid == 0u32 || (rt != 0u32 && otid != rt) { return t4_ok(mut rep, 0u64) }
+    if dh != 0u64 && did != 0u64 {
+        let active = t4s_with_state<bool>(ctx) { mut st => st.drags_by_key.contains("$dh:$did") } ?? false
+        if !active { return t4_ok(mut rep, 0u64) }
+    }
+    let .Some(pg) = acquire_burst_page(ctx.h) else { return t4_ok(mut rep, 0u64) }
+    defer release_burst_page(ctx.h, pg)
+    let base = pg.0
+    for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u64(base + i * 8u64, 0u64) }
+    let iv = in_raw.view_of()
+    // Pack `ShellArrangementCalloutInfo` (`0x68` bytes, matching `async298.rs`).
+    port_guest_mem.GuestMemSys.wr_u64(base + 0x00u64, wave_rd_u64_le(iv, 0u64) ?? 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x08u64, wave_rd_u32_le(iv, 8u64) ?? 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x10u64, wave_rd_u32_le(iv, 12u64) ?? 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x14u64, wave_rd_u32_le(iv, 16u64) ?? 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x18u64, wave_rd_u32_le(iv, 20u64) ?? 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x1Cu64, wave_rd_u32_le(iv, 24u64) ?? 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x20u64, wave_rd_u32_le(iv, 28u64) ?? 0u32)
+    t4s_w26f_copy_rect(base + 0x24u64, iv, 32u64)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x34u64, wave_rd_u32_le(iv, 48u64) ?? 0u32)
+    t4s_w26f_copy_rect(base + 0x38u64, iv, 52u64)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x48u64, wave_rd_u32_le(iv, 68u64) ?? 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(base + 0x50u64, wave_rd_u64_le(iv, 72u64) ?? 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(base + 0x58u64, wave_rd_u32_le(iv, 80u64) ?? 0u32)
+    let res_va = base + 0x70u64
+    let sent = t4_call_export(
+        ctx,
+        "user32.dll",
+        "SendMessageTimeoutW",
+        [ch, T4S_WM_SWM_CALLOUT, 0u64, base, 0x0002u64, tm.to_u64(), res_va],
+    ) ?? 0u64
+    if sent == 0u64 || port_guest_mem.GuestMemSys.rd_u64(res_va) != 1u64 {
+        return t4_ok(mut rep, 0u64)
+    }
+    let out = std.bytes.Bytes.with_capacity(84u64)
+    out.push_u64_le(port_guest_mem.GuestMemSys.rd_u64(base + 0x00u64))
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x08u64))
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x10u64))
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x14u64))
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x18u64))
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x1Cu64))
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x20u64))
+    t4s_w26f_push_guest_rect(mut out, base + 0x24u64)
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x34u64))
+    t4s_w26f_push_guest_rect(mut out, base + 0x38u64)
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x48u64))
+    out.push_u64_le(port_guest_mem.GuestMemSys.rd_u64(base + 0x50u64))
+    out.push_u32_le(port_guest_mem.GuestMemSys.rd_u32(base + 0x58u64))
+    let raw = std.bytes.Bytes.into_vec(move out)
+    t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+}
+
+priv fn t4s_w26f_on_move_drag_motion(
+    ctx: WaveHostCtx,
+    drag_hwnd: u64,
+    drag_id: u64,
+    pt_packed: u64,
+    min_packed: u64,
+    max_packed: u64,
+) needs { RunnerHostServices } {
+    let _ = t4_call_va_args(
+        ctx,
+        port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+        T4S_WIN32U_F_DRAG_MOTION_VA,
+        [drag_hwnd, drag_id, pt_packed, min_packed, max_packed],
+    )
+}
+
+priv fn t4s_w26f_save_hw_dpi_once(ctx: WaveHostCtx) needs { RunnerHostServices } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    let sk0 = wave_shared_handle_key(0x260E_0014u64, 0u64)
+    let already = sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            let hit = value.entries.contains(sk0)
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+            hit
+        } else { true }
+    }
+    if already {
+        port_wave_abi.shared_table_release(move sh)
+        return
+    }
+    let mons = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.get_monitors(u) } ?? []
+    if !mons.is_empty() {
+        sh.with { tbl =>
+            if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+                for i in 0u64..mons.len() {
+                    let m = mons[i]
+                    if m.handle != 0u64 && m.dpi != 0u32 {
+                        let mk = wave_shared_handle_key(0x260E_0014u64, m.handle)
+                        value.entries.insert(move mk, WaveSharedHandleEntry { native_val: m.dpi.to_u64(), flags: 0u64, extra: [] })
+                    }
+                }
+                value.entries.insert(sk0.clone(), WaveSharedHandleEntry { native_val: 1u64, flags: 0u64, extra: [] })
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+            }
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+}
+
+priv fn t4s_w26f_validate_custom_dock_drop(
+    ctx: WaveHostCtx,
+    drag_hwnd: u64,
+    drag_id: u64,
+    min_packed: u64,
+    max_packed: u64,
+    fallback: T4sRect,
+) -> Option<T4sRect> needs { RunnerHostServices } {
+    let .Some(pg) = acquire_burst_page(ctx.h) else { return .None }
+    defer release_burst_page(ctx.h, pg)
+    let call_res = t4_call_va_args(
+        ctx,
+        port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+        T4S_WIN32U_F_VALIDATE_DROP_VA,
+        [drag_hwnd, drag_id, min_packed, max_packed, pg.0],
+    )
+    let .Some(r) = call_res else { return .Some(fallback) }
+    if r == 0u64 { return .None }
+    .Some(T4sRect {
+        l: port_guest_mem.GuestMemSys.rd_u32(pg.0 + 0u64).cast_signed()
+        t: port_guest_mem.GuestMemSys.rd_u32(pg.0 + 4u64).cast_signed()
+        r: port_guest_mem.GuestMemSys.rd_u32(pg.0 + 8u64).cast_signed()
+        b: port_guest_mem.GuestMemSys.rd_u32(pg.0 + 12u64).cast_signed()
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `0xD9` (`flags=1`) & `0xEC`: `NtUserPromotePointer` & proprietary GUID
+// ---------------------------------------------------------------------------
+
+priv fn t4s_w26f_get_pointer_info(
+    ctx: WaveHostCtx,
+    pid: u32,
+) -> Option<(u32, u64, u64, u32, i32, i32)> needs { RunnerHostServices } {
+    let .Some(pg) = acquire_burst_page(ctx.h) else { return .None }
+    defer release_burst_page(ctx.h, pg)
+    for i in 0u64..12u64 { port_guest_mem.GuestMemSys.wr_u64(pg.0 + i * 8u64, 0u64) }
+    let ok = t4_call_export(ctx, "user32.dll", "GetPointerInfo", [pid.to_u64(), pg.0]) ?? 0u64
+    if (ok & 0xFFFF_FFFFu64) == 0u64 { return .None }
+    let kind = port_guest_mem.GuestMemSys.rd_u32(pg.0 + 0u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(pg.0 + 12u64)
+    let source = port_guest_mem.GuestMemSys.rd_u64(pg.0 + 16u64)
+    let target = port_guest_mem.GuestMemSys.rd_u64(pg.0 + 24u64)
+    let px = port_guest_mem.GuestMemSys.rd_u32(pg.0 + 32u64).cast_signed()
+    let py = port_guest_mem.GuestMemSys.rd_u32(pg.0 + 36u64).cast_signed()
+    .Some((kind, source, target, flags, px, py))
+}
+
+priv fn t4s_w26f_promote_pointer(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let pid = t4s_lo32_u(req.a0)
+    let fl = t4s_lo32_u(req.a1)
+    if pid < 2u32 || pid > 65535u32 || (fl & 0xFF00_0000u32) != 0u32 {
+        return t4_ok2(mut rep, 0u64, 87u64)
+    }
+    let .Some((kind, _source, target, pflags, px, py)) = t4s_w26f_get_pointer_info(ctx, pid) else {
+        return t4_ok2(mut rep, 0u64, 87u64)
+    }
+    let (ok, extra) = t4s_with_uga<(bool, u64)>(ctx.h) { mut u =>
+        win32_user_gdi_advapi.t4_promote_pointer_mouse(mut u, target, pflags, kind, px, py, pid)
+    } ?? (false, 0u64)
+    if !ok {
+        return t4_ok2(mut rep, 0u64, 1400u64)
+    }
+    let _ = t4s_with_state(ctx) { mut st => st.promoted_ptrs.insert(pid, fl) }
+    t4s_w26f_shared_set(ctx, T4S_SHK_W25_PTR_EXTRA_INFO, target, extra, 0u64)
+    t4s_w26f_shared_set(ctx, T4S_SHK_W26_INPUT_SRC_CNT, 0u64, 1u64, 0u64)
+    notify_uga_msg_wake(ctx.h)
+    t4_ok(mut rep, 1u64)
+}
+
+priv fn t4s_w26f_splitmix64(seed: u64) -> u64 {
+    let z = std.u64.wrapping_add(seed, 0x9E37_79B9_7F4A_7C15u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 30u32), 0xBF58_476D_1CE4_E5B9u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 27u32), 0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u32)
+}
+
+priv fn t4s_w26f_pointer_prop_id(
+    ctx: WaveHostCtx,
+    pid: u32,
+    out_va: u64,
+) -> bool needs { RunnerHostServices } {
+    if pid < 2u32 || pid > 65535u32 || out_va == 0u64 { return false }
+    let .Some((kind, source, _t, _f, _x, _y)) = t4s_w26f_get_pointer_info(ctx, pid) else {
+        return false
+    }
+    let seed = (source << 8u32) ^ kind.to_u64() ^ 0x504F_494E_5445_5200u64
+    let lo = t4s_w26f_splitmix64(seed)
+    let hi = t4s_w26f_splitmix64(seed ^ 0xA5A5_5A5A_F00D_CAFEu64)
+    let g: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut g, 0u64, lo)
+    std.bytes.store_u64_le_slice(mut g, 8u64, hi)
+    g[7u64] = (g[7u64] & 0x0Fu8) | 0x40u8
+    g[8u64] = (g[8u64] & 0x3Fu8) | 0x80u8
+    t4s_wr_guest(out_va, g)
+}
+
+// ---------------------------------------------------------------------------
+// Phase B pointer-dispatch pipeline (`0xDB..=0xDD`, `0xF6`, `0xF7`)
+// ---------------------------------------------------------------------------
+
+priv const T4S_SHK_W26_PALM_ACTIVE: u64 = 0x260E_0007u64
+priv const T4S_SHK_W26_EDGY_ACTIVE: u64 = 0x260E_0008u64
+priv const T4S_SHK_W26_DELEGATE_ACTIVE: u64 = 0x260E_0009u64
+priv const T4S_SHK_W26_CAPTURE_PENDING: u64 = 0x260E_000Au64
+priv const T4S_SHK_W26_DELEGATE_QUEUED: u64 = 0x260E_000Cu64
+
+priv const T4S_WIN32U_CORE_EDGY_EVAL_VA: u64 = 0xFFFF_4000_5002_00C0u64
+priv const T4S_WIN32U_CORE_EDGY_LIFE_VA: u64 = 0xFFFF_4000_5002_00D0u64
+priv const T4S_WIN32U_D_DEL_INTERCEPT_VA: u64 = 0xFFFF_4000_5302_0010u64
+priv const T4S_WIN32U_D_DEL_HOLDS_VA: u64 = 0xFFFF_4000_5302_0020u64
+priv const T4S_WIN32U_D_DEL_PUMP_BEGIN_VA: u64 = 0xFFFF_4000_5302_0030u64
+priv const T4S_WIN32U_D_DEL_PUMP_FINISH_VA: u64 = 0xFFFF_4000_5302_0040u64
+priv const T4S_WIN32U_D_DEL_LIFE_VA: u64 = 0xFFFF_4000_5302_0050u64
+priv const T4S_WIN32U_E_PALM_EVAL_VA: u64 = 0xFFFF_4000_5402_0070u64
+priv const T4S_WIN32U_E_PALM_LIFE_VA: u64 = 0xFFFF_4000_5402_0080u64
+priv const T4S_U32_SLOT41_PTR_OP_VA: u64 = 0xFFFF_4000_2702_0290u64
+
+@derive(Copy, Default, Eq, Show)
+priv struct T4sCapRec {
+    pub device: u64 = 0u64
+    pub hwnd: u64 = 0u64
+    pub owner_tid: u32 = 0u32
+    pub source_dev: u32 = 4u32
+    pub down_fh: u64 = 0u64
+    pub retrieved_fh: u64 = 0u64
+    pub ended: bool = false
+    pub captured: bool = false
+}
+
+priv fn t4s_w26f_shared_rem(ctx: WaveHostCtx, kind: u64, key: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = t4g_with_shared(ctx) { mut tbl =>
+        let _ = tbl.entries.remove(wave_shared_handle_key(kind, key))
+    }
+}
+
+priv fn t4s_w26f_shared_get(ctx: WaveHostCtx, kind: u64, key: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    t4g_with_shared<Option<u64>>(ctx) { mut tbl =>
+        match tbl.entries.get_view(wave_shared_handle_key(kind, key)) {
+            .Some(e) => .Some(e.native_val)
+            .None => .None
+        }
+    } ?? .None
+}
+
+priv fn t4s_w26f_sync_cap_pending(ctx: WaveHostCtx, affected_tids: [u32]) needs { port_guest_mem.GuestMemSys } {
+    let (total, counts) = t4s_with_state<(u64, Vec<(u32, u64)>)>(ctx) { mut st =>
+        let map: Map<u32, u64> = Map.new()
+        for i in 0u64..st.cap_pending.len() {
+            let t = st.cap_pending[i].0
+            map.insert(t, (map.lookup(t) ?? 0u64) + 1u64)
+        }
+        let out: Vec<(u32, u64)> = []
+        for k in map.keys_view() {
+            out.push((k, map.lookup(k) ?? 0u64))
+        }
+        (st.cap_pending.len(), move out)
+    } ?? (0u64, [])
+    for i in 0u64..counts.len() {
+        t4s_w26f_shared_set(ctx, T4S_SHK_W26_CAPTURE_PENDING, counts[i].0.to_u64(), counts[i].1, 0u64)
+    }
+    for i in 0u64..affected_tids.len() {
+        let t = affected_tids[i]
+        let found = false
+        for j in 0u64..counts.len() {
+            if counts[j].0 == t { found = true; break }
+        }
+        if !found && t != 0u32 {
+            t4s_w26f_shared_rem(ctx, T4S_SHK_W26_CAPTURE_PENDING, t.to_u64())
+        }
+    }
+    if total > 0u64 {
+        t4s_w26f_shared_set(ctx, T4S_SHK_W26_CAPTURE_PENDING, 0u64, total, 0u64)
+    } else {
+        t4s_w26f_shared_rem(ctx, T4S_SHK_W26_CAPTURE_PENDING, 0u64)
+    }
+}
+
+priv fn t4s_w26f_copy_to_guest(dst_va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+    if src.is_empty() { return }
+    let i: u64 = 0u64
+    while i + 8u64 <= src.len() {
+        port_guest_mem.GuestMemSys.wr_u64(dst_va + i, wave_rd_u64_le(src, i) ?? 0u64)
+        i += 8u64
+    }
+    while i < src.len() {
+        let _ = (try port_guest_mem.wr_u8(dst_va + i, src[i])).is_ok()
+        i += 1u64
+    }
+}
+
+priv fn t4s_w26f_rd_msg(buf: [u8], off: u64) -> win32_user_gdi_advapi.Msg {
+    win32_user_gdi_advapi.Msg {
+        hwnd: wave_rd_u64_le(buf, off) ?? 0u64
+        message: wave_rd_u32_le(buf, off + 8u64) ?? 0u32
+        wparam: wave_rd_u64_le(buf, off + 16u64) ?? 0u64
+        lparam: wave_rd_u64_le(buf, off + 24u64) ?? 0u64
+        time: wave_rd_u32_le(buf, off + 32u64) ?? 0u32
+        pt_x: (wave_rd_u32_le(buf, off + 36u64) ?? 0u32).cast_signed()
+        pt_y: (wave_rd_u32_le(buf, off + 40u64) ?? 0u32).cast_signed()
+    }
+}
+
+priv fn t4s_w26f_record_ptr_msg_frame(
+    mut st: WaveWin32CompositorState,
+    tid: u32,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    fh: u64,
+    from_del: bool,
+) {
+    if fh == 0u64 || msg < 0x0241u32 || msg > 0x0257u32 { return }
+    if st.ptr_msg_frames.len() >= 8192u64 {
+        let _ = st.ptr_msg_frames.try_remove(0u64)
+    }
+    st.ptr_msg_frames.push((tid, hwnd, msg, wp, fh, from_del))
+}
+
+priv fn t4s_w26f_discard_captured_queue(
+    ctx: WaveHostCtx,
+    owner_tid: u32,
+    owner_hwnd: u64,
+    pid: u16,
+    down_id: u32,
+    notify: bool,
+) needs { RunnerHostServices } {
+    if owner_tid == 0u32 || owner_hwnd == 0u64 { return }
+    let qmsgs = t4s_with_uga<Vec<win32_user_gdi_advapi.Msg>>(ctx.h) { mut u =>
+        win32_user_gdi_advapi.t4_snapshot_queue_msgs(u.user32, owner_tid.to_u64())
+    } ?? []
+    if qmsgs.is_empty() { return }
+    let drops = t4s_with_state<Vec<win32_user_gdi_advapi.Msg>>(ctx) { mut st =>
+        let out: Vec<win32_user_gdi_advapi.Msg> = []
+        let started = notify
+        let stopped = false
+        let pmf_used: Vec<bool> = Vec.with_capacity(st.ptr_msg_frames.len())
+        let pmf_drop: Vec<bool> = Vec.with_capacity(st.ptr_msg_frames.len())
+        for _ in 0u64..st.ptr_msg_frames.len() {
+            pmf_used.push(false)
+            pmf_drop.push(false)
+        }
+        let pid_u32 = pid.to_u32()
+        for qi in 0u64..qmsgs.len() {
+            let m = qmsgs[qi]
+            if m.message < 0x0241u32 || m.message > 0x0257u32 { continue }
+            let hit_idx: Option<u64> = .None
+            for pi in 0u64..st.ptr_msg_frames.len() {
+                if !pmf_used[pi] {
+                    let e = st.ptr_msg_frames[pi]
+                    if e.0 == owner_tid && e.1 == m.hwnd && e.2 == m.message && e.3 == m.wparam {
+                        pmf_used[pi] = true
+                        hit_idx = .Some(pi)
+                        break
+                    }
+                }
+            }
+            if stopped || m.hwnd != owner_hwnd { continue }
+            let is_ptr = (m.message >= 0x0245u32 && m.message <= 0x0247u32) || m.message == 0x0249u32 || m.message == 0x024Au32
+            if !is_ptr || (m.wparam & 0xFFFFu64).to_u16() != pid { continue }
+            let .Some(pi) = hit_idx else { continue }
+            let e = st.ptr_msg_frames[pi]
+            if !e.5 { continue }
+            let fh = e.4
+            let f_down = st.ptr_down_frame.lookup("$fh:$pid_u32") ?? 0u32
+            let f_num = st.ptr_frame_ids.lookup("$fh:$pid_u32") ?? 0u32
+            if started && ((m.message == 0x0246u32 && f_num != down_id)
+                || (m.message == 0x0245u32 && ((m.wparam >> 16u32) & 0x4u64) == 0u64))
+            {
+                stopped = true
+                continue
+            }
+            if f_down != down_id { continue }
+            if (m.message == 0x0246u32 || m.message == 0x0249u32) && f_num == down_id {
+                started = true
+            }
+            if started && m.message == 0x0247u32 {
+                stopped = true
+            }
+            if started {
+                out.push(m)
+                pmf_drop[pi] = true
+            }
+        }
+        if !out.is_empty() {
+            let kept: Vec<(u32, u64, u32, u64, u64, bool)> = []
+            for pi in 0u64..st.ptr_msg_frames.len() {
+                if !pmf_drop[pi] { kept.push(st.ptr_msg_frames[pi]) }
+            }
+            st.ptr_msg_frames = move kept
+        }
+        move out
+    } ?? []
+    if !drops.is_empty() {
+        let _ = t4s_with_uga(ctx.h) { mut u =>
+            win32_user_gdi_advapi.t4_drop_queued_msgs(mut u.user32, owner_tid.to_u64(), drops.view_of())
+        }
+    }
+}
+
+priv fn t4s_w26f_delegate_commit_capture(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let owner_tid = t4s_lo32_u(req.a0)
+    let pid = (req.a1 & 0xFFFFu64).to_u16()
+    let down_id = t4s_lo32_u(req.a2)
+    let k = "$pid:$down_id"
+    let (res, down_fh, owner_hwnd) = t4s_with_state<(u32, u64, u64)>(ctx) { mut st =>
+        let .Some(rec) = st.cap_records.remove(k.clone()) else { return (0u32, 0u64, 0u64) }
+        if rec.captured || rec.owner_tid != owner_tid {
+            st.cap_records.insert(k.clone(), rec)
+            return (0u32, 0u64, 0u64)
+        }
+        let ohw = rec.hwnd
+        rec.captured = true
+        if rec.retrieved_fh != 0u64 {
+            st.cap_records.insert(k.clone(), rec)
+            st.cap_pending.push((owner_tid, pid, down_id))
+            (1u32, 0u64, ohw)
+        } else {
+            let dfh = rec.down_fh
+            (2u32, dfh, ohw)
+        }
+    } ?? (0u32, 0u64, 0u64)
+    if res == 1u32 {
+        t4s_w26f_discard_captured_queue(ctx, owner_tid, owner_hwnd, pid, down_id, true)
+        t4s_w26f_sync_cap_pending(ctx, [owner_tid])
+        t4_wake_notify_all(ctx.h, T4S_WAKE_QUEUE_TAG | owner_tid.to_u64())
+        notify_uga_msg_wake(ctx.h)
+    } else if res == 2u32 {
+        t4s_w26f_discard_captured_queue(ctx, owner_tid, owner_hwnd, pid, down_id, false)
+        if down_fh != 0u64 {
+            let _ = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_U32_SLOT41_PTR_OP_VA, [1u64, down_fh, pid.to_u64(), 0x0020_0000u64])
+        }
+    }
+    t4_ok(mut rep, if res != 0u32 { 1u64 } else { 0u64 })
+}
+
+priv fn t4s_w26f_delegate_holds_frame(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if !(t4s_w26f_shared_get(ctx, T4S_SHK_W26_DELEGATE_ACTIVE, 0u64) is .Some(v) && v != 0u64) {
+        return t4_ok(mut rep, 0u64)
+    }
+    let tid = t4s_lo32_u(req.a0).to_u64()
+    let hwnd = req.a1
+    let fh = req.a2
+    if tid == 0u64 || hwnd == 0u64 || fh == 0u64 { return t4_ok(mut rep, 0u64) }
+    let r = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_WIN32U_D_DEL_HOLDS_VA, [tid, hwnd, hwnd, fh]) ?? 0u64
+    t4_ok(mut rep, if r != 0u64 { 1u64 } else { 0u64 })
+}
+
+priv fn t4s_w26f_delegate_peek_capture(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let pid = (req.a0 & 0xFFFFu64).to_u16()
+    let down_id = t4s_lo32_u(req.a1)
+    let has_caller = req.a2 != 0u64
+    let caller_tid = t4s_lo32_u(req.a3)
+    let k = "$pid:$down_id"
+    let hit = t4s_with_state<Option<T4sCapRec>>(ctx) { mut st =>
+        st.cap_records.lookup(k.clone())
+    } ?? .None
+    match hit {
+        .Some(r) => {
+            if r.captured || (has_caller && caller_tid == r.owner_tid) {
+                t4_ok(mut rep, 0u64)
+            } else {
+                t4s_ok4(mut rep, 1u64, r.hwnd, r.hwnd, r.owner_tid.to_u64())
+            }
+        }
+        .None => t4_ok(mut rep, 0u64)
+    }
+}
+
+priv fn t4s_w26f_on_pointer_device_removed(
+    ctx: WaveHostCtx,
+    device: u64,
+) needs { RunnerHostServices } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let affected = t4s_with_state<Vec<u32>>(ctx) { mut st =>
+        let rm: Vec<str> = []
+        let tids: Vec<u32> = []
+        for k in st.cap_records.keys_view() {
+            if st.cap_records.lookup(k.clone()) is .Some(r) && r.device == device {
+                rm.push(k.clone())
+                tids.push(r.owner_tid)
+            }
+        }
+        for i in 0u64..rm.len() { let _ = st.cap_records.remove(rm[i]) }
+        if !rm.is_empty() {
+            let kept: Vec<(u32, u16, u32)> = []
+            for i in 0u64..st.cap_pending.len() {
+                let e = st.cap_pending[i]
+                if st.cap_records.contains("${e.1}:${e.2}") { kept.push(e) }
+            }
+            st.cap_pending = move kept
+        }
+        move tids
+    } ?? []
+    if !affected.is_empty() { t4s_w26f_sync_cap_pending(ctx, affected.view_of()) }
+    if t4s_w26f_shared_get(ctx, T4S_SHK_W26_EDGY_ACTIVE, 0u64) is .Some(v) && v != 0u64 {
+        let _ = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_WIN32U_CORE_EDGY_LIFE_VA, [1u64, device, 0u64, 0u64])
+    }
+    if t4s_w26f_shared_get(ctx, T4S_SHK_W26_PALM_ACTIVE, 0u64) is .Some(v) && v != 0u64 {
+        let _ = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_WIN32U_E_PALM_LIFE_VA, [2u64, device, 0u64, 0u64])
+    }
+}
+
+priv fn t4s_w26f_pointer_pipeline_op(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let fl = req.flags
+    if fl == 1u16 {
+        let hwnd = req.a0
+        let tid = t4s_lo32_u(req.a1)
+        let fh = req.a2
+        let src_pk = req.a3
+        let .Some(in_raw) = t4_read_in(req, 4096u64) else { return t4_ok(mut rep, 0u64) }
+        let iv = in_raw.view_of()
+        if iv.len() < 8u64 { return t4_ok(mut rep, 0u64) }
+        if t4s_w26f_shared_get(ctx, T4S_SHK_W26_DELEGATE_ACTIVE, 0u64) is .Some(v) && v != 0u64 {
+            if acquire_burst_page(ctx.h) is .Some(pg) {
+                t4s_w26f_copy_to_guest(pg.0, iv)
+                let ic = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_WIN32U_D_DEL_INTERCEPT_VA, [tid.to_u64(), pg.0, fh, src_pk]) ?? 0u64
+                release_burst_page(ctx.h, pg)
+                if ic != 0u64 {
+                    return t4_ok(mut rep, 2u64)
+                }
+            }
+        }
+        let cnt = (wave_rd_u32_le(iv, 0u64) ?? 0u32).to_u64()
+        let posted = false
+        let rec_msgs: Vec<(u64, u32, u64)> = []
+        let _ = t4s_with_uga(ctx.h) { mut u =>
+            for i in 0u64..cnt {
+                let off = 8u64 + i * 48u64
+                if off + 48u64 > iv.len() { break }
+                let m = t4s_w26f_rd_msg(iv, off)
+                let th = if m.hwnd != 0u64 { m.hwnd } else { hwnd }
+                let ok = win32_user_gdi_advapi.post_message_with_time_for_tid(
+                    mut u.user32, tid.to_u64(), th, m.message, m.wparam, m.lparam, m.time, m.pt_x, m.pt_y,
+                )
+                if ok != 0i32 {
+                    posted = true
+                    rec_msgs.push((th, m.message, m.wparam))
+                }
+            }
+        }
+        if posted {
+            let _ = t4s_with_state(ctx) { mut st =>
+                for i in 0u64..rec_msgs.len() {
+                    let (th, mm, wp) = rec_msgs[i]
+                    t4s_w26f_record_ptr_msg_frame(mut st, tid, th, mm, wp, fh, false)
+                }
+            }
+            notify_uga_msg_wake(ctx.h)
+            return t4_ok(mut rep, 1u64)
+        }
+        return t4_ok(mut rep, 0u64)
+    }
+    if fl == 2u16 {
+        let .Some(in_raw) = t4_read_in(req, 4096u64) else { return t4_ok(mut rep, 0u64) }
+        let iv = in_raw.view_of()
+        if iv.len() < 32u64 { return t4_ok(mut rep, 0u64) }
+        let device = wave_rd_u64_le(iv, 0u64) ?? 0u64
+        let hwnd = wave_rd_u64_le(iv, 8u64) ?? 0u64
+        let tid = wave_rd_u32_le(iv, 16u64) ?? 0u32
+        let cnt = (wave_rd_u32_le(iv, 20u64) ?? 0u32).to_u64()
+        let fh = wave_rd_u64_le(iv, 24u64) ?? 0u64
+        let pkind = t4s_lo32_u(req.a0)
+        let sdev: u32 = if pkind == 3u32 { 8u32 } else if pkind == 5u32 { 16u32 } else { 4u32 }
+        let _ = t4s_with_state(ctx) { mut st =>
+            for i in 0u64..cnt {
+                let off = 32u64 + i * 16u64
+                if off + 16u64 > iv.len() { break }
+                let pid = wave_rd_u32_le(iv, off) ?? 0u32
+                let cflags = wave_rd_u32_le(iv, off + 4u64) ?? 0u32
+                let down_id = wave_rd_u32_le(iv, off + 8u64) ?? 0u32
+                let frame_num = wave_rd_u32_le(iv, off + 12u64) ?? 0u32
+                if down_id == 0u32 || (pid & 0xFFFFu32) == 0u32 { continue }
+                st.ptr_down_frame.insert("$fh:$pid", down_id)
+                st.ptr_frame_ids.insert("$fh:$pid", frame_num)
+                let pid16 = (pid & 0xFFFFu32).to_u16()
+                let k = "$pid16:$down_id"
+                if (cflags & 0x0004_8000u32) != 0u32 {
+                    if st.cap_records.remove(k.clone()) is .Some(rec) {
+                        let r = rec
+                        r.ended = true
+                        st.cap_records.insert(k.clone(), r)
+                    }
+                } else if (cflags & 0x0001_0000u32) != 0u32 {
+                    if st.cap_records.len() >= 16_384u64 {
+                        let rm: Vec<str> = []
+                        for rk in st.cap_records.keys_view() {
+                            if st.cap_records.lookup(rk.clone()) is .Some(r) && r.ended {
+                                rm.push(rk.clone())
+                            }
+                        }
+                        for ri in 0u64..rm.len() {
+                            let has_p = false
+                            for pi in 0u64..st.cap_pending.len() {
+                                if "${st.cap_pending[pi].1}:${st.cap_pending[pi].2}" == rm[ri] { has_p = true; break }
+                            }
+                            if !has_p { let _ = st.cap_records.remove(rm[ri]) }
+                        }
+                    }
+                    if !st.cap_records.contains(k.clone()) && st.cap_records.len() < 16_384u64 {
+                        st.cap_records.insert(k.clone(), T4sCapRec {
+                            device, hwnd, owner_tid: tid, source_dev: sdev, down_fh: fh, retrieved_fh: 0u64, ended: false, captured: false,
+                        })
+                    }
+                }
+            }
+        }
+        return t4_ok(mut rep, 1u64)
+    }
+    if fl == 3u16 {
+        let tid = t4s_lo32_u(req.a0)
+        let fh = req.a1
+        let .Some(in_raw) = t4_read_in(req, 64u64) else { return t4_ok(mut rep, 0u64) }
+        let iv = in_raw.view_of()
+        if iv.len() < 48u64 { return t4_ok(mut rep, 0u64) }
+        let m = t4s_w26f_rd_msg(iv, 0u64)
+        let ok = t4s_with_uga<i32>(ctx.h) { mut u =>
+            win32_user_gdi_advapi.post_message_with_time_for_tid(
+                mut u.user32, tid.to_u64(), m.hwnd, m.message, m.wparam, m.lparam, m.time, m.pt_x, m.pt_y,
+            )
+        } ?? 0i32
+        if ok != 0i32 {
+            let _ = t4s_with_state(ctx) { mut st =>
+                t4s_w26f_record_ptr_msg_frame(mut st, tid, m.hwnd, m.message, m.wparam, fh, true)
+            }
+            notify_uga_msg_wake(ctx.h)
+            return t4_ok(mut rep, 1u64)
+        }
+        return t4_ok(mut rep, 0u64)
+    }
+    if fl == 4u16 {
+        let .Some(in_raw) = t4_read_in(req, 2048u64) else { return t4_ok(mut rep, 0u64) }
+        let .Some(pg) = acquire_burst_page(ctx.h) else { return t4_ok(mut rep, 0u64) }
+        defer release_burst_page(ctx.h, pg)
+        let out_va = pg.0 + 2048u64
+        t4s_w26f_copy_to_guest(pg.0, in_raw.view_of())
+        let r = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_WIN32U_E_PALM_EVAL_VA, [pg.0, out_va, 2048u64]) ?? 0u64
+        if r == 0u64 { return t4_ok(mut rep, 0u64) }
+        let ns = port_guest_mem.GuestMemSys.rd_u32(out_va + 8u64).to_u64()
+        let nd = port_guest_mem.GuestMemSys.rd_u32(out_va + 12u64).to_u64()
+        let nr = port_guest_mem.GuestMemSys.rd_u32(out_va + 16u64).to_u64()
+        let total = std.num.min(24u64 + ns * 4u64 + nd * 8u64 + nr * 8u64, 2048u64)
+        let out: Vec<u8> = Vec.with_capacity(total)
+        for i in 0u64..total {
+            out.push((try port_guest_mem.rd_u8(out_va + i)).ok() ?? 0u8)
+        }
+        return t4s_ok_bytes(req, mut rep, 1u64, out.view_of())
+    }
+    if fl == 5u16 {
+        let .Some(in_raw) = t4_read_in(req, 3072u64) else { return t4_ok(mut rep, 0u64) }
+        let .Some(pg) = acquire_burst_page(ctx.h) else { return t4_ok(mut rep, 0u64) }
+        defer release_burst_page(ctx.h, pg)
+        let out_va = pg.0 + 3072u64
+        t4s_w26f_copy_to_guest(pg.0, in_raw.view_of())
+        let r = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_WIN32U_CORE_EDGY_EVAL_VA, [pg.0, out_va]) ?? 0u64
+        if r == 0u64 { return t4_ok(mut rep, 0u64) }
+        let efl = port_guest_mem.GuestMemSys.rd_u32(out_va).to_u64()
+        let rt_pid = port_guest_mem.GuestMemSys.rd_u32(out_va + 4u64).to_u64()
+        let rt_hwnd = port_guest_mem.GuestMemSys.rd_u64(out_va + 8u64)
+        let epoch = port_guest_mem.GuestMemSys.rd_u64(out_va + 16u64)
+        return t4s_ok4(mut rep, efl | (rt_pid << 32u32), rt_hwnd, epoch, 1u64)
+    }
+    if fl == 6u16 {
+        let tok = req.a0
+        let dl_ms = req.a1
+        let tid = req.a2
+        let .Some(in_raw) = t4_read_in(req, 4096u64) else { return t4_ok(mut rep, 0u64) }
+        let iv = in_raw.view_of()
+        if iv.len() < 8u64 { return t4_ok(mut rep, 0u64) }
+        let cnt = (wave_rd_u32_le(iv, 0u64) ?? 0u32).to_u64()
+        let _ = t4s_with_uga(ctx.h) { mut u =>
+            for i in 0u64..cnt {
+                let off = 8u64 + i * 48u64
+                if off + 48u64 > iv.len() { break }
+                let m = t4s_w26f_rd_msg(iv, off)
+                win32_user_gdi_advapi.t4_delayed_push(mut u.user32, tok, dl_ms, tid, m)
+            }
+        }
+        return t4_ok(mut rep, 1u64)
+    }
+    if fl == 7u16 {
+        let tok = req.a0
+        let not_promoted = t4s_with_uga<bool>(ctx.h) { mut u =>
+            win32_user_gdi_advapi.t4_delayed_cancel(mut u.user32, tok)
+        } ?? true
+        return t4_ok(mut rep, if not_promoted { 1u64 } else { 0u64 })
+    }
+    if fl == 8u16 {
+        let pid16 = (req.a0 & 0xFFFFu64).to_u16()
+        let down_id = t4s_lo32_u(req.a1)
+        let hwnd = req.a2
+        let otid = t4s_lo32_u(req.a3)
+        let k = "$pid16:$down_id"
+        let _ = t4s_with_state(ctx) { mut st =>
+            if st.cap_records.remove(k.clone()) is .Some(rec) {
+                let r = rec
+                if !r.captured && (r.hwnd != hwnd || r.owner_tid != otid) {
+                    r.hwnd = hwnd
+                    r.owner_tid = otid
+                    r.retrieved_fh = 0u64
+                }
+                st.cap_records.insert(k.clone(), r)
+            }
+        }
+        return t4_ok(mut rep, 1u64)
+    }
+    t4_ok(mut rep, 0u64)
+}

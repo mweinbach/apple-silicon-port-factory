@@ -386,6 +386,67 @@ pub fn dispatch_getmessage_unlocked(
     let _ = dispatch_hook_unlocked(WH_GETMESSAGE, current_tid(), HC_ACTION, wp, msg_va.cast_signed())
 }
 
+pub fn dispatch_mouse_ll_unlocked(
+    wparam: u64,
+    mll_va: u64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if mll_va == 0u64 { return 0i64 }
+    dispatch_hook_unlocked(WH_MOUSE_LL, 0u32, HC_ACTION, wparam, mll_va.cast_signed())
+}
+
+/// Dispatch `NotifyWinEvent` without holding `User32BStateLease` across guest
+/// callbacks (so re-entrant `NotifyWinEvent` and `UnhookWinEvent` succeed).
+pub fn dispatch_win_event_unlocked(
+    event: u32,
+    hwnd: u64,
+    id_object: i32,
+    id_child: i32,
+) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if !can_invoke_hooks() { return }
+    let cur_pid = User32BHost.current_pid()
+    let cur_tid = current_tid()
+    let .Some(s) = User32BStateLease.take() else { return }
+    let matched: Vec<HookChainItem> = []
+    if !s.winevent_hooks.is_empty() {
+        for e in s.winevent_hooks.view_of() {
+            if event >= e.event_min
+                && event <= e.event_max
+                && (e.pid == 0u32 || e.pid == cur_pid)
+                && (e.tid == 0u32 || e.tid == cur_tid)
+            {
+                matched.push(HookChainItem { handle: e.handle, lpfn: e.proc_va })
+            }
+        }
+    }
+    User32BStateLease.put(move s)
+    if matched.is_empty() { return }
+    let time = tick_ms()
+    for item in matched {
+        let still = if User32BStateLease.take() is .Some(sc) {
+            let ok = for e in sc.winevent_hooks.view_of() {
+                if e.handle == item.handle && e.proc_va == item.lpfn { break true }
+            } else { false }
+            User32BStateLease.put(move sc)
+            ok
+        } else { false }
+        if !still { continue }
+        if User32BHost.has_guest_dispatcher() && !User32BHost.is_validated_guest_code(item.lpfn) {
+            continue
+        }
+        let _ = User32BHost.call_guest8(
+            item.lpfn,
+            item.handle,
+            event.to_u64(),
+            hwnd,
+            id_object.to_i64().cast_unsigned(),
+            id_child.to_i64().cast_unsigned(),
+            cur_tid.to_u64(),
+            time.to_u64(),
+            0u64,
+        )
+    }
+}
+
 priv fn call_next_hook_ex_unlocked(
     code: i32,
     wparam: u64,
@@ -526,6 +587,10 @@ pub fn try_dispatch_unlocked(
         }
         if id == 169u64 {
             return msgbox_show_timeout_u(move msgbox_read_ex_u(a.rcx, 0u64, a.rdx, a.r8, a.u32(3u64), a.u16(4u64), 0u64, 0u64, false, false), a.u32(5u64))
+        }
+        if id == 172u64 {
+            dispatch_win_event_unlocked(a.u32(0u64), a.rdx, a.i32(2u64), a.i32(3u64))
+            return .Handled(0u64)
         }
         if id == 241u64 {
             if a.i32(4u64) != 0i32 { return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER))) }

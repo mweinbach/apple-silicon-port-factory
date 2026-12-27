@@ -1,0 +1,679 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 26 Slice 14 cross-shard bridge helpers for `win32_shard_win32u`:
+/// - `con294` console owner mirror (`0x260E_000B`, `0x260E_000D`).
+/// - `edgy376` active flag & slots `12..=13` (`0x260E_0008`).
+/// - `palm294` active flag & slots `7..=8` (`0x260E_0007`).
+/// - `delegate316` active/queued flags & slots `1..=5` (`0x260E_0009`, `0x260E_000C`).
+namespace win32_shard_win32u
+
+priv const WB26B_SHK_PALM_ACTIVE: u64 = 0x260E_0007u64
+priv const WB26B_SHK_EDGY_ACTIVE: u64 = 0x260E_0008u64
+priv const WB26B_SHK_DELEGATE_ACTIVE: u64 = 0x260E_0009u64
+priv const WB26B_SHK_CON_OWNER_ACTIVE: u64 = 0x260E_000Bu64
+priv const WB26B_SHK_DELEGATE_QUEUED: u64 = 0x260E_000Cu64
+priv const WB26B_SHK_CON_OWNER_MAP: u64 = 0x260E_000Du64
+priv const WB26B_SHK_DXVA2_HPM_PARENT: u64 = 0x260E_000Eu64
+priv const WB26B_SHK_DXVA2_SAVED_BRIGHT: u64 = 0x260E_000Fu64
+priv const WB26B_SHK_QUEUE_ATTACHED: u64 = 0x260E_0010u64
+priv const WB26B_SHK_DXVA2_CUR_BRIGHT: u64 = 0x260E_0011u64
+priv const WB26B_SHK_PTP_ACTIVE: u64 = 0x260E_0012u64
+priv const WB26B_SHK_TP_CAPABLE: u64 = 0x260E_0013u64
+priv const WB26B_SHK_HW_MON_DPI: u64 = 0x260E_0014u64
+
+priv fn wb26b_sh_set(kind: u64, key: u64, val: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    req.a3 = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn wb26b_sh_rem(kind: u64, key: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn wb26b_sh_get(kind: u64, key: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let out: [u8; 8] = [0u8; 8]
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out)
+    win32_rt_base.tls_set_last_error(saved)
+    if rc == port_wave_abi.WAVE_HOST_OK || rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
+
+priv fn wb26b_sync_flag(kind: u64, active: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if active {
+        wb26b_sh_set(kind, 0u64, 1u64)
+    } else {
+        wb26b_sh_rem(kind, 0u64)
+    }
+}
+
+priv fn wb26b_queue_attached_ro(tid: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !(wb26b_sh_get(WB26B_SHK_QUEUE_ATTACHED, 0u64) is .Some(v) && v != 0u64) {
+        return false
+    }
+    let eff = if tid == 0u32 { wb_tid(0u32) } else { tid }
+    if eff == 0u32 { return false }
+    wb26b_sh_get(WB26B_SHK_QUEUE_ATTACHED, eff.to_u64()) is .Some(av) && av != 0u64
+}
+
+priv fn wb26b_hw_mon_dpi(hmon: u64, fallback: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hmon == 0u64 { return fallback }
+    if !(wb26b_sh_get(WB26B_SHK_HW_MON_DPI, 0u64) is .Some(v) && v != 0u64) {
+        return fallback
+    }
+    match wb26b_sh_get(WB26B_SHK_HW_MON_DPI, hmon) {
+        .Some(d) if d > 0u64 => wb_u32(d)
+        _ => fallback
+    }
+}
+
+priv fn wb26b_sink_b_transform(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    rid: u64,
+) -> [f32; 16] needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let ident: [f32; 16] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+    let sid = rid & (0xFFFF_FFFF_FFFF_FFFFu64 ^ WB6_SINK_B_BIT)
+    if sid == 0u64 { return ident }
+    let saved = win32_rt_base.tls_get_last_error()
+    let out = provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let mat = if !value.is_empty() {
+                        win32_win32u_b.sink_screen_transform_array(value[0u64], sid)
+                    } else {
+                        ident
+                    }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    mat
+                }
+                .Invalid | .Reentrant | .Contended => ident
+            }
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    out
+}
+
+priv fn wb26b_dxva2_save(hmon: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hmon == 0u64 {
+        win32_rt_base.tls_set_last_error(6u32)
+        return 0i32
+    }
+    if wb26b_sh_get(WB26B_SHK_DXVA2_HPM_PARENT, hmon) is .Some(parent) && parent != 0u64 {
+        let cur = wb26b_sh_get(WB26B_SHK_DXVA2_CUR_BRIGHT, hmon) ?? 75u64
+        wb26b_sh_set(WB26B_SHK_DXVA2_SAVED_BRIGHT, parent, cur)
+        return 1i32
+    }
+    win32_rt_base.tls_set_last_error(6u32)
+    0i32
+}
+
+priv fn wb26b_dxva2_forget(hmon: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hmon == 0u64 { return }
+    wb26b_sh_rem(WB26B_SHK_DXVA2_HPM_PARENT, hmon)
+    wb26b_sh_rem(WB26B_SHK_DXVA2_CUR_BRIGHT, hmon)
+}
+
+priv fn wb26b_sync_con_owners(st: win32_win32u_core.Win32uCoreState) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let snap = win32_win32u_core.console_window_owners_snapshot(st)
+    for i in 0u64..snap.len() {
+        let (hwnd, pid, tid) = snap[i]
+        wb26b_sh_set(WB26B_SHK_CON_OWNER_MAP, hwnd, (pid.to_u64() << 32u32) | tid.to_u64())
+    }
+    if snap.is_empty() {
+        wb26b_sh_rem(WB26B_SHK_CON_OWNER_ACTIVE, 0u64)
+    } else {
+        wb26b_sh_set(WB26B_SHK_CON_OWNER_ACTIVE, 0u64, snap.len())
+    }
+}
+
+priv fn wb26b_sync_edgy_active(st: win32_win32u_core.Win32uCoreState) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb26b_sync_flag(WB26B_SHK_EDGY_ACTIVE, win32_win32u_core.edgy_is_enabled(st))
+}
+
+priv fn wb26b_sync_palm_active(st: win32_win32u_e.Win32uEState) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb26b_sync_flag(WB26B_SHK_PALM_ACTIVE, win32_win32u_e.palm_is_active(st))
+}
+
+priv fn wb26b_is_delegate_export_va(va: u64) -> bool {
+    let base = win32_win32u_d.DISPATCH_BASE
+    let stride = win32_win32u_d.DISPATCH_STRIDE
+    if va < base || ((va - base) % stride) != 0u64 { return false }
+    let id = (va - base) / stride
+    id == 74u64 || id == 75u64 || id == 85u64 || id == 99u64 || id == 100u64 || id == 101u64 || id == 104u64
+}
+
+priv fn wb26b_collect_delegate_tids(st: win32_win32u_d.Win32uDState) -> Vec<u32> {
+    let pairs = win32_win32u_d.delegate_queued_tids(st)
+    let out: Vec<u32> = Vec.with_capacity(pairs.len())
+    for i in 0u64..pairs.len() { out.push(pairs[i].0) }
+    move out
+}
+
+priv fn wb26b_thread_alive(tid: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u32 { return false }
+    if tid == wb_tid(0u32) { return true }
+    let h = wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 0u64, [0x0040u64, 0u64, tid.to_u64()]) ?? 0u64
+    if h == 0u64 { return false }
+    let va = wb_alloc(8u64)
+    if va == 0u64 {
+        let _ = wb_close_handle(h)
+        return true
+    }
+    port_guest_mem.GuestMemSys.wr_u32(va, 259u32)
+    let ok = (wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 5u64, [h, va]) ?? 0u64) != 0u64
+    let code = port_guest_mem.GuestMemSys.rd_u32(va)
+    wb_free(va, 8u64)
+    let _ = wb_close_handle(h)
+    if ok { code == 259u32 } else { true }
+}
+
+priv fn wb26b_prune_dead_delegate_threads(mut st: win32_win32u_d.Win32uDState) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if st.delegate_reg_windows.is_empty() && st.delegate_sh_sources.is_empty() { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let seen: Set<u32> = Set.new()
+    let wkeys = st.delegate_reg_windows.keys_view()
+    for i in 0u64..wkeys.len() {
+        if st.delegate_reg_windows.lookup(wkeys[i]) is .Some(e) {
+            let _ = seen.insert(e.owner_tid)
+            let _ = seen.insert(e.receiver_tid)
+        }
+    }
+    let skeys = st.delegate_sh_sources.keys_view()
+    for i in 0u64..skeys.len() {
+        let _ = seen.insert(skeys[i])
+        if st.delegate_sh_sources.lookup(skeys[i]) is .Some(rt) { let _ = seen.insert(rt) }
+    }
+    let tids = seen.items_view()
+    for i in 0u64..tids.len() {
+        let t = tids[i]
+        if t != 0u32 && !wb26b_thread_alive(t) {
+            win32_win32u_d.delegate_on_thread_exit(mut st, t)
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn wb26b_sync_delegate_state(st: win32_win32u_d.Win32uDState, extra_tids: [u32]) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    wb26b_sync_flag(WB26B_SHK_DELEGATE_ACTIVE, win32_win32u_d.delegate_is_active(st))
+    let pairs = win32_win32u_d.delegate_queued_tids(st)
+    for i in 0u64..pairs.len() {
+        wb26b_sh_set(WB26B_SHK_DELEGATE_QUEUED, pairs[i].0.to_u64(), pairs[i].1)
+    }
+    for i in 0u64..extra_tids.len() {
+        let tid = extra_tids[i]
+        if tid != 0u32 && win32_win32u_d.delegate_queued_count(st, tid) == 0u64 {
+            wb26b_sh_rem(WB26B_SHK_DELEGATE_QUEUED, tid.to_u64())
+        }
+    }
+    if st.delegate_queued_total > 0u64 {
+        wb26b_sh_set(WB26B_SHK_DELEGATE_QUEUED, 0u64, st.delegate_queued_total)
+    } else {
+        wb26b_sh_rem(WB26B_SHK_DELEGATE_QUEUED, 0u64)
+    }
+}
+
+priv fn wb26b_post_delegated_pointer(tid: u32, msg: win32_win32u_d.Msg, fid: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_u64_le(msg.hwnd)
+    b.push_u32_le(msg.message)
+    b.push_u32_le(0u32)
+    b.push_u64_le(msg.wparam)
+    b.push_u64_le(wb_i64_u64(msg.lparam))
+    b.push_u32_le(msg.time)
+    b.push_u32_le(msg.pt.x.cast_unsigned())
+    b.push_u32_le(msg.pt.y.cast_unsigned())
+    b.push_u32_le(0u32)
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wb3d_comp_call(0xF7u64, 3u16, [tid.to_u64(), fid], raw.view_of(), mut rep)
+}
+
+// ---------------------------------------------------------------------------
+// `edgy376` internal slots 12 & 13 on `win32-win32u-core`
+// ---------------------------------------------------------------------------
+
+priv fn wb26b_edgy_slot(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    slot: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<UnlockedDispatchOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_win32u_core.Win32uCoreStateLease,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    let .Some(st) = win32_win32u_core.Win32uCoreStateLease.take() else {
+        win32_rt_base.tls_set_last_error(saved)
+        return .Some(.StateUnavailable)
+    }
+    let rv: u64 = if slot == 12u64 {
+        let in_va = req.rcx
+        let out_va = req.rdx
+        if in_va != 0u64 && out_va != 0u64 {
+            let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(in_va).to_u64(), 64u64)
+            let dev_w = port_guest_mem.GuestMemSys.rd_u32(in_va + 4u64).cast_signed()
+            let dev_h = port_guest_mem.GuestMemSys.rd_u32(in_va + 8u64).cast_signed()
+            let buf_len = port_guest_mem.GuestMemSys.rd_u64(in_va + 16u64)
+            let buf_epoch = port_guest_mem.GuestMemSys.rd_u64(in_va + 24u64)
+            let cs: Vec<win32_win32u_core.EdgyContact> = Vec.with_capacity(cnt)
+            for i in 0u64..cnt {
+                let p = in_va + 32u64 + i * 40u64
+                cs.push(win32_win32u_core.EdgyContact {
+                    kind: port_guest_mem.GuestMemSys.rd_u32(p)
+                    pointer_id: port_guest_mem.GuestMemSys.rd_u32(p + 4u64)
+                    flags: port_guest_mem.GuestMemSys.rd_u32(p + 8u64)
+                    time: port_guest_mem.GuestMemSys.rd_u32(p + 12u64)
+                    source: port_guest_mem.GuestMemSys.rd_u64(p + 16u64)
+                    metric: win32_win32u_core.Point {
+                        x: port_guest_mem.GuestMemSys.rd_u32(p + 24u64).cast_signed()
+                        y: port_guest_mem.GuestMemSys.rd_u32(p + 28u64).cast_signed()
+                    }
+                    raw_metric: win32_win32u_core.Point {
+                        x: port_guest_mem.GuestMemSys.rd_u32(p + 32u64).cast_signed()
+                        y: port_guest_mem.GuestMemSys.rd_u32(p + 36u64).cast_signed()
+                    }
+                })
+            }
+            let cur_ep = win32_win32u_core.edgy_buffer_epoch(st)
+            let eff_buf = if buf_len > 0u64 && buf_epoch == cur_ep { buf_len } else { 0u64 }
+            let drect = win32_win32u_core.Rect.new(0i32, 0i32, dev_w, dev_h)
+            let dec = provide { WaveWin32uCoreHost(sh.share()) } {
+                win32_win32u_core.edgy_process_frame(mut st, cs.view_of(), drect, eff_buf)
+            }
+            let flags: u32 = 0u32
+            let rt_pid: u32 = 0u32
+            let rt_hwnd: u64 = 0u64
+            let out_ep = cur_ep
+            match dec {
+                .Buffer => {
+                    flags = 1u32
+                    out_ep = win32_win32u_core.edgy_buffer_epoch(st)
+                }
+                .Deliver { flush_buffered, retarget, inertia_post } => {
+                    if flush_buffered { flags |= 2u32 }
+                    if retarget is .Some(rt) {
+                        flags |= 4u32
+                        rt_hwnd = rt.hwnd
+                        rt_pid = rt.primary_pointer_id
+                    }
+                    if inertia_post is .Some(ip) {
+                        provide { WaveWin32uCoreHost(sh.share()) } {
+                            win32_win32u_core.edgy_post_inertia(st, ip)
+                        }
+                    }
+                }
+            }
+            port_guest_mem.GuestMemSys.wr_u32(out_va, flags)
+            port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, rt_pid)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, rt_hwnd)
+            port_guest_mem.GuestMemSys.wr_u64(out_va + 16u64, out_ep)
+            1u64
+        } else {
+            0u64
+        }
+    } else {
+        let op = req.rcx
+        match op {
+            0u64 => { win32_win32u_core.edgy_on_display_changed(mut st); 1u64 }
+            1u64 => if win32_win32u_core.edgy_on_device_removed(mut st, req.rdx) { 1u64 } else { 0u64 }
+            2u64 => {
+                let cnt = std.num.min(req.r9, 128u64)
+                let ids: Vec<u32> = Vec.with_capacity(cnt)
+                if req.r8 != 0u64 {
+                    for i in 0u64..cnt { ids.push(port_guest_mem.GuestMemSys.rd_u32(req.r8 + i * 4u64)) }
+                }
+                match win32_win32u_core.edgy_on_window_destroyed(mut st, req.rdx, ids.view_of()) {
+                    .None => 0u64
+                    .DiscardBuffered => 1u64
+                    .FlushBuffered => 2u64
+                }
+            }
+            3u64 => { win32_win32u_core.edgy_on_thread_exit(mut st, wb_u32(req.rdx)); 1u64 }
+            _ => 0u64
+        }
+    }
+    let active = win32_win32u_core.edgy_is_enabled(st)
+    win32_win32u_core.Win32uCoreStateLease.put(move st)
+    wb26b_sync_flag(WB26B_SHK_EDGY_ACTIVE, active)
+    win32_rt_base.tls_set_last_error(saved)
+    .Some(.Replied(port_wave_abi.WaveCallReply.continue_rax(rv)))
+}
+
+// ---------------------------------------------------------------------------
+// `palm294` internal slots 7 & 8 on `win32-win32u-e`
+// ---------------------------------------------------------------------------
+
+priv fn wb26b_write_palm_work(out_va: u64, disp: [u64], drop: [u64]) needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return }
+    let nd = std.num.min(disp.len(), 120u64)
+    let nr = std.num.min(drop.len(), 120u64)
+    port_guest_mem.GuestMemSys.wr_u32(out_va, nd.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, nr.to_u32())
+    let p = out_va + 8u64
+    for i in 0u64..nd { port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, disp[i]) }
+    p += nd * 8u64
+    for i in 0u64..nr { port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, drop[i]) }
+}
+
+priv fn wb26b_palm_slot(
+    mut st: win32_win32u_e.Win32uEState,
+    slot: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_win32u_e.Win32uEHost,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if slot == 7u64 {
+        let in_va = req.rcx
+        let out_va = req.rdx
+        if in_va == 0u64 || out_va == 0u64 { return 0u64 }
+        let source = port_guest_mem.GuestMemSys.rd_u64(in_va)
+        let token = port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64)
+        let is_pen = port_guest_mem.GuestMemSys.rd_u32(in_va + 16u64) != 0u32
+        let nc = std.num.min(port_guest_mem.GuestMemSys.rd_u32(in_va + 20u64).to_u64(), 64u64)
+        let nt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(in_va + 24u64).to_u64(), 64u64)
+        let cs: Vec<win32_win32u_e.PalmContact> = Vec.with_capacity(nc)
+        let supp: Vec<u32> = []
+        let off = in_va + 32u64
+        for _ in 0u64..nc {
+            let pid = port_guest_mem.GuestMemSys.rd_u32(off)
+            let fl = port_guest_mem.GuestMemSys.rd_u32(off + 4u64)
+            let px = port_guest_mem.GuestMemSys.rd_u32(off + 8u64).cast_signed()
+            let py = port_guest_mem.GuestMemSys.rd_u32(off + 12u64).cast_signed()
+            off += 16u64
+            if !is_pen && win32_win32u_e.is_palm_contact_suppressed(st, source, pid) {
+                supp.push(pid)
+            }
+            cs.push(win32_win32u_e.PalmContact {
+                pointer_id: pid
+                flags: fl
+                pixel: win32_win32u_e.Point { x: px, y: py }
+            })
+        }
+        let hwnds: Vec<u64> = Vec.with_capacity(nt)
+        let tids: Vec<u32> = Vec.with_capacity(nt)
+        for _ in 0u64..nt {
+            hwnds.push(port_guest_mem.GuestMemSys.rd_u64(off))
+            tids.push(port_guest_mem.GuestMemSys.rd_u32(off + 8u64))
+            off += 16u64
+        }
+        let eval = win32_win32u_e.palm_evaluate_frame(st, is_pen, cs.view_of())
+        let plan = win32_win32u_e.palm_plan_pointer_frame(st, source, is_pen, cs.view_of(), eval)
+        let plan_u32: u32 = 0u32
+        let pending = match plan {
+            .DispatchNow => {
+                plan_u32 = 0u32
+                win32_win32u_e.palm_commit_dispatch_now(mut st, source, is_pen, cs.view_of(), eval)
+            }
+            .Buffer => {
+                plan_u32 = 1u32
+                win32_win32u_e.palm_commit_buffered(mut st, source, cs.view_of(), eval, hwnds.view_of(), tids.view_of(), token)
+            }
+            .Suppressed => {
+                plan_u32 = 2u32
+                win32_win32u_e.palm_commit_suppressed(mut st, source, cs.view_of(), eval)
+            }
+        }
+        let disp: Vec<u64> = []
+        for i in 0u64..pending.to_dispatch.len() {
+            let t = pending.to_dispatch[i]
+            if plan_u32 == 1u32 && t == token {
+                plan_u32 = 0u32
+            } else {
+                disp.push(t)
+            }
+        }
+        for i in 0u64..pending.tids_to_wake.len() {
+            let _ = wb3e_comp_u64(0xFEu64, 0u16, [pending.tids_to_wake[i].to_u64()])
+        }
+        let dl_ms = win32_win32u_e.next_palm_delay_deadline_ms(st) ?? 0u32
+        wb26b_sync_palm_active(st)
+        let ns = std.num.min(supp.len(), 64u64)
+        let nd = std.num.min(disp.len(), 96u64)
+        let nr = std.num.min(pending.to_drop.len(), 96u64)
+        port_guest_mem.GuestMemSys.wr_u32(out_va, plan_u32)
+        port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, dl_ms)
+        port_guest_mem.GuestMemSys.wr_u32(out_va + 8u64, ns.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(out_va + 12u64, nd.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(out_va + 16u64, nr.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(out_va + 20u64, 0u32)
+        let p = out_va + 24u64
+        for i in 0u64..ns { port_guest_mem.GuestMemSys.wr_u32(p + i * 4u64, supp[i]) }
+        p += ns * 4u64
+        for i in 0u64..nd { port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, disp[i]) }
+        p += nd * 8u64
+        for i in 0u64..nr { port_guest_mem.GuestMemSys.wr_u64(p + i * 8u64, pending.to_drop[i]) }
+        return 1u64
+    }
+    let op = req.rcx
+    let (work, out_va) = match op {
+        0u64 => (win32_win32u_e.flush_expired_delay_zones(mut st), req.r8)
+        1u64 => (win32_win32u_e.palm_on_display_changed(mut st), req.r8)
+        2u64 => (win32_win32u_e.palm_retire_device(mut st, req.rdx), req.r8)
+        3u64 => {
+            let drops: Vec<win32_win32u_e.DroppedPalmContacts> = []
+            if req.r8 != 0u64 {
+                let p = req.r8
+                let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(p).to_u64(), 64u64)
+                p += 4u64
+                for _ in 0u64..cnt {
+                    let dev = port_guest_mem.GuestMemSys.rd_u64(p)
+                    let is_pen = port_guest_mem.GuestMemSys.rd_u32(p + 8u64) != 0u32
+                    let is_empty = port_guest_mem.GuestMemSys.rd_u32(p + 12u64) != 0u32
+                    let ni = std.num.min(port_guest_mem.GuestMemSys.rd_u32(p + 16u64).to_u64(), 64u64)
+                    p += 20u64
+                    let ids: Vec<u32> = Vec.with_capacity(ni)
+                    for _ in 0u64..ni {
+                        ids.push(port_guest_mem.GuestMemSys.rd_u32(p))
+                        p += 4u64
+                    }
+                    drops.push(win32_win32u_e.DroppedPalmContacts {
+                        device: dev, is_pen, device_empty: is_empty, pointer_ids: move ids,
+                    })
+                }
+            }
+            (win32_win32u_e.palm_on_window_destroyed(mut st, req.rdx, drops.view_of()), req.r9)
+        }
+        4u64 => (win32_win32u_e.palm_on_thread_exit(mut st, wb_u32(req.rdx)), req.r8)
+        5u64 => {
+            win32_win32u_e.ptp_on_guest_key_activity(mut st, (req.rdx & 0xFFFFu64).to_u16())
+            (win32_win32u_e.PendingPalmWork.empty(), 0u64)
+        }
+        _ => (win32_win32u_e.PendingPalmWork.empty(), 0u64)
+    }
+    wb26b_sync_palm_active(st)
+    wb26b_write_palm_work(out_va, work.to_dispatch.view_of(), work.to_drop.view_of())
+    1u64
+}
+
+// ---------------------------------------------------------------------------
+// `delegate316` internal slots 1..=5 on `win32-win32u-d`
+// ---------------------------------------------------------------------------
+
+priv fn wb26b_wr_del_msg(va: u64, m: win32_win32u_d.Msg) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(va, m.hwnd)
+    port_guest_mem.GuestMemSys.wr_u32(va + 8u64, m.message)
+    port_guest_mem.GuestMemSys.wr_u32(va + 12u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(va + 16u64, m.wparam)
+    port_guest_mem.GuestMemSys.wr_u64(va + 24u64, wb_i64_u64(m.lparam))
+    port_guest_mem.GuestMemSys.wr_u32(va + 32u64, m.time)
+    port_guest_mem.GuestMemSys.wr_u32(va + 36u64, m.pt.x.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 40u64, m.pt.y.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 44u64, 0u32)
+}
+
+priv fn wb26b_delegate_slot(
+    mut st: win32_win32u_d.Win32uDState,
+    slot: u64,
+    req: port_wave_abi.WaveCallReq,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_win32u_d.Win32uDHost,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if slot == 1u64 {
+        let in_va = req.rdx
+        if in_va == 0u64 { return 0u64 }
+        let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(in_va).to_u64(), 64u64)
+        let evs: Vec<win32_win32u_d.Msg> = Vec.with_capacity(cnt)
+        for i in 0u64..cnt {
+            let p = in_va + 8u64 + i * 48u64
+            evs.push(win32_win32u_d.Msg {
+                hwnd: port_guest_mem.GuestMemSys.rd_u64(p)
+                message: port_guest_mem.GuestMemSys.rd_u32(p + 8u64)
+                wparam: port_guest_mem.GuestMemSys.rd_u64(p + 16u64)
+                lparam: port_guest_mem.GuestMemSys.rd_u64(p + 24u64).cast_signed()
+                time: port_guest_mem.GuestMemSys.rd_u32(p + 32u64)
+                pt: win32_win32u_d.Point {
+                    x: port_guest_mem.GuestMemSys.rd_u32(p + 36u64).cast_signed()
+                    y: port_guest_mem.GuestMemSys.rd_u32(p + 40u64).cast_signed()
+                }
+                l_private: 0u32
+            })
+        }
+        let sdev = wb_u32(req.r9)
+        let sorg = wb_u32(req.r9 >> 32u32)
+        let ok = win32_win32u_d.delegate_intercept_pointer_frame(mut st, wb_u32(req.rcx), evs.view_of(), req.r8, sdev, sorg)
+        if ok { wb26b_sync_delegate_state(st, []) }
+        return if ok { 1u64 } else { 0u64 }
+    }
+    if slot == 2u64 {
+        let gen = if req.r8 != 0u64 { req.r8 } else { req.rdx }
+        return if win32_win32u_d.delegate_holds_frame(st, wb_u32(req.rcx), req.rdx, gen, req.r9) { 1u64 } else { 0u64 }
+    }
+    if slot == 3u64 {
+        let tid = wb_u32(req.rcx)
+        let remove = ((req.rcx >> 32u32) & 1u64) != 0u64
+        let min_v = wb_u32(req.r8)
+        let max_v = wb_u32(req.r8 >> 32u32)
+        let out_va = req.r9
+        let res = win32_win32u_d.delegate_pump_begin(mut st, tid, req.rdx, min_v, max_v, remove)
+        wb26b_sync_delegate_state(st, [tid])
+        if out_va == 0u64 { return 0u64 }
+        return match res {
+            .None => { port_guest_mem.GuestMemSys.wr_u32(out_va, 0u32); 0u64 }
+            .Handled => { port_guest_mem.GuestMemSys.wr_u32(out_va, 1u32); 1u64 }
+            .Deliver { msg, frame_id, source_device, source_origin } => {
+                port_guest_mem.GuestMemSys.wr_u32(out_va, 2u32)
+                port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, source_device)
+                port_guest_mem.GuestMemSys.wr_u32(out_va + 8u64, source_origin)
+                port_guest_mem.GuestMemSys.wr_u32(out_va + 12u64, 0u32)
+                port_guest_mem.GuestMemSys.wr_u64(out_va + 16u64, frame_id)
+                port_guest_mem.GuestMemSys.wr_u64(out_va + 24u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u64(out_va + 32u64, 0u64)
+                port_guest_mem.GuestMemSys.wr_u64(out_va + 40u64, 0u64)
+                wb26b_wr_del_msg(out_va + 48u64, msg)
+                2u64
+            }
+            .Invoke { target_id, cb, ctx, msg, frame_id, source_device, source_origin } => {
+                port_guest_mem.GuestMemSys.wr_u32(out_va, 3u32)
+                port_guest_mem.GuestMemSys.wr_u32(out_va + 4u64, source_device)
+                port_guest_mem.GuestMemSys.wr_u32(out_va + 8u64, source_origin)
+                port_guest_mem.GuestMemSys.wr_u32(out_va + 12u64, 0u32)
+                port_guest_mem.GuestMemSys.wr_u64(out_va + 16u64, frame_id)
+                port_guest_mem.GuestMemSys.wr_u64(out_va + 24u64, target_id)
+                port_guest_mem.GuestMemSys.wr_u64(out_va + 32u64, cb)
+                port_guest_mem.GuestMemSys.wr_u64(out_va + 40u64, ctx)
+                wb26b_wr_del_msg(out_va + 48u64, msg)
+                3u64
+            }
+        }
+    }
+    if slot == 4u64 {
+        let tid = wb_u32(req.rcx)
+        win32_win32u_d.delegate_pump_finish(mut st, tid, req.rdx, wb_u32(req.r8))
+        wb26b_sync_delegate_state(st, [tid])
+        return 1u64
+    }
+    if slot == 5u64 {
+        let prev = wb26b_collect_delegate_tids(st)
+        if req.rcx == 0u64 {
+            win32_win32u_d.delegate_on_window_destroyed(mut st, req.rdx)
+        } else if req.rcx == 1u64 {
+            win32_win32u_d.delegate_on_thread_exit(mut st, wb_u32(req.rdx))
+        }
+        wb26b_sync_delegate_state(st, prev.view_of())
+        return 1u64
+    }
+    0u64
+}

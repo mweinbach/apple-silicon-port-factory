@@ -63,6 +63,50 @@ pub fn UserGdiAdvapiState.reset_dead_key_state(mut state: UserGdiAdvapiState) {
     state.ext.dead_key_state = 0u32
 }
 
+/// Return `true` when `vk` can produce a character in Windows `ToUnicode`
+/// (matches `crates/win32-rt/src/user32/keymap.rs::is_character_vk`).
+pub fn is_character_vk(vk: u32) -> bool {
+    let b = (vk & 0xFFu32).to_u8()
+    (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x60u8 && b <= 0x6Fu8)
+        || (b >= 0xBAu8 && b <= 0xC1u8)
+        || (b >= 0xDBu8 && b <= 0xDFu8)
+        || b == 0x20u8
+        || b == 0x0Du8
+        || b == 0x09u8
+        || b == 0x08u8
+        || b == 0x1Bu8
+        || b == 0x92u8
+        || b == 0xE2u8
+}
+
+/// Non-extended numpad navigation key translation used when
+/// `NtUserForceEnableNumpadTranslation(TRUE)` is active on the calling thread.
+pub fn forced_numpad_char(vk: u32, scancode: u32) -> Option<u16> {
+    if (scancode & 0x8100u32) != 0u32 { return .None }
+    match (vk & 0xFFu32, scancode & 0xFFu32) {
+        (0x2Du32, 0x52u32) => .Some(0x30u16) // VK_INSERT -> '0'
+        (0x23u32, 0x4Fu32) => .Some(0x31u16) // VK_END -> '1'
+        (0x28u32, 0x50u32) => .Some(0x32u16) // VK_DOWN -> '2'
+        (0x22u32, 0x51u32) => .Some(0x33u16) // VK_NEXT -> '3'
+        (0x25u32, 0x4Bu32) => .Some(0x34u16) // VK_LEFT -> '4'
+        (0x0Cu32, 0x4Cu32) => .Some(0x35u16) // VK_CLEAR -> '5'
+        (0x27u32, 0x4Du32) => .Some(0x36u16) // VK_RIGHT -> '6'
+        (0x24u32, 0x47u32) => .Some(0x37u16) // VK_HOME -> '7'
+        (0x26u32, 0x48u32) => .Some(0x38u16) // VK_UP -> '8'
+        (0x21u32, 0x49u32) => .Some(0x39u16) // VK_PRIOR -> '9'
+        (0x2Eu32, 0x53u32) => .Some(0x2Eu16) // VK_DELETE -> '.'
+        _ => .None
+    }
+}
+
+/// Write a single UTF-16 code unit into `out_va` with optional NUL terminator.
+pub fn write_forced_numpad_char(out_va: u64, cch: i32, ch: u16) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let units: [u16; 1] = [ch]
+    write_utf16_units_buf(out_va, cch, units)
+}
+
 priv fn write_utf16_units_buf(
     out_va: u64,
     cch: i32,
@@ -108,6 +152,9 @@ pub fn to_unicode_ex(
     }
     let keys: [u8; 256] = [0u8; 256]
     if !guest_read_exact(key_state_va, mut keys) {
+        return 0i32
+    }
+    if !is_character_vk(vk) {
         return 0i32
     }
     let preserve_state = (w_flags & TO_UNICODE_PRESERVE_STATE) != 0u32
@@ -183,6 +230,9 @@ priv fn to_ascii_with_hook(
     }
     let keys: [u8; 256] = [0u8; 256]
     if !guest_read_exact(key_state_va, mut keys) {
+        return 0u64
+    }
+    if !is_character_vk(vk) {
         return 0u64
     }
     let preserve_state = (w_flags & TO_UNICODE_PRESERVE_STATE) != 0u32

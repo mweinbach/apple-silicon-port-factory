@@ -657,26 +657,26 @@ pub fn spi_get_touchpad_parameters(
     WIN_TRUE
 }
 
-pub fn spi_set_touchpad_parameters(
+priv fn spi_set_touchpad_parameters_apply(
     mut state: Win32uEState,
     uparam: u32,
     pv_va: u64,
     winini: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
-    if (pv_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
-    let .Some(vb) = read_io_exact(pv_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    if (pv_va & 3u64) != 0u64 { return (fail_bool(ERR_NOACCESS), false) }
+    let .Some(vb) = read_io_exact(pv_va, 4u64) else { return (fail_bool(ERR_NOACCESS), false) }
     let ver = le_u32(vb.view_of(), 0u64)
     let expected: u32 = if ver == 0u32 {
         PTP_V0_SIZE.to_u32()
     } else if ver == 1u32 {
         PTP_V1_SIZE.to_u32()
     } else {
-        return fail_bool(ERR_INVALID_PARAMETER)
+        return (fail_bool(ERR_INVALID_PARAMETER), false)
     }
-    if uparam != expected { return fail_bool(ERR_INVALID_PARAMETER) }
+    if uparam != expected { return (fail_bool(ERR_INVALID_PARAMETER), false) }
     ptp_ensure_registry_loaded(mut state)
-    let .Some(raw) = read_io_exact(pv_va, expected.to_u64()) else { return fail_bool(ERR_NOACCESS) }
-    if le_u32(raw.view_of(), 0u64) != ver { return fail_bool(ERR_INVALID_PARAMETER) }
+    let .Some(raw) = read_io_exact(pv_va, expected.to_u64()) else { return (fail_bool(ERR_NOACCESS), false) }
+    if le_u32(raw.view_of(), 0u64) != ver { return (fail_bool(ERR_INVALID_PARAMETER), false) }
     let next_cfg = if ver == 0u32 {
         ptp_apply_v0(state.ptp_config, raw.view_of())
     } else {
@@ -686,17 +686,28 @@ pub fn spi_set_touchpad_parameters(
         let saved = get_last_error()
         let res = ptp_persist_config(next_cfg)
         set_last_error(saved)
-        if res is .Err(rc) { return fail_bool(rc) }
+        if res is .Err(rc) { return (fail_bool(rc), false) }
     }
     let topo = ptp_query_topology(mut state)
     state.ptp_config = next_cfg
     if !ptp_is_active(state, topo.external_mouse_present) {
         ptp_reset_all_sessions(mut state, false, false)
     }
-    if (winini & SPIF_SENDCHANGE) != 0u32 {
+    let want_bcast = (winini & SPIF_SENDCHANGE) != 0u32 && state.ptp_broadcast_depth < MAX_BROADCAST_DEPTH
+    (WIN_TRUE, want_bcast)
+}
+
+pub fn spi_set_touchpad_parameters(
+    mut state: Win32uEState,
+    uparam: u32,
+    pv_va: u64,
+    winini: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    let (rc, bcast) = spi_set_touchpad_parameters_apply(mut state, uparam, pv_va, winini)
+    if bcast {
         broadcast_touchpad_setting_change(mut state)
     }
-    WIN_TRUE
+    rc
 }
 
 pub fn helper_get_ptp_config_spi(config_va: u64) -> i32 needs { Win32uEHost } {

@@ -571,8 +571,11 @@ priv fn uga_w25_msg_wait_ready(
         }
     }
     if eff_mask == 0u32 || wait_all != 0u32 { return false }
+    if w26d_has_pointer_wake(tid, eff_mask) { return true }
     with_uga_slot(h) { mut slot =>
-        !slot.is_empty() && win32_user_gdi_advapi.has_queued_message_matching(slot[0].user32, tid, eff_mask)
+        if slot.is_empty() { return false }
+        win32_user_gdi_advapi.t4_promote_delayed_msgs(mut slot[0].user32)
+        win32_user_gdi_advapi.has_queued_message_matching(slot[0].user32, tid, eff_mask)
     }
 }
 
@@ -765,11 +768,13 @@ priv fn uga_gdi_pre_dispatch(
     if id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_W || id == win32_user_gdi_advapi.EXPORT_PEEK_MESSAGE_A {
         w25_drain_dde_for_current_thread(h)
         w25_drain_xthread_send_peek(h)
+        let rm_u32 = a.arg_u32(4)
+        if w26d_peek_pre(h, rcx, rdx, (r8 & 0xFFFF_FFFFu64).to_u32(), (r9 & 0xFFFF_FFFFu64).to_u32(), rm_u32) is .Some(rv) { return .Some(rv) }
         let tid32 = (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
-        if w25_has_hook(3i32, tid32) || w26_mip_is_enabled() { w2d_shared_set(W25_SHK_PEEK_RM, w2d_thread_key(), a.arg_u32(4).to_u64(), 0u64) }
+        if w25_has_hook(3i32, tid32) || w26_mip_is_enabled() || w26_peek_needs_tag() || w26d_peek_needs_post() { w2d_shared_set(W25_SHK_PEEK_RM, w2d_thread_key(), rm_u32.to_u64(), 0u64) }
         return .None
     }
-    if w26_pre_dispatch_extra(id, rcx, rdx) is .Some(rv) { return .Some(rv) }
+    if w26_pre_dispatch_extra(h, id, rcx, rdx, r8, r9, a) is .Some(rv) { return .Some(rv) }
     if w25b_pre_dispatch(h, id, rcx, rdx, r8, r9, a) is .Some(rv) { return .Some(rv) }
     if id == W25_ID_WINDOW_FROM_POINT { return .Some(w25_window_from_point(h, rcx)) }
     if id == W25_ID_FILL_RECT && rcx != 0u64 && rdx != 0u64 && r8 != 0u64 && !w2d_is_gdi_a_locked() {
@@ -803,6 +808,10 @@ priv fn uga_gdi_pre_dispatch(
     }
     if id == win32_user_gdi_advapi.EXPORT_GET_SYSTEM_METRICS && (rcx == 23u64 || rcx == 82u64) {
         return w25_call_u32(21u64, rcx, 0u64, 0u64, 0u64, 0u64)
+    }
+    if id == win32_user_gdi_advapi.EXPORT_GET_SYSTEM_METRICS && (rcx == 0x2003u64 || rcx == 0x2004u64) {
+        let shk = if rcx == 0x2003u64 { 0x5732_201Du64 } else { 0x5732_201Eu64 }
+        if w25_shared_get(shk, 0u64) is .Some((v, _)) { return .Some(v & 0xFFFF_FFFFu64) }
     }
     if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 34u32 && rcx != 0u64 {
         if w25_call_u32(23u64, rcx, 0u64, 0u64, 0u64, 0u64) is .Some(rv) && rv != 0u64 {
@@ -1254,7 +1263,7 @@ priv fn uga_gdi_post_dispatch(
                 let _ = w25_call_u32(27u64, 1u64, rcx, if (rm & 1u64) != 0u64 { 1u64 } else { 0u64 }, 0u64, 0u64)
                 win32_rt_base.tls_set_last_error(sl)
             }
-            w26_peek_promote_mouse(rcx, rm)
+            w26_peek_promote_mouse(h, rcx, rm)
         }
     }
     if id == W25_ID_SET_WINDOW_POS {
@@ -1375,15 +1384,9 @@ priv fn uga_gdi_post_dispatch(
             st.cur_cursor_has = true
             1u64
         })
+        w26_on_cursor_state_changed()
     } else if id == W25_ID_SHOW_CURSOR {
-        let cnt = (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
-        let vis = cnt >= 0i32
-        let _ = w25_with_t4s<u64>({ mut st =>
-            st.cur_cursor_vis = vis
-            st.cur_cursor_has = true
-            if vis { st.cursor_hidden_no_cap = false }
-            1u64
-        })
+        w26_show_cursor_post(h, rax)
     } else if id == W25_ID_SHOW_WINDOW && rcx != 0u64 && (rdx & 0xFFFF_FFFFu64) == 3u64 {
         w26a_maximize_window_post(h, rcx)
     } else if id == W25_ID_GET_WINDOW_PLACEMENT && rax != 0u64 && rdx != 0u64 {

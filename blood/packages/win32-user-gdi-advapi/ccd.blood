@@ -76,6 +76,76 @@ priv const ERROR_GEN_FAILURE_U32: u32 = 31
 priv const CCD_ADAPTER_DEVICE_PATH: str =
     "\\\\?\\PCI#VEN_106B&DEV_0001&SUBSYS_00000000&REV_00#3&11583659&0&00#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"
 
+pub const CCD_DPI_MIN_STEP: i32 = 0i32
+pub const CCD_DPI_MAX_STEP: i32 = 7i32
+
+/// Map relative DPI scale step `0..=7` (`100%..=300%`) to logical DPI (`96..=288`).
+pub fn ccd_dpi_for_step(step: i32) -> u32 {
+    match step {
+        0i32 => 96u32
+        1i32 => 120u32
+        2i32 => 144u32
+        3i32 => 168u32
+        4i32 => 192u32
+        5i32 => 216u32
+        6i32 => 240u32
+        7i32 => 288u32
+        _ => 96u32
+    }
+}
+
+priv fn ccd_set_monitor_dpi(mut state: UserGdiAdvapiState, idx: u64, dpi: u32) {
+    if idx >= state.ext.monitors.len() { return }
+    let updated: Vec<MonitorDesc> = Vec.with_capacity(state.ext.monitors.len())
+    for i in 0u64..state.ext.monitors.len() {
+        let m = state.ext.monitors[i]
+        updated.push(MonitorDesc {
+            handle: m.handle
+            frame: m.frame
+            work: m.work
+            dpi: if i == idx { dpi } else { m.dpi }
+            is_primary: m.is_primary
+            device_name: m.device_name.clone()
+        })
+    }
+    state.ext.monitors = move updated
+}
+
+/// Apply validated DPI override `step` (`0..=7`) to `state.display`, `spi`, CCD
+/// source steps, and live monitor snapshots (`all_monitors` for `SPI_SETDESKTOPDPISCALING`).
+pub fn t4_apply_dpi_override(mut state: UserGdiAdvapiState, step: i32, all_monitors: bool) {
+    let clamped = std.num.clamp(step, CCD_DPI_MIN_STEP, CCD_DPI_MAX_STEP)
+    let dpi = ccd_dpi_for_step(clamped)
+    state.ext.spi.logical_dpi_override = clamped
+    state.display.dpi = dpi
+    if all_monitors {
+        let mons = get_monitors(state)
+        for i in 0u64..mons.len() {
+            state.ext.ccd_dpi_rel.insert(i.to_u32(), clamped)
+        }
+        if !state.ext.monitors.is_empty() {
+            let updated: Vec<MonitorDesc> = Vec.with_capacity(state.ext.monitors.len())
+            for i in 0u64..state.ext.monitors.len() {
+                let m = state.ext.monitors[i]
+                updated.push(MonitorDesc {
+                    handle: m.handle
+                    frame: m.frame
+                    work: m.work
+                    dpi
+                    is_primary: m.is_primary
+                    device_name: m.device_name.clone()
+                })
+            }
+            state.ext.monitors = move updated
+        }
+    } else {
+        state.ext.ccd_dpi_rel.insert(0u32, clamped)
+        if !state.ext.monitors.is_empty() {
+            ccd_set_monitor_dpi(mut state, 0u64, dpi)
+        }
+    }
+}
+
 /// Override the 64-bit display adapter LUID advertised by CCD queries (pass `0`
 /// to revert to `DEFAULT_CCD_ADAPTER_LUID`).
 pub fn UserGdiAdvapiState.set_ccd_adapter_luid(mut state: UserGdiAdvapiState, luid: u64) {
@@ -465,11 +535,11 @@ pub fn display_config_get_device_info(
             ERROR_SUCCESS
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE => {
-            // Matches `spi_advapi_ext.blood` `[0, 0]` and fixed 96 DPI until dynamic
-            // DPI scaling is wired end-to-end across user32/shcore/WM_SETTINGCHANGE.
-            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
-            let _ = guest_write_u32(pkt_va + 24u64, 0u32)
-            let _ = guest_write_u32(pkt_va + 28u64, 0u32)
+            let cur = state.ext.ccd_dpi_rel.lookup(id)
+                ?? (if id == 0u32 { state.ext.spi.logical_dpi_override } else { 0i32 })
+            let _ = guest_write_u32(pkt_va + 20u64, CCD_DPI_MIN_STEP.cast_unsigned())
+            let _ = guest_write_u32(pkt_va + 24u64, cur.cast_unsigned())
+            let _ = guest_write_u32(pkt_va + 28u64, CCD_DPI_MAX_STEP.cast_unsigned())
             ERROR_SUCCESS
         }
         _ => ERROR_INVALID_PARAMETER
@@ -545,8 +615,16 @@ pub fn display_config_set_device_info_with_state(
         }
         DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE => {
             let step = val.cast_signed()
-            if step != 0i32 { return ERROR_INVALID_PARAMETER }
-            state.ext.ccd_dpi_rel.insert(id, 0i32)
+            if step < CCD_DPI_MIN_STEP || step > CCD_DPI_MAX_STEP {
+                return ERROR_INVALID_PARAMETER
+            }
+            let dpi = ccd_dpi_for_step(step)
+            state.ext.ccd_dpi_rel.insert(id, step)
+            ccd_set_monitor_dpi(mut state, id.to_u64(), dpi)
+            if id == 0u32 {
+                state.display.dpi = dpi
+                state.ext.spi.logical_dpi_override = step
+            }
             ERROR_SUCCESS
         }
         DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE

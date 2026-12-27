@@ -260,12 +260,12 @@ priv fn spi_handle_extended(
         }
         SPI_SETLOGICALDPIOVERRIDE | SPI_SETDESKTOPDPISCALING => {
             if !allow_set { return .None }
-            // Matches `ccd.blood`'s `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE` range `[0, 0]`.
-            if ui_param.cast_signed() != 0i32 {
+            let step = ui_param.cast_signed()
+            if step < CCD_DPI_MIN_STEP || step > CCD_DPI_MAX_STEP {
                 set_last_error(ERROR_INVALID_PARAMETER)
                 return .Some(WIN32_FALSE)
             }
-            spi.logical_dpi_override = 0i32
+            spi.logical_dpi_override = step
             .Some(WIN32_TRUE)
         }
         SPI_GETDESKTOPDPISCALING | SPI_GETLOGICALDPIOVERRIDESTAT => {
@@ -278,7 +278,9 @@ priv fn spi_handle_extended(
                 return .Some(WIN32_FALSE)
             }
             let buf: [u8; 12] = [0u8; 12]
+            std.bytes.store_u32_le_slice(mut buf, 0u64, CCD_DPI_MIN_STEP.cast_unsigned())
             std.bytes.store_u32_le_slice(mut buf, 4u64, spi.logical_dpi_override.cast_unsigned())
+            std.bytes.store_u32_le_slice(mut buf, 8u64, CCD_DPI_MAX_STEP.cast_unsigned())
             let _ = guest_write_exact(pv_param, buf)
             .Some(WIN32_TRUE)
         }
@@ -301,6 +303,19 @@ pub fn system_parameters_info_with_state(
     win_ini: u32,
     wide: bool,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if action == SPI_SETLOGICALDPIOVERRIDE || action == SPI_SETDESKTOPDPISCALING {
+        let step = ui_param.cast_signed()
+        if step < CCD_DPI_MIN_STEP || step > CCD_DPI_MAX_STEP {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        // Dry-run (`SPIF_UPDATEINIFILE` clear) validates range without mutating.
+        if (win_ini & 1u32) == 0u32 {
+            return WIN32_TRUE
+        }
+        t4_apply_dpi_override(mut state, step, action == SPI_SETDESKTOPDPISCALING)
+        return WIN32_TRUE
+    }
     if spi_handle_extended(mut state.ext.spi, action, ui_param, pv_param, true) is .Some(rc) {
         return rc
     }

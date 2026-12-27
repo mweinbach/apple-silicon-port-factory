@@ -15,6 +15,7 @@ namespace win32_shard_audio
 // Reserved `W25-1A` shared-handle kind IDs (`0x250C_0000..=0x250C_00FF` ONLY).
 priv const AB_SHK_W25_FMOD_VER_TAG: u64 = 0x250C_0001u64
 priv const AB_SHK_W25_PTR_EXTRA_INFO: u64 = 0x250C_0002u64
+priv const AB_SHK_W26_INPUT_SRC_CNT: u64 = 0x260E_0006u64
 
 // Disjoint `0x1903` subops for `W25-2F` (disjoint from `W25-1C`'s `0xD0..=0xD4`).
 priv const AB_W25_COMP_INJECT_GESTURE: u64 = 0xD8u64
@@ -736,23 +737,27 @@ priv fn ab_w25_inject_gesture(hwnd: u64, tid: u32, raw_56: [u8; 56]) -> bool nee
     let rep = port_wave_abi.WaveHostRep.zero()
     let empty_out: [u8; 0] = []
     let rc = port_wave_abi.host_call_bufs(mut req, mut rep, raw_56, mut empty_out)
-    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return false }
+    if rep.r1 != 0u64 && hwnd != 0u64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        let dw_id = std.bytes.load_u32_le(raw_56, 8u64).to_u64()
+        let _ = ab_post_message(hwnd, 0x0119u32, dw_id, rep.r1, true)
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    true
 }
 
 priv fn ab_w25_promote_pointer(pointer_id: u32, flags: u32) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE)
+    req.subop = AB_W25_COMP_PROMOTE_POINTER
+    req.flags = 1u16
+    req.a0 = pointer_id.to_u64()
+    req.a1 = flags.to_u64()
     let rep = port_wave_abi.WaveHostRep.zero()
-    let rc = ab_op(
-        port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE,
-        AB_W25_COMP_PROMOTE_POINTER,
-        pointer_id.to_u64(),
-        flags.to_u64(),
-        0u64,
-        0u64,
-        mut rep,
-    )
+    let rc = port_wave_abi.host_call(mut req, mut rep)
     rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
 }
 
@@ -804,6 +809,7 @@ priv fn ab_w25_post_promoted_pointer_mouse(
         | (if pointer_type == 2u32 { 0x80u64 } else { 0u64 })
         | (pointer_id.to_u64() & 0x7Fu64)
     let _ = ab_w25_shared_register(AB_SHK_W25_PTR_EXTRA_INFO, hwnd, extra, 0u64)
+    let _ = ab_w25_shared_register(AB_SHK_W26_INPUT_SRC_CNT, 0u64, 1u64, 0u64)
     let lp = ((ly.cast_unsigned().to_u64() & 0xFFFFu64) << 16u64) | (lx.cast_unsigned().to_u64() & 0xFFFFu64)
     ab_post_message(hwnd, msg, wp, lp, true)
 }

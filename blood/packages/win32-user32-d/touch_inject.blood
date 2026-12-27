@@ -114,6 +114,9 @@ pub struct TouchState {
     pub recipients: Map<u64, bool>
     pub packets: Map<u64, LegacyPacket>
     pub next_packet_handle: u64
+    pub palm_buf: Map<u64, BufferedPointerBatch>
+    pub next_palm_token: u64
+    pub edgy_buf: Vec<BufferedPointerBatch>
 }
 
 pub fn TouchState.new() -> TouchState {
@@ -126,6 +129,9 @@ pub fn TouchState.new() -> TouchState {
         recipients: Map.new()
         packets: Map.new()
         next_packet_handle: LEGACY_PACKET_BASE
+        palm_buf: Map.new()
+        next_palm_token: 1u64
+        edgy_buf: []
     }
 }
 
@@ -666,6 +672,7 @@ pub fn api_destroy_synthetic_pointer_device(
 ) needs { port_guest_mem.GuestMemSys, User32DHost } {
     if device != 0u64 {
         if state.touch.devices.remove(device) is .Some(removed) {
+            touch_w26_on_device_removed(mut state, device)
             touch_devices_range(mut state, device, !removed.active.is_empty(), false)
             touch_devices_changed(mut state, device, PDC_REMOVAL)
             User32DHost.on_pointer_device_removed(device)
@@ -1138,6 +1145,14 @@ priv fn inject_frame_with_feedback(
     let .Some(cur_dev) = state.touch.devices.get_view(dev_id) else { return .Err(ERR_INVALID_HANDLE) }
     if cur_dev.revision != dev.revision || state.touch.display_epoch != display_epoch {
         return .Err(ERR_BUSY)
+    }
+    if dev.kind == PT_PEN || User32DHost.pointer_pipeline_flags() != 0u32 {
+        touch_w26_commit_and_deliver(
+            mut state, dev_id, dev.kind, dev.feedback_mode, display_epoch, clk, time, start_qpc,
+            !dev.active.is_empty(), move next_active, move prep_contacts, move prep_downs,
+            batches.view_of(), caller, mut feedback_out,
+        )
+        return if cancel { .Err(ERR_INVALID_PARAMETER) } else { .Ok(()) }
     }
     let automatic = clk is .System
     let batch_msgs: Vec<Vec<WinMsg>> = []

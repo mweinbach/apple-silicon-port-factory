@@ -158,7 +158,11 @@ priv layer WaveWin32uEHost(
         wb_inject_kbd(vk, scan, flags, time, extra)
     } // live
     fn inject_touchpad_wheel(data: u32, horizontal: bool) -> bool {
-        wb_inject_mouse(0i32, 0i32, data, if horizontal { 0x1000u32 } else { 0x0800u32 }, 0u32, 0u64)
+        let tk = wb_tid(1u32).to_u64()
+        wb26b_sh_set(WB_SHK_W26_INJECT_SRC_OVR, tk, (16u64 << 32u32) | 2u64)
+        let ok = wb_inject_mouse(0i32, 0i32, data, if horizontal { 0x1000u32 } else { 0x0800u32 }, 0u32, 0u64)
+        wb26b_sh_rem(WB_SHK_W26_INJECT_SRC_OVR, tk)
+        ok
     } // live
     fn registered_touchpad_window(hwnd: u64) -> Option<win32_win32u_e.WindowInfo> { wb3e_registered_touchpad_window(hwnd) } // live
     fn is_touchpad_reg_live(tok: u64) -> bool { wb3e_comp_bool(0xF0u64, 0u16, [tok]) } // live
@@ -177,7 +181,8 @@ priv layer WaveWin32uEHost(
     ) -> bool { wb3e_publish_touchpad_frame(th, rt, did, dg, fid, nm, ks, sq, s) } // live
 
     fn cursor_raw_state() -> win32_win32u_e.RawCursorState {
-        win32_win32u_e.RawCursorState { handle: wb_call("user32.dll", "GetCursor", []) ?? 0u64, visible: true }
+        let (handle, visible) = wb26_cursor_raw_state()
+        win32_win32u_e.RawCursorState { handle, visible }
     } // live
     fn cursor_pos() -> win32_win32u_e.Point {
         let p = wb_cursor_pos()
@@ -365,7 +370,13 @@ priv layer WaveWin32uEHost(
     fn dcomp_queue_visual_capture(ch: u32, cid: u64) -> u32 { wb3e_dcomp_queue_visual_capture(sh, ch, cid) } // live
     fn sink_resolve_handle(h: u64) -> Result<u64, u32> { wb6_sink_resolve_handle(sh, h) } // live
     fn sink_release_ref(rid: u64) { wb6_sink_release_ref(rid) } // live
-    fn sink_screen_transform(rid: u64) -> [f32; 16] { wb3e_sink_screen_transform(rid) } // live
+    fn sink_screen_transform(rid: u64) -> [f32; 16] {
+        if (rid & WB6_SINK_B_BIT) != 0u64 {
+            wb26b_sink_b_transform(sh, rid)
+        } else {
+            wb3e_sink_screen_transform(rid)
+        }
+    } // live
     fn sink_create_v1() -> Result<u64, u32> { wb3e_sink_create_v1() } // live
 
     fn iam_notify_cleanup_filters() { sib_c_filter_cleanup(sh) } // live

@@ -1,0 +1,579 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/input/touch/{legacy,injection}.rs
+// and Wine 12.0-rc2 include/winuser.h and dlls/user32/input.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Wave 26 Slice 14 pointer-frame delivery pipeline helpers for `win32_user32_d`:
+/// - `palm294` buffering, suppression filtering, and cross-thread delayed mirror.
+/// - `edgy376` buffering, epoch tracking, retargeting, and teardown.
+/// - `delegate316` / `capture426` frame registration, intercepted posting, and flags.
+namespace win32_user32_d
+
+/// Snapshot of one injected pointer frame held in `palm_buf` or `edgy_buf`.
+@derive(Eq, Show)
+pub struct BufferedPointerBatch {
+    pub dev_id: u64
+    pub dev_kind: u32
+    pub feedback_mode: u32
+    pub display_epoch: u64
+    pub edgy_epoch: u64
+    pub automatic: bool
+    pub time: u32
+    pub start_qpc: u64
+    pub contacts: Vec<PointerContact>
+    pub down_ids: Vec<u32>
+    pub pre_pkt_handles: Vec<u64>
+}
+
+priv fn w26_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn w26_push_u64_le(mut out: Vec<u8>, v: u64) {
+    w26_push_u32_le(mut out, (v & 0xFFFF_FFFFu64).to_u32())
+    w26_push_u32_le(mut out, ((v >> 32u32) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn w26_pack_capture_bytes(
+    device: u64,
+    hwnd: u64,
+    tid: u32,
+    fh: u64,
+    contacts: [PointerContact],
+    down_ids: [u32],
+) -> Vec<u8> {
+    let n = std.num.min(contacts.len(), down_ids.len())
+    let out: Vec<u8> = Vec.with_capacity(32u64 + n * 16u64)
+    w26_push_u64_le(mut out, device)
+    w26_push_u64_le(mut out, hwnd)
+    w26_push_u32_le(mut out, tid)
+    w26_push_u32_le(mut out, n.to_u32())
+    w26_push_u64_le(mut out, fh)
+    for i in 0u64..n {
+        let p = contacts[i].info()
+        w26_push_u32_le(mut out, p.id)
+        w26_push_u32_le(mut out, p.flags)
+        w26_push_u32_le(mut out, down_ids[i])
+        w26_push_u32_le(mut out, p.frame)
+    }
+    move out
+}
+
+priv fn w26_pack_msgs_bytes(msgs: [WinMsg]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8u64 + msgs.len() * 48u64)
+    w26_push_u32_le(mut out, msgs.len().to_u32())
+    w26_push_u32_le(mut out, 0u32)
+    for i in 0u64..msgs.len() {
+        let m = msgs[i]
+        w26_push_u64_le(mut out, m.hwnd)
+        w26_push_u32_le(mut out, m.message)
+        w26_push_u32_le(mut out, 0u32)
+        w26_push_u64_le(mut out, m.wparam)
+        w26_push_u64_le(mut out, m.lparam)
+        w26_push_u32_le(mut out, m.time)
+        w26_push_u32_le(mut out, m.pt.x.cast_unsigned())
+        w26_push_u32_le(mut out, m.pt.y.cast_unsigned())
+        w26_push_u32_le(mut out, 0u32)
+    }
+    move out
+}
+
+priv fn w26_build_msgs(
+    state: User32DState,
+    hwnd: u64,
+    tid: u32,
+    contacts: [PointerContact],
+    automatic: bool,
+) -> (Vec<WinMsg>, Vec<LegacyPacket>) needs { User32DHost } {
+    if prepare_legacy_for_target(state, hwnd, tid, contacts, automatic) is .Some((ms, ps)) {
+        return (move ms, move ps)
+    }
+    let ms: Vec<WinMsg> = []
+    for i in 0u64..contacts.len() {
+        let p = contacts[i].info()
+        if (p.flags & POINTER_FLAG_NEW) != 0u32 { ms.push(pointer_win_msg(p, WM_POINTERENTER)) }
+        let ev = match p.flags & (POINTER_FLAG_DOWN | POINTER_FLAG_UP) {
+            POINTER_FLAG_DOWN => WM_POINTERDOWN
+            POINTER_FLAG_UP => WM_POINTERUP
+            _ => WM_POINTERUPDATE
+        }
+        ms.push(pointer_win_msg(p, ev))
+        if (p.flags & (POINTER_FLAG_INRANGE | POINTER_FLAG_CANCELED)) != POINTER_FLAG_INRANGE {
+            ms.push(pointer_win_msg(p, WM_POINTERLEAVE))
+        }
+    }
+    (move ms, [])
+}
+
+priv fn w26_u32_contains(xs: [u32], v: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn w26_post_single(
+    mut state: User32DState,
+    batch: BufferedPointerBatch,
+    rt_hwnd: u64,
+    rt_pid: u32,
+    mut fb_out: Vec<(u32, u32)>,
+    pipe_flags: u32,
+) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if state.touch.display_epoch != batch.display_epoch { return false }
+    if !state.touch.devices.contains(batch.dev_id) { return false }
+    let filt_cs: Vec<PointerContact> = []
+    let filt_ds: Vec<u32> = []
+    let target_order: Vec<u64> = []
+    for i in 0u64..batch.contacts.len() {
+        let c = batch.contacts[i].clone()
+        let p = c.info()
+        if rt_hwnd != 0u64 && rt_pid != 0u32 && p.id == rt_pid {
+            p.target = rt_hwnd
+            c = c.with_info(p)
+        }
+        if !target_order.contains(p.target) { target_order.push(p.target) }
+        filt_cs.push(move c)
+        filt_ds.push(batch.down_ids[i])
+    }
+    let gen_qpc = qpc_now()
+    let delivered = false
+    let source = source_handle_for(batch.dev_id)
+    let del_active = (pipe_flags & 4u32) != 0u32
+    for th in target_order {
+        let .Some(w) = User32DHost.window_info(th) else { continue }
+        if w.destroying || !User32DHost.window_has_queue(w.tid) { continue }
+        let cs: Vec<PointerContact> = []
+        let ds: Vec<u32> = []
+        for i in 0u64..filt_cs.len() {
+            if filt_cs[i].info().target == th {
+                cs.push(filt_cs[i].clone())
+                ds.push(filt_ds[i])
+            }
+        }
+        if cs.is_empty() { continue }
+        let (msgs, pkts) = w26_build_msgs(state, th, w.tid, cs.view_of(), batch.automatic)
+        if state.touch.packets.len() + pkts.len() > MAX_LEGACY_PACKETS { continue }
+        let alloc_h: Vec<u64> = []
+        let umsgs: Vec<WinMsg> = Vec.with_capacity(msgs.len())
+        if !pkts.is_empty() {
+            for pi in 0u64..pkts.len() {
+                let h = alloc_packet_handle(mut state.touch)
+                let pm = msgs[pi]
+                alloc_h.push(h)
+                state.touch.packets.insert(h, pkts[pi].clone())
+                umsgs.push(WinMsg { hwnd: pm.hwnd, message: pm.message, wparam: pm.wparam, lparam: h, time: pm.time, pt: pm.pt })
+            }
+        } else {
+            for pm in msgs { umsgs.push(pm) }
+        }
+        if umsgs.is_empty() { continue }
+        let ef: Vec<u32> = Vec.with_capacity(cs.len())
+        for _ in 0u64..cs.len() { ef.push(0u32) }
+        let pkind = cs[0u64].info().kind
+        let fh = pointer_store_frame(mut state.pointer, PointerFrame {
+            target: th
+            contacts: cs.clone()
+            extra_flags: move ef
+            down_frame_ids: ds.clone()
+            input_start_qpc: batch.start_qpc
+            gen_msgs_qpc: gen_qpc
+            retrieve_qpc: 0u64
+        })
+        if del_active {
+            let cap_raw = w26_pack_capture_bytes(source, th, w.tid, fh, cs.view_of(), ds.view_of())
+            let _ = User32DHost.pointer_capture_and_delay(0u32, pkind.to_u64(), 0u64, 0u64, 0u64, cap_raw.view_of())
+        }
+        let post_rc: u64 = if del_active {
+            let mraw = w26_pack_msgs_bytes(umsgs.view_of())
+            let sdev: u64 = if pkind == PT_PEN { 8u64 } else if pkind == 5u32 { 16u64 } else { 4u64 }
+            User32DHost.pointer_capture_and_delay(5u32, th, w.tid.to_u64(), fh, sdev | (2u64 << 32u32), mraw.view_of())
+        } else if User32DHost.post_pointer_frame(th, w.tid, umsgs.view_of(), fh) {
+            1u64
+        } else {
+            0u64
+        }
+        if post_rc != 0u64 {
+            for ci in 0u64..cs.len() {
+                User32DHost.record_pointer_frame_times(cs[ci].info().id, batch.start_qpc, gen_qpc, 0u64, w.tid, false)
+            }
+            if post_rc == 1u64 {
+                state.pointer.current_frame.insert(w.tid, fh)
+                User32DHost.set_pointer_input_source(w.tid, pkind, true)
+            }
+            if batch.feedback_mode != 3u32 {
+                for ci in 0u64..cs.len() {
+                    let pinfo = cs[ci].info()
+                    if pinfo.id > 1u32 {
+                        let show: u32 = if (pinfo.flags & POINTER_FLAG_CANCELED) != 0u32 {
+                            0u32
+                        } else if (pinfo.flags & POINTER_FLAG_DOWN) != 0u32 {
+                            0x1Fu32
+                        } else {
+                            0xFFFF_FFFFu32
+                        }
+                        if show != 0xFFFF_FFFFu32 { fb_out.push((pinfo.id, show)) }
+                    }
+                }
+            }
+            delivered = true
+        } else {
+            let _ = state.pointer.frames.remove(fh)
+            for ah in alloc_h { let _ = state.touch.packets.remove(ah) }
+        }
+    }
+    if delivered { record_last_input(mut state, batch.time) }
+    delivered
+}
+
+priv fn w26_retain_edgy_epoch(mut state: User32DState, epoch: u64) {
+    if state.touch.edgy_buf.is_empty() { return }
+    let old = std.mem.take(mut state.touch.edgy_buf)
+    let kept: Vec<BufferedPointerBatch> = []
+    for i in 0u64..old.len() {
+        if old[i].edgy_epoch == epoch { kept.push(old[i].clone()) }
+    }
+    state.touch.edgy_buf = move kept
+}
+
+priv fn w26_deliver_batch(
+    mut state: User32DState,
+    move batch_in: BufferedPointerBatch,
+    mut fb_out: Vec<(u32, u32)>,
+) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let batch = move batch_in
+    let pipe_flags = User32DHost.pointer_pipeline_flags()
+    if (pipe_flags & 2u32) != 0u32 && !batch.contacts.is_empty() {
+        let screen = User32DHost.virtual_screen() ?? WinRect { left: 0i32, top: 0i32, right: 1920i32, bottom: 1080i32 }
+        let dpi = User32DHost.system_dpi()
+        let dev_w = himetric(screen.right.to_i64() - screen.left.to_i64(), dpi)
+        let dev_h = himetric(screen.bottom.to_i64() - screen.top.to_i64(), dpi)
+        let buf_epoch = if state.touch.edgy_buf.is_empty() { 0u64 } else { state.touch.edgy_buf[0u64].edgy_epoch }
+        let er = User32DHost.pointer_edgy_eval(batch.contacts.view_of(), dev_w, dev_h, state.touch.edgy_buf.len(), buf_epoch)
+        w26_retain_edgy_epoch(mut state, er.epoch)
+        if er.buffered {
+            batch.edgy_epoch = er.epoch
+            state.touch.edgy_buf.push(move batch)
+            return false
+        }
+        let rt_hwnd = if er.has_retarget { er.retarget_hwnd } else { 0u64 }
+        let rt_pid = if er.has_retarget { er.retarget_pid } else { 0u32 }
+        if rt_hwnd != 0u64 && rt_pid != 0u32 {
+            let rt_tid = match User32DHost.window_info(rt_hwnd) {
+                .Some(rw) => rw.tid
+                .None => 0u32
+            }
+            let rt_down: u32 = 0u32
+            if state.touch.devices.remove(batch.dev_id) is .Some(dmut) {
+                let keys: Vec<u32> = []
+                for k in dmut.active.keys_view() { keys.push(k) }
+                for ki in 0u64..keys.len() {
+                    let k = keys[ki]
+                    if dmut.active.remove(k) is .Some(ac) {
+                        let p = ac.contact.info()
+                        if p.id == rt_pid {
+                            p.target = rt_hwnd
+                            let nc = ac.contact.with_info(p)
+                            if ac.down_frame_id != 0u32 { rt_down = ac.down_frame_id }
+                            dmut.revision = wrap_add_u64(dmut.revision, 1u64)
+                            dmut.active.insert(k, ActiveContact { contact: move nc, down_frame_id: ac.down_frame_id })
+                        } else {
+                            dmut.active.insert(k, move ac)
+                        }
+                    }
+                }
+                state.touch.devices.insert(batch.dev_id, move dmut)
+            }
+            if rt_down != 0u32 && rt_tid != 0u32 && (pipe_flags & 4u32) != 0u32 {
+                let empty: [u8; 0] = []
+                let _ = User32DHost.pointer_capture_and_delay(3u32, rt_pid.to_u64(), rt_down.to_u64(), rt_hwnd, rt_tid.to_u64(), empty)
+            }
+        }
+        let any = false
+        if er.flush_buffered {
+            let drained = std.mem.take(mut state.touch.edgy_buf)
+            for i in 0u64..drained.len() {
+                if w26_post_single(mut state, drained[i].clone(), rt_hwnd, rt_pid, mut fb_out, pipe_flags) {
+                    any = true
+                }
+            }
+        }
+        if w26_post_single(mut state, batch, rt_hwnd, rt_pid, mut fb_out, pipe_flags) {
+            any = true
+        }
+        return any
+    }
+    w26_post_single(mut state, batch, 0u64, 0u32, mut fb_out, pipe_flags)
+}
+
+priv fn w26_stage_delayed_mirror(
+    mut state: User32DState,
+    tok: u64,
+    dl_ms: u32,
+    caller: u32,
+    mut bf: BufferedPointerBatch,
+) needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if dl_ms == 0u32 || bf.contacts.is_empty() { return }
+    let targets: Vec<(u64, u32)> = []
+    let any_other = false
+    for i in 0u64..bf.contacts.len() {
+        let th = bf.contacts[i].info().target
+        let seen = false
+        for ti in 0u64..targets.len() {
+            if targets[ti].0 == th { seen = true; break }
+        }
+        if !seen {
+            if User32DHost.window_info(th) is .Some(w) && !w.destroying && w.tid != 0u32 {
+                if w.tid != caller { any_other = true }
+                targets.push((th, w.tid))
+            }
+        }
+    }
+    if !any_other { return }
+    for ti in 0u64..targets.len() {
+        let (th, ttid) = targets[ti]
+        let cs: Vec<PointerContact> = []
+        for i in 0u64..bf.contacts.len() {
+            if bf.contacts[i].info().target == th { cs.push(bf.contacts[i].clone()) }
+        }
+        let (msgs, pkts) = w26_build_msgs(state, th, ttid, cs.view_of(), bf.automatic)
+        if state.touch.packets.len() + pkts.len() > MAX_LEGACY_PACKETS { continue }
+        let umsgs: Vec<WinMsg> = Vec.with_capacity(msgs.len())
+        if !pkts.is_empty() {
+            for pi in 0u64..pkts.len() {
+                let h = alloc_packet_handle(mut state.touch)
+                let pm = msgs[pi]
+                state.touch.packets.insert(h, pkts[pi].clone())
+                bf.pre_pkt_handles.push(h)
+                umsgs.push(WinMsg { hwnd: pm.hwnd, message: pm.message, wparam: pm.wparam, lparam: h, time: pm.time, pt: pm.pt })
+            }
+        } else {
+            for pm in msgs { umsgs.push(pm) }
+        }
+        if !umsgs.is_empty() {
+            let raw = w26_pack_msgs_bytes(umsgs.view_of())
+            let _ = User32DHost.pointer_capture_and_delay(1u32, tok, dl_ms.to_u64(), ttid.to_u64(), th, raw.view_of())
+        }
+    }
+}
+
+/// Commit `next_active` on `dev_id` and run the Palm/Edgy/Delegate pipeline.
+priv fn touch_w26_commit_and_deliver(
+    mut state: User32DState,
+    dev_id: u64,
+    dev_kind: u32,
+    feedback_mode: u32,
+    display_epoch: u64,
+    clk: InjectClock,
+    time: u32,
+    start_qpc: u64,
+    was_in: bool,
+    move next_active: Map<u32, ActiveContact>,
+    move prep_contacts: Vec<PointerContact>,
+    move prep_downs: Vec<u32>,
+    batches: [TargetBatch],
+    caller: u32,
+    mut feedback_out: Vec<(u32, u32)>,
+) needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let source = source_handle_for(dev_id)
+    let is_pen = dev_kind == PT_PEN
+    let pipe_flags = User32DHost.pointer_pipeline_flags()
+    let automatic = clk is .System
+    let is_in = !next_active.is_empty()
+    if state.touch.devices.remove(dev_id) is .Some(dmut) {
+        dmut.active = move next_active
+        dmut.clock = clk
+        dmut.revision = wrap_add_u64(dmut.revision, 1u64)
+        state.touch.devices.insert(dev_id, move dmut)
+    }
+    touch_devices_range(mut state, source, was_in, is_in)
+    if is_pen || (pipe_flags & 1u32) != 0u32 {
+        let tok = state.touch.next_palm_token
+        state.touch.next_palm_token = wrap_add_u64(tok, 1u64)
+        if state.touch.next_palm_token == 0u64 { state.touch.next_palm_token = 1u64 }
+        let hwnds: Vec<u64> = Vec.with_capacity(batches.len())
+        let tids: Vec<u32> = Vec.with_capacity(batches.len())
+        for bi in 0u64..batches.len() {
+            hwnds.push(batches[bi].hwnd)
+            tids.push(batches[bi].tid)
+        }
+        let pr = User32DHost.pointer_palm_eval(source, tok, is_pen, prep_contacts.view_of(), hwnds.view_of(), tids.view_of())
+        let vis_cs: Vec<PointerContact> = []
+        let vis_ds: Vec<u32> = []
+        if is_pen || pr.supp_ids.is_empty() {
+            vis_cs = move prep_contacts
+            vis_ds = move prep_downs
+        } else {
+            for i in 0u64..prep_contacts.len() {
+                if !w26_u32_contains(pr.supp_ids.view_of(), prep_contacts[i].info().id) {
+                    vis_cs.push(prep_contacts[i].clone())
+                    vis_ds.push(prep_downs[i])
+                }
+            }
+        }
+        let batch = BufferedPointerBatch {
+            dev_id, dev_kind, feedback_mode, display_epoch, edgy_epoch: 0u64,
+            automatic, time, start_qpc,
+            contacts: move vis_cs, down_ids: move vis_ds, pre_pkt_handles: [],
+        }
+        let _ = touch_w26_flush_palm_tokens(mut state, pr.to_dispatch.view_of(), pr.to_drop.view_of(), mut feedback_out)
+        if pr.plan == 0u32 {
+            if !batch.contacts.is_empty() {
+                let _ = w26_deliver_batch(mut state, move batch, mut feedback_out)
+            }
+        } else if pr.plan == 1u32 {
+            let pflags2 = User32DHost.pointer_pipeline_flags()
+            if (pflags2 & 6u32) == 0u32 && pr.delay_ms > 0u32 {
+                w26_stage_delayed_mirror(mut state, tok, pr.delay_ms, caller, mut batch)
+            }
+            state.touch.palm_buf.insert(tok, move batch)
+        }
+        return
+    }
+    let batch = BufferedPointerBatch {
+        dev_id, dev_kind, feedback_mode, display_epoch, edgy_epoch: 0u64,
+        automatic, time, start_qpc,
+        contacts: move prep_contacts, down_ids: move prep_downs, pre_pkt_handles: [],
+    }
+    if !batch.contacts.is_empty() {
+        let _ = w26_deliver_batch(mut state, move batch, mut feedback_out)
+    }
+}
+
+/// Dispatch/drop buffered palm-rejection frames identified by `disp` / `drop` tokens.
+pub fn touch_w26_flush_palm_tokens(
+    mut state: User32DState,
+    disp: [u64],
+    drop: [u64],
+    mut fb_out: Vec<(u32, u32)>,
+) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let empty: [u8; 0] = []
+    for i in 0u64..drop.len() {
+        let tok = drop[i]
+        let not_promoted = User32DHost.pointer_capture_and_delay(2u32, tok, 0u64, 0u64, 0u64, empty) != 0u64
+        if state.touch.palm_buf.remove(tok) is .Some(bf) && not_promoted {
+            for h in bf.pre_pkt_handles { let _ = state.touch.packets.remove(h) }
+        }
+    }
+    let any = false
+    for i in 0u64..disp.len() {
+        let tok = disp[i]
+        let not_promoted = User32DHost.pointer_capture_and_delay(2u32, tok, 0u64, 0u64, 0u64, empty) != 0u64
+        if state.touch.palm_buf.remove(tok) is .Some(bf) {
+            if not_promoted {
+                for h in bf.pre_pkt_handles { let _ = state.touch.packets.remove(h) }
+                bf.pre_pkt_handles = []
+                if !bf.contacts.is_empty() && w26_deliver_batch(mut state, move bf, mut fb_out) {
+                    any = true
+                }
+            } else {
+                any = true
+            }
+        }
+    }
+    any
+}
+
+/// Discard (`action == 1`) or flush (`action == 2`) buffered Edgy frames.
+pub fn touch_w26_edgy_teardown(
+    mut state: User32DState,
+    action: u32,
+    mut fb_out: Vec<(u32, u32)>,
+) needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if state.touch.edgy_buf.is_empty() { return }
+    let drained = std.mem.take(mut state.touch.edgy_buf)
+    if action == 2u32 {
+        let pipe_flags = User32DHost.pointer_pipeline_flags()
+        for i in 0u64..drained.len() {
+            let _ = w26_post_single(mut state, drained[i].clone(), 0u64, 0u32, mut fb_out, pipe_flags)
+        }
+    }
+}
+
+/// OR `flag` into `extra_flags` for contact `pid` in frame `fh`.
+pub fn touch_w26_set_frame_flag(mut state: User32DState, fh: u64, pid: u32, flag: u32) {
+    if state.pointer.frames.remove(fh) is .Some(f) {
+        if f.find_index(pid) is .Some(idx) && idx < f.extra_flags.len() {
+            f.extra_flags[idx] = f.extra_flags[idx] | flag
+        }
+        state.pointer.frames.insert(fh, move f)
+    }
+}
+
+/// Return `down_frame_ids[idx]` for contact `pid` in frame `fh` (`0` if absent).
+pub fn touch_w26_down_frame_id(state: User32DState, fh: u64, pid: u32) -> u32 {
+    let .Some(f) = state.pointer.frames.get_view(fh) else { return 0u32 }
+    let .Some(idx) = f.find_index(pid) else { return 0u32 }
+    if idx < f.down_frame_ids.len() { f.down_frame_ids[idx] } else { 0u32 }
+}
+
+/// Drop active contacts targeting `hwnd` and return `(all_dropped_pids, packed_palm_drops)`.
+pub fn touch_w26_on_window_destroyed(mut state: User32DState, hwnd: u64) -> (Vec<u32>, Vec<u8>) {
+    let all_pids: Vec<u32> = []
+    let palm_rec: Vec<(u64, bool, bool, Vec<u32>)> = []
+    let dkeys: Vec<u64> = []
+    for k in state.touch.devices.keys_view() { dkeys.push(k) }
+    for di in 0u64..dkeys.len() {
+        let did = dkeys[di]
+        if state.touch.devices.remove(did) is .Some(dmut) {
+            let pids: Vec<u32> = []
+            let ckeys: Vec<u32> = []
+            for ck in dmut.active.keys_view() { ckeys.push(ck) }
+            for ci in 0u64..ckeys.len() {
+                let ck = ckeys[ci]
+                if dmut.active.get_view(ck) is .Some(ac) && ac.contact.info().target == hwnd {
+                    if dmut.active.remove(ck) is .Some(rem) {
+                        let pid = rem.contact.info().id
+                        pids.push(pid)
+                        all_pids.push(pid)
+                    }
+                }
+            }
+            if !pids.is_empty() {
+                palm_rec.push((source_handle_for(did), dmut.kind == PT_PEN, dmut.active.is_empty(), move pids))
+            }
+            state.touch.devices.insert(did, move dmut)
+        }
+    }
+    let out: Vec<u8> = []
+    w26_push_u32_le(mut out, palm_rec.len().to_u32())
+    for i in 0u64..palm_rec.len() {
+        let (dev, is_pen, is_empty, pids) = palm_rec[i].clone()
+        w26_push_u64_le(mut out, dev)
+        w26_push_u32_le(mut out, if is_pen { 1u32 } else { 0u32 })
+        w26_push_u32_le(mut out, if is_empty { 1u32 } else { 0u32 })
+        w26_push_u32_le(mut out, pids.len().to_u32())
+        for pi in 0u64..pids.len() { w26_push_u32_le(mut out, pids[pi]) }
+    }
+    (move all_pids, move out)
+}
+
+/// Remove buffered palm/edgy frames belonging to a destroyed synthetic device `dev_id`.
+priv fn touch_w26_on_device_removed(mut state: User32DState, dev_id: u64) needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if !state.touch.edgy_buf.is_empty() {
+        let old = std.mem.take(mut state.touch.edgy_buf)
+        let kept: Vec<BufferedPointerBatch> = []
+        for i in 0u64..old.len() {
+            if old[i].dev_id != dev_id { kept.push(old[i].clone()) }
+        }
+        state.touch.edgy_buf = move kept
+    }
+    if !state.touch.palm_buf.is_empty() {
+        let keys: Vec<u64> = []
+        for k in state.touch.palm_buf.keys_view() { keys.push(k) }
+        let empty: [u8; 0] = []
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            if state.touch.palm_buf.get_view(k) is .Some(bf) && bf.dev_id == dev_id {
+                let not_p = User32DHost.pointer_capture_and_delay(2u32, k, 0u64, 0u64, 0u64, empty) != 0u64
+                if state.touch.palm_buf.remove(k) is .Some(rem) && not_p {
+                    for h in rem.pre_pkt_handles { let _ = state.touch.packets.remove(h) }
+                }
+            }
+        }
+    }
+}

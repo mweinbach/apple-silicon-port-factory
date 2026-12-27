@@ -124,6 +124,9 @@ priv fn try_bridge_unlocked_win32u_core(
         }
         return .Replied(port_wave_abi.WaveCallReply.continue_rax(r.to_u64()))
     }
+    if req.va == win32_win32u_core.DISPATCH_BASE + 465u64 * win32_win32u_core.DISPATCH_STRIDE {
+        return wb26_win32u_core_show_start_glass_u(sh, a.u32(0u64))
+    }
     if wb26_win32u_core_try_internal(sh, req) is .Some(ires) {
         return ires
     }
@@ -163,6 +166,10 @@ priv fn bridge_win32u_core(
     }
     if req.va == win32_win32u_core.DISPATCH_BASE + 230u64 * win32_win32u_core.DISPATCH_STRIDE {
         wb26_sync_console_caret(st)
+        wb26b_sync_con_owners(st)
+    }
+    if req.va == win32_win32u_core.DISPATCH_BASE + 393u64 * win32_win32u_core.DISPATCH_STRIDE {
+        wb26b_sync_edgy_active(st)
     }
     if win32_win32u_core.export_id_from_va(req.va) is .Some(eid) {
         if eid == 31u64 || eid == 65u64 || eid == 66u64 {
@@ -256,9 +263,26 @@ priv fn bridge_win32u_d(
         }
         return port_wave_abi.WaveCallReply.continue_rax(1u64)
     }
+    if req.va > win32_win32u_d.INTERNAL_W25_BASE
+        && req.va < win32_win32u_d.INTERNAL_W25_BASE + win32_win32u_d.INTERNAL_W25_COUNT * win32_win32u_d.DISPATCH_STRIDE
+    {
+        let slot = (req.va - win32_win32u_d.INTERNAL_W25_BASE) / win32_win32u_d.DISPATCH_STRIDE
+        let rv = provide { WaveWin32uDHost(sh.share()) } {
+            wb26b_delegate_slot(mut st, slot, req)
+        }
+        return port_wave_abi.WaveCallReply.continue_rax(rv)
+    }
     let before = st.cursor_suppression_state
+    let is_del_exp = wb26b_is_delegate_export_va(req.va)
+    let prev_del_tids: Vec<u32> = if is_del_exp { wb26b_collect_delegate_tids(st) } else { [] }
+    if is_del_exp {
+        wb26b_prune_dead_delegate_threads(mut st)
+    }
     let rep = provide { WaveWin32uDHost(sh.share()) } {
         dispatch_body_win32u_d(mut st, req)
+    }
+    if is_del_exp {
+        wb26b_sync_delegate_state(st, prev_del_tids.view_of())
     }
     if st.cursor_suppression_state != before {
         let s = st.cursor_suppression_state
@@ -276,6 +300,16 @@ priv fn try_bridge_unlocked_win32u_e(
     win32_win32u_e.Win32uEStateLease,
 } {
     let a = win32_win32u_e.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    if req.va == win32_win32u_e.INTERNAL_W25_BASE + 1u64 * win32_win32u_e.DISPATCH_STRIDE {
+        let sres = provide { WaveWin32uEHost(sh.share()) } {
+            win32_win32u_e.spi_set_touchpad_parameters_unlocked(wb_u32(req.rcx), req.rdx, wb_u32(req.r8))
+        }
+        return match sres {
+            .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+            .StateUnavailable => .StateUnavailable
+            .Fallback => .Fallback
+        }
+    }
     if req.va == win32_win32u_e.INTERNAL_W25_BASE + 6u64 * win32_win32u_e.DISPATCH_STRIDE {
         wb26_ink_refresh_unlocked(sh)
         return .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
@@ -308,6 +342,11 @@ priv fn bridge_win32u_e(
     let rep = provide { WaveWin32uEHost(sh.share()) } {
         dispatch_body_win32u_e(mut st, req)
     }
+    if req.va == win32_win32u_e.DISPATCH_BASE + 38u64 * win32_win32u_e.DISPATCH_STRIDE
+        || req.va == win32_win32u_e.DISPATCH_BASE + 41u64 * win32_win32u_e.DISPATCH_STRIDE
+    {
+        wb26b_sync_palm_active(st)
+    }
     let after = win32_win32u_e.is_pen_cursor_force_hidden(st)
     if after != before {
         wb_w2f_set_suppress_bit(2u64, after)
@@ -324,6 +363,9 @@ priv fn try_bridge_unlocked_win32u_f(
     win32_win32u_f.Win32uFStateLease,
 } {
     let a = win32_win32u_f.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    if wb26_win32u_f_try_dock_internal(sh, req, a) is .Some(dres) {
+        return dres
+    }
     let res = provide { WaveWin32uFHost(sh.share()) } {
         win32_win32u_f.try_dispatch_unlocked(req.va, a)
     }
@@ -372,6 +414,14 @@ priv fn bridge_win32u_f(
     if win32_win32u_f.overlay_window_count(st) != before_ov && req.rcx != 0u64 {
         let on = if win32_win32u_f.is_overlay_window(st, req.rcx) { 1u64 } else { 0u64 }
         let _ = wb3e_comp_bool(0x36u64, 1u16, [req.rcx, on])
+    }
+    if req.va == win32_win32u_f.DISPATCH_BASE + 116u64 * win32_win32u_f.DISPATCH_STRIDE {
+        let tid = wb_tid(1u32)
+        if win32_win32u_f.touchpad_thread(st, tid) {
+            wb26b_sh_set(WB26B_SHK_TP_CAPABLE, tid.to_u64(), 1u64)
+        } else {
+            wb26b_sh_rem(WB26B_SHK_TP_CAPABLE, tid.to_u64())
+        }
     }
     rep
 }

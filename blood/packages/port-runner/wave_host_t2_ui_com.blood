@@ -378,6 +378,13 @@ priv fn wave_op_user32(
             5u64 => wave_call_export_op(h, "user32.dll", "IsClipboardFormatAvailable", req, mut rep)
             6u64 => wave_call_export_op(h, "user32.dll", "RegisterClipboardFormatW", req, mut rep)
             7u64 => wave_call_export_op(h, "user32.dll", "RegisterClipboardFormatA", req, mut rep)
+            8u64 => {
+                let has = with_uga_slot(h) { mut slot =>
+                    !slot.is_empty() && win32_user_gdi_advapi.t4_clipboard_has_data_or_owner(slot[0])
+                }
+                rep.r0 = if has { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_USER32_TIMER_HOOK => match req.subop {
@@ -390,6 +397,16 @@ priv fn wave_op_user32(
             6u64 => wave_call_export_op(h, "user32.dll", "UnregisterHotKey", req, mut rep)
             7u64 => wave_call_export_op(h, "user32.dll", "RegisterDeviceNotificationW", req, mut rep)
             8u64 => wave_call_export_op(h, "user32.dll", "UnregisterDeviceNotification", req, mut rep)
+            9u64 => {
+                let pv = req.a0
+                let found = if pv != 0u64 {
+                    with_uga_slot(h) { mut slot =>
+                        !slot.is_empty() && win32_user_gdi_advapi.t4_has_timer_callback(slot[0], pv)
+                    } || (w25_call_u32(31u64, 15u64, pv, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
+                } else { false }
+                rep.r0 = if found { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION => match req.subop {

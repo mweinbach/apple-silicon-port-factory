@@ -196,6 +196,7 @@ pub fn on_cursor_state_changed(mut state: Win32uCoreState) needs { Win32uCoreHos
     }
 }
 
+
 /// Silently clear cached StartGlass state when the compositor already dropped it
 /// on the message pump without invoking `on_message_pump_entered`.
 pub fn reset_start_glass_silent(mut state: Win32uCoreState) {
@@ -231,4 +232,152 @@ pub fn on_message_pump_entered(mut state: Win32uCoreState) needs { Win32uCoreHos
     if glass_transition_event(prev_eff, next_eff) is .Some(ev) {
         glass_dispatch_transition(mut state, ev, next_eff, gen_snap)
     }
+}
+
+/// Unlocked helper: dispatches a cursor WinEvent without holding `SLOT_WIN32U_CORE`.
+pub fn glass_dispatch_transition_u(
+    event: u32,
+    expected_eff: u64,
+    gen_before: u64,
+) needs { Win32uCoreHost, Win32uCoreStateLease } {
+    let entered = false
+    if Win32uCoreStateLease.take() is .Some(st) {
+        if !st.destroyed && st.glass.dispatch_depth < GLASS_MAX_CALLBACK_DEPTH {
+            st.glass.dispatch_depth += 1u32
+            entered = true
+        }
+        Win32uCoreStateLease.put(move st)
+    }
+    if !entered { return }
+    Win32uCoreHost.dispatch_win_event(event, 0u64, OBJID_CURSOR, 0i32)
+    let (live_raw, live_visible) = Win32uCoreHost.cursor_raw_state()
+    let live_now = Win32uCoreHost.monotonic_ms()
+    if Win32uCoreStateLease.take() is .Some(st) {
+        if st.glass.dispatch_depth > 0u32 {
+            st.glass.dispatch_depth -= 1u32
+        }
+        if !st.destroyed {
+            let live_active = glass_prune_expired(mut st, live_now)
+            let live_eff = glass_effective_for_event(live_raw, live_visible, live_active)
+            if st.glass.generation != gen_before || live_eff != expected_eff {
+                st.glass.has_last_effective = true
+                st.glass.last_effective = live_eff
+            }
+        }
+        Win32uCoreStateLease.put(move st)
+    }
+}
+
+/// Phase 1 of `NtUserShowStartGlass` (no WinEvent dispatch while holding lock).
+/// Returns `(active, deadline_ms, need_load_appstart, transition_opt)`.
+pub fn show_start_glass_begin(
+    mut state: Win32uCoreState,
+    dw_timeout: u32,
+    raw_cursor: u64,
+    visible: bool,
+    now: u64,
+) -> (bool, u64, bool, Option<(u32, u64, u64)>) {
+    state.glass.used = true
+    let activate = dw_timeout != 0u32 && dw_timeout <= GLASS_MAX_ACTIVE_TIMEOUT_MS
+    let prev_active = glass_prune_expired(mut state, now)
+    let prev_eff = if state.glass.has_last_effective {
+        state.glass.last_effective
+    } else {
+        glass_effective_for_event(raw_cursor, visible, prev_active)
+    }
+    if (state.glass.flags & W32PF_STARTGLASS) != 0u32 {
+        state.glass.flags = state.glass.flags | W32PF_FORCEOFFFEEDBACK
+    }
+    state.glass.flags = state.glass.flags | W32PF_STARTGLASS
+    if activate {
+        match checked_add64(now, dw_timeout.to_u64()) {
+            .Some(dl) => {
+                state.glass.has_deadline = true
+                state.glass.deadline_ms = dl
+                state.glass.flags = state.glass.flags | W32PF_APPSTARTING
+                state.glass.app_starting_fast = true
+            }
+            .None => {
+                state.glass.has_deadline = false
+                state.glass.deadline_ms = 0u64
+                state.glass.flags = state.glass.flags & (W32PF_APPSTARTING ^ 0xFFFF_FFFFu32)
+                state.glass.app_starting_fast = false
+            }
+        }
+    } else {
+        state.glass.has_deadline = false
+        state.glass.deadline_ms = 0u64
+        state.glass.flags = state.glass.flags & (W32PF_APPSTARTING ^ 0xFFFF_FFFFu32)
+        state.glass.app_starting_fast = false
+    }
+    let next_active = (state.glass.flags & W32PF_APPSTARTING) != 0u32
+    state.glass.generation = wrap_add_u64(state.glass.generation, 1u64)
+    let gen_snap = state.glass.generation
+    let next_eff = glass_effective_for_event(raw_cursor, visible, next_active)
+    state.glass.has_last_effective = true
+    state.glass.last_effective = next_eff
+    let tr: Option<(u32, u64, u64)> = match glass_transition_event(prev_eff, next_eff) {
+        .Some(ev) => .Some((ev, next_eff, gen_snap))
+        .None => .None
+    }
+    let g = start_glass_state(state)
+    (g.0, g.1, next_eff == IDC_APPSTARTING_HANDLE, tr)
+}
+
+/// Phase 1 of `on_cursor_state_changed` (no WinEvent dispatch while holding lock).
+pub fn on_cursor_state_changed_begin(
+    mut state: Win32uCoreState,
+    raw_cursor: u64,
+    visible: bool,
+    now: u64,
+) -> (bool, Option<(u32, u64, u64)>) {
+    if state.destroyed || !state.glass.used { return (false, .None) }
+    let active = glass_prune_expired(mut state, now)
+    let next_eff = glass_effective_for_event(raw_cursor, visible, active)
+    let prev_eff = if state.glass.has_last_effective { state.glass.last_effective } else { next_eff }
+    if prev_eff == next_eff {
+        state.glass.has_last_effective = true
+        state.glass.last_effective = next_eff
+        return (false, .None)
+    }
+    state.glass.generation = wrap_add_u64(state.glass.generation, 1u64)
+    let gen_snap = state.glass.generation
+    state.glass.has_last_effective = true
+    state.glass.last_effective = next_eff
+    let tr: Option<(u32, u64, u64)> = match glass_transition_event(prev_eff, next_eff) {
+        .Some(ev) => .Some((ev, next_eff, gen_snap))
+        .None => .None
+    }
+    (next_eff == IDC_APPSTARTING_HANDLE, tr)
+}
+
+/// Phase 1 of `on_message_pump_entered` (no WinEvent dispatch while holding lock).
+pub fn on_message_pump_entered_begin(
+    mut state: Win32uCoreState,
+    raw_cursor: u64,
+    visible: bool,
+    now: u64,
+) -> (bool, bool, u64, Option<(u32, u64, u64)>) {
+    if state.destroyed || !state.glass.app_starting_fast { return (false, false, 0u64, .None) }
+    let prev_active = glass_prune_expired(mut state, now)
+    let prev_eff = if state.glass.has_last_effective {
+        state.glass.last_effective
+    } else {
+        glass_effective_for_event(raw_cursor, visible, prev_active)
+    }
+    state.glass.flags = state.glass.flags & (W32PF_APPSTARTING ^ 0xFFFF_FFFFu32)
+    state.glass.has_deadline = false
+    state.glass.deadline_ms = 0u64
+    state.glass.app_starting_fast = false
+    state.glass.generation = wrap_add_u64(state.glass.generation, 1u64)
+    let gen_snap = state.glass.generation
+    let next_eff = glass_effective_for_event(raw_cursor, visible, false)
+    state.glass.has_last_effective = true
+    state.glass.last_effective = next_eff
+    let tr: Option<(u32, u64, u64)> = match glass_transition_event(prev_eff, next_eff) {
+        .Some(ev) => .Some((ev, next_eff, gen_snap))
+        .None => .None
+    }
+    let g = start_glass_state(state)
+    (true, g.0, g.1, tr)
 }

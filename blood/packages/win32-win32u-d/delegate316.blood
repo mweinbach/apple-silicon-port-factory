@@ -465,15 +465,70 @@ priv fn del_drain_prefix(
     true
 }
 
-/// Pump at most one `Queued` delegated `WM_POINTER*` message on `tid`.
-pub fn delegate_pump_input(
+/// True iff any regular/shell-handwriting delegation or pending backlog exists.
+pub fn delegate_is_active(state: Win32uDState) -> bool {
+    !state.delegate_reg_windows.is_empty()
+        || !state.delegate_sh_sources.is_empty()
+        || state.delegate_pending_total > 0u64
+}
+
+/// Return the number of `Queued` non-cancelled delegated events for `tid`.
+pub fn delegate_queued_count(state: Win32uDState, tid: u32) -> u64 {
+    if tid == 0u32 || state.delegate_queued_total == 0u64 { return 0u64 }
+    let .Some(q) = state.delegate_pending.get_view(tid) else { return 0u64 }
+    let n: u64 = 0u64
+    for i in 0u64..q.len() {
+        let ev = q[i]
+        if ev.state == .Queued && !ev.cancelled_discard { n += 1u64 }
+    }
+    n
+}
+
+/// Return all receiver TIDs currently holding at least one `Queued` event (paired with count).
+pub fn delegate_queued_tids(state: Win32uDState) -> Vec<(u32, u64)> {
+    let out: Vec<(u32, u64)> = []
+    if state.delegate_queued_total == 0u64 { return move out }
+    let keys = state.delegate_pending.keys_view()
+    for i in 0u64..keys.len() {
+        let tid = keys[i]
+        let c = delegate_queued_count(state, tid)
+        if c > 0u64 { out.push((tid, c)) }
+    }
+    move out
+}
+
+/// Outcome of `delegate_pump_begin` so the caller can invoke guest callbacks unlocked.
+@derive(Copy, Eq, Show)
+pub enum DelegatePumpBegin {
+    None
+    Handled
+    Deliver {
+        pub msg: Msg
+        pub frame_id: u64
+        pub source_device: u32
+        pub source_origin: u32
+    }
+    Invoke {
+        pub target_id: u64
+        pub cb: u64
+        pub ctx: u64
+        pub msg: Msg
+        pub frame_id: u64
+        pub source_device: u32
+        pub source_origin: u32
+    }
+}
+
+/// Begin pumping at most one `Queued` delegated `WM_POINTER*` message on `tid`
+/// without invoking guest callbacks while holding `Win32uDState`.
+pub fn delegate_pump_begin(
     mut state: Win32uDState,
     tid: u32,
     filter_hwnd: u64,
     min_v: u32,
     max_v: u32,
     remove: bool,
-) -> PumpAction needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> DelegatePumpBegin needs { Win32uDHost } {
     if tid == 0u32 || state.delegate_queued_total == 0u64 { return .None }
     let .Some(q_view) = state.delegate_pending.get_view(tid) else { return .None }
     let target_id: u64 = 0u64
@@ -565,20 +620,30 @@ pub fn delegate_pump_input(
     }
     let prev_depth = state.delegate_cb_depth.lookup(tid) ?? 0u32
     state.delegate_cb_depth.insert(tid, prev_depth + 1u32)
-    let action: u32 = if !Win32uDHost.can_invoke_guest_hooks() || !Win32uDHost.is_valid_delegate_callback(inv_cb) {
-        ACTION_RELEASE
-    } else {
-        let msg_va = scratch_alloc(mut state, 48u64, true)
-        if msg_va == 0u64 {
-            ACTION_RELEASE
-        } else {
-            let _ = wr_msg(msg_va, deliv_msg)
-            let act = Win32uDHost.call_delegate_callback(inv_cb, msg_va, inv_ctx, deliv_frame)
-            scratch_free(mut state, msg_va)
-            act
-        }
+    .Invoke {
+        target_id
+        cb: inv_cb
+        ctx: inv_ctx
+        msg: deliv_msg
+        frame_id: deliv_frame
+        source_device: deliv_dev
+        source_origin: deliv_orig
     }
-    if prev_depth == 0u32 { let _ = state.delegate_cb_depth.remove(tid) } else { state.delegate_cb_depth.insert(tid, prev_depth) }
+}
+
+/// Complete an `.Invoke` returned by `delegate_pump_begin` after running the callback unlocked.
+pub fn delegate_pump_finish(
+    mut state: Win32uDState,
+    tid: u32,
+    target_id: u64,
+    action: u32,
+) needs { Win32uDHost } {
+    let cur_depth = state.delegate_cb_depth.lookup(tid) ?? 0u32
+    if cur_depth <= 1u32 {
+        let _ = state.delegate_cb_depth.remove(tid)
+    } else {
+        state.delegate_cb_depth.insert(tid, cur_depth - 1u32)
+    }
     let fin_mode: u32 = 0u32 // 1=redispatch, 2=release
     let fin_ev = PendingDelegatedEvent {
         id: 0u64, kind: .Regular, hwnd: 0u64, hwnd_gen: 0u64, owner_tid: 0u32,
@@ -621,7 +686,40 @@ pub fn delegate_pump_input(
     } else if fin_mode == 2u32 {
         del_release_event(state, fin_ev)
     }
-    .Handled
+}
+
+/// Pump at most one `Queued` delegated `WM_POINTER*` message on `tid`.
+pub fn delegate_pump_input(
+    mut state: Win32uDState,
+    tid: u32,
+    filter_hwnd: u64,
+    min_v: u32,
+    max_v: u32,
+    remove: bool,
+) -> PumpAction needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    match delegate_pump_begin(mut state, tid, filter_hwnd, min_v, max_v, remove) {
+        .None => .None
+        .Handled => .Handled
+        .Deliver { msg, frame_id, source_device, source_origin } =>
+            .Deliver { msg, frame_id, source_device, source_origin }
+        .Invoke { target_id, cb, ctx, msg, frame_id, .. } => {
+            let action: u32 = if !Win32uDHost.can_invoke_guest_hooks() || !Win32uDHost.is_valid_delegate_callback(cb) {
+                ACTION_RELEASE
+            } else {
+                let msg_va = scratch_alloc(mut state, 48u64, true)
+                if msg_va == 0u64 {
+                    ACTION_RELEASE
+                } else {
+                    let _ = wr_msg(msg_va, msg)
+                    let act = Win32uDHost.call_delegate_callback(cb, msg_va, ctx, frame_id)
+                    scratch_free(mut state, msg_va)
+                    act
+                }
+            }
+            delegate_pump_finish(mut state, tid, target_id, action)
+            .Handled
+        }
+    }
 }
 
 pub fn fn_nt_user_delegate_input(

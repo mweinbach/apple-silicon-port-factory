@@ -54,6 +54,18 @@ priv fn try_bridge_unlocked_user32_core(
     win32_user32_core.User32CoreStateLease,
 } {
     let a = win32_user32_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let ptp_get_va = win32_user32_core.DISPATCH_BASE + 158u64 * win32_user32_core.DISPATCH_STRIDE
+    let ptp_set_va = win32_user32_core.DISPATCH_BASE + 159u64 * win32_user32_core.DISPATCH_STRIDE
+    if req.va == ptp_get_va || req.va == ptp_set_va {
+        let r = provide { WaveUser32CoreHost(sh.share()) } {
+            if req.va == ptp_get_va {
+                win32_user32_core.u32_ord_2548_get_precision_touchpad_config(req.rcx)
+            } else {
+                win32_user32_core.u32_ord_2549_set_precision_touchpad_config(req.rcx)
+            }
+        }
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(wb_i32(r)))
+    }
     let res = provide { WaveUser32CoreHost(sh.share()) } {
         win32_user32_core.try_dispatch_unlocked(req.va, a)
     }
@@ -173,6 +185,9 @@ priv fn bridge_user32_d(
 } {
     let rep = provide { WaveUser32DHost(sh.share()) } {
         dispatch_body_user32_d(mut st, req)
+    }
+    if req.va == win32_user32_d.DISPATCH_BASE + (1u64 * win32_user32_d.DISPATCH_STRIDE) {
+        wbw26_sync_attach_links(st, wb_lo32(req.rcx), wb_lo32(req.rdx))
     }
     if req.va == win32_user32_d.DISPATCH_BASE + (79u64 * win32_user32_d.DISPATCH_STRIDE) {
         wbw25a2_sync_fg_locked(st.foreground_locked)

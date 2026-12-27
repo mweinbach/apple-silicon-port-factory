@@ -589,9 +589,10 @@ priv fn fn_nt_dcomp_duplicate_swapchain_handle_to_dwm(
 // ---------------------------------------------------------------------------
 
 priv fn fn_nt_user_check_process_session(
-    state: Win32uFState,
+    mut state: Win32uFState,
     pid: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    prune_dead_conn_handles_save_le(mut state)
     if !conn_is_connected(state) { return fail_bool(ERR_ACCESS_DENIED) }
     let peer_id = state.active_conn_id
     let found = pid == Win32uFHost.current_pid() || Win32uFHost.is_known_process_pid(pid)
@@ -603,10 +604,11 @@ priv fn fn_nt_user_check_process_session(
 }
 
 priv fn fn_nt_user_get_desktop_id(
-    state: Win32uFState,
+    mut state: Win32uFState,
     selector: u32,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    prune_dead_conn_handles_save_le(mut state)
     if !conn_is_connected(state) { return fail_bool(ERR_ACCESS_DENIED) }
     let peer_id = state.active_conn_id
     if selector != 1u32 || !valid_io(out_va, 8u64, true) { return WIN_FALSE }
@@ -791,7 +793,7 @@ priv fn fn_nt_token_manager_open_section_and_events(
 }
 
 priv fn read_empty_token_list(
-    state: Win32uFState,
+    mut state: Win32uFState,
     id_va: u64,
     count_va: u64,
     more_va: u64,
@@ -809,20 +811,23 @@ priv fn read_empty_token_list(
         let fid = rd_u64(id_va) ?? 0u64
         if fid == 0u64 {
             ST_INVALID_PARAMETER
-        } else if !conn_is_connected(state) {
-            ST_ACCESS_DENIED
-        } else if !transport_contains_frame(state, fid) {
-            ST_NOT_FOUND
         } else {
-            match state.token_mgr {
-                .Some(m) => {
-                    if Win32uFHost.token_section_is_mapped(m.section_id) {
-                        ST_SUCCESS
-                    } else {
-                        ST_UNSUCCESSFUL
+            prune_dead_conn_handles_save_le(mut state)
+            if !conn_is_connected(state) {
+                ST_ACCESS_DENIED
+            } else if !transport_contains_frame(state, fid) {
+                ST_NOT_FOUND
+            } else {
+                match state.token_mgr {
+                    .Some(m) => {
+                        if Win32uFHost.token_section_is_mapped(m.section_id) {
+                            ST_SUCCESS
+                        } else {
+                            ST_UNSUCCESSFUL
+                        }
                     }
+                    .None => ST_UNSUCCESSFUL
                 }
-                .None => ST_UNSUCCESSFUL
             }
         }
     }
@@ -833,19 +838,19 @@ priv fn read_empty_token_list(
 }
 
 priv fn fn_nt_dcomp_get_frame_legacy_tokens(
-    state: Win32uFState,
+    mut state: Win32uFState,
     id_va: u64,
     count_va: u64,
     more_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
-    read_empty_token_list(state, id_va, count_va, more_va)
+    read_empty_token_list(mut state, id_va, count_va, more_va)
 }
 
 priv fn fn_nt_dcomp_get_frame_surface_updates(
-    state: Win32uFState,
+    mut state: Win32uFState,
     id_va: u64,
     count_va: u64,
     more_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
-    read_empty_token_list(state, id_va, count_va, more_va)
+    read_empty_token_list(mut state, id_va, count_va, more_va)
 }
