@@ -632,3 +632,207 @@ test "async_proc subops 0x14 and 0x15 suspend and resume tracked child only" {
         assert CliProcFfi.poll_child(pid_t, mut status_t) == 1i32 && status_t == 0i32
     }
 }
+
+priv layer TraceExcTestEnv(val: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "PORT_TRACE_EXCEPTIONS" && !val.is_empty() { .Some(val.clone()) } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "PORT_TRACE_EXCEPTIONS" && !val.is_empty() {
+            let b = std.bytes.Bytes.new()
+            b.push_str(val)
+            .Some(move b)
+        } else {
+            .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_index: u64) -> Option<str> { .None }
+    fn arg_bytes(_index: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+priv layer AotBaseProbeEnv(aot_dir: str, no_retry: bool): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "PORT_AOT_DIR" && !aot_dir.is_empty() { return .Some(aot_dir.clone()) }
+        if name == "PORT_NO_BASE_RETRY" && no_retry { return .Some("1") }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        match name {
+            "PORT_AOT_DIR" if !aot_dir.is_empty() => {
+                let b = std.bytes.Bytes.new()
+                b.push_str(aot_dir)
+                .Some(move b)
+            }
+            "PORT_NO_BASE_RETRY" if no_retry => {
+                let b = std.bytes.Bytes.new()
+                b.push_str("1")
+                .Some(move b)
+            }
+            _ => .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_index: u64) -> Option<str> { .None }
+    fn arg_bytes(_index: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+priv layer NullOutputSink: port_runner.OutputSink {
+    fn write_stdout(_bytes: [u8]) {}
+    fn write_stderr(_bytes: [u8]) {}
+}
+
+priv fn make_test_pe64_hdr(image_base: u64, size_of_image: u32, characteristics: u16, add_rdata: bool) -> Vec<u8> {
+    let nsec: u16 = if add_rdata { 1u16 } else { 0u16 }
+    let buf = Vec.zeroed_u8(512u64)
+    buf[0] = 'M'
+    buf[1] = 'Z'
+    std.bytes.store_u32_le_slice(mut buf, 0x3Cu64, 0x80u32)
+    buf[0x80] = 'P'
+    buf[0x81] = 'E'
+    std.bytes.store_u16_le_slice(mut buf, 0x84u64, 0x8664u16)
+    std.bytes.store_u16_le_slice(mut buf, 0x86u64, nsec)
+    std.bytes.store_u16_le_slice(mut buf, 0x94u64, 0xF0u16)
+    std.bytes.store_u16_le_slice(mut buf, 0x96u64, characteristics)
+    let opt = 0x98u64
+    std.bytes.store_u16_le_slice(mut buf, opt, 0x20Bu16)
+    std.bytes.store_u32_le_slice(mut buf, opt + 16u64, 0x1000u32)
+    std.bytes.store_u64_le_slice(mut buf, opt + 24u64, image_base)
+    std.bytes.store_u32_le_slice(mut buf, opt + 32u64, 0x1000u32)
+    std.bytes.store_u32_le_slice(mut buf, opt + 36u64, 0x200u32)
+    std.bytes.store_u32_le_slice(mut buf, opt + 56u64, size_of_image)
+    std.bytes.store_u32_le_slice(mut buf, opt + 60u64, 0x200u32)
+    std.bytes.store_u32_le_slice(mut buf, opt + 108u64, 16u32)
+    if add_rdata {
+        let sec = opt + 0xF0u64
+        buf[sec] = '.'
+        buf[sec + 1u64] = 'r'
+        buf[sec + 2u64] = 'd'
+        buf[sec + 3u64] = 'a'
+        buf[sec + 4u64] = 't'
+        buf[sec + 5u64] = 'a'
+        std.bytes.store_u32_le_slice(mut buf, sec + 8u64, 0x2000u32)
+        std.bytes.store_u32_le_slice(mut buf, sec + 12u64, 0x2000u32)
+        std.bytes.store_u32_le_slice(mut buf, sec + 16u64, 0x200u32)
+        std.bytes.store_u32_le_slice(mut buf, sec + 20u64, 0x200u32)
+        std.bytes.store_u32_le_slice(mut buf, sec + 36u64, 0x4000_0040u32)
+    }
+    buf
+}
+
+test "w26 trace-exceptions and removable mount cli hooks" {
+    let help = port_runner.format_help()
+    assert help.contains("removable:R:\\=HOST")
+    assert help.contains("--trace-exceptions")
+    assert help.contains("PORT_TRACE_EXCEPTIONS")
+
+    let .Some(m_rem) = port_runner.parse_mount_spec("removable:R:\\=/tmp/r") else { assert false; return }
+    assert m_rem.win_prefix == "R:\\" && m_rem.host_root == "/tmp/r" && m_rem.removable
+    let .Some(m_rem_up) = port_runner.parse_mount_spec("REMOVABLE:S=/tmp/s") else { assert false; return }
+    assert m_rem_up.win_prefix == "S:\\" && m_rem_up.host_root == "/tmp/s" && m_rem_up.removable
+    let .Some(m_fixed) = port_runner.parse_mount_spec("D:\\=/tmp/d") else { assert false; return }
+    assert m_fixed.win_prefix == "D:\\" && m_fixed.host_root == "/tmp/d" && !m_fixed.removable
+
+    let act = port_runner.parse_args(["--trace-exceptions", "--mount", "removable:R:\\=/tmp/r", "--pe", "a.exe"])?
+    let .Run(cfg) = act else { assert false; return }
+    assert cfg.trace_exceptions
+    assert cfg.extra_mounts.len() == 1u64 && cfg.extra_mounts[0] == "removable:R:\\=/tmp/r"
+    let act_def = port_runner.parse_args(["--pe", "a.exe"])?
+    let .Run(cfg_def) = act_def else { assert false; return }
+    assert !cfg_def.trace_exceptions
+
+    provide { TraceExcTestEnv("1") } {
+        assert port_runner.RunnerEnv.from_host().trace_exceptions == .Some(true)
+    }
+    provide { TraceExcTestEnv("0") } {
+        assert port_runner.RunnerEnv.from_host().trace_exceptions == .Some(false)
+    }
+    provide { TraceExcTestEnv("") } {
+        assert port_runner.RunnerEnv.from_host().trace_exceptions.is_none()
+    }
+}
+
+test "w26 find_cached_exe_preferred_base handles relocated ro-folded newest and gates" {
+    provide { std.sys.MemFs, port_guest_mem.GuestMemSys } {
+        let pe_plain = make_test_pe64_hdr(0x1_4000_0000u64, 0x10_0000u32, 0x0022u16, false)
+        let pe_rdata = make_test_pe64_hdr(0x1_4000_0000u64, 0x10_0000u32, 0x0022u16, true)
+        let pe_noreloc = make_test_pe64_hdr(0x1_4000_0000u64, 0x10_0000u32, 0x0023u16, false)
+
+        let base_lo = 0x1_4000_0000u64
+        let base_hi = 0xA0_3700_0000u64
+        let flags = x86_aot_cache.RunnerAotFlags { lse2_tso: false, opt_region: false }
+        let jit_plain = x86_aot_cache.runner_aot_jit_opts_with_flags(flags)
+        let cg_plain = x86_aot_cache.compute_codegen_hash_128(jit_plain, 0u64)[0]
+        let jit_ro = x86_aot_cache.jit_opts_with_ro_rva(jit_plain, base_hi, 0x2000u64, 0x4000u64)?
+        let cg_ro = x86_aot_cache.compute_codegen_hash_128(jit_ro, 0u64)[0]
+        let empty = aot_format.Image.new()
+        empty.stubs = x86_aot_cache.standard_stub_offs()
+
+        let store = x86_aot_cache.AotStore.new("/aot")?
+        let fb = x86_aot_cache.AotStore.new("/aot_fb")?
+        let h: [u64; 2] = [0x1111u64, 0x2222u64]
+
+        // Fallback dir returns match when primary is empty.
+        let p_fb = fb.save("game.exe", aot_format.AotKey.new(h, base_hi, 0x10_0000u64, cg_plain, 0u64), empty, 0u32)?
+        assert port_runner.find_cached_exe_preferred_base(
+            "Game.exe", pe_plain.view_of(), .Some("/aot"), .Some("/aot_fb"),
+            false, false, false, false, 0u32, 0u32,
+        ) == .Some(base_hi)
+        // RELOCS_STRIPPED rejects relocated entry.
+        assert port_runner.find_cached_exe_preferred_base(
+            "Game.exe", pe_noreloc.view_of(), .Some("/aot"), .Some("/aot_fb"),
+            false, false, false, false, 0u32, 0u32,
+        ).is_none()
+
+        // Primary overrides fallback and picks newest mtime.
+        let p_old = store.save("game.exe", aot_format.AotKey.new(h, base_lo, 0x10_0000u64, cg_plain, 0u64), empty, 0u32)?
+        let p_new = store.save("game.exe", aot_format.AotKey.new(h, base_hi, 0x10_0000u64, cg_plain, 0u64), empty, 0u32)?
+        std.sys.Fs.set_times_nofollow(p_old, .Omit, .At { value: std.time.Timestamp { ns: 1_000i64 } })?
+        std.sys.Fs.set_times_nofollow(p_new, .Omit, .At { value: std.time.Timestamp { ns: 2_000i64 } })?
+        assert port_runner.find_cached_exe_preferred_base(
+            "game.exe", pe_plain.view_of(), .Some("/aot"), .Some("/aot_fb"),
+            false, false, false, false, 0u32, 0u32,
+        ) == .Some(base_hi)
+        std.sys.Fs.set_times_nofollow(p_old, .Omit, .At { value: std.time.Timestamp { ns: 3_000i64 } })?
+        assert port_runner.find_cached_exe_preferred_base(
+            "game.exe", pe_plain.view_of(), .Some("/aot"), .Some("/aot_fb"),
+            false, false, false, false, 0u32, 0u32,
+        ) == .Some(base_lo)
+
+        // Wrong size, wrong codegen_hash, LSE2-gated entry, and symlinks are ignored.
+        let bad = x86_aot_cache.AotStore.new("/aot_bad")?
+        let _ = bad.save("game.exe", aot_format.AotKey.new(h, base_hi, 0x20_0000u64, cg_plain, 0u64), empty, 0u32)?
+        let _ = bad.save("game.exe", aot_format.AotKey.new(h, base_hi, 0x10_0000u64, cg_plain ^ 1u64, 0u64), empty, 0u32)?
+        let lse2_knobs = 1u64 << aot_format.KNOB_BIT_LSE2_TRAP
+        let _ = bad.save("game.exe", aot_format.AotKey.new(h, base_hi, 0x10_0000u64, cg_plain, lse2_knobs), empty, 0u32)?
+        std.sys.Fs.symlink(p_fb, "/aot_bad/game.exe-0123456789abcdef.aot")?
+        assert port_runner.find_cached_exe_preferred_base(
+            "game.exe", pe_plain.view_of(), .Some("/aot_bad"), .None,
+            false, false, false, false, 0u32, 0u32,
+        ).is_none()
+
+        // `.rdata`-folded codegen hash matches at the entry's compiled base.
+        let ro_store = x86_aot_cache.AotStore.new("/aot_ro")?
+        let _ = ro_store.save("game.exe", aot_format.AotKey.new(h, base_hi, 0x10_0000u64, cg_ro, 0u64), empty, 0u32)?
+        assert port_runner.find_cached_exe_preferred_base(
+            "game.exe", pe_rdata.view_of(), .Some("/aot_ro"), .None,
+            false, false, false, false, 0u32, 0u32,
+        ) == .Some(base_hi)
+
+        // `prepare_cli_aot_base` injects `--static-exe-base` for cached relocated exes
+        // and leaves `--help`, `--no-aot`, and explicit `--static-exe-base` untouched.
+        std.sys.Fs.write_atomic("/game.exe", pe_rdata.view_of())?
+        provide { AotBaseProbeEnv("/aot_ro", true), NullOutputSink } {
+            let inj = port_runner.prepare_cli_aot_base(["--pe", "/game.exe", "--", "-flag"])
+            assert inj.len() == 6u64 && inj[0] == "--static-exe-base" && inj[1] == "0xa037000000" && inj[2] == "--pe" && inj[5] == "-flag"
+            let no_aot = port_runner.prepare_cli_aot_base(["--no-aot", "--pe", "/game.exe"])
+            assert no_aot.len() == 3u64 && no_aot[0] == "--no-aot"
+            let expl = port_runner.prepare_cli_aot_base(["--static-exe-base", "0x180000000", "--pe", "/game.exe"])
+            assert expl.len() == 4u64 && expl[0] == "--static-exe-base" && expl[1] == "0x180000000"
+            let hlp = port_runner.prepare_cli_aot_base(["--help"])
+            assert hlp.len() == 1u64 && hlp[0] == "--help"
+        }
+    }
+}

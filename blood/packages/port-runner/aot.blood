@@ -183,11 +183,11 @@ priv fn aot_load_flag_candidates(policy: AotLoadPolicy) -> Vec<x86_aot_cache.Run
 
 priv const AOT_MAX_RO_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
-/// Extract the primary immutable `.rdata` RVA span `[ro_base, ro_end)` and its
-/// post-relocation mapped bytes from `pe`/`snap`, excluding writable/executable/
+/// Find the primary immutable `.rdata` RVA span `[ro_base, ro_end)` for a PE
+/// image of mapped byte length `image_len`, excluding writable/executable/
 /// discardable sections, `.idata`/`.reloc`, and any overlap with the Import
 /// Directory (`DataDirectory[1]`) or IAT (`DataDirectory[12]`).
-priv fn extract_pe_rdata_ro(pe: pe_image.Pe, snap: [u8]) -> (u64, u64, Vec<u8>) {
+priv fn find_pe_rdata_ro_range(pe: pe_image.Pe, image_len: u64) -> (u64, u64) {
     let best_lo: u64 = 0u64
     let best_hi: u64 = 0u64
     let best_is_rdata = false
@@ -208,8 +208,8 @@ priv fn extract_pe_rdata_ro(pe: pe_image.Pe, snap: [u8]) -> (u64, u64, Vec<u8>) 
         let vsz = sec.virtual_size.to_u64()
         let rsz = sec.raw_size.to_u64()
         let span = if vsz > rsz { vsz } else { rsz }
-        if span == 0u64 || lo >= snap.len() { continue }
-        let hi = std.num.min(lo + span, snap.len())
+        if span == 0u64 || lo >= image_len { continue }
+        let hi = std.num.min(lo + span, image_len)
         if iat.size > 0u32 && iat_lo < hi && iat_hi > lo {
             let left = if iat_lo > lo { iat_lo - lo } else { 0u64 }
             let right_lo = (iat_hi + 15u64) & (std.u64.MAX ^ 15u64)
@@ -222,7 +222,7 @@ priv fn extract_pe_rdata_ro(pe: pe_image.Pe, snap: [u8]) -> (u64, u64, Vec<u8>) 
             let right = if hi > right_lo { hi - right_lo } else { 0u64 }
             if right >= left { lo = right_lo } else { hi = imp_lo }
         }
-        if lo >= hi || hi > snap.len() { continue }
+        if lo >= hi || hi > image_len { continue }
         let len = hi - lo
         if len > AOT_MAX_RO_BYTES {
             hi = lo + AOT_MAX_RO_BYTES
@@ -241,6 +241,13 @@ priv fn extract_pe_rdata_ro(pe: pe_image.Pe, snap: [u8]) -> (u64, u64, Vec<u8>) 
             best_is_rdata = is_rdata
         }
     }
+    if best_lo >= best_hi { (0u64, 0u64) } else { (best_lo, best_hi) }
+}
+
+/// Extract the primary immutable `.rdata` RVA span `[ro_base, ro_end)` and its
+/// post-relocation mapped bytes from `pe`/`snap`.
+priv fn extract_pe_rdata_ro(pe: pe_image.Pe, snap: [u8]) -> (u64, u64, Vec<u8>) {
+    let (best_lo, best_hi) = find_pe_rdata_ro_range(pe, snap.len())
     if best_lo >= best_hi {
         return (0u64, 0u64, [])
     }
@@ -2181,5 +2188,474 @@ priv fn destroy_runner_aot(h: RunnerHandle) needs { port_guest_mem.GuestMemSys }
     }
     for cl in mut clones {
         let _ = (try cl.destroy()).is_ok()
+    }
+}
+
+priv const AOT_EXE_BASE_MIN: u64 = 0x1_0000_0000u64
+priv const AOT_EXE_BASE_MAX: u64 = 0x0000_8000_0000_0000u64
+priv const AOT_EXE_BASE_ALIGN_MASK: u64 = 0xFFFFu64
+priv const PE_HEADER_PROBE_BYTES: u64 = 65_536u64
+
+priv fn str_bytes_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min(ab.len(), bb.len())
+    for i in 0u64..n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    ab.len() < bb.len()
+}
+
+priv fn is_lower_hex_span(s: str, start: u64, len: u64) -> bool {
+    let raw: [u8] = s
+    if start > raw.len() || len > raw.len() - start {
+        return false
+    }
+    for i in 0u64..len {
+        if !std.enc.is_lower_hex_byte(raw[start + i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+priv fn read_pe_header_prefix(pe_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Ok(st) = try std.sys.Fs.stat(pe_path) else { return .None }
+    if st.kind != .File || st.len == 0u64 {
+        return .None
+    }
+    let .Ok(fd) = try std.sys.Fs.open(pe_path, .Read) else { return .None }
+    let res: Option<Vec<u8>> = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(fst) if fst.kind == .File => {
+            let want = std.num.min(fst.len, PE_HEADER_PROBE_BYTES)
+            let buf = std.bytes.Bytes.with_capacity(want)
+            let off: u64 = 0u64
+            let ok = true
+            while off < want {
+                match (try std.sys.Fs.read_at(fd, off, want - off, mut buf)) {
+                    .Ok(0u64) => break
+                    .Ok(n) => { off += n }
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if ok && !buf.is_empty() {
+                .Some(std.bytes.Bytes.into_vec(move buf))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res
+}
+
+priv fn codegen_hash_matches_any(
+    want_hash: u64,
+    img_base: u64,
+    ro_lo: u64,
+    ro_hi: u64,
+    cand_specs: [(x86_jit.JitOptions, [u64; 2])],
+) -> bool {
+    for cs in cand_specs {
+        if cs.1[0] == want_hash {
+            return true
+        }
+        if ro_lo < ro_hi {
+            if (try x86_aot_cache.jit_opts_with_ro_rva(cs.0, img_base, ro_lo, ro_hi)) is .Ok(rj) {
+                if x86_aot_cache.compute_codegen_hash_128(rj, 0u64)[0] == want_hash {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn peek_cached_exe_base_in_dir(
+    dir: str,
+    mod_name_norm: str,
+    pe_base: u64,
+    pe_size: u64,
+    relocs_stripped: bool,
+    ro_lo: u64,
+    ro_hi: u64,
+    cand_specs: [(x86_jit.JitOptions, [u64; 2])],
+    want_lse2: bool,
+    has_host_feats: bool,
+) -> Option<u64> needs { std.sys.Fs } {
+    if dir.is_empty() || pe_size == 0u64 || mod_name_norm.is_empty() {
+        return .None
+    }
+    let .Ok(dst) = try std.sys.Fs.lstat(dir) else { return .None }
+    if dst.kind != .Dir {
+        return .None
+    }
+    let .Ok(store) = try x86_aot_cache.AotStore.with_limit(dir, AOT_STORE_MAX_BYTES) else {
+        return .None
+    }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return .None }
+    let prefix = "$mod_name_norm-"
+    let expected_len = prefix.len() + 16u64 + 4u64
+    let has_best = false
+    let best_mtime: i64 = 0i64
+    let best_name: str = ""
+    let best_base: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let ename = entries[i].name
+        if ename.len() != expected_len || !ename.starts_with(prefix) || !ename.ends_with(".aot") {
+            continue
+        }
+        if !is_lower_hex_span(ename, prefix.len(), 16u64) {
+            continue
+        }
+        let full = std.path.join(dir, ename)
+        let .Ok(hdr) = try store.peek_path(full) else { continue }
+        let img_base = hdr.key.image_base
+        if hdr.name != mod_name_norm
+            || hdr.key.image_size != pe_size
+            || img_base < AOT_EXE_BASE_MIN
+            || img_base >= AOT_EXE_BASE_MAX
+            || (img_base & AOT_EXE_BASE_ALIGN_MASK) != 0u64
+            || pe_size > AOT_EXE_BASE_MAX - img_base
+        {
+            continue
+        }
+        if relocs_stripped && img_base != pe_base {
+            continue
+        }
+        if aot_format.knob_bit_set(hdr.key.knobs, aot_format.KNOB_BIT_LSE2_TRAP) && !want_lse2 {
+            continue
+        }
+        if aot_format.knob_bit_set(hdr.key.knobs, aot_format.KNOB_BIT_HOST_FEATURES) && !has_host_feats {
+            continue
+        }
+        if !codegen_hash_matches_any(hdr.key.codegen_hash, img_base, ro_lo, ro_hi, cand_specs) {
+            continue
+        }
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { continue }
+        if st.kind != .File {
+            continue
+        }
+        let mtime = st.modified.ns
+        let better = !has_best
+            || mtime > best_mtime
+            || (mtime == best_mtime && str_bytes_less(ename, best_name))
+        if better {
+            has_best = true
+            best_mtime = mtime
+            best_name = ename.clone()
+            best_base = img_base
+        }
+    }
+    if has_best { .Some(best_base) } else { .None }
+}
+
+/// Probe `primary_dir` (then `fallback_dir`, if distinct) via header-only
+/// `AotStore.peek_path` for the newest compatible `.aot` entry matching
+/// `mod_name`, `pe_header_bytes`'s `SizeOfImage`, `IMAGE_FILE_RELOCS_STRIPPED`,
+/// LSE2/CPU-feature safety gates, and either plain or `.rdata`-folded
+/// `codegen_hash`. Returns `.None` without side effects when nothing matches.
+/// Full 128-bit `image_hash`, `knobs`, and `cg128` verification still runs when
+/// the module is loaded.
+pub fn find_cached_exe_preferred_base(
+    mod_name: str,
+    pe_header_bytes: [u8],
+    primary_dir: Option<str>,
+    fallback_dir: Option<str>,
+    can_use_lse2: bool,
+    jit_lse2: bool,
+    aot_lse2: bool,
+    aot_opt: bool,
+    aot_cpu_feats: u32,
+    host_cpu_feats: u32,
+) -> Option<u64> needs { std.sys.Fs } {
+    let .Ok(pe) = try pe_image.Pe.parse(pe_header_bytes) else { return .None }
+    let norm = x86_aot_cache.normalize_module_name(path_basename(mod_name))
+    if norm.is_empty() {
+        return .None
+    }
+    let pe_base = pe.headers.image_base
+    let pe_size = pe.headers.size_of_image.to_u64()
+    if pe_size == 0u64 {
+        return .None
+    }
+    let (ro_lo, ro_hi) = find_pe_rdata_ro_range(pe, pe_size)
+    let policy = AotLoadPolicy {
+        can_use_lse2
+        jit_lse2
+        aot_lse2
+        aot_opt
+        pin_ymm_hi: false
+        aot_cpu_feats
+        host_cpu_feats
+    }
+    let cand_flags = aot_load_flag_candidates(policy)
+    let cand_specs: Vec<(x86_jit.JitOptions, [u64; 2])> = Vec.with_capacity(cand_flags.len())
+    for cf in cand_flags {
+        let c_opts = x86_aot_cache.runner_aot_jit_opts_with_flags(cf)
+        let c_cg128 = x86_aot_cache.compute_codegen_hash_128(c_opts, 0u64)
+        cand_specs.push((c_opts, c_cg128))
+    }
+    let want_lse2 = can_use_lse2 && (jit_lse2 || aot_lse2)
+    let has_host_feats = (host_cpu_feats & x86_aot_cache.AOT_HOST_BASELINE_CPU_FEATS) != 0u32
+    let relocs_stripped = pe.headers.relocs_stripped()
+    if primary_dir is .Some(pd) {
+        if peek_cached_exe_base_in_dir(
+            pd, norm, pe_base, pe_size, relocs_stripped, ro_lo, ro_hi,
+            cand_specs.view_of(), want_lse2, has_host_feats,
+        ) is .Some(b) {
+            return .Some(b)
+        }
+    }
+    if fallback_dir is .Some(fd) {
+        let same = match primary_dir {
+            .Some(pd) => pd == fd
+            .None => false
+        }
+        if !same {
+            return peek_cached_exe_base_in_dir(
+                fd, norm, pe_base, pe_size, relocs_stripped, ro_lo, ro_hi,
+                cand_specs.view_of(), want_lse2, has_host_feats,
+            )
+        }
+    }
+    .None
+}
+
+/// Before launching worker pools or mapping the guest executable in the
+/// standalone CLI wrapper, select the main `.exe` mapping base that matches
+/// any linked static AOT descriptor or compatible cached disk `.aot` entry (or
+/// the PE preferred base during `--prewarm-aot`). Retries ASLR via
+/// `reexec_self` (up to 16 attempts, respecting `PORT_NO_BASE_RETRY=1`) when a
+/// target base in `[0x1_0000_0000, 0x1_7F00_0000)` is occupied, and prepends
+/// `["--static-exe-base", <hex>]` when targeting a relocated non-preferred base
+/// that can currently be reserved.
+pub fn prepare_cli_aot_base(
+    args: [str],
+) -> Vec<str> needs { std.sys.Fs, std.sys.Env, port_guest_mem.GuestMemSys, OutputSink } {
+    let .Ok(.Run(cfg)) = try parse_args(args) else {
+        return clone_str_vec(args)
+    }
+    if cfg.static_exe_base.is_some()
+        || cfg.emit_static_o.is_some()
+        || cfg.knobs
+        || cfg.prewarm_shaders
+        || cfg.verify_pso_cache
+        || cfg.verify_vulkan_package
+        || cfg.list_exports
+        || (cfg.no_run && cfg.ops_report)
+    {
+        return clone_str_vec(args)
+    }
+    let env = RunnerEnv.from_host()
+    apply_host_bundle_defaults(mut env)
+    let in_bundle = env.bundle_contents.is_some()
+    let manifest_path: Option<str> = match cfg.manifest_path {
+        .Some(p) => .Some(p.clone())
+        .None => match env.manifest {
+            .Some(p) => .Some(p.clone())
+            .None => match env.bundle_contents {
+                .Some(bc) => {
+                    let cand = std.path.join(bundle_resources_dir(bc), "game.toml")
+                    if (std.sys.Fs.exists(cand) ?? false) { .Some(move cand) } else { .None }
+                }
+                .None => .None
+            }
+        }
+    }
+    let target_opt: Option<port_mapper.TargetConfig> = match manifest_path {
+        .Some(mp) => (try port_mapper.load_target_file(mp)).ok()
+        .None => .None
+    }
+    let man_opt: Option<port_manifest.manifest.GameManifest> = if target_opt is .Some(t) {
+        .Some(t.manifest.clone())
+    } else {
+        .None
+    }
+    let _ = apply_manifest_extra_fields(man_opt, cfg, mut env, false)
+    let prewarm_force = match env.prewarm_shaders_mode {
+        .Some(raw) => port_manifest.to_ascii_lower(raw.trim()) == "force"
+        .None => false
+    }
+    if env.prewarm_shaders || prewarm_force {
+        return clone_str_vec(args)
+    }
+    let aot_only = cfg.aot_only ?? (env.aot_only ?? false)
+    let jit_enabled = cfg.jit ?? (env.jit ?? (!aot_only && x86_exec.jit_available()))
+    let env_aot_bool: Option<bool> = match env.aot {
+        .Some(b) => .Some(b)
+        .None => match env.aot_mode {
+            .Some(m) => .Some(m != 0u8)
+            .None => .None
+        }
+    }
+    if cfg.jit == .Some(false) && cfg.aot == .Some(true) && cfg.aot_only.is_none() && !cfg.prewarm_aot {
+        aot_only = true
+    }
+    let aot_enabled = cfg.aot ?? (env_aot_bool ?? (jit_enabled || aot_only || in_bundle))
+    if !jit_enabled && !aot_only && aot_enabled && !cfg.prewarm_aot {
+        aot_enabled = false
+    }
+    let pin_ymm_hi_active = env.pin_ymm_hi && !aot_only
+    if pin_ymm_hi_active && !cfg.prewarm_aot {
+        aot_enabled = false
+    }
+    if !cfg.prewarm_aot && !aot_enabled {
+        return clone_str_vec(args)
+    }
+    if resolve_effective_static_exe_base(cfg.static_exe_base, env.bundle_contents, cfg.prewarm_aot, false) is .Some(b) && b != 0u64 {
+        return clone_str_vec(args)
+    }
+    let explicit_game_dir: Option<str> = match cfg.game_dir {
+        .Some(d) => .Some(d.clone())
+        .None => match env.game_dir {
+            .Some(d) => .Some(d.clone())
+            .None => match env.bundle_contents {
+                .Some(bc) => {
+                    let cand = std.path.join(bundle_resources_dir(bc), "Game")
+                    if (std.sys.Fs.exists(cand) ?? false) { .Some(move cand) } else { .None }
+                }
+                .None => .None
+            }
+        }
+    }
+    let pe_path_opt: Option<str> = match cfg.pe_path {
+        .Some(p) => .Some(p.clone())
+        .None => {
+            let exe_opt: Option<str> = match cfg.exe_name {
+                .Some(e) => .Some(e.clone())
+                .None => match target_opt {
+                    .Some(t) => t.manifest.exe.clone()
+                    .None => .None
+                }
+            }
+            match exe_opt {
+                .Some(exe) => match explicit_game_dir {
+                    .Some(gd) => .Some(std.path.join(gd, exe))
+                    .None => .Some(move exe)
+                }
+                .None => .None
+            }
+        }
+    }
+    let .Some(pe_path) = move pe_path_opt else { return clone_str_vec(args) }
+    let exe_name = path_basename(pe_path)
+    let norm_name = x86_aot_cache.normalize_module_name(exe_name)
+    if norm_name.is_empty() || should_skip_aot_module(parse_aot_skip_stems(env.aot_skip), norm_name) {
+        return clone_str_vec(args)
+    }
+    let .Some(hdr_bytes) = read_pe_header_prefix(pe_path) else {
+        return clone_str_vec(args)
+    }
+    let .Ok(pe) = try pe_image.Pe.parse(hdr_bytes.view_of()) else {
+        return clone_str_vec(args)
+    }
+    let pe_base = pe.headers.image_base
+    let pe_size = pe.headers.size_of_image.to_u64()
+    if pe_size == 0u64 {
+        return clone_str_vec(args)
+    }
+    let aot_flags = resolve_aot_flags(cfg, env)
+    let aot_lse2_explicit_off = cfg.aot_lse2 == .Some(false) || (cfg.aot_lse2.is_none() && env.aot_lse2 == .Some(false))
+    let can_use_lse2 = host_has_lse2_tso()
+    let jit_lse2 = env.jit_lse2 == .Some(true) && !aot_lse2_explicit_off
+    let host_cpu_feats = port_guest_mem.cpu_features()
+    let target_base_opt: Option<u64> = if cfg.prewarm_aot {
+        if pe_base >= AOT_EXE_BASE_MIN && pe_base < AOT_EXE_BASE_MAX && (pe_base & AOT_EXE_BASE_ALIGN_MASK) == 0u64 {
+            .Some(pe_base)
+        } else {
+            .None
+        }
+    } else {
+        let policy = AotLoadPolicy {
+            can_use_lse2
+            jit_lse2
+            aot_lse2: aot_flags.lse2_tso
+            aot_opt: aot_flags.opt_region
+            pin_ymm_hi: false
+            aot_cpu_feats: aot_flags.cpu_feats
+            host_cpu_feats
+        }
+        match find_static_aot_forced_base(exe_name, hdr_bytes.view_of(), policy) {
+            .Some(sb) => .Some(sb)
+            .None => {
+                let eff_aot_dir = resolve_effective_aot_dir(cfg.aot_dir, env)
+                let eff_aot_fb: Option<str> = match env.aot_fallback_dir {
+                    .Some(d) => .Some(d.clone())
+                    .None => match env.bundle_contents {
+                        .Some(bc) => .Some(std.path.join(bundle_resources_dir(bc), "AotCache"))
+                        .None => .None
+                    }
+                }
+                find_cached_exe_preferred_base(
+                    exe_name, hdr_bytes.view_of(), eff_aot_dir, eff_aot_fb,
+                    can_use_lse2, jit_lse2, aot_flags.lse2_tso, aot_flags.opt_region,
+                    aot_flags.cpu_feats, host_cpu_feats,
+                )
+            }
+        }
+    }
+    let .Some(target_base) = target_base_opt else {
+        return clone_str_vec(args)
+    }
+    let want_base_retry = match target_opt {
+        .Some(t) => t.manifest.preferred_base_retry ?? false
+        .None => false
+    }
+    let in_low_window = target_base >= PREFERRED_BASE_RETRY_MIN
+        && target_base < PREFERRED_BASE_RETRY_LIMIT
+        && pe_size <= PREFERRED_BASE_RETRY_LIMIT - target_base
+    if in_low_window && !env.no_base_retry && !port_guest_mem.can_reserve_exact(target_base, pe_size) {
+        let base_hex = win32_abi_core.format_hex_u64(target_base)
+        let size_hex = win32_abi_core.format_hex_u64(pe_size)
+        if env.base_retry_attempt < PREFERRED_BASE_RETRY_MAX_ATTEMPTS {
+            let next = env.base_retry_attempt + 1u32
+            log_verbose(cfg.verbose, "[aot] target exe base $base_hex+$size_hex occupied; re-execing ($next/$PREFERRED_BASE_RETRY_MAX_ATTEMPTS)")
+            let _ = (try port_guest_mem.reexec_self(next)).is_ok()
+        } else if target_base != pe_base || !want_base_retry {
+            emit_stderr_line("warning: [aot] target exe base $base_hex+$size_hex still occupied after $PREFERRED_BASE_RETRY_MAX_ATTEMPTS ASLR retries; continuing with relocated base")
+        }
+    }
+    if target_base != pe_base && port_guest_mem.can_reserve_exact(target_base, pe_size) {
+        let base_hex = win32_abi_core.format_hex_u64(target_base)
+        log_verbose(cfg.verbose, "[aot] reusing cached exe base $base_hex for $norm_name")
+        let out: Vec<str> = Vec.with_capacity(args.len() + 2u64)
+        out.push("--static-exe-base")
+        out.push(move base_hex)
+        for a in args {
+            out.push(a.clone())
+        }
+        return move out
+    }
+    clone_str_vec(args)
+}
+
+/// Run the full CLI host body with an explicit argument list (used by
+/// `port_runner_cli.main` when `prepare_cli_aot_base` injects a cached
+/// `--static-exe-base` hint).
+pub fn run_cli_main_with_args(args: [str]) -> u8 needs {
+    RunnerHostServices,
+    std.sys.Env,
+    std.tasks.Tasks,
+    std.sys.ProcSys,
+    port_metal4.Metal4Ffi,
+} {
+    provide { RunnerFastExitLive } {
+        let (code, _) = run_host_body(args, true, true)
+        code
     }
 }

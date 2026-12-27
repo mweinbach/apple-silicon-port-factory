@@ -53,6 +53,7 @@ pub struct RunnerConfig {
     pub upscaler: Option<str> = .None
     pub json_out: bool = false
     pub trace: bool = false
+    pub trace_exceptions: bool = false
     pub stub_report: bool = false
     pub no_builtin_overrides: bool = false
     pub guest_cmdline: Option<str> = .None
@@ -77,11 +78,12 @@ pub struct CliError {
     pub message: str
 }
 
-/// One parsed `<win_prefix>=<host_dir>` or `<drive>:<host_dir>` mount entry.
+/// One parsed `[removable:]<win_prefix>=<host_dir>` or `<drive>:<host_dir>` mount entry.
 @derive(Eq, Show)
 pub struct MountSpec {
     pub win_prefix: str
     pub host_root: str
+    pub removable: bool = false
 }
 
 /// Return a default empty `RunnerConfig`.
@@ -107,7 +109,7 @@ pub fn format_help() -> str {
           --game-dir <dir>        Host directory mounted as the game root
           --exe <name>            Executable filename override relative to --game-dir
           --drive-c <dir>         Host directory backing virtual C:\\
-          --mount <win>=<host>    Add extra Windows mount (e.g. D:\\=/path/to/dir)
+          --mount <win>=<host>    Add extra Windows mount (e.g. D:\\=/path/to/dir; use removable:R:\\=HOST for a removable guest drive)
           --report-json <path>    Write a JSON run summary to <path>
           --ops-report            Audit PE32+ executable instructions and imports
           --no-run                Load/audit only without executing guest code
@@ -151,6 +153,7 @@ pub fn format_help() -> str {
           --upscaler <mode>       Upscaler policy (temporal|spatial|off)
           --json                  Emit structured JSON output to stdout
           --trace                 Enable verbose GPU/host-call tracing (same as PORT_TRACE_GPU=1)
+          --trace-exceptions      Enable guest exception tracing (same as PORT_TRACE_EXCEPTIONS=1)
           --stub-report           Print summary of hit runtime stubs/unimplemented APIs on exit
           --no-builtin-overrides  Disable manifest/env builtin DLL routing overrides
           --guest-cmdline <raw>   Verbatim Windows command line for GetCommandLine{A,W} and CRT argv
@@ -187,6 +190,7 @@ pub fn format_help() -> str {
           PORT_CPU_MODE                   Guest CPU topology mode (all|p_cores|cap)
           PORT_CPU_MAX_CORES              Cap on guest logical CPUs when mode=cap
           PORT_INTERP_LOOPS               1/true to enable interpreter loop kernels when available
+          PORT_TRACE_EXCEPTIONS           1/true to enable guest exception tracing
           PORT_FAIL_ON_UNIMPL_OP          1/true to fail on unsupported opcodes
           PORT_REPORT_JSON                Default JSON summary output path
           PORT_BUILTIN_OVERRIDES          Optional DLL routing override list
@@ -645,7 +649,9 @@ priv fn is_ascii_letter(b: u8) -> bool {
 /// Parse one mount entry (`[removable:]<win_prefix>=<host_root>`, e.g. `D:\=/tmp/d` or `D=/tmp/d`).
 pub fn parse_mount_spec(raw: str) -> Option<MountSpec> {
     let trimmed = raw.trim()
+    let removable = false
     if port_manifest.to_ascii_lower(trimmed).starts_with("removable:") {
+        removable = true
         trimmed = trimmed[10u64..trimmed.len()].trim()
     }
     if trimmed.is_empty() {
@@ -667,7 +673,7 @@ pub fn parse_mount_spec(raw: str) -> Option<MountSpec> {
     } else {
         win_raw
     }
-    .Some(MountSpec { win_prefix, host_root: host_raw })
+    .Some(MountSpec { win_prefix, host_root: host_raw, removable })
 }
 
 /// Split `PORT_MOUNTS` on `;` and `,` into individual trimmed specs.

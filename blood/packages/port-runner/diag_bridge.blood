@@ -495,7 +495,14 @@ priv fn capture_d3d12_swapchain_png(
                                                     .Ok(cl) => {
                                                         let dst_loc = d3d12_cmdlist.TextureCopyLocation.footprint(rb, fp.footprint)
                                                         let src_loc = d3d12_cmdlist.TextureCopyLocation.subresource(bid, 0u32)
-                                                        let ok = (try be.cmd.copy_texture_region(be.dev, cl, dst_loc, 0u32, 0u32, 0u32, src_loc, .None)).is_ok()
+                                                        // Drain prior queue work and insert a Metal 4 cross-queue
+                                                        // device-visibility barrier before reading the back buffer
+                                                        // (matching `finish_present_blit` and Rust `swapchain.rs`)
+                                                        // without mutating D3D12 tracked subresource state.
+                                                        let sync_barrier = d3d12_cmdlist.ResourceBarrier.Aliasing { before: .None, after: .None }
+                                                        let ok = (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()
+                                                            && (try be.cmd.resource_barrier(mut be.dev, cl, [sync_barrier])).is_ok()
+                                                            && (try be.cmd.copy_texture_region(be.dev, cl, dst_loc, 0u32, 0u32, 0u32, src_loc, .None)).is_ok()
                                                             && (try be.cmd.close_command_list(be.dev, cl)).is_ok()
                                                             && (try be.cmd.execute_command_lists(mut be.dev, qid, [cl])).is_ok()
                                                             && (try be.cmd.queue_wait_idle(be.dev, qid)).is_ok()

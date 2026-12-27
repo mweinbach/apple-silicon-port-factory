@@ -450,19 +450,67 @@ priv fn vfs_resolve_and_stat(
     .Ok((move norm_win, move host_path, st))
 }
 
-priv fn vfs_read_regular(
+priv fn vfs_read_regular_range_capped(
     state: GpuVendorState,
     win_path: str,
-) -> Result<(str, std.sys.Stat, Vec<u8>), i32> needs { std.sys.Fs } {
-    let (norm_win, host_path, st) = match vfs_resolve_and_stat(state, win_path) {
+    offset: u64,
+    size: u64,
+    max_request_bytes: u64,
+) -> Result<Vec<u8>, i32> needs { std.sys.Fs } {
+    let (_, host_path, st) = match vfs_resolve_and_stat(state, win_path) {
         .Ok(t) => t
         .Err(hr) => return .Err(hr)
     }
-    let data = match (try std.sys.Fs.read_regular_bounded_nofollow(host_path, MAX_DSTORAGE_FILE_BYTES)) {
-        .Ok(b) => std.bytes.Bytes.into_vec(move b)
-        .Err(e) => return .Err(map_io_error_hr(e))
+    let .Ok(end) = (try port_bytes.checked_add_u64(offset, size)) else {
+        return .Err(E_DSTORAGE_END_OF_FILE)
     }
-    .Ok((move norm_win, st, move data))
+    if end > st.len {
+        return .Err(E_DSTORAGE_END_OF_FILE)
+    }
+    if size > max_request_bytes {
+        return .Err(E_OUTOFMEMORY)
+    }
+    if size == 0u64 {
+        return .Ok(Vec.new())
+    }
+    let fd = match (try std.sys.Fs.open(host_path, .ReadNonBlockNoFollow)) {
+        .Ok(f) => f
+        .Err(e) => {
+            if (try std.sys.Fs.lstat(host_path)) is .Ok(st2) && !(st2.kind is .File) {
+                return .Err(E_ACCESSDENIED)
+            }
+            return .Err(map_io_error_hr(e))
+        }
+    }
+    let res: Result<Vec<u8>, i32> = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(fst) if !(fst.kind is .File) => .Err(E_ACCESSDENIED)
+        .Ok(fst) if end > fst.len => .Err(E_DSTORAGE_END_OF_FILE)
+        .Ok(_) => {
+            let buf = std.bytes.Bytes.with_capacity(size)
+            let got: u64 = 0u64
+            let err_hr: Option<i32> = .None
+            while got < size {
+                match (try std.sys.Fs.read_at(fd, offset + got, size - got, mut buf)) {
+                    .Ok(0u64) => {
+                        err_hr = .Some(E_DSTORAGE_END_OF_FILE)
+                        break
+                    }
+                    .Ok(n) => { got += n }
+                    .Err(e) => {
+                        err_hr = .Some(map_io_error_hr(e))
+                        break
+                    }
+                }
+            }
+            match err_hr {
+                .Some(hr) => .Err(hr)
+                .None => .Ok(std.bytes.Bytes.into_vec(move buf))
+            }
+        }
+        .Err(e) => .Err(map_io_error_hr(e))
+    }
+    std.sys.Fs.close_quiet(move fd)
+    res
 }
 
 priv fn ds_iid_matches_or_null(riid_va: u64, kind: ComKind) -> bool needs { port_guest_mem.GuestMemSys } {
@@ -755,7 +803,7 @@ pub fn dstorage_factory_open_file(
     if guest_path.is_empty() {
         return E_INVALIDARG
     }
-    let (norm_win, st, data) = match vfs_read_regular(state, guest_path) {
+    let (norm_win, _, st) = match vfs_resolve_and_stat(state, guest_path) {
         .Ok(t) => t
         .Err(hr) => return hr
     }
@@ -768,7 +816,7 @@ pub fn dstorage_factory_open_file(
         closed: false
         win_path: move norm_win
         file_index: f_idx
-        cached_len: data.len()
+        cached_len: st.len
         attrs: stat_attrs(st)
         ctime
         mtime
@@ -1213,20 +1261,7 @@ priv fn read_request_source(
                 return .Err(E_HANDLE)
             }
             let win_path = state.ds_files[fidx].win_path.clone()
-            let (_, _, file_data) = match vfs_read_regular(state, win_path) {
-                .Ok(t) => t
-                .Err(hr) => return .Err(hr)
-            }
-            let size_u64 = size.to_u64()
-            let .Ok(end) = (try port_bytes.checked_add_u64(offset, size_u64)) else {
-                return .Err(E_DSTORAGE_END_OF_FILE)
-            }
-            if end > file_data.len() {
-                return .Err(E_DSTORAGE_END_OF_FILE)
-            }
-            let slice_out = std.bytes.Bytes.with_capacity(size_u64)
-            slice_out.push_bytes(file_data.view_range(offset, end))
-            .Ok(std.bytes.Bytes.into_vec(move slice_out))
+            vfs_read_regular_range_capped(state, win_path, offset, size.to_u64(), MAX_DSTORAGE_FILE_BYTES)
         }
         .Memory { ptr, size } => {
             let size_u64 = size.to_u64()

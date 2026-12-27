@@ -741,6 +741,10 @@ pub fn main() -> u8 {
         CliSyms,
         CliProcFfi,
     } {
+        let raw_args = std.os.args()
+        let eff_args = port_runner.prepare_cli_aot_base(raw_args.view_of())
+        let injected_base = eff_args.len() != raw_args.len()
+
         let seq_state = std.sync.Shared.new_mutex(SpawnSeqState { next_handle_id: 1u64 })
         let spawn_ctx: u64 = match std.hot.try_box_new_shared<std.sync.Shared<std.sync.Mutex<SpawnSeqState>>>(move seq_state) {
             .Ok(h) => h
@@ -761,7 +765,11 @@ pub fn main() -> u8 {
         }
 
         let stage_pool_opt = start_stage_worker_pool_from_env(port_metal4.logical_cpu_count())
-        let code = port_runner.run_cli_main()
+        let code = if injected_base {
+            port_runner.run_cli_main_with_args(eff_args.view_of())
+        } else {
+            port_runner.run_cli_main()
+        }
         if move stage_pool_opt is .Some(pool) {
             let flush_ms = resolve_stage_flush_timeout_ms(code)
             let grace_ms = if code == 0u8 { DEFAULT_STAGE_JOIN_GRACE_MS } else { DEFAULT_STAGE_NONZERO_JOIN_GRACE_MS }

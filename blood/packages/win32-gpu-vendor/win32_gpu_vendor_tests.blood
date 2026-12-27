@@ -982,3 +982,41 @@ test "DirectStorage retired-VA quarantine, all GPU destinations, custom codec, a
         free_scratch(base, len)
     }
 }
+
+test "dstorage bounded read_at reads past request cap without slurping and enforces bounds" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let payload = std.bytes.of_str("0123456789ABCDEF")
+        write_memfs_bytes("/drive_c/Assets/big.bin", move payload)?
+        std.sys.Fs.symlink("/drive_c/Assets/big.bin", "/drive_c/Assets/big_link.bin")?
+        std.sys.Fs.make_dir_all("/drive_c/Assets/subdir")?
+
+        let st = GpuVendorState.new()
+        let vfs = make_test_vfs()?
+        st.set_vfs(move vfs)
+
+        // File length (16) exceeds per-request cap (8): valid sub-range reads at offsets
+        // past the cap succeed while a single request larger than the cap fails.
+        let r0 = vfs_read_regular_range_capped(st, "C:\\Assets\\big.bin", 0u64, 4u64, 8u64)
+        assert r0 is .Ok(b0) && b0.len() == 4u64 && b0[0] == '0' && b0[3] == '3'
+        let r1 = vfs_read_regular_range_capped(st, "C:\\Assets\\big.bin", 10u64, 6u64, 8u64)
+        assert r1 is .Ok(b1) && b1.len() == 6u64 && b1[0] == 'A' && b1[5] == 'F'
+        let r_zero = vfs_read_regular_range_capped(st, "C:\\Assets\\big.bin", 16u64, 0u64, 8u64)
+        assert r_zero is .Ok(bz) && bz.is_empty()
+
+        // Oversize single request, past-EOF, u64 overflow, symlink, dir, and missing file.
+        let r_over = vfs_read_regular_range_capped(st, "C:\\Assets\\big.bin", 0u64, 9u64, 8u64)
+        assert r_over is .Err(hr_o) && hr_o == E_OUTOFMEMORY
+        let r_eof = vfs_read_regular_range_capped(st, "C:\\Assets\\big.bin", 12u64, 5u64, 8u64)
+        assert r_eof is .Err(hr_e) && hr_e == E_DSTORAGE_END_OF_FILE
+        let r_ovf = vfs_read_regular_range_capped(st, "C:\\Assets\\big.bin", std.u64.MAX - 2u64, 4u64, 8u64)
+        assert r_ovf is .Err(hr_v) && hr_v == E_DSTORAGE_END_OF_FILE
+        let r_sym = vfs_read_regular_range_capped(st, "C:\\Assets\\big_link.bin", 0u64, 4u64, 8u64)
+        assert r_sym is .Err(hr_s) && hr_s == E_ACCESSDENIED
+        let r_dir = vfs_read_regular_range_capped(st, "C:\\Assets\\subdir", 0u64, 0u64, 8u64)
+        assert r_dir is .Err(hr_d) && hr_d == E_ACCESSDENIED
+        let r_miss = vfs_read_regular_range_capped(st, "C:\\Assets\\nope.bin", 0u64, 1u64, 8u64)
+        assert r_miss is .Err(hr_m) && hr_m == hresult_from_win32(ERROR_FILE_NOT_FOUND)
+
+        st.destroy()
+    }
+}
