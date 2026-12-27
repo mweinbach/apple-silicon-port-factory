@@ -788,12 +788,25 @@ pub fn op_legacy_ngen_try_enumerate_fusion_cache(
     let sentinel_name = "index"
     sentinel_name.push(format_u32_hex_lower(index))
     sentinel_name.push(".dat")
+    let saved_pin_le = win32_rt_base.tls_get_last_error()
+    win32_rt_base.tls_set_last_error(0u32)
     let pin = match MscorwksCoreHost.lock_sentinel(cache, sentinel_name) {
         .Handled(tok) => {
-            if tok == 0u64 { return S_FALSE }
+            if tok == 0u64 {
+                let err = win32_rt_base.tls_get_last_error()
+                if err != 0u32 && err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND {
+                    return hresult_from_win32(err)
+                }
+                win32_rt_base.tls_set_last_error(saved_pin_le)
+                return S_FALSE
+            }
+            win32_rt_base.tls_set_last_error(saved_pin_le)
             tok
         }
-        .Unavailable => return S_FALSE
+        .Unavailable => {
+            win32_rt_base.tls_set_last_error(saved_pin_le)
+            return S_FALSE
+        }
     }
     let cur_latest = match zap_read_dword(INDEX_ROOT, "LatestIndex") {
         .Ok(v) => v

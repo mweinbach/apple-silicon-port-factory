@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shdocvw/automation296.rs (LGPL-2.1-or-later).
+// Ordinal slots follow Wine 12.0-rc2 dlls/shdocvw/shdocvw.spec.
+// Copyright 2001-2025 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unlocked (`ShdocvwExtStateLease`) dispatchers for `CIEFrameClassFactory`
+/// (`#194` `IECleanUpAutomationObject`, `#195` `IEOnFirstBrowserCreation`,
+/// COM `Release`/`CreateInstance`/`LockServer`) and `CIEDDE` (`#196`
+/// `IEDDE_WindowDestroyed`, `#197` `IEDDE_NewWindow`, `CB_SLOT_IEDDE_CALLBACK`),
+/// releasing `ShdocvwExtState` across COM registration/revocation, DDEML calls,
+/// `SendMessageTimeoutA(WM_IEDDE_DISPATCH)`, and guest COM callbacks so
+/// re-entrant calls into slot `0x7D` do not fail with `BUSY`.
+namespace win32_shdocvw_ext
+
+priv fn shd_ext_alloc_u(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtStateLease
+} {
+    let .Some(st) = ShdocvwExtStateLease.take() else { return 0u64 }
+    let p = heap_alloc(mut st, bytes)
+    ShdocvwExtStateLease.put(move st)
+    p
+}
+
+priv fn shd_ext_free_u(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtStateLease
+} {
+    if ptr == 0u64 { return }
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        heap_free(mut st, ptr)
+        ShdocvwExtStateLease.put(move st)
+    }
+}
+
+priv fn shd_ext_alloc_wstr_u(s: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtStateLease
+} {
+    let .Some(st) = ShdocvwExtStateLease.take() else { return 0u64 }
+    let p = heap_alloc_str_wide_z(mut st, s)
+    ShdocvwExtStateLease.put(move st)
+    p
+}
+
+priv fn shd_held_com_dec_u(id: u64) needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    if id == 0u64 { return }
+    let release_ptr = 0u64
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.held_com.remove(id) is .Some(hc) {
+            if hc.refs <= 1u32 {
+                release_ptr = hc.ptr
+            } else {
+                let next = hc
+                next.refs = next.refs - 1u32
+                st.held_com.insert(id, next)
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if release_ptr != 0u64 { checked_release_raw(release_ptr) }
+}
+
+priv fn shd_iecf_finalize_u(id: u64) needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let held_id = 0u64
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.iecf_data.remove(id) is .Some(sd) {
+            if !sd.com_alive && sd.pins == 0u32 {
+                held_id = sd.held_id
+                heap_free(mut st, sd.base)
+            } else {
+                st.iecf_data.insert(id, sd)
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    shd_held_com_dec_u(held_id)
+}
+
+priv fn shd_iecf_unpin_u(id: u64) needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let check = false
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.iecf_data.remove(id) is .Some(sd) {
+            let next = sd
+            if next.pins > 0u32 { next.pins = next.pins - 1u32 }
+            st.iecf_data.insert(id, next)
+            check = true
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    if check { shd_iecf_finalize_u(id) }
+}
+
+priv fn shd_iecf_release_raw_u(this_va: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st) = ShdocvwExtStateLease.take() else { return .None }
+    if st.destroyed {
+        ShdocvwExtStateLease.put(move st)
+        return .Some(0u32)
+    }
+    let .Some(hdr) = iecf_header_valid(st, this_va) else {
+        ShdocvwExtStateLease.put(move st)
+        return .Some(0u32)
+    }
+    if hdr.refs <= 1u32 {
+        let _ = st.iecf_headers.remove(this_va)
+        let leftover = iecf_take_held(mut st, hdr.id, .None)
+        if st.iecf_data.remove(hdr.id) is .Some(sd) {
+            let next = sd
+            next.com_alive = false
+            st.iecf_data.insert(hdr.id, next)
+        }
+        ShdocvwExtStateLease.put(move st)
+        shd_held_com_dec_u(leftover)
+        shd_iecf_finalize_u(hdr.id)
+        .Some(0u32)
+    } else {
+        let next = hdr
+        next.refs = next.refs - 1u32
+        let rem = next.refs
+        st.iecf_headers.insert(this_va, next)
+        ShdocvwExtStateLease.put(move st)
+        .Some(rem)
+    }
+}
+
+priv fn shd_iecf_release_u(this_va: u64) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    let dead = st.destroyed
+    ShdocvwExtStateLease.put(move st)
+    if dead { return .Fallback }
+    match shd_iecf_release_raw_u(this_va) {
+        .Some(v) => .Handled(v.to_u64())
+        .None => .StateUnavailable
+    }
+}
+
+priv fn shd_iecf_create_instance_u(
+    this_va: u64,
+    p_unk_outer: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let iid_opt = read_guid_checked(riid_va)
+    let .Some(st) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        ShdocvwExtStateLease.put(move st)
+        return .Fallback
+    }
+    if !write_u64_checked_auto(st, ppv_va, 0u64) {
+        ShdocvwExtStateLease.put(move st)
+        return .Handled(i32_to_rax(E_POINTER))
+    }
+    let .Some(cf_id) = iecf_pin(mut st, this_va) else {
+        ShdocvwExtStateLease.put(move st)
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    ShdocvwExtStateLease.put(move st)
+    let .Some(iid) = iid_opt else {
+        shd_iecf_unpin_u(cf_id)
+        return .Handled(i32_to_rax(E_POINTER))
+    }
+    if p_unk_outer != 0u64 {
+        shd_iecf_unpin_u(cf_id)
+        return .Handled(i32_to_rax(CLASS_E_NOAGGREGATION))
+    }
+    let tid = ShdocvwExtHost.current_tid()
+    let (held_id, ptr): (u64, u64) = match ShdocvwExtStateLease.take() {
+        .Some(st1) => {
+            let hid = iecf_take_held(mut st1, cf_id, .Some(tid))
+            let p = if hid != 0u64 { held_com_ptr(st1, hid) } else { 0u64 }
+            ShdocvwExtStateLease.put(move st1)
+            (hid, p)
+        }
+        .None => return .StateUnavailable
+    }
+    if held_id == 0u64 {
+        shd_iecf_unpin_u(cf_id)
+        return .Handled(i32_to_rax(E_FAIL))
+    }
+    let scratch = shd_ext_alloc_u(24u64)
+    let (hr, local_out) = if scratch == 0u64 {
+        (E_OUTOFMEMORY, 0u64)
+    } else {
+        let _ = (try port_guest_mem.write_from(scratch, iid.bytes)).is_ok()
+        let out_va = scratch + 16u64
+        wr_u64_raw(out_va, 0u64)
+        let qhr = checked_slot_hr(ptr, 0u64, scratch, out_va, 0u64, 0u64, 0u64, 0u64, 0u64)
+        let out_ptr = rd_u64_raw(out_va)
+        shd_ext_free_u(scratch)
+        (qhr, out_ptr)
+    }
+    shd_held_com_dec_u(held_id)
+    shd_iecf_unpin_u(cf_id)
+    if hr >= 0i32 {
+        if local_out == 0u64 { return .Handled(i32_to_rax(E_NOINTERFACE)) }
+        let wrote = match ShdocvwExtStateLease.take() {
+            .Some(st2) => {
+                let ok = write_u64_checked_auto(st2, ppv_va, local_out)
+                ShdocvwExtStateLease.put(move st2)
+                ok
+            }
+            .None => false
+        }
+        if !wrote {
+            checked_release_raw(local_out)
+            return .Handled(i32_to_rax(E_POINTER))
+        }
+    }
+    .Handled(i32_to_rax(hr))
+}
+
+priv fn shd_iecf_lock_server_u(this_va: u64, f_lock: i32) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        ShdocvwExtStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(cf_id) = iecf_pin(mut st, this_va) else {
+        ShdocvwExtStateLease.put(move st)
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    ShdocvwExtStateLease.put(move st)
+    if f_lock != WIN_FALSE { ShdocvwExtHost.lock_module() } else { ShdocvwExtHost.unlock_module() }
+    shd_iecf_unpin_u(cf_id)
+    .Handled(i32_to_rax(S_OK))
+}
+
+priv fn shd_drain_deferred_dde_uninit_u(cur_tid: u32) needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let retired_dti: Option<DdeThreadInfo> = .None
+    let mine: Vec<u32> = []
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.iedde.threads.get_cloned(cur_tid) is .Some(d) {
+            if d.retired && !iedde_has_window_on_tid(st, cur_tid) {
+                retired_dti = st.iedde.threads.remove(cur_tid)
+            }
+        }
+        let kept: Vec<DeferredDdeUninit> = []
+        for i in 0u64..st.iedde.deferred_uninit.len() {
+            let entry = st.iedde.deferred_uninit[i]
+            if entry.tid == cur_tid {
+                mine.push(entry.id_inst)
+            } else {
+                kept.push(entry)
+            }
+        }
+        st.iedde.deferred_uninit = move kept
+        ShdocvwExtStateLease.put(move st)
+    }
+    let still_busy: Vec<u32> = []
+    if retired_dti is .Some(dti) {
+        if destroy_dde_thread_info_raw(dti) is .Some(id_inst) {
+            still_busy.push(id_inst)
+        }
+    }
+    for i in 0u64..mine.len() {
+        let id_inst = mine[i]
+        if ShdocvwExtHost.dde_uninitialize(id_inst) == WIN_FALSE {
+            still_busy.push(id_inst)
+        }
+    }
+    if !still_busy.is_empty() && ShdocvwExtStateLease.take() is .Some(st2) {
+        for i in 0u64..still_busy.len() {
+            st2.iedde.deferred_uninit.push(DeferredDdeUninit { tid: cur_tid, id_inst: still_busy[i] })
+        }
+        ShdocvwExtStateLease.put(move st2)
+    }
+}
+
+priv fn shd_iedde_automation_started_u() needs { ShdocvwExtHost, ShdocvwExtStateLease } {
+    let target_hwnd = 0u64
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if !st.iedde.automation_started && st.iedde.has_delayed_exit {
+            let tid = st.iedde.delayed_tid
+            st.iedde.has_delayed_exit = false
+            st.iedde.delayed_tid = 0u32
+            for i in 0u64..st.iedde.windows.len() {
+                if st.iedde.windows[i].tid == tid {
+                    target_hwnd = st.iedde.windows[i].hwnd
+                    break
+                }
+            }
+            if target_hwnd == 0u64 && !st.iedde.windows.is_empty() {
+                target_hwnd = st.iedde.windows[0u64].hwnd
+            }
+        }
+        st.iedde.automation_started = true
+        ShdocvwExtStateLease.put(move st)
+    }
+    if target_hwnd != 0u64 && ShdocvwExtHost.is_window(target_hwnd) {
+        let _ = ShdocvwExtHost.post_message_w(target_hwnd, WM_IEDDE_DELAYED_EXECUTE, 0u64, 0u64)
+    }
+}
+
+priv fn shd_ie_on_first_browser_creation_u(punk: u64) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    let dead = st0.destroyed
+    ShdocvwExtStateLease.put(move st0)
+    if dead { return .Fallback }
+    let tid = ShdocvwExtHost.current_tid()
+    shd_drain_deferred_dde_uninit_u(tid)
+
+    let retained_ptr = 0u64
+    if punk >= MIN_USER_ADDR && verify_iunknown(punk) {
+        if checked_add_ref(punk).is_ok() {
+            retained_ptr = punk
+        }
+    }
+
+    let need_register = false
+    let old_held = 0u64
+    let ie_cf = 0u64
+    let ie_sid = 0u64
+    let med_cf = 0u64
+    let med_sid = 0u64
+    let release_ie_cf = 0u64
+    let drop_retained = 0u64
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        let retained_id = if retained_ptr != 0u64 { held_com_new(mut st, retained_ptr) } else { 0u64 }
+        let replaced = false
+        if st.auto_ie is .Some(ie) {
+            if ie.cookie != 0u32 && st.iecf_headers.contains(ie.ptr) {
+                old_held = iecf_replace_held(mut st, ie.state_id, retained_id, tid)
+                retained_id = 0u64
+                replaced = true
+            }
+        }
+        if !replaced {
+            if iecf_alloc(mut st, retained_id, tid) is .Some((p1, s1)) {
+                if iecf_alloc(mut st, 0u64, 0u32) is .Some((p2, s2)) {
+                    ie_cf = p1
+                    ie_sid = s1
+                    med_cf = p2
+                    med_sid = s2
+                    need_register = true
+                } else {
+                    release_ie_cf = p1
+                }
+            } else {
+                drop_retained = retained_id
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    } else {
+        if retained_ptr != 0u64 { checked_release_raw(retained_ptr) }
+        return .StateUnavailable
+    }
+    shd_held_com_dec_u(old_held)
+    shd_held_com_dec_u(drop_retained)
+    if release_ie_cf != 0u64 { let _ = shd_iecf_release_raw_u(release_ie_cf) }
+
+    if need_register {
+        let ie_reg = ShdocvwExtHost.co_register_class_object(
+            clsid_internet_explorer(), ie_cf, AUTO_CLSCTX_LOCAL_SERVER, AUTO_REGCLS_MULTIPLEUSE,
+        )
+        let med_reg = ShdocvwExtHost.co_register_class_object(
+            clsid_internet_explorer_medium(), med_cf, AUTO_CLSCTX_LOCAL_SERVER, AUTO_REGCLS_MULTIPLEUSE,
+        )
+        let ie_cookie = match ie_reg { .Ok(c) => c, .Err(_) => 0u32 }
+        let med_cookie = match med_reg { .Ok(c) => c, .Err(_) => 0u32 }
+        let lose_ie_cookie = 0u32
+        let lose_ie_cf = 0u64
+        let lose_med_cookie = 0u32
+        let lose_med_cf = 0u64
+        if ShdocvwExtStateLease.take() is .Some(st2) {
+            if st2.auto_ie.is_none() && ie_cookie != 0u32 {
+                st2.auto_ie = .Some(RegisteredFactory { ptr: ie_cf, state_id: ie_sid, cookie: ie_cookie })
+            } else {
+                lose_ie_cookie = ie_cookie
+                lose_ie_cf = ie_cf
+            }
+            if st2.auto_med.is_none() && med_cookie != 0u32 {
+                st2.auto_med = .Some(RegisteredFactory { ptr: med_cf, state_id: med_sid, cookie: med_cookie })
+            } else {
+                lose_med_cookie = med_cookie
+                lose_med_cf = med_cf
+            }
+            ShdocvwExtStateLease.put(move st2)
+        } else {
+            lose_ie_cookie = ie_cookie
+            lose_med_cookie = med_cookie
+        }
+        if lose_ie_cookie != 0u32 { let _ = ShdocvwExtHost.co_revoke_class_object(lose_ie_cookie) }
+        if lose_med_cookie != 0u32 { let _ = ShdocvwExtHost.co_revoke_class_object(lose_med_cookie) }
+        if lose_ie_cf != 0u64 {
+            let left = match ShdocvwExtStateLease.take() {
+                .Some(s) => { let h = iecf_take_held(mut s, ie_sid, .None); ShdocvwExtStateLease.put(move s); h }
+                .None => 0u64
+            }
+            shd_held_com_dec_u(left)
+            let _ = shd_iecf_release_raw_u(lose_ie_cf)
+        }
+        if lose_med_cf != 0u64 {
+            let left = match ShdocvwExtStateLease.take() {
+                .Some(s) => { let h = iecf_take_held(mut s, med_sid, .None); ShdocvwExtStateLease.put(move s); h }
+                .None => 0u64
+            }
+            shd_held_com_dec_u(left)
+            let _ = shd_iecf_release_raw_u(lose_med_cf)
+        }
+    }
+
+    shd_iedde_automation_started_u()
+    .Handled(0u64)
+}
+
+priv fn shd_ie_clean_up_automation_object_u() -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    let dead = st0.destroyed
+    ShdocvwExtStateLease.put(move st0)
+    if dead { return .Fallback }
+    let tid = ShdocvwExtHost.current_tid()
+    shd_drain_deferred_dde_uninit_u(tid)
+
+    let (ie_reg, med_reg, ie_held, med_held): (Option<RegisteredFactory>, Option<RegisteredFactory>, u64, u64) =
+        match ShdocvwExtStateLease.take() {
+            .Some(st) => {
+                let ir = std.mem.take(mut st.auto_ie)
+                let mr = std.mem.take(mut st.auto_med)
+                let ih = match ir { .Some(rf) => iecf_take_held(mut st, rf.state_id, .None), .None => 0u64 }
+                let mh = match mr { .Some(rf) => iecf_take_held(mut st, rf.state_id, .None), .None => 0u64 }
+                ShdocvwExtStateLease.put(move st)
+                (ir, mr, ih, mh)
+            }
+            .None => return .StateUnavailable
+        }
+    if ie_reg is .Some(rf) {
+        shd_held_com_dec_u(ie_held)
+        if rf.cookie != 0u32 { let _ = ShdocvwExtHost.co_revoke_class_object(rf.cookie) }
+        let _ = shd_iecf_release_raw_u(rf.ptr)
+    }
+    if med_reg is .Some(rf) {
+        shd_held_com_dec_u(med_held)
+        if rf.cookie != 0u32 { let _ = ShdocvwExtHost.co_revoke_class_object(rf.cookie) }
+        let _ = shd_iecf_release_raw_u(rf.ptr)
+    }
+    .Handled(0u64)
+}
+
+priv fn shd_dispatch_browser_common_u(
+    cmd: u32,
+    lparam: u64,
+    target_hwnd: u64,
+) -> (i32, u64) needs { ShdocvwExtHost, ShdocvwExtStateLease } {
+    if target_hwnd != 0u64 && target_hwnd != INVALID_HWND {
+        let hr = send_dde_dispatch(target_hwnd, cmd, lparam)
+        if hr != HRESULT_ERROR_BUSY { return (hr, target_hwnd) }
+    }
+    let registered: Vec<u64> = []
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        let i = st.iedde.windows.len()
+        while i > 0u64 {
+            i -= 1u64
+            registered.push(st.iedde.windows[i].hwnd)
+        }
+        ShdocvwExtStateLease.put(move st)
+    }
+    for j in 0u64..registered.len() {
+        let hw = registered[j]
+        let hr = send_dde_dispatch(hw, cmd, lparam)
+        if hr >= 0i32 { return (hr, hw) }
+    }
+    let classes: [str; 2] = ["IEFrame", "CabinetWClass"]
+    for c in 0u64..2u64 {
+        let prev = 0u64
+        for _ in 0u64..256u64 {
+            let hw = ShdocvwExtHost.find_window_ex_w(0u64, prev, classes[c])
+            if hw == 0u64 { break }
+            let hr = send_dde_dispatch(hw, cmd, lparam)
+            if hr >= 0i32 { return (hr, hw) }
+            prev = hw
+        }
+    }
+    (E_FAIL, 0u64)
+}
+
+priv fn shd_parse_winitem_u(s: str, pos: u64) -> Option<(ParsedWinTarget, u64)> needs {
+    ShdocvwExtStateLease
+} {
+    let .Some(st) = ShdocvwExtStateLease.take() else { return .None }
+    let r = parse_winitem(st, s, pos)
+    ShdocvwExtStateLease.put(move st)
+    r
+}
+
+priv fn shd_handle_www_list_windows_u(id_inst: u32, hsz_return: u64) -> u64 needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let ids: Vec<u32> = []
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        for i in 0u64..st.iedde.windows.len() { ids.push(st.iedde.windows[i].window_id) }
+        ShdocvwExtStateLease.put(move st)
+    }
+    let b = std.bytes.Bytes.with_capacity((ids.len() + 1u64) * 4u64)
+    for i in 0u64..ids.len() { b.push_u32_le(ids[i]) }
+    b.push_u32_le(0u32)
+    ShdocvwExtHost.dde_create_data_handle(id_inst, b.view_of(), hsz_return, CF_TEXT)
+}
+
+priv fn shd_handle_www_get_window_info_u(id_inst: u32, hsz_return: u64, item: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let target_hwnd = match shd_parse_winitem_u(item, 0u64) {
+        .Some((.Window(w), _)) => w.hwnd
+        .Some((.ActiveSentinel, _)) => 0u64
+        _ => return 0u64
+    }
+    let scratch = shd_ext_alloc_u(16u64)
+    if scratch == 0u64 { return 0u64 }
+    let url_out = scratch
+    let title_out = scratch + 8u64
+    let (hr_url, resolved) = shd_dispatch_browser_common_u(2u32, url_out, target_hwnd)
+    let bstr_url = rd_u64_raw(url_out)
+    if hr_url < 0i32 || bstr_url == std.u64.MAX {
+        shd_ext_free_u(scratch)
+        return 0u64
+    }
+    let tgt2 = if resolved != 0u64 { resolved } else { target_hwnd }
+    let (hr_title, _) = shd_dispatch_browser_common_u(3u32, title_out, tgt2)
+    let bstr_title = rd_u64_raw(title_out)
+    shd_ext_free_u(scratch)
+
+    let out_handle = 0u64
+    if hr_title >= 0i32 && bstr_title != std.u64.MAX && bstr_url != 0u64 && bstr_title != 0u64 {
+        if read_wide_bounded(bstr_url, INTERNET_MAX_URL_LENGTH) is .Some(u) {
+            if read_wide_bounded(bstr_title, INTERNET_MAX_URL_LENGTH) is .Some(t) {
+                let comb = make_quoted_wide(u.view_of())
+                comb.push(0x2Cu16)
+                let qt = make_quoted_wide(t.view_of())
+                for i in 0u64..qt.len() { comb.push(qt[i]) }
+                out_handle = create_return_string_object(id_inst, hsz_return, comb.view_of())
+            }
+        }
+    }
+    if hr_title >= 0i32 && bstr_title != std.u64.MAX { safe_sys_free_string(bstr_title) }
+    safe_sys_free_string(bstr_url)
+    out_handle
+}
+
+priv fn shd_handle_www_activate_u(id_inst: u32, hsz_return: u64, item: str) -> (u64, bool) needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let resolved: Option<DdeWinItem> = match shd_parse_winitem_u(item, 0u64) {
+        .Some((.Window(w), _)) => .Some(w)
+        .Some((.ActiveSentinel, _)) => {
+            let out_va = shd_ext_alloc_u(8u64)
+            let hr = E_FAIL
+            let active_hwnd = 0u64
+            if out_va != 0u64 {
+                let (h, _) = shd_dispatch_browser_common_u(4u32, out_va, 0u64)
+                hr = h
+                active_hwnd = rd_u64_raw(out_va)
+                shd_ext_free_u(out_va)
+            }
+            let found: Option<DdeWinItem> = .None
+            if ShdocvwExtStateLease.take() is .Some(st) {
+                if hr >= 0i32 && active_hwnd != 0u64 {
+                    for i in 0u64..st.iedde.windows.len() {
+                        if st.iedde.windows[i].hwnd == active_hwnd {
+                            found = .Some(st.iedde.windows[i])
+                            break
+                        }
+                    }
+                } else if !st.iedde.windows.is_empty() {
+                    found = .Some(st.iedde.windows[st.iedde.windows.len() - 1u64])
+                }
+                ShdocvwExtStateLease.put(move st)
+            }
+            found
+        }
+        _ => .None
+    }
+    let .Some(wi) = resolved else { return (0u64, false) }
+    if !ShdocvwExtHost.is_window(wi.hwnd) { return (0u64, false) }
+    if ShdocvwExtHost.get_foreground_window() != wi.hwnd {
+        let _ = ShdocvwExtHost.set_foreground_window(wi.hwnd)
+    }
+    if ShdocvwExtHost.is_iconic(wi.hwnd) {
+        let _ = ShdocvwExtHost.show_window(wi.hwnd, SW_RESTORE)
+    }
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(wi.window_id)
+    let h = ShdocvwExtHost.dde_create_data_handle(id_inst, b.view_of(), hsz_return, CF_TEXT)
+    (h, h != 0u64)
+}
+
+priv fn shd_handle_www_open_url_u(
+    id_inst: u32,
+    hsz_return: u64,
+    item: str,
+    new_window: bool,
+) -> (u64, bool) needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
+    if item.is_empty() || item.starts_with("*") { return (0u64, false) }
+    let .Some((url, p1)) = parse_dde_qstring(item, 0u64) else { return (0u64, false) }
+    if url.is_empty() { return (0u64, false) }
+    let .Some((_, p2)) = parse_dde_qstring(item, p1) else { return (0u64, false) }
+    let target_hwnd = if new_window {
+        0u64
+    } else {
+        match shd_parse_winitem_u(item, p2) {
+            .Some((.Window(w), _)) => w.hwnd
+            .Some((.ZeroSentinel, _)) => 0u64
+            _ => INVALID_HWND
+        }
+    }
+    let url_va = shd_ext_alloc_wstr_u(url)
+    let hwnd_va = shd_ext_alloc_u(8u64)
+    if url_va == 0u64 || hwnd_va == 0u64 {
+        shd_ext_free_u(url_va)
+        shd_ext_free_u(hwnd_va)
+        return (0u64, false)
+    }
+    wr_u64_raw(hwnd_va, target_hwnd)
+    let hr = ShdocvwExtHost.cdde_auto_navigate(url_va, hwnd_va, 0u32)
+    shd_ext_free_u(url_va)
+    shd_ext_free_u(hwnd_va)
+    let code: i32 = if hr >= 0i32 { -2i32 } else { -3i32 }
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(code.cast_unsigned())
+    let h = ShdocvwExtHost.dde_create_data_handle(id_inst, b.view_of(), hsz_return, CF_TEXT)
+    (h, hr >= 0i32)
+}
+
+priv fn shd_iedde_callback_u(
+    kind: u32,
+    format: u32,
+    first: u64,
+    second: u64,
+) -> ShdocvwExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let tid = ShdocvwExtHost.current_tid()
+    let .Some(st) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        ShdocvwExtStateLease.put(move st)
+        return .Fallback
+    }
+    let dti_opt = st.iedde.threads.get_cloned(tid)
+    let has_windows = !st.iedde.windows.is_empty()
+    ShdocvwExtStateLease.put(move st)
+    let .Some(dti) = dti_opt else { return .Handled(0u64) }
+    if dti.retired || dti.id_inst == 0u32 { return .Handled(0u64) }
+    let id_inst = dti.id_inst
+
+    let out = match kind {
+        XTYP_CONNECT => {
+            if !has_windows { 0u64 }
+            else if second == dti.hsz_service { 1u64 }
+            else {
+                match ShdocvwExtHost.dde_query_string_w(id_inst, second, MAX_DDE_TOPIC_CCH) {
+                    .Some(s) => if eq_ignore_ascii_case(s, "IEXPLORE") { 1u64 } else { 0u64 }
+                    .None => 0u64
+                }
+            }
+        }
+        XTYP_REQUEST => {
+            if format != CF_TEXT { 0u64 } else {
+                match ShdocvwExtHost.dde_query_string_w(id_inst, first, MAX_DDE_TOPIC_CCH) {
+                    .Some(topic) => {
+                        let item = ShdocvwExtHost.dde_query_string_w(id_inst, second, MAX_DDE_ITEM_CCH) ?? ""
+                        if eq_ignore_ascii_case(topic, "WWW_ListWindows") {
+                            shd_handle_www_list_windows_u(id_inst, dti.hsz_return)
+                        } else if eq_ignore_ascii_case(topic, "WWW_GetWindowInfo") {
+                            shd_handle_www_get_window_info_u(id_inst, dti.hsz_return, item)
+                        } else if eq_ignore_ascii_case(topic, "WWW_Activate") {
+                            let (h, _) = shd_handle_www_activate_u(id_inst, dti.hsz_return, item)
+                            h
+                        } else if eq_ignore_ascii_case(topic, "WWW_OpenURL") {
+                            let (h, _) = shd_handle_www_open_url_u(id_inst, dti.hsz_return, item, false)
+                            h
+                        } else if eq_ignore_ascii_case(topic, "WWW_OpenURLNewWindow") {
+                            let (h, _) = shd_handle_www_open_url_u(id_inst, dti.hsz_return, item, true)
+                            h
+                        } else { 0u64 }
+                    }
+                    .None => 0u64
+                }
+            }
+        }
+        XTYP_POKE => {
+            match ShdocvwExtHost.dde_query_string_w(id_inst, first, MAX_DDE_TOPIC_CCH) {
+                .Some(topic) => {
+                    let item = ShdocvwExtHost.dde_query_string_w(id_inst, second, MAX_DDE_ITEM_CCH) ?? ""
+                    if eq_ignore_ascii_case(topic, "WWW_Exit") {
+                        let (hr, _) = shd_dispatch_browser_common_u(6u32, 0u64, 0u64)
+                        if hr >= 0i32 { DDE_FACK } else { 0u64 }
+                    } else if eq_ignore_ascii_case(topic, "WWW_Activate") {
+                        let (h, ok) = shd_handle_www_activate_u(id_inst, dti.hsz_return, item)
+                        if h != 0u64 { let _ = ShdocvwExtHost.dde_free_data_handle(h) }
+                        if ok { DDE_FACK } else { 0u64 }
+                    } else if eq_ignore_ascii_case(topic, "WWW_OpenURL") {
+                        let (h, ok) = shd_handle_www_open_url_u(id_inst, dti.hsz_return, item, false)
+                        if h != 0u64 { let _ = ShdocvwExtHost.dde_free_data_handle(h) }
+                        if ok { DDE_FACK } else { 0u64 }
+                    } else { 0u64 }
+                }
+                .None => 0u64
+            }
+        }
+        XTYP_EXECUTE => {
+            match ShdocvwExtHost.dde_query_string_w(id_inst, first, MAX_DDE_TOPIC_CCH) {
+                .Some(topic) if eq_ignore_ascii_case(topic, "WWW_Exit") => {
+                    let delayed = false
+                    if ShdocvwExtStateLease.take() is .Some(st2) {
+                        if !st2.iedde.automation_started {
+                            st2.iedde.has_delayed_exit = true
+                            st2.iedde.delayed_tid = tid
+                            delayed = true
+                        }
+                        ShdocvwExtStateLease.put(move st2)
+                    }
+                    let ack = if delayed {
+                        DDE_FACK
+                    } else {
+                        let (hr, _) = shd_dispatch_browser_common_u(6u32, 0u64, 0u64)
+                        if hr >= 0i32 { DDE_FACK } else { 0u64 }
+                    }
+                    if ack != 0u64 {
+                        ShdocvwExtHost.signal_named_event("Local\\IEDDEExecuteEvent")
+                    }
+                    ack
+                }
+                _ => 0u64
+            }
+        }
+        _ => 0u64
+    }
+    .Handled(out)
+}
+
+priv fn shd_iedde_new_window_u(hwnd: u64) -> ShdocvwExtUnlockedResult needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    let dead = st0.destroyed
+    ShdocvwExtStateLease.put(move st0)
+    if dead { return .Fallback }
+    if hwnd == 0u64 || !ShdocvwExtHost.is_window(hwnd) { return .Handled(i32_to_rax(WIN_FALSE)) }
+    let (win_tid, win_pid) = ShdocvwExtHost.get_window_thread_process_id(hwnd)
+    if win_tid == 0u32 || win_pid != ShdocvwExtHost.current_pid() { return .Handled(i32_to_rax(WIN_FALSE)) }
+    let tid = ShdocvwExtHost.current_tid()
+    shd_drain_deferred_dde_uninit_u(tid)
+
+    let cb_va = 0u64
+    let done: Option<i32> = .None
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        if st.iedde.windows.len() >= MAX_DDE_WINDOWS || iedde_contains_hwnd(st, hwnd) {
+            done = .Some(WIN_FALSE)
+        } else {
+            let has_active_dti = match st.iedde.threads.get_cloned(tid) {
+                .Some(d) => !d.retired
+                .None => false
+            }
+            if has_active_dti {
+                let wid = iedde_alloc_window_id(mut st)
+                st.iedde.windows.push(DdeWinItem { window_id: wid, hwnd, tid })
+                done = .Some(WIN_TRUE)
+            } else {
+                cb_va = internal_cb_va(st, CB_SLOT_IEDDE_CALLBACK)
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    } else {
+        return .StateUnavailable
+    }
+    if done is .Some(rc) { return .Handled(i32_to_rax(rc)) }
+
+    let .Some(id_inst) = ShdocvwExtHost.dde_initialize_service(cb_va, IEDDE_CALLBACK_FLAGS) else {
+        return .Handled(i32_to_rax(WIN_FALSE))
+    }
+    let hsz_return = ShdocvwExtHost.dde_create_string_handle_w(id_inst, "Return")
+    if hsz_return == 0u64 {
+        let _ = ShdocvwExtHost.dde_uninitialize(id_inst)
+        return .Handled(i32_to_rax(WIN_FALSE))
+    }
+    let hsz_service = ShdocvwExtHost.dde_create_string_handle_w(id_inst, "IEXPLORE")
+    if hsz_service == 0u64 {
+        let _ = ShdocvwExtHost.dde_free_string_handle(id_inst, hsz_return)
+        let _ = ShdocvwExtHost.dde_uninitialize(id_inst)
+        return .Handled(i32_to_rax(WIN_FALSE))
+    }
+    if ShdocvwExtHost.dde_name_service(id_inst, hsz_service, DNS_REGISTER) == 0u64 {
+        let _ = ShdocvwExtHost.dde_free_string_handle(id_inst, hsz_service)
+        let _ = ShdocvwExtHost.dde_free_string_handle(id_inst, hsz_return)
+        let _ = ShdocvwExtHost.dde_uninitialize(id_inst)
+        return .Handled(i32_to_rax(WIN_FALSE))
+    }
+    let new_dti = DdeThreadInfo { id_inst, hsz_service, hsz_return, registered: true, retired: false }
+    let inserted = false
+    let discard: Option<DdeThreadInfo> = .None
+    if ShdocvwExtStateLease.take() is .Some(st2) {
+        if st2.iedde.windows.len() >= MAX_DDE_WINDOWS || iedde_contains_hwnd(st2, hwnd) {
+            discard = .Some(new_dti)
+        } else {
+            let already = match st2.iedde.threads.get_cloned(tid) {
+                .Some(d) => !d.retired
+                .None => false
+            }
+            if already {
+                discard = .Some(new_dti)
+            } else {
+                discard = st2.iedde.threads.remove(tid)
+                st2.iedde.threads.insert(tid, new_dti)
+            }
+            let wid = iedde_alloc_window_id(mut st2)
+            st2.iedde.windows.push(DdeWinItem { window_id: wid, hwnd, tid })
+            inserted = true
+        }
+        ShdocvwExtStateLease.put(move st2)
+    } else {
+        discard = .Some(new_dti)
+    }
+    if discard is .Some(dti) {
+        if destroy_dde_thread_info_raw(dti) is .Some(busy_id) {
+            if ShdocvwExtStateLease.take() is .Some(st3) {
+                st3.iedde.deferred_uninit.push(DeferredDdeUninit { tid, id_inst: busy_id })
+                ShdocvwExtStateLease.put(move st3)
+            }
+        }
+    }
+    .Handled(i32_to_rax(bool_to_win(inserted)))
+}
+
+priv fn shd_iedde_window_destroyed_u(hwnd: u64) -> ShdocvwExtUnlockedResult needs {
+    ShdocvwExtHost, ShdocvwExtStateLease
+} {
+    let .Some(st0) = ShdocvwExtStateLease.take() else { return .StateUnavailable }
+    let dead = st0.destroyed
+    ShdocvwExtStateLease.put(move st0)
+    if dead { return .Fallback }
+    let cur_tid = ShdocvwExtHost.current_tid()
+    shd_drain_deferred_dde_uninit_u(cur_tid)
+    if hwnd == 0u64 { return .Handled(i32_to_rax(WIN_FALSE)) }
+
+    let found = false
+    let destroy_dti: Option<DdeThreadInfo> = .None
+    if ShdocvwExtStateLease.take() is .Some(st) {
+        let pos = st.iedde.windows.len()
+        for i in 0u64..st.iedde.windows.len() {
+            if st.iedde.windows[i].hwnd == hwnd {
+                pos = i
+                break
+            }
+        }
+        if pos < st.iedde.windows.len() {
+            if (try st.iedde.windows.remove(pos)) is .Ok(removed) {
+                found = true
+                let any_left = iedde_has_window_on_tid(st, removed.tid)
+                if !any_left {
+                    if removed.tid == cur_tid {
+                        destroy_dti = st.iedde.threads.remove(cur_tid)
+                    } else if st.iedde.threads.remove(removed.tid) is .Some(info) {
+                        let next = info
+                        next.retired = true
+                        st.iedde.threads.insert(removed.tid, next)
+                    }
+                }
+                if st.iedde.windows.is_empty() || (!any_left && st.iedde.delayed_tid == removed.tid) {
+                    st.iedde.has_delayed_exit = false
+                    st.iedde.delayed_tid = 0u32
+                }
+            }
+        }
+        ShdocvwExtStateLease.put(move st)
+    } else {
+        return .StateUnavailable
+    }
+    if !found { return .Handled(i32_to_rax(WIN_FALSE)) }
+    if destroy_dti is .Some(dti) {
+        if destroy_dde_thread_info_raw(dti) is .Some(busy_id) {
+            if ShdocvwExtStateLease.take() is .Some(st2) {
+                st2.iedde.deferred_uninit.push(DeferredDdeUninit { tid: cur_tid, id_inst: busy_id })
+                ShdocvwExtStateLease.put(move st2)
+            }
+        }
+    }
+    .Handled(i32_to_rax(WIN_TRUE))
+}

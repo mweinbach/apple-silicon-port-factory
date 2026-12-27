@@ -799,16 +799,21 @@ pub fn free_lsa_mem(
 pub fn alloc_seci_record(
     mut st: BcryptSspiExtState,
     size: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    ensure_local_heap_alloc(mut st, size, true)
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
+    let saved = win32_rt_base.tls_get_last_error()
+    let res = alloc_local_mem(mut st, size, true, false, false)
+    win32_rt_base.tls_set_last_error(saved)
+    res
 }
 
 pub fn free_seci_record(
     mut st: BcryptSspiExtState,
     ptr: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, BcryptSspiExtHost } {
     if ptr != 0u64 {
-        let _ = local_heap_free(mut st, ptr)
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = free_local_mem(mut st, ptr)
+        win32_rt_base.tls_set_last_error(saved)
     }
 }
 

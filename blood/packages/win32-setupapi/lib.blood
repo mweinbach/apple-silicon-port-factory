@@ -563,6 +563,51 @@ pub fn has_default_display_id(state: SetupApiState) -> bool {
     false
 }
 
+/// Derive the standard PCI display `SPDRP_HARDWAREID` `REG_MULTI_SZ` list from
+/// `instance_id` (e.g. `PCI\\VEN_xxxx&DEV_yyyy&SUBSYS_zzzzzzzz&REV_rr\\<inst>`).
+pub fn display_hardware_ids(instance_id: str) -> Vec<str> {
+    if instance_id.is_empty() { return [] }
+    let pci_end = instance_id.len()
+    let slashes: u32 = 0u32
+    for i in 0u64..instance_id.len() {
+        if instance_id.byte(i) == 0x5Cu8 {
+            slashes += 1u32
+            if slashes == 2u32 {
+                pci_end = i
+                break
+            }
+        }
+    }
+    let pci_id = instance_id[0u64..pci_end].clone()
+    let is_pci = pci_id.len() >= 4u64
+        && win32_rt_base.ascii_eq_ignore_case(pci_id[0u64..4u64], "PCI\\")
+    if !is_pci {
+        return [move pci_id]
+    }
+    let parts = pci_id.split("&")
+    if parts.len() < 2u64
+        || parts[0u64].len() < 8u64
+        || parts[1u64].len() < 4u64
+        || !win32_rt_base.ascii_eq_ignore_case(parts[1u64][0u64..4u64], "DEV_")
+    {
+        return [move pci_id]
+    }
+    let ven_dev = "${parts[0u64]}&${parts[1u64]}"
+    let out: Vec<str> = [move pci_id]
+    for i in 2u64..parts.len() {
+        if parts[i].len() >= 7u64
+            && win32_rt_base.ascii_eq_ignore_case(parts[i][0u64..7u64], "SUBSYS_")
+        {
+            out.push("${ven_dev}&${parts[i]}")
+            break
+        }
+    }
+    out.push("${ven_dev}&CC_030000")
+    out.push("${ven_dev}&CC_0300")
+    out.push(move ven_dev)
+    move out
+}
+
 /// Update the seeded primary display adapter's instance ID (and `DEVPKEY_DEVICE_INSTANCEID`)
 /// to match the live GPU adapter reported by `win32-setupapi-b`.
 pub fn sync_display_instance_id(mut state: SetupApiState, instance_id: str) {
@@ -578,6 +623,10 @@ pub fn sync_display_instance_id(mut state: SetupApiState, instance_id: str) {
         }
     }
     if devinst != 0u32 {
+        let hwids = display_hardware_ids(instance_id)
+        if !hwids.is_empty() {
+            let _ = state.devices.set_reg_property(devinst, SPDRP_HARDWAREID, .MultiSz(move hwids))
+        }
         let _ = state.devices.set_dev_property(devinst, DEVPKEY_DEVICE_INSTANCEID, DevPropValue.string(instance_id.clone()))
     }
 }
@@ -621,6 +670,9 @@ pub fn SetupApiState.seed_default_devices(mut state: SetupApiState) -> (u32, u32
         display_id = state.devices.add_device(root_id, DEFAULT_DISPLAY_INSTANCE_ID, GUID_DEVCLASS_DISPLAY, true)
         if display_id != 0u32 {
             let _ = state.devices.set_reg_property(display_id, SPDRP_DEVICEDESC, .Sz("Apple Silicon GPU"))
+            let _ = state.devices.set_reg_property(
+                display_id, SPDRP_HARDWAREID, .MultiSz(display_hardware_ids(DEFAULT_DISPLAY_INSTANCE_ID)),
+            )
             let _ = state.devices.set_reg_property(display_id, SPDRP_CLASS, .Sz("Display"))
             let _ = state.devices.set_reg_property(display_id, SPDRP_CLASSGUID, .Sz("{4d36e968-e325-11ce-bfc1-08002be10318}"))
             let _ = state.devices.set_reg_property(display_id, SPDRP_MFG, .Sz("Apple"))

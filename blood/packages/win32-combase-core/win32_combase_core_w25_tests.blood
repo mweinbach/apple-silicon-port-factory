@@ -92,3 +92,81 @@ test "w25_combase_core_property_value_and_error_record" {
         st.destroy()
     }
 }
+
+test "w25_combase_core_windows_foundation_uri" {
+    provide { port_guest_mem.GuestMemSys, CombaseCoreHost.Unavailable } {
+        let .Ok(st) = (try CombaseCoreState.new()) else {
+            assert false
+            return
+        }
+        let sc = alloc_scratch(mut st, 128u64)
+        assert sc != 0u64
+        let .Ok(cls_h) = hstring_create_from_units(mut st, str_to_utf16(URI_CLASS_NAME).view_of()) else {
+            st.destroy(); assert false; return
+        }
+        let _ = guest_write_guid(sc, IID_IURI_RUNTIME_CLASS_FACTORY)
+        assert ro_get_activation_factory(mut st, cls_h, sc, sc + 16u64) == S_OK
+        let urif = guest_rd_u64(sc + 16u64) ?? 0u64
+        assert urif != 0u64
+
+        // CreateUri("ms-appx:///Assets/Logo.png")
+        let .Ok(u1_h) = hstring_create_from_units(mut st, str_to_utf16("ms-appx:///Assets/Logo.png").view_of()) else {
+            st.destroy(); assert false; return
+        }
+        assert dispatch_urif_slot(mut st, 6u64, Win64Args.from_regs(urif, u1_h, sc + 24u64, 0u64, 0u64)) is .Return(0u32)
+        let uri1 = guest_rd_u64(sc + 24u64) ?? 0u64
+        assert uri1 != 0u64
+        assert dispatch_uri_slot(mut st, 17u64, Win64Args.from_regs(uri1, sc + 32u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        let sh = guest_rd_u64(sc + 32u64) ?? 0u64
+        assert hstring_to_str_lossy(sh) == "ms-appx"
+        let _ = hstring_delete(mut st, sh)
+        assert dispatch_uri_slot(mut st, 13u64, Win64Args.from_regs(uri1, sc + 32u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        let ph = guest_rd_u64(sc + 32u64) ?? 0u64
+        assert hstring_to_str_lossy(ph) == "/Assets/Logo.png"
+        let _ = hstring_delete(mut st, ph)
+        assert dispatch_uri_slot(mut st, 9u64, Win64Args.from_regs(uri1, sc + 32u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        let eh = guest_rd_u64(sc + 32u64) ?? 0u64
+        assert hstring_to_str_lossy(eh) == ".png"
+        let _ = hstring_delete(mut st, eh)
+
+        // CreateWithRelativeUri + dot-segment resolution + Equals
+        let .Ok(base_h) = hstring_create_from_units(mut st, str_to_utf16("HTTPS://Example.COM/a/b/c?x=1").view_of()) else {
+            st.destroy(); assert false; return
+        }
+        let .Ok(rel_h) = hstring_create_from_units(mut st, str_to_utf16("../d.txt#top").view_of()) else {
+            st.destroy(); assert false; return
+        }
+        assert dispatch_urif_slot(mut st, 7u64, Win64Args.from_regs(urif, base_h, rel_h, sc + 40u64, 0u64)) is .Return(0u32)
+        let uri2 = guest_rd_u64(sc + 40u64) ?? 0u64
+        assert uri2 != 0u64
+        assert dispatch_uri_slot(mut st, 6u64, Win64Args.from_regs(uri2, sc + 48u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        let ah = guest_rd_u64(sc + 48u64) ?? 0u64
+        assert hstring_to_str_lossy(ah) == "https://example.com/a/d.txt#top"
+        let _ = hstring_delete(mut st, ah)
+        assert dispatch_uri_slot(mut st, 19u64, Win64Args.from_regs(uri2, sc + 56u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        assert (guest_rd_u32(sc + 56u64) ?? 0u32) == 443u32
+        assert dispatch_uri_slot(mut st, 21u64, Win64Args.from_regs(uri1, uri2, sc + 60u64, 0u64, 0u64)) is .Return(0u32)
+        assert port_guest_mem.GuestMemSys.rd_u8(sc + 60u64) == 0u8
+        assert dispatch_uri_slot(mut st, 21u64, Win64Args.from_regs(uri2, uri2, sc + 60u64, 0u64, 0u64)) is .Return(0u32)
+        assert port_guest_mem.GuestMemSys.rd_u8(sc + 60u64) == 1u8
+
+        // Invalid URI fails with E_INVALIDARG.
+        let .Ok(bad_h) = hstring_create_from_units(mut st, str_to_utf16("not a uri").view_of()) else {
+            st.destroy(); assert false; return
+        }
+        match dispatch_urif_slot(mut st, 6u64, Win64Args.from_regs(urif, bad_h, sc + 64u64, 0u64, 0u64)) {
+            .Return(v) => assert v.cast_signed() == E_INVALIDARG
+            _ => assert false
+        }
+
+        let _ = hstring_delete(mut st, bad_h)
+        let _ = hstring_delete(mut st, rel_h)
+        let _ = hstring_delete(mut st, base_h)
+        let _ = hstring_delete(mut st, u1_h)
+        let _ = hstring_delete(mut st, cls_h)
+        assert dispatch_uri_slot(mut st, 2u64, Win64Args.from_regs(uri2, 0u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        assert dispatch_uri_slot(mut st, 2u64, Win64Args.from_regs(uri1, 0u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        assert dispatch_urif_slot(mut st, 2u64, Win64Args.from_regs(urif, 0u64, 0u64, 0u64, 0u64)) is .Return(0u32)
+        st.destroy()
+    }
+}

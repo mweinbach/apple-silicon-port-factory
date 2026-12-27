@@ -160,6 +160,8 @@ priv const COM_CLSID_STD_GIT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_
 priv const COM_CLSID_MANUAL_RESET_EVENT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_032Cu32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
 priv const COM_CLSID_OBJECT_CONTEXT: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_0335u32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
 priv const COM_CLSID_INPROC_FTM: port_bytes.Guid = port_bytes.Guid { data1: 0x0000_033Au32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
+priv const COM_CLSID_INTERNET_EXPLORER: port_bytes.Guid = port_bytes.Guid { data1: 0x0002_DF01u32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
+priv const COM_CLSID_INTERNET_EXPLORER_MEDIUM: port_bytes.Guid = port_bytes.Guid { data1: 0xD5E8_041Du32, data2: 0x920Fu16, data3: 0x45E9u16, data4: [0xB8u8, 0xFBu8, 0xB1u8, 0xDEu8, 0xB8u8, 0x2Cu8, 0x6Eu8, 0x5Eu8] }
 priv const COM_CLSID_SHELL_LINK: port_bytes.Guid = port_bytes.Guid { data1: 0x0002_1401u32, data2: 0u16, data3: 0u16, data4: COM_STD_OLE_D4 }
 priv const COM_CLSID_SHELL_ITEM: port_bytes.Guid = port_bytes.Guid { data1: 0x9AC9_FBE1u32, data2: 0xE0A2u16, data3: 0x4AD6u16, data4: [0xB4u8, 0xEEu8, 0xE2u8, 0x12u8, 0x01u8, 0x3Eu8, 0xA9u8, 0x17u8] }
 priv const COM_CLSID_COMPUTER: port_bytes.Guid = port_bytes.Guid { data1: 0x20D0_4FE0u32, data2: 0x3AEAu16, data3: 0x1069u16, data4: [0xA2u8, 0xD8u8, 0x08u8, 0x00u8, 0x2Bu8, 0x30u8, 0x30u8, 0x9Du8] }
@@ -610,7 +612,14 @@ priv fn com_try_builtin_get_class_object(
         }
     }
     let inproc_mask = win32_com_shell.CLSCTX_INPROC_SERVER | win32_com_shell.CLSCTX_INPROC_HANDLER
-    if clsctx != 0u32 && (clsctx & inproc_mask) == 0u32 { return .None }
+    if clsctx != 0u32 && (clsctx & inproc_mask) == 0u32 {
+        if (clsctx & win32_com_shell.CLSCTX_LOCAL_SERVER) != 0u32
+            && (clsid == COM_CLSID_INTERNET_EXPLORER || clsid == COM_CLSID_INTERNET_EXPLORER_MEDIUM)
+        {
+            return com_try_dll_gco_one(h, "ieframe.dll", "DllGetClassObject", clsid_va, iid_va, ppv)
+        }
+        return .None
+    }
     let cur_tid = win32_kernel32.get_current_thread_id().to_u64()
     let skip_ole32_dgc = com_shared_lookup(COM_KIND_OLE_SKIP_DGC, cur_tid).is_some()
     if shard_class_factory_export(clsid) is .Some((dll, sym)) {

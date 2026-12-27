@@ -72,12 +72,29 @@ priv fn ktm_open_transaction(mut st: DevStor2State, uow_va: u64) -> u64 needs { 
     }
 }
 
+priv fn ktm_sync_external_rollback(
+    mut st: DevStor2State,
+    h: u64,
+    tx_id: u32,
+) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    let undetermined = match st.ktm_txs.get_view(tx_id) {
+        .Some(tx) => tx.outcome == TRANSACTION_OUTCOME_UNDETERMINED
+        .None => false
+    }
+    if undetermined && DevStor2Host.ktm_is_rolled_back(h) {
+        let saved_err = get_last_error()
+        let _ = ktm_initiate_rollback(mut st, tx_id, false)
+        set_last_error(saved_err)
+    }
+}
+
 priv fn ktm_commit_tx(mut st: DevStor2State, h: u64, sync: bool) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
     if is_invalid_handle(h) {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
     }
     if ktm_lookup_handle(st, h, KTM_KIND_TX) is .Some(tx_id) {
+        ktm_sync_external_rollback(mut st, h, tx_id)
         return ktm_finish(ktm_initiate_commit(mut st, tx_id, sync))
     }
     let status = DevStor2Host.nt_commit_transaction(h, sync)
@@ -94,14 +111,16 @@ priv fn ktm_rollback_tx(mut st: DevStor2State, h: u64, sync: bool) -> u64 needs 
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
     }
+    ktm_sync_external_rollback(mut st, h, tx_id)
     ktm_finish(ktm_initiate_rollback(mut st, tx_id, sync))
 }
 
-priv fn ktm_get_tx_info(st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ktm_get_tx_info(mut st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
     let .Some(tx_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_TX) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
     }
+    ktm_sync_external_rollback(mut st, a.rcx, tx_id)
     let .Some(tx) = st.ktm_txs.get_view(tx_id) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
@@ -135,11 +154,12 @@ priv fn ktm_get_tx_info(st: DevStor2State, a: Win64Args) -> u64 needs { port_gue
     1u64
 }
 
-priv fn ktm_set_tx_info(mut st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ktm_set_tx_info(mut st: DevStor2State, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
     let .Some(tx_id) = ktm_lookup_handle(st, a.rcx, KTM_KIND_TX) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
     }
+    ktm_sync_external_rollback(mut st, a.rcx, tx_id)
     let desc_va = a.arg(4u64)
     let new_desc: Option<str> = if desc_va != 0u64 {
         .Some(take_chars(read_wide_z_opt(desc_va, KTM_MAX_STR) ?? "", MAX_TRANSACTION_DESCRIPTION_LENGTH))
@@ -377,7 +397,7 @@ pub fn dispatch_ktmw32(
             ktm_finish(ktm_rm_get_notification_async(mut st, a.rcx, rm_id, a.rdx, low_u32(a.r8), a.r9, ov))
         }
         13u64 => ktm_get_tx_id(st, a.rcx, a.rdx)
-        14u64 => ktm_get_tx_info(st, a)
+        14u64 => ktm_get_tx_info(mut st, a)
         15u64 => ktm_op_get_tm_id(st, a.rcx, a.rdx)
         16u64 => ktm_op_open_en(mut st, a.rdx, a.r8)
         17u64 => ktm_op_open_rm(mut st, a.rdx, a.r8)

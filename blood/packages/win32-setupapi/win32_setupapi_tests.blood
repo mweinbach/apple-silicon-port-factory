@@ -1180,6 +1180,15 @@ test "SetupApiState.with_default_devices seeds root and primary display adapter 
         assert guest_read_u32(did_va + 20) == .Some(d1)
         assert setup_di_get_device_instance_id_w(state, h, did_va, id_va, 200u32, 0) == WIN32_TRUE
         assert (try win32_rt_base.read_wstr_u16(id_va, 200)) == .Ok(DEFAULT_DISPLAY_INSTANCE_ID)
+        let ty_va = base + 560
+        let req_va = base + 564
+        let hw_va = base + 576
+        assert setup_di_get_device_registry_property_a(state, h, did_va, SPDRP_HARDWAREID, ty_va, hw_va, 512u32, req_va) == WIN32_TRUE
+        assert guest_read_u32(ty_va) == .Some(REG_MULTI_SZ)
+        assert (guest_read_u32(req_va) ?? 0u32) > 20u32
+        sync_display_instance_id(mut state, "PCI\\VEN_106B&DEV_0042&SUBSYS_0001106B&REV_01\\4&1&0")
+        assert setup_di_get_device_registry_property_w(state, h, did_va, SPDRP_HARDWAREID, ty_va, hw_va, 512u32, req_va) == WIN32_TRUE
+        assert (try win32_rt_base.read_wstr_u16(hw_va, 128)) == .Ok("PCI\\VEN_106B&DEV_0042&SUBSYS_0001106B&REV_01")
         assert setup_di_destroy_device_info_list(mut state, h) == WIN32_TRUE
 
         // Re-exported CM_* entries share identical dispatch VAs on setupapi.dll and cfgmgr32.dll.

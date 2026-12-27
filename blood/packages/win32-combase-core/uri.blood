@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room `Windows.Foundation.Uri` activation factory
+/// (`IActivationFactory` + `IUriRuntimeClassFactory`) and `IUriRuntimeClass`
+/// implementation for `win32_combase_core` (slot `0x16`), matching
+/// `crates/win32-rt/src/misc/ole32.rs`.
+namespace win32_combase_core
+
+priv const URI_CLASS_NAME: str = "Windows.Foundation.Uri"
+
+priv const IID_IURI_RUNTIME_CLASS: Guid = Guid {
+    d1: 0x9E36_5E57u32, d2: 0x48B2u16, d3: 0x4160u16,
+    d4: [0x95u8, 0x6Fu8, 0xC7u8, 0x38u8, 0x51u8, 0x20u8, 0xBBu8, 0xFCu8]
+}
+priv const IID_IURI_RUNTIME_CLASS_FACTORY: Guid = Guid {
+    d1: 0x44A9_796Fu32, d2: 0x723Eu16, d3: 0x4FDFu16,
+    d4: [0xA2u8, 0x18u8, 0x03u8, 0x3Eu8, 0x75u8, 0xB0u8, 0xC0u8, 0x84u8]
+}
+
+priv struct ParsedUri {
+    raw: str
+    scheme: str
+    user: str
+    password: str
+    host: str
+    port: i32
+    path: str
+    query: str
+    fragment: str
+}
+
+priv struct UriEntry {
+    refs: u32
+    uri: ParsedUri
+}
+
+priv fn uri_clone(u: ParsedUri) -> ParsedUri {
+    ParsedUri {
+        raw: u.raw.clone()
+        scheme: u.scheme.clone()
+        user: u.user.clone()
+        password: u.password.clone()
+        host: u.host.clone()
+        port: u.port
+        path: u.path.clone()
+        query: u.query.clone()
+        fragment: u.fragment.clone()
+    }
+}
+
+priv fn uri_is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+priv fn uri_is_ascii_alnum(b: u8) -> bool {
+    uri_is_ascii_alpha(b) || (b >= 0x30u8 && b <= 0x39u8)
+}
+
+priv fn uri_to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b })
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+priv fn uri_find_byte(s: str, needle: u8, from: u64) -> Option<u64> {
+    if from >= s.len() { return .None }
+    for i in from..s.len() {
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn uri_rfind_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn uri_find_any2(s: str, a: u8, b: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == a || ch == b { return .Some(i) }
+    }
+    .None
+}
+
+priv fn uri_find_any3(s: str, a: u8, b: u8, c: u8) -> Option<u64> {
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == a || ch == b || ch == c { return .Some(i) }
+    }
+    .None
+}
+
+priv fn uri_parse_u16(s: str) -> Option<i32> {
+    if s.is_empty() { return .None }
+    let acc: u32 = 0u32
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        acc = (acc * 10u32) + (b - 0x30u8).to_u32()
+        if acc > 65535u32 { return .None }
+    }
+    .Some(acc.cast_signed())
+}
+
+priv fn uri_default_port(scheme: str) -> i32 {
+    if scheme == "http" || scheme == "ws" { return 80i32 }
+    if scheme == "https" || scheme == "wss" { return 443i32 }
+    if scheme == "ftp" { return 21i32 }
+    0i32
+}
+
+priv fn uri_remove_dot_segments(path: str) -> str {
+    let input = path.clone()
+    let out = ""
+    while !input.is_empty() {
+        if input.starts_with("../") {
+            input = input[3u64..input.len()].clone()
+        } else if input.starts_with("./") {
+            input = input[2u64..input.len()].clone()
+        } else if input.starts_with("/./") {
+            input = input[2u64..input.len()].clone()
+        } else if input == "/." {
+            input = "/"
+        } else if input.starts_with("/../") {
+            input = input[3u64..input.len()].clone()
+            out = match uri_rfind_byte(out, 0x2Fu8) {
+                .Some(slash) => out[0u64..slash].clone()
+                .None => ""
+            }
+        } else if input == "/.." {
+            input = "/"
+            out = match uri_rfind_byte(out, 0x2Fu8) {
+                .Some(slash) => out[0u64..slash].clone()
+                .None => ""
+            }
+        } else if input == "." || input == ".." {
+            input = ""
+        } else {
+            let seg_end = if input.starts_with("/") {
+                uri_find_byte(input, 0x2Fu8, 1u64) ?? input.len()
+            } else {
+                uri_find_byte(input, 0x2Fu8, 0u64) ?? input.len()
+            }
+            out.push(input[0u64..seg_end])
+            input = input[seg_end..input.len()].clone()
+        }
+    }
+    move out
+}
+
+priv fn uri_parse(raw: str) -> Result<ParsedUri, i32> {
+    let trimmed = raw.trim()
+    let .Some(colon) = uri_find_byte(trimmed, 0x3Au8, 0u64) else {
+        return .Err(E_INVALIDARG)
+    }
+    let scheme = uri_to_ascii_lower(trimmed[0u64..colon].clone())
+    if scheme.is_empty() || !uri_is_ascii_alpha(scheme.byte(0u64)) {
+        return .Err(E_INVALIDARG)
+    }
+    for i in 0u64..scheme.len() {
+        let b = scheme.byte(i)
+        if !uri_is_ascii_alnum(b) && b != 0x2Bu8 && b != 0x2Du8 && b != 0x2Eu8 {
+            return .Err(E_INVALIDARG)
+        }
+    }
+    let after_colon = trimmed[(colon + 1u64)..trimmed.len()].clone()
+    let (rest_no_frag, fragment) = match uri_find_byte(after_colon, 0x23u8, 0u64) {
+        .Some(i) => (after_colon[0u64..i].clone(), after_colon[i..after_colon.len()].clone())
+        .None => (after_colon.clone(), "")
+    }
+    let (rest, query) = match uri_find_byte(rest_no_frag, 0x3Fu8, 0u64) {
+        .Some(i) => (rest_no_frag[0u64..i].clone(), rest_no_frag[i..rest_no_frag.len()].clone())
+        .None => (rest_no_frag.clone(), "")
+    }
+    let user = ""
+    let password = ""
+    let host = ""
+    let port = uri_default_port(scheme)
+    let path = ""
+    if rest.starts_with("//") {
+        let after_slashes = rest[2u64..rest.len()].clone()
+        let authority = match uri_find_byte(after_slashes, 0x2Fu8, 0u64) {
+            .Some(i) => {
+                path = after_slashes[i..after_slashes.len()].clone()
+                after_slashes[0u64..i].clone()
+            }
+            .None => {
+                path = "/"
+                after_slashes.clone()
+            }
+        }
+        let hostport = match uri_rfind_byte(authority, 0x40u8) {
+            .Some(at) => {
+                let userinfo = authority[0u64..at].clone()
+                match uri_find_byte(userinfo, 0x3Au8, 0u64) {
+                    .Some(c) => {
+                        user = userinfo[0u64..c].clone()
+                        password = userinfo[(c + 1u64)..userinfo.len()].clone()
+                    }
+                    .None => { user = move userinfo }
+                }
+                authority[(at + 1u64)..authority.len()].clone()
+            }
+            .None => authority.clone()
+        }
+        if hostport.starts_with("[") {
+            let .Some(end_br) = uri_find_byte(hostport, 0x5Du8, 0u64) else {
+                return .Err(E_INVALIDARG)
+            }
+            host = uri_to_ascii_lower(hostport[0u64..(end_br + 1u64)].clone())
+            if end_br + 1u64 < hostport.len() && hostport.byte(end_br + 1u64) == 0x3Au8 {
+                let pstr = hostport[(end_br + 2u64)..hostport.len()].clone()
+                let .Some(pv) = uri_parse_u16(pstr) else { return .Err(E_INVALIDARG) }
+                port = pv
+            }
+        } else if uri_rfind_byte(hostport, 0x3Au8) is .Some(c) {
+            host = uri_to_ascii_lower(hostport[0u64..c].clone())
+            let pstr = hostport[(c + 1u64)..hostport.len()].clone()
+            if !pstr.is_empty() {
+                let .Some(pv) = uri_parse_u16(pstr) else { return .Err(E_INVALIDARG) }
+                port = pv
+            }
+        } else {
+            host = uri_to_ascii_lower(hostport)
+        }
+    } else {
+        path = move rest
+    }
+    .Ok(ParsedUri {
+        raw: move trimmed
+        scheme: move scheme
+        user: move user
+        password: move password
+        host: move host
+        port
+        path: move path
+        query: move query
+        fragment: move fragment
+    })
+}
+
+priv fn uri_absolute(u: ParsedUri) -> str {
+    let s = "${u.scheme}:"
+    if !u.host.is_empty() {
+        s.push("//")
+        if !u.user.is_empty() {
+            s.push(u.user)
+            if !u.password.is_empty() {
+                s.push(":")
+                s.push(u.password)
+            }
+            s.push("@")
+        }
+        s.push(u.host)
+        let def_port = uri_default_port(u.scheme)
+        if u.port != 0i32 && u.port != def_port {
+            s.push(":${u.port}")
+        }
+    }
+    s.push(u.path)
+    s.push(u.query)
+    s.push(u.fragment)
+    move s
+}
+
+priv fn uri_extension(u: ParsedUri) -> str {
+    let seg = match uri_rfind_byte(u.path, 0x2Fu8) {
+        .Some(i) => u.path[(i + 1u64)..u.path.len()].clone()
+        .None => u.path.clone()
+    }
+    match uri_rfind_byte(seg, 0x2Eu8) {
+        .Some(dot) if dot > 0u64 => seg[dot..seg.len()].clone()
+        _ => ""
+    }
+}
+
+priv fn uri_combine(base: ParsedUri, rel_raw: str) -> Result<ParsedUri, i32> {
+    let rel = rel_raw.trim()
+    let (rel_path, rel_suffix) = match uri_find_any2(rel, 0x3Fu8, 0x23u8) {
+        .Some(i) => (rel[0u64..i].clone(), rel[i..rel.len()].clone())
+        .None => (rel.clone(), "")
+    }
+    if rel_path.is_empty() {
+        let base_prefix = if rel_suffix.starts_with("?") {
+            match uri_find_any2(base.raw, 0x3Fu8, 0x23u8) {
+                .Some(i) => base.raw[0u64..i].clone()
+                .None => base.raw.clone()
+            }
+        } else {
+            match uri_find_byte(base.raw, 0x23u8, 0u64) {
+                .Some(i) => base.raw[0u64..i].clone()
+                .None => base.raw.clone()
+            }
+        }
+        return uri_parse("${base_prefix}${rel_suffix}")
+    }
+    if rel_path.starts_with("//") {
+        return uri_parse("${base.scheme}:${rel}")
+    }
+    let first_seg = match uri_find_byte(rel_path, 0x2Fu8, 0u64) {
+        .Some(i) => rel_path[0u64..i].clone()
+        .None => rel_path.clone()
+    }
+    if uri_find_byte(first_seg, 0x3Au8, 0u64).is_some() {
+        return uri_parse(rel)
+    }
+    let (base_origin, has_authority) = match uri_find_byte(base.raw, 0x3Au8, 0u64) {
+        .Some(colon) => {
+            let after_colon = base.raw[(colon + 1u64)..base.raw.len()].clone()
+            if after_colon.starts_with("//") {
+                let after_slashes = after_colon[2u64..after_colon.len()].clone()
+                let auth_len = uri_find_any3(after_slashes, 0x2Fu8, 0x3Fu8, 0x23u8) ?? after_slashes.len()
+                (base.raw[0u64..(colon + 3u64 + auth_len)].clone(), true)
+            } else {
+                (base.raw[0u64..(colon + 1u64)].clone(), false)
+            }
+        }
+        .None => (base.raw.clone(), false)
+    }
+    let merged_path = if rel_path.starts_with("/") {
+        move rel_path
+    } else {
+        let base_dir = match uri_rfind_byte(base.path, 0x2Fu8) {
+            .Some(i) => base.path[0u64..(i + 1u64)].clone()
+            .None => if has_authority { "/" } else { "" }
+        }
+        "${base_dir}${rel_path}"
+    }
+    let clean_path = uri_remove_dot_segments(merged_path)
+    uri_parse("${base_origin}${clean_path}${rel_suffix}")
+}
+
+priv fn uri_write_hstr(mut state: CombaseCoreState, text: str, out_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, CombaseCoreHost
+} {
+    if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(out_va, 0u64)
+    let units = str_to_utf16(text)
+    match hstring_create_from_units(mut state, units.view_of()) {
+        .Ok(h) => { let _ = guest_wr_u64(out_va, h); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn uri_factory_create_for_iid(
+    mut state: CombaseCoreState,
+    iid: Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+    let want_factory = iid == IID_IURI_RUNTIME_CLASS_FACTORY
+    let want_af = iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE
+        || iid == IID_IACTIVATION_FACTORY || iid == IID_IAGILE_OBJECT
+    if !want_af && !want_factory { return .Err(E_NOINTERFACE) }
+    if !ensure_vtables(mut state) { return .Err(E_OUTOFMEMORY) }
+    let base = alloc_scratch(mut state, 24u64)
+    if base == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let _ = guest_wr_u64(base, state.vtables.uriaf)
+    let _ = guest_wr_u64(base + 8u64, state.vtables.urif)
+    let _ = guest_wr_u32(base + 16u64, 1u32)
+    state.uri_factories.insert(base, 1u32)
+    .Ok(if want_factory { base + 8u64 } else { base })
+}
+
+priv fn uri_factory_add_ref(mut state: CombaseCoreState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.uri_factories.remove(base) is .Some(rc) {
+        let nr = wrap_add32(rc, 1u32)
+        state.uri_factories.insert(base, nr)
+        let _ = guest_wr_u32(base + 16u64, nr)
+        return nr
+    }
+    0u32
+}
+
+priv fn uri_factory_release(mut state: CombaseCoreState, base: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys
+} {
+    if state.uri_factories.remove(base) is .Some(rc) {
+        if rc > 1u32 {
+            let nr = rc - 1u32
+            state.uri_factories.insert(base, nr)
+            let _ = guest_wr_u32(base + 16u64, nr)
+            return nr
+        }
+        free_scratch(mut state, base)
+    }
+    0u32
+}
+
+priv fn uri_factory_qi(
+    mut state: CombaseCoreState,
+    base: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if ppv_va == 0u64 || !is_accessible(ppv_va, 8u64, true) { return E_POINTER }
+    let _ = guest_wr_u64(ppv_va, 0u64)
+    let .Some(iid) = guest_read_guid_checked(riid_va) else { return E_POINTER }
+    if !state.uri_factories.contains(base) { return E_INVALIDARG }
+    if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE
+        || iid == IID_IACTIVATION_FACTORY || iid == IID_IAGILE_OBJECT
+    {
+        let _ = uri_factory_add_ref(mut state, base)
+        let _ = guest_wr_u64(ppv_va, base)
+        return S_OK
+    }
+    if iid == IID_IURI_RUNTIME_CLASS_FACTORY {
+        let _ = uri_factory_add_ref(mut state, base)
+        let _ = guest_wr_u64(ppv_va, base + 8u64)
+        return S_OK
+    }
+    E_NOINTERFACE
+}
+
+priv fn uri_alloc_obj(
+    mut state: CombaseCoreState,
+    move uri: ParsedUri,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
+    let va = alloc_scratch(mut state, 16u64)
+    if va == 0u64 { return E_OUTOFMEMORY }
+    let _ = guest_wr_u64(va, state.vtables.uri)
+    let _ = guest_wr_u32(va + 8u64, 1u32)
+    state.uri_objs.insert(va, UriEntry { refs: 1u32, uri: move uri })
+    let _ = guest_wr_u64(out_va, va)
+    S_OK
+}
+
+priv fn dispatch_uriaf_slot(
+    mut state: CombaseCoreState,
+    slot: u64,
+    a: Win64Args,
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    match slot {
+        0u64 => res_i32(uri_factory_qi(mut state, a.rcx, a.rdx, a.r8))
+        1u64 => res_u32(uri_factory_add_ref(mut state, a.rcx))
+        2u64 => res_u32(uri_factory_release(mut state, a.rcx))
+        3u64 => res_i32(pv_write_iids(mut state, a.rdx, a.r8, [IID_IACTIVATION_FACTORY, IID_IURI_RUNTIME_CLASS_FACTORY]))
+        4u64 => res_i32(uri_write_hstr(mut state, URI_CLASS_NAME, a.rdx))
+        5u64 => res_i32(pv_get_trust_level(a.rdx))
+        6u64 => {
+            if a.rdx != 0u64 && is_accessible(a.rdx, 8u64, true) { let _ = guest_wr_u64(a.rdx, 0u64) }
+            res_i32(E_NOTIMPL)
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn dispatch_urif_slot(
+    mut state: CombaseCoreState,
+    slot: u64,
+    a: Win64Args,
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    if a.rcx < 8u64 { return res_i32(E_INVALIDARG) }
+    let base = a.rcx - 8u64
+    match slot {
+        0u64 => res_i32(uri_factory_qi(mut state, base, a.rdx, a.r8))
+        1u64 => res_u32(uri_factory_add_ref(mut state, base))
+        2u64 => res_u32(uri_factory_release(mut state, base))
+        3u64 => res_i32(pv_write_iids(mut state, a.rdx, a.r8, [IID_IACTIVATION_FACTORY, IID_IURI_RUNTIME_CLASS_FACTORY]))
+        4u64 => res_i32(uri_write_hstr(mut state, URI_CLASS_NAME, a.rdx))
+        5u64 => res_i32(pv_get_trust_level(a.rdx))
+        6u64 => {
+            if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            if !state.uri_factories.contains(base) { return res_i32(E_INVALIDARG) }
+            match uri_parse(hstring_to_str_lossy(a.rdx)) {
+                .Ok(u) => res_i32(uri_alloc_obj(mut state, move u, a.r8))
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        7u64 => {
+            if a.r9 == 0u64 || !is_accessible(a.r9, 8u64, true) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r9, 0u64)
+            if !state.uri_factories.contains(base) { return res_i32(E_INVALIDARG) }
+            let .Ok(parsed_base) = uri_parse(hstring_to_str_lossy(a.rdx)) else {
+                return res_i32(E_INVALIDARG)
+            }
+            match uri_combine(parsed_base, hstring_to_str_lossy(a.r8)) {
+                .Ok(u) => res_i32(uri_alloc_obj(mut state, move u, a.r9))
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        _ => .Unimplemented
+    }
+}
+
+priv fn uri_get_field_hstr(
+    mut state: CombaseCoreState,
+    va: u64,
+    slot: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let text_opt: Option<str> = match state.uri_objs.get_view(va) {
+        .Some(e) => match slot {
+            6u64 | 7u64 => .Some(uri_absolute(e.uri))
+            8u64 | 11u64 => .Some(e.uri.host.clone())
+            9u64 => .Some(uri_extension(e.uri))
+            10u64 => .Some(e.uri.fragment.clone())
+            12u64 => .Some(e.uri.password.clone())
+            13u64 => .Some(e.uri.path.clone())
+            14u64 => .Some(e.uri.query.clone())
+            16u64 => .Some(e.uri.raw.clone())
+            17u64 => .Some(e.uri.scheme.clone())
+            18u64 => .Some(e.uri.user.clone())
+            _ => .None
+        }
+        .None => .None
+    }
+    let .Some(text) = text_opt else { return E_INVALIDARG }
+    uri_write_hstr(mut state, text, out_va)
+}
+
+priv fn dispatch_uri_slot(
+    mut state: CombaseCoreState,
+    slot: u64,
+    a: Win64Args,
+) -> CombaseCoreOutcome needs { port_guest_mem.GuestMemSys, CombaseCoreHost } {
+    let va = a.rcx
+    match slot {
+        0u64 => {
+            if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let .Some(iid) = guest_read_guid_checked(a.rdx) else { return res_i32(E_POINTER) }
+            if !state.uri_objs.contains(va) { return res_i32(E_INVALIDARG) }
+            if iid == IID_IUNKNOWN || iid == IID_IINSPECTABLE
+                || iid == IID_IURI_RUNTIME_CLASS || iid == IID_IAGILE_OBJECT
+            {
+                if state.uri_objs.remove(va) is .Some(e) {
+                    let nr = wrap_add32(e.refs, 1u32)
+                    e.refs = nr
+                    state.uri_objs.insert(va, move e)
+                    let _ = guest_wr_u32(va + 8u64, nr)
+                }
+                let _ = guest_wr_u64(a.r8, va)
+                return res_i32(S_OK)
+            }
+            res_i32(E_NOINTERFACE)
+        }
+        1u64 => {
+            if state.uri_objs.remove(va) is .Some(e) {
+                let nr = wrap_add32(e.refs, 1u32)
+                e.refs = nr
+                state.uri_objs.insert(va, move e)
+                let _ = guest_wr_u32(va + 8u64, nr)
+                return res_u32(nr)
+            }
+            res_u32(0u32)
+        }
+        2u64 => {
+            if state.uri_objs.remove(va) is .Some(e) {
+                if e.refs > 1u32 {
+                    let nr = e.refs - 1u32
+                    e.refs = nr
+                    state.uri_objs.insert(va, move e)
+                    let _ = guest_wr_u32(va + 8u64, nr)
+                    return res_u32(nr)
+                }
+                free_scratch(mut state, va)
+            }
+            res_u32(0u32)
+        }
+        3u64 => res_i32(pv_write_iids(mut state, a.rdx, a.r8, [IID_IURI_RUNTIME_CLASS]))
+        4u64 => res_i32(uri_write_hstr(mut state, URI_CLASS_NAME, a.rdx))
+        5u64 => res_i32(pv_get_trust_level(a.rdx))
+        6u64 | 7u64 | 8u64 | 9u64 | 10u64 | 11u64 | 12u64 | 13u64 | 14u64 | 16u64 | 17u64 | 18u64 => {
+            res_i32(uri_get_field_hstr(mut state, va, slot, a.rdx))
+        }
+        15u64 => {
+            if a.rdx != 0u64 && is_accessible(a.rdx, 8u64, true) { let _ = guest_wr_u64(a.rdx, 0u64) }
+            res_i32(E_NOTIMPL)
+        }
+        19u64 => {
+            if a.rdx == 0u64 || !is_accessible(a.rdx, 4u64, true) { return res_i32(E_POINTER) }
+            let .Some(e) = state.uri_objs.get_view(va) else { return res_i32(E_INVALIDARG) }
+            let _ = guest_wr_u32(a.rdx, e.uri.port.cast_unsigned())
+            res_i32(S_OK)
+        }
+        20u64 => {
+            if a.rdx == 0u64 || !is_accessible(a.rdx, 1u64, true) { return res_i32(E_POINTER) }
+            if !state.uri_objs.contains(va) { return res_i32(E_INVALIDARG) }
+            port_guest_mem.GuestMemSys.wr_u8(a.rdx, 0u8)
+            res_i32(S_OK)
+        }
+        21u64 => {
+            if a.r8 == 0u64 || !is_accessible(a.r8, 1u64, true) { return res_i32(E_POINTER) }
+            let lhs_abs = match state.uri_objs.get_view(va) {
+                .Some(e) => uri_absolute(e.uri)
+                .None => return res_i32(E_INVALIDARG)
+            }
+            let eq = match state.uri_objs.get_view(a.rdx) {
+                .Some(o) => lhs_abs == uri_absolute(o.uri)
+                .None => false
+            }
+            port_guest_mem.GuestMemSys.wr_u8(a.r8, if eq { 1u8 } else { 0u8 })
+            res_i32(S_OK)
+        }
+        22u64 => {
+            if a.r8 == 0u64 || !is_accessible(a.r8, 8u64, true) { return res_i32(E_POINTER) }
+            let _ = guest_wr_u64(a.r8, 0u64)
+            let base_copy = match state.uri_objs.get_view(va) {
+                .Some(e) => uri_clone(e.uri)
+                .None => return res_i32(E_INVALIDARG)
+            }
+            match uri_combine(base_copy, hstring_to_str_lossy(a.rdx)) {
+                .Ok(u) => res_i32(uri_alloc_obj(mut state, move u, a.r8))
+                .Err(hr) => res_i32(hr)
+            }
+        }
+        _ => .Unimplemented
+    }
+}

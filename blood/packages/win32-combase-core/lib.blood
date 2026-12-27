@@ -38,8 +38,8 @@ pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 
 /// Base VA of internal COM vtable and WPP callback dispatch tokens.
 pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
-/// Total internal COM vtable / callback dispatch token slots (`49`).
-pub const COM_VTABLE_COUNT: u64 = 146u64
+/// Total internal COM vtable / callback dispatch token slots (`184`).
+pub const COM_VTABLE_COUNT: u64 = 184u64
 /// Exclusive upper bound of internal COM vtable / callback tokens.
 pub const COM_VTABLE_END: u64 = COM_VTABLE_BASE + (COM_VTABLE_COUNT * DISPATCH_STRIDE)
 
@@ -82,6 +82,9 @@ pub const VT_WPP_CALLBACK_SLOT: u64 = 48u64 // 1 slot: WppControlCallback
 pub const VT_PVF_BASE: u64 = 49u64          // 7 slots: PropertyValue IActivationFactory
 pub const VT_PVS_BASE: u64 = 56u64          // 45 slots: IPropertyValueStatics
 pub const VT_PV_BASE: u64 = 101u64          // 45 slots: IPropertyValue
+pub const VT_URIAF_BASE: u64 = 146u64       // 7 slots: Uri IActivationFactory
+pub const VT_URIF_BASE: u64 = 153u64        // 8 slots: IUriRuntimeClassFactory
+pub const VT_URI_BASE: u64 = 161u64         // 23 slots: IUriRuntimeClass
 
 // ---------------------------------------------------------------------------
 // Standard HRESULT, Win32, RPC, and COM constants
@@ -894,6 +897,9 @@ priv struct ComVtables {
     pvf: u64 = 0u64
     pvs: u64 = 0u64
     pv: u64 = 0u64
+    uriaf: u64 = 0u64
+    urif: u64 = 0u64
+    uri: u64 = 0u64
     ndr_ext_table: u64 = 0u64
     ndr_fwd_table: u64 = 0u64
 }
@@ -939,6 +945,8 @@ pub struct CombaseCoreState {
     priv at_proxies: Map<u64, AtProxyEntry>
     priv pv_factories: Map<u64, u32>
     priv pv_objs: Map<u64, PropValEntry>
+    priv uri_factories: Map<u64, u32>
+    priv uri_objs: Map<u64, UriEntry>
 
     priv hook_users: u64
     priv hook_epoch: u64
@@ -1010,6 +1018,8 @@ pub fn CombaseCoreState.new() -> CombaseCoreState needs { port_guest_mem.GuestMe
         at_proxies: Map.new()
         pv_factories: Map.new()
         pv_objs: Map.new()
+        uri_factories: Map.new()
+        uri_objs: Map.new()
         hook_users: 0u64
         hook_epoch: 0u64
         hook_loading: false
@@ -1077,6 +1087,8 @@ pub fn CombaseCoreState.destroy(mut state: CombaseCoreState) needs { port_guest_
     state.at_proxies.clear()
     state.pv_factories.clear()
     state.pv_objs.clear()
+    state.uri_factories.clear()
+    state.uri_objs.clear()
     state.hook_dll = .None
     state.irot_entries.clear()
     state.surrogates.clear()

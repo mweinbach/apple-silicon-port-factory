@@ -295,6 +295,19 @@ priv fn w25s_ktm_notify_waiters() needs {
     let _ = ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 44u64, a)
 }
 
+priv fn w25s_ktm_is_rolled_back(handle: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if handle == 0u64 { return false }
+    let a: [u64; 2] = [handle, 0xFFFF_FFFFu64]
+    if ws_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 45u64, a) is .Some(r) {
+        r.r0 != 0u64 && r.r2 != 0u64
+    } else {
+        false
+    }
+}
+
 priv fn w25s_ktm_wait_object(kind: u32, obj_id: u32, timeout_ms: u32) -> u32 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,

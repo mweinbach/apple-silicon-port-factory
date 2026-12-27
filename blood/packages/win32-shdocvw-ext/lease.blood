@@ -514,8 +514,18 @@ pub fn try_dispatch_unlocked(
     a: Win64Args,
 ) -> ShdocvwExtUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwExtHost, ShdocvwExtStateLease } {
     if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 25u32 { return shd_ie_clean_up_automation_object_u() }
+        if id == 26u32 { return shd_ie_on_first_browser_creation_u(a.rcx) }
+        if id == 27u32 { return shd_iedde_window_destroyed_u(a.rcx) }
+        if id == 28u32 { return shd_iedde_new_window_u(a.rcx) }
         if id == 34u32 { return shd_reset_web_settings_u(a.rcx, a.rdx) }
         if id == 37u32 { return shd_safe_open_prompt_u(a.rcx, a.rdx) }
+        return .Fallback
+    }
+    if iecf_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        if slot == 2u32 { return shd_iecf_release_u(a.rcx) }
+        if slot == 3u32 { return shd_iecf_create_instance_u(a.rcx, a.rdx, a.r8, a.r9) }
+        if slot == 4u32 { return shd_iecf_lock_server_u(a.rcx, low_i32(a.rdx)) }
         return .Fallback
     }
     if splash_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
@@ -536,6 +546,9 @@ pub fn try_dispatch_unlocked(
         }
         if cb_slot == CB_SLOT_RESET_DLGPROC {
             return shd_reset_dlg_proc_u(a.rcx, a.u32(1u64), a.r8, a.r9)
+        }
+        if cb_slot == CB_SLOT_IEDDE_CALLBACK {
+            return shd_iedde_callback_u(a.u32(0u64), a.u32(1u64), a.r9, a.arg(4u64))
         }
     }
     .Fallback

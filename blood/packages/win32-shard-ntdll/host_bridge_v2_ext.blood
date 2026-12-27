@@ -391,6 +391,29 @@ priv fn wh_v2_setup_display_inf_paths() -> Vec<str> needs {
 }
 
 priv fn wh_v2_setup_present_hwids() -> Vec<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u8; 0] = []
+    let (rc, rep, _raw) = wh_call_bufs_auto(
+        port_wave_abi.WAVE_OP_GPU_KMT_OP, 0u64, 0u16, 0u64, 0u64, 0u64, empty, 0u64,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        let ven = wh_u32(rep.r2)
+        let dev = wh_u32(rep.r2 >> 32u32)
+        let sub = wh_u32(rep.r3)
+        let rev = wh_u32(rep.r3 >> 32u32) & 0xFFu32
+        if ven != 0u32 || dev != 0u32 || rep.r0 != 0u64 {
+            let ven_dev = "PCI\\VEN_${wh_v2_hex4(ven)}&DEV_${wh_v2_hex4(dev)}"
+            let sub_h = "${wh_v2_hex4(sub >> 16u32)}${wh_v2_hex4(sub)}"
+            let rev_h = ""
+            std.text.push_hex_u64_upper(mut rev_h, rev.to_u64(), 2u64)
+            return [
+                "${ven_dev}&SUBSYS_${sub_h}&REV_${rev_h}",
+                "${ven_dev}&SUBSYS_${sub_h}",
+                "${ven_dev}&CC_030000",
+                "${ven_dev}&CC_0300",
+                move ven_dev,
+            ]
+        }
+    }
     let id = wh_v2_primary_display_pci_id()
     if id.is_empty() { [] } else { [id] }
 }
