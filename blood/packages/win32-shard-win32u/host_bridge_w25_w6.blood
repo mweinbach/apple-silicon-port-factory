@@ -338,7 +338,11 @@ priv fn wb6_gdi_create_dx_bitmap(
     port_wave_abi.WaveHostSys,
 } {
     if hdc == 0u64 || wb6_sib_gdi_a_is_info_dc(sh, hdc) { return 0u64 }
-    wb3c_gdi_create_dx_bitmap(hdc, w, h, bid)
+    let hbm = wb3c_gdi_create_dx_bitmap(hdc, w, h, bid)
+    if hbm != 0u64 && bid != 0u64 {
+        let _ = wb_shared_reg_le(WB_SHK_W26_DX_BITMAP, hbm, bid, 0u64)
+    }
+    hbm
 }
 
 priv fn wb6_sib_b_shared_nt_live(
@@ -695,12 +699,16 @@ priv fn wb6_on_input_device_report(
 } {
     let is_dial = page == WB6_HID_PAGE_GENERIC_DESKTOP && usage == WB6_HID_USAGE_INTERACTIVE_CONTROL
     let is_ptp = page == WB6_HID_PAGE_DIGITIZER && usage == WB6_HID_USAGE_TOUCH_PAD
-    if (!is_dial && !is_ptp) || device == 0u64 || live_id == 0u64 || count == 0u32 { return }
+    if device == 0u64 || live_id == 0u64 || count == 0u32 { return }
     let n = std.num.min(count.to_u64(), 256u64)
     let .Some(raw) = wb_read_bytes(values_va, n * 12u64) else { return }
     let rb = raw.view_of()
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
+    if !is_dial && !is_ptp {
+        wb26_push_raw_hid_routed(device, page, usage, rb)
+        return
+    }
     if is_dial {
         let vals: Vec<win32_win32u_core.InputInjectionValue> = Vec.with_capacity(n)
         for i in 0u64..n {
@@ -738,20 +746,24 @@ priv fn wb6_on_input_device_report(
             index: wb3d_rd_u16_le(rb, o + 8u64) ?? 0u16
         })
     }
-    provide { WaveWin32uEHost(sh.share()) } {
+    let ptp_ok: bool = provide { WaveWin32uEHost(sh.share()) } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
                 .Claimed { lease, value } => {
-                    if !value.is_empty() {
-                        let _ = win32_win32u_e.ptp_on_input_device_report(
+                    let ok = if !value.is_empty() {
+                        win32_win32u_e.ptp_on_input_device_report(
                             mut value[0u64], device, live_id, page, usage, vals.view_of(),
                         )
-                    }
+                    } else { false }
                     tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                    ok
                 }
-                .Invalid | .Reentrant | .Contended => {}
+                .Invalid | .Reentrant | .Contended => false
             }
         }
+    }
+    if ptp_ok {
+        wb26_push_raw_hid_routed(device, page, usage, rb)
     }
 }
 
@@ -794,7 +806,9 @@ priv fn wb6_destroy_synth_device(
         return 1u64
     }
     win32_rt_base.tls_set_last_error(saved)
-    wb_call("user32.dll", "DestroySyntheticPointerDevice", [device]) ?? 0u64
+    let dr = wb_call("user32.dll", "DestroySyntheticPointerDevice", [device]) ?? 0u64
+    wb26_ink_refresh_active_pens(sh)
+    dr
 }
 
 priv fn wb6_inputs_have_mouse_move(inputs_va: u64, count: u64, cb_size: u64) -> bool needs {
@@ -875,6 +889,9 @@ priv fn wb6_send_input_checked(
         }
         win32_rt_base.tls_set_last_error(saved)
     }
+    if (r & 0xFFFF_FFFFu64) != 0u64 {
+        wb26_tooltip_on_send_input(inputs_va, r & 0xFFFF_FFFFu64, cb_size)
+    }
     r
 }
 
@@ -886,9 +903,18 @@ priv fn wb6_note_touch_or_pen_inject(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if count == 0u32 || pti_va == 0u64 || !wb_probe(pti_va, 4u64, false) { return }
+    if count == 0u32 || pti_va == 0u64 || !wb_probe(pti_va, 24u64, false) { return }
     let ty = (try port_guest_mem.rd_u32(pti_va)).ok() ?? 0u32
     if ty != 2u32 && ty != 3u32 { return }
+    let pflags = (try port_guest_mem.rd_u32(pti_va + 20u64)).ok() ?? 0u32
+    if (pflags & 0x0000_8000u32) != 0u32 {
+        wb26_ink_clear_suppress_on_cancel(sh)
+        return
+    }
+    if (pflags & 0x0000_0002u32) == 0u32 {
+        wb26_ink_refresh_active_pens(sh)
+        return
+    }
     let changed: Option<bool> = sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
@@ -912,6 +938,7 @@ priv fn wb6_note_touch_or_pen_inject(
     if changed is .Some(sup) {
         wb_w2f_set_suppress_bit(1u64, sup)
     }
+    wb26_ink_refresh_active_pens(sh)
 }
 
 priv fn wb6_dispatch_promoted_dial_rotation(
@@ -1114,7 +1141,7 @@ priv fn wb6_win32u_e_try_internal(
             1u64 => wb_i32_u64(win32_win32u_e.spi_set_touchpad_parameters(
                 mut st, wb_u32(req.rcx), req.rdx, wb_u32(req.r8),
             ))
-            _ => 0u64
+            _ => wb26_win32u_e_extra_slot(mut st, slot, req)
         }
     }
     .Some(port_wave_abi.WaveCallReply.continue_rax(rax))

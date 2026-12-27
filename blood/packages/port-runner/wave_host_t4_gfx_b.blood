@@ -1040,6 +1040,19 @@ priv fn wave_t4g_d3d11_dupl_op(
                 rep.r0 = 0u64
                 return port_wave_abi.WAVE_HOST_OK
             }
+            let qrep = port_wave_abi.WaveHostRep.zero()
+            let qva = win32_d3d11.internal_query_shared_nt_access_va()
+            if t4g_call_builtin_va(ctx, qva, [req.a0], mut qrep) == port_wave_abi.WAVE_HOST_OK
+                && (qrep.r0 >> 32u32) != 0u64
+            {
+                let acc = qrep.r0 & 0xFFFF_FFFFu64
+                let has_read = (acc & 0x9000_0000u64) != 0u64
+                let has_write = (acc & 0x5000_0001u64) != 0u64
+                if !has_read || !has_write {
+                    rep.r0 = 0u64
+                    return port_wave_abi.WAVE_HOST_OK
+                }
+            }
             let .Some((dev, _)) = t4g_d11_ensure_probe(ctx) else {
                 rep.r0 = 0u64
                 return port_wave_abi.WAVE_HOST_OK

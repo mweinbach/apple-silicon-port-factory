@@ -662,6 +662,9 @@ priv struct WaveWin32CompositorState {
     hung_to_ghost: Map<u64, u64> = Map.new()
     arrange_ops: Map<u32, Vec<u64>> = Map.new()
     mn_drag_active: bool = false
+    mn_drag_hit_va: u64 = 0u64
+    mn_drag_leave_va: u64 = 0u64
+    proj: T4sProjState = T4sProjState {}
 
     // Queue, coremsg, IMM
     coremsg_slots: Map<u64, (u32, u64, u32)> = Map.new()
@@ -687,7 +690,7 @@ priv struct WaveWin32CompositorState {
     promoted_ptrs: Map<u32, u32> = Map.new()
     discarded_ptrs: Set<u64> = Set.new()
     ptr_down_frame: Map<str, u32> = Map.new()
-    ptr_times: Map<u32, (u32, u64, u64, u64)> = Map.new()
+    ptr_times: Map<str, (u32, u64, u64, u64)> = Map.new()
     ptr_prop_id: Map<u32, Vec<u8>> = Map.new()
     ptr_redirect: Map<u32, u64> = Map.new()
     ptr_devices: Map<u64, T4sPtrDev> = Map.new()
@@ -1400,6 +1403,13 @@ priv fn t4s_dispatch_1903(
                 let _ = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_destroy_uga_icon(mut u, req.a0) }
                 1u64
             }
+            4u16 => {
+                if !t4s_w26_wuser32_has_slot(ctx, req.a0) {
+                    return t4_ok2(mut rep, 0u64, 0u64)
+                }
+                let r = t4s_call_wuser32_bridge(ctx, req.a0, req.a1, req.a2, req.a3, req.a4, req.a5) ?? 0u64
+                return t4_ok2(mut rep, 1u64, r)
+            }
             _ => return port_wave_abi.WAVE_HOST_UNAVAILABLE
         }
         return t4_ok(mut rep, val)
@@ -1423,6 +1433,9 @@ priv fn t4s_dispatch_1903(
         || (s >= 0xD5u64 && s <= 0xFFu64)
     {
         return t4s_dispatch_d(ctx, req, mut rep)
+    }
+    if s >= 0x100u64 && s <= 0x10Fu64 {
+        return t4s_w26_dispatch_ext(ctx, req, mut rep)
     }
     port_wave_abi.WAVE_HOST_UNAVAILABLE
 }

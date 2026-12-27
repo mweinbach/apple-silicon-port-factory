@@ -194,6 +194,30 @@ priv fn wave_t4g_gdi_bitmap_op(
         return port_wave_abi.WAVE_HOST_OK
     }
     if req.subop == 11u64 {
+        if (req.flags & 2u16) != 0u16 {
+            let hbm = req.a0
+            let hint_hdc = req.a1
+            if hbm == 0u64 {
+                rep.r0 = 0u64
+                rep.r1 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            let sel = win32_user_gdi_advapi.bitmap_selected_in_other_dc(uga[0u64].gdi32, 0u64, hbm)
+            let matched = if sel && hint_hdc != 0u64
+                && win32_user_gdi_advapi.get_current_object(uga[0u64].gdi32, hint_hdc, 7u32) == hbm
+            {
+                hint_hdc
+            } else {
+                0u64
+            }
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            rep.r0 = if sel { 1u64 } else { 0u64 }
+            rep.r1 = matched
+            return port_wave_abi.WAVE_HOST_OK
+        }
         if (req.flags & 1u16) != 0u16 {
             let hbm = req.a0
             if hbm == 0u64 {
@@ -560,6 +584,14 @@ priv fn wave_t4g_km_op(
         }
         68u64 => {
             let lid = req.a0
+            if (req.flags & 1u16) != 0u16 {
+                if t4g_d11_is_km_share(lid) && !ctx.ext_tx.is_empty() {
+                    let tex_va = lid & T4G_D11_ADDR_MASK
+                    let crep = port_wave_abi.WaveHostRep.zero()
+                    let _ = t4g_call_builtin_va(ctx, win32_d3d11.internal_abandon_km_va(), [tex_va], mut crep)
+                }
+                return port_wave_abi.WAVE_HOST_OK
+            }
             if lid == 0u64 { return port_wave_abi.WAVE_HOST_OK }
             let d11_km = t4g_with_shared<u64>(ctx) { mut tbl =>
                 if tbl.entries.get_view("w25:gfx:kml:$lid") is .Some(le) && le.flags == T4G_D11_KM_FLAG {

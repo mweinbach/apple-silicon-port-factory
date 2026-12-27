@@ -456,39 +456,33 @@ priv fn t4s_dispatch_d2(
             let _ = t4s_with_state(ctx) { mut st => let _ = st.touch_lparams.remove("${t4s_lo32_u(req.a0)}:${req.a1}") }
             t4_ok(mut rep, 1u64)
         }
-        0xE4u64 => {
-            let hit = t4s_with_state<Option<Vec<u8>>>(ctx) { mut st =>
-                if st.gestures.get_view(req.a0) is .Some(g) { .Some(g.extra.clone()) } else { .None }
-            } ?? .None
-            match hit {
-                .Some(ex) => {
-                    rep.r1 = ex.len()
-                    t4s_ok_bytes(req, mut rep, 1u64, ex.view_of())
-                }
-                .None => t4_ok2(mut rep, 0u64, 6u64)
-            }
-        }
+        0xE4u64 => t4s_w26_gesture_get(ctx, req, mut rep)
         0xE5u64 => t4s_input_inject_gesture(ctx, req, mut rep)
         0xE6u64 => t4s_input_ptr_devices(ctx, req, mut rep)
         0xE7u64 => {
             let pid = t4s_lo32_u(req.a0)
             if (req.flags & 1u16) != 0u16 {
+                let tid = if req.a5 != 0u64 { t4s_lo32_u(req.a5) } else { t4_cur_tid(ctx.h) }
                 let avail = std.num.max(t4s_lo32_u(req.a1), 1u32)
                 let _ = t4s_with_state(ctx) { mut st =>
-                    st.ptr_times.insert(pid, (avail, req.a2, req.a3, req.a4))
+                    st.ptr_times.insert("$tid:$pid", (avail, req.a2, req.a3, req.a4))
                 }
                 return t4_ok(mut rep, 1u64)
             }
             if (req.flags & 2u16) != 0u16 {
+                let tid = if req.a2 != 0u64 { t4s_lo32_u(req.a2) } else { t4_cur_tid(ctx.h) }
+                let k = "$tid:$pid"
                 let updated = t4s_with_state(ctx) { mut st =>
-                    if st.ptr_times.lookup(pid) is .Some((avail, t0, t1, _)) {
-                        st.ptr_times.insert(pid, (avail, t0, t1, req.a1))
+                    if st.ptr_times.lookup(k.clone()) is .Some((avail, t0, t1, _)) {
+                        st.ptr_times.insert(k.clone(), (avail, t0, t1, req.a1))
                         true
                     } else { false }
                 } ?? false
                 return t4_ok(mut rep, if updated { 1u64 } else { 0u64 })
             }
-            let hit = t4s_with_state(ctx) { mut st => st.ptr_times.lookup(pid) } ?? .None
+            let tid = if req.a5 != 0u64 { t4s_lo32_u(req.a5) } else { t4_cur_tid(ctx.h) }
+            let k = "$tid:$pid"
+            let hit = t4s_with_state(ctx) { mut st => st.ptr_times.lookup(k.clone()) } ?? .None
             let .Some((avail, t0, t1, t2)) = hit else { return t4_ok(mut rep, 0u64) }
             let b = std.bytes.Bytes.with_capacity(24u64)
             b.push_u64_le(t0)
@@ -574,7 +568,7 @@ priv fn t4s_dispatch_d2(
             let is_tp = t4s_with_state(ctx) { mut st => st.touchpad_tids.contains(tid) } ?? false
             t4_ok(mut rep, if is_tp { 1u64 } else { 0u64 })
         }
-        0xF2u64 => t4s_input_ptp_devices(ctx, req, mut rep)
+        0xF2u64 => t4s_w26_input_ptp_devices(ctx, req, mut rep)
         0xF3u64 => {
             let hit = t4s_with_state(ctx) { mut st => st.downlevel_ptrs.lookup(t4s_lo32_u(req.a0)) } ?? .None
             match hit {
@@ -762,29 +756,8 @@ priv fn t4s_input_ptp_devices(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, 
     t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
 }
 
-priv fn t4s_input_publish_tp(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let buf = t4_read_in(req, T4S_MAX_IN_BYTES) ?? []
-    let fid = t4s_lo32_u(req.a4)
-    let qpc = req.a6
-    let ok = t4s_with_state(ctx) { mut st =>
-        let valid = if st.touchpad_regs.lookup(req.a0) is .Some(r) { r.token == req.a1 } else { false }
-        if valid {
-            if wave_rd_u32_le(buf.view_of(), 0u64) is .Some(ns) {
-                let off: u64 = 4u64
-                for _ in 0u32..ns {
-                    if off + 53u64 > buf.len() { break }
-                    let pid = wave_rd_u32_le(buf.view_of(), off) ?? 0u32
-                    let df = wave_rd_u32_le(buf.view_of(), off + 4u64) ?? fid
-                    st.ptr_down_frame.insert("$fid:$pid", df)
-                    st.ptr_times.insert(pid, (1u32, qpc, qpc, 0u64))
-                    st.downlevel_ptrs.insert(pid, (req.a2, req.a3, req.a1))
-                    off += 53u64
-                }
-            }
-            true
-        } else { false }
-    } ?? false
-    t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+priv fn t4s_input_publish_tp(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    t4s_w26_publish_tp(ctx, req, mut rep)
 }
 
 priv fn t4s_spi_touchpad(

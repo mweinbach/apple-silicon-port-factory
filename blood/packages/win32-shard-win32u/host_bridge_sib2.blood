@@ -291,11 +291,12 @@ priv fn sib_d_shared_resolve_inner(
 ) -> win32_win32u_f.SharedResResolve needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let live = wb_handle_kind(handle).is_some()
     let ext = wb_kmt_resolve_ext_shared(handle)
-    sh.with { tbl =>
+    let (out, sync_opt): (win32_win32u_f.SharedResResolve, Option<(u64, u32, u32)>) = sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
                 if value.is_empty() { value.push(win32_win32u_d.Win32uDState.new()) }
-                let out: win32_win32u_f.SharedResResolve = if value[0u64].shared_handles.lookup(handle) is .Some(gr) {
+                let sync: Option<(u64, u32, u32)> = .None
+                let res: win32_win32u_f.SharedResResolve = if value[0u64].shared_handles.lookup(handle) is .Some(gr) {
                     if !live {
                         let _ = value[0u64].shared_handles.remove(handle)
                         .ErrStatus(WB_ST_INVALID_HANDLE)
@@ -304,9 +305,11 @@ priv fn sib_d_shared_resolve_inner(
                     } else if value[0u64].shared_objs.remove(gr.obj_id) is .Some(obj) {
                         let o = obj
                         if add_ref { o.extra_refs += 1u32 }
+                        let er = o.extra_refs
                         let rt = o.resource_type
                         let ht = o.trigger_id != 0u64
                         value[0u64].shared_objs.insert(gr.obj_id, o)
+                        if add_ref { sync = .Some((gr.obj_id, er, rt)) }
                         .Ok { obj_id: gr.obj_id, resource_type: rt, source_access: gr.access, has_trigger: ht }
                     } else {
                         .ErrStatus(WB_ST_INVALID_HANDLE)
@@ -319,9 +322,11 @@ priv fn sib_d_shared_resolve_inner(
                             } else if value[0u64].shared_objs.remove(oid) is .Some(obj) {
                                 let o = obj
                                 if add_ref { o.extra_refs += 1u32 }
+                                let er = o.extra_refs
                                 let rt = o.resource_type
                                 let ht = o.trigger_id != 0u64
                                 value[0u64].shared_objs.insert(oid, o)
+                                if add_ref { sync = .Some((oid, er, rt)) }
                                 .Ok { obj_id: oid, resource_type: rt, source_access: acc, has_trigger: ht }
                             } else {
                                 .ErrStatus(WB_ST_INVALID_HANDLE)
@@ -332,19 +337,23 @@ priv fn sib_d_shared_resolve_inner(
                             if existing != 0u64 && value[0u64].shared_objs.remove(existing) is .Some(obj) {
                                 let o = obj
                                 if add_ref { o.extra_refs += 1u32 }
+                                let er = o.extra_refs
                                 value[0u64].shared_objs.insert(existing, o)
+                                if add_ref { sync = .Some((existing, er, WB_MIL_RES_TRIGGER)) }
                                 .Ok { obj_id: existing, resource_type: WB_MIL_RES_TRIGGER, source_access: 3u32, has_trigger: true }
                             } else if value[0u64].shared_objs.len() >= 16_384u64 {
                                 .ErrStatus(WB_ST_NO_MEMORY)
                             } else {
                                 let nid = value[0u64].next_shared_obj_id
                                 value[0u64].next_shared_obj_id = nid + 1u64
+                                let er = if add_ref { 1u32 } else { 0u32 }
                                 value[0u64].shared_objs.insert(nid, win32_win32u_d.SharedResourceObj {
                                     id: nid, resource_type: WB_MIL_RES_TRIGGER,
-                                    handles: 0u32, grants: 0u32, extra_refs: if add_ref { 1u32 } else { 0u32 },
+                                    handles: 0u32, grants: 0u32, extra_refs: er,
                                     writer_claimed: true, read_state: 0u32, trigger_id: tid,
                                 })
                                 value[0u64].trigger_bridges.insert(tid, nid)
+                                if add_ref { sync = .Some((nid, er, WB_MIL_RES_TRIGGER)) }
                                 .Ok { obj_id: nid, resource_type: WB_MIL_RES_TRIGGER, source_access: 3u32, has_trigger: true }
                             }
                         }
@@ -353,11 +362,15 @@ priv fn sib_d_shared_resolve_inner(
                     }
                 }
                 tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
-                out
+                (res, sync)
             }
-            .Invalid | .Reentrant | .Contended => .ErrStatus(WB_ST_INVALID_HANDLE)
+            .Invalid | .Reentrant | .Contended => (.ErrStatus(WB_ST_INVALID_HANDLE), .None)
         }
     }
+    if sync_opt is .Some((oid, er, rt)) {
+        wb26_sync_shared_extra_refs(oid, true, er, rt)
+    }
+    out
 }
 
 priv fn sib_d_shared_create(

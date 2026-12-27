@@ -68,6 +68,13 @@ priv fn t4s_dispatch_c(
         0x0Bu64 => t4s_cursor_icon_frame(ctx, req, mut rep)
         0x0Cu64 => t4s_cursor_duplication(ctx, req, mut rep)
         0x0Du64 => {
+            if (req.flags & 2u16) != 0u16 {
+                let now_ms = t4_mono_ns() / 1_000_000u64
+                let act = t4s_with_state(ctx) { mut st =>
+                    st.glass_active && now_ms < st.glass_deadline_ms
+                } ?? false
+                return t4_ok(mut rep, if act { 1u64 } else { 0u64 })
+            }
             if (req.flags & 1u16) != 0u16 {
                 let now_ms = t4_mono_ns() / 1_000_000u64
                 let _ = t4s_with_state(ctx) { mut st =>
@@ -277,14 +284,7 @@ priv fn t4s_dispatch_c(
         }
 
         // DPI (0x70..=0x77)
-        0x70u64 => {
-            let r = t4s_with_win(ctx, req.a0) { mut w =>
-                w.has_ov_dpi = req.a2 != 0u64
-                w.ov_dpi = t4s_lo32_u(req.a2)
-                1u64
-            }
-            t4_ok(mut rep, r)
-        }
+        0x70u64 => t4s_w26_apply_dpi_change(ctx, req, mut rep)
         0x71u64 => {
             let _ = t4s_with_state(ctx) { mut st => st.menu_dpi_scaling = true }
             t4_ok(mut rep, 1u64)
@@ -360,26 +360,8 @@ priv fn t4s_dispatch_c2(
         0x7Bu64 => t4s_drag_set_dock(ctx, req, mut rep)
         0x7Cu64 => t4s_drag_bind_dock(ctx, req, mut rep)
         0x7Du64 => t4_ok(mut rep, 0u64)
-        0x7Eu64 => t4_ok(mut rep, 0u64)
-        0x7Fu64 => {
-            let tid = t4_cur_tid(ctx.h)
-            let is_mm = req.a2 == 9u64 && req.a3 == 0u64
-            let _ = t4s_with_state(ctx) { mut st =>
-                if req.a1 == 0u64 {
-                    if st.drags_by_tid.remove(tid) is .Some(old) {
-                        let _ = st.drags_by_key.remove("${old.hwnd}:${old.drag_id}")
-                    }
-                } else {
-                    let rec = T4sDragRec {
-                        hwnd: req.a0, win_gen: 1u64, tid, drag_id: req.a1, edge: req.a2,
-                        is_mouse_move: is_mm, move_with_arr: is_mm,
-                    }
-                    st.drags_by_tid.insert(tid, t4s_clone_drag(rec))
-                    st.drags_by_key.insert("${req.a0}:${req.a1}", move rec)
-                }
-            }
-            t4_ok(mut rep, 1u64)
-        }
+        0x7Eu64 => t4s_w26_delegate_move_size(ctx, req, mut rep)
+        0x7Fu64 => t4s_w26_on_begin_size_drag(ctx, req, mut rep)
         0x80u64 => {
             let k = "${req.a0}:${req.a1}"
             let _ = t4s_with_state(ctx) { mut st =>
@@ -567,23 +549,10 @@ priv fn t4s_dispatch_c2(
             for hw in list { b.push_u64_le(hw) }
             t4s_ok_bytes(req, mut rep, 1u64, b.view_of())
         }
-        0x9Bu64 => t4_ok(mut rep, 0u64)
-        0x9Cu64 => {
-            let _ = t4s_with_state(ctx) { mut st => st.mn_drag_active = false }
-            t4_ok(mut rep, 1u64)
-        }
-        0x9Du64 => {
-            let .Some(name) = wave_read_utf8(req, 256u64) else { return t4_ok2(mut rep, 0u64, 87u64) }
-            let atom = t4s_with_uga(ctx.h) { mut u =>
-                win32_user_gdi_advapi.t4_ensure_class_utf8(mut u.user32, name.clone(), 0x000Bu32, 0u64, 0u32, req.a0, 0u64, false)
-            } ?? 0u16
-            if atom != 0u16 { t4_ok2(mut rep, 1u64, atom.to_u64()) } else { t4_ok2(mut rep, 0u64, 1411u64) }
-        }
-        0x9Eu64 => {
-            let sel = (req.a0 & 0xFFFFu64).to_u16()
-            let ok = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_unregister_classes_for_selector(mut u.user32, sel) } ?? false
-            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
-        }
+        0x9Bu64 => t4s_w26_mn_drag_hit(ctx, req, mut rep)
+        0x9Cu64 => t4s_w26_mn_drag_leave(ctx, mut rep)
+        0x9Du64 => t4s_w26_get_wow_class(ctx, req, mut rep)
+        0x9Eu64 => t4s_w26_wow_module_unload(ctx, req, mut rep)
         0x9Fu64 => {
             let has_arr = req.a1 != 0u64
             let arr = t4s_unpack_rect(req.a2, req.a3)
@@ -704,30 +673,7 @@ priv fn t4s_dispatch_c2(
             t4_ok(mut rep, v)
         }
         0xA8u64 => t4s_win_bool_flag(ctx, req, mut rep, 1u32)
-        0xA9u64 => {
-            let has_img = req.a2 != 0u64
-            let img = if has_img { t4_read_in(req, T4S_MAX_IN_BYTES) ?? [] } else { [] }
-            let off = t4s_with_state(ctx) { mut st =>
-                if req.a0 == 0u64 {
-                    0u64
-                } else {
-                    let w = t4s_take_win(mut st, req.a0)
-                    let noff = if has_img {
-                        w.menu_image = img.clone()
-                        let n = t4s_next(mut st)
-                        w.menu_offset = n
-                        n
-                    } else {
-                        w.menu_image = []
-                        w.menu_offset = 0u64
-                        0u64
-                    }
-                    st.win_extra.insert(req.a0, move w)
-                    noff
-                }
-            } ?? 0u64
-            t4_ok(mut rep, off)
-        }
+        0xA9u64 => t4s_w26_publish_menu(ctx, req, mut rep)
         0xAAu64 => {
             let tid = t4s_lo32_u(req.a0)
             let _ = t4s_with_state(ctx) { mut st =>

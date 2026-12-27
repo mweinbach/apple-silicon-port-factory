@@ -855,7 +855,14 @@ priv fn sib_c_km_drop(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, id: u64,
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if (id & 0xFFFF_0000_0000_0000u64) == 0x4431_0000_0000_0000u64 { return }
+    if (id & 0xFFFF_0000_0000_0000u64) == 0x4431_0000_0000_0000u64 {
+        if abandon {
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let ei: [u8; 0] = []
+            let _ = wb3e_op_call(port_wave_abi.WAVE_OP_GPU_KMT_OP, 68u64, 1u16, [id], ei, mut rep)
+        }
+        return
+    }
     sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
@@ -931,15 +938,26 @@ priv fn sib_d_shared_rel_lease(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 
 priv fn sib_d_shared_dec_ref(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, obj_id: u64) needs {
     port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
 } {
-    sh.with { tbl =>
+    let snap: Option<(bool, u32, u32)> = sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
-                if !value.is_empty() { win32_win32u_d.shared_dec_extra_ref(mut value[0], obj_id) }
+                let s: Option<(bool, u32, u32)> = if !value.is_empty() {
+                    win32_win32u_d.shared_dec_extra_ref(mut value[0], obj_id)
+                    match value[0].shared_objs.lookup(obj_id) {
+                        .Some(o) => .Some((true, o.extra_refs, o.resource_type))
+                        .None => .Some((false, 0u32, 0u32))
+                    }
+                } else { .None }
                 tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                s
             }
-            .Invalid | .Reentrant | .Contended => {}
+            .Invalid | .Reentrant | .Contended => .None
         }
+    }
+    if snap is .Some((live, extra_refs, rt)) {
+        wb26_sync_shared_extra_refs(obj_id, live, extra_refs, rt)
     }
 }
 

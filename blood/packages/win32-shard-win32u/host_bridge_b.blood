@@ -98,6 +98,17 @@ priv fn wb_call_ext(
                 "modify_startup_info_flags" => .Some(wb6_modify_startup_info_flags(
                     wb_u32(wb_arg(args, 0u64)), wb_u32(wb_arg(args, 1u64)),
                 ))
+                "enable_mouse_in_pointer_for_thread" => .Some(wb26_call_wuser32_opt(32u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
+                "NtUserMapDesktopObject" => .Some(wb26_comp_ext_err(0x100u64, [wb_arg(args, 0u64)]))
+                "NtUserDWP_GetEnabledPopupOffset" => .Some(wb26_comp_ext_err(0x101u64, [wb_arg(args, 0u64)]))
+                "NtUserGetSysMenuOffset" => .Some(wb26_comp_ext_err(0x102u64, [wb_arg(args, 0u64)]))
+                "NtMITInitMinuserThread" => .Some(wb26_comp_ext_err(0x103u64, [wb_arg(args, 0u64)]))
+                "NtMITUninitMinuserThread" => .Some(wb26_comp_ext_err(0x104u64, []))
+                "NtMITMinuserWindowCreated" => .Some(wb26_comp_ext_err(0x105u64, [wb_arg(args, 0u64), wb_arg(args, 1u64)]))
+                "NtUserCreateBaseWindow" => .Some(wb26_comp_ext_err(0x106u64, [wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64)]))
+                "NtUserGetMinuserIdForBaseWindow" => .Some(wb26_comp_ext_err(0x107u64, [wb_arg(args, 0u64)]))
+                "NtMITMinuserWindowDestroyed" => .Some(wb26_comp_ext_err(0x108u64, [wb_arg(args, 0u64)]))
+                "minuser585_thread_id" => .Some(wb26_comp_ext_err(0x109u64, [wb_arg(args, 0u64), wb_arg(args, 1u64)]))
                 _ => .None
             }
         }
@@ -366,7 +377,7 @@ priv layer WaveWin32uCoreHost(
 
 priv fn wb_call_gdi(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
-    op: win32_win32u_b.GdiOp, a0: u64, a1: u64, a2: u64, _a3: u64, _a4: u64,
+    op: win32_win32u_b.GdiOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     match op {
         .GetObjectType => sib_any_gdi_obj_type(sh, a0, true, true).to_u64()
@@ -389,10 +400,12 @@ priv fn wb_call_gdi(
         }
         .CreateSolidBrush => wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 7u64, [a0]) ?? 0u64
         .DeleteObject => wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, [a0]) ?? 0u64
-        .CreateDxBitmap | .BeginDxRendering | .EndDxRendering => {
+        .CreateDxBitmap => {
             let _ = a2
             0u64
         }
+        .BeginDxRendering => wb26_begin_dx_rendering(sh, a0, a1, a2, a3, a4)
+        .EndDxRendering => wb26_end_dx_rendering(a0, a1, a2, a3, a4 != 0u64)
     }
 }
 
@@ -497,7 +510,11 @@ priv fn wb_call_user(
         .ZapActiveAndFocus => wb_w25_zap_active_and_focus()
         .RegisterSystemThreadNoMerge => wbw3b_call_ord("user32.dll", 2570u16, [a0, 1u64]) ?? 1u64
         .SetThreadQueueMerge => wbw3b_call_ord("user32.dll", 2570u16, [a0, a1]) ?? 1u64
-        .RegisterTooltipDismiss => wb_call("user32.dll", "RegisterForTooltipDismissNotification", [a0, a1]) ?? 0u64
+        .RegisterTooltipDismiss => {
+            let r = wb_call("user32.dll", "RegisterForTooltipDismissNotification", [a0, a1]) ?? 0u64
+            if r != 0u64 { wb26_tooltip_on_register(a0, wb_u32(a1)) }
+            r
+        }
         .SetMenuFlagRtl => wb5f_call_va(0xFFFF_4000_2702_01F0u64, [8u64, a0]) ?? 0u64
     }
 }
@@ -573,9 +590,9 @@ priv layer WaveWin32uBHost(
     fn lpc_validate_full_port(h: u64) -> i32 { wb3c_lpc_validate_full_port(h) } // live
     fn dconn_is_connected() -> bool { sib_f_dconn_peer(sh).is_some() } // live
     fn dconn_session_gen() -> Option<u64> { sib_f_dconn_peer(sh) } // live
-    fn share_resolve_material(h: u64) -> Result<u64, i32> { wb3c_share_resolve_material(h) } // live
-    fn share_release_material(obj_id: u64) { wb3c_share_release_material(obj_id) } // live
-    fn share_open_material_reader(obj_id: u64) -> u64 { wb3c_share_open_material_reader(obj_id) } // live
+    fn share_resolve_material(h: u64) -> Result<u64, i32> { wb26_share_resolve_material(sh, h) } // live
+    fn share_release_material(obj_id: u64) { sib_d_shared_dec_ref(sh, obj_id) } // live
+    fn share_open_material_reader(obj_id: u64) -> u64 { sib_d_shared_export(sh, obj_id, 1u32).ok() ?? 0u64 } // live
 
     fn km_retain(token: u32) -> Result<u64, i32> { sib_c_km_retain(sh, token) } // live
     fn km_release(share_id: u64) { sib_c_km_drop(sh, share_id, false) } // live

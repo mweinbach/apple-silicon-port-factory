@@ -82,7 +82,9 @@ pub const METHOD_DXGI_SURF2_BASE: u64 = METHOD_DXGI_RES1_BASE + DXGI_RESOURCE1_V
 pub const METHOD_DXGI_KM_BASE: u64 = METHOD_DXGI_SURF2_BASE + DXGI_SURFACE2_VTABLE_LEN
 pub const METHOD_INTEROP_DEV_BASE: u64 = METHOD_DXGI_KM_BASE + DXGI_KEYED_MUTEX_VTABLE_LEN
 pub const METHOD_DXGI_ACCESS_BASE: u64 = METHOD_INTEROP_DEV_BASE + INTEROP_DEVICE_VTABLE_LEN
-pub const TOTAL_METHOD_COUNT: u64 = METHOD_DXGI_ACCESS_BASE + DXGI_ACCESS_VTABLE_LEN
+pub const METHOD_INTERNAL_W26_BASE: u64 = METHOD_DXGI_ACCESS_BASE + DXGI_ACCESS_VTABLE_LEN
+pub const INTERNAL_W26_COUNT: u64 = 2
+pub const TOTAL_METHOD_COUNT: u64 = METHOD_INTERNAL_W26_BASE + INTERNAL_W26_COUNT
 
 /// Exclusive upper bound of the default D3D11 dispatch band.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (TOTAL_METHOD_COUNT * DISPATCH_STRIDE)
@@ -809,25 +811,31 @@ priv fn free_arena_chunk(chunk: ArenaChunk) needs { port_guest_mem.GuestMemSys }
     }
 }
 
-priv fn com_alloc_header(mut st: D3d11State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn com_alloc_bytes(mut st: D3d11State, size: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if st.destroyed { return .None }
+    let need = (std.num.max(size, COM_HEADER_SIZE) + 15u64) & (std.u64.MAX ^ 15u64)
     let n = st.object_arenas.len()
     if n > 0u64 {
         let last = st.object_arenas[n - 1u64]
-        if last.used + COM_HEADER_SIZE <= last.len {
+        if last.used + need <= last.len {
             let va = last.base + last.used
-            st.object_arenas[n - 1u64].used = last.used + COM_HEADER_SIZE
+            st.object_arenas[n - 1u64].used = last.used + need
             return .Some(va)
         }
     }
     let page_sz = std.num.max(port_guest_mem.page_size(), 4096u64)
-    let base = match (try port_guest_mem.vm_alloc(0u64, page_sz, port_guest_mem.PROT_RW, false)) {
+    let alloc_len = (need + page_sz - 1u64) & (std.u64.MAX ^ (page_sz - 1u64))
+    let base = match (try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)) {
         .Ok(p) => p
         .Err(_) => return .None
     }
-    port_guest_mem.GuestMemSys.zero(base, page_sz)
-    st.object_arenas.push(ArenaChunk { base, len: page_sz, used: COM_HEADER_SIZE })
+    port_guest_mem.GuestMemSys.zero(base, alloc_len)
+    st.object_arenas.push(ArenaChunk { base, len: alloc_len, used: need })
     .Some(base)
+}
+
+priv fn com_alloc_header(mut st: D3d11State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    com_alloc_bytes(mut st, COM_HEADER_SIZE)
 }
 
 priv fn com_alloc_object(
@@ -1103,9 +1111,15 @@ priv fn com_finalize_entry(
         .DxgiDevice { owner_device_va } => {
             if owner_device_va != 0u64 { queue.push(owner_device_va) }
         }
-        .DxgiResource1 { owner_res_va }
-        | .DxgiKeyedMutex { owner_res_va } => {
+        .DxgiResource1 { owner_res_va } => {
             if owner_res_va != 0u64 { queue.push(owner_res_va) }
+        }
+        .DxgiKeyedMutex { owner_res_va } => {
+            if owner_res_va != 0u64 {
+                let km_addr = resource_km_addr(st, owner_res_va)
+                km_abandon_if_owner(km_addr, dead_va)
+                queue.push(owner_res_va)
+            }
         }
         .DxgiSurface2 { owner_res_va, .. } => {
             cleanup_surface_dc_on_release(mut st, dead_va, owner_res_va)

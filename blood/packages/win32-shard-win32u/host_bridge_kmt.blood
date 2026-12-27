@@ -226,7 +226,7 @@ priv fn wb_kmt_buf_grow(
     (port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL, [])
 }
 
-priv fn wb_kmt_adapter_identity() -> Option<win32_win32u_core.AdapterIdentity> needs {
+priv fn wb_kmt_adapter_identity_raw() -> Option<win32_win32u_core.AdapterIdentity> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -236,8 +236,16 @@ priv fn wb_kmt_adapter_identity() -> Option<win32_win32u_core.AdapterIdentity> n
     if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
         return .None
     }
-    wb_kmt_sync_ccd_luid(rep.r0)
     .Some(win32_win32u_core.AdapterIdentity { luid: rep.r0, umd_version: rep.r1 })
+}
+
+priv fn wb_kmt_adapter_identity() -> Option<win32_win32u_core.AdapterIdentity> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let id = wb_kmt_adapter_identity_raw()?
+    wb_kmt_sync_ccd_luid(id.luid)
+    .Some(id)
 }
 
 priv fn wb_kmt_sync_ccd_luid(luid: u64) needs {
@@ -405,7 +413,7 @@ priv fn wb_kmt_digests() -> (u64, u64, u64, u64) needs {
 } {
     let basis = 0xCBF2_9CE4_8422_2325u64
     let adp = basis
-    if wb_kmt_adapter_identity() is .Some(id) {
+    if wb_kmt_adapter_identity_raw() is .Some(id) {
         adp = wb_fnv_u64(wb_fnv_u64(adp, id.luid), id.umd_version)
     }
     let mons = wb_kmt_monitors()
@@ -966,14 +974,32 @@ priv fn wb_kmt_alloc_shared_res_handle(obj_id: u64, access: u32) -> u64 needs {
 } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
+    let want_acc = if access == 0u32 || (access & 3u32) == 3u32 {
+        0x001F_0003u32
+    } else {
+        (access & 3u32) | 0x001F_0000u32
+    }
     if obj_id != 0u64 && wb_shared_lookup_le(WB5F_SHK_SHARED_OBJ_OID, obj_id) is .Some(p) && p.0 != 0u64 {
-        let dup = wb_event_dup_by_oid(p.0, 0x001F_0003u32)
+        let dup = wb_event_dup_by_oid(p.0, want_acc)
         if dup != 0u64 {
             return dup
         }
     }
-    let .Some((h, oid)) = wb_event_create_pair(true, false) else { return 0u64 }
-    if !wb_shared_reg_le(WB_SHK_SHARED_RES_HANDLE, oid, obj_id, access.to_u64()) {
+    let .Some((h0, oid)) = wb_event_create_pair(true, false) else { return 0u64 }
+    let h = if want_acc != 0x001F_0003u32 {
+        match wb_dup_handle_access(h0, want_acc) {
+            .Ok(nh) if nh != 0u64 => {
+                let _ = wb_shared_reg(WB_SHK_EVENT_OBJ, oid, nh, 0u64)
+                let _ = wb_close_handle(h0)
+                nh
+            }
+            _ => h0
+        }
+    } else {
+        h0
+    }
+    let stored_acc: u64 = if access == 0u32 { 3u64 } else { access.to_u64() }
+    if !wb_shared_reg_le(WB_SHK_SHARED_RES_HANDLE, oid, obj_id, stored_acc) {
         let _ = wb_close_handle(h)
         return 0u64
     }

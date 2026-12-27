@@ -196,6 +196,18 @@ pub fn on_cursor_state_changed(mut state: Win32uCoreState) needs { Win32uCoreHos
     }
 }
 
+/// Silently clear cached StartGlass state when the compositor already dropped it
+/// on the message pump without invoking `on_message_pump_entered`.
+pub fn reset_start_glass_silent(mut state: Win32uCoreState) {
+    if state.destroyed { return }
+    state.glass.flags = state.glass.flags & (W32PF_APPSTARTING ^ 0xFFFF_FFFFu32)
+    state.glass.has_deadline = false
+    state.glass.deadline_ms = 0u64
+    state.glass.app_starting_fast = false
+    state.glass.has_last_effective = false
+    state.glass.last_effective = 0u64
+}
+
 /// Cross-package hook called when `GetMessage*` / `PeekMessage*` enters the pump.
 pub fn on_message_pump_entered(mut state: Win32uCoreState) needs { Win32uCoreHost } {
     if state.destroyed || !state.glass.app_starting_fast { return }

@@ -538,20 +538,25 @@ test "keyed mutex acquire sync waits for timeout and supports multithread handof
         let _ = iid_idxgi_keyed_mutex().write_guest(iid_va)
         assert call_com(mut st, km_tex, 0u64, iid_va, out_va, 0u64, rsp) == S_OK.to_u64()
         let km = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        assert call_com(mut st, km_tex, 0u64, iid_va, out_va, 0u64, rsp) == S_OK.to_u64()
+        let km2 = port_guest_mem.GuestMemSys.rd_u64(out_va)
 
-        // Acquire key 0, then verify AcquireSync(1, 25) sleeps before returning WAIT_TIMEOUT.
+        // Acquire key 0; same-open re-acquire and wrong-open release fail with DXGI_ERROR_INVALID_CALL,
+        // while a distinct open sleeps before returning WAIT_TIMEOUT.
         assert call_com(mut st, km, 8u64, 0u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+        assert call_com(mut st, km, 8u64, 0u64, 0u64, 0u64, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
+        assert call_com(mut st, km2, 9u64, 0u64, 0u64, 0u64, rsp) == DXGI_ERROR_INVALID_CALL.to_u64()
         let t0 = port_guest_mem.cntvct_ordered()
-        assert call_com(mut st, km, 8u64, 1u64, 25u64, 0u64, rsp) == WAIT_TIMEOUT.to_u64()
+        assert call_com(mut st, km2, 8u64, 1u64, 25u64, 0u64, rsp) == WAIT_TIMEOUT.to_u64()
         assert elapsed_ms_since(t0) >= 15u64
 
         // Multi-thread handoff using prepare_keyed_mutex_acquire outside the D3d11State mutex.
-        let acq_va = read_vtbl_slot(km, 8u64)
+        let acq_va = read_vtbl_slot(km2, 8u64)
         let st_box: std.sync.Shared<std.sync.Mutex<Option<D3d11State>>> = std.sync.Shared.new_mutex(.Some(move st))
         let handoff_start = port_guest_mem.cntvct_ordered()
         let worker_hr: u32 = 0xFFFF_FFFFu32
         scope {
-            let t = fork { km_worker_acquire(std.sync.Shared.share(st_box), acq_va, km, 1u64, 2000u64, rsp) }
+            let t = fork { km_worker_acquire(std.sync.Shared.share(st_box), acq_va, km2, 1u64, 2000u64, rsp) }
             sleep_brief_ms(20u64)
             let rel_hr = std.sync.Shared.with_mutex(st_box) { mut slot =>
                 if std.mem.take(mut slot) is .Some(s) {
@@ -569,7 +574,7 @@ test "keyed mutex acquire sync waits for timeout and supports multithread handof
         let back = std.sync.Shared.with_mutex(st_box) { mut slot => std.mem.take(mut slot) }
         std.sync.Shared.release_mutex(move st_box)
         if move back is .Some(st2) {
-            assert call_com(mut st2, km, 9u64, 2u64, 0u64, 0u64, rsp) == S_OK.to_u64()
+            assert call_com(mut st2, km2, 9u64, 2u64, 0u64, 0u64, rsp) == S_OK.to_u64()
             assert call_com(mut st2, km, 8u64, 2u64, 0u64, 0u64, rsp) == S_OK.to_u64()
             st2.destroy()
         } else {

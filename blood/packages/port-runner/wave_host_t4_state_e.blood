@@ -1,0 +1,1312 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 26 Slice 3 extensions to `WAVE_OP_WIN32_COMPOSITOR_STATE` (`0x1903`):
+/// - `0x70`: `WM_DPICHANGED` (`0x02E0`) broadcast + child scaling (`zero_ntuser`).
+/// - `0x7E` / `0x7F`: shell move-size delegation, `on_begin_size_drag`, and
+///   `0x2604_0006` active-drag mirror (`zero_moves294`/`async298`/`policy286`).
+/// - `0x9B` / `0x9C`: popup-menu drag hit/leave callbacks (`zero_focus301`).
+/// - `0x9D` / `0x9E` / `0xA9` / `0x100..=0x102`: bounded 512 KiB read-only
+///   desktop-heap projection (`projection516` / `common573`).
+/// - `0x103..=0x109`: `minuser585` thread/base-window registry.
+/// - `0xE4`: extended gesture info (`flags=1`) & remove (`flags=2`).
+/// - `0xF2`: full `HostPtpDevice` + 24B `HostPtpUsage` (`flags=1`).
+/// - `0xFB`: forward published touchpad frames to `wuser32` slot 35.
+namespace port_runner
+
+priv const T4S_SHK_W26_TOKEN_SEC_CNT: u64 = 0x2604_0003u64
+priv const T4S_SHK_W26_ACTIVE_DRAG: u64 = 0x2604_0006u64
+
+priv const T4S_WIN32U_D_BEGIN_DRAG_VA: u64 = 0xFFFF_4000_5302_0000u64
+priv const T4S_WIN32U_E_DELEGATE_MS_VA: u64 = 0xFFFF_4000_5402_0030u64
+priv const T4S_WIN32U_E_PTP_DEVS_VA: u64 = 0xFFFF_4000_5402_0040u64
+priv const T4S_WIN32U_E_INK_REFRESH_VA: u64 = 0xFFFF_4000_5402_0060u64
+
+priv const T4S_PROJ_HEAP_SIZE: u64 = 524_288u64 // 512 KiB (32 x 16 KiB)
+priv const T4S_PROJ_CHUNK: u64 = 0x4000u64 // 16 KiB arm64 host page
+priv const T4S_PROJ_STRIDE: u64 = 0x200u64 // 512 B slot
+priv const T4S_PROJ_TAGWND_SIZE: u64 = 0x150u64
+priv const T4S_PROJ_MENU_PAGE: u64 = 0x1000u64
+priv const T4S_PROJ_DESKTOP_INFO: u64 = 0x80u64
+priv const T4S_PROJ_MAX_SLOTS: u64 = (T4S_PROJ_HEAP_SIZE / T4S_PROJ_STRIDE) - 1u64
+priv const T4S_PROJ_CLS_EXTRA: u64 = 0x58u64
+priv const T4S_TEB_DESKTOP_INFO: u64 = 0x820u64
+priv const T4S_TEB_DESKTOP_BASE: u64 = 0x828u64
+priv const T4S_DESKTOP_ID: u64 = 1u64
+priv const T4S_DESKTOP_HWND: u64 = 0x0001_0000u64
+priv const T4S_HWND_MESSAGE: u64 = 0xFFFF_FFFF_FFFF_FFFDu64
+priv const T4S_ERR_INVALID_WINDOW: u64 = 1400u64
+priv const T4S_ERR_CLASS_NOT_FOUND: u64 = 1411u64
+priv const T4S_ERR_INVALID_OPERATION: u64 = 0x10DDu64
+priv const T4S_MINUSER_MAX_WINS: u64 = 1024u64
+priv const T4S_MINUSER_MAX_EXTRA: u32 = 16_384u32
+
+priv struct T4sProjClass {
+    atom: u16 = 0u16
+    offset: u64 = 0u64
+    h_instance: u64 = 0u64
+    style: u32 = 0u32
+    wndproc: u64 = 0u64
+    bg: u64 = 0u64
+    wnd_extra: u32 = 0u32
+    cls_extra: u32 = 0u32
+    is_unicode: bool = true
+    name: str = ""
+}
+
+@derive(Copy, Default)
+priv struct T4sProjWnd {
+    hwnd: u64 = 0u64
+    offset: u64 = 0u64
+    live: bool = false
+    menu_offset: u64 = 0u64
+    class_atom: u16 = 0u16
+    owner_offset: u64 = 0u64
+    next_offset: u64 = 0u64
+    prev_offset: u64 = 0u64
+}
+
+priv struct T4sProjState {
+    base: u64 = 0u64
+    committed: u64 = 0u64
+    next_slot: u64 = 1u64
+    invalidated: bool = false
+    classes: Map<u16, T4sProjClass> = Map.new()
+    wnd_slots: Vec<T4sProjWnd> = []
+    by_hwnd: Map<u64, u64> = Map.new()
+    minuser_tids: Map<u32, (u64, bool)> = Map.new()
+    minuser_wins: Map<u64, (u32, u64, u32)> = Map.new()
+    minuser_next: u32 = 0x6B00_0004u32
+    ink_refreshing: bool = false
+    desktop_id: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct T4sProjWndSnap {
+    hwnd: u64
+    class_atom: u16
+    class_style: u32
+    owner_tid: u32
+    owner: u64
+    style: u32
+    ex_style: u32
+    instance: u64
+    l: i32
+    t: i32
+    r: i32
+    b: i32
+    cl: i32
+    ct: i32
+    cr: i32
+    cb: i32
+    visible: bool
+    enabled: bool
+    menu_offset: u64
+    zbid: u32
+    core_member: bool
+    nc_active: bool
+    is_ansi: bool
+}
+
+priv fn t4s_w26_wuser32_has_slot(ctx: WaveHostCtx, slot: u64) -> bool needs { RunnerHostServices } {
+    let sh = shard_table_handle(ctx.shards, 2u8)
+    w45_contains_va(2u8, sh, T4S_WUSER32_INT_BRIDGE_BASE + slot * 16u64)
+}
+
+priv fn t4s_w26_bump_disp_mode_gen(ctx: WaveHostCtx) needs { RunnerHostServices } {
+    let _ = t4s_with_state(ctx) { mut st =>
+        st.disp_mode_gen = std.u32.wrapping_add(st.disp_mode_gen, 1u32)
+    }
+}
+
+priv fn t4s_w26_maybe_refresh_ink(ctx: WaveHostCtx) needs { RunnerHostServices } {
+    if ctx.ext_tx.is_empty() { return }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let already = t4s_with_state(ctx) { mut st =>
+        if st.proj.ink_refreshing {
+            true
+        } else {
+            st.proj.ink_refreshing = true
+            false
+        }
+    } ?? true
+    if already { return }
+    let empty: [u64; 0] = []
+    let _ = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, T4S_WIN32U_E_INK_REFRESH_VA, empty)
+    let _ = t4s_with_state(ctx) { mut st => st.proj.ink_refreshing = false }
+}
+
+// ---------------------------------------------------------------------------
+// `0x70`: `WM_DPICHANGED` + child scaling (`zero_ntuser`)
+// ---------------------------------------------------------------------------
+
+priv fn t4s_scale_i32(v: i32, num: u32, den: u32) -> i32 {
+    if den == 0u32 { return v }
+    let p = v.to_i64() * num.to_i64()
+    let d = den.to_i64()
+    let r = if p >= 0i64 { (p + d / 2i64) / d } else { (p - d / 2i64) / d }
+    if r > std.i32.MAX.to_i64() { std.i32.MAX }
+    else if r < std.i32.MIN.to_i64() { std.i32.MIN }
+    else { r.to_i32() }
+}
+
+priv fn t4s_w26_apply_dpi_change(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let hwnd = req.a0
+    let old_dpi = if t4s_lo32_u(req.a1) != 0u32 { t4s_lo32_u(req.a1) } else { 96u32 }
+    let new_dpi = t4s_lo32_u(req.a2)
+    let r = t4s_with_win(ctx, hwnd) { mut w =>
+        w.has_ov_dpi = new_dpi != 0u32
+        w.ov_dpi = new_dpi
+        1u64
+    }
+    if hwnd == 0u64 || new_dpi == 0u32 || old_dpi == new_dpi {
+        return t4_ok(mut rep, r)
+    }
+    let snap = t4s_with_uga<Option<(i32, i32, i32, i32, Vec<(u64, i32, i32)>)>>(ctx.h) { mut u =>
+        let .Some(w) = u.user32.get_window(hwnd) else { return .None }
+        let kids: Vec<(u64, i32, i32)> = []
+        for ch in w.children.view_of() {
+            if u.user32.get_window(ch) is .Some(cw) {
+                kids.push((ch, cw.width, cw.height))
+            }
+        }
+        .Some((w.x, w.y, w.width, w.height, move kids))
+    } ?? .None
+    let .Some((wx, wy, ww, wh, kids)) = snap else {
+        return t4_ok(mut rep, r)
+    }
+    let wp = new_dpi.to_u64() | (new_dpi.to_u64() << 16u32)
+    if acquire_burst_page(ctx.h) is .Some(page) {
+        let va = page.0
+        let sw = t4s_scale_i32(ww, new_dpi, old_dpi)
+        let sh = t4s_scale_i32(wh, new_dpi, old_dpi)
+        let rb = std.bytes.Bytes.with_capacity(16u64)
+        rb.push_u32_le(wx.cast_unsigned())
+        rb.push_u32_le(wy.cast_unsigned())
+        rb.push_u32_le(std.i32.wrapping_add(wx, sw).cast_unsigned())
+        rb.push_u32_le(std.i32.wrapping_add(wy, sh).cast_unsigned())
+        let _ = t4s_wr_guest(va, rb.view_of())
+        let _ = t4_call_export(ctx, "user32.dll", "SendMessageW", [hwnd, 0x02E0u64, wp, va])
+        release_burst_page(ctx.h, page)
+    }
+    let to_scale: Vec<(u64, i32, i32)> = t4s_with_state(ctx) { mut st =>
+        let out: Vec<(u64, i32, i32)> = []
+        for k in kids.view_of() {
+            let beh: u32 = if st.win_extra.get_view(k.0) is .Some(ew) { ew.dlg_dpi_beh } else { 0u32 }
+            if (beh & 2u32) == 0u32 {
+                out.push((k.0, t4s_scale_i32(k.1, new_dpi, old_dpi), t4s_scale_i32(k.2, new_dpi, old_dpi)))
+            }
+        }
+        move out
+    } ?? []
+    for k in to_scale.view_of() {
+        let _ = t4_call_export(
+            ctx,
+            "user32.dll",
+            "SetWindowPos",
+            [k.0, 0u64, 0u64, 0u64, k.1.to_i64().cast_unsigned(), k.2.to_i64().cast_unsigned(), 0x0016u64],
+        )
+    }
+    t4_ok(mut rep, r)
+}
+
+// ---------------------------------------------------------------------------
+// `0x7E` / `0x7F`: shell delegation & active-drag mirror
+// ---------------------------------------------------------------------------
+
+priv fn t4s_w26_delegate_move_size(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let r = t4_call_va_args(
+        ctx,
+        port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+        T4S_WIN32U_E_DELEGATE_MS_VA,
+        [req.a0, req.a1],
+    ) ?? 0u64
+    t4_ok(mut rep, if r != 0u64 { 1u64 } else { 0u64 })
+}
+
+priv fn t4s_w26_on_begin_size_drag(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let tid = t4_cur_tid(ctx.h)
+    let is_mm = (req.a2 == 0u64 || req.a2 == 9u64) && req.a3 == 0u64
+    let _ = t4s_with_state(ctx) { mut st =>
+        if req.a1 == 0u64 {
+            if st.drags_by_tid.remove(tid) is .Some(old) {
+                let _ = st.drags_by_key.remove("${old.hwnd}:${old.drag_id}")
+            }
+        } else {
+            let rec = T4sDragRec {
+                hwnd: req.a0, win_gen: 1u64, tid, drag_id: req.a1, edge: req.a2,
+                is_mouse_move: is_mm, move_with_arr: is_mm,
+            }
+            st.drags_by_tid.insert(tid, t4s_clone_drag(rec))
+            st.drags_by_key.insert("${req.a0}:${req.a1}", move rec)
+        }
+    }
+    let _ = t4g_with_shared(ctx) { mut tbl =>
+        let sk = wave_shared_handle_key(T4S_SHK_W26_ACTIVE_DRAG, tid.to_u64())
+        if req.a1 == 0u64 {
+            let _ = tbl.entries.remove(sk)
+        } else {
+            tbl.entries.insert(sk, WaveSharedHandleEntry {
+                native_val: req.a0
+                flags: req.a1
+                extra: []
+            })
+        }
+        ()
+    }
+    if req.a1 != 0u64 && req.a3 == 0u64
+        && (req.a2 == 1u64 || req.a2 == 2u64 || req.a2 == 3u64 || req.a2 == 6u64)
+    {
+        let _ = t4_call_va_args(
+            ctx,
+            port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+            T4S_WIN32U_D_BEGIN_DRAG_VA,
+            [req.a0, req.a1, req.a2, 0u64],
+        )
+    }
+    t4_ok(mut rep, 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// `0x9B` / `0x9C`: popup-menu drag callbacks (`zero_focus301`)
+// ---------------------------------------------------------------------------
+
+priv fn t4s_w26_mn_drag_hit(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if (req.flags & 4u16) != 0u16 {
+        let _ = t4s_with_state(ctx) { mut st =>
+            st.mn_drag_hit_va = req.a0
+            st.mn_drag_leave_va = req.a1
+            st.mn_drag_active = req.a0 != 0u64
+        }
+        return t4_ok(mut rep, 1u64)
+    }
+    if (req.flags & 2u16) != 0u16 {
+        let _ = t4s_with_state(ctx) { mut st =>
+            st.mn_drag_hit_va = 0u64
+            st.mn_drag_leave_va = 0u64
+            st.mn_drag_active = false
+        }
+        return t4_ok(mut rep, 1u64)
+    }
+    let hit_va = t4s_with_state(ctx) { mut st => st.mn_drag_hit_va } ?? 0u64
+    if hit_va == 0u64 {
+        return t4_ok(mut rep, 0u64)
+    }
+    let .Some(page) = acquire_burst_page(ctx.h) else {
+        return t4_ok(mut rep, 0u64)
+    }
+    defer release_burst_page(ctx.h, page)
+    let va = page.0
+    let ok = (t4_call_va_args(
+        ctx,
+        port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+        hit_va,
+        [req.a0, req.a1, va],
+    ) ?? 0u64) != 0u64
+    if !ok {
+        return t4_ok(mut rep, 0u64)
+    }
+    let .Some(raw) = t4s_rd_guest(va, 24u64) else {
+        return t4_ok(mut rep, 0u64)
+    }
+    t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+}
+
+priv fn t4s_w26_mn_drag_leave(
+    ctx: WaveHostCtx,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let leave_va = t4s_with_state(ctx) { mut st =>
+        st.mn_drag_active = false
+        st.mn_drag_leave_va
+    } ?? 0u64
+    if leave_va != 0u64 {
+        let empty: [u64; 0] = []
+        let r = t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, leave_va, empty) ?? 0u64
+        return t4_ok(mut rep, r)
+    }
+    t4_ok(mut rep, 1u64)
+}
+
+// ---------------------------------------------------------------------------
+// `0xE4`, `0xF2`, `0xFB`: gesture, PTP usages, touchpad publish
+// ---------------------------------------------------------------------------
+
+priv fn t4s_w26_gesture_get(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if (req.flags & 2u16) != 0u16 {
+        let removed = t4s_with_state(ctx) { mut st => st.gestures.remove(req.a0).is_some() } ?? false
+        if removed { return t4_ok(mut rep, 1u64) }
+        return t4_ok2(mut rep, 0u64, 6u64)
+    }
+    if (req.flags & 1u16) != 0u16 {
+        let hit = t4s_with_state<Option<(u64, u64, Vec<u8>)>>(ctx) { mut st =>
+            let .Some(g) = st.gestures.get_view(req.a0) else { return .None }
+            let il = g.info.len()
+            let el = g.extra.len()
+            let b = std.bytes.Bytes.with_capacity(20u64 + il + el)
+            b.push_u64_le(g.hwnd)
+            b.push_u32_le(g.tid)
+            b.push_u32_le(il.to_u32())
+            b.push_bytes(g.info.view_of())
+            b.push_u32_le(el.to_u32())
+            b.push_bytes(g.extra.view_of())
+            .Some((il, el, std.bytes.Bytes.into_vec(move b)))
+        } ?? .None
+        return match hit {
+            .Some((il, el, raw)) => {
+                rep.r1 = il
+                rep.r2 = el
+                t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+            }
+            .None => t4_ok2(mut rep, 0u64, 6u64)
+        }
+    }
+    let hit = t4s_with_state<Option<Vec<u8>>>(ctx) { mut st =>
+        if st.gestures.get_view(req.a0) is .Some(g) { .Some(g.extra.clone()) } else { .None }
+    } ?? .None
+    match hit {
+        .Some(ex) => {
+            rep.r1 = ex.len()
+            t4s_ok_bytes(req, mut rep, 1u64, ex.view_of())
+        }
+        .None => t4_ok2(mut rep, 0u64, 6u64)
+    }
+}
+
+priv fn t4s_w26_input_ptp_devices(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    if (req.flags & 1u16) != 0u16 {
+        if acquire_burst_page(ctx.h) is .Some(page) {
+            let va = page.0
+            let cap = page.1
+            let n = t4_call_va_args(
+                ctx,
+                port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+                T4S_WIN32U_E_PTP_DEVS_VA,
+                [req.a0, va, cap],
+            ) ?? 0u64
+            let raw_opt: Option<Vec<u8>> = if n >= 4u64 && n <= cap { t4s_rd_guest(va, n) } else { .None }
+            release_burst_page(ctx.h, page)
+            if raw_opt is .Some(raw) {
+                return t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+            }
+        }
+        if req.a0 != 0u64 { return t4_ok(mut rep, 0u64) }
+    }
+    t4s_input_ptp_devices(ctx, req, mut rep)
+}
+
+priv fn t4s_w26_publish_tp(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let buf = t4_read_in(req, T4S_MAX_IN_BYTES) ?? []
+    let fid = t4s_lo32_u(req.a4)
+    let qpc = req.a6
+    let cur_tid = t4_cur_tid(ctx.h)
+    let ok = t4s_with_state(ctx) { mut st =>
+        let .Some(r) = st.touchpad_regs.lookup(req.a0) else { return false }
+        if r.token != req.a1 { return false }
+        let tid = if r.tid != 0u32 { r.tid } else { cur_tid }
+        if wave_rd_u32_le(buf.view_of(), 0u64) is .Some(ns) {
+            let off: u64 = 4u64
+            for _ in 0u32..ns {
+                if off + 53u64 > buf.len() { break }
+                let pid = wave_rd_u32_le(buf.view_of(), off) ?? 0u32
+                let df = wave_rd_u32_le(buf.view_of(), off + 4u64) ?? fid
+                st.ptr_down_frame.insert("$fid:$pid", df)
+                st.ptr_times.insert("$tid:$pid", (1u32, qpc, qpc, 0u64))
+                st.downlevel_ptrs.insert(pid, (req.a2, req.a3, req.a1))
+                off += 53u64
+            }
+        }
+        true
+    } ?? false
+    if ok && buf.len() <= 3968u64 {
+        if acquire_burst_page(ctx.h) is .Some(page) {
+            let va = page.0
+            let hdr = std.bytes.Bytes.with_capacity(56u64)
+            hdr.push_u64_le(req.a0)
+            hdr.push_u64_le(req.a1)
+            hdr.push_u64_le(req.a2)
+            hdr.push_u64_le(req.a3)
+            hdr.push_u64_le(req.a4)
+            hdr.push_u64_le(req.a5)
+            hdr.push_u64_le(req.a6)
+            if t4s_wr_guest(va, hdr.view_of()) && t4s_wr_guest(va + 64u64, buf.view_of())
+                && t4s_w26_wuser32_has_slot(ctx, 35u64)
+            {
+                let _ = t4s_call_wuser32_bridge(ctx, 35u64, va, va + 64u64, buf.len(), 0u64, 0u64)
+            }
+            release_burst_page(ctx.h, page)
+        }
+    }
+    t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+}
+
+// ---------------------------------------------------------------------------
+// Bounded 512 KiB RO desktop-heap projection (`projection516` / `common573`)
+// ---------------------------------------------------------------------------
+
+priv fn t4s_proj_ensure_committed(ctx: WaveHostCtx, need_end: u64) -> Option<u64> needs { RunnerHostServices } {
+    if need_end > T4S_PROJ_HEAP_SIZE { return .None }
+    let (base0, comm0, inv, did0) = t4s_with_state(ctx) { mut st =>
+        (st.proj.base, st.proj.committed, st.proj.invalidated, st.proj.desktop_id)
+    } ?? (0u64, 0u64, true, 0u64)
+    if inv { return .None }
+    if base0 != 0u64 && comm0 >= T4S_PROJ_CHUNK && did0 != 0u64 {
+        let lo = t4s_rd_u32(base0 + T4S_PROJ_DESKTOP_INFO)
+        let hi = t4s_rd_u32(base0 + T4S_PROJ_DESKTOP_INFO + 4u64)
+        let cur_did = match (lo, hi) {
+            (.Some(a), .Some(b)) => a.to_u64() | (b.to_u64() << 32u32)
+            _ => 0u64
+        }
+        if cur_did != did0 {
+            let _ = t4s_with_state(ctx) { mut st => st.proj.invalidated = true }
+            return .None
+        }
+    }
+    let base = base0
+    if base == 0u64 {
+        let b = t4_call_export(
+            ctx,
+            "kernel32.dll",
+            "VirtualAlloc",
+            [0u64, T4S_PROJ_HEAP_SIZE, 0x2000u64, 0x01u64],
+        ) ?? 0u64
+        if b < 0x1_0000u64 { return .None }
+        let kept = t4s_with_state(ctx) { mut st =>
+            if st.proj.base == 0u64 {
+                st.proj.base = b
+                b
+            } else {
+                st.proj.base
+            }
+        } ?? 0u64
+        if kept != b {
+            let _ = t4_call_export(ctx, "kernel32.dll", "VirtualFree", [b, 0u64, 0x8000u64])
+        }
+        base = kept
+        if base == 0u64 { return .None }
+    }
+    let comm = comm0
+    let target = ((need_end + T4S_PROJ_CHUNK - 1u64) / T4S_PROJ_CHUNK) * T4S_PROJ_CHUNK
+    if target == 0u64 { target = T4S_PROJ_CHUNK }
+    if comm < target {
+        let .Some(page) = acquire_burst_page(ctx.h) else { return .None }
+        defer release_burst_page(ctx.h, page)
+        let new_did: u64 = 0u64
+        while comm < target {
+            let va = base + comm
+            let got = t4_call_export(
+                ctx,
+                "kernel32.dll",
+                "VirtualAlloc",
+                [va, T4S_PROJ_CHUNK, 0x1000u64, 0x04u64],
+            ) ?? 0u64
+            if got != va { return .None }
+            if comm == 0u64 {
+                let tid = t4_cur_tid(ctx.h)
+                let hdesk = t4_call_export(ctx, "user32.dll", "GetThreadDesktop", [if tid != 0u32 { tid.to_u64() } else { 1u64 }]) ?? 0u64
+                let did = if hdesk != 0u64 { hdesk } else { T4S_DESKTOP_ID }
+                let _ = t4s_wr_u64(base + T4S_PROJ_DESKTOP_INFO, did)
+                new_did = did
+            }
+            let ok_p = (t4_call_export(
+                ctx,
+                "kernel32.dll",
+                "VirtualProtect",
+                [va, T4S_PROJ_CHUNK, 0x02u64, page.0],
+            ) ?? 0u64) != 0u64
+            if !ok_p { return .None }
+            comm += T4S_PROJ_CHUNK
+        }
+        let _ = t4s_with_state(ctx) { mut st =>
+            if st.proj.committed < comm { st.proj.committed = comm }
+            if new_did != 0u64 && st.proj.desktop_id == 0u64 { st.proj.desktop_id = new_did }
+        }
+    }
+    .Some(base)
+}
+
+priv fn t4s_proj_publish_ro(ctx: WaveHostCtx, base: u64, off: u64, data: [u8]) -> bool needs { RunnerHostServices } {
+    if data.is_empty() { return true }
+    let end = off + data.len()
+    if end > T4S_PROJ_HEAP_SIZE { return false }
+    let c_start = (off / T4S_PROJ_CHUNK) * T4S_PROJ_CHUNK
+    let c_end = ((end + T4S_PROJ_CHUNK - 1u64) / T4S_PROJ_CHUNK) * T4S_PROJ_CHUNK
+    let .Some(page) = acquire_burst_page(ctx.h) else { return false }
+    defer release_burst_page(ctx.h, page)
+    let ok_rw = (t4_call_export(
+        ctx,
+        "kernel32.dll",
+        "VirtualProtect",
+        [base + c_start, c_end - c_start, 0x04u64, page.0],
+    ) ?? 0u64) != 0u64
+    if !ok_rw { return false }
+    let old_prot = t4s_rd_u32(page.0) ?? 0u32
+    let wrote = t4s_wr_guest(base + off, data)
+    let ok_ro = (t4_call_export(
+        ctx,
+        "kernel32.dll",
+        "VirtualProtect",
+        [base + c_start, c_end - c_start, 0x02u64, page.0],
+    ) ?? 0u64) != 0u64
+    if old_prot != 0x02u32 && old_prot != 0u32 {
+        let _ = t4s_with_state(ctx) { mut st => st.proj.invalidated = true }
+        return false
+    }
+    wrote && ok_ro
+}
+
+priv fn t4s_proj_attach_teb(base: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb < WAVE_GUEST_MIN_ADDR { return false }
+    t4s_wr_u64(teb + T4S_TEB_DESKTOP_BASE, base)
+        && t4s_wr_u64(teb + T4S_TEB_DESKTOP_INFO, base + T4S_PROJ_DESKTOP_INFO)
+}
+
+priv fn t4s_put_u16(mut b: Vec<u8>, off: u64, v: u16) {
+    b[off] = (v & 0xFFu16).to_u8()
+    b[off + 1u64] = ((v.to_u32() >> 8u32) & 0xFFu32).to_u8()
+}
+
+priv fn t4s_put_u32(mut b: Vec<u8>, off: u64, v: u32) {
+    b[off] = (v & 0xFFu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn t4s_put_u64(mut b: Vec<u8>, off: u64, v: u64) {
+    t4s_put_u32(mut b, off, (v & 0xFFFF_FFFFu64).to_u32())
+    t4s_put_u32(mut b, off + 4u64, ((v >> 32u32) & 0xFFFF_FFFFu64).to_u32())
+}
+
+priv fn t4s_proj_encode_cls(c: T4sProjClass) -> Vec<u8> {
+    let buf = Vec.zeroed_u8(T4S_PROJ_STRIDE)
+    t4s_put_u16(mut buf, 0u64, c.atom)
+    t4s_put_u16(mut buf, 2u64, c.atom)
+    if !c.is_unicode { buf[6u64] = 2u8 }
+    t4s_put_u32(mut buf, 8u64, c.style)
+    t4s_put_u32(mut buf, 12u64, c.cls_extra)
+    t4s_put_u64(mut buf, 0x20u64, c.wndproc)
+    t4s_put_u64(mut buf, 0x40u64, c.h_instance)
+    t4s_put_u64(mut buf, 0x48u64, c.bg)
+    t4s_put_u32(mut buf, 0x50u64, c.wnd_extra)
+    let name_at = T4S_PROJ_CLS_EXTRA + c.cls_extra.to_u64()
+    if c.name.len() > 0u64 && name_at + c.name.len() < T4S_PROJ_STRIDE {
+        let nb = std.bytes.of_str(c.name.clone())
+        let is_ascii = true
+        for x in nb.view_of() {
+            if x >= 0x80u8 {
+                is_ascii = false
+                break
+            }
+        }
+        if is_ascii {
+            t4s_put_u64(mut buf, 0x30u64, c.offset + name_at)
+            for i in 0u64..nb.len() { buf[name_at + i] = nb[i] }
+        }
+    }
+    move buf
+}
+
+priv fn t4s_proj_encode_wnd(
+    s: T4sProjWndSnap,
+    self_off: u64,
+    owner_off: u64,
+    next_off: u64,
+    prev_off: u64,
+    cls_off: u64,
+    menu_off: u64,
+) -> Vec<u8> {
+    let buf = Vec.zeroed_u8(T4S_PROJ_STRIDE)
+    let wf: u32 = 0u32
+    if s.nc_active { wf |= 0x0000_0040u32 }
+    if s.is_ansi { wf |= 0x0008_0000u32 }
+    let style = if s.visible { s.style | 0x1000_0000u32 } else { s.style & (0xFFFF_FFFFu32 ^ 0x1000_0000u32) }
+    let style2 = if s.enabled { style & (0xFFFF_FFFFu32 ^ 0x0800_0000u32) } else { style | 0x0800_0000u32 }
+    t4s_put_u64(mut buf, 0x00u64, s.hwnd)
+    t4s_put_u64(mut buf, 0x08u64, self_off)
+    t4s_put_u32(mut buf, 0x10u64, wf)
+    t4s_put_u32(mut buf, 0x18u64, s.ex_style)
+    t4s_put_u32(mut buf, 0x1Cu64, style2)
+    t4s_put_u64(mut buf, 0x20u64, s.instance)
+    t4s_put_u64(mut buf, 0x40u64, owner_off)
+    t4s_put_u64(mut buf, 0x48u64, next_off)
+    t4s_put_u64(mut buf, 0x50u64, prev_off)
+    t4s_put_u32(mut buf, 0x58u64, s.l.cast_unsigned())
+    t4s_put_u32(mut buf, 0x5Cu64, s.t.cast_unsigned())
+    t4s_put_u32(mut buf, 0x60u64, s.r.cast_unsigned())
+    t4s_put_u32(mut buf, 0x64u64, s.b.cast_unsigned())
+    t4s_put_u32(mut buf, 0x68u64, s.cl.cast_unsigned())
+    t4s_put_u32(mut buf, 0x6Cu64, s.ct.cast_unsigned())
+    t4s_put_u32(mut buf, 0x70u64, s.cr.cast_unsigned())
+    t4s_put_u32(mut buf, 0x74u64, s.cb.cast_unsigned())
+    if cls_off != 0u64 {
+        t4s_put_u64(mut buf, 0x80u64, cls_off)
+    } else {
+        t4s_put_u64(mut buf, 0x80u64, self_off + T4S_PROJ_TAGWND_SIZE)
+        t4s_put_u32(mut buf, T4S_PROJ_TAGWND_SIZE + 8u64, s.class_style)
+    }
+    if (style2 & 0x0008_0000u32) != 0u32 {
+        t4s_put_u64(mut buf, 0xA0u64, menu_off)
+    }
+    if s.core_member { buf[0xE9u64] = 0x02u8 }
+    t4s_put_u32(mut buf, 0xECu64, if s.zbid != 0u32 { s.zbid } else { 1u32 })
+    move buf
+}
+
+priv fn t4s_proj_ensure_class(ctx: WaveHostCtx, rec: T4sProjClass) -> Option<(u64, u64)> needs { RunnerHostServices } {
+    let existing = t4s_with_state<Option<u64>>(ctx) { mut st =>
+        if st.proj.invalidated { return .None }
+        if st.proj.classes.get_view(rec.atom) is .Some(c) { .Some(c.offset) } else { .None }
+    } ?? .None
+    let off = match existing {
+        .Some(o) => o
+        .None => {
+            let alloc = t4s_with_state<Option<u64>>(ctx) { mut st =>
+                if st.proj.invalidated || st.proj.next_slot > T4S_PROJ_MAX_SLOTS { return .None }
+                let o = st.proj.next_slot * T4S_PROJ_STRIDE
+                st.proj.next_slot += 1u64
+                .Some(o)
+            } ?? .None
+            let .Some(o) = alloc else { return .None }
+            o
+        }
+    }
+    let .Some(base) = t4s_proj_ensure_committed(ctx, off + T4S_PROJ_STRIDE) else { return .None }
+    let full = T4sProjClass {
+        atom: rec.atom, offset: off, h_instance: rec.h_instance, style: rec.style,
+        wndproc: rec.wndproc, bg: rec.bg, wnd_extra: rec.wnd_extra, cls_extra: rec.cls_extra,
+        is_unicode: rec.is_unicode, name: rec.name.clone(),
+    }
+    let img = t4s_proj_encode_cls(T4sProjClass {
+        atom: full.atom, offset: full.offset, h_instance: full.h_instance, style: full.style,
+        wndproc: full.wndproc, bg: full.bg, wnd_extra: full.wnd_extra, cls_extra: full.cls_extra,
+        is_unicode: full.is_unicode, name: full.name.clone(),
+    })
+    if !t4s_proj_publish_ro(ctx, base, off, img.view_of()) { return .None }
+    let _ = t4s_with_state(ctx) { mut st =>
+        st.proj.classes.insert(full.atom, T4sProjClass {
+            atom: full.atom, offset: full.offset, h_instance: full.h_instance, style: full.style,
+            wndproc: full.wndproc, bg: full.bg, wnd_extra: full.wnd_extra, cls_extra: full.cls_extra,
+            is_unicode: full.is_unicode, name: full.name.clone(),
+        })
+    }
+    .Some((base, off))
+}
+
+priv fn t4s_w26_get_wow_class(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let .Some(name) = wave_read_utf8(req, 256u64) else {
+        return t4_ok2(mut rep, 0u64, 87u64)
+    }
+    let inst = req.a0
+    let looked = t4s_with_uga<Option<(bool, T4sProjClass)>>(ctx.h) { mut u =>
+        let .Some(atom) = u.user32.find_class_atom_by_name(name.clone()) else { return .None }
+        let .Some(c) = u.user32.get_class(atom) else { return .None }
+        .Some((c.is_system, T4sProjClass {
+            atom: c.atom, offset: 0u64, h_instance: c.h_instance, style: c.style,
+            wndproc: c.wndproc_va, bg: c.hbr_background, wnd_extra: c.cb_wnd_extra,
+            cls_extra: c.cb_cls_extra, is_unicode: c.is_unicode, name: c.name.clone(),
+        }))
+    } ?? .None
+    let .Some((is_sys, rec)) = looked else {
+        return t4_ok2(mut rep, 0u64, T4S_ERR_CLASS_NOT_FOUND)
+    }
+    let is_global = (rec.style & 0x4000u32) != 0u32
+    if !is_global && inst != 0u64 && ((rec.h_instance ^ inst) & 0xFFFF_0000u64) != 0u64 {
+        return t4_ok2(mut rep, 0u64, T4S_ERR_CLASS_NOT_FOUND)
+    }
+    if is_sys || rec.cls_extra.to_u64() > T4S_PROJ_STRIDE - T4S_PROJ_CLS_EXTRA {
+        return t4_ok2(mut rep, 0u64, 50u64)
+    }
+    let .Some((base, off)) = t4s_proj_ensure_class(ctx, rec) else {
+        return t4_ok2(mut rep, 0u64, 8u64)
+    }
+    if !t4s_proj_attach_teb(base) {
+        return t4_ok2(mut rep, 0u64, 998u64)
+    }
+    t4_ok2(mut rep, 1u64, base + off)
+}
+
+priv fn t4s_w26_retire_dead_classes(ctx: WaveHostCtx) needs { RunnerHostServices } {
+    let (base, atoms): (u64, Vec<(u16, u64)>) = t4s_with_state(ctx) { mut st =>
+        let out: Vec<(u16, u64)> = []
+        for a in st.proj.classes.keys_view() {
+            if st.proj.classes.get_view(a) is .Some(c) { out.push((a, c.offset)) }
+        }
+        (st.proj.base, move out)
+    } ?? (0u64, [])
+    if base == 0u64 || atoms.is_empty() { return }
+    let dead: Vec<(u16, u64)> = t4s_with_uga(ctx.h) { mut u =>
+        let d: Vec<(u16, u64)> = []
+        for p in atoms.view_of() {
+            if u.user32.get_class(p.0).is_none() { d.push(p) }
+        }
+        move d
+    } ?? []
+    if !dead.is_empty() {
+        let zero = Vec.zeroed_u8(T4S_PROJ_STRIDE)
+        for p in dead.view_of() {
+            let _ = t4s_proj_publish_ro(ctx, base, p.1, zero.view_of())
+        }
+        let _ = t4s_with_state(ctx) { mut st =>
+            for p in dead.view_of() { let _ = st.proj.classes.remove(p.0) }
+        }
+    }
+}
+
+priv fn t4s_w26_wow_module_unload(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let sel = (req.a0 & 0xFFFFu64).to_u16()
+    let ok = t4s_with_uga(ctx.h) { mut u =>
+        win32_user_gdi_advapi.t4_unregister_classes_for_selector(mut u.user32, sel)
+    } ?? false
+    t4s_w26_retire_dead_classes(ctx)
+    t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+}
+
+priv fn t4s_w26_collect_top_levels(h: RunnerHandle, target: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+    t4s_with_uga(h) { mut u =>
+        let seeds = win32_user_gdi_advapi.t4_top_level_windows(u.user32)
+        let out: Vec<u64> = []
+        let seen: Set<u64> = Set.new()
+        let queue: Vec<u64> = []
+        for s in seeds.view_of() {
+            if seen.insert(s) { queue.push(s) }
+        }
+        if target != 0u64 && target != T4S_DESKTOP_HWND && target != T4S_HWND_MESSAGE && seen.insert(target) {
+            queue.push(target)
+        }
+        let cur: u64 = 0u64
+        while cur < queue.len() && out.len() < T4S_PROJ_MAX_SLOTS {
+            let hw = queue[cur]
+            cur += 1u64
+            if u.user32.get_window(hw) is .Some(w) {
+                if !w.is_message_only && (w.style & 0x4000_0000u32) == 0u32 {
+                    out.push(hw)
+                }
+                for ch in w.children.view_of() {
+                    if seen.insert(ch) { queue.push(ch) }
+                }
+            }
+        }
+        move out
+    } ?? []
+}
+
+priv fn t4s_w26_project_hwnd(ctx: WaveHostCtx, target: u64) -> Option<(u64, u64)> needs { RunnerHostServices } {
+    if target == 0u64 || target == T4S_DESKTOP_HWND || target == T4S_HWND_MESSAGE { return .None }
+    let tops = t4s_w26_collect_top_levels(ctx.h, target)
+    let snaps: Vec<T4sProjWndSnap> = []
+    let found_target = false
+    for hw in tops.view_of() {
+        let basic = t4s_with_uga<Option<T4sProjWndSnap>>(ctx.h) { mut u =>
+            let .Some(w) = u.user32.get_window(hw) else { return .None }
+            if w.is_message_only || (w.style & 0x4000_0000u32) != 0u32 { return .None }
+            let cs: u32 = if u.user32.get_class(w.class_atom) is .Some(c) { c.style } else { 0u32 }
+            let vis = win32_user_gdi_advapi.t4_is_window_visible(u, hw)
+            let ena = win32_user_gdi_advapi.t4_is_window_enabled(u, hw)
+            let fb_owner = if w.parent != 0u64 && w.parent != T4S_DESKTOP_HWND { w.parent } else { 0u64 }
+            .Some(T4sProjWndSnap {
+                hwnd: hw, class_atom: w.class_atom, class_style: cs,
+                owner_tid: t4s_lo32_u(w.owner_tid), owner: fb_owner,
+                style: w.style, ex_style: w.ex_style, instance: w.instance,
+                l: w.x, t: w.y, r: std.i32.wrapping_add(w.x, w.width), b: std.i32.wrapping_add(w.y, w.height),
+                cl: w.x, ct: w.y, cr: std.i32.wrapping_add(w.x, w.width), cb: std.i32.wrapping_add(w.y, w.height),
+                visible: vis, enabled: ena, menu_offset: 0u64, zbid: 1u32,
+                core_member: false, nc_active: false, is_ansi: false,
+            })
+        } ?? .None
+        if basic is .Some(s0) {
+            let s = move s0
+            let gw_ow = t4_call_export(ctx, "user32.dll", "GetWindow", [hw, 4u64]) ?? 0u64
+            if gw_ow != 0u64 { s.owner = gw_ow }
+            let _ = t4s_with_state(ctx) { mut st =>
+                if st.win_extra.get_view(hw) is .Some(ew) {
+                    s.menu_offset = ew.menu_offset
+                }
+            }
+            if hw == target { found_target = true }
+            snaps.push(move s)
+        }
+    }
+    if !found_target { return .None }
+    // Ensure non-system classes for live windows are projected first.
+    for i in 0u64..snaps.len() {
+        let ca = snaps[i].class_atom
+        let has_cls = t4s_with_state(ctx) { mut st => st.proj.classes.contains(ca) } ?? true
+        if !has_cls {
+            let crec = t4s_with_uga<Option<T4sProjClass>>(ctx.h) { mut u =>
+                let .Some(c) = u.user32.get_class(ca) else { return .None }
+                if c.is_system || c.cb_cls_extra.to_u64() > T4S_PROJ_STRIDE - T4S_PROJ_CLS_EXTRA { return .None }
+                .Some(T4sProjClass {
+                    atom: c.atom, offset: 0u64, h_instance: c.h_instance, style: c.style,
+                    wndproc: c.wndproc_va, bg: c.hbr_background, wnd_extra: c.cb_wnd_extra,
+                    cls_extra: c.cb_cls_extra, is_unicode: c.is_unicode, name: c.name.clone(),
+                })
+            } ?? .None
+            if crec is .Some(r) {
+                let _ = t4s_proj_ensure_class(ctx, r)
+            }
+        }
+    }
+    // Allocate slots for newly-seen windows & retire dead ones.
+    let (max_end, dead_offs): (u64, Vec<u64>) = t4s_with_state(ctx) { mut st =>
+        let dead: Vec<u64> = []
+        let live_set: Set<u64> = Set.new()
+        for i in 0u64..snaps.len() { let _ = live_set.insert(snaps[i].hwnd) }
+        for i in 0u64..st.proj.wnd_slots.len() {
+            let sl = st.proj.wnd_slots[i]
+            if sl.live && !live_set.contains(sl.hwnd) {
+                let _ = st.proj.by_hwnd.remove(sl.hwnd)
+                let upd = sl
+                upd.live = false
+                st.proj.wnd_slots[i] = upd
+                dead.push(sl.offset)
+            }
+        }
+        for i in 0u64..snaps.len() {
+            let hw = snaps[i].hwnd
+            if !st.proj.by_hwnd.contains(hw) {
+                if st.proj.next_slot > T4S_PROJ_MAX_SLOTS { return (0u64, move dead) }
+                let off = st.proj.next_slot * T4S_PROJ_STRIDE
+                st.proj.next_slot += 1u64
+                let idx = st.proj.wnd_slots.len()
+                st.proj.wnd_slots.push(T4sProjWnd {
+                    hwnd: hw, offset: off, live: true, menu_offset: snaps[i].menu_offset,
+                    class_atom: snaps[i].class_atom, owner_offset: 0u64, next_offset: 0u64, prev_offset: 0u64,
+                })
+                st.proj.by_hwnd.insert(hw, idx)
+            }
+        }
+        (st.proj.next_slot * T4S_PROJ_STRIDE, move dead)
+    } ?? (0u64, [])
+    if max_end == 0u64 { return .None }
+    let .Some(base) = t4s_proj_ensure_committed(ctx, max_end) else { return .None }
+    for doff in dead_offs.view_of() {
+        let tomb = Vec.zeroed_u8(T4S_PROJ_STRIDE)
+        t4s_put_u64(mut tomb, 0x08u64, doff)
+        t4s_put_u16(mut tomb, 0x2Au64, 0x8000u16)
+        let _ = t4s_proj_publish_ro(ctx, base, doff, tomb.view_of())
+    }
+    let off_map: Map<u64, u64> = t4s_with_state(ctx) { mut st =>
+        let m: Map<u64, u64> = Map.new()
+        for k in st.proj.by_hwnd.keys_view() {
+            if st.proj.by_hwnd.lookup(k) is .Some(idx) {
+                m.insert(k, st.proj.wnd_slots[idx].offset)
+            }
+        }
+        move m
+    } ?? Map.new()
+    let target_off: u64 = 0u64
+    for i in 0u64..snaps.len() {
+        let s = snaps[i]
+        let self_off = off_map.lookup(s.hwnd) ?? 0u64
+        if self_off == 0u64 { continue }
+        let owner_off = if s.owner != 0u64 { off_map.lookup(s.owner) ?? 0u64 } else { 0u64 }
+        let prev_off = if i > 0u64 { off_map.lookup(snaps[i - 1u64].hwnd) ?? 0u64 } else { 0u64 }
+        let next_off = if i + 1u64 < snaps.len() { off_map.lookup(snaps[i + 1u64].hwnd) ?? 0u64 } else { 0u64 }
+        let (cls_off, moff): (u64, u64) = t4s_with_state(ctx) { mut st =>
+            let co = if st.proj.classes.get_view(s.class_atom) is .Some(c) { c.offset } else { 0u64 }
+            let mo = if st.proj.by_hwnd.lookup(s.hwnd) is .Some(idx) { st.proj.wnd_slots[idx].menu_offset } else { 0u64 }
+            (co, mo)
+        } ?? (0u64, 0u64)
+        let img = t4s_proj_encode_wnd(s, self_off, owner_off, next_off, prev_off, cls_off, moff)
+        if !t4s_proj_publish_ro(ctx, base, self_off, img.view_of()) { return .None }
+        if s.hwnd == target { target_off = self_off }
+    }
+    if target_off == 0u64 || !t4s_proj_attach_teb(base) { return .None }
+    .Some((base + target_off, target_off))
+}
+
+priv fn t4s_w26_publish_menu(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let hwnd = req.a0
+    let prev = req.a1
+    let has_img = req.a2 != 0u64
+    if hwnd == 0u64 { return t4_ok(mut rep, 0u64) }
+    let img = if has_img { t4_read_in(req, T4S_PROJ_MENU_PAGE) ?? [] } else { [] }
+    let proj_cur = t4s_with_state<Option<(u64, u64, u64)>>(ctx) { mut st =>
+        let .Some(idx) = st.proj.by_hwnd.lookup(hwnd) else { return .None }
+        let sl = st.proj.wnd_slots[idx]
+        if !sl.live || st.proj.invalidated { return .None }
+        .Some((idx, sl.offset, sl.menu_offset))
+    } ?? .None
+    if proj_cur is .Some((idx, woff, cur_moff)) {
+        if has_img && !img.is_empty() {
+            if cur_moff != 0u64 && cur_moff != prev { return t4_ok(mut rep, 0u64) }
+            let moff = if cur_moff != 0u64 {
+                cur_moff
+            } else {
+                t4s_with_state<u64>(ctx) { mut st =>
+                    let raw = st.proj.next_slot * T4S_PROJ_STRIDE
+                    let aligned = ((raw + T4S_PROJ_MENU_PAGE - 1u64) / T4S_PROJ_MENU_PAGE) * T4S_PROJ_MENU_PAGE
+                    if aligned + T4S_PROJ_MENU_PAGE > T4S_PROJ_HEAP_SIZE { return 0u64 }
+                    st.proj.next_slot = (aligned + T4S_PROJ_MENU_PAGE) / T4S_PROJ_STRIDE
+                    aligned
+                } ?? 0u64
+            }
+            if moff == 0u64 { return t4_ok(mut rep, 0u64) }
+            let .Some(base) = t4s_proj_ensure_committed(ctx, moff + T4S_PROJ_MENU_PAGE) else { return t4_ok(mut rep, 0u64) }
+            let padded = Vec.zeroed_u8(T4S_PROJ_MENU_PAGE)
+            for i in 0u64..img.len() { padded[i] = img[i] }
+            if !t4s_proj_publish_ro(ctx, base, moff, padded.view_of()) { return t4_ok(mut rep, 0u64) }
+            let mb = std.bytes.Bytes.with_capacity(8u64)
+            mb.push_u64_le(moff)
+            let _ = t4s_proj_publish_ro(ctx, base, woff + 0xA0u64, mb.view_of())
+            let _ = t4s_with_state(ctx) { mut st =>
+                let sl = st.proj.wnd_slots[idx]
+                sl.menu_offset = moff
+                st.proj.wnd_slots[idx] = sl
+                let w = t4s_take_win(mut st, hwnd)
+                w.menu_offset = moff
+                w.menu_image = img.clone()
+                st.win_extra.insert(hwnd, move w)
+            }
+            return t4_ok(mut rep, moff)
+        }
+        if cur_moff != 0u64 {
+            let base = t4s_with_state(ctx) { mut st => st.proj.base } ?? 0u64
+            if base != 0u64 {
+                let z = Vec.zeroed_u8(T4S_PROJ_MENU_PAGE)
+                let _ = t4s_proj_publish_ro(ctx, base, cur_moff, z.view_of())
+                let zb = [0u8; 8]
+                let _ = t4s_proj_publish_ro(ctx, base, woff + 0xA0u64, zb)
+            }
+            let _ = t4s_with_state(ctx) { mut st =>
+                let sl = st.proj.wnd_slots[idx]
+                sl.menu_offset = 0u64
+                st.proj.wnd_slots[idx] = sl
+                let w = t4s_take_win(mut st, hwnd)
+                w.menu_offset = 0u64
+                w.menu_image = []
+                st.win_extra.insert(hwnd, move w)
+            }
+        }
+        return t4_ok(mut rep, 0u64)
+    }
+    let off = t4s_with_state(ctx) { mut st =>
+        let w = t4s_take_win(mut st, hwnd)
+        let noff = if has_img {
+            w.menu_image = img.clone()
+            let n = t4s_next(mut st)
+            w.menu_offset = n
+            n
+        } else {
+            w.menu_image = []
+            w.menu_offset = 0u64
+            0u64
+        }
+        st.win_extra.insert(hwnd, move w)
+        noff
+    } ?? 0u64
+    t4_ok(mut rep, off)
+}
+
+priv fn t4s_w26_enabled_popup_off(ctx: WaveHostCtx, hwnd: u64) -> (u64, u64) needs { RunnerHostServices } {
+    let live_tid: Option<u32> = if hwnd == 0u64 || hwnd == T4S_DESKTOP_HWND || hwnd == T4S_HWND_MESSAGE {
+        .None
+    } else {
+        t4s_with_uga<Option<u32>>(ctx.h) { mut u =>
+            let .Some(w) = u.user32.get_window(hwnd) else { return .None }
+            .Some(t4s_lo32_u(w.owner_tid))
+        } ?? .None
+    }
+    let .Some(target_tid) = live_tid else {
+        return (0u64, T4S_ERR_INVALID_WINDOW)
+    }
+    let tops = t4s_w26_collect_top_levels(ctx.h, hwnd)
+    let pos = tops.len()
+    for i in 0u64..tops.len() {
+        if tops[i] == hwnd {
+            pos = i
+            break
+        }
+    }
+    if pos >= tops.len() { return (0u64, 0u64) }
+    let owners: Map<u64, u64> = Map.new()
+    for hw in tops.view_of() {
+        let gw_ow = t4_call_export(ctx, "user32.dll", "GetWindow", [hw, 4u64]) ?? 0u64
+        let ow = if gw_ow != 0u64 {
+            gw_ow
+        } else {
+            t4s_with_uga(ctx.h) { mut u =>
+                if u.user32.get_window(hw) is .Some(w) {
+                    if (w.style & 0x4000_0000u32) == 0u32 && w.parent != 0u64 && w.parent != T4S_DESKTOP_HWND {
+                        w.parent
+                    } else { 0u64 }
+                } else { 0u64 }
+            } ?? 0u64
+        }
+        owners.insert(hw, ow)
+    }
+    let matched: u64 = 0u64
+    let n = tops.len()
+    let idx = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let cand = tops[idx]
+        if cand == hwnd { continue }
+        let ok_cand = t4s_with_uga<bool>(ctx.h) { mut u =>
+            let .Some(w) = u.user32.get_window(cand) else { return false }
+            let ctid = t4s_lo32_u(w.owner_tid)
+            if ctid != target_tid { return false }
+            win32_user_gdi_advapi.t4_is_window_visible(u, cand) && win32_user_gdi_advapi.t4_is_window_enabled(u, cand)
+        } ?? false
+        if !ok_cand { continue }
+        let cur = owners.lookup(cand) ?? 0u64
+        let hops = std.num.min(n, 64u64)
+        for _ in 0u64..hops {
+            if cur == 0u64 || cur == cand { break }
+            if cur == hwnd {
+                matched = cand
+                break
+            }
+            cur = owners.lookup(cur) ?? 0u64
+        }
+        if matched != 0u64 { break }
+    }
+    if matched == 0u64 { return (0u64, 0u64) }
+    let ghost = t4s_with_state(ctx) { mut st => st.hung_to_ghost.lookup(matched) ?? 0u64 } ?? 0u64
+    let final_h = if ghost != 0u64 { ghost } else { matched }
+    match t4s_w26_project_hwnd(ctx, final_h) {
+        .Some((_, off)) => (off, 0u64)
+        .None => (0u64, 0u64)
+    }
+}
+
+priv fn t4s_w26_sys_menu_off(ctx: WaveHostCtx, hwnd: u64) -> (u64, u64) needs { RunnerHostServices } {
+    let is_live = if hwnd == 0u64 || hwnd == T4S_DESKTOP_HWND || hwnd == T4S_HWND_MESSAGE {
+        false
+    } else {
+        t4s_with_uga(ctx.h) { mut u => u.user32.is_live_window(hwnd) } ?? false
+    }
+    if !is_live { return (0u64, T4S_ERR_INVALID_WINDOW) }
+    let _ = t4s_w26_project_hwnd(ctx, hwnd)
+    let moff = t4s_with_state(ctx) { mut st =>
+        if st.proj.by_hwnd.lookup(hwnd) is .Some(idx) { st.proj.wnd_slots[idx].menu_offset } else { 0u64 }
+    } ?? 0u64
+    (moff, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// `0x103..=0x109`: `minuser585` thread/base-window registry
+// ---------------------------------------------------------------------------
+
+priv fn t4s_is_hbwnd(v: u64) -> bool {
+    (t4s_lo32_u(v) & 0x7F00_0000u32) == 0x6B00_0000u32
+}
+
+priv fn t4s_minuser_init(ctx: WaveHostCtx, ev: u64) -> (u64, u64) needs { RunnerHostServices } {
+    let tid = t4_cur_tid(ctx.h)
+    let already = t4s_with_state(ctx) { mut st => st.proj.minuser_tids.contains(tid) } ?? false
+    if already { return (1u64, 0u64) }
+    if ev == 0u64 || ev == 0xFFFF_FFFF_FFFF_FFFFu64 || ev == 0xFFFF_FFFF_FFFF_FFFEu64 {
+        return (0u64, 0u64)
+    }
+    let .Some(page) = acquire_burst_page(ctx.h) else { return (0u64, 0u64) }
+    defer release_burst_page(ctx.h, page)
+    let ok_info = (t4_call_export(ctx, "kernel32.dll", "GetHandleInformation", [ev, page.0]) ?? 0u64) != 0u64
+    if !ok_info { return (0u64, 0u64) }
+    let prev_flags = t4s_rd_u32(page.0) ?? 0u32
+    let t_st = t4_call_export(ctx, "ntdll.dll", "NtQueryObject", [ev, 2u64, page.0 + 32u64, 256u64, 0u64]) ?? 1u64
+    if t4s_lo32_u(t_st) != 0u32 { return (0u64, 0u64) }
+    let t_len = (try port_guest_mem.rd_u16(page.0 + 32u64)).ok() ?? 0u16
+    let t_buf = (try port_guest_mem.rd_u64(page.0 + 40u64)).ok() ?? 0u64
+    if t_len != 10u16 || t_buf < WAVE_GUEST_MIN_ADDR { return (0u64, 0u64) }
+    let .Some(t_raw) = t4s_rd_guest(t_buf, 10u64) else { return (0u64, 0u64) }
+    let is_event = t_raw[0u64] == 0x45u8 && t_raw[1u64] == 0u8
+        && t_raw[2u64] == 0x76u8 && t_raw[3u64] == 0u8
+        && t_raw[4u64] == 0x65u8 && t_raw[5u64] == 0u8
+        && t_raw[6u64] == 0x6Eu8 && t_raw[7u64] == 0u8
+        && t_raw[8u64] == 0x74u8 && t_raw[9u64] == 0u8
+    if !is_event { return (0u64, 0u64) }
+    let b_st = t4_call_export(ctx, "ntdll.dll", "NtQueryObject", [ev, 0u64, page.0 + 32u64, 56u64, 0u64]) ?? 1u64
+    if t4s_lo32_u(b_st) != 0u32 { return (0u64, 0u64) }
+    let granted = t4s_rd_u32(page.0 + 36u64) ?? 0u32
+    if (granted & 0x001F_0003u32) != 0x001F_0003u32 { return (0u64, 0u64) }
+    let dup_ok = (t4_call_export(
+        ctx,
+        "kernel32.dll",
+        "DuplicateHandle",
+        [0xFFFF_FFFF_FFFF_FFFFu64, ev, 0xFFFF_FFFF_FFFF_FFFFu64, page.0 + 8u64, 0x001F_0003u64, 0u64, 0u64],
+    ) ?? 0u64) != 0u64
+    if !dup_ok { return (0u64, 0u64) }
+    let dup_h = (try port_guest_mem.rd_u64(page.0 + 8u64)).ok() ?? 0u64
+    if dup_h != 0u64 {
+        let _ = t4_call_export(ctx, "kernel32.dll", "CloseHandle", [dup_h])
+    }
+    let _ = t4_call_export(ctx, "kernel32.dll", "SetHandleInformation", [ev, 2u64, 2u64])
+    let old_ev = t4s_with_state<u64>(ctx) { mut st =>
+        let prev = st.input_events.lookup(tid) ?? 0u64
+        st.input_events.insert(tid, ev)
+        st.proj.minuser_tids.insert(tid, (ev, (prev_flags & 2u32) != 0u32))
+        prev
+    } ?? 0u64
+    if old_ev != 0u64 && old_ev != ev {
+        let _ = t4_call_export(ctx, "kernel32.dll", "CloseHandle", [old_ev])
+    }
+    (1u64, 0u64)
+}
+
+priv fn t4s_minuser_uninit(ctx: WaveHostCtx) -> (u64, u64) needs { RunnerHostServices } {
+    let tid = t4_cur_tid(ctx.h)
+    let entry = t4s_with_state<Option<(u64, bool)>>(ctx) { mut st =>
+        let e = st.proj.minuser_tids.remove(tid)?
+        let _ = st.input_events.remove(tid)
+        .Some(e)
+    } ?? .None
+    let .Some((ev, was_prot)) = entry else { return (0u64, 0u64) }
+    if !was_prot {
+        let _ = t4_call_export(ctx, "kernel32.dll", "SetHandleInformation", [ev, 2u64, 0u64])
+    }
+    (1u64, 0u64)
+}
+
+priv fn t4s_w26_dispatch_ext(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let (r0, err): (u64, u64) = match req.subop {
+        0x100u64 => match t4s_w26_project_hwnd(ctx, req.a0) {
+            .Some((va, _)) => (va, 0u64)
+            .None => (0u64, 0u64)
+        }
+        0x101u64 => t4s_w26_enabled_popup_off(ctx, req.a0)
+        0x102u64 => t4s_w26_sys_menu_off(ctx, req.a0)
+        0x103u64 => t4s_minuser_init(ctx, req.a0)
+        0x104u64 => t4s_minuser_uninit(ctx)
+        0x105u64 => {
+            let id = req.a0
+            let extra = t4s_lo32_u(req.a1)
+            let tid = t4_cur_tid(ctx.h)
+            if id == 0u64 || t4s_is_hbwnd(id) {
+                (0u64, 0u64)
+            } else {
+                let ok = t4s_with_state(ctx) { mut st =>
+                    if !st.proj.minuser_tids.contains(tid) { return false }
+                    if st.proj.minuser_wins.contains(id) { return true }
+                    if extra > T4S_MINUSER_MAX_EXTRA || st.proj.minuser_wins.len() >= T4S_MINUSER_MAX_WINS { return false }
+                    st.proj.minuser_wins.insert(id, (tid, id, extra))
+                    true
+                } ?? false
+                (if ok { 1u64 } else { 0u64 }, 0u64)
+            }
+        }
+        0x106u64 => {
+            let id = req.a0
+            let extra = t4s_lo32_u(req.a1)
+            let restricted = t4s_lo32_u(req.a2) != 0u32
+            let tid = t4_cur_tid(ctx.h)
+            if id == 0u64 {
+                (0u64, 87u64)
+            } else {
+                t4s_with_state(ctx) { mut st =>
+                    if !st.proj.minuser_tids.contains(tid) { return (0u64, T4S_ERR_INVALID_OPERATION) }
+                    if st.proj.minuser_next >= 0x6C00_0000u32
+                        || extra > T4S_MINUSER_MAX_EXTRA
+                        || st.proj.minuser_wins.len() >= T4S_MINUSER_MAX_WINS
+                    {
+                        return (0u64, 8u64)
+                    }
+                    let bits = st.proj.minuser_next | if restricted { 0x8000_0000u32 } else { 0u32 }
+                    let h = bits.cast_signed().to_i64().cast_unsigned()
+                    st.proj.minuser_next += 4u32
+                    st.proj.minuser_wins.insert(h, (tid, id, extra))
+                    (h, 0u64)
+                } ?? (0u64, 8u64)
+            }
+        }
+        0x107u64 => {
+            let h = req.a0
+            if !t4s_is_hbwnd(h) {
+                (0u64, 0u64)
+            } else {
+                let id = t4s_with_state(ctx) { mut st =>
+                    if st.proj.minuser_wins.lookup(h) is .Some((_, wid, _)) { wid } else { 0u64 }
+                } ?? 0u64
+                (id, 0u64)
+            }
+        }
+        0x108u64 => {
+            let h = req.a0
+            let tid = t4_cur_tid(ctx.h)
+            t4s_with_state(ctx) { mut st =>
+                if !st.proj.minuser_tids.contains(tid) { return (0u64, T4S_ERR_INVALID_OPERATION) }
+                let .Some((otid, wid, _)) = st.proj.minuser_wins.lookup(h) else { return (0u64, 6u64) }
+                if otid != tid { return (0u64, 5u64) }
+                let _ = st.proj.minuser_wins.remove(h)
+                (if t4s_is_hbwnd(h) { wid } else { 1u64 }, 0u64)
+            } ?? (0u64, 6u64)
+        }
+        0x109u64 => {
+            let h = req.a0
+            let pid_va = req.a1
+            if !t4s_is_hbwnd(h) {
+                (0u64, T4S_ERR_INVALID_WINDOW)
+            } else {
+                let otid = t4s_with_state(ctx) { mut st =>
+                    if st.proj.minuser_wins.lookup(h) is .Some((t, _, _)) { t } else { 0u32 }
+                } ?? 0u32
+                if otid == 0u32 {
+                    (0u64, T4S_ERR_INVALID_WINDOW)
+                } else if pid_va != 0u64 {
+                    let empty: [u64; 0] = []
+                    let pid = t4s_lo32_u(t4_call_export(ctx, "kernel32.dll", "GetCurrentProcessId", empty) ?? 0u64)
+                    let pb = std.bytes.Bytes.with_capacity(4u64)
+                    pb.push_u32_le(pid)
+                    if t4s_wr_guest(pid_va, pb.view_of()) { (otid.to_u64(), 0u64) } else { (0u64, 487u64) }
+                } else {
+                    (otid.to_u64(), 0u64)
+                }
+            }
+        }
+        0x10Au64 => {
+            t4s_w26_maybe_refresh_ink(ctx)
+            (1u64, 0u64)
+        }
+        0x10Bu64 => {
+            t4s_w26_retire_dead_classes(ctx)
+            (1u64, 0u64)
+        }
+        _ => return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    t4_ok2(mut rep, r0, err)
+}

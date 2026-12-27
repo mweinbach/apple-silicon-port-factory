@@ -929,6 +929,8 @@ priv fn create_bitmap_from_dx_impl(
     if hbm == 0u64 {
         kmt_dx_backing_release(mut state, dx_id)
         set_last_error(ERR_INVALID_PARAMETER)
+    } else {
+        state.kmt.dx_hbm_to_id.insert(hbm, (dx_id, hdc))
     }
     hbm
 }
@@ -945,17 +947,42 @@ priv fn fn_nt_gdi_create_bitmap_from_dx_surface2(
     create_bitmap_from_dx_impl(mut state, hdc, w, h, fmt, sub, nt, surf)
 }
 
-priv fn fn_nt_gdi_begin_gdi_rendering(hbm: u64, discard: i32, device: u64) -> i32 needs { Win32uBHost } {
+priv fn fn_nt_gdi_begin_gdi_rendering(
+    mut state: Win32uBState, hbm: u64, discard: i32, device: u64,
+) -> i32 needs { Win32uBHost } {
     if hbm == 0u64 || discard != WIN_FALSE || device != 0u64 { return WIN_FALSE }
-    ret_bool(Win32uBHost.call_gdi(.BeginDxRendering, hbm, 0u64, 0u64, 0u64, 0u64) != 0u64)
+    let .Some((dx_id, hint_hdc)) = state.kmt.dx_hbm_to_id.lookup(hbm) else { return WIN_FALSE }
+    if state.kmt.dx_active.contains(hbm) { return WIN_FALSE }
+    if !kmt_dx_backing_valid(state, dx_id) { return WIN_FALSE }
+    let .Some((addr, len)) = kmt_dx_backing_address(state, dx_id) else { return WIN_FALSE }
+    let akeys = state.kmt.dx_active.keys_view()
+    for i in 0u64..akeys.len() {
+        if state.kmt.dx_active.lookup(akeys[i]) is .Some((_, oa, ol)) {
+            if overlaps(addr, len, oa, ol) { return WIN_FALSE }
+        }
+    }
+    if Win32uBHost.call_gdi(.BeginDxRendering, hbm, dx_id, addr, len, hint_hdc) == 0u64 {
+        return WIN_FALSE
+    }
+    state.kmt.dx_active.insert(hbm, (dx_id, addr, len))
+    WIN_TRUE
 }
 
 priv fn fn_nt_gdi_end_gdi_rendering(
-    hbm: u64, discard: i32, reset_va: u64, device: u64,
+    mut state: Win32uBState, hbm: u64, discard: i32, reset_va: u64, device: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
     if reset_va != 0u64 && !guest_valid(reset_va, 4u64, true) { return WIN_FALSE }
-    let ok = hbm != 0u64 && discard == WIN_FALSE && device == 0u64
-        && Win32uBHost.call_gdi(.EndDxRendering, hbm, 0u64, 0u64, 0u64, 0u64) != 0u64
+    let ok = if hbm != 0u64 && discard == WIN_FALSE && device == 0u64 {
+        if state.kmt.dx_active.remove(hbm) is .Some((dx_id, addr, len)) {
+            let valid = kmt_dx_backing_valid(state, dx_id)
+            let vflag = if valid { 1u64 } else { 0u64 }
+            Win32uBHost.call_gdi(.EndDxRendering, hbm, dx_id, addr, len, vflag) != 0u64
+        } else {
+            false
+        }
+    } else {
+        false
+    }
     if reset_va != 0u64 {
         if !guest_valid(reset_va, 4u64, true) || !wr_u32(reset_va, 0u32) { return WIN_FALSE }
     }

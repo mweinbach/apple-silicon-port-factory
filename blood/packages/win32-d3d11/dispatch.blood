@@ -130,6 +130,17 @@ pub fn com_slot_va(kind: ComKind, slot: u64) -> u64 {
     DISPATCH_BASE + (kind.method_base() + slot) * DISPATCH_STRIDE
 }
 
+/// Non-exported internal thunk VA returning `(1 << 32) | access` for a live
+/// NT shared handle in `D3d11State`, or `0` if absent.
+pub fn internal_query_shared_nt_access_va() -> u64 {
+    DISPATCH_BASE + METHOD_INTERNAL_W26_BASE * DISPATCH_STRIDE
+}
+
+/// Non-exported internal thunk VA abandoning the keyed mutex for resource `rcx`.
+pub fn internal_abandon_km_va() -> u64 {
+    DISPATCH_BASE + (METHOD_INTERNAL_W26_BASE + 1u64) * DISPATCH_STRIDE
+}
+
 pub fn is_d3d11_va(va: u64) -> bool {
     is_d3d11_va_at(va, DISPATCH_BASE)
 }
@@ -648,6 +659,17 @@ pub fn dispatch_va_with_hooks(
     if mid < METHOD_DXGI_KM_BASE { return .Some(dispatch_dxgi_surface2_with_gdi(mut st, mid - METHOD_DXGI_SURF2_BASE, args)) }
     if mid < METHOD_INTEROP_DEV_BASE { return .Some(dispatch_dxgi_keyed_mutex(mut st, mid - METHOD_DXGI_KM_BASE, args)) }
     if mid < METHOD_DXGI_ACCESS_BASE { return .Some(dispatch_interop_device(mut st, mid - METHOD_INTEROP_DEV_BASE, args)) }
+    if mid >= METHOD_INTERNAL_W26_BASE {
+        if mid == METHOD_INTERNAL_W26_BASE + 1u64 {
+            let addr = resource_km_addr(st, args.rcx)
+            km_abandon(addr)
+            return .Some(1u64)
+        }
+        return match lookup_nt_shared_access(st, args.rcx) {
+            .Some(acc) => .Some((1u64 << 32u32) | acc.to_u64())
+            .None => .Some(0u64)
+        }
+    }
     .Some(dispatch_dxgi_access(mut st, mid - METHOD_DXGI_ACCESS_BASE, args))
 }
 

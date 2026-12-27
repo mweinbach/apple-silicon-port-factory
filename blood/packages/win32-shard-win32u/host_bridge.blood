@@ -114,15 +114,18 @@ priv fn try_bridge_unlocked_win32u_core(
     let a = win32_win32u_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     if req.va == win32_win32u_core.INTERNAL_W25_BASE + 2u64 * win32_win32u_core.DISPATCH_STRIDE {
         let r = provide { WaveWin32uCoreHost(sh.share()) } {
-            win32_win32u_core.query_config2(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
+            win32_win32u_core.query_config2_nt(a.u32(0u64), a.arg(1u64), a.arg(2u64), a.arg(3u64), a.arg(4u64))
         }
         return .Replied(port_wave_abi.WaveCallReply.continue_rax(r.to_u64()))
     }
     if req.va == win32_win32u_core.INTERNAL_W25_BASE + 3u64 * win32_win32u_core.DISPATCH_STRIDE {
         let r = provide { WaveWin32uCoreHost(sh.share()) } {
-            win32_win32u_core.set_config2(a.u32(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64))
+            win32_win32u_core.set_config2_nt(a.u32(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.arg(4u64))
         }
         return .Replied(port_wave_abi.WaveCallReply.continue_rax(r.to_u64()))
+    }
+    if wb26_win32u_core_try_internal(sh, req) is .Some(ires) {
+        return ires
     }
     let res = provide { WaveWin32uCoreHost(sh.share()) } {
         win32_win32u_core.try_dispatch_unlocked(req.va, a)
@@ -143,13 +146,20 @@ priv fn bridge_win32u_core(
     port_wave_abi.WaveHostSys,
 } {
     let before_glass = win32_win32u_core.start_glass_state(st)
+    let is_show_glass = req.va == win32_win32u_core.DISPATCH_BASE + 465u64 * win32_win32u_core.DISPATCH_STRIDE
+    if is_show_glass && before_glass.0 && wb3e_comp_u64(0x0Du64, 2u16, []) == 0u64 {
+        win32_win32u_core.reset_start_glass_silent(mut st)
+    }
     let before_lpk = st.lpk_flags
     let rep = provide { WaveWin32uCoreHost(sh.share()) } {
         dispatch_body_win32u_core(mut st, req)
     }
     let after_glass = win32_win32u_core.start_glass_state(st)
-    if after_glass.0 != before_glass.0 || after_glass.1 != before_glass.1 {
+    if is_show_glass || after_glass.0 != before_glass.0 || after_glass.1 != before_glass.1 {
         wb5f_sync_start_glass(after_glass.0, after_glass.1)
+    }
+    if req.va == win32_win32u_core.DISPATCH_BASE + 230u64 * win32_win32u_core.DISPATCH_STRIDE {
+        wb26_sync_console_caret(st)
     }
     if st.lpk_flags != before_lpk {
         let saved_le = win32_rt_base.tls_get_last_error()
@@ -183,6 +193,9 @@ priv fn try_bridge_unlocked_win32u_c(
     if req.va == win32_win32u_c.INTERNAL_W25_BASE {
         return wb5f_win32u_c_visual_frame(sh, req.rcx, req.rdx)
     }
+    if wb26_win32u_c_try_internal(sh, req) is .Some(ires) {
+        return ires
+    }
     let a = win32_win32u_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveWin32uCHost(sh.share()) } {
         win32_win32u_c.try_dispatch_unlocked(req.va, a)
@@ -205,9 +218,20 @@ priv fn bridge_win32u_c(
     if req.va == win32_win32u_c.DISPATCH_BASE + 141u64 * win32_win32u_c.DISPATCH_STRIDE {
         return wb5f_win32u_c_hide_pointer_contact(sh, mut st, req)
     }
-    provide { WaveWin32uCHost(sh.share()) } {
+    let before_fb = win32_win32u_c.shell_fallback_foreground(st)
+    let before_fc = win32_win32u_c.filter_active_count(st)
+    let rep = provide { WaveWin32uCHost(sh.share()) } {
         dispatch_body_win32u_c(mut st, req)
     }
+    let after_fb = win32_win32u_c.shell_fallback_foreground(st)
+    if after_fb != before_fb {
+        wb26_sync_shell_fallback(after_fb)
+    }
+    let after_fc = win32_win32u_c.filter_active_count(st)
+    if after_fc != before_fc {
+        wb26_sync_filter_count(after_fc)
+    }
+    rep
 }
 
 priv fn bridge_win32u_d(
@@ -218,6 +242,12 @@ priv fn bridge_win32u_d(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    if req.va == win32_win32u_d.INTERNAL_W25_BASE {
+        provide { WaveWin32uDHost(sh.share()) } {
+            win32_win32u_d.on_begin_size_drag(mut st, req.rcx, req.rdx, req.r8, req.r9 != 0u64)
+        }
+        return port_wave_abi.WaveCallReply.continue_rax(1u64)
+    }
     let before = st.cursor_suppression_state
     let rep = provide { WaveWin32uDHost(sh.share()) } {
         dispatch_body_win32u_d(mut st, req)
@@ -238,6 +268,10 @@ priv fn try_bridge_unlocked_win32u_e(
     win32_win32u_e.Win32uEStateLease,
 } {
     let a = win32_win32u_e.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    if req.va == win32_win32u_e.INTERNAL_W25_BASE + 6u64 * win32_win32u_e.DISPATCH_STRIDE {
+        wb26_ink_refresh_unlocked(sh)
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
+    }
     let res = provide { WaveWin32uEHost(sh.share()) } {
         win32_win32u_e.try_dispatch_unlocked(req.va, a)
     }
@@ -260,6 +294,9 @@ priv fn bridge_win32u_e(
         return irep
     }
     let before = win32_win32u_e.is_pen_cursor_force_hidden(st)
+    if req.va == win32_win32u_e.DISPATCH_BASE + 79u64 * win32_win32u_e.DISPATCH_STRIDE {
+        wb26_ink_sync_cmd(sh, mut st, req)
+    }
     let rep = provide { WaveWin32uEHost(sh.share()) } {
         dispatch_body_win32u_e(mut st, req)
     }

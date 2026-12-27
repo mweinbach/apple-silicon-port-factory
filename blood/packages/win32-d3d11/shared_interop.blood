@@ -335,6 +335,17 @@ priv fn lookup_legacy_shared_va(st: D3d11State, handle: u64) -> Option<u64> need
     .None
 }
 
+pub fn lookup_nt_shared_access(st: D3d11State, handle: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return .None }
+    for i in 0u64..st.shared_registry.nt.len() {
+        if st.shared_registry.nt[i].handle == handle {
+            let va = st.shared_registry.nt[i].owner_res_va
+            return if st.resolve_handle(va).is_some() { .Some(st.shared_registry.nt[i].access) } else { .None }
+        }
+    }
+    .None
+}
+
 priv fn lookup_nt_shared_va(st: D3d11State, handle: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if handle == 0u64 { return .None }
     for i in 0u64..st.shared_registry.nt.len() {
@@ -871,16 +882,18 @@ pub struct KeyedMutexWait {
     priv km_addr: u64
     pub key: u64
     pub timeout_ms: u32
+    priv owner_va: u64 = 0u64
 }
 
 /// Wait on a prepared `KeyedMutexWait` without touching `D3d11State`.
 pub fn KeyedMutexWait.acquire(w: KeyedMutexWait) -> u32 needs { port_guest_mem.GuestMemSys } {
-    km_wait_acquire(w.km_addr, w.key, w.timeout_ms)
+    km_wait_acquire_owned(w.km_addr, w.key, w.timeout_ms, w.owner_va)
 }
 
 pub fn alloc_keyed_mutex_slot(mut st: D3d11State) -> u64 needs { port_guest_mem.GuestMemSys } {
-    let .Some(addr) = com_alloc_header(mut st) else { return 0u64 }
+    let .Some(addr) = com_alloc_bytes(mut st, 32u64) else { return 0u64 }
     let _ = (try port_guest_mem.atomic_store_u64(addr, KM_FREE, .Relaxed)).is_ok()
+    let _ = (try port_guest_mem.atomic_store_u64(addr + 16u64, 0u64, .Relaxed)).is_ok()
     let _ = (try port_guest_mem.atomic_store_u64(addr + 8u64, 0u64, .Release)).is_ok()
     st.km_slots.push(addr)
     addr
@@ -922,7 +935,7 @@ pub fn km_is_owned(addr: u64) -> bool needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-pub fn km_try_acquire(addr: u64, want_key: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn km_try_acquire_owned(addr: u64, want_key: u64, owner_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if addr == 0u64 { return E_INVALIDARG }
     loop {
         let s = match (try port_guest_mem.atomic_load_u64(addr, .Acquire)) {
@@ -930,7 +943,13 @@ pub fn km_try_acquire(addr: u64, want_key: u64) -> u32 needs { port_guest_mem.Gu
             .Err(_) => return E_INVALIDARG
         }
         if s == KM_ABANDONED { return WAIT_ABANDONED }
-        if s == KM_OWNED { return WAIT_TIMEOUT }
+        if s == KM_OWNED {
+            if owner_va != 0u64 {
+                let cur_owner = (try port_guest_mem.atomic_load_u64(addr + 16u64, .Acquire)).ok() ?? 0u64
+                if cur_owner == owner_va { return DXGI_ERROR_INVALID_CALL }
+            }
+            return WAIT_TIMEOUT
+        }
         if s == KM_BUSY {
             port_guest_mem.fence(.Acquire)
             continue
@@ -948,12 +967,17 @@ pub fn km_try_acquire(addr: u64, want_key: u64) -> u32 needs { port_guest_mem.Gu
             }
         }
         if cur_key == want_key {
+            let _ = (try port_guest_mem.atomic_store_u64(addr + 16u64, owner_va, .Relaxed)).is_ok()
             let _ = (try port_guest_mem.atomic_store_u64(addr, KM_OWNED, .Release)).is_ok()
             return S_OK
         }
         let _ = (try port_guest_mem.atomic_store_u64(addr, KM_FREE, .Release)).is_ok()
         return WAIT_TIMEOUT
     }
+}
+
+pub fn km_try_acquire(addr: u64, want_key: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    km_try_acquire_owned(addr, want_key, 0u64)
 }
 
 @overflow(wrap)
@@ -990,8 +1014,8 @@ priv fn km_close_flag(mut flag_opt: Option<std.sync.WaitFlag>) {
     }
 }
 
-pub fn km_wait_acquire(addr: u64, want_key: u64, timeout_ms: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
-    let first = km_try_acquire(addr, want_key)
+pub fn km_wait_acquire_owned(addr: u64, want_key: u64, timeout_ms: u32, owner_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let first = km_try_acquire_owned(addr, want_key, owner_va)
     if first != WAIT_TIMEOUT || timeout_ms == 0u32 {
         return first
     }
@@ -1000,7 +1024,7 @@ pub fn km_wait_acquire(addr: u64, want_key: u64, timeout_ms: u32) -> u32 needs {
     let spin: u32 = 0u32
     loop {
         let .Some(rem) = km_remaining_ns(has_deadline, deadline, freq) else {
-            let last = km_try_acquire(addr, want_key)
+            let last = km_try_acquire_owned(addr, want_key, owner_va)
             km_close_flag(mut flag_opt)
             return last
         }
@@ -1016,7 +1040,7 @@ pub fn km_wait_acquire(addr: u64, want_key: u64, timeout_ms: u32) -> u32 needs {
             let _ = f.wait_timeout(slice)
             flag_opt = .Some(move f)
         }
-        let hr = km_try_acquire(addr, want_key)
+        let hr = km_try_acquire_owned(addr, want_key, owner_va)
         if hr != WAIT_TIMEOUT {
             km_close_flag(mut flag_opt)
             return hr
@@ -1024,7 +1048,11 @@ pub fn km_wait_acquire(addr: u64, want_key: u64, timeout_ms: u32) -> u32 needs {
     }
 }
 
-pub fn km_release(addr: u64, next_key: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn km_wait_acquire(addr: u64, want_key: u64, timeout_ms: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    km_wait_acquire_owned(addr, want_key, timeout_ms, 0u64)
+}
+
+pub fn km_release_owned(addr: u64, next_key: u64, owner_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if addr == 0u64 { return E_INVALIDARG }
     loop {
         let s = match (try port_guest_mem.atomic_load_u64(addr, .Acquire)) {
@@ -1042,9 +1070,71 @@ pub fn km_release(addr: u64, next_key: u64) -> u32 needs { port_guest_mem.GuestM
             .Err(_) => return E_INVALIDARG
         }
         if !cas.exchanged { continue }
+        if owner_va != 0u64 {
+            let cur_owner = (try port_guest_mem.atomic_load_u64(addr + 16u64, .Relaxed)).ok() ?? 0u64
+            if cur_owner != 0u64 && cur_owner != owner_va {
+                let _ = (try port_guest_mem.atomic_store_u64(addr, KM_OWNED, .Release)).is_ok()
+                return DXGI_ERROR_INVALID_CALL
+            }
+        }
+        let _ = (try port_guest_mem.atomic_store_u64(addr + 16u64, 0u64, .Relaxed)).is_ok()
         let _ = (try port_guest_mem.atomic_store_u64(addr + 8u64, next_key, .Relaxed)).is_ok()
         let _ = (try port_guest_mem.atomic_store_u64(addr, KM_FREE, .Release)).is_ok()
         return S_OK
+    }
+}
+
+pub fn km_release(addr: u64, next_key: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+    km_release_owned(addr, next_key, 0u64)
+}
+
+pub fn km_abandon(addr: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return }
+    loop (spins: u32 = 0u32) {
+        let s = match (try port_guest_mem.atomic_load_u64(addr, .Acquire)) {
+            .Ok(v) => v
+            .Err(_) => return
+        }
+        if s == KM_ABANDONED { return }
+        if s == KM_BUSY {
+            if spins >= 10_000u32 { return }
+            port_guest_mem.fence(.Acquire)
+            continue(spins + 1u32)
+        }
+        let cas = match (try port_guest_mem.atomic_cas_u64(addr, s, KM_BUSY, .AcqRel, .Acquire)) {
+            .Ok(r) => r
+            .Err(_) => return
+        }
+        if !cas.exchanged { continue(spins + 1u32) }
+        let _ = (try port_guest_mem.atomic_store_u64(addr + 16u64, 0u64, .Relaxed)).is_ok()
+        let _ = (try port_guest_mem.atomic_store_u64(addr, KM_ABANDONED, .Release)).is_ok()
+        return
+    }
+}
+
+pub fn km_abandon_if_owner(addr: u64, owner_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 || owner_va == 0u64 { return }
+    loop (spins: u32 = 0u32) {
+        let s = (try port_guest_mem.atomic_load_u64(addr, .Acquire)).ok() ?? KM_FREE
+        if s == KM_BUSY {
+            if spins >= 10_000u32 { return }
+            port_guest_mem.fence(.Acquire)
+            continue(spins + 1u32)
+        }
+        if s != KM_OWNED { return }
+        let cas = match (try port_guest_mem.atomic_cas_u64(addr, KM_OWNED, KM_BUSY, .AcqRel, .Acquire)) {
+            .Ok(r) => r
+            .Err(_) => return
+        }
+        if !cas.exchanged { continue(spins + 1u32) }
+        let cur_owner = (try port_guest_mem.atomic_load_u64(addr + 16u64, .Relaxed)).ok() ?? 0u64
+        if cur_owner == owner_va {
+            let _ = (try port_guest_mem.atomic_store_u64(addr + 16u64, 0u64, .Relaxed)).is_ok()
+            let _ = (try port_guest_mem.atomic_store_u64(addr, KM_ABANDONED, .Release)).is_ok()
+        } else {
+            let _ = (try port_guest_mem.atomic_store_u64(addr, KM_OWNED, .Release)).is_ok()
+        }
+        return
     }
 }
 
@@ -1074,7 +1164,7 @@ pub fn D3d11State.prepare_keyed_mutex_acquire(
     if kind != .DxgiKeyedMutex { return .None }
     let addr = resource_km_addr(st, owner)
     if addr == 0u64 { return .None }
-    .Some(KeyedMutexWait { km_addr: addr, key: args.rdx, timeout_ms: args.u32(2u64) })
+    .Some(KeyedMutexWait { km_addr: addr, key: args.rdx, timeout_ms: args.u32(2u64), owner_va: args.rcx })
 }
 
 // ---------------------------------------------------------------------------
