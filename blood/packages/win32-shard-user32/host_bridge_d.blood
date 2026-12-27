@@ -600,6 +600,8 @@ priv layer WaveUser32DHost(
     }
 }
 
+priv const WB_VA_GDI32A_SET_DRAWING_LOCKED: u64 = 0xFFFF_4000_0401_00D0u64
+
 priv layer WaveUser32EHost(
     move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
 ): win32_user32_e.User32EHost needs {
@@ -652,6 +654,14 @@ priv layer WaveUser32EHost(
             .WindowDc => wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, a0) ?? 0u64
             .EnsureWindowBitmap => wb_fwd3(port_wave_abi.WAVE_OP_GDI32_DC_OP, 10u64, a0, a1, a2) ?? 0u64
             .IsOuterDc => if wb_v2_sh_get_u64(WB_SHK_U32_OUTER_DC, a0).is_some() { 1u64 } else { 0u64 }
+            .SetDrawingLocked => {
+                let da: [u64; 4] = [a0, 0u64, a1, a2]
+                wb_call_guest(sh, WB_VA_GDI32A_SET_DRAWING_LOCKED, da) ?? 0u64
+            }
+            .BypassDrawingLock => {
+                let da: [u64; 4] = [a0, 1u64, a1, 0u64]
+                wb_call_guest(sh, WB_VA_GDI32A_SET_DRAWING_LOCKED, da) ?? 0u64
+            }
             _ => 0u64
         }
     }
@@ -988,7 +998,7 @@ priv layer WaveUser32EHost(
     }
     fn dwm_compose_client(hwnd: u64, dest: u64) -> bool { wb3f_dwm_compose_client(hwnd, dest) }
     fn floating_combo_list(hwnd: u64) -> bool { wb3f_floating_combo_list(sh, hwnd) }
-    fn paint_wallpaper(hdc: u64, client: win32_user32_e.Rect) -> i32 { wb3f_paint_wallpaper(hdc, client) }
+    fn paint_wallpaper(hdc: u64, client: win32_user32_e.Rect) -> i32 { wb3f_paint_wallpaper(sh, hdc, client) }
     fn on_shell_window_set(hwnd: u64) { wb_v2_sh_set_u64(WB_SHK_U32_W2F_SHELL_WIN, 0u64, hwnd) }
     fn publish_notify_window(hwnd: u64) { wb3f_publish_notify_window(sh, hwnd) }
     fn is_ghosting_disabled() -> bool { wb_v2_sh_get_u64(WB_SHK_U32_W2F_GHOST_OFF, 0u64) == .Some(1u64) }
@@ -1024,10 +1034,9 @@ priv layer WaveUser32EHost(
         (wb_call_guest(sh, proc_va, a) ?? 0u64).cast_signed()
     }
     fn dispatch_converted_proc(
-        proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64, _from_ansi: bool, _to_ansi: bool,
+        proc_va: u64, hwnd: u64, msg: u32, wp: u64, lp: i64, from_ansi: bool, to_ansi: bool,
     ) -> i64 {
-        let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned()]
-        (wb_call_guest(sh, proc_va, a) ?? 0u64).cast_signed()
+        wbw25a2_dispatch_converted_proc(sh, proc_va, hwnd, msg, wp, lp.cast_unsigned(), from_ansi, to_ansi).cast_signed()
     }
     fn directory_target(hwnd: u64, combo: bool) -> bool { wb3f_directory_target(sh, hwnd, combo) }
     fn directory_selection(hwnd: u64, combo: bool) -> Option<Vec<u16>> { wb3f_directory_selection(sh, hwnd, combo) }

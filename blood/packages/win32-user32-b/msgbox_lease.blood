@@ -1,0 +1,415 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/misc/msgbox.rs and Wine 12.0-rc2
+// dlls/user32/msgbox.c.
+// Copyright 1995 Bernd Schmidt, 2004 Ivan Leo Puoti and Juan Lang.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unlocked `User32BStateLease` dispatchers for `MessageBoxEx{A,W}`,
+/// `MessageBoxIndirect{A,W}`, `MessageBoxTimeout{A,W}`, `CallMsgFilter{,A,W}`,
+/// and `THUNK_MSGBOX_*` dialog/control procedures so `DialogBoxIndirectParamW`
+/// and nested guest `HELPINFO` / `WH_CALLWNDPROC` callbacks never hold
+/// `SLOT_USER32_B` across re-entrant calls.
+namespace win32_user32_b
+
+priv fn call_msg_filter_unlocked(
+    msg_va: u64,
+    code: i32,
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if msg_va == 0u64 || !guest_valid(msg_va, 48u64, true) {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+    let tid = current_tid()
+    if dispatch_hook_unlocked(WH_SYSMSGFILTER, tid, code, 0u64, msg_va.cast_signed()) != 0i64 {
+        return .Handled(ret_i32(WIN32_TRUE))
+    }
+    let r = (dispatch_hook_unlocked(WH_MSGFILTER, tid, code, 0u64, msg_va.cast_signed()) & 0xFFFF_FFFFi64).to_i32()
+    .Handled(ret_i32(r))
+}
+
+priv fn msgbox_label_u(
+    instance: u64,
+    raw: u64,
+    ansi: bool,
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if raw == 0u64 { return .Ok(.None) }
+    if raw <= 0xFFFFu64 {
+        if instance == 0u64 && !User32BHost.has_loader() { return .Ok(.None) }
+        let .Some(s) = User32BStateLease.take() else { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+        let slot = guest_vm_alloc_zero(mut s, 8u64)
+        User32BStateLease.put(move s)
+        if slot == 0u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
+        let len = u32b_load_string_w(instance, raw.to_u32(), slot, 0i32)
+        let ptr = rd_u64(slot) ?? 0u64
+        u32b_lease_free_va(slot)
+        if len <= 0i32 { return .Ok(.None) }
+        let n = len.to_u64()
+        if !guest_valid(ptr, n * 2u64, false) { return .Err(ERR_NOACCESS) }
+        let units: Vec<u16> = []
+        for k in 0u64..n {
+            let .Some(u) = rd_u16(ptr + k * 2u64) else { return .Err(ERR_NOACCESS) }
+            if u == 0u16 { break }
+            units.push(u)
+        }
+        return .Ok(.Some(utf16_to_str_lossy(units.view_of())))
+    }
+    let .Some(t) = guest_text(raw, ansi, 1u64 << 20u64) else { return .Err(ERR_NOACCESS) }
+    .Ok(.Some(move t))
+}
+
+priv fn msgbox_read_ex_u(
+    owner: u64,
+    instance: u64,
+    text_raw: u64,
+    caption_raw: u64,
+    style: u32,
+    language: u16,
+    context_help_id: u64,
+    help_callback: u64,
+    ansi: bool,
+    allow_help: bool,
+) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if (style & MB_TYPEMASK) > 6u32 || (style & 0x3000u32) == 0x3000u32 {
+        return .Err(ERR_INVALID_FLAGS)
+    }
+    let unsup = if allow_help {
+        MB_DEFAULT_DESKTOP_ONLY | MB_SERVICE_NOTIFICATION
+    } else {
+        MB_HELP | MB_DEFAULT_DESKTOP_ONLY | MB_SERVICE_NOTIFICATION
+    }
+    if (style & unsup) != 0u32 || (style & MB_ICONMASK) == MB_USERICON {
+        return .Err(ERR_NOT_SUPPORTED)
+    }
+    if owner != 0u64 {
+        let .Some(w) = User32BHost.window_snapshot(owner) else { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+        if w.tid != current_tid() { return .Err(ERR_WINDOW_OF_OTHER_THREAD) }
+    }
+    let text = match msgbox_label_u(instance, text_raw, ansi) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    let caption = match msgbox_label_u(instance, caption_raw, ansi) {
+        .Ok(v) => move v
+        .Err(e) => return .Err(e)
+    }
+    .Ok(MsgBoxRequest { owner, text: move text, caption: move caption, style, language, context_help_id, help_callback })
+}
+
+priv fn msgbox_read_indirect_u(
+    raw: u64,
+    ansi: bool,
+) -> Result<MsgBoxRequest, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if !guest_valid(raw, 4u64, false) { return .Err(ERR_INVALID_PARAMETER) }
+    let .Some(cb) = rd_u32(raw) else { return .Err(ERR_INVALID_PARAMETER) }
+    if cb.to_u64() != MSGBOXPARAMS_SIZE { return .Err(ERR_INVALID_PARAMETER) }
+    if !guest_valid(raw, MSGBOXPARAMS_SIZE, false) { return .Err(ERR_NOACCESS) }
+    let owner = rd_u64(raw + 8u64) ?? 0u64
+    let instance = rd_u64(raw + 16u64) ?? 0u64
+    let text_raw = rd_u64(raw + 24u64) ?? 0u64
+    let caption_raw = rd_u64(raw + 32u64) ?? 0u64
+    let style = rd_u32(raw + 40u64) ?? 0u32
+    let ctx_id = rd_u64(raw + 56u64) ?? 0u64
+    let cb_fn = rd_u64(raw + 64u64) ?? 0u64
+    let lang = (rd_u32(raw + 72u64) ?? 0u32).to_u16()
+    msgbox_read_ex_u(owner, instance, text_raw, caption_raw, style, lang, ctx_id, cb_fn, ansi, true)
+}
+
+priv fn send_help_message_u(
+    hwnd: u64,
+    help_callback: u64,
+) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if !User32BHost.window_exists(hwnd) { return }
+    let ctx_id = User32BHost.window_get_context_help_id(hwnd).to_u64()
+    let pos = User32BHost.get_message_pos()
+    let mx = u16_sign_extend_i32((pos & 0xFFFFu32).to_u16())
+    let my = u16_sign_extend_i32(((pos >> 16u32) & 0xFFFFu32).to_u16())
+    let .Some(s) = User32BStateLease.take() else { return }
+    let info_va = guest_vm_alloc_zero(mut s, 40u64)
+    User32BStateLease.put(move s)
+    if info_va == 0u64 { return }
+    let _ = wr_u32(info_va, 40u32)
+    let _ = wr_i32(info_va + 4u64, HELPINFO_WINDOW)
+    let _ = wr_i32(info_va + 8u64, IDHELP)
+    let _ = wr_u32(info_va + 12u64, 0u32)
+    let _ = wr_u64(info_va + 16u64, hwnd)
+    let _ = wr_u64(info_va + 24u64, ctx_id)
+    let _ = wr_i32(info_va + 32u64, mx)
+    let _ = wr_i32(info_va + 36u64, my)
+    if help_callback != 0u64 {
+        if can_invoke_hooks() && User32BHost.has_guest_dispatcher() && User32BHost.is_validated_guest_code(help_callback) {
+            let _ = User32BHost.call_guest8(help_callback, info_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+        } else {
+            set_last_error(ERR_INVALID_PARAMETER)
+        }
+    } else {
+        let owner = User32BHost.window_get_owner(hwnd)
+        if owner != 0u64 && User32BHost.window_exists(owner) {
+            let _ = User32BHost.send_message(owner, WM_HELP, 0u64, info_va.cast_signed())
+        }
+    }
+    u32b_lease_free_va(info_va)
+}
+
+priv fn thunk_msgbox_help_proc_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let tid = current_tid()
+    let .Some(s) = User32BStateLease.take() else { return .StateUnavailable }
+    let .Some(list) = s.help_dialogs.remove(tid) else {
+        User32BStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let match_idx: Option<u64> = .None
+    let i = list.len()
+    while i > 0u64 {
+        i -= 1u64
+        if msg == WM_INITDIALOG {
+            if list[i].token == lp.cast_unsigned() && list[i].hwnd == 0u64 {
+                match_idx = .Some(i)
+                break
+            }
+        } else if list[i].hwnd == hwnd {
+            match_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = match_idx else {
+        s.help_dialogs.insert(tid, move list)
+        User32BStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    if msg == WM_INITDIALOG {
+        list[idx].hwnd = hwnd
+    } else if msg == WM_NCDESTROY {
+        list[idx].hwnd = 0u64
+        s.help_dialogs.insert(tid, move list)
+        User32BStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let def_btn = list[idx].default_button
+    let icon = list[idx].icon
+    let is_mb_ok = list[idx].is_mb_ok
+    let has_help = list[idx].has_help_button
+    let ctx_id = list[idx].context_help_id
+    let help_cb = list[idx].help_callback
+    let btn_ids: Vec<i32> = []
+    for bid in list[idx].button_ids.view_of() { btn_ids.push(bid) }
+    let full_cap: Option<Vec<u16>> = if list[idx].full_caption is .Some(fc) { .Some(clone_u16_vec(fc.view_of())) } else { .None }
+    let full_txt: Option<Vec<u16>> = if list[idx].full_text is .Some(ft) { .Some(clone_u16_vec(ft.view_of())) } else { .None }
+    s.help_dialogs.insert(tid, move list)
+    User32BStateLease.put(move s)
+    let ret: i64 = match msg {
+        m if m == WM_INITDIALOG => {
+            User32BHost.window_set_msgbox_flag(hwnd)
+            if help_interactive() {
+                let db = User32BHost.window_get_dlg_item(hwnd, def_btn)
+                let is_nc = if User32BHost.window_snapshot(db) is .Some(w) { w.native_control } else { false }
+                if !is_nc {
+                    set_last_error(ERR_NOT_SUPPORTED)
+                    User32BHost.end_dialog(hwnd, 0i64)
+                    return .Handled(1u64)
+                }
+            }
+            if ctx_id != 0u64 {
+                User32BHost.window_set_context_help_id(hwnd, (ctx_id & 0xFFFF_FFFFu64).to_u32())
+            }
+            if full_cap is .Some(fc) { User32BHost.window_set_text_units(hwnd, fc.view_of()) }
+            if full_txt is .Some(ft) {
+                let tc = User32BHost.window_get_dlg_item(hwnd, IDTEXT)
+                if tc != 0u64 { User32BHost.window_set_text_units(tc, ft.view_of()) }
+            }
+            if icon != 0u32 {
+                let img = User32BHost.load_icon_id(icon)
+                let tc = User32BHost.window_get_dlg_item(hwnd, IDICON)
+                if img != 0u64 && tc != 0u64 { let _ = User32BHost.send_message(tc, STM_SETICON, img, 0i64) }
+            }
+            let btn_proc = thunk_va(THUNK_MSGBOX_HELP_BTN_PROC)
+            User32BHost.register_native_va(btn_proc)
+            for bid in btn_ids {
+                let btn = User32BHost.window_get_dlg_item(hwnd, bid)
+                if btn != 0u64 { let _ = User32BHost.window_set_long_ptr(btn, GWLP_WNDPROC, btn_proc.cast_signed()) }
+            }
+            let st_proc = thunk_va(THUNK_MSGBOX_HELP_STATIC_PROC)
+            User32BHost.register_native_va(st_proc)
+            let c0 = User32BHost.window_get_dlg_item(hwnd, IDTEXT)
+            if c0 != 0u64 { let _ = User32BHost.window_set_long_ptr(c0, GWLP_WNDPROC, st_proc.cast_signed()) }
+            let c1 = User32BHost.window_get_dlg_item(hwnd, IDICON)
+            if c1 != 0u64 { let _ = User32BHost.window_set_long_ptr(c1, GWLP_WNDPROC, st_proc.cast_signed()) }
+            let b = User32BHost.window_get_dlg_item(hwnd, def_btn)
+            if b != 0u64 {
+                let _ = User32BHost.set_focus(b)
+                0i64
+            } else {
+                1i64
+            }
+        }
+        m if m == WM_HELP => {
+            send_help_message_u(hwnd, help_cb)
+            1i64
+        }
+        m if m == WM_KEYDOWN && wp == VK_F1 && (lp.cast_unsigned() & (1u64 << 30u64)) == 0u64 => {
+            let _ = User32BHost.send_message(hwnd, WM_HELP, 0u64, 0i64)
+            1i64
+        }
+        m if m == WM_COMMAND => {
+            let id = (wp & 0xFFFFu64).to_i32()
+            let notify = (wp >> 16u64) & 0xFFFFu64
+            if notify != 0u64 {
+                1i64
+            } else if id == IDHELP && has_help {
+                let target = User32BHost.window_get_dlg_item(hwnd, IDHELP)
+                if target != 0u64 && (lp == 0i64 || lp.cast_unsigned() == target) {
+                    send_help_message_u(hwnd, help_cb)
+                }
+                1i64
+            } else if !is_msgbox_button_id(id) {
+                1i64
+            } else {
+                let target = User32BHost.window_get_dlg_item(hwnd, id)
+                if target == 0u64 {
+                    if id == IDCANCEL && is_mb_ok && User32BHost.window_get_dlg_item(hwnd, IDOK) != 0u64 {
+                        User32BHost.end_dialog(hwnd, IDOK.to_i64())
+                    }
+                } else if lp == 0i64 || lp.cast_unsigned() == target {
+                    User32BHost.end_dialog(hwnd, id.to_i64())
+                }
+                1i64
+            }
+        }
+        m if m == WM_CLOSE => {
+            if User32BHost.window_get_dlg_item(hwnd, IDCANCEL) != 0u64 {
+                User32BHost.end_dialog(hwnd, IDCANCEL.to_i64())
+            } else if is_mb_ok && User32BHost.window_get_dlg_item(hwnd, IDOK) != 0u64 {
+                User32BHost.end_dialog(hwnd, IDOK.to_i64())
+            }
+            1i64
+        }
+        _ => 0i64
+    }
+    .Handled(ret.cast_unsigned())
+}
+
+priv fn show_modal_help_u(
+    move req: MsgBoxRequest,
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let .Some(s) = User32BStateLease.take() else { return .StateUnavailable }
+    let driven = has_modal_driver(s)
+    User32BStateLease.put(move s)
+    if !help_interactive() && !driven {
+        return .Handled(ret_i32(fail_bool(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)))
+    }
+    if req.owner != 0u64 {
+        let .Some(w) = User32BHost.window_snapshot(req.owner) else {
+            return .Handled(ret_i32(fail_bool(ERR_INVALID_WINDOW_HANDLE)))
+        }
+        if w.tid != current_tid() {
+            return .Handled(ret_i32(fail_bool(ERR_WINDOW_OF_OTHER_THREAD)))
+        }
+    }
+    let restore = disable_modal_owners(req.owner, req.style)
+    let text_str = req.text ?? ""
+    let caption_str = req.caption ?? "Error"
+    let (tmpl, def_btn, icon, btn_ids) = build_msgbox_template(text_str, caption_str, req.style, true)
+    let full_text: Option<Vec<u16>> = if str_to_utf16(text_str).len() > MAX_DIALOG_STR_CCH { .Some(str_to_utf16_z(text_str)) } else { .None }
+    let full_caption: Option<Vec<u16>> = if str_to_utf16(caption_str).len() > MAX_DIALOG_STR_CCH { .Some(str_to_utf16_z(caption_str)) } else { .None }
+    let tid = current_tid()
+    let .Some(si) = User32BStateLease.take() else {
+        restore_modal_owners(restore)
+        return .StateUnavailable
+    }
+    let token = si.next_help_token
+    si.next_help_token = token + 1u64
+    let sess = HelpDialogSession {
+        token
+        hwnd: 0u64
+        default_button: def_btn
+        icon
+        is_mb_ok: (req.style & MB_TYPEMASK) == 0u32
+        has_help_button: (req.style & MB_HELP) != 0u32
+        context_help_id: req.context_help_id
+        help_callback: req.help_callback
+        button_ids: move btn_ids
+        full_caption: move full_caption
+        full_text: move full_text
+    }
+    let list = si.help_dialogs.remove(tid) ?? []
+    list.push(move sess)
+    si.help_dialogs.insert(tid, move list)
+    User32BStateLease.put(move si)
+    let proc_va = thunk_va(THUNK_MSGBOX_HELP_PROC)
+    User32BHost.register_native_va(proc_va)
+    let res = User32BHost.run_modal_dialog(tmpl.view_of(), req.owner, proc_va, token.cast_signed())
+    if User32BStateLease.take() is .Some(sc) {
+        if sc.help_dialogs.remove(tid) is .Some(l2) {
+            let rev: Vec<HelpDialogSession> = []
+            let src = move l2
+            while !src.is_empty() {
+                if (try src.pop()) is .Ok(item) {
+                    if item.token != token { rev.push(move item) }
+                }
+            }
+            let kept: Vec<HelpDialogSession> = []
+            while !rev.is_empty() {
+                if (try rev.pop()) is .Ok(item) { kept.push(move item) }
+            }
+            if !kept.is_empty() { sc.help_dialogs.insert(tid, move kept) }
+        }
+        User32BStateLease.put(move sc)
+    }
+    restore_modal_owners(restore)
+    .Handled(ret_i32(if res < 0i64 { 0i32 } else { res.to_i32() }))
+}
+
+priv fn msgbox_show_u(
+    move res: Result<MsgBoxRequest, u32>,
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    match res {
+        .Err(code) => .Handled(ret_i32(fail_bool(code)))
+        .Ok(req) => {
+            if (req.style & MB_HELP) != 0u32 || req.help_callback != 0u64 || req.context_help_id != 0u64 {
+                return show_modal_help_u(move req)
+            }
+            let driven = match User32BStateLease.take() {
+                .Some(sd) => {
+                    let d = has_modal_driver(sd)
+                    User32BStateLease.put(move sd)
+                    d
+                }
+                .None => false
+            }
+            if driven {
+                return show_modal_help_u(move req)
+            }
+            let restore = disable_modal_owners(req.owner, req.style)
+            let out = message_box_present(req.text, req.caption, req.style)
+            restore_modal_owners(restore)
+            .Handled(ret_i32(out))
+        }
+    }
+}
+
+priv fn msgbox_show_timeout_u(
+    move res: Result<MsgBoxRequest, u32>,
+    delay: u32,
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if delay == 0u32 || delay == std.u32.MAX {
+        return msgbox_show_u(move res)
+    }
+    let req = match res {
+        .Ok(r) => move r
+        .Err(code) => return .Handled(ret_i32(fail_bool(code)))
+    }
+    let restore = disable_modal_owners(req.owner, req.style)
+    let text_str = req.text ?? ""
+    let caption_str = req.caption ?? "Error"
+    let (tmpl, def_btn, icon, _) = build_msgbox_template(text_str, caption_str, req.style, false)
+    let opts: u64 = ((icon.to_u64() << 16u64) | (def_btn.cast_unsigned().to_u64() & 0xFFFFu64))
+    let init: u64 = (opts << 32u64) | delay.to_u64()
+    let proc_va = thunk_va(THUNK_MSGBOX_TIMEOUT_PROC)
+    User32BHost.register_native_va(proc_va)
+    let r = User32BHost.run_modal_dialog(tmpl.view_of(), req.owner, proc_va, init.cast_signed())
+    restore_modal_owners(restore)
+    .Handled(ret_i32(if r < 0i64 { 0i32 } else { r.to_i32() }))
+}

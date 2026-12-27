@@ -204,10 +204,19 @@ test "CCD GetDisplayConfigBufferSizes QueryDisplayConfig and DisplayConfigGetDev
         assert display_config_get_device_info(st, pkt) == ERROR_SUCCESS
         assert guest_read_u32(pkt + 20u64) == .Some(1000u32)
 
-        // DisplayConfigSetDeviceInfo stays honest ERROR_NOT_SUPPORTED (after header validation).
-        assert display_config_set_device_info(0u64) == ERROR_INVALID_PARAMETER
+        // DisplayConfigSetDeviceInfo validates packet type, persists virt-res, and rejects HDR as ERROR_NOT_SUPPORTED.
+        assert display_config_set_device_info_with_state(mut st, 0u64) == ERROR_INVALID_PARAMETER
         assert dispatch_export(mut st, DLL_USER32, "DisplayConfigSetDeviceInfo", Win64Args.from_regs(pkt, 0, 0, 0, 0))
-            == .Some(ERROR_NOT_SUPPORTED_U32.to_u64())
+            == .Some(ERROR_INVALID_PARAMETER.to_u64())
+        let _ = guest_write_u32(pkt + 0u64, DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE)
+        let _ = guest_write_u32(pkt + 20u64, 1u32)
+        assert display_config_set_device_info_with_state(mut st, pkt) == ERROR_NOT_SUPPORTED_U32
+        let _ = guest_write_u32(pkt + 0u64, DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION)
+        let _ = guest_write_u32(pkt + 20u64, 1u32)
+        assert display_config_set_device_info_with_state(mut st, pkt) == ERROR_SUCCESS
+        let _ = guest_write_u32(pkt + 0u64, DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION)
+        assert display_config_get_device_info(st, pkt) == ERROR_SUCCESS
+        assert guest_read_u32(pkt + 20u64) == .Some(1u32)
     }
 }
 

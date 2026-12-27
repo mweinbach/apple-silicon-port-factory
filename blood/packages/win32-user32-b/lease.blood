@@ -9,9 +9,10 @@
 ///
 /// Releases `User32BStateLease` across `DrawMenuBarTemp` (`WM_MEASUREITEM` /
 /// `WM_DRAWITEM`) so re-entrant `GetMenuItemCount` and nested `DrawMenuBarTemp`
-/// calls never fail with `BUSY`. `MessageBox*` (`164..=169`) remain on the
-/// locked path (returning `ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION`) until
-/// `ext_boot.blood` `SetTimer` fires `WM_TIMER` and `WH_CBT` hooks dispatch.
+/// calls never fail with `BUSY`. Also dispatches `CallMsgFilter{,A,W}` (`6..=8`),
+/// `MessageBox*` (`164..=169`), and `THUNK_MSGBOX_*` (`4..=7`) via
+/// `msgbox_lease.blood` so modal dialogs release `SLOT_USER32_B` across
+/// `DialogBoxIndirectParamW` and guest callbacks.
 namespace win32_user32_b
 
 /// Ownership-transfer lease over `User32BState` (matches `gen_win32_shards.py`
@@ -449,11 +450,32 @@ pub fn try_dispatch_unlocked(
     User32BStateLease,
 } {
     if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 6u64 || id == 7u64 || id == 8u64 {
+            return call_msg_filter_unlocked(a.rcx, a.i32(1u64))
+        }
         if id == 9u64 {
             return call_next_hook_ex_unlocked(a.i32(1u64), a.r8, a.r9.cast_signed())
         }
         if id == 60u64 {
             return draw_menu_bar_temp_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
+        }
+        if id == 164u64 {
+            return msgbox_show_u(move msgbox_read_ex_u(a.rcx, 0u64, a.rdx, a.r8, a.u32(3u64), a.u16(4u64), 0u64, 0u64, true, true))
+        }
+        if id == 165u64 {
+            return msgbox_show_u(move msgbox_read_ex_u(a.rcx, 0u64, a.rdx, a.r8, a.u32(3u64), a.u16(4u64), 0u64, 0u64, false, true))
+        }
+        if id == 166u64 {
+            return msgbox_show_u(move msgbox_read_indirect_u(a.rcx, true))
+        }
+        if id == 167u64 {
+            return msgbox_show_u(move msgbox_read_indirect_u(a.rcx, false))
+        }
+        if id == 168u64 {
+            return msgbox_show_timeout_u(move msgbox_read_ex_u(a.rcx, 0u64, a.rdx, a.r8, a.u32(3u64), a.u16(4u64), 0u64, 0u64, true, false), a.u32(5u64))
+        }
+        if id == 169u64 {
+            return msgbox_show_timeout_u(move msgbox_read_ex_u(a.rcx, 0u64, a.rdx, a.r8, a.u32(3u64), a.u16(4u64), 0u64, 0u64, false, false), a.u32(5u64))
         }
         if id == 241u64 {
             if a.i32(4u64) != 0i32 { return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER))) }
@@ -461,6 +483,20 @@ pub fn try_dispatch_unlocked(
         }
         if id == 242u64 {
             return track_popup_menu_ex_unlocked(a.rcx, a.u32(1u64), a.i32(2u64), a.i32(3u64), a.arg(4u64), a.arg(5u64))
+        }
+    }
+    if thunk_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(slot) {
+        if slot == THUNK_MSGBOX_TIMEOUT_PROC {
+            return .Handled(thunk_msgbox_timeout_proc(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed()).cast_unsigned())
+        }
+        if slot == THUNK_MSGBOX_HELP_PROC {
+            return thunk_msgbox_help_proc_unlocked(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed())
+        }
+        if slot == THUNK_MSGBOX_HELP_BTN_PROC {
+            return .Handled(thunk_msgbox_help_btn_proc(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed()).cast_unsigned())
+        }
+        if slot == THUNK_MSGBOX_HELP_STATIC_PROC {
+            return .Handled(thunk_msgbox_help_static_proc(a.rcx, a.u32(1u64), a.r8, a.r9.cast_signed()).cast_unsigned())
         }
     }
     .Fallback

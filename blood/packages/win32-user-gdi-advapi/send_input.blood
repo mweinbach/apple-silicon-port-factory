@@ -215,9 +215,24 @@ priv fn dispatch_keybd_input(
         return
     }
     let vk_byte = (vk & 0xFFu16).to_u8()
+    let is_alt = vk_byte == 0x12u8 || vk_byte == 0xA4u8 || vk_byte == 0xA5u8
+    let alt_down = (state.ext.key_state[0x12] & 0x80u8) != 0u8
+        || (state.ext.key_state[0xA4] & 0x80u8) != 0u8
+        || (state.ext.key_state[0xA5] & 0x80u8) != 0u8
+    let ctrl_down = (state.ext.key_state[0x11] & 0x80u8) != 0u8
+        || (state.ext.key_state[0xA2] & 0x80u8) != 0u8
+        || (state.ext.key_state[0xA3] & 0x80u8) != 0u8
+    let sys = vk_byte == 0x79u8 || ((is_alt || alt_down) && !ctrl_down)
     record_key_event(mut state, vk_byte, !up)
-    let msg = if up { WM_KEYUP } else { WM_KEYDOWN }
-    let _ = post_message_with_time_for_tid(mut state.user32, tid, hwnd, msg, vk.to_u64(), lp, ts, cx, cy)
+    let lp_ctx = if alt_down && !is_alt { lp | (1u64 << 29u32) } else { lp }
+    let msg = if sys {
+        if up { WM_SYSKEYUP } else { WM_SYSKEYDOWN }
+    } else if up {
+        WM_KEYUP
+    } else {
+        WM_KEYDOWN
+    }
+    let _ = post_message_with_time_for_tid(mut state.user32, tid, hwnd, msg, vk.to_u64(), lp_ctx, ts, cx, cy)
 }
 
 /// Win32 `SendInput(cInputs, pInputs, cbSize)` for Win64 `INPUT` (40 bytes).

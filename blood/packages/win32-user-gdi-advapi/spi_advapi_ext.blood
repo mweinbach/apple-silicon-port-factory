@@ -66,13 +66,17 @@ pub fn SpiSettings.default_settings() -> SpiSettings {
 }
 
 priv fn spi_get_touchpad(spi: SpiSettings, ui_param: u32, pv_param: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if pv_param == 0u64 || (ui_param != TOUCHPAD_PARAMS_V0_SIZE && ui_param != TOUCHPAD_PARAMS_V1_SIZE) {
+    if ui_param < 4u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
     let sz = ui_param.to_u64()
-    if !win32_rt_base.direct_probe_span(pv_param, sz, true) {
+    if pv_param == 0u64 || (pv_param & 3u64) != 0u64 || !win32_rt_base.direct_probe_span(pv_param, sz, true) {
         set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if ui_param != TOUCHPAD_PARAMS_V0_SIZE && ui_param != TOUCHPAD_PARAMS_V1_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
     let ver = guest_read_u32(pv_param) ?? 0xFFFF_FFFFu32
@@ -94,13 +98,17 @@ priv fn spi_get_touchpad(spi: SpiSettings, ui_param: u32, pv_param: u64) -> i32 
 }
 
 priv fn spi_set_touchpad(mut spi: SpiSettings, ui_param: u32, pv_param: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if pv_param == 0u64 || (ui_param != TOUCHPAD_PARAMS_V0_SIZE && ui_param != TOUCHPAD_PARAMS_V1_SIZE) {
+    if ui_param < 4u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
     let sz = ui_param.to_u64()
-    if !win32_rt_base.direct_probe_span(pv_param, sz, false) {
+    if pv_param == 0u64 || (pv_param & 3u64) != 0u64 || !win32_rt_base.direct_probe_span(pv_param, sz, false) {
         set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    if ui_param != TOUCHPAD_PARAMS_V0_SIZE && ui_param != TOUCHPAD_PARAMS_V1_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
     let ver = guest_read_u32(pv_param) ?? 0xFFFF_FFFFu32

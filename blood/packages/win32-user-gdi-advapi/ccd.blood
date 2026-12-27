@@ -45,13 +45,21 @@ pub const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: u32 = 1
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: u32 = 2
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE: u32 = 3
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME: u32 = 4
+pub const DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE: u32 = 5
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE: u32 = 6
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION: u32 = 7
+pub const DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION: u32 = 8
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO: u32 = 9
+pub const DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE: u32 = 10
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL: u32 = 11
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION: u32 = 12
+pub const DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION: u32 = 13
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: u32 = 15
+pub const DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE: u32 = 16
+pub const DISPLAYCONFIG_DEVICE_INFO_SET_WCG_STATE: u32 = 18
+pub const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: u32 = 0xFFFF_FFFC
 pub const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: u32 = 0xFFFF_FFFD
+priv const DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION_SIZE: u64 = 312
 
 priv const DISPLAYCONFIG_SOURCE_IN_USE: u32 = 1
 priv const DISPLAYCONFIG_TARGET_IN_USE: u32 = 1
@@ -428,7 +436,8 @@ pub fn display_config_get_device_info(
             ERROR_SUCCESS
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION => {
-            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
+            let dis = state.ext.ccd_disable_virt_res.lookup(id) == .Some(true)
+            let _ = guest_write_u32(pkt_va + 20u64, if dis { 1u32 } else { 0u32 })
             ERROR_SUCCESS
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO => {
@@ -453,17 +462,19 @@ pub fn display_config_get_device_info(
             ERROR_SUCCESS
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE => {
-            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
-            let _ = guest_write_u32(pkt_va + 24u64, 0u32)
-            let _ = guest_write_u32(pkt_va + 28u64, 0u32)
+            let cur = state.ext.ccd_dpi_rel.lookup(id) ?? 0i32
+            let _ = guest_write_u32(pkt_va + 20u64, (-2i32).cast_unsigned())
+            let _ = guest_write_u32(pkt_va + 24u64, cur.cast_unsigned())
+            let _ = guest_write_u32(pkt_va + 28u64, 4u32)
             ERROR_SUCCESS
         }
         _ => ERROR_INVALID_PARAMETER
     }
 }
 
-/// Win32 `DisplayConfigSetDeviceInfo(setPacket)` — validates the packet header
-/// and returns honest `ERROR_NOT_SUPPORTED` (`50`).
+/// Stateless header-only shim retained for off-limits callers (e.g.
+/// `wave_host_t3_gfx.blood`); `user32.dll!DisplayConfigSetDeviceInfo` calls
+/// `display_config_set_device_info_with_state`.
 pub fn display_config_set_device_info(pkt_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
     if !checked_va_span(pkt_va, DISPLAYCONFIG_DEVICE_INFO_HEADER_SIZE) {
         return ERROR_INVALID_PARAMETER
@@ -473,4 +484,74 @@ pub fn display_config_set_device_info(pkt_va: u64) -> u32 needs { port_guest_mem
         return ERROR_INVALID_PARAMETER
     }
     ERROR_NOT_SUPPORTED_U32
+}
+
+/// Win32 `DisplayConfigSetDeviceInfo(setPacket)` — matches `win32-rt`
+/// `monitor.rs::display_config_set_device_info`: persists target boot
+/// persistence, virtual-resolution disable, and source DPI scale steps while
+/// returning honest `ERROR_NOT_SUPPORTED` (`50`) for HDR/WCG/color/spec toggles.
+pub fn display_config_set_device_info_with_state(
+    mut state: UserGdiAdvapiState,
+    pkt_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if !checked_va_span(pkt_va, 8u64) {
+        return ERROR_INVALID_PARAMETER
+    }
+    let .Some(req_type) = guest_read_u32(pkt_va + 0u64) else { return ERROR_INVALID_PARAMETER }
+    let .Some(req_size) = guest_read_u32(pkt_va + 4u64) else { return ERROR_INVALID_PARAMETER }
+    if req_size.to_u64() < DISPLAYCONFIG_DEVICE_INFO_HEADER_SIZE {
+        return ERROR_INVALID_PARAMETER
+    }
+    let required: u64 = match req_type {
+        DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION
+        | DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_WCG_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE => 24u64
+        DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION => DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION_SIZE
+        _ => return ERROR_INVALID_PARAMETER
+    }
+    if req_size.to_u64() < required {
+        return ERROR_INVALID_PARAMETER
+    }
+    if !checked_va_span(pkt_va, required) {
+        return ERROR_NOACCESS
+    }
+    let .Some(luid) = guest_read_u64(pkt_va + 8u64) else { return ERROR_NOACCESS }
+    if luid != 0u64 && luid != state.ccd_adapter_luid() {
+        return ERROR_GEN_FAILURE_U32
+    }
+    let .Some(id) = guest_read_u32(pkt_va + 16u64) else { return ERROR_NOACCESS }
+    let mons = get_monitors(state)
+    if id.to_u64() >= mons.len() {
+        return ERROR_GEN_FAILURE_U32
+    }
+    let .Some(val) = guest_read_u32(pkt_va + 20u64) else { return ERROR_NOACCESS }
+    match req_type {
+        DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE => {
+            if (val & 0xFFFF_FFFEu32) != 0u32 { return ERROR_INVALID_PARAMETER }
+            state.ext.ccd_boot_persist.insert(id, (val & 1u32) != 0u32)
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION => {
+            if (val & 0xFFFF_FFFEu32) != 0u32 { return ERROR_INVALID_PARAMETER }
+            state.ext.ccd_disable_virt_res.insert(id, (val & 1u32) != 0u32)
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE => {
+            let step = val.cast_signed()
+            if step < -2i32 || step > 4i32 { return ERROR_INVALID_PARAMETER }
+            state.ext.ccd_dpi_rel.insert(id, step)
+            ERROR_SUCCESS
+        }
+        DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_WCG_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION => {
+            if (val & 0xFFFF_FFFEu32) != 0u32 { return ERROR_INVALID_PARAMETER }
+            ERROR_NOT_SUPPORTED_U32
+        }
+        _ => ERROR_INVALID_PARAMETER
+    }
 }

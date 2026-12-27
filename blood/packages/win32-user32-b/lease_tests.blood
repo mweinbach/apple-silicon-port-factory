@@ -38,10 +38,15 @@ test "user32_b_lease_fallback_unavailable_and_handled" {
         let tpm_va = DISPATCH_BASE + (241u64 * DISPATCH_STRIDE)
         let tpm_ex_va = DISPATCH_BASE + (242u64 * DISPATCH_STRIDE)
         let tpm_args = Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)
+        let help_proc_va = thunk_va(THUNK_MSGBOX_HELP_PROC)
+        let help_mb_va = DISPATCH_BASE + (165u64 * DISPATCH_STRIDE)
+        let help_args = Win64Args.from_host_call(0u64, 0u64, 0u64, 0x4000u64, 0u64)
         provide { TestUser32BLease(box.share()) } {
             assert try_dispatch_unlocked(other_va, z) is .Fallback
             assert try_dispatch_unlocked(cnh_va, z) is .StateUnavailable
-            assert try_dispatch_unlocked(msgbox_va, z) is .Fallback
+            assert !(try_dispatch_unlocked(msgbox_va, z) is .Fallback)
+            assert try_dispatch_unlocked(help_mb_va, help_args) is .StateUnavailable
+            assert try_dispatch_unlocked(help_proc_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(draw_bar_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(draw_bar_va, draw_args) is .StateUnavailable
             assert !(try_dispatch_unlocked(tpm_va, z) is .Fallback)

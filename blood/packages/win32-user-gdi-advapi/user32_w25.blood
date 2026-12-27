@@ -572,3 +572,138 @@ priv fn u32_w25_set_dlg_item_text_w(
     state.ext.title_ov.insert(ctrl, s)
     1u64
 }
+
+@derive(Copy)
+priv struct UgaTimer {
+    tid: u64
+    hwnd: u64
+    id: u64
+    interval_ms: u32
+    next_due_ms: u32
+    proc_va: u64
+}
+
+@overflow(wrap)
+priv fn uga_timer_add_ms(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn uga_timer_is_due(now_ms: u32, due_ms: u32) -> bool {
+    (now_ms - due_ms).cast_signed() >= 0i32
+}
+
+priv fn uga_timer_set(
+    mut state: User32State,
+    tid: u64,
+    hwnd: u64,
+    id: u64,
+    elapse_ms: u32,
+    proc_va: u64,
+    now_ms: u32,
+) {
+    let eff_tid = if tid == 0u64 { 1u64 } else { tid }
+    let clamped = if elapse_ms < 10u32 {
+        10u32
+    } else if elapse_ms > 0x7FFF_FFFFu32 {
+        0x7FFF_FFFFu32
+    } else {
+        elapse_ms
+    }
+    let due = uga_timer_add_ms(now_ms, clamped)
+    for i in 0u64..state.timers.len() {
+        let cur = state.timers[i]
+        if cur.hwnd == hwnd && cur.id == id && (hwnd != 0u64 || cur.tid == eff_tid) {
+            state.timers[i] = UgaTimer { tid: eff_tid, hwnd, id, interval_ms: clamped, next_due_ms: due, proc_va }
+            return
+        }
+    }
+    state.timers.push(UgaTimer { tid: eff_tid, hwnd, id, interval_ms: clamped, next_due_ms: due, proc_va })
+}
+
+priv fn uga_timer_kill(mut state: User32State, hwnd: u64, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < state.timers.len() {
+        let cur = state.timers[i]
+        if cur.hwnd == hwnd && cur.id == id {
+            let _ = state.timers.try_remove(i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn uga_timer_purge_hwnd(mut state: User32State, hwnd: u64) {
+    if hwnd == 0u64 || state.timers.is_empty() { return }
+    let i: u64 = 0u64
+    while i < state.timers.len() {
+        if state.timers[i].hwnd == hwnd {
+            let _ = state.timers.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn uga_timer_peek_into(
+    mut state: User32State,
+    eff_tid: u64,
+    out_msg_va: u64,
+    hwnd: u64,
+    msg_filter_min: u32,
+    msg_filter_max: u32,
+    remove_msg: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if state.timers.is_empty() { return WIN32_FALSE }
+    let now_ms = monotonic_time_ms()
+    let found: Option<u64> = .None
+    let matched = Msg {}
+    for i in 0u64..state.timers.len() {
+        let t = state.timers[i]
+        if t.tid != eff_tid || !uga_timer_is_due(now_ms, t.next_due_ms) { continue }
+        let cand = Msg {
+            hwnd: t.hwnd
+            message: 0x0113u32
+            wparam: t.id
+            lparam: t.proc_va
+            time: now_ms
+            pt_x: 0i32
+            pt_y: 0i32
+        }
+        if msg_matches_filter(cand, hwnd, msg_filter_min, msg_filter_max) {
+            found = .Some(i)
+            matched = cand
+            break
+        }
+    }
+    let .Some(idx) = found else { return WIN32_FALSE }
+    let encoded: [u8; 48] = [0u8; 48]
+    if (try matched.write_le(mut encoded, 0)) is .Err(_) || !guest_write_exact(out_msg_va, encoded) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if (remove_msg & PM_REMOVE) != 0u32 {
+        let t = state.timers[idx]
+        state.timers[idx] = UgaTimer {
+            tid: t.tid
+            hwnd: t.hwnd
+            id: t.id
+            interval_ms: t.interval_ms
+            next_due_ms: uga_timer_add_ms(now_ms, t.interval_ms)
+            proc_va: t.proc_va
+        }
+    }
+    WIN32_TRUE
+}
+
+/// Return the parent `HWND` when `hwnd` is a live `WS_CHILD` window, else `0`.
+pub fn t4_child_parent_hwnd(state: UserGdiAdvapiState, hwnd: u64) -> u64 {
+    if (effective_window_style(state, hwnd) & WS_CHILD_U32) == 0u32 { return 0u64 }
+    let .Some(w) = state.user32.get_window(hwnd) else { return 0u64 }
+    if w.is_message_only || w.parent == 0u64 || w.parent == HWND_DESKTOP_PSEUDO || w.parent == hwnd {
+        0u64
+    } else {
+        w.parent
+    }
+}

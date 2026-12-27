@@ -284,3 +284,101 @@ pub fn u32_get_alt_tab_info_a(s: User32CState, hwnd: u64, index: i32, out: u64, 
 pub fn u32_get_alt_tab_info_w(s: User32CState, hwnd: u64, index: i32, out: u64, text: u64, capacity: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
     alt_tab_info_impl(s, hwnd, index, out, text, capacity, false)
 }
+
+/// Unlocked `User32CStateLease` variant of `switcher_advance` so `#32771`
+/// creation/show callbacks never contend on `SLOT_USER32_C`.
+pub fn switcher_advance_u(
+    origin: u64,
+    reverse: bool,
+) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let tid = current_tid()
+    let existing: Option<u64> = .None
+    if User32CStateLease.take() is .Some(s) {
+        for i in 0u64..s.switchers.len() {
+            if s.switchers[i].tid == tid {
+                let cur = s.switchers[i].clone()
+                let next_sel = switcher_step(cur.entries.view_of(), cur.selected, reverse)
+                s.switchers[i] = Switcher { hwnd: cur.hwnd, tid: cur.tid, entries: move cur.entries, selected: next_sel, columns: cur.columns }
+                existing = .Some(cur.hwnd)
+                break
+            }
+        }
+        User32CStateLease.put(move s)
+    }
+    if existing is .Some(hw) {
+        User32CHost.invalidate_rect(hw, false, Rect {}, false)
+        User32CHost.update_window(hw)
+        return
+    }
+    let entries = switcher_candidates()
+    if entries.len() < 2u64 { return }
+    let selected = vec_u64_index_of(entries.view_of(), origin) ?? 0u64
+    let screen_w = max_i32(User32CHost.get_system_metrics(0i32), 160i32)
+    let screen_h = max_i32(User32CHost.get_system_metrics(1i32), 160i32)
+    let max_cols = clamp_i32((screen_w - (2i32 * SW_EDGE)) / SW_SLOT, 2i32, 12i32).cast_unsigned().to_u64()
+    let columns = min_u64(entries.len(), max_cols)
+    let next_sel = switcher_step(entries.view_of(), selected, reverse)
+    let probe = Switcher { hwnd: 0u64, tid, entries: entries.clone(), selected: next_sel, columns }
+    let w = switcher_width(probe)
+    let h = switcher_height(probe)
+    let hwnd = User32CHost.create_window_ex_w(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+        SWITCHER_CLASS_ATOM.to_u64(),
+        0u64,
+        WS_POPUP,
+        (screen_w - w) / 2i32,
+        (screen_h - h) / 2i32,
+        w,
+        h,
+        0u64, 0u64, 0u64, 0u64,
+    )
+    if hwnd == 0u64 { return }
+    let inserted = false
+    if User32CStateLease.take() is .Some(s2) {
+        let dup = for item in s2.switchers.view_of() {
+            if item.tid == tid { break true }
+        } else { false }
+        if !dup {
+            s2.switchers.push(Switcher { hwnd, tid, entries: move entries, selected: next_sel, columns })
+            inserted = true
+        }
+        User32CStateLease.put(move s2)
+    }
+    if !inserted {
+        let _ = User32CHost.destroy_window(hwnd)
+        return
+    }
+    let _ = User32CHost.show_window(hwnd, SW_SHOWNOACTIVATE)
+    User32CHost.update_window(hwnd)
+}
+
+/// Unlocked `User32CStateLease` variant of `switcher_finish`.
+pub fn switcher_finish_u(
+    commit: bool,
+) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let tid = current_tid()
+    let found: Option<Switcher> = .None
+    if User32CStateLease.take() is .Some(s) {
+        let kept: Vec<Switcher> = []
+        for item in s.switchers.view_of() {
+            if found.is_none() && item.tid == tid {
+                found = .Some(item.clone())
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        s.switchers = move kept
+        User32CStateLease.put(move s)
+    }
+    let .Some(list) = found else { return }
+    let _ = User32CHost.destroy_window(list.hwnd)
+    if list.selected < list.entries.len() {
+        let target = list.entries[list.selected]
+        if commit && User32CHost.window_exists(target) {
+            if User32CHost.is_iconic(target) {
+                let _ = User32CHost.show_window(target, SW_RESTORE)
+            }
+            let _ = User32CHost.set_foreground_window(target)
+        }
+    }
+}

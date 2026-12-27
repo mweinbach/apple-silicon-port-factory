@@ -664,11 +664,17 @@ priv fn create_dialog_indirect_unlocked(
     let unicode_val = false
     if User32EHost.window_snap(hdlg) is .Some(w) {
         let is_dlg_cls = w.class_atom == ATOM_DIALOG || is_default_dlg_cls || w.class_name == "#32770"
-        if is_dlg_cls && w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+        let def_w_va = DISPATCH_BASE + (15u64 * DISPATCH_STRIDE)
+        if is_dlg_cls && (w.wndproc == WNDPROC_HANDLE_DEF_DLG_W || w.wndproc == def_w_va) {
             has_unicode_override = true
             unicode_val = !ansi
             if ansi {
-                let _ = User32EHost.set_dialog_default_proc_ansi(hdlg)
+                if w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+                    let _ = User32EHost.set_dialog_default_proc_ansi(hdlg)
+                } else {
+                    let def_a_va = DISPATCH_BASE + (14u64 * DISPATCH_STRIDE)
+                    let _ = User32EHost.call_sys(.SetWindowLongPtrW, hdlg, ret_i32(GWLP_WNDPROC), def_a_va, 0u64)
+                }
             }
         } else if is_dlg_cls && w.wndproc == 0u64 {
             let def_slot: u64 = if ansi { 14u64 } else { 15u64 }

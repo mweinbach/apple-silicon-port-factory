@@ -133,7 +133,7 @@ priv fn lock_cover(
     if state.lock_dcs.lookup(hwnd) is .Some(prev) {
         if prev == dc { return true }
     }
-    if gdi2(.SetDrawingLocked, dc, 1u64) == 0u64 {
+    if gdi3(.SetDrawingLocked, dc, 1u64, hwnd) == 0u64 {
         return false
     }
     state.lock_dcs.insert(hwnd, dc)
@@ -145,8 +145,9 @@ priv fn lock_release(mut state: User32EState) -> u64 needs { User32EHost } {
     for i in 0u64..keys.len() {
         let hwnd = keys[i]
         if state.lock_dcs.remove(hwnd) is .Some(dc) {
-            if gdi1(.DcWindowHandle, dc) == hwnd {
-                let _ = gdi2(.SetDrawingLocked, dc, 0u64)
+            let dw = gdi1(.DcWindowHandle, dc)
+            if dw == hwnd || dw == 0u64 {
+                let _ = gdi3(.SetDrawingLocked, dc, 0u64, hwnd)
             }
         }
     }

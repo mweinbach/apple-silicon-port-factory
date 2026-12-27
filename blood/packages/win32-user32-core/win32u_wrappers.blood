@@ -39,6 +39,9 @@ pub fn u32_ord_2549_set_precision_touchpad_config(cfg_va: u64) -> i32 needs { Us
 }
 
 priv fn ntstatus_to_ccd_dos_error(status: u32) -> u32 needs { User32CoreHost } {
+    if status == 0x8000_0002u32 { // STATUS_DATATYPE_MISALIGNMENT
+        return 998u32 // ERROR_NOACCESS
+    }
     if status == STATUS_GRAPHICS_STALE_VIDPN_TOPOLOGY {
         User32CoreHost.set_last_ntstatus(status)
         return ERROR_GRAPHICS_STALE_VIDPN_TOPOLOGY
@@ -58,7 +61,7 @@ pub fn u32_ord_2619_query_display_config2(flags: u32, num_paths_va: u64, paths_v
 
 pub fn u32_ord_2620_functionalize_display_config(flags: u32, num_paths_va: u64, paths_va: u64, token_va: u64, broker: u64, topo_va: u64) -> u32 needs { User32CoreHost } {
     let st = User32CoreHost.nt_user_functionalize_display_config(flags, num_paths_va, paths_va, token_va, broker, topo_va)
-    User32CoreHost.rtl_ntstatus_to_dos_error(st)
+    ntstatus_to_ccd_dos_error(st)
 }
 
 pub fn u32_ord_2636_get_current_dpi_info_for_window(mut state: User32CoreState, hwnd: u64, dpi_info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
@@ -85,7 +88,8 @@ priv fn com_vtable_method(obj: u64, slot: u64) -> Result<u64, u32> needs { port_
     let .Some(entry) = checked_add64(vt, off) else { return .Err(E_POINTER) }
     if !guest_valid(entry, 8u64, false) { return .Err(E_POINTER) }
     let .Some(fn_va) = rd_u64(entry) else { return .Err(E_POINTER) }
-    if !User32CoreHost.is_valid_callback(fn_va) { return .Err(E_FAIL) }
+    if fn_va == 0u64 { return .Err(E_NOTIMPL) }
+    if !User32CoreHost.is_valid_callback(fn_va) { return .Err(E_POINTER) }
     .Ok(fn_va)
 }
 

@@ -301,6 +301,8 @@ pub struct Gdi32AState {
     pub system_objects: Set<u64>
     pub system_palette_use: u32
     pub palette_hook_active: Map<u64, u8>
+    pub locked_windows: Set<u64>
+    pub dc_window_overrides: Map<u64, u64>
     pub display_gamma: Map<u32, Vec<u16>>
     pub bitmap_color_spaces: Map<u64, u64>
     pub ext_bitmap_dims: Map<u64, GdiSize> = Map.new()
@@ -371,6 +373,8 @@ pub fn Gdi32AState.with_dispatch_band(
         system_objects: Set.new()
         system_palette_use: SYSPAL_STATIC
         palette_hook_active: Map.new()
+        locked_windows: Set.new()
+        dc_window_overrides: Map.new()
         display_gamma: Map.new()
         bitmap_color_spaces: Map.new()
         eudc_enabled: false
@@ -423,6 +427,8 @@ pub fn Gdi32AState.destroy(mut state: Gdi32AState) needs { port_guest_mem.GuestM
     state.batch_owner = 0u64
     state.system_objects.clear()
     state.palette_hook_active.clear()
+    state.locked_windows.clear()
+    state.dc_window_overrides.clear()
     state.display_gamma.clear()
     state.bitmap_color_spaces.clear()
     state.client_slots.handles.clear()
@@ -708,11 +714,18 @@ pub fn ensure_dc(mut state: Gdi32AState, hdc: u64) -> bool needs { port_guest_me
     if ext_ty != OBJ_DC && ext_ty != OBJ_MEMDC && ext_ty != OBJ_METADC && ext_ty != OBJ_ENHMETADC {
         return false
     }
-    let hwnd = Gdi32AHost.external_dc_hwnd(hdc)
+    let hwnd_ext = Gdi32AHost.external_dc_hwnd(hdc)
+    let hwnd = if hwnd_ext != 0u64 { hwnd_ext } else { state.dc_window_overrides.lookup(hdc) ?? 0u64 }
     let dc = new_dc_data(hwnd)
     dc.external_dc = true
     dc.external_is_mem = ext_ty == OBJ_MEMDC
     dc.is_outer = Gdi32AHost.external_dc_is_outer(hdc)
+    if !state.locked_windows.is_empty() {
+        let w = if hwnd != 0u64 { hwnd } else { Gdi32AHost.window_from_dc(hdc) }
+        if w != 0u64 && state.locked_windows.contains(w) {
+            dc.state.drawing_locked = true
+        }
+    }
     if ext_ty == OBJ_DC && hwnd == 0u64 {
         dc.display_source = Gdi32AHost.display_source_by_name(.None)
     }

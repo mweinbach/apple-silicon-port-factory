@@ -531,6 +531,24 @@ pub fn aliases_forget(mut state: User32EState, hwnd: u64) {
     }
 }
 
+/// Resolve an opposite-encoding `DWLP_DLGPROC` alias token without invoking the
+/// target callback so shard bridges can drop `User32EStateLease` before calling
+/// guest code. Returns `.None` when `proc_tok` is not an alias token,
+/// `.Some((false, 0, false))` when stale/mismatched (setting `LastError`), or
+/// `.Some((true, proc_va, target_ansi))` on success.
+pub fn resolve_proc_alias(
+    state: User32EState,
+    hwnd: u64,
+    proc_tok: u64,
+) -> Option<(bool, u64, bool)> needs { port_guest_mem.GuestMemSys, User32EHost } {
+    if !is_proc_alias(proc_tok) { return .None }
+    let .Some(target) = unwrap_proc_alias(state, hwnd, proc_tok) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Some((false, 0u64, false))
+    }
+    .Some((true, target.proc_va, target.ansi))
+}
+
 pub fn call_proc_alias(
     state: User32EState,
     proc_tok: u64,
@@ -560,7 +578,7 @@ pub fn proc_slot(
     ansi: bool,
 ) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32EHost } {
     let win = User32EHost.window_snap(hwnd)?
-    if win.class_atom != ATOM_DIALOG { return .None }
+    if win.class_atom != ATOM_DIALOG && win.class_name != "#32770" { return .None }
     let old = User32EHost.read_window_extra_u64(hwnd, DWLP_DLGPROC.to_u64())?
     let cur_proc_ansi = false
     {

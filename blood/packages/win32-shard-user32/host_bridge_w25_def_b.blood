@@ -238,12 +238,33 @@ priv fn wb3f_floating_combo_list(
     wb_nz(wb3f_comp_ok(0x92u64, 0u16, [hwnd]))
 }
 
-priv fn wb3f_paint_wallpaper(hdc: u64, client: win32_user32_e.Rect) -> i32 needs {
+priv fn wb3f_has_wallpaper(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if wb3f_slot_is_owned_here(sh, SLOT_USER32_B) { return false }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, 0u64) {
+            .Claimed { lease, value } => {
+                let has = !value.is_empty()
+                    && (value[0u64].wallpaper_bitmap != 0u64 || !value[0u64].wallpaper_path.is_empty())
+                tbl.release<Vec<win32_user32_b.User32BState>>(SLOT_USER32_B, move lease, move value)
+                has
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn wb3f_paint_wallpaper(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    client: win32_user32_e.Rect,
+) -> i32 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     if hdc == 0u64 { return 0i32 }
-    if client.right <= client.left || client.bottom <= client.top {
+    if client.right <= client.left || client.bottom <= client.top || !wb3f_has_wallpaper(sh) {
         return if wb3f_is_dc_handle(hdc) { 1i32 } else { 0i32 }
     }
     let ok = wb_nz(wb3f_comp_ok(

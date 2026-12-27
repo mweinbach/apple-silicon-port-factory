@@ -430,6 +430,11 @@ priv fn uga_w25_send_message(
             }
         }
     }
+    if (msg == 0x000Cu32 || msg == 0x000Du32) && vp != 0u64 {
+        if w25b_send_text_thunk(h, vp, hwnd, msg, wp, lp, wide) is .Some(rv) {
+            return rv
+        }
+    }
     let res = if vp != 0u64 {
         win32_user_gdi_advapi.GuestWndProc.call(vp, hwnd, msg, wp, eff_lp)
     } else {
@@ -533,6 +538,9 @@ priv fn uga_w25_def_wndproc(
             }
         }
     }
+    if w25b_def_wndproc_extra(h, hwnd, msg, wp, lp) is .Some(rv) {
+        return rv
+    }
     if wide {
         win32_user_gdi_advapi.def_window_proc_w(hwnd, msg, wp, lp)
     } else {
@@ -562,8 +570,6 @@ priv fn w25_drain_dde_for_current_thread(
     h: RunnerHandle,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
     let tid = (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
-    let saved_valid = false
-    let saved: u32 = 0u32
     for _ in 0u32..64u32 {
         let (dispatches, notifies, work): (Vec<u32>, Vec<(u32, u32, u64, u64)>, Vec<u64>) = w25_with_t4s({ mut st =>
             if st.glass_active {
@@ -576,23 +582,22 @@ priv fn w25_drain_dde_for_current_thread(
             (move d, move n, move w)
         }) ?? ([], [], [])
         if dispatches.is_empty() && notifies.is_empty() && work.is_empty() { break }
-        if !saved_valid {
-            saved = win32_rt_base.tls_get_last_error()
-            saved_valid = true
-        }
-        for i in 0u64..dispatches.len() {
-            let _ = w25_call_u32(9u64, dispatches[i].to_u64(), 0u64, 0u64, 0u64, 0u64)
-        }
-        for i in 0u64..notifies.len() {
-            let it = notifies[i]
-            let _ = w25_call_u32(10u64, it.0.to_u64(), it.1.to_u64(), it.2, it.3, 0u64)
+        if !dispatches.is_empty() || !notifies.is_empty() {
+            let saved = win32_rt_base.tls_get_last_error()
+            for i in 0u64..dispatches.len() {
+                let _ = w25_call_u32(9u64, dispatches[i].to_u64(), 0u64, 0u64, 0u64, 0u64)
+            }
+            for i in 0u64..notifies.len() {
+                let it = notifies[i]
+                let _ = w25_call_u32(10u64, it.0.to_u64(), it.1.to_u64(), it.2, it.3, 0u64)
+            }
+            win32_rt_base.tls_set_last_error(saved)
         }
         for i in 0u64..work.len() {
             let _ = w2d_call_gdi_a(0xFFFF_4000_5502_0010u64, work[i], 0u64, 0u64, 0u64, 0u64)
         }
     }
     let _ = h
-    if saved_valid { win32_rt_base.tls_set_last_error(saved) }
 }
 
 priv fn w2d_ensure_uga_surface(h: RunnerHandle, hdc: u64) needs { RunnerHostServices, RunnerBaseLayers } {
@@ -752,6 +757,7 @@ priv fn uga_gdi_pre_dispatch(
         if w25_has_hook(3i32, tid32) { w2d_shared_set(W25_SHK_PEEK_RM, w2d_thread_key(), a.arg_u32(4).to_u64(), 0u64) }
         return .None
     }
+    if w25b_pre_dispatch(h, id, rcx, rdx, r8, r9, a) is .Some(rv) { return .Some(rv) }
     if id == W25_ID_WINDOW_FROM_POINT { return .Some(w25_window_from_point(h, rcx)) }
     if id == W25_ID_FILL_RECT && rcx != 0u64 && rdx != 0u64 && r8 != 0u64 && !w2d_is_gdi_a_locked() {
         if w25_has_nonzero_viewport_org(h, rcx) || !win32_user_gdi_advapi.is_hdc_handle(rcx) {
@@ -1048,40 +1054,7 @@ priv fn uga_gdi_pre_dispatch(
         return .None
     }
     if id == W25_ID_SET_WINDOW_POS {
-        let flags = a.arg_u32(6)
-        if (flags & 0x0400u32) == 0u32 && rcx != 0u64 {
-            let live = with_uga_slot(h) { mut slot =>
-                !slot.is_empty() && slot[0].user32.is_live_window(rcx)
-            }
-            if live {
-                if acquire_burst_page(h) is .Some(pg) {
-                    defer release_burst_page(h, pg)
-                    let saved = win32_rt_base.tls_get_last_error()
-                    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 0u64, rcx)
-                    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 8u64, rdx)
-                    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 16u64, a.arg_u32(2))
-                    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 20u64, a.arg_u32(3))
-                    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 24u64, a.arg_u32(4))
-                    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 28u64, a.arg_u32(5))
-                    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 32u64, flags)
-                    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 36u64, 0u32)
-                    let rep = port_wave_abi.WaveHostRep.zero()
-                    let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0046u64, 0u64, pg.0], mut rep)
-                    win32_rt_base.tls_set_last_error(saved)
-                }
-            }
-        }
-        if rcx != 0u64 {
-            let sn = with_uga_slot(h) { mut slot => if !slot.is_empty() { win32_user_gdi_advapi.t4_window_show_snap(slot[0], rcx) } else { Option.None } }
-            if sn is .Some((wv, r, _)) {
-                let tk = w2d_thread_key()
-                let lo = r.left.cast_unsigned().to_u64() | (r.top.cast_unsigned().to_u64() << 32u32)
-                let hi = r.right.cast_unsigned().to_u64() | (r.bottom.cast_unsigned().to_u64() << 32u32)
-                w2d_shared_set(W25_SHK_SWP_SNAP, tk, lo, hi)
-                w2d_shared_set(W25_SHK_SWP_META, tk, flags.to_u64(), if wv { 1u64 } else { 0u64 })
-            }
-        }
-        return .None
+        return w25b_set_window_pos_pre(h, rcx, rdx, a)
     }
     if id == W2D_ID_SELECT_OBJECT {
         if rdx == 0u64 && rcx != 0u64 {
@@ -1302,6 +1275,7 @@ priv fn uga_gdi_post_dispatch(
             let rep = port_wave_abi.WaveHostRep.zero()
             if nv != (wv_u != 0u64) {
                 let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0018u64, if nv { 1u64 } else { 0u64 }, 0u64], mut rep)
+                w25b_send_show_poschanged(h, rcx, nv)
             }
             if (cmd == 2u32 || cmd == 6u32 || cmd == 7u32 || cmd == 11u32) && ofg == rcx && nfg != rcx {
                 let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0006u64, 0u64, nfg], mut rep)
@@ -1310,6 +1284,7 @@ priv fn uga_gdi_post_dispatch(
             win32_rt_base.tls_set_last_error(sl)
         }
     }
+    if id == W2D_ID_GET_DC || id == W2D_ID_RELEASE_DC { w25b_track_window_dc(id, rcx, rdx, rax) }
     if id == W2D_ID_CREATE_DIB_SECTION && rax != 0u64 { w25_sync_dib_palette(h, rax) }
     if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 84u32 && (rax & 0xFFFF_FFFFu64) != 0u64 { let _ = w25_call_u32(29u64, 2u64, rcx, rdx, 0u64, 0u64) }
     if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 57u32 && rax != 0u64 { let _ = w25_call_u32(29u64, 4u64, rcx, rdx, 0u64, 0u64) }
@@ -1410,26 +1385,7 @@ priv fn uga_gdi_post_dispatch(
             win32_rt_base.tls_set_last_error(saved)
         }
     } else if id == W25_ID_GET_WINDOW_PLACEMENT && rax != 0u64 && rdx != 0u64 {
-        let info: (bool, bool, T4sRect) = w25_with_t4s({ mut st =>
-            if st.win_extra.get_view(rcx) is .Some(w) {
-                (w.restore_max, w.has_normal, w.normal)
-            } else { (false, false, T4sRect {}) }
-        }) ?? (false, false, T4sRect {})
-        if info.0 {
-            let fl = port_guest_mem.GuestMemSys.rd_u32(rdx + 4u64)
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 4u64, fl | 2u32)
-        }
-        if w25_shared_get(W25_SHK_WIN_NORM_RECT, rcx) is .Some((lo, hi)) {
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 28u64, (lo & 0xFFFF_FFFFu64).to_u32())
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 32u64, ((lo >> 32u32) & 0xFFFF_FFFFu64).to_u32())
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 36u64, (hi & 0xFFFF_FFFFu64).to_u32())
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 40u64, ((hi >> 32u32) & 0xFFFF_FFFFu64).to_u32())
-        } else if info.1 {
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 28u64, info.2.l.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 32u64, info.2.t.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 36u64, info.2.r.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u32(rdx + 40u64, info.2.b.cast_unsigned())
-        }
+        w25b_get_window_placement_post(h, rcx, rdx)
     } else if id == W25_ID_ENABLE_WINDOW && rcx != 0u64 {
         let en = (rdx & 0xFFFF_FFFFu64) != 0u64
         let was_dis = (rax & 0xFFFF_FFFFu64) != 0u64

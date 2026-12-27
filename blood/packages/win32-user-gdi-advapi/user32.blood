@@ -338,6 +338,7 @@ pub struct User32State {
     priv windows: win32_rt_base.HandleTable<WindowRecord>
     priv live_hwnds: Vec<u64>
     priv queues: Map<u64, Vec<Msg>>
+    priv timers: Vec<UgaTimer>
 }
 
 priv fn register_builtin_system_class(
@@ -401,6 +402,7 @@ pub fn User32State.new() -> User32State {
         windows: win32_rt_base.HandleTable.new()
         live_hwnds: Vec.new()
         queues: Map.new()
+        timers: Vec.new()
     }
     register_builtin_system_classes(mut state)
     state
@@ -1083,6 +1085,7 @@ pub fn destroy_window(
             .Ok(o) => move o
             .Err(_) => continue
         }
+        uga_timer_purge_hwnd(mut state, cur)
         if outcome is .Destroyed { value, .. } {
             for child in value.children {
                 stack.push(child)
@@ -1236,7 +1239,7 @@ pub fn peek_message_w_for_tid(
         }
     }
     let .Some(queue) = state.queues.remove(eff_tid) else {
-        return WIN32_FALSE
+        return uga_timer_peek_into(mut state, eff_tid, out_msg_va, hwnd, msg_filter_min, msg_filter_max, remove_msg)
     }
     let found_idx: Option<u64> = .None
     let matched = Msg {}
@@ -1250,7 +1253,7 @@ pub fn peek_message_w_for_tid(
     }
     let .Some(idx) = found_idx else {
         state.queues.insert(eff_tid, move queue)
-        return WIN32_FALSE
+        return uga_timer_peek_into(mut state, eff_tid, out_msg_va, hwnd, msg_filter_min, msg_filter_max, remove_msg)
     }
     let encoded: [u8; 48] = [0u8; 48]
     if (try matched.write_le(mut encoded, 0)) is .Err(_) {
@@ -1323,6 +1326,9 @@ pub fn dispatch_message_w(
             set_last_error(ERROR_INVALID_PARAMETER)
             return 0
         }
+    }
+    if msg.message == 0x0113u32 && msg.lparam != 0u64 {
+        return GuestWndProc.call(msg.lparam, msg.hwnd, 0x0113u32, msg.wparam, msg.time.to_u64())
     }
     if msg.hwnd == 0 {
         return 0
@@ -1443,20 +1449,20 @@ pub fn get_system_metrics(display: DisplayMetrics, index: i32) -> i32 {
     match index {
         SM_CXSCREEN => clamp_u32_to_i32(display.width)
         SM_CYSCREEN => clamp_u32_to_i32(display.height)
-        SM_CXVSCROLL => DEFAULT_SCROLL_PX
-        SM_CXBORDER => DEFAULT_BORDER_PX
-        SM_CYBORDER => DEFAULT_BORDER_PX
-        SM_CYVSCROLL => DEFAULT_SCROLL_PX
-        SM_CXEDGE => DEFAULT_EDGE_PX
-        SM_CYEDGE => DEFAULT_EDGE_PX
-        SM_CXFOCUSBORDER => DEFAULT_FOCUS_BORDER_PX
-        SM_CYFOCUSBORDER => DEFAULT_FOCUS_BORDER_PX
+        SM_CXVSCROLL | SM_CYVSCROLL => DEFAULT_SCROLL_PX
+        4i32 => 23i32 // SM_CYCAPTION
+        SM_CXBORDER | SM_CYBORDER => DEFAULT_BORDER_PX
+        7i32 | 8i32 => 3i32 // SM_CXFIXEDFRAME / SM_CYFIXEDFRAME
+        SM_CXEDGE | SM_CYEDGE => DEFAULT_EDGE_PX
+        SM_CXFOCUSBORDER | SM_CYFOCUSBORDER => DEFAULT_FOCUS_BORDER_PX
         11i32 | 12i32 => 32i32 // SM_CXICON / SM_CYICON
         13i32 | 14i32 => 32i32 // SM_CXCURSOR / SM_CYCURSOR
         15i32 => 20i32 // SM_CYMENU
         19i32 => 1i32 // SM_MOUSEPRESENT
         30i32 => 36i32 // SM_CXSIZE
+        32i32 | 33i32 => 4i32 // SM_CXSIZEFRAME / SM_CYSIZEFRAME
         49i32 | 50i32 => 16i32 // SM_CXSMICON / SM_CYSMICON
+        51i32 => 22i32 // SM_CYSMCAPTION
         54i32 | 55i32 => 19i32 // SM_CXMENUSIZE / SM_CYMENUSIZE
         68i32 | 69i32 => 4i32 // SM_CXDRAG / SM_CYDRAG
         71i32 | 72i32 => 15i32 // SM_CXMENUCHECK / SM_CYMENUCHECK

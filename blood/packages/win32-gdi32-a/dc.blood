@@ -15,6 +15,68 @@ pub fn meta_emit_attr(hdc: u64, tag: u32, words: [u32]) -> bool needs { Gdi32AHo
     Gdi32AHost.meta_record_attr(hdc, tag, words)
 }
 
+pub fn dc_set_drawing_locked(
+    mut state: Gdi32AState,
+    hdc: u64,
+    mode: u32,
+    val: u64,
+    hwnd_hint: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if mode == 2u32 {
+        if hdc != 0u64 && hwnd_hint != 0u64 {
+            state.dc_window_overrides.insert(hdc, hwnd_hint)
+            if state.dcs.remove(hdc) is .Some(dc) {
+                if dc.window == 0u64 { dc.window = hwnd_hint }
+                if state.locked_windows.contains(hwnd_hint) {
+                    dc.state.drawing_locked = true
+                }
+                state.dcs.insert(hdc, move dc)
+            }
+        }
+        return 1i32
+    }
+    if mode == 3u32 {
+        if hdc != 0u64 { let _ = state.dc_window_overrides.remove(hdc) }
+        return 1i32
+    }
+    let locked = val != 0u64
+    if !ensure_dc(mut state, hdc) { return 0i32 }
+    if mode != 0u32 {
+        let .Some(dc) = state.dcs.remove(hdc) else { return 0i32 }
+        dc.state.drawing_lock_bypass = locked
+        state.dcs.insert(hdc, move dc)
+        return 1i32
+    }
+    let target_win = if hwnd_hint != 0u64 {
+        hwnd_hint
+    } else {
+        let h0 = Gdi32AHost.external_dc_hwnd(hdc)
+        if h0 != 0u64 { h0 } else { state.dc_window_overrides.lookup(hdc) ?? Gdi32AHost.window_from_dc(hdc) }
+    }
+    if target_win != 0u64 {
+        if locked {
+            let _ = state.locked_windows.insert(target_win)
+        } else {
+            let _ = state.locked_windows.remove(target_win)
+        }
+    }
+    let keys: Vec<u64> = []
+    for k in state.dcs.keys_view() { keys.push(k) }
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let .Some(dc) = state.dcs.remove(k) else { continue }
+        let matched = k == hdc
+            || (target_win != 0u64 && (dc.window == target_win
+                || state.dc_window_overrides.lookup(k) == .Some(target_win)
+                || Gdi32AHost.window_from_dc(k) == target_win))
+        if matched {
+            dc.state.drawing_locked = locked
+        }
+        state.dcs.insert(k, move dc)
+    }
+    1i32
+}
+
 pub fn dc_is_rtl(dc: DcState) -> bool {
     (dc.layout & 1u32) != 0u32
 }

@@ -321,6 +321,9 @@ pub struct UgaBootExt {
     priv creds: Map<str, StoredCredential>
     priv cred_allocs: Map<u64, u64>
     priv ccd_adapter_luid: u64
+    priv ccd_boot_persist: Map<u32, bool>
+    priv ccd_disable_virt_res: Map<u32, bool>
+    priv ccd_dpi_rel: Map<u32, i32>
     priv dead_key_state: u32
     priv spi: SpiSettings
     priv event_sources: Set<u64>
@@ -371,6 +374,9 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         creds: Map.new()
         cred_allocs: Map.new()
         ccd_adapter_luid: 0u64
+        ccd_boot_persist: Map.new()
+        ccd_disable_virt_res: Map.new()
+        ccd_dpi_rel: Map.new()
         dead_key_state: 0u32
         spi: SpiSettings.default_settings()
         event_sources: Set.new()
@@ -1040,7 +1046,10 @@ priv fn dispatch_boot_export(
         }
         "RegisterHotKey" | "UnregisterHotKey"
         | "UnregisterDeviceNotification" | "EndPaint" => .Some(1u64)
-        "KillTimer" => .Some(if state.ext.timers.remove("${args.rcx}:${args.rdx}") { 1u64 } else { 0u64 })
+        "KillTimer" => {
+            let _ = state.ext.timers.remove("${args.rcx}:${args.rdx}")
+            .Some(if uga_timer_kill(mut state.user32, args.rcx, args.rdx) { 1u64 } else { 0u64 })
+        }
         "MessageBoxW" | "MessageBoxA" => .Some(1u64)
         "GetWindowPlacement" => {
             let va = args.rdx
@@ -1055,8 +1064,17 @@ priv fn dispatch_boot_export(
             .Some(1u64)
         }
         "SetTimer" => {
+            let target_tid = if args.rcx != 0u64 {
+                match state.user32.get_window(args.rcx) {
+                    .Some(w) => w.owner_tid
+                    .None => current_tid()
+                }
+            } else {
+                current_tid()
+            }
             let id = if args.rdx != 0u64 { args.rdx } else { alloc_pseudo(mut state.ext) }
             let _ = state.ext.timers.insert("${args.rcx}:${id}")
+            uga_timer_set(mut state.user32, target_tid, args.rcx, id, low_u32(args.r8), args.r9, monotonic_time_ms())
             .Some(id)
         }
         "RegisterDeviceNotificationW" => .Some(alloc_pseudo(mut state.ext))
@@ -1283,7 +1301,7 @@ priv fn dispatch_boot_export(
             state, low_u32(args.rcx), args.rdx, args.r8, args.r9, args.arg_u64(4), args.arg_u64(5),
         ).to_u64())
         "DisplayConfigGetDeviceInfo" => .Some(display_config_get_device_info(state, args.rcx).to_u64())
-        "DisplayConfigSetDeviceInfo" => .Some(display_config_set_device_info(args.rcx).to_u64())
+        "DisplayConfigSetDeviceInfo" => .Some(display_config_set_device_info_with_state(mut state, args.rcx).to_u64())
         "CredReadW" => .Some(i32_to_rax(cred_read_w(mut state.ext, args.rcx, low_u32(args.rdx), low_u32(args.r8), args.r9)))
         "CredDeleteW" => .Some(i32_to_rax(cred_delete_w(mut state.ext, args.rcx, low_u32(args.rdx), low_u32(args.r8))))
         "CredWriteW" => .Some(i32_to_rax(cred_write_w(mut state.ext, args.rcx, low_u32(args.rdx))))

@@ -661,6 +661,124 @@ priv fn natural_invoke(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u64,
     out
 }
 
+/// Unlocked `DefWindowProc` integration entry point for `WM_GESTURE` and
+/// pointer/0x02CD that drops `User32CoreStateLease` across `load_natural_input_handler`,
+/// guest handler invocation, parent forwarding, and `CloseGestureInfoHandle`.
+pub fn natural_input_dispatch_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    if msg == WM_GESTURE {
+        if User32CoreHost.window_info(hwnd) is .Some(w) {
+            let desk = User32CoreHost.desktop_hwnd()
+            if (w.style & (WS_CHILD | WS_POPUP)) == WS_CHILD && w.parent != 0u64 && w.parent != hwnd && w.parent != desk {
+                if User32CoreHost.window_info(w.parent) is .Some(pw) && pw.tid == current_tid() {
+                    let tid = current_tid()
+                    let depth: u32 = match User32CoreStateLease.take() {
+                        .Some(s) => {
+                            let d = s.natural_depth.lookup(tid) ?? 0u32
+                            if d < NAT_MAX_REENTRY { s.natural_depth.insert(tid, d + 1u32) }
+                            User32CoreStateLease.put(move s)
+                            d
+                        }
+                        .None => return .Some(0u64)
+                    }
+                    if depth >= NAT_MAX_REENTRY { return .Some(0u64) }
+                    let sr = User32CoreHost.send_message_timeout(w.parent, WM_GESTURE, wp, lp, 0u32, INFINITE_MS)
+                    if User32CoreStateLease.take() is .Some(s2) {
+                        if depth == 0u32 { let _ = s2.natural_depth.remove(tid) } else { s2.natural_depth.insert(tid, depth) }
+                        User32CoreStateLease.put(move s2)
+                    }
+                    return .Some(if sr.ok { sr.lresult } else { 0u64 })
+                }
+            }
+        }
+        let res = natural_invoke_unlocked(hwnd, WM_GESTURE, wp, lp)
+        if lp != 0u64 {
+            let saved = get_last_error()
+            if !User32CoreHost.close_gesture_info_handle(lp) { set_last_error(saved) }
+        }
+        return .Some(res)
+    }
+    match msg {
+        0x023Bu32 | 0x023Cu32 | 0x0241u32 | 0x0242u32 | 0x0243u32
+        | 0x0245u32 | 0x0246u32 | 0x0247u32 | 0x024Cu32 => {
+            if low_u16(wp) != 1u16 {
+                let _ = natural_invoke_unlocked(hwnd, msg, wp, lp)
+            }
+            .Some(0u64)
+        }
+        0x024Eu32 | 0x024Fu32 => .Some(0u64)
+        0x02CDu32 => {
+            let _ = natural_invoke_unlocked(hwnd, msg, wp, lp)
+            .Some(0u64)
+        }
+        _ => .None
+    }
+}
+
+priv fn natural_invoke_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let tid = current_tid()
+    let depth: u32 = 0u32
+    let need_load = false
+    let cached: Option<HostNaturalHandler> = .None
+    let .Some(s0) = User32CoreStateLease.take() else { return 0u64 }
+    depth = s0.natural_depth.lookup(tid) ?? 0u32
+    if depth >= NAT_MAX_REENTRY {
+        User32CoreStateLease.put(move s0)
+        return 0u64
+    }
+    s0.natural_depth.insert(tid, depth + 1u32)
+    if s0.natural_state == NAT_LOADED {
+        if s0.natural_handler is .Some(h) { cached = .Some(clone_natural_handler(h)) }
+    } else if s0.natural_state != NAT_LOADING && s0.natural_state != NAT_MISS {
+        s0.natural_state = NAT_LOADING
+        need_load = true
+    }
+    User32CoreStateLease.put(move s0)
+    let handler: Option<HostNaturalHandler> = if need_load {
+        let saved_err = get_last_error()
+        let loaded = User32CoreHost.load_natural_input_handler()
+        set_last_error(saved_err)
+        let ok_h: Option<HostNaturalHandler> = if loaded is .Some(h) {
+            if natural_handler_valid(clone_natural_handler(h)) { .Some(move h) } else { .None }
+        } else { .None }
+        let ret_h: Option<HostNaturalHandler> = if ok_h is .Some(ref_h) { .Some(clone_natural_handler(ref_h)) } else { .None }
+        if User32CoreStateLease.take() is .Some(s1) {
+            if ok_h is .Some(h2) {
+                s1.natural_handler = .Some(move h2)
+                s1.natural_state = NAT_LOADED
+            } else {
+                s1.natural_handler = .None
+                s1.natural_state = NAT_MISS
+            }
+            User32CoreStateLease.put(move s1)
+        }
+        move ret_h
+    } else {
+        move cached
+    }
+    let out: u64 = 0u64
+    if handler is .Some(h) {
+        let pv = h.proc_va
+        if natural_handler_valid(h) {
+            out = User32CoreHost.call_guest8(pv, hwnd, msg.to_u64(), wp, lp, 0u64, 0u64, 0u64, 0u64) ?? 0u64
+        }
+    }
+    if User32CoreStateLease.take() is .Some(s2) {
+        if depth == 0u32 { let _ = s2.natural_depth.remove(tid) } else { s2.natural_depth.insert(tid, depth) }
+        User32CoreStateLease.put(move s2)
+    }
+    out
+}
+
 /// `DefWindowProc` integration entry point for `WM_GESTURE` and pointer/0x02CD.
 pub fn natural_input_dispatch(mut state: User32CoreState, hwnd: u64, msg: u32, wp: u64, lp: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost } {
     if msg == WM_GESTURE {

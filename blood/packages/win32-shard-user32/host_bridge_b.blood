@@ -192,8 +192,15 @@ priv layer WaveUser32BHost(
         if c <= 0i32 { 1i32 } else { c }
     }
     fn monitor_dpi(hmonitor: u64) -> Option<u32> {
-        let sc = wb_scratch_alloc(16u64)?
+        if hmonitor == 0u64 { return .None }
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let sc = wb_scratch_alloc(48u64)?
         defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0, 40u32)
+        if !wb_nz(wb_call2(sh, "user32.dll", "GetMonitorInfoW", hmonitor, sc.0)) {
+            return .None
+        }
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
         port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
         let hr = wb_lo32_i(wb_call4(sh, "shcore.dll", "GetDpiForMonitor", hmonitor, 0u64, sc.0, sc.0 + 4u64)?)
@@ -201,7 +208,7 @@ priv layer WaveUser32BHost(
     }
     fn get_system_metric_override(index: i32) -> Option<i32> { wb3b_get_system_metric_override(index) }
     fn spi_touchpad_parameters(action: u32, uparam: u32, pv: u64, winini: u32) -> i32 {
-        wb3b_spi_touchpad_parameters(action, uparam, pv, winini)
+        wb3b_spi_touchpad_parameters(sh, action, uparam, pv, winini)
     }
     fn spi_scaling_override(action: u32, uparam: u32, pv: u64, winini: u32) -> i32 {
         wb3b_spi_scaling_override(action, uparam, pv, winini)
