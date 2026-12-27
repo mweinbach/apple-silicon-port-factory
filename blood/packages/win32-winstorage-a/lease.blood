@@ -589,6 +589,173 @@ priv fn wsa_determine_parent_appid_u(
     }
 }
 
+/// Unlocked `CreateStorageItemFromPath_PartialTrustCaller` (`13`) and
+/// `STORAGE_CreateStorageItemFromPath_PartialTrustCaller` (`78`): releases
+/// `WinstorageAStateLease` across `CoGetCallContext` and `ICallingProcessInfo`
+/// callbacks so re-entrant partial-trust calls do not hit `BUSY` on slot `0x72`.
+priv fn wsa_create_storage_item_from_path_partial_trust_u(
+    path_va: u64,
+    creation_flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if ppv_va == 0u64 || !wsa_writable_guest_u(ppv_va, 8u64) { return E_POINTER }
+    let iid_opt = read_guest_guid(riid_va)
+    write_null_out(ppv_va)
+    let .Some(iid) = iid_opt else { return E_POINTER }
+    let units = match read_wide_units_checked(path_va, MAX_WIDE_INPUT) {
+        .Ok(u) => move u
+        .Err(_) => return E_INVALIDARG
+    }
+    if units.is_empty() { return E_INVALIDARG }
+    let .Some(raw) = units_to_utf8_strict(units.view_of()) else { return E_INVALIDARG }
+    if (creation_flags & (SCF_USE_SIMPLE_PARSE ^ 0xFFFF_FFFFu32)) != 0u32 { return E_NOTIMPL }
+
+    let init_tok = match open_effective_token(CURRENT_PROCESS, true) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    let vhr = verify_partial_trust_token(init_tok)
+    close_if_owned_handle(init_tok)
+    if vhr < 0i32 { return vhr }
+
+    let caller_proc = CURRENT_PROCESS
+    let invoked_cb = false
+    match WinstorageAHost.co_get_call_context(IID_ICALLING_PROCESS_INFO) {
+        .Handled { hr, ptr } => {
+            if hr == RPC_E_CALL_COMPLETE {
+                // Keep CURRENT_PROCESS.
+            } else if hr < 0i32 {
+                return hr
+            } else {
+                if validated_com_method(ptr, 2u32) is .Err(eh) { return eh }
+                let .Some(sc) = wsa_scratch_alloc_u(8u64) else {
+                    let _ = wsa_call_com_raw_u(ptr, 2u32, [])
+                    return E_OUTOFMEMORY
+                }
+                let hr_open = match wsa_com_call_hr_checked_u(ptr, 3u32, [PROCESS_QUERY_LIMITED_INFORMATION.to_u64(), sc]) {
+                    .Ok(h) => h
+                    .Err(h) => h
+                }
+                let cp = guest_rd_u64(sc) ?? 0u64
+                wsa_scratch_free_u(sc)
+                if validated_com_method(ptr, 2u32) is .Err(eh) { return eh }
+                let _ = wsa_call_com_raw_u(ptr, 2u32, [])
+                if hr_open < 0i32 { return hr_open }
+                if !WinstorageAHost.process_is_self(cp) { return E_HANDLE }
+                caller_proc = cp
+                invoked_cb = true
+            }
+        }
+        .Unavailable => {}
+    }
+
+    if caller_proc != CURRENT_PROCESS {
+        match WinstorageAHost.token_open_process(caller_proc, TOKEN_QUERY) {
+            .Handled { status, handle } => {
+                if status != ERROR_SUCCESS {
+                    close_if_owned_handle(caller_proc)
+                    return if status != 0u32 { hresult_from_win32(status) } else { E_HANDLE }
+                }
+                let phr = verify_partial_trust_token(handle)
+                close_if_owned_handle(handle)
+                if phr < 0i32 {
+                    close_if_owned_handle(caller_proc)
+                    return phr
+                }
+            }
+            .Unavailable => {
+                close_if_owned_handle(caller_proc)
+                return E_HANDLE
+            }
+        }
+    }
+    if invoked_cb {
+        match open_effective_token(caller_proc, true) {
+            .Ok(pt) => {
+                let phr = verify_partial_trust_token(pt)
+                close_if_owned_handle(pt)
+                if phr < 0i32 {
+                    close_if_owned_handle(caller_proc)
+                    return phr
+                }
+            }
+            .Err(hr) => {
+                close_if_owned_handle(caller_proc)
+                return hr
+            }
+        }
+    }
+    close_if_owned_handle(caller_proc)
+
+    let win_path = match parse_canonical_local_c_path(raw) {
+        .Ok(p) => move p
+        .Err(hr) => return hr
+    }
+    let (is_file, simple) = match WinstorageAHost.vfs_metadata(win_path) {
+        .Ok(m) => {
+            if m.exists {
+                let rhr = match WinstorageAHost.vfs_check_host_readable(win_path) {
+                    .Handled(h) => h
+                    .Unavailable => E_ACCESSDENIED
+                }
+                if rhr < 0i32 { return rhr }
+                (!m.is_dir, false)
+            } else {
+                if m.is_symlink { return HRESULT_ERROR_FILE_NOT_FOUND }
+                let .Some(pd) = parent_win_dir(win_path) else { return HRESULT_ERROR_PATH_NOT_FOUND }
+                match WinstorageAHost.vfs_metadata(pd) {
+                    .Ok(pm) => {
+                        if !pm.exists || !pm.is_dir { return HRESULT_ERROR_PATH_NOT_FOUND }
+                        let rhr = match WinstorageAHost.vfs_check_host_readable(pd) {
+                            .Handled(h) => h
+                            .Unavailable => E_ACCESSDENIED
+                        }
+                        if rhr < 0i32 { return rhr }
+                        if (creation_flags & SCF_USE_SIMPLE_PARSE) != 0u32 { (true, true) }
+                        else { return HRESULT_ERROR_FILE_NOT_FOUND }
+                    }
+                    .Err(c) => return if c == ERROR_ACCESS_DENIED { E_ACCESSDENIED } else { HRESULT_ERROR_PATH_NOT_FOUND }
+                    .Unavailable => return HRESULT_ERROR_PATH_NOT_FOUND
+                }
+            }
+        }
+        .Err(c) => return if c == ERROR_ACCESS_DENIED { E_ACCESSDENIED } else { E_FAIL }
+        .Unavailable => return E_ACCESSDENIED
+    }
+
+    let .Some(st) = WinstorageAStateLease.take() else { return E_UNEXPECTED }
+    if st.destroyed {
+        WinstorageAStateLease.put(move st)
+        return E_INVALIDARG
+    }
+    let .Some(base) = alloc_storage_object(mut st, win_path, is_file, simple, true) else {
+        WinstorageAStateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    let .Some(e) = lookup_com(st, base, KIND_STORAGE_ITEM) else {
+        WinstorageAStateLease.put(move st)
+        return E_FAIL
+    }
+    let local_out = match sf_qi_guid(mut st, e, iid) {
+        .Ok(p) => p
+        .Err(hr) => {
+            let _ = sf_release(mut st, e)
+            WinstorageAStateLease.put(move st)
+            return hr
+        }
+    }
+    let _ = sf_release(mut st, e)
+    let ok_write = writable_guest(st, ppv_va, 8u64)
+    WinstorageAStateLease.put(move st)
+    if !ok_write {
+        let _ = wsa_call_com_raw_u(local_out, 2u32, [])
+        return E_POINTER
+    }
+    let _ = guest_wr_u64(ppv_va, local_out)
+    S_OK
+}
+
 priv fn wsa_lookup_com_u(
     this_va: u64,
     expected_kind: u32,
@@ -608,6 +775,15 @@ pub fn try_dispatch_unlocked(
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(eid) {
         if eid == 3u32 {
             return wsa_ftc_create_instance_u(a.rdx, a.r8)
+        }
+        if eid == 13u32 || eid == 78u32 {
+            let .Some(st) = WinstorageAStateLease.take() else { return .StateUnavailable }
+            let dead = st.destroyed
+            WinstorageAStateLease.put(move st)
+            if dead { return .Handled(i32_to_rax(E_INVALIDARG)) }
+            return .Handled(i32_to_rax(wsa_create_storage_item_from_path_partial_trust_u(
+                a.rcx, a.u32(1u64), a.r8, a.r9,
+            )))
         }
         if eid == 14u32 {
             let .Some(st) = WinstorageAStateLease.take() else { return .StateUnavailable }

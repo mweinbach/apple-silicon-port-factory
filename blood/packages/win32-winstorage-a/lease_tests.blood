@@ -42,8 +42,10 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
         let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageAState>>([]))
         let z = Win64Args.default()
         let create_va = DISPATCH_BASE + 3u64 * DISPATCH_STRIDE
+        let pt_va = DISPATCH_BASE + 13u64 * DISPATCH_STRIDE
         let det_va = DISPATCH_BASE + 14u64 * DISPATCH_STRIDE
         let sys_err_va = DISPATCH_BASE + 75u64 * DISPATCH_STRIDE
+        let pt_ord_va = DISPATCH_BASE + 78u64 * DISPATCH_STRIDE
         assert is_dispatch_va(INTERNAL_CONFIRM213_DLGPROC_VA)
         assert !is_dispatch_va(DISPATCH_END)
         let ftc_qi = lt_wsa_vt(VT_FTC_CONTAINER, 0u32)
@@ -56,6 +58,8 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
             assert try_dispatch_unlocked(ftc_add, z) is .Fallback
             assert try_dispatch_unlocked(create_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(pt_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(pt_ord_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(det_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(sys_err_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(ftc_qi, z) is .StateUnavailable
@@ -72,6 +76,8 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
         provide { TestWsaLease(slot.share()) } {
             WinstorageAStateLease.put(move st)
             assert try_dispatch_unlocked(create_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(pt_va, z) == .Handled(i32_to_rax(E_POINTER))
+            assert try_dispatch_unlocked(pt_ord_va, z) == .Handled(i32_to_rax(E_POINTER))
             assert try_dispatch_unlocked(det_va, z) == .Handled(i32_to_rax(E_POINTER))
             assert try_dispatch_unlocked(sys_err_va, z) == .Handled(i32_to_rax(IDCANCEL))
             assert try_dispatch_unlocked(ftc_qi, z) == .Handled(i32_to_rax(E_INVALIDARG))
@@ -86,6 +92,8 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
             back.destroy()
             WinstorageAStateLease.put(move back)
             assert try_dispatch_unlocked(create_va, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(pt_va, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(pt_ord_va, z) == .Handled(i32_to_rax(E_INVALIDARG))
             assert try_dispatch_unlocked(det_va, z) == .Handled(i32_to_rax(E_INVALIDARG))
             assert try_dispatch_unlocked(ftc_qi, z) == .Handled(i32_to_rax(E_INVALIDARG))
             assert WinstorageAStateLease.take() is .Some(_)
@@ -93,6 +101,7 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
         if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
             rem.destroy()
         }
+        assert parse_canonical_local_c_path("Q:\\absent.txt") == .Err(HRESULT_ERROR_PATH_NOT_FOUND)
         std.sync.Shared.release_mutex(move slot)
     }
 }

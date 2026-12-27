@@ -1884,9 +1884,12 @@ priv layer RunnerShellProcessQueryHook(
         }
         if pid != 0u32 { .Some([pid]) } else { .None }
     }
-    fn enum_modules(process_handle: u64, _filter_flag: u32) -> Option<Vec<win32_shell_misc.ModuleSnapshot>> {
+    fn enum_modules(process_handle: u64, filter_flag: u32) -> Option<Vec<win32_shell_misc.ModuleSnapshot>> {
         if process_handle != win32_abi_core.CURRENT_PROCESS_HANDLE {
             return .None
+        }
+        if filter_flag == win32_shell_misc.LIST_MODULES_32BIT {
+            return .Some([])
         }
         with_mapper(h) { mut slot =>
             let .Some(m) = slot else { return .None }
@@ -1902,7 +1905,7 @@ priv layer RunnerShellProcessQueryHook(
                     is_32bit: false
                     base_name: lm.name.clone()
                     file_name: lm.full_path.clone()
-                    nt_image_path: "\\??\\${lm.full_path}"
+                    nt_image_path: win_path_to_nt_path(lm.full_path, lm.name)
                 })
             }
             .Some(move out)

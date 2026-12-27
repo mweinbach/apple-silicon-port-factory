@@ -10,6 +10,15 @@ priv const WB_SHK_SHELL32_C_EVENT: u64 = 0x1B01u64
 priv const WB_SHK_W25_EDIT_WNDPROC: u64 = 0x2506_0020u64
 /// Key within `WB_SHK_W25_EDIT_WNDPROC` holding the `"Edit"` window procedure VA.
 priv const WB_W25_EDIT_WNDPROC_KEY: u64 = 1u64
+/// Shared-handle table kind storing the per-thread `ShellDDEInit` DDEML instance
+/// ID keyed by `tid` (reserved W25 `wshell` `0x2506_0030..=0x2506_003F`).
+priv const WB_SHK_W25_DDE_SVC_ID: u64 = 0x2506_0030u64
+/// `DNS_REGISTER` flag for `user32.dll!DdeNameService`.
+priv const WB_W25_DNS_REGISTER: u64 = 1u64
+/// `CP_WINUNICODE` code page for `user32.dll!DdeCreateStringHandleW`.
+priv const WB_W25_CP_WINUNICODE: u64 = 1200u64
+/// `ERROR_DLL_INIT_FAILED` (`1114`).
+priv const WB_W25_ERR_DLL_INIT_FAILED: u32 = 1114u32
 /// `NET_ADDRESS_INFO` Win64 byte size (`iphlpapi.h`).
 priv const WB_W25_NETADDR_INFO_SIZE: u64 = 528u64
 /// `WNDCLASSEXW` Win64 byte size.
@@ -82,6 +91,45 @@ priv fn wb_s32c2_ev_reg(obj_id: u64, h: u64) needs {
     req.a2 = h
     let rep = port_wave_abi.WaveHostRep.zero()
     let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn wb_s32c2_shared_reg(kind: u64, key: u64, val: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn wb_s32c2_dde_resolve_id(id: u32) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if id != 0u32 { return id }
+    let tid = wb_pid_tid().1.to_u64()
+    if tid == 0u64 { return 0u32 }
+    wb_u32(wb_s32c2_shared_lookup(WB_SHK_W25_DDE_SVC_ID, tid) ?? 0u64)
+}
+
+priv fn wb_s32c2_dde_register_names(id: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let names: [str; 3] = ["Folders", "Progman", "Shell"]
+    for i in 0u64..3u64 {
+        let .Some(ns) = wb_alloc_wstr_z(names[i]) else { return false }
+        let hsz = wb_exp3("user32.dll", "DdeCreateStringHandleW", id.to_u64(), ns.va, WB_W25_CP_WINUNICODE, 0u64)
+        wb_scratch_free(ns)
+        if hsz == 0u64 { return false }
+        let reg = wb_exp4("user32.dll", "DdeNameService", id.to_u64(), hsz, 0u64, WB_W25_DNS_REGISTER, 0u64)
+        let _ = wb_exp2("user32.dll", "DdeFreeStringHandle", id.to_u64(), hsz, 0u64)
+        if reg == 0u64 { return false }
+    }
+    true
 }
 
 priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
@@ -672,30 +720,52 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         ))
     }
     fn dde_init_service(cb_va: u64, flags: u32) -> Result<u32, u32> {
-        let .Some(sc) = wb_scratch_alloc(4u64) else { return .Err(0x4005u32) }
+        let .Some(sc) = wb_scratch_alloc(4u64) else { return .Err(WB_W25_ERR_DLL_INIT_FAILED) }
         defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, 0u32)
         let a: [u64; 4] = [sc.va, cb_va, flags.to_u64(), 0u64]
         match wb_exp("user32.dll", "DdeInitializeW", a) {
             .Some(r) => {
                 let rc = wb_u32(r.r0)
-                if rc == 0u32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.va)) } else { .Err(rc) }
+                if rc != 0u32 { return .Err(WB_W25_ERR_DLL_INIT_FAILED) }
+                let id = port_guest_mem.GuestMemSys.rd_u32(sc.va)
+                if id == 0u32 || !wb_s32c2_dde_register_names(id) {
+                    if id != 0u32 { let _ = wb_exp1("user32.dll", "DdeUninitialize", id.to_u64(), 0u64) }
+                    return .Err(WB_W25_ERR_DLL_INIT_FAILED)
+                }
+                let tid = wb_pid_tid().1.to_u64()
+                if tid != 0u64 { wb_s32c2_shared_reg(WB_SHK_W25_DDE_SVC_ID, tid, id.to_u64()) }
+                .Ok(id)
             }
-            .None => .Err(0x4005u32)
+            .None => .Err(WB_W25_ERR_DLL_INIT_FAILED)
         }
     }
-    fn dde_uninit(id: u32) -> bool { wb_u32(wb_exp1("user32.dll", "DdeUninitialize", id.to_u64(), 0u64)) != 0u32 }
+    fn dde_uninit(id: u32) -> bool {
+        let ok = wb_u32(wb_exp1("user32.dll", "DdeUninitialize", id.to_u64(), 0u64)) != 0u32
+        if ok {
+            let tid = wb_pid_tid().1.to_u64()
+            if tid != 0u64 && wb_s32c2_shared_lookup(WB_SHK_W25_DDE_SVC_ID, tid) == .Some(id.to_u64()) {
+                wbc_shared_remove(WB_SHK_W25_DDE_SVC_ID, tid)
+            }
+        }
+        ok
+    }
     fn dde_query_string(id: u32, hsz: u64) -> Option<str> {
+        let eff = wb_s32c2_dde_resolve_id(id)
+        if eff == 0u32 { return .None }
         let .Some(sc) = wb_scratch_alloc(1024u64) else { return .None }
         defer wb_scratch_free(sc)
-        let a: [u64; 5] = [id.to_u64(), hsz, sc.va, 512u64, 1200u64]
+        let a: [u64; 5] = [eff.to_u64(), hsz, sc.va, 512u64, WB_W25_CP_WINUNICODE]
         let n = wb_u32(wb_exp_r0("user32.dll", "DdeQueryStringW", a, 0u64)).to_u64()
         if n > 0u64 { .Some(wb_read_wstr_z(sc.va, std.num.min(n + 1u64, 512u64))) } else { .None }
     }
     fn dde_create_data(id: u32, data: [u8], item: u64, fmt: u32) -> u64 {
+        let eff = wb_s32c2_dde_resolve_id(id)
+        if eff == 0u32 { return 0u64 }
         let .Some(sc) = wb_scratch_alloc(std.num.max(data.len(), 1u64)) else { return 0u64 }
         defer wb_scratch_free(sc)
         if !data.is_empty() { let _ = wb_stage_bytes(sc.va, data) }
-        let a: [u64; 7] = [id.to_u64(), if data.is_empty() { 0u64 } else { sc.va }, data.len(), 0u64, item, fmt.to_u64(), 0u64]
+        let a: [u64; 7] = [eff.to_u64(), if data.is_empty() { 0u64 } else { sc.va }, data.len(), 0u64, item, fmt.to_u64(), 0u64]
         wb_exp_r0("user32.dll", "DdeCreateDataHandle", a, 0u64)
     }
     fn spooler_snapshot() -> Option<win32_shell32_c.SpoolerSnapshot> { wb3a_spooler_snapshot() }

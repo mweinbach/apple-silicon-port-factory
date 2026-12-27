@@ -217,3 +217,56 @@ test "UxthemeBridgeHook delegates OpenThemeDataForDpi and #17 and preserves mini
         }
     }
 }
+
+priv layer UnfilteredModulesHook: ProcessQueryHook {
+    fn query_memory(_process_handle: u64) -> Option<ProcessMemorySnapshot> { .None }
+    fn enum_processes() -> Option<Vec<u32>> { .None }
+    fn enum_modules(process_handle: u64, _filter_flag: u32) -> Option<Vec<ModuleSnapshot>> {
+        if process_handle != CURRENT_PROCESS_HANDLE { return .None }
+        .Some([
+            ModuleSnapshot {
+                base_of_dll: 0x1_4000_0000
+                size_of_image: 0x2_0000
+                entry_point: 0x1_4000_1000
+                is_32bit: false
+                base_name: "app64.exe"
+                file_name: "C:\\bin\\app64.exe"
+                nt_image_path: "\\Device\\HarddiskVolume1\\bin\\app64.exe"
+            },
+        ])
+    }
+    fn query_performance() -> Option<PerformanceSnapshot> { .None }
+    fn is_valid_process_handle(process_handle: u64) -> Option<bool> {
+        .Some(process_handle == CURRENT_PROCESS_HANDLE)
+    }
+    fn snapshot_env() -> Vec<(str, str)> { [] }
+}
+
+test "EnumProcessModulesEx post-filters unfiltered ProcessQueryHook module snapshots" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        UnfilteredModulesHook,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        defer free_test_region(base, len)
+        let st = ShellMiscState.default_state()
+        defer st.destroy()
+        let mods_va = base + 0x101
+        let needed_va = base + 0x141
+        let rsp = base + 0x200
+        assert guest_write_u64(mods_va, 0xCAFE_BABEu64)
+        assert guest_write_u32(needed_va, 0x55u32)
+        assert write_win64_stack_arg(rsp, 0, LIST_MODULES_32BIT.to_u64())
+        let a = Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, mods_va, 8, needed_va, rsp)
+        assert dispatch_shell_misc(mut st, export_token(EXP_ENUM_PROCESS_MODULES_EX), a) == .Some(1)
+        assert guest_read_u32(needed_va) == .Some(0u32)
+        assert guest_read_u64(mods_va) == .Some(0xCAFE_BABEu64)
+        assert write_win64_stack_arg(rsp, 0, LIST_MODULES_64BIT.to_u64())
+        assert dispatch_shell_misc(mut st, export_token(EXP_ENUM_PROCESS_MODULES_EX), a) == .Some(1)
+        assert guest_read_u32(needed_va) == .Some(8u32)
+        assert guest_read_u64(mods_va) == .Some(0x1_4000_0000)
+    }
+}

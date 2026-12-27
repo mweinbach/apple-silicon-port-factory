@@ -2,6 +2,8 @@
 /// Live `WaveWinstorageAHost` layer bridging `win32_winstorage_a` (`0x72`).
 namespace win32_shard_winstor
 
+priv const WSA_DRIVE_NO_ROOT_DIR: u32 = 1u32
+
 priv fn wsa_i32_ptr(res: Option<(i32, u64)>) -> win32_winstorage_a.HostI32PtrResult {
     match res {
         .Some((hr, ptr)) => .Handled { hr, ptr }
@@ -547,7 +549,25 @@ priv layer WaveWinstorageAHost(
         ws_wr_u64(ova, 0u64)
         let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 0u64, [process, access.to_u64(), ova])
         if rc != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
-        if ws_u32(rep.r0) != 0u32 { .Handled { status: 0u32, handle: ws_rd_u64(ova) } } else { .Handled { status: rep.win32_err, handle: 0u64 } }
+        if ws_u32(rep.r0) != 0u32 {
+            return .Handled { status: 0u32, handle: ws_rd_u64(ova) }
+        }
+        // `win32-user-gdi-advapi` / `win32-shard-ntdll` `OpenProcessToken` currently
+        // accepts only `CURRENT_PROCESS_HANDLE` (-1). Once `GetProcessId` confirms a
+        // real live handle to the current process, retry with `WS_INVALID_HANDLE`.
+        if rep.win32_err == 6u32 && process != WS_INVALID_HANDLE && process != 0u64 {
+            let (pid, _) = ws_pid_tid()
+            if pid != 0u32 && ws_u32(ws_call_export("kernel32.dll", "GetProcessId", [process]) ?? 0u64) == pid {
+                let (rc2, rep2) = ws_op_fwd(port_wave_abi.WAVE_OP_SEC_TOKEN_OPEN_DUP, 0u64, [WS_INVALID_HANDLE, access.to_u64(), ova])
+                if rc2 != port_wave_abi.WAVE_HOST_OK { return .Unavailable }
+                return if ws_u32(rep2.r0) != 0u32 {
+                    .Handled { status: 0u32, handle: ws_rd_u64(ova) }
+                } else {
+                    .Handled { status: rep2.win32_err, handle: 0u64 }
+                }
+            }
+        }
+        .Handled { status: rep.win32_err, handle: 0u64 }
     }
 
     fn token_query_u32(token: u64, class: u32) -> win32_winstorage_a.HostU32Result {
@@ -633,6 +653,11 @@ priv layer WaveWinstorageAHost(
                 write_filetime: wft
             })
             .Err(e) => if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_PATH_NOT_FOUND {
+                if ws_vfs_resolve(path).is_none() {
+                    if ws_drive_root_of(path) is .Some(r) && ws_drive_type(r) == WSA_DRIVE_NO_ROOT_DIR {
+                        return .Unavailable
+                    }
+                }
                 .Ok(win32_winstorage_a.VfsMeta {
                     exists: false, is_dir: false, is_file: false, is_symlink: false,
                     created_filetime: 0i64, write_filetime: 0u64,

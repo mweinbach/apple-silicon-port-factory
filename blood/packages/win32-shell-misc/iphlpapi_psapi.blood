@@ -1017,24 +1017,31 @@ priv fn check_process_handle(h_process: u64) -> bool needs { ProcessQueryHook } 
     }
 }
 
+priv fn module_matches_filter(m: ModuleSnapshot, filter_flag: u32) -> bool {
+    match filter_flag {
+        LIST_MODULES_32BIT => m.is_32bit
+        LIST_MODULES_64BIT => !m.is_32bit
+        _ => true
+    }
+}
+
 priv fn resolve_modules(
     state: ShellMiscState,
     h_process: u64,
     filter_flag: u32,
 ) -> Vec<ModuleSnapshot> needs { ProcessQueryHook } {
-    if ProcessQueryHook.enum_modules(h_process, filter_flag) is .Some(mods) {
-        return move mods
-    }
     let out: Vec<ModuleSnapshot> = []
-    for i in 0..state.config.modules.len() {
-        let m = state.config.modules[i]
-        let keep = match filter_flag {
-            LIST_MODULES_32BIT => m.is_32bit
-            LIST_MODULES_64BIT => !m.is_32bit
-            _ => true
+    if ProcessQueryHook.enum_modules(h_process, filter_flag) is .Some(mods) {
+        for i in 0..mods.len() {
+            if module_matches_filter(mods[i], filter_flag) {
+                out.push(mods[i].clone())
+            }
         }
-        if keep {
-            out.push(m.clone())
+        return out
+    }
+    for i in 0..state.config.modules.len() {
+        if module_matches_filter(state.config.modules[i], filter_flag) {
+            out.push(state.config.modules[i].clone())
         }
     }
     out

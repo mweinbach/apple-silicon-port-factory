@@ -27,6 +27,7 @@ test "shlwapi_b_lease_dispatch_fallback_busy_and_put" {
     provide { port_guest_mem.GuestMemSys, ShlwapiBHost.Unavailable } {
         let st = ShlwapiBState.new()
         let box = std.sync.Shared.new_mutex(Option<ShlwapiBState>.Some(move st))
+        let ac_va = DISPATCH_BASE + 17u64 * DISPATCH_STRIDE
         let etw_va = DISPATCH_BASE + 111u64 * DISPATCH_STRIDE
         let work_va = DISPATCH_BASE + 115u64 * DISPATCH_STRIDE
         let dlg_va = DISPATCH_BASE + 126u64 * DISPATCH_STRIDE
@@ -34,12 +35,18 @@ test "shlwapi_b_lease_dispatch_fallback_busy_and_put" {
         let check_w_va = DISPATCH_BASE + 139u64 * DISPATCH_STRIDE
         let modal_va = VTABLE_BASE + VT_MODAL_DLG_PROC.to_u64() * DISPATCH_STRIDE
         let tramp_va = VTABLE_BASE + VT_WORK_MODULE_TRAMPOLINE.to_u64() * DISPATCH_STRIDE
+        let ac_commit_va = VTABLE_BASE + VT_AUTOCOMPLETE_COMMIT.to_u64() * DISPATCH_STRIDE
+        let ac_sub_va = VTABLE_BASE + VT_AUTOCOMPLETE_SUBCLASS.to_u64() * DISPATCH_STRIDE
+        assert is_dispatch_va(ac_sub_va)
         let other_va = DISPATCH_BASE
         let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
         provide { TestShlwapiLease(box.share()) } {
             assert try_dispatch_unlocked(other_va, zero) is .Fallback
             let .Some(held) = ShlwapiBStateLease.take() else { assert false; return }
             assert try_dispatch_unlocked(etw_va, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(ac_va, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(ac_sub_va, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(ac_commit_va, zero) is .Handled(0u64)
             assert try_dispatch_unlocked(tramp_va, zero) is .StateUnavailable
             assert try_dispatch_unlocked(work_va, zero) is .Handled(0u64)
             assert try_dispatch_unlocked(dlg_va, zero) is .Handled(_)
@@ -48,6 +55,13 @@ test "shlwapi_b_lease_dispatch_fallback_busy_and_put" {
             assert try_dispatch_unlocked(modal_va, zero) is .Handled(0u64)
             ShlwapiBStateLease.put(move held)
             assert try_dispatch_unlocked(etw_va, zero) is .Handled(_)
+            if try_dispatch_unlocked(ac_va, zero) is .Handled(ac_hr) {
+                assert ac_hr == ret_i32(E_INVALIDARG)
+            } else {
+                assert false
+            }
+            assert try_dispatch_unlocked(ac_commit_va, zero) is .Handled(0u64)
+            assert try_dispatch_unlocked(ac_sub_va, zero) is .Handled(0u64)
             assert try_dispatch_unlocked(tramp_va, zero) is .Handled(0u64)
             assert try_dispatch_unlocked(work_va, zero) is .Handled(0u64)
             let w25_ids: [u64; 5] = [113u64, 114u64, 123u64, 199u64, 200u64]
