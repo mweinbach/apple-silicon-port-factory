@@ -296,6 +296,76 @@ priv fn wh_cb_u64_out(
     if ok { win32_crypt32_b.HostU64.success(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { win32_crypt32_b.HostU64.fail(err) }
 }
 
+priv fn wh_w26_extract_ed25519_spki_key(cert_der: [u8]) -> Option<Vec<u8>> {
+    let oid_ed25519: [u8; 3] = [0x2Bu8, 0x65u8, 0x70u8]
+    let (ctag, cvs, cve, _) = wh_der_read_tlv(cert_der, 0u64)?
+    if ctag != 0x30u8 || cve != cert_der.len() { return .None }
+    let (ttag, tvs, tve, _) = wh_der_read_tlv(cert_der, cvs)?
+    if ttag != 0x30u8 { return .None }
+    let cur = tvs
+    let (ftag, _, _, fnext) = wh_der_read_tlv(cert_der, cur)?
+    if ftag == 0xA0u8 { cur = fnext }
+    for _ in 0u64..5u64 {
+        let (_, _, _, nxt) = wh_der_read_tlv(cert_der, cur)?
+        if nxt > tve { return .None }
+        cur = nxt
+    }
+    let (ktag, kvs, kve, _) = wh_der_read_tlv(cert_der, cur)?
+    if ktag != 0x30u8 || kve > tve { return .None }
+    let (atag, avs, ave, anext) = wh_der_read_tlv(cert_der, kvs)?
+    if atag != 0x30u8 || ave > kve { return .None }
+    let (otag, ovs, ove, _) = wh_der_read_tlv(cert_der, avs)?
+    if otag != 0x06u8 || ove != ave || !wh_bytes_eq(cert_der[ovs..ove], oid_ed25519) { return .None }
+    let (btag, bvs, bve, _) = wh_der_read_tlv(cert_der, anext)?
+    if btag != 0x03u8 || bve != bvs + 33u64 || cert_der[bvs] != 0u8 { return .None }
+    .Some(wh_copy_slice(cert_der, bvs + 1u64, bve))
+}
+
+priv fn wh_w26_is_ed25519_signed_cert(subj_der: [u8]) -> bool {
+    let oid_ed25519: [u8; 3] = [0x2Bu8, 0x65u8, 0x70u8]
+    let .Some((stag, svs, sve, _)) = wh_der_read_tlv(subj_der, 0u64) else { return false }
+    if stag != 0x30u8 || sve != subj_der.len() { return false }
+    let .Some((ttag, _, _, tnext)) = wh_der_read_tlv(subj_der, svs) else { return false }
+    if ttag != 0x30u8 { return false }
+    let .Some((atag, avs, ave, anext)) = wh_der_read_tlv(subj_der, tnext) else { return false }
+    if atag != 0x30u8 || ave > sve { return false }
+    let .Some((otag, ovs, ove, _)) = wh_der_read_tlv(subj_der, avs) else { return false }
+    if otag != 0x06u8 || ove != ave || !wh_bytes_eq(subj_der[ovs..ove], oid_ed25519) { return false }
+    let .Some((btag, bvs, bve, bnext)) = wh_der_read_tlv(subj_der, anext) else { return false }
+    btag == 0x03u8 && bve > bvs + 1u64 && subj_der[bvs] == 0u8 && bnext == sve
+}
+
+/// Verify an X.509 certificate signature, falling back to `crypt32.dll!CryptVerifyCertificateSignature`
+/// (direct-linked `win32-crypt32-c`, slot `0x15` -> `win32-bcrypt` `SecTrust`) for Ed25519.
+priv fn wh_w26_verify_cert_der(
+    caller_slot: u64,
+    s: [u8],
+    i: [u8],
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wh_v3_verify_cert_der(s, i) is .Some(v) { return .Some(v) }
+    if s.len() > 1_048_576u64 || !wh_w26_is_ed25519_signed_cert(s) { return .None }
+    let pub32 = wh_w26_extract_ed25519_spki_key(i)?
+    let .Some(sc) = wh_scratch_alloc(96u64 + s.len()) else { return .None }
+    defer wh_scratch_free(sc)
+    let oid_va = sc.0 + 48u64
+    let key_va = sc.0 + 64u64
+    let der_va = sc.0 + 96u64
+    let oid_z: [u8; 12] = [49u8, 46u8, 51u8, 46u8, 49u8, 48u8, 49u8, 46u8, 49u8, 49u8, 50u8, 0u8]
+    if !wh_stage_bytes(oid_va, oid_z) || !wh_stage_bytes(key_va, pub32.view_of()) || !wh_stage_bytes(der_va, s) {
+        return .None
+    }
+    // Win64 CERT_PUBLIC_KEY_INFO (48 bytes): { { pszObjId, {0, NULL} }, { 32, key_va, 0 } }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 0u64, oid_va)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 24u64, 32u64)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 32u64, key_va)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 40u64, 0u64)
+    let args: [u64; 5] = [0u64, 1u64, der_va, s.len(), sc.0]
+    let (ok, err) = wh_call_ext_bool(caller_slot, "crypt32.dll", "CryptVerifyCertificateSignature", args, WH_CRYPT_E_UNKNOWN_ALGO)
+    if ok { .Some(true) } else if err == WH_NTE_BAD_SIGNATURE { .Some(false) } else { .None }
+}
+
 priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -314,7 +384,7 @@ priv layer WaveCrypt32BHost: win32_crypt32_b.Crypt32BHost needs {
 
     fn hash_bytes(alg: u32, data: [u8]) -> Option<Vec<u8>> { wh_hash_shim(wh_calg_to_shim(alg), data) }
     fn random_bytes(len: u32) -> Option<Vec<u8>> { wh_random_bytes(len.to_u64()) }
-    fn verify_cert_signature(s: [u8], i: [u8]) -> Option<bool> { wh_v3_verify_cert_der(s, i) }
+    fn verify_cert_signature(s: [u8], i: [u8]) -> Option<bool> { wh_w26_verify_cert_der(WH_SLOT_CRYPT32_B, s, i) }
 
     fn capi_acquire_context(
         has_container: bool, container: str, has_prov_name: bool, prov_name: str, prov_type: u32, flags: u32,

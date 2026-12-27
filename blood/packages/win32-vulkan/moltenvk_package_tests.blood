@@ -162,7 +162,7 @@ test "mvk_package capture inspect, rebuild plan, finalize, verify_capture and co
     let target = shader_types.parse_target("macos-27.0", .None)?
     let tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx27.0.0 compiler=test flags=-std=metal4.1 -O2 -mtargetos=macosx27.0 -fno-fast-math -ffp-contract=off"
 
-    provide { PkgTestMemStoreFs(mem) } {
+    provide { PkgTestMemStoreFs(mem), win32_bcrypt.BcryptAppleFfi } {
         let rkey = match mvk_store_record_request("/cap", req) {
             .Ok(k) => k
             .Err(e) => { assert false; let _ = e.format(); return }
@@ -216,9 +216,9 @@ test "mvk_package_verify passes clean bundle and rejects every tampered artifact
     let target = shader_types.parse_target("macos-27.0", .None)?
     let tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx27.0.0 compiler=test flags=-std=metal4.1 -O2 -mtargetos=macosx27.0 -fno-fast-math -ffp-contract=off"
     let mtlb = test_build_minimal_mtlb("main0", 2u8, 27u16, 0u16)
-    let mtlb_sha = mvk_sha256_hex(mtlb.view_of())
+    let mtlb_sha = provide { win32_bcrypt.BcryptAppleFfi } { mvk_sha256_hex(mtlb.view_of()) }
 
-    provide { PkgTestMemStoreFs(mem) } {
+    provide { PkgTestMemStoreFs(mem), win32_bcrypt.BcryptAppleFfi } {
         assert mvk_package_required("/empty") == .Ok(false)
         assert mvk_store_record_request("/cap", req).is_ok()
         assert mvk_store_record_linked("/cap", [req]).is_ok()
@@ -330,10 +330,11 @@ test "mvk_package_verify passes clean bundle and rejects every tampered artifact
 }
 
 test "mvk_compute_package_id and process env helpers" {
-    let id1 = mvk_compute_package_id(MvkPackageDigests {
-        store_id: "s", renderer: "r", driver: "d", primary: "p", manifest: "m", notices: "n", direct3d: ""
-    })
-    let id2 = mvk_sha256_hex(b"port-vulkan-package-v1\ns\nr\nd\np\nm\nn\n\n")
+    let (id1, id2) = provide { win32_bcrypt.BcryptAppleFfi } {
+        (mvk_compute_package_id(MvkPackageDigests {
+            store_id: "s", renderer: "r", driver: "d", primary: "p", manifest: "m", notices: "n", direct3d: ""
+        }), mvk_sha256_hex(b"port-vulkan-package-v1\ns\nr\nd\np\nm\nn\n\n"))
+    }
     assert id1 == id2
     assert mvk_package_plist_entry(id1) == "<key>PortVulkanPackage</key><string>$id1</string>"
 

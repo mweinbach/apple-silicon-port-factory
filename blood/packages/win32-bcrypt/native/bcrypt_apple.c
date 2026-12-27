@@ -2077,6 +2077,434 @@ int32_t aspf_bc_rsa_destroy(uint64_t handle) {
     return ASPF_BC_OK;
 }
 
+int32_t aspf_bc_digest_sha256(const uint8_t *data, uint64_t len, uint8_t *out) {
+    if (out == NULL || (len > 0u && data == NULL)) {
+        return ASPF_BC_ERR_INVALID_PARAM;
+    }
+    CC_SHA256_CTX ctx;
+    (void)CC_SHA256_Init(&ctx);
+    uint64_t off = 0u;
+    while (off < len) {
+        uint64_t rem = len - off;
+        CC_LONG chunk = (rem > (uint64_t)UINT32_MAX) ? (CC_LONG)UINT32_MAX : (CC_LONG)rem;
+        (void)CC_SHA256_Update(&ctx, data + off, chunk);
+        off += (uint64_t)chunk;
+    }
+    (void)CC_SHA256_Final(out, &ctx);
+    bc_secure_zero(&ctx, sizeof(ctx));
+    return ASPF_BC_OK;
+}
+
+int32_t aspf_bc_digest_sha1(const uint8_t *data, uint64_t len, uint8_t *out) {
+    if (out == NULL || (len > 0u && data == NULL)) {
+        return ASPF_BC_ERR_INVALID_PARAM;
+    }
+    CC_SHA1_CTX ctx;
+    (void)CC_SHA1_Init(&ctx);
+    uint64_t off = 0u;
+    while (off < len) {
+        uint64_t rem = len - off;
+        CC_LONG chunk = (rem > (uint64_t)UINT32_MAX) ? (CC_LONG)UINT32_MAX : (CC_LONG)rem;
+        (void)CC_SHA1_Update(&ctx, data + off, chunk);
+        off += (uint64_t)chunk;
+    }
+    (void)CC_SHA1_Final(out, &ctx);
+    bc_secure_zero(&ctx, sizeof(ctx));
+    return ASPF_BC_OK;
+}
+
+typedef struct {
+    uint8_t tag;
+    size_t raw_start;
+    size_t val_start;
+    size_t val_end;
+} bc_der_tlv_t;
+
+static int bc_der_read_tlv(const uint8_t *buf, size_t pos, size_t end, bc_der_tlv_t *out) {
+    if (pos >= end || end - pos < 2u) {
+        return 0;
+    }
+    uint8_t tag = buf[pos];
+    uint8_t lb = buf[pos + 1u];
+    size_t vs = pos + 2u;
+    size_t vlen = 0u;
+    if ((lb & 0x80u) == 0u) {
+        vlen = (size_t)lb;
+    } else {
+        size_t nb = (size_t)(lb & 0x7Fu);
+        if (nb == 0u || nb > 4u || end - vs < nb) {
+            return 0;
+        }
+        /* Reject non-minimal DER length encodings. */
+        if (buf[vs] == 0u) {
+            return 0;
+        }
+        for (size_t i = 0u; i < nb; ++i) {
+            vlen = (vlen << 8) | (size_t)buf[vs + i];
+        }
+        if (vlen < 128u) {
+            return 0;
+        }
+        vs += nb;
+    }
+    if (vlen > end - vs) {
+        return 0;
+    }
+    out->tag = tag;
+    out->raw_start = pos;
+    out->val_start = vs;
+    out->val_end = vs + vlen;
+    return 1;
+}
+
+static size_t bc_der_len_size(size_t n) {
+    if (n < 128u) { return 1u; }
+    if (n <= 0xFFu) { return 2u; }
+    if (n <= 0xFFFFu) { return 3u; }
+    if (n <= 0xFFFFFFu) { return 4u; }
+    return 5u;
+}
+
+static size_t bc_der_write_tl(uint8_t *dst, uint8_t tag, size_t n) {
+    dst[0] = tag;
+    if (n < 128u) {
+        dst[1] = (uint8_t)n;
+        return 2u;
+    }
+    size_t nb = bc_der_len_size(n) - 1u;
+    dst[1] = (uint8_t)(0x80u | nb);
+    for (size_t i = 0u; i < nb; ++i) {
+        dst[2u + i] = (uint8_t)((n >> ((nb - 1u - i) * 8u)) & 0xFFu);
+    }
+    return 2u + nb;
+}
+
+static int bc_parse_digits(const uint8_t *p, size_t n, int *out) {
+    int v = 0;
+    for (size_t i = 0u; i < n; ++i) {
+        if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') {
+            return 0;
+        }
+        v = v * 10 + (int)(p[i] - (uint8_t)'0');
+    }
+    *out = v;
+    return 1;
+}
+
+static int bc_der_parse_time_cf(const uint8_t *buf, const bc_der_tlv_t *tlv, CFAbsoluteTime *out) {
+    size_t n = tlv->val_end - tlv->val_start;
+    const uint8_t *p = buf + tlv->val_start;
+    int year = 0, mon = 0, day = 0, hour = 0, min = 0, sec = 0;
+    size_t off = 0u;
+    if (tlv->tag == 0x17u) { /* UTCTime: YYMMDDHHMMSSZ */
+        if (n != 13u || p[12] != (uint8_t)'Z') { return 0; }
+        int yy = 0;
+        if (!bc_parse_digits(p, 2u, &yy)) { return 0; }
+        year = (yy >= 50) ? (1900 + yy) : (2000 + yy);
+        off = 2u;
+    } else if (tlv->tag == 0x18u) { /* GeneralizedTime: YYYYMMDDHHMMSSZ */
+        if (n != 15u || p[14] != (uint8_t)'Z') { return 0; }
+        if (!bc_parse_digits(p, 4u, &year)) { return 0; }
+        off = 4u;
+    } else {
+        return 0;
+    }
+    if (!bc_parse_digits(p + off, 2u, &mon) ||
+        !bc_parse_digits(p + off + 2u, 2u, &day) ||
+        !bc_parse_digits(p + off + 4u, 2u, &hour) ||
+        !bc_parse_digits(p + off + 6u, 2u, &min) ||
+        !bc_parse_digits(p + off + 8u, 2u, &sec)) {
+        return 0;
+    }
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 59) {
+        return 0;
+    }
+    int64_t y = (int64_t)year - (mon <= 2 ? 1 : 0);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (mon + (mon > 2 ? -3 : 9)) + 2) / 5 + (int64_t)day - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468; /* days since 1970-01-01 */
+    double unix_secs = (double)days * 86400.0 + (double)(hour * 3600 + min * 60 + sec);
+    *out = (CFAbsoluteTime)(unix_secs - kCFAbsoluteTimeIntervalSince1970);
+    return 1;
+}
+
+int32_t aspf_bc_ed25519_verify_x509(
+    const uint8_t *pub32,
+    uint32_t pub_len,
+    const uint8_t *tbs,
+    uint32_t tbs_len,
+    const uint8_t *sig64,
+    uint32_t sig_len
+) {
+    static const uint8_t k_ed25519_alg[] = { 0x30u, 0x05u, 0x06u, 0x03u, 0x2Bu, 0x65u, 0x70u };
+    static const uint8_t k_ed25519_oid[] = { 0x2Bu, 0x65u, 0x70u };
+    static const uint8_t k_oid_aki[]     = { 0x55u, 0x1Du, 0x23u };
+    static const uint8_t k_v3_ver[]      = { 0xA0u, 0x03u, 0x02u, 0x01u, 0x02u };
+    static const uint8_t k_ext_bc[]      = {
+        0x30u, 0x0Fu, 0x06u, 0x03u, 0x55u, 0x1Du, 0x13u,
+        0x01u, 0x01u, 0xFFu, 0x04u, 0x05u, 0x30u, 0x03u, 0x01u, 0x01u, 0xFFu
+    };
+    static const uint8_t k_ext_ku[]      = {
+        0x30u, 0x0Eu, 0x06u, 0x03u, 0x55u, 0x1Du, 0x0Fu,
+        0x01u, 0x01u, 0xFFu, 0x04u, 0x04u, 0x03u, 0x02u, 0x01u, 0x06u
+    };
+
+    if (pub32 == NULL || pub_len != 32u || tbs == NULL || tbs_len == 0u ||
+        tbs_len > 1048576u || sig64 == NULL) {
+        return ASPF_BC_ERR_INVALID_PARAM;
+    }
+    if (sig_len != 64u) {
+        return ASPF_BC_ERR_INVALID_SIGNATURE;
+    }
+
+    bc_der_tlv_t outer;
+    if (!bc_der_read_tlv(tbs, 0u, (size_t)tbs_len, &outer) ||
+        outer.tag != 0x30u || outer.val_end != (size_t)tbs_len) {
+        return ASPF_BC_ERR_UNSUPPORTED;
+    }
+    size_t cur = outer.val_start;
+    bc_der_tlv_t fld;
+    if (!bc_der_read_tlv(tbs, cur, outer.val_end, &fld)) {
+        return ASPF_BC_ERR_UNSUPPORTED;
+    }
+    if (fld.tag == 0xA0u) {
+        cur = fld.val_end;
+        if (!bc_der_read_tlv(tbs, cur, outer.val_end, &fld)) {
+            return ASPF_BC_ERR_UNSUPPORTED;
+        }
+    }
+    bc_der_tlv_t serial = fld;
+    bc_der_tlv_t sig_alg, issuer, validity, subject, spki;
+    if (serial.tag != 0x02u ||
+        !bc_der_read_tlv(tbs, serial.val_end, outer.val_end, &sig_alg) || sig_alg.tag != 0x30u ||
+        !bc_der_read_tlv(tbs, sig_alg.val_end, outer.val_end, &issuer) || issuer.tag != 0x30u ||
+        !bc_der_read_tlv(tbs, issuer.val_end, outer.val_end, &validity) || validity.tag != 0x30u ||
+        !bc_der_read_tlv(tbs, validity.val_end, outer.val_end, &subject) || subject.tag != 0x30u ||
+        !bc_der_read_tlv(tbs, subject.val_end, outer.val_end, &spki) || spki.tag != 0x30u) {
+        return ASPF_BC_ERR_UNSUPPORTED;
+    }
+    bc_der_tlv_t sa_oid;
+    if (!bc_der_read_tlv(tbs, sig_alg.val_start, sig_alg.val_end, &sa_oid) ||
+        sa_oid.tag != 0x06u || sa_oid.val_end != sig_alg.val_end ||
+        (sa_oid.val_end - sa_oid.val_start) != sizeof(k_ed25519_oid) ||
+        memcmp(tbs + sa_oid.val_start, k_ed25519_oid, sizeof(k_ed25519_oid)) != 0) {
+        return ASPF_BC_ERR_UNSUPPORTED;
+    }
+    bc_der_tlv_t not_before, not_after;
+    CFAbsoluteTime verify_at = 0.0;
+    if (!bc_der_read_tlv(tbs, validity.val_start, validity.val_end, &not_before) ||
+        !bc_der_read_tlv(tbs, not_before.val_end, validity.val_end, &not_after) ||
+        not_after.val_end != validity.val_end ||
+        !bc_der_parse_time_cf(tbs, &not_before, &verify_at)) {
+        return ASPF_BC_ERR_UNSUPPORTED;
+    }
+
+    const uint8_t *aki_kid = NULL;
+    size_t aki_kid_len = 0u;
+    const uint8_t *aki_ser = NULL;
+    size_t aki_ser_len = 0u;
+    cur = spki.val_end;
+    while (cur < outer.val_end) {
+        bc_der_tlv_t opt;
+        if (!bc_der_read_tlv(tbs, cur, outer.val_end, &opt)) {
+            return ASPF_BC_ERR_UNSUPPORTED;
+        }
+        cur = opt.val_end;
+        if (opt.tag == 0xA3u) {
+            bc_der_tlv_t exts;
+            if (!bc_der_read_tlv(tbs, opt.val_start, opt.val_end, &exts) ||
+                exts.tag != 0x30u || exts.val_end != opt.val_end) {
+                return ASPF_BC_ERR_UNSUPPORTED;
+            }
+            size_t ep = exts.val_start;
+            while (ep < exts.val_end) {
+                bc_der_tlv_t ext, eoid, eval;
+                if (!bc_der_read_tlv(tbs, ep, exts.val_end, &ext) || ext.tag != 0x30u ||
+                    !bc_der_read_tlv(tbs, ext.val_start, ext.val_end, &eoid) || eoid.tag != 0x06u) {
+                    return ASPF_BC_ERR_UNSUPPORTED;
+                }
+                ep = ext.val_end;
+                size_t vp = eoid.val_end;
+                if (!bc_der_read_tlv(tbs, vp, ext.val_end, &eval)) {
+                    return ASPF_BC_ERR_UNSUPPORTED;
+                }
+                if (eval.tag == 0x01u) {
+                    if (!bc_der_read_tlv(tbs, eval.val_end, ext.val_end, &eval)) {
+                        return ASPF_BC_ERR_UNSUPPORTED;
+                    }
+                }
+                if (eval.tag == 0x04u &&
+                    (eoid.val_end - eoid.val_start) == sizeof(k_oid_aki) &&
+                    memcmp(tbs + eoid.val_start, k_oid_aki, sizeof(k_oid_aki)) == 0) {
+                    bc_der_tlv_t aki_seq;
+                    if (bc_der_read_tlv(tbs, eval.val_start, eval.val_end, &aki_seq) &&
+                        aki_seq.tag == 0x30u) {
+                        size_t ap = aki_seq.val_start;
+                        while (ap < aki_seq.val_end) {
+                            bc_der_tlv_t af;
+                            if (!bc_der_read_tlv(tbs, ap, aki_seq.val_end, &af)) { break; }
+                            ap = af.val_end;
+                            size_t alen = af.val_end - af.val_start;
+                            if (af.tag == 0x80u && alen > 0u && alen <= 256u) {
+                                aki_kid = tbs + af.val_start;
+                                aki_kid_len = alen;
+                            } else if (af.tag == 0x82u && alen > 0u && alen <= 20u) {
+                                aki_ser = tbs + af.val_start;
+                                aki_ser_len = alen;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Choose an anchor serial strictly distinct from `leaf.serial` unless AKI names
+     * the exact issuer serial (still distinct in full DER bytes below). */
+    uint8_t anc_ser_buf[21];
+    size_t anc_ser_len = 8u;
+    static const uint8_t k_def_ser[8] = { 0x7Au, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x01u };
+    size_t leaf_ser_len = serial.val_end - serial.val_start;
+    if (aki_ser != NULL &&
+        (aki_ser_len != leaf_ser_len || memcmp(aki_ser, tbs + serial.val_start, leaf_ser_len) != 0)) {
+        if ((aki_ser[0] & 0x80u) != 0u) {
+            anc_ser_buf[0] = 0x00u;
+            memcpy(anc_ser_buf + 1u, aki_ser, aki_ser_len);
+            anc_ser_len = aki_ser_len + 1u;
+        } else {
+            memcpy(anc_ser_buf, aki_ser, aki_ser_len);
+            anc_ser_len = aki_ser_len;
+        }
+    } else {
+        memcpy(anc_ser_buf, k_def_ser, 8u);
+        if (leaf_ser_len == 8u && memcmp(tbs + serial.val_start, anc_ser_buf, 8u) == 0) {
+            anc_ser_buf[7] ^= 0x01u;
+        }
+    }
+
+    size_t issuer_raw_len = issuer.val_end - issuer.raw_start;
+    size_t val_raw_len = validity.val_end - validity.raw_start;
+
+    /* Optional SKI extension mirroring AKI.keyIdentifier. */
+    size_t ski_oct_inner = 1u + bc_der_len_size(aki_kid_len) + aki_kid_len;
+    size_t ski_ext_val = 1u + bc_der_len_size(ski_oct_inner) + ski_oct_inner;
+    size_t ski_ext_inner = 5u + ski_ext_val; /* 06 03 55 1D 0E + extnValue */
+    size_t ski_ext_total = (aki_kid != NULL) ? (1u + bc_der_len_size(ski_ext_inner) + ski_ext_inner) : 0u;
+
+    size_t exts_seq_inner = sizeof(k_ext_bc) + sizeof(k_ext_ku) + ski_ext_total;
+    size_t exts_seq_total = 1u + bc_der_len_size(exts_seq_inner) + exts_seq_inner;
+    size_t exts_a3_total = 1u + bc_der_len_size(exts_seq_total) + exts_seq_total;
+
+    size_t ser_tlv_total = 1u + bc_der_len_size(anc_ser_len) + anc_ser_len;
+    size_t anc_tbs_inner = sizeof(k_v3_ver) + ser_tlv_total + sizeof(k_ed25519_alg) +
+        issuer_raw_len + val_raw_len + issuer_raw_len + 44u + exts_a3_total;
+    size_t anc_tbs_total = 1u + bc_der_len_size(anc_tbs_inner) + anc_tbs_inner;
+    size_t anc_cert_inner = anc_tbs_total + sizeof(k_ed25519_alg) + 67u;
+    size_t anc_cert_total = 1u + bc_der_len_size(anc_cert_inner) + anc_cert_inner;
+
+    size_t leaf_cert_inner = (size_t)tbs_len + sizeof(k_ed25519_alg) + 67u;
+    size_t leaf_cert_total = 1u + bc_der_len_size(leaf_cert_inner) + leaf_cert_inner;
+
+    uint8_t *leaf_der = (uint8_t *)malloc(leaf_cert_total);
+    uint8_t *anc_der = (uint8_t *)malloc(anc_cert_total);
+    if (leaf_der == NULL || anc_der == NULL) {
+        free(leaf_der);
+        free(anc_der);
+        return ASPF_BC_ERR_NO_MEMORY;
+    }
+
+    size_t lp = 0u;
+    lp += bc_der_write_tl(leaf_der + lp, 0x30u, leaf_cert_inner);
+    memcpy(leaf_der + lp, tbs, (size_t)tbs_len); lp += (size_t)tbs_len;
+    memcpy(leaf_der + lp, k_ed25519_alg, sizeof(k_ed25519_alg)); lp += sizeof(k_ed25519_alg);
+    leaf_der[lp++] = 0x03u; leaf_der[lp++] = 0x41u; leaf_der[lp++] = 0x00u;
+    memcpy(leaf_der + lp, sig64, 64u); lp += 64u;
+
+    size_t ap = 0u;
+    ap += bc_der_write_tl(anc_der + ap, 0x30u, anc_cert_inner);
+    ap += bc_der_write_tl(anc_der + ap, 0x30u, anc_tbs_inner);
+    memcpy(anc_der + ap, k_v3_ver, sizeof(k_v3_ver)); ap += sizeof(k_v3_ver);
+    ap += bc_der_write_tl(anc_der + ap, 0x02u, anc_ser_len);
+    memcpy(anc_der + ap, anc_ser_buf, anc_ser_len); ap += anc_ser_len;
+    memcpy(anc_der + ap, k_ed25519_alg, sizeof(k_ed25519_alg)); ap += sizeof(k_ed25519_alg);
+    memcpy(anc_der + ap, tbs + issuer.raw_start, issuer_raw_len); ap += issuer_raw_len;
+    memcpy(anc_der + ap, tbs + validity.raw_start, val_raw_len); ap += val_raw_len;
+    memcpy(anc_der + ap, tbs + issuer.raw_start, issuer_raw_len); ap += issuer_raw_len;
+    /* SPKI: SEQUENCE { SEQUENCE { OID 1.3.101.112 }, BIT STRING (0, pub32) } (44 bytes). */
+    anc_der[ap++] = 0x30u; anc_der[ap++] = 0x2Au;
+    memcpy(anc_der + ap, k_ed25519_alg, sizeof(k_ed25519_alg)); ap += sizeof(k_ed25519_alg);
+    anc_der[ap++] = 0x03u; anc_der[ap++] = 0x21u; anc_der[ap++] = 0x00u;
+    memcpy(anc_der + ap, pub32, 32u); ap += 32u;
+    ap += bc_der_write_tl(anc_der + ap, 0xA3u, exts_seq_total);
+    ap += bc_der_write_tl(anc_der + ap, 0x30u, exts_seq_inner);
+    memcpy(anc_der + ap, k_ext_bc, sizeof(k_ext_bc)); ap += sizeof(k_ext_bc);
+    memcpy(anc_der + ap, k_ext_ku, sizeof(k_ext_ku)); ap += sizeof(k_ext_ku);
+    if (aki_kid != NULL) {
+        ap += bc_der_write_tl(anc_der + ap, 0x30u, ski_ext_inner);
+        anc_der[ap++] = 0x06u; anc_der[ap++] = 0x03u;
+        anc_der[ap++] = 0x55u; anc_der[ap++] = 0x1Du; anc_der[ap++] = 0x0Eu;
+        ap += bc_der_write_tl(anc_der + ap, 0x04u, ski_oct_inner);
+        ap += bc_der_write_tl(anc_der + ap, 0x04u, aki_kid_len);
+        memcpy(anc_der + ap, aki_kid, aki_kid_len); ap += aki_kid_len;
+    }
+    memcpy(anc_der + ap, k_ed25519_alg, sizeof(k_ed25519_alg)); ap += sizeof(k_ed25519_alg);
+    anc_der[ap++] = 0x03u; anc_der[ap++] = 0x41u; anc_der[ap++] = 0x00u;
+    memset(anc_der + ap, 0, 64u); ap += 64u;
+    if (ap == lp && memcmp(anc_der, leaf_der, lp) == 0) {
+        anc_der[ap - 1u] ^= 0x01u;
+    }
+
+    int32_t rc = ASPF_BC_ERR_INVALID_SIGNATURE;
+    CFDataRef leaf_cf = CFDataCreateWithBytesNoCopy(
+        kCFAllocatorDefault, leaf_der, (CFIndex)lp, kCFAllocatorNull
+    );
+    CFDataRef anc_cf = CFDataCreateWithBytesNoCopy(
+        kCFAllocatorDefault, anc_der, (CFIndex)ap, kCFAllocatorNull
+    );
+    SecCertificateRef leaf_cert = (leaf_cf != NULL) ? SecCertificateCreateWithData(NULL, leaf_cf) : NULL;
+    SecCertificateRef anc_cert = (anc_cf != NULL) ? SecCertificateCreateWithData(NULL, anc_cf) : NULL;
+    SecPolicyRef pol = NULL;
+    CFArrayRef certs = NULL;
+    CFArrayRef anchors = NULL;
+    SecTrustRef trust = NULL;
+    CFDateRef vdate = NULL;
+
+    if (leaf_cert != NULL && anc_cert != NULL) {
+        pol = SecPolicyCreateBasicX509();
+        const void *cert_items[1] = { leaf_cert };
+        const void *anc_items[1] = { anc_cert };
+        certs = CFArrayCreate(kCFAllocatorDefault, cert_items, 1, &kCFTypeArrayCallBacks);
+        anchors = CFArrayCreate(kCFAllocatorDefault, anc_items, 1, &kCFTypeArrayCallBacks);
+        vdate = CFDateCreate(kCFAllocatorDefault, verify_at);
+        if (pol != NULL && certs != NULL && anchors != NULL && vdate != NULL &&
+            SecTrustCreateWithCertificates(certs, pol, &trust) == errSecSuccess &&
+            trust != NULL &&
+            SecTrustSetAnchorCertificates(trust, anchors) == errSecSuccess &&
+            SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess &&
+            SecTrustSetVerifyDate(trust, vdate) == errSecSuccess) {
+            CFErrorRef err = NULL;
+            Boolean ok = SecTrustEvaluateWithError(trust, &err);
+            if (err != NULL) { CFRelease(err); }
+            rc = ok ? ASPF_BC_OK : ASPF_BC_ERR_INVALID_SIGNATURE;
+        }
+    }
+
+    if (vdate != NULL) { CFRelease(vdate); }
+    if (trust != NULL) { CFRelease(trust); }
+    if (anchors != NULL) { CFRelease(anchors); }
+    if (certs != NULL) { CFRelease(certs); }
+    if (pol != NULL) { CFRelease(pol); }
+    if (anc_cert != NULL) { CFRelease(anc_cert); }
+    if (leaf_cert != NULL) { CFRelease(leaf_cert); }
+    if (anc_cf != NULL) { CFRelease(anc_cf); }
+    if (leaf_cf != NULL) { CFRelease(leaf_cf); }
+    free(anc_der);
+    free(leaf_der);
+    return rc;
+}
+
 #else /* !__APPLE__ */
 
 void aspf_bc_zero(uint8_t *buf, uint32_t len) {
@@ -2314,6 +2742,25 @@ int32_t aspf_bc_ecdh_agree(
 ) {
     (void)priv_handle; (void)pub_handle; (void)out; (void)out_cap;
     if (out_len != NULL) { *out_len = 0u; }
+    return ASPF_BC_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_bc_digest_sha256(const uint8_t *data, uint64_t len, uint8_t *out) {
+    (void)data; (void)len; (void)out;
+    return ASPF_BC_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_bc_digest_sha1(const uint8_t *data, uint64_t len, uint8_t *out) {
+    (void)data; (void)len; (void)out;
+    return ASPF_BC_ERR_UNSUPPORTED;
+}
+
+int32_t aspf_bc_ed25519_verify_x509(
+    const uint8_t *pub32, uint32_t pub_len,
+    const uint8_t *tbs, uint32_t tbs_len,
+    const uint8_t *sig64, uint32_t sig_len
+) {
+    (void)pub32; (void)pub_len; (void)tbs; (void)tbs_len; (void)sig64; (void)sig_len;
     return ASPF_BC_ERR_UNSUPPORTED;
 }
 

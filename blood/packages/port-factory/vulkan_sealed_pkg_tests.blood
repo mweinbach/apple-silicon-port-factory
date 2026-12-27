@@ -4,7 +4,7 @@
 /// `FactoryVulkanStoreFs` `port-vulkan-package-v1` checks.
 namespace port_factory
 
-priv fn vkpt_sha256_str(s: str) -> str {
+priv fn vkpt_sha256_str(s: str) -> str needs { win32_bcrypt.BcryptAppleFfi } {
     let raw: [u8] = s
     win32_vulkan.mvk_sha256_hex(raw)
 }
@@ -21,6 +21,7 @@ priv fn vkpt_symlink(target: str, link: str) needs { std.sys.Process, std.r#test
 }
 
 test "parse_shader_kit_sums accepts canonical lines and rejects malformed or duplicate entries" {
+    provide { win32_bcrypt.BcryptAppleFfi } {
     let h1 = vkpt_sha256_str("factory")
     let h2 = vkpt_sha256_str("driver")
     let ok = try parse_shader_kit_sums("$h1  port-factory\n$h2  moltenvk/sealed/libMoltenVK.dylib\n")
@@ -52,10 +53,11 @@ test "parse_shader_kit_sums accepts canonical lines and rejects malformed or dup
         let r = try parse_shader_kit_sums(bad)
         std.r#test.assert_msg(r.is_err(), "expected rejection for: $bad")
     }
+    }
 }
 
 test "shader_kit verifies private copies, rejects tamper, symlink alias, exe and notice mismatch" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, win32_bcrypt.BcryptAppleFfi } {
         let tmp = std.r#test.TempDir.with_prefix("pf_vk_kit_")?
         let root = tmp.path().clone()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -156,7 +158,7 @@ test "shader_kit verifies private copies, rejects tamper, symlink alias, exe and
 }
 
 test "check_vulkan_input_paths and check_sealed_vulkan_extras reject unsafe layouts" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, win32_bcrypt.BcryptAppleFfi } {
         let tmp = std.r#test.TempDir.with_prefix("pf_vk_layout_")?
         let root = tmp.path().clone()
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -263,7 +265,7 @@ test "bundle-app and steam-convert CLI validates sealed Vulkan packaging flags" 
 }
 
 test "sealed Vulkan static AOT plist wiring and flag guards" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks, port_guest_mem.GuestMemSys } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
         let base_plist = "<plist><dict><key>LSMinimumSystemVersion</key><string>27.0.0</string></dict></plist>\n"
         let with_aot = mark_bundle_static_aot_plist(base_plist, 2u64, .Some("0x140000000"))?
         let pinned = pf_insert_plist_entry(with_aot, win32_vulkan.mvk_package_plist_entry("deadbeef"))?

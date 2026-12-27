@@ -322,7 +322,7 @@ test "SPIR-V optimizer, cleanup, mixed-msl compiler, and rejection rules" {
 }
 
 test "tracked handle ambiguity, required batch zeroing, and last_present snapshot" {
-    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
         let tbl: Map<u64, Map<u64, MvkTrackedSlot<u32>>> = Map.new()
         tracked_insert(mut tbl, 1u64, 42u64, .Ok(10u32))
         tracked_insert(mut tbl, 2u64, 42u64, .Ok(20u32))
@@ -456,7 +456,7 @@ test "tracked handle ambiguity, required batch zeroing, and last_present snapsho
 priv fn test_live_mvk_setup_device(
     mut st: VulkanBridgeState,
     mut g: MvkBump,
-) -> (u64, u64, u64, u64, u64, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+) -> (u64, u64, u64, u64, u64, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
     let ci = mvk_alloc(mut g, 64u64)
     port_guest_mem.GuestMemSys.wr_u32(ci, 1u32)
     let p_inst = mvk_alloc(mut g, 8u64)
@@ -516,7 +516,7 @@ priv fn test_live_create_module(
     mut g: MvkBump,
     dev: u64,
     words: [u32],
-) -> (u64, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+) -> (u64, u64) needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
     let (ptr, sz) = mvk_write_words(mut g, words)
     let ci = mvk_alloc(mut g, 40u64)
     port_guest_mem.GuestMemSys.wr_u32(ci, 16u32)
@@ -581,7 +581,7 @@ priv fn test_live_call_create_pipes(
     infos: u64,
     alloc_ptr: u64,
     outs: u64,
-) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys } {
+) -> u64 needs { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
     let rsp = mvk_alloc(mut g, 64u64)
     port_guest_mem.GuestMemSys.wr_u64(rsp + 0x20u64, alloc_ptr)
     port_guest_mem.GuestMemSys.wr_u64(rsp + 0x28u64, outs)
@@ -610,7 +610,7 @@ test "env-gated live MoltenVK PORT_VULKAN_SHADER_MODE graphics and compute admis
         ("capture", false),
         ("cache-only", false),
     ]
-    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
         for mi in 0u64..modes.len() {
             let smode = modes[mi].0
             let cache_only = modes[mi].1
@@ -808,7 +808,7 @@ test "env-gated live MoltenVK mixed-msl compute GPU dispatch readback" {
     }
     let .Some(dylib) = dylib_opt else { return }
     let comp = test_compute_spv()
-    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
         let vars: Vec<(str, str)> = [
             ("PORT_VULKAN_BACKEND", "moltenvk"),
             ("PORT_VULKAN_DYLIB", dylib.clone()),

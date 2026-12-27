@@ -265,13 +265,15 @@ test "mvk_store path validation and unavailable default layer" {
     assert mvk_join_store_child("/tmp/s/", "a.spv") == .Ok("/tmp/s/a.spv")
     assert mvk_join_store_child("/tmp/s", "../x").is_err()
 
-    assert mvk_sha256_hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    assert mvk_sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    provide { win32_bcrypt.BcryptAppleFfi } {
+        assert mvk_sha256_hex(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert mvk_sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
     assert mvk_check_sha256_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     assert !mvk_check_sha256_hex("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855")
     assert !mvk_check_sha256_hex("abc")
 
-    provide { VulkanStoreFs.Unavailable } {
+    provide { VulkanStoreFs.Unavailable, win32_bcrypt.BcryptAppleFfi } {
         assert !VulkanStoreFs.is_available()
         assert (try VulkanStoreFs.read_file("/tmp/x", 16u64)) is .Err(.Unavailable)
         let req = test_sample_compute_req(false, 1u32)
@@ -283,14 +285,14 @@ test "mvk_store capture canonical json sha256 and conflict detection" {
     let mem = mem_store_new(.Some((27u16, 0u16)))
     defer std.sync.Shared.release_mutex(move mem)
     let req = test_sample_compute_req(false, 1u32)
-    let rec = mvk_request_to_recipe(req)
+    let rec = provide { win32_bcrypt.BcryptAppleFfi } { mvk_request_to_recipe(req) }
     let rec_json = mvk_encode_recipe_json(rec)
     let rec_str = (try std.text.from_utf8_slice(rec_json.view_of())).ok() ?? ""
     assert rec_str.starts_with("{\"driver\":{\"version\":[1,4,0],\"metadata_version\":1,\"flip_y\":false,\"argument_buffers\":false},\"stages\":[{\"stage\":32,\"words\":\"")
     assert rec_str.contains(",\"entry\":\"main\",\"specialization\":[[11,2147483939]]}],\"sets\":[[{\"binding\":1,\"kind\":7,\"count\":1,\"stages\":32},")
     assert rec_str.ends_with(",\"pushes\":[{\"stages\":32,\"offset\":0,\"size\":4}],\"graphics\":null}\n")
 
-    provide { TestMemVulkanStoreFs(mem) } {
+    provide { TestMemVulkanStoreFs(mem), win32_bcrypt.BcryptAppleFfi } {
         let key = match mvk_store_record_request("/cap", req) {
             .Ok(k) => k
             .Err(e) => {
@@ -453,11 +455,11 @@ test "mvk_store cache-only open lookup miss corruption and target check" {
     let mem = mem_store_new(.Some((27u16, 0u16)))
     defer std.sync.Shared.release_mutex(move mem)
     let req = test_sample_compute_req(false, 1u32)
-    let rec = mvk_request_to_recipe(req)
-    let key = mvk_sha256_hex(mvk_encode_recipe_json(rec).view_of())
+    let rec = provide { win32_bcrypt.BcryptAppleFfi } { mvk_request_to_recipe(req) }
     let mtlb = test_build_minimal_mtlb("main0", 2u8, 27u16, 0u16)
-    let mtlb_sha = mvk_sha256_hex(mtlb.view_of())
-    let msl_sha = mvk_sha256_hex(b"kernel void main0() {}")
+    let (key, mtlb_sha, msl_sha) = provide { win32_bcrypt.BcryptAppleFfi } {
+        (mvk_sha256_hex(mvk_encode_recipe_json(rec).view_of()), mvk_sha256_hex(mtlb.view_of()), mvk_sha256_hex(b"kernel void main0() {}"))
+    }
     let tc = "metal-offline/v1 sdk=macosx target=air64-apple-macosx27.0.0 compiler=test flags=-mtargetos=macosx27.0 -std=metal4.1"
     let info = MvkDirectInfo {
         metal_entry: "main0"
@@ -481,11 +483,11 @@ test "mvk_store cache-only open lookup miss corruption and target check" {
             }
         }]
     }
-    let inv_sha = mvk_sha256_hex(mvk_encode_inventory_json(inv).view_of())
+    let inv_sha = provide { win32_bcrypt.BcryptAppleFfi } { mvk_sha256_hex(mvk_encode_inventory_json(inv).view_of()) }
     let idx = MvkStoreIndex { sha256: inv_sha.clone(), inventory: move inv }
     let idx_bytes = mvk_encode_index_json(idx)
 
-    provide { TestMemVulkanStoreFs(mem) } {
+    provide { TestMemVulkanStoreFs(mem), win32_bcrypt.BcryptAppleFfi } {
         let _ = (try VulkanStoreFs.make_dir_all("/store")).ok()
         let _ = (try VulkanStoreFs.write_file_atomic("/store/$mtlb_sha.metallib", mtlb.view_of())).ok()
         let _ = (try VulkanStoreFs.write_file_atomic("/store/inventory.json", idx_bytes.view_of())).ok()

@@ -197,9 +197,9 @@ pub fn mvk_join_store_child(root: str, leaf: str) -> Result<str, VulkanStoreFsEr
     }
 }
 
-/// Compute lowercase 64-hex-character SHA-256 of `data`.
-pub fn mvk_sha256_hex(data: [u8]) -> str {
-    let sum = std.crypto.sha256(data)
+/// Compute lowercase 64-hex-character SHA-256 of `data` via Apple `CommonCrypto`.
+pub fn mvk_sha256_hex(data: [u8]) -> str needs { win32_bcrypt.BcryptAppleFfi } {
+    let sum = win32_bcrypt.sha256_bytes(data)
     let out: str = ""
     for i in 0u64..32u64 {
         std.text.push_hex_u64(mut out, sum[i].to_u64(), 2u64)
@@ -944,7 +944,7 @@ priv fn mvk_parse_index_json(data: [u8]) -> Result<MvkStoreIndex, MvkShaderFailu
 // Store I/O: capture (`record_request`, `record_linked`) & playback (`open`, `load`)
 // ---------------------------------------------------------------------------
 
-priv fn mvk_request_to_recipe(req: MvkProgramRequest) -> MvkRecipe {
+priv fn mvk_request_to_recipe(req: MvkProgramRequest) -> MvkRecipe needs { win32_bcrypt.BcryptAppleFfi } {
     let stages: Vec<MvkStageRequestDigest> = Vec.with_capacity(req.stages.len())
     for i in 0u64..req.stages.len() {
         let st = req.stages[i]
@@ -971,12 +971,12 @@ priv fn mvk_request_to_recipe(req: MvkProgramRequest) -> MvkRecipe {
     }
 }
 
-priv fn mvk_request_key(req: MvkProgramRequest) -> str {
+priv fn mvk_request_key(req: MvkProgramRequest) -> str needs { win32_bcrypt.BcryptAppleFfi } {
     let rec = mvk_request_to_recipe(req)
     mvk_sha256_hex(mvk_encode_recipe_json(rec).view_of())
 }
 
-priv fn mvk_check_recipe(id: str, r: MvkRecipe) -> Result<(), MvkShaderFailure> {
+priv fn mvk_check_recipe(id: str, r: MvkRecipe) -> Result<(), MvkShaderFailure> needs { win32_bcrypt.BcryptAppleFfi } {
     if mvk_sha256_hex(mvk_encode_recipe_json(r).view_of()) != id {
         return .Err(store_err("wrong Vulkan request key $id"))
     }
@@ -1021,7 +1021,7 @@ priv fn mvk_store_read_file(root: str, leaf: str) -> Result<Vec<u8>, MvkShaderFa
     }
 }
 
-priv fn mvk_store_read_blob(root: str, id: str, ext: str) -> Result<Vec<u8>, MvkShaderFailure> needs { VulkanStoreFs } {
+priv fn mvk_store_read_blob(root: str, id: str, ext: str) -> Result<Vec<u8>, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     if !mvk_check_sha256_hex(id) {
         return .Err(store_err("expected lowercase SHA-256"))
     }
@@ -1092,7 +1092,7 @@ priv fn mvk_store_ensure_writable(root: str) -> Result<(), MvkShaderFailure> nee
 priv fn mvk_store_record_request(
     root: str,
     req: MvkProgramRequest,
-) -> Result<str, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<str, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     if mvk_store_ensure_writable(root) is .Err(e) { return .Err(move e) }
     let stages: Vec<MvkStageRequestDigest> = Vec.with_capacity(req.stages.len())
     for i in 0u64..req.stages.len() {
@@ -1134,7 +1134,7 @@ priv fn mvk_store_record_request(
 priv fn mvk_store_record_linked(
     root: str,
     requests: [MvkProgramRequest],
-) -> Result<(), MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<(), MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     if mvk_store_ensure_writable(root) is .Err(e) { return .Err(move e) }
     if requests.is_empty() { return .Err(store_err("empty Vulkan batch")) }
     let keys: Vec<str> = Vec.with_capacity(requests.len())
@@ -1182,7 +1182,7 @@ priv fn mvk_verify_store_library(
     target: shader_types.MetalTarget,
     stage: u32,
     art: MvkStoreArtifact,
-) -> Result<(), MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<(), MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let kind: shader_types.ShaderStage = if stage == MVK_STAGE_VERTEX {
         .Vertex
     } else if stage == MVK_STAGE_FRAGMENT {
@@ -1216,7 +1216,7 @@ priv fn mvk_store_open(
     root: str,
     target_env: Option<str>,
     build_env: Option<str>,
-) -> Result<MvkOpenedStore, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<MvkOpenedStore, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     if !VulkanStoreFs.is_available() {
         return .Err(store_err("filesystem hook unavailable"))
     }
@@ -1352,7 +1352,7 @@ priv fn mvk_store_find_group(inv: MvkStoreInventory, key: str) -> Option<u64> {
 priv fn mvk_store_load(
     store: MvkOpenedStore,
     req: MvkProgramRequest,
-) -> Result<Vec<MvkDirectStage>, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<Vec<MvkDirectStage>, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let rec = mvk_request_to_recipe(req)
     let key = mvk_sha256_hex(mvk_encode_recipe_json(rec).view_of())
     let .Some(gidx) = mvk_store_find_group(store.index.inventory, key) else {
@@ -1381,7 +1381,7 @@ priv fn mvk_store_load(
 priv fn mvk_store_link_report(
     store: MvkOpenedStore,
     requests: [MvkProgramRequest],
-) -> Result<str, MvkShaderFailure> {
+) -> Result<str, MvkShaderFailure> needs { win32_bcrypt.BcryptAppleFfi } {
     if requests.is_empty() { return .Err(store_err("empty Vulkan batch")) }
     let keys: Vec<str> = Vec.with_capacity(requests.len())
     for i in 0u64..requests.len() {

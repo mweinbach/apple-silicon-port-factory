@@ -122,7 +122,7 @@ test "moltenvk surface creation marker matches Rust format" {
 }
 
 test "moltenvk vkCreateWin32SurfaceKHR reads hwnd at offset 32 and checks 40-byte range" {
-    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, TestMvkHwndSurfaceHook, MoltenVkSys } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, TestMvkHwndSurfaceHook, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
         let (base, len) = alloc_scratch(1u64)
         assert base != 0u64
         defer free_scratch(base, len)
@@ -194,7 +194,7 @@ test "moltenvk vkCreateWin32SurfaceKHR reads hwnd at offset 32 and checks 40-byt
 }
 
 test "VulkanBackend.None disables dispatch and invalid MoltenVk path fails honestly" {
-    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, std.sys.SystemEnv } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, win32_bcrypt.BcryptAppleFfi, std.sys.SystemEnv } {
         let st_none = VulkanBridgeState.new_with_backend(.None)?
         defer st_none.destroy_with_mvk()
         assert st_none.is_disabled() && !st_none.is_native() && !st_none.is_moltenvk()
@@ -214,7 +214,7 @@ test "VulkanBackend.None disables dispatch and invalid MoltenVk path fails hones
 }
 
 test "env-gated live MoltenVkDriver wiring smoke test via PORT_VULKAN_DYLIB" {
-    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, std.sys.SystemEnv } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, win32_bcrypt.BcryptAppleFfi, std.sys.SystemEnv } {
         let dylib_opt = opt_trimmed_non_empty(std.sys.Env.var("PORT_VULKAN_DYLIB"))
         assert resolve_vulkan_backend(.None, dylib_opt) == match dylib_opt {
             .Some(p) => .MoltenVk { dylib_path: .Some(p.clone()) }
@@ -381,7 +381,7 @@ test "moltenvk capture format bpp and disabled present helper" {
     assert mvk_capture_format_bpp(0u32).is_none()
     assert mvk_capture_format_bpp(100u32).is_none()
 
-    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, TestMvkHwndSurfaceHook, MoltenVkSys } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, TestMvkHwndSurfaceHook, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
         let st_none = VulkanBridgeState.new_at(DISPATCH_BASE)
         st_none.backend_kind = .Disabled
         let (rc, frame) = dispatch_present_with_capture(
@@ -418,7 +418,7 @@ test "moltenvk capture format bpp and disabled present helper" {
 }
 
 test "moltenvk swapchain guard restores 1x1 clobbered CAMetalLayer drawableSize" {
-    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys } {
+    provide { vulkan_resources.GpuSys, port_guest_mem.GuestMemSys, Win32SurfaceHook.Headless, MoltenVkSys, win32_bcrypt.BcryptAppleFfi } {
         let (base, len) = alloc_scratch(1u64)
         assert base != 0u64
         defer free_scratch(base, len)

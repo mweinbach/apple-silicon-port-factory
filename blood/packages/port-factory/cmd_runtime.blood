@@ -136,13 +136,13 @@ priv fn bytes_contains_ascii(haystack: [u8], needle: str) -> bool {
     false
 }
 
-priv fn sha256_file_hex_and_size(path: str) -> (u64, str) needs { std.sys.Fs } fails { CmdError } {
+priv fn sha256_file_hex_and_size(path: str) -> (u64, str) needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let data = try {
         shader_cache.read_regular_bytes(path, MAX_SDK_FILE_BYTES)?
     } catch {
         e => fail runtime_error("reading '$path': ${e.message()}")
     }
-    let digest = std.crypto.sha256(data.view_of())
+    let digest = win32_bcrypt.sha256_bytes(data.view_of())
     (data.len(), bytes_to_hex(digest, false))
 }
 
@@ -856,12 +856,12 @@ priv fn decode_cms_plist(path: str) -> factory_doctor.plist_xml.PlistDict needs 
     }
 }
 
-priv fn plist_has_cert_sha1(dict: factory_doctor.plist_xml.PlistDict, sha1_upper: str) -> bool {
+priv fn plist_has_cert_sha1(dict: factory_doctor.plist_xml.PlistDict, sha1_upper: str) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
     let .Some(v) = dict.get("DeveloperCertificates") else { return false }
     let .Array(certs) = v else { return false }
     for cert in certs {
         if cert is .Data(raw) && raw.len() < (1u64 << 61) {
-            let fp = bytes_to_hex(std.crypto.sha1(raw.view_of()), true)
+            let fp = bytes_to_hex(win32_bcrypt.sha1_bytes(raw.view_of()), true)
             if fp == sha1_upper {
                 return true
             }
@@ -884,7 +884,7 @@ priv fn plist_expiration_iso(dict: factory_doctor.plist_xml.PlistDict) -> Option
 
 priv fn cmd_ios_identities(
     opts: GlobalOptions,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let spec = factory_ios_sign.security_find_identity_command(true)
     let out = run_cmd_spec_checked(spec, "security find-identity")?
     let parsed = factory_ios_sign.parse_find_identity_output(out.stdout)
@@ -1312,7 +1312,7 @@ priv fn check_sdk_abi_markers(
 priv fn validate_sdk_dir(
     root_raw: str,
     refresh: bool,
-) -> (str, SdkManifest) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+) -> (str, SdkManifest) needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let root = resolve_or_norm(root_raw)
     let m = read_sdk_manifest(root)?
     for req in SDK_REQUIRED_FILES {
@@ -1485,7 +1485,7 @@ priv fn format_sdk_info_text(r: factory_json.SdkInfoReport) -> str {
 
 priv fn cmd_sdk_info(
     opts: GlobalOptions,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let .Some(root) = resolve_sdk_or_workspace_root(opts)? else {
         fail usage_error("No Runtime SDK or checkout found. Pass --runtime-sdk DIR or --workspace DIR")
     }
@@ -1522,7 +1522,7 @@ priv fn cmd_sdk_info(
 priv fn cmd_sdk_verify(
     opts: GlobalOptions,
     dir: str,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let resolved = resolve_cli_read_path(dir)
     if !is_sdk_dir(resolved) {
         fail verify_error("missing $SDK_MANIFEST_FILE in $dir")
@@ -1539,7 +1539,7 @@ priv fn cmd_sdk_verify(
 priv fn cmd_sdk_refresh_manifest(
     opts: GlobalOptions,
     dir: str,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let resolved = resolve_cli_read_path(dir)
     if !is_sdk_dir(resolved) {
         fail verify_error("missing $SDK_MANIFEST_FILE in $dir")
@@ -1658,7 +1658,7 @@ priv fn probe_path_tool(
 
 priv fn cmd_setup_check(
     opts: GlobalOptions,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let rows: Vec<factory_json.SetupPrerequisite> = []
 
     // 1. Runtime SDK

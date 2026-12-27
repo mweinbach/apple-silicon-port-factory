@@ -102,23 +102,14 @@ pub fn try_dispatch_unlocked_at(
             if !modal_dlgproc_handles_msg(slot, msg) {
                 return .Handled(0u64)
             }
-            let .Some(st) = CryptoSec1StateLease.take() else {
-                return .StateUnavailable
+            match slot {
+                SLOT_UI_SELECT_CA_DLG => cui_select_ca_dlgproc_leased(a.rcx, msg, a.r8, a.r9)
+                SLOT_UI_PROTECT_FAIL_DLG => cui_protect_failure_dlgproc_leased(a.rcx, msg, a.r8, a.r9)
+                SLOT_UI_CERTMGR_DLG => cui_certmgr_dlgproc_leased(a.rcx, msg, a.r8, a.r9)
+                SLOT_UI_ACUI_DLG => cui_acui_dlgproc_leased(a.rcx, msg, a.r8, a.r9)
+                SLOT_UI_SHEET_DLG => cui_sheet_dlgproc_leased(a.rcx, msg, a.r8, a.r9)
+                _ => .Handled(0u64)
             }
-            if st.destroyed {
-                CryptoSec1StateLease.put(move st)
-                return .Fallback
-            }
-            let res: u64 = match slot {
-                SLOT_UI_SELECT_CA_DLG => cui_select_ca_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
-                SLOT_UI_PROTECT_FAIL_DLG => cui_protect_failure_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
-                SLOT_UI_CERTMGR_DLG => cui_certmgr_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
-                SLOT_UI_ACUI_DLG => cui_acui_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
-                SLOT_UI_SHEET_DLG => cui_sheet_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
-                _ => 0u64
-            }
-            CryptoSec1StateLease.put(move st)
-            .Handled(res)
         }
         _ => .Fallback
     }

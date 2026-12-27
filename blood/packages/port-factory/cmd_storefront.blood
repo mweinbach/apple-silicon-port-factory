@@ -128,7 +128,7 @@ priv fn install_store_tool_impl(
     archive_opt: Option<str>,
     sha256_opt: Option<str>,
     version_opt: Option<str>,
-) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+) -> (str, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let (repo, def_ver, asset, def_hash, sub_dir, bin_name): (str, str, str, str, str, str) = match tool_id {
         "depot-downloader" | "depotdownloader" => (
             DEPOT_DL_REPO, DEPOT_DL_VERSION, DEPOT_DL_ASSET, DEPOT_DL_SHA256, "depotdownloader", "DepotDownloader"
@@ -239,7 +239,7 @@ priv fn install_store_tool_impl(
 priv fn cmd_steam_setup(
     opts: GlobalOptions,
     a: SteamSetupArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let existing = find_depot_downloader()
     if a.check_only {
         let installed = existing.is_some()
@@ -445,7 +445,7 @@ priv struct SteamPortArgs {
 priv fn cmd_steam_port(
     opts: GlobalOptions,
     a: SteamPortArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, port_guest_mem.GuestMemSys } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let (app_id, title, existing_dir, _) = resolve_steam_target(a.target, [])?
     let clean_title = factory_bundle.sanitize_app_name(title)
     let game_dir: str = match a.dir {
@@ -979,7 +979,7 @@ priv fn cmd_sdk_install_update(
     archive_raw: str,
     expected_sha: str,
     dest_opt: Option<str>,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     if !is_ascii_hex_str(expected_sha, .Some(64u64)) {
         fail usage_error("sdk-install-update: expected 64 hex SHA-256 digits")
     }
@@ -992,7 +992,7 @@ priv fn cmd_sdk_install_update(
     } catch {
         e => fail runtime_error("sdk-install-update: reading '$archive_raw': ${e.message()}")
     }
-    let actual_sha = bytes_to_hex(std.crypto.sha256(raw.view_of()), false)
+    let actual_sha = bytes_to_hex(win32_bcrypt.sha256_bytes(raw.view_of()), false)
     if !std.text.eq_ignore_ascii_case(actual_sha, expected_sha) {
         fail verify_error("sdk-install-update: archive SHA-256 mismatch (expected $expected_sha, got $actual_sha)")
     }

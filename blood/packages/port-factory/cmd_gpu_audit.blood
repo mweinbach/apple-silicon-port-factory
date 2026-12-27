@@ -973,7 +973,7 @@ priv fn cmd_shader_merge(
     shader_dirs_in: [str],
     pso_dirs_in: [str],
     out_raw: str,
-) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let out_dir = resolve_cli_read_path(out_raw)
     if factory_doctor.lstat_kind(out_dir).is_some() {
         fail usage_error("shader-merge: --out '$out_raw' already exists (must be a new directory)")
@@ -1001,7 +1001,7 @@ priv fn cmd_shader_merge(
             } catch {
                 e => fail map_report(e)
             }
-            let sha = bytes_to_hex(std.crypto.sha256(raw.view_of()), false)
+            let sha = bytes_to_hex(win32_bcrypt.sha256_bytes(raw.view_of()), false)
             let entries = try {
                 pso_manifest.parse_shader_records_strict(raw.view_of())?
             } catch {
@@ -1043,7 +1043,7 @@ priv fn cmd_shader_merge(
         }
         let out_rec = std.path.join(out_shaders, pso_manifest.SHADER_MANIFEST_RECORDS_FILE)
         let framed_bytes = std.bytes.Bytes.into_vec(move framed)
-        let out_sha = bytes_to_hex(std.crypto.sha256(framed_bytes.view_of()), false)
+        let out_sha = bytes_to_hex(win32_bcrypt.sha256_bytes(framed_bytes.view_of()), false)
         write_output_file_nofollow(out_rec, framed_bytes.view_of())?
 
         text.push_line("$out_rec  ${merged_entries.len()} records from $total_supplied supplied, $blob_count blobs, SHA-256 $out_sha")
@@ -1069,7 +1069,7 @@ priv fn cmd_shader_merge(
             } catch {
                 e => fail map_report(e)
             }
-            let sha = bytes_to_hex(std.crypto.sha256(raw.view_of()), false)
+            let sha = bytes_to_hex(win32_bcrypt.sha256_bytes(raw.view_of()), false)
             let parsed = pso_manifest.parse_records(raw.view_of())
             if !parsed.clean_tail {
                 fail verify_error("shader-merge: $rec_path has a torn or corrupt tail")
@@ -1098,7 +1098,7 @@ priv fn cmd_shader_merge(
             }
         }
         let encoded = index.encode_records()
-        let out_sha = bytes_to_hex(std.crypto.sha256(encoded.view_of()), false)
+        let out_sha = bytes_to_hex(win32_bcrypt.sha256_bytes(encoded.view_of()), false)
         let out_rec = std.path.join(out_pso, pso_manifest.RECORDS_FILE)
         write_output_file_nofollow(out_rec, encoded.view_of())?
 

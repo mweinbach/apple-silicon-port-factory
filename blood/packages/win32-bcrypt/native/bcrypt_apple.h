@@ -296,6 +296,31 @@ int32_t aspf_bc_ecdh_agree(
     uint32_t *out_len
 );
 
+/* Computes a one-shot SHA-256 digest (32 bytes) over `data[0..len)` via chunked
+ * `CC_SHA256_{Init,Update,Final}`. Supports `len > UINT32_MAX` and `len == 0`. */
+int32_t aspf_bc_digest_sha256(const uint8_t *data, uint64_t len, uint8_t *out);
+
+/* Computes a one-shot SHA-1 digest (20 bytes) over `data[0..len)` via chunked
+ * `CC_SHA1_{Init,Update,Final}`. Retained strictly for legacy digest compatibility
+ * (e.g. certificate thumbprints in Apple provisioning profiles). */
+int32_t aspf_bc_digest_sha1(const uint8_t *data, uint64_t len, uint8_t *out);
+
+/* Verifies an Ed25519 (OID 1.3.101.112) X.509 `TBSCertificate` signature using
+ * Apple's public `Security.framework` `SecTrustEvaluateWithError` against a
+ * freshly synthesized minimal v3 anchor certificate (distinct serial & DER bytes
+ * so identical-anchor short-circuiting cannot bypass signature verification).
+ * Returns `ASPF_BC_OK` if valid, `ASPF_BC_ERR_INVALID_SIGNATURE` if invalid,
+ * `ASPF_BC_ERR_UNSUPPORTED` if `tbs` is not a well-formed X.509 `TBSCertificate`
+ * (or on non-Apple platforms), or `ASPF_BC_ERR_INVALID_PARAM` / `NO_MEMORY`. */
+int32_t aspf_bc_ed25519_verify_x509(
+    const uint8_t *pub32,
+    uint32_t pub_len,
+    const uint8_t *tbs,
+    uint32_t tbs_len,
+    const uint8_t *sig64,
+    uint32_t sig_len
+);
+
 #ifdef __cplusplus
 }
 #endif

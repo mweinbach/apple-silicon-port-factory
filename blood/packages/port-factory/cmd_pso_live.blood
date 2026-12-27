@@ -72,7 +72,7 @@ priv fn list_external_volumes_df() -> Vec<factory_json.ExternalVolumeInfo> needs
 /// Verify recorded SHA-256 digests in `Contents/_CodeSignature/CodeResources`,
 /// `Contents/Resources/ShaderCache/precompiled.tsv`, `pso_manifest/records.p2m`,
 /// and `Contents/Resources/AotCache/*.aot` checksums for `bundle-verify --full`.
-priv fn verify_bundle_full_hashes(app_root: str) -> factory_json.BundleCheck needs { std.sys.Fs } {
+priv fn verify_bundle_full_hashes(app_root: str) -> factory_json.BundleCheck needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } {
     let contents = std.path.join(app_root, "Contents")
     let res_dir = std.path.join(contents, "Resources")
     let verified_items: u64 = 0u64
@@ -112,7 +112,7 @@ priv fn verify_bundle_full_hashes(app_root: str) -> factory_json.BundleCheck nee
                             }
                             match (try shader_cache.read_regular_bytes(target, MAX_X86_PE_BYTES)) {
                                 .Ok(raw) => {
-                                    let actual = std.crypto.sha256(raw.view_of())
+                                    let actual = win32_bcrypt.sha256_bytes(raw.view_of())
                                     if !std.bytes.eq(actual, expected.view_of()) {
                                         issues.push("SHA-256 mismatch in sealed resource '$rel'")
                                     } else {

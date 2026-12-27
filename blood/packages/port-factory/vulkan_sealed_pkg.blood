@@ -115,7 +115,7 @@ priv layer FactoryVulkanStoreFs: win32_vulkan.VulkanStoreFs needs { std.sys.Fs }
 // Utility helpers (SHA-256, unique temp dir, clean-env subprocesses)
 // ---------------------------------------------------------------------------
 
-priv fn pf_sha256_file(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { CmdError } {
+priv fn pf_sha256_file(path: str, max_bytes: u64) -> str needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let raw = try { std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)? } catch {
         e => fail runtime_error("read '$path': ${e.kind}")
     }
@@ -246,7 +246,7 @@ priv fn pf_kit_regular_file(root: str, name: str) -> str needs { std.sys.Fs } fa
     file
 }
 
-priv fn shader_kit_verify_file(kit: ShaderKit, name: str, file: str) needs { std.sys.Fs } fails { CmdError } {
+priv fn shader_kit_verify_file(kit: ShaderKit, name: str, file: str) needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let .Some(expected) = kit.hashes.get_view(name) else {
         fail verify_error("missing $name in shader kit SHA256SUMS")
     }
@@ -256,7 +256,7 @@ priv fn shader_kit_verify_file(kit: ShaderKit, name: str, file: str) needs { std
     }
 }
 
-priv fn shader_kit_open_with_exe(dir: str, running_exe: str) -> ShaderKit needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
+priv fn shader_kit_open_with_exe(dir: str, running_exe: str) -> ShaderKit needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let resolved_in = resolve_cli_read_path(dir)
     let root = try { std.sys.Fs.resolve(resolved_in)? } catch {
         e => fail usage_error("resolving --shader-kit '$dir': ${e.kind}")
@@ -295,7 +295,7 @@ priv fn shader_kit_copy_verified(
     kit: ShaderKit,
     name: str,
     executable: bool,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+) -> str needs { std.sys.Fs, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let src = pf_kit_regular_file(kit.root, name)?
     if executable {
         let st = try { std.sys.Fs.lstat(src)? } catch {
@@ -344,7 +344,7 @@ priv fn shader_kit_prepare_vulkan(
     kit: ShaderKit,
     moltenvk: str,
     notices: str,
-) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+) -> (str, str) needs { std.sys.Fs, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let drv_mem = shader_kit_member(kit, moltenvk)?
     let not_mem = shader_kit_member(kit, notices)?
     if drv_mem.is_none() && not_mem.is_none() {
@@ -697,7 +697,7 @@ priv struct VulkanLauncherSpec {
     scratch: str
 }
 
-priv fn install_vulkan_launcher(spec: VulkanLauncherSpec, kit_opt: Option<ShaderKit>) needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
+priv fn install_vulkan_launcher(spec: VulkanLauncherSpec, kit_opt: Option<ShaderKit>) needs { std.sys.Fs, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let launcher_dst = std.path.join(spec.macos_dir, spec.exec_ident)
     if kit_opt is .Some(kit) && kit.hashes.contains("port-game-launcher") {
         let src = shader_kit_copy_verified(kit, "port-game-launcher", true)?
@@ -873,7 +873,7 @@ priv fn pf_insert_plist_entry(plist_xml: str, entry: str) -> str fails { CmdErro
 priv fn cmd_bundle_app_vulkan(
     opts: GlobalOptions,
     a: BundleAppArgs,
-) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, port_guest_mem.GuestMemSys } fails { CmdError } {
+) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
     let cmd_label = a.command_name
     if a.source.is_empty() || factory_doctor.contains_nul(a.source) {
         fail usage_error("$cmd_label: invalid source path")
@@ -1373,7 +1373,7 @@ priv fn verify_vulkan_launch(
 priv fn verify_vulkan_bundle_checks(
     app_root: str,
     run_launch: bool,
-) -> Vec<factory_json.BundleCheck> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+) -> Vec<factory_json.BundleCheck> needs { std.sys.Fs, std.sys.Env, std.sys.Process, win32_bcrypt.BcryptAppleFfi } {
     let out: Vec<factory_json.BundleCheck> = []
     let contents = std.path.join(app_root, "Contents")
     if !port_manifest.is_directory(contents) { return out }

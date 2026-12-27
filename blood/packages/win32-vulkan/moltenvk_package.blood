@@ -207,7 +207,7 @@ priv fn mvk_read_rel_regular(root: str, rel: str) -> Result<Vec<u8>, MvkShaderFa
     }
 }
 
-priv fn mvk_read_capture_module_words(root: str, id: str) -> Result<Vec<u32>, MvkShaderFailure> needs { VulkanStoreFs } {
+priv fn mvk_read_capture_module_words(root: str, id: str) -> Result<Vec<u32>, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let data = match mvk_store_read_blob(root, id, "spv") {
         .Ok(d) => move d
         .Err(e) => return .Err(move e)
@@ -280,7 +280,7 @@ priv fn mvk_split_once_dot(name: str) -> Option<(str, str)> {
     .None
 }
 
-priv fn mvk_capture_open_internal(root: str) -> Result<MvkOpenedCapture, MvkShaderFailure> needs { VulkanStoreFs } {
+priv fn mvk_capture_open_internal(root: str) -> Result<MvkOpenedCapture, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     if !VulkanStoreFs.is_available() {
         return .Err(store_err("filesystem hook unavailable"))
     }
@@ -401,7 +401,7 @@ priv fn mvk_capture_unlinked_keys(cap: MvkOpenedCapture) -> Vec<str> {
 }
 
 /// Strictly open and validate a private Vulkan capture directory.
-pub fn mvk_capture_inspect(root: str) -> Result<MvkCaptureSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+pub fn mvk_capture_inspect(root: str) -> Result<MvkCaptureSummary, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let cap = match mvk_capture_open_internal(root) {
         .Ok(c) => move c
         .Err(e) => return .Err(move e)
@@ -458,7 +458,7 @@ pub fn mvk_store_inspect(
     root: str,
     target_env: Option<str>,
     build_env: Option<str>,
-) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let opened = match mvk_store_open(root, target_env, build_env) {
         .Ok(s) => move s
         .Err(e) => return .Err(move e)
@@ -499,7 +499,7 @@ pub fn mvk_store_verify_capture(
     capture_root: str,
     target_env: Option<str>,
     build_env: Option<str>,
-) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let opened = match mvk_store_open(store_root, target_env, build_env) {
         .Ok(s) => move s
         .Err(e) => return .Err(move e)
@@ -519,7 +519,7 @@ pub fn mvk_store_copy_canonical(
     dst_root: str,
     target_env: Option<str>,
     build_env: Option<str>,
-) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let src = match mvk_store_open(src_root, target_env, build_env) {
         .Ok(s) => move s
         .Err(e) => return .Err(move e)
@@ -590,7 +590,7 @@ pub fn mvk_capture_compile_to_msl(
     target: shader_types.MetalTarget,
     compiler_build: str,
     toolchain_id: str,
-) -> Result<MvkPreparedStoreBuild, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<MvkPreparedStoreBuild, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     if compiler_build.is_empty() || toolchain_id.is_empty() {
         return .Err(store_err("missing compiler build or Metal toolchain identity"))
     }
@@ -693,7 +693,7 @@ pub fn mvk_finalize_store_build(
     compiled_metallibs: [(str, Vec<u8>)],
     staging_dir: str,
     capture_root: str,
-) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<MvkStoreSummary, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     if (try VulkanStoreFs.make_dir_all(staging_dir)) is .Err(e) {
         return .Err(store_err(e.message()))
     }
@@ -774,7 +774,7 @@ pub struct MvkPackageDigests {
 }
 
 /// Compute the canonical `port-vulkan-package-v1` SHA-256 identity string.
-pub fn mvk_compute_package_id(d: MvkPackageDigests) -> str {
+pub fn mvk_compute_package_id(d: MvkPackageDigests) -> str needs { win32_bcrypt.BcryptAppleFfi } {
     let payload = "port-vulkan-package-v1\n${d.store_id}\n${d.renderer}\n${d.driver}\n${d.primary}\n${d.manifest}\n${d.notices}\n${d.direct3d}\n"
     let raw: [u8] = payload
     mvk_sha256_hex(raw)
@@ -851,7 +851,7 @@ pub fn mvk_package_for_signing(
     primary_rel: str,
     target_env: Option<str>,
     build_env: Option<str>,
-) -> Result<MvkPackageSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<MvkPackageSummary, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let notices = match mvk_read_rel_regular(contents, "$MVK_PACKAGE_ROOT/$MVK_PACKAGE_NOTICES") {
         .Ok(d) => move d
         .Err(e) => return .Err(move e)
@@ -997,7 +997,7 @@ pub fn mvk_package_verify(
     primary_rel: str,
     target_env: Option<str>,
     build_env: Option<str>,
-) -> Result<MvkPackageSummary, MvkShaderFailure> needs { VulkanStoreFs } {
+) -> Result<MvkPackageSummary, MvkShaderFailure> needs { VulkanStoreFs, win32_bcrypt.BcryptAppleFfi } {
     let pkg = match mvk_package_for_signing(contents, primary_rel, target_env, build_env) {
         .Ok(p) => move p
         .Err(e) => return .Err(move e)

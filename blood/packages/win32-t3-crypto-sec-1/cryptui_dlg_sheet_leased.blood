@@ -1,0 +1,499 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/cryptui/dlg132.rs (modal sheet host).
+// Derived from Wine 11.23 dlls/cryptui/ (LGPL-2.1-or-later).
+// Copyright the Wine project authors.
+
+/// Lease-split `SLOT_UI_SHEET_DLG` dialog procedure (`cui_sheet_dlgproc_leased`).
+///
+/// Releases `CryptoSec1StateLease` before every potentially guest-reentering
+/// `CryptoSec1Host` call (child dialog creation, `SendMessageW`, `EndDialog`,
+/// `DestroyWindow`, `call_guest`, etc.) and re-locates the active `SheetSession`
+/// by its stable `id` token on re-acquisition so nested calls into slot `0xA1`
+/// never observe `BUSY`.
+namespace win32_t3_crypto_sec_1
+
+priv fn find_sheet_by_id(st: CryptoSec1State, tok: u64) -> Option<u64> {
+    let i = st.active_sheets.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.active_sheets[i].id == tok { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sheet_leased_alloc(bytes: u64, zero: bool) -> u64
+    needs { port_guest_mem.GuestMemSys, CryptoSec1StateLease }
+{
+    cs1_with_leased_state { mut st => state_heap_alloc(mut st, bytes, zero) } ?? 0u64
+}
+
+priv fn sheet_leased_free(ptr: u64)
+    needs { port_guest_mem.GuestMemSys, CryptoSec1StateLease }
+{
+    if ptr == 0u64 { return }
+    let _ = cs1_with_leased_state { mut st => state_heap_free(mut st, ptr) }
+}
+
+priv fn sheet_send_notify_leased(
+    sheet_hwnd: u64,
+    page_hwnd: u64,
+    code: u32,
+    lp: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host, CryptoSec1StateLease } {
+    if page_hwnd == 0u64 || !CryptoSec1Host.is_window(page_hwnd) { return 0i64 }
+    CryptoSec1Host.set_window_long_ptr_w(page_hwnd, DWLP_MSGRESULT, 0i64)
+    let buf = sheet_leased_alloc(32u64, true)
+    if buf == 0u64 { return 0i64 }
+    wr_u64(buf + 0u64, sheet_hwnd)
+    wr_u64(buf + 8u64, 0u64)
+    wr_u32(buf + 16u64, code)
+    wr_u64(buf + 24u64, lp.cast_unsigned())
+    let _ = CryptoSec1Host.send_message_w(page_hwnd, WM_NOTIFY, 0u64, buf.cast_signed())
+    sheet_leased_free(buf)
+    if !CryptoSec1Host.is_window(page_hwnd) { return 0i64 }
+    CryptoSec1Host.get_window_long_ptr_w(page_hwnd, DWLP_MSGRESULT)
+}
+
+priv struct BuiltinPageSnap {
+    has_ed: bool
+    show_ed: bool
+    summary: str
+    items: Vec<str>
+}
+
+priv enum SelectTargetSnap {
+    Missing
+    Builtin(BuiltinPageSnap)
+    Custom { has_ed: bool, hwnd: u64 }
+}
+
+priv fn sheet_select_page_leased(
+    tok: u64,
+    sheet_hwnd: u64,
+    new_idx: u64,
+    notify_old: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec1Host, CryptoSec1StateLease } {
+    // 0 = fail, 1 = already selected, 2 = proceed (with optional old_h to notify)
+    let .Some((status, old_h)) = cs1_with_leased_state { mut st =>
+        let .Some(idx) = find_sheet_by_id(st, tok) else { return (0u8, 0u64) }
+        let nb = st.active_sheets[idx].builtin_pages.len()
+        let total = nb + st.active_sheets[idx].custom_pages.len()
+        if new_idx >= total { return (0u8, 0u64) }
+        let old_idx = st.active_sheets[idx].selected
+        if notify_old && old_idx == new_idx { return (1u8, 0u64) }
+        let oh = if notify_old && old_idx >= nb {
+            st.active_sheets[idx].custom_pages[old_idx - nb].hwnd
+        } else {
+            0u64
+        }
+        (2u8, oh)
+    } else {
+        return false
+    }
+    if status == 0u8 { return false }
+    if status == 1u8 { return true }
+    if old_h != 0u64 {
+        if sheet_send_notify_leased(sheet_hwnd, old_h, PSN_KILLACTIVE, 0i64) != 0i64 { return false }
+        if CryptoSec1Host.is_window(old_h) { CryptoSec1Host.show_window(old_h, SW_HIDE) }
+    }
+    let .Some(snap) = cs1_with_leased_state { mut st =>
+        let .Some(idx) = find_sheet_by_id(st, tok) else { return SelectTargetSnap.Missing }
+        let nb = st.active_sheets[idx].builtin_pages.len()
+        let total = nb + st.active_sheets[idx].custom_pages.len()
+        if new_idx >= total { return SelectTargetSnap.Missing }
+        st.active_sheets[idx].selected = new_idx
+        let has_ed = st.active_sheets[idx].has_editor
+        if new_idx < nb {
+            let ni = st.active_sheets[idx].builtin_pages[new_idx].items.len()
+            let items: Vec<str> = Vec.with_capacity(ni)
+            for j in 0u64..ni {
+                items.push(st.active_sheets[idx].builtin_pages[new_idx].items[j].clone())
+            }
+            SelectTargetSnap.Builtin(BuiltinPageSnap {
+                has_ed
+                show_ed: st.active_sheets[idx].builtin_pages[new_idx].editable_cert_props
+                summary: st.active_sheets[idx].builtin_pages[new_idx].summary.clone()
+                items: move items
+            })
+        } else {
+            SelectTargetSnap.Custom {
+                has_ed
+                hwnd: st.active_sheets[idx].custom_pages[new_idx - nb].hwnd
+            }
+        }
+    } else {
+        return false
+    }
+    match move snap {
+        .Missing => return false
+        .Builtin(bp) => {
+            CryptoSec1Host.set_dlg_item_text_w(sheet_hwnd, IDC_SUMMARY, bp.summary)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_SUMMARY, true)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_PAGE_LIST, true)
+            if bp.has_ed {
+                sheet_set_ctrl_vis(sheet_hwnd, IDC_FRIENDLY_LABEL, bp.show_ed)
+                sheet_set_ctrl_vis(sheet_hwnd, IDC_FRIENDLY_NAME, bp.show_ed)
+                sheet_set_ctrl_vis(sheet_hwnd, IDC_DESC_LABEL, bp.show_ed)
+                sheet_set_ctrl_vis(sheet_hwnd, IDC_DESCRIPTION, bp.show_ed)
+            }
+            let list = CryptoSec1Host.get_dlg_item(sheet_hwnd, IDC_PAGE_LIST)
+            if list != 0u64 {
+                let _ = CryptoSec1Host.send_message_w(list, LB_RESETCONTENT, 0u64, 0i64)
+                for j in 0u64..bp.items.len() {
+                    let _ = CryptoSec1Host.send_message_str_w(list, LB_ADDSTRING, 0u64, bp.items[j])
+                }
+            }
+        }
+        .Custom { has_ed, hwnd: ch } => {
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_SUMMARY, false)
+            sheet_set_ctrl_vis(sheet_hwnd, IDC_PAGE_LIST, false)
+            if has_ed {
+                sheet_set_ctrl_vis(sheet_hwnd, IDC_FRIENDLY_LABEL, false)
+                sheet_set_ctrl_vis(sheet_hwnd, IDC_FRIENDLY_NAME, false)
+                sheet_set_ctrl_vis(sheet_hwnd, IDC_DESC_LABEL, false)
+                sheet_set_ctrl_vis(sheet_hwnd, IDC_DESCRIPTION, false)
+            }
+            if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+                CryptoSec1Host.show_window(ch, SW_SHOW)
+                let _ = sheet_send_notify_leased(sheet_hwnd, ch, PSN_SETACTIVE, 0i64)
+            }
+        }
+    }
+    true
+}
+
+priv fn sheet_custom_page_count(tok: u64) -> u64 needs { CryptoSec1StateLease } {
+    cs1_with_leased_state { mut st =>
+        let .Some(idx) = find_sheet_by_id(st, tok) else { return 0u64 }
+        st.active_sheets[idx].custom_pages.len()
+    } ?? 0u64
+}
+
+priv fn sheet_custom_page_hwnd(tok: u64, i: u64) -> u64 needs { CryptoSec1StateLease } {
+    cs1_with_leased_state { mut st =>
+        let .Some(idx) = find_sheet_by_id(st, tok) else { return 0u64 }
+        if i >= st.active_sheets[idx].custom_pages.len() { return 0u64 }
+        st.active_sheets[idx].custom_pages[i].hwnd
+    } ?? 0u64
+}
+
+priv fn sheet_apply_all_leased(
+    tok: u64,
+    sheet_hwnd: u64,
+    is_ok: bool,
+) -> bool needs { port_guest_mem.GuestMemSys, CryptoSec1Host, CryptoSec1StateLease } {
+    let lp = if is_ok { 1i64 } else { 0i64 }
+    let nc = sheet_custom_page_count(tok)
+    for i in 0u64..nc {
+        let ch = sheet_custom_page_hwnd(tok, i)
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+            if sheet_send_notify_leased(sheet_hwnd, ch, PSN_APPLY, lp) != 0i64 { return false }
+        }
+    }
+    let ed_opt = cs1_with_leased_state { mut st =>
+        let .Some(idx) = find_sheet_by_id(st, tok) else { return Option<(u64, str, str)>.None }
+        if !st.active_sheets[idx].has_editor { return Option<(u64, str, str)>.None }
+        Option.Some((
+            st.active_sheets[idx].editor.cert,
+            st.active_sheets[idx].editor.saved_friendly.clone(),
+            st.active_sheets[idx].editor.saved_description.clone(),
+        ))
+    } ?? .None
+    if ed_opt is .Some((cert, saved_f, saved_d)) {
+        let cf = CryptoSec1Host.get_dlg_item_text_w(sheet_hwnd, IDC_FRIENDLY_NAME)
+        let cd = CryptoSec1Host.get_dlg_item_text_w(sheet_hwnd, IDC_DESCRIPTION)
+        if cf != saved_f {
+            let opt: Option<str> = if cf.is_empty() { .None } else { .Some(cf.clone()) }
+            if CryptoSec1Host.cert_set_property_wide(cert, CERT_FRIENDLY_NAME_PROP_ID, opt) {
+                let _ = cs1_with_leased_state { mut st =>
+                    if find_sheet_by_id(st, tok) is .Some(idx) {
+                        st.active_sheets[idx].editor.saved_friendly = cf.clone()
+                        st.active_sheets[idx].editor.changed = true
+                    }
+                }
+            }
+        }
+        if cd != saved_d {
+            let opt: Option<str> = if cd.is_empty() { .None } else { .Some(cd.clone()) }
+            if CryptoSec1Host.cert_set_property_wide(cert, CERT_DESCRIPTION_PROP_ID, opt) {
+                let _ = cs1_with_leased_state { mut st =>
+                    if find_sheet_by_id(st, tok) is .Some(idx) {
+                        st.active_sheets[idx].editor.saved_description = cd.clone()
+                        st.active_sheets[idx].editor.changed = true
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn sheet_cancel_leased(
+    tok: u64,
+    sheet_hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, CryptoSec1Host, CryptoSec1StateLease } {
+    let nc = sheet_custom_page_count(tok)
+    for i in 0u64..nc {
+        let ch = sheet_custom_page_hwnd(tok, i)
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+            if sheet_send_notify_leased(sheet_hwnd, ch, PSN_QUERYCANCEL, 0i64) != 0i64 { return }
+        }
+    }
+    for i in 0u64..nc {
+        let ch = sheet_custom_page_hwnd(tok, i)
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+            let _ = sheet_send_notify_leased(sheet_hwnd, ch, PSN_RESET, 0i64)
+        }
+    }
+    let _ = cs1_with_leased_state { mut st =>
+        if find_sheet_by_id(st, tok) is .Some(idx) {
+            st.active_sheets[idx].cancelled = true
+        }
+    }
+    CryptoSec1Host.end_dialog(sheet_hwnd, 0i64)
+}
+
+priv struct CustomPageLaunchSnap {
+    pfn: u64
+    fl: u32
+    hi: u64
+    pt: u64
+    psp_lp: i64
+    ansi: bool
+    tname: str
+    title: str
+}
+
+priv fn sheet_init_dialog_leased(
+    tok: u64,
+    hwnd: u64,
+    orig_area: HostRect,
+    has_ed: bool,
+    init_f: str,
+    init_d: str,
+    nc: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, CryptoSec1Host, CryptoSec1StateLease } {
+    let area = orig_area
+    if CryptoSec1Host.map_dialog_rect(hwnd, orig_area) is .Some(mapped) {
+        area = mapped
+        let _ = cs1_with_leased_state { mut st =>
+            if find_sheet_by_id(st, tok) is .Some(idx) {
+                st.active_sheets[idx].page_area = mapped
+            }
+        }
+    }
+    if has_ed {
+        CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_FRIENDLY_NAME, init_f)
+        CryptoSec1Host.set_dlg_item_text_w(hwnd, IDC_DESCRIPTION, init_d)
+    }
+    let aw = max_i32(area.right - area.left, 60i32)
+    let ah = max_i32(area.bottom - area.top, 40i32)
+    for i in 0u64..nc {
+        let snap_opt = cs1_with_leased_state { mut st =>
+            let .Some(idx) = find_sheet_by_id(st, tok) else { return Option<CustomPageLaunchSnap>.None }
+            if i >= st.active_sheets[idx].custom_pages.len() { return Option<CustomPageLaunchSnap>.None }
+            let pfn = st.active_sheets[idx].custom_pages[i].pfn_dlg_proc
+            let fl = st.active_sheets[idx].custom_pages[i].dw_flags
+            if pfn == 0u64 && (fl & PSP_DLGINDIRECT) == 0u32 { return Option<CustomPageLaunchSnap>.None }
+            Option.Some(CustomPageLaunchSnap {
+                pfn, fl
+                hi: st.active_sheets[idx].custom_pages[i].h_instance
+                pt: st.active_sheets[idx].custom_pages[i].psz_template
+                psp_lp: st.active_sheets[idx].custom_pages[i].psp_va.cast_signed()
+                ansi: st.active_sheets[idx].custom_pages[i].ansi
+                tname: st.active_sheets[idx].custom_pages[i].template_name.clone()
+                title: st.active_sheets[idx].custom_pages[i].title.clone()
+            })
+        } ?? .None
+        let .Some(p) = move snap_opt else { continue }
+        let ch: u64 = if (p.fl & PSP_DLGINDIRECT) != 0u32 {
+            CryptoSec1Host.create_dialog_indirect_param(p.hi, p.pt, hwnd, p.pfn, p.psp_lp, p.ansi)
+        } else if p.hi != 0u64 && p.pt != 0u64 && CryptoSec1Host.find_dialog_resource(p.hi, p.pt, p.tname, p.ansi) {
+            CryptoSec1Host.create_dialog_param(p.hi, p.pt, p.tname, hwnd, p.pfn, p.psp_lp, p.ansi)
+        } else {
+            let fb = build_child_template(p.title)
+            let fb_va = sheet_leased_alloc(fb.len(), false)
+            let c = if fb_va != 0u64 {
+                wr_bytes(fb_va, fb)
+                let r = CryptoSec1Host.create_dialog_indirect_param(p.hi, fb_va, hwnd, p.pfn, p.psp_lp, p.ansi)
+                sheet_leased_free(fb_va)
+                r
+            } else {
+                0u64
+            }
+            c
+        }
+        if ch != 0u64 && CryptoSec1Host.is_window(ch) {
+            CryptoSec1Host.move_window(ch, area.left, area.top, aw, ah, false)
+            CryptoSec1Host.show_window(ch, SW_HIDE)
+            let _ = cs1_with_leased_state { mut st =>
+                if find_sheet_by_id(st, tok) is .Some(idx) && i < st.active_sheets[idx].custom_pages.len() {
+                    st.active_sheets[idx].custom_pages[i].hwnd = ch
+                }
+            }
+        }
+        if !CryptoSec1Host.is_window(hwnd) { return 0u64 }
+    }
+    let done = cs1_with_leased_state { mut st =>
+        let .Some(idx) = find_sheet_by_id(st, tok) else { return true }
+        st.active_sheets[idx].accepted || st.active_sheets[idx].cancelled
+    } ?? true
+    if !CryptoSec1Host.is_window(hwnd) || done { return 0u64 }
+    let _ = sheet_select_page_leased(tok, hwnd, 0u64, false)
+    let (scb, sdata) = cs1_with_leased_state { mut st =>
+        let .Some(idx) = find_sheet_by_id(st, tok) else { return (0u64, 0u64) }
+        (st.active_sheets[idx].sheet_callback, st.active_sheets[idx].sheet_callback_data)
+    } ?? (0u64, 0u64)
+    if scb != 0u64 && CryptoSec1Host.is_valid_callback(scb) && CryptoSec1Host.can_invoke_guest_hooks() {
+        let _ = CryptoSec1Host.call_guest(scb, [hwnd, PSPCB_CREATE.to_u64(), sdata])
+    }
+    1u64
+}
+
+priv fn sheet_mark_accepted(tok: u64) needs { CryptoSec1StateLease } {
+    let _ = cs1_with_leased_state { mut st =>
+        if find_sheet_by_id(st, tok) is .Some(idx) {
+            st.active_sheets[idx].accepted = true
+        }
+    }
+}
+
+priv fn sheet_clear_busy(tok: u64) needs { CryptoSec1StateLease } {
+    let _ = cs1_with_leased_state { mut st =>
+        if find_sheet_by_id(st, tok) is .Some(idx) {
+            st.active_sheets[idx].busy = false
+        }
+    }
+}
+
+/// Dispatch `SLOT_UI_SHEET_DLG` without holding `CryptoSec1StateLease` across
+/// host/guest callbacks.
+pub fn cui_sheet_dlgproc_leased(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> CryptoSec1UnlockedResult needs { port_guest_mem.GuestMemSys, CryptoSec1Host, CryptoSec1StateLease } {
+    let .Some(st) = CryptoSec1StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        CryptoSec1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(idx) = find_sheet_idx(st, msg, hwnd, lp) else {
+        CryptoSec1StateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let tok = st.active_sheets[idx].id
+    if msg == WM_DESTROY {
+        st.active_sheets[idx].hwnd = 0u64
+        let nc = st.active_sheets[idx].custom_pages.len()
+        let to_destroy: Vec<u64> = Vec.with_capacity(nc)
+        for i in 0u64..nc {
+            let ch = st.active_sheets[idx].custom_pages[i].hwnd
+            st.active_sheets[idx].custom_pages[i].hwnd = 0u64
+            if ch != 0u64 { to_destroy.push(ch) }
+        }
+        CryptoSec1StateLease.put(move st)
+        for i in 0u64..to_destroy.len() {
+            let ch = to_destroy[i]
+            if CryptoSec1Host.is_window(ch) { CryptoSec1Host.destroy_window(ch) }
+        }
+        return .Handled(0u64)
+    }
+    if msg == PSM_GETCURRENTPAGEHWND {
+        let nb = st.active_sheets[idx].builtin_pages.len()
+        let sel = st.active_sheets[idx].selected
+        let cur = if sel >= nb && st.active_sheets[idx].custom_pages[sel - nb].hwnd != 0u64 {
+            st.active_sheets[idx].custom_pages[sel - nb].hwnd
+        } else {
+            hwnd
+        }
+        CryptoSec1StateLease.put(move st)
+        CryptoSec1Host.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, cur.cast_signed())
+        return .Handled(1u64)
+    }
+    if msg == PSM_CHANGED || msg == PSM_UNCHANGED {
+        CryptoSec1StateLease.put(move st)
+        let ab = CryptoSec1Host.get_dlg_item(hwnd, ID_APPLY)
+        if ab != 0u64 { CryptoSec1Host.enable_window(ab, msg == PSM_CHANGED) }
+        CryptoSec1Host.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, 1i64)
+        return .Handled(1u64)
+    }
+    if msg == WM_INITDIALOG {
+        st.active_sheets[idx].hwnd = hwnd
+        st.active_sheets[idx].init_hwnd_for_release = hwnd
+        let area = st.active_sheets[idx].page_area
+        let has_ed = st.active_sheets[idx].has_editor
+        let init_f = st.active_sheets[idx].editor.initial_friendly.clone()
+        let init_d = st.active_sheets[idx].editor.initial_description.clone()
+        let nc = st.active_sheets[idx].custom_pages.len()
+        CryptoSec1StateLease.put(move st)
+        return .Handled(sheet_init_dialog_leased(tok, hwnd, area, has_ed, init_f, init_d, nc))
+    }
+    if st.active_sheets[idx].busy {
+        CryptoSec1StateLease.put(move st)
+        if msg == WM_COMMAND || msg == WM_CLOSE || msg == PSM_SETCURSEL || msg == PSM_PRESSBUTTON {
+            CryptoSec1Host.post_message_w(hwnd, msg, wp, lp.cast_signed())
+        }
+        return .Handled(1u64)
+    }
+    st.active_sheets[idx].busy = true
+    CryptoSec1StateLease.put(move st)
+
+    let ret = 0u64
+    if msg == WM_CLOSE {
+        sheet_cancel_leased(tok, hwnd)
+        ret = 1u64
+    } else if msg == PSM_SETCURSEL {
+        let ok = sheet_select_page_leased(tok, hwnd, wp, true)
+        CryptoSec1Host.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, if ok { 1i64 } else { 0i64 })
+        ret = 1u64
+    } else if msg == PSM_PRESSBUTTON {
+        if wp == PSBTN_OK || wp == PSBTN_FINISH {
+            if sheet_apply_all_leased(tok, hwnd, true) {
+                sheet_mark_accepted(tok)
+                CryptoSec1Host.end_dialog(hwnd, IDOK.to_i64())
+            }
+        } else if wp == PSBTN_APPLYNOW {
+            let _ = sheet_apply_all_leased(tok, hwnd, false)
+        } else if wp == PSBTN_CANCEL {
+            sheet_cancel_leased(tok, hwnd)
+        }
+        CryptoSec1Host.set_window_long_ptr_w(hwnd, DWLP_MSGRESULT, 1i64)
+        ret = 1u64
+    } else if msg == WM_COMMAND {
+        let id = low_u16(wp)
+        let code = low_u16(wp >> 16u64)
+        if code == EN_CHANGE && (id.to_i32() == IDC_FRIENDLY_NAME || id.to_i32() == IDC_DESCRIPTION) {
+            let ab = CryptoSec1Host.get_dlg_item(hwnd, ID_APPLY)
+            if ab != 0u64 { CryptoSec1Host.enable_window(ab, true) }
+            ret = 1u64
+        } else if code == 0u16 {
+            if id.to_i32() == IDOK {
+                if sheet_apply_all_leased(tok, hwnd, true) {
+                    sheet_mark_accepted(tok)
+                    CryptoSec1Host.end_dialog(hwnd, IDOK.to_i64())
+                }
+                ret = 1u64
+            } else if id.to_i32() == ID_APPLY {
+                let _ = sheet_apply_all_leased(tok, hwnd, false)
+                ret = 1u64
+            } else if id.to_i32() == IDCANCEL {
+                sheet_cancel_leased(tok, hwnd)
+                ret = 1u64
+            } else if id >= IDC_TAB_BASE {
+                let total = cs1_with_leased_state { mut st =>
+                    let .Some(sidx) = find_sheet_by_id(st, tok) else { return 0u64 }
+                    st.active_sheets[sidx].builtin_pages.len() + st.active_sheets[sidx].custom_pages.len()
+                } ?? 0u64
+                let ti = (id - IDC_TAB_BASE).to_u64()
+                if ti < total {
+                    let _ = sheet_select_page_leased(tok, hwnd, ti, true)
+                    ret = 1u64
+                }
+            }
+        }
+    }
+    sheet_clear_busy(tok)
+    .Handled(ret)
+}
