@@ -206,7 +206,10 @@ pub fn is_export_va(va: u64) -> bool {
 }
 
 pub fn is_dispatch_va(va: u64) -> bool {
-    is_export_va(va) || decode_vtable_va(va).is_some()
+    is_export_va(va)
+        || decode_vtable_va(va).is_some()
+        || va == INTERNAL_RETIRE_THREAD_TLS_VA
+        || va == INTERNAL_ABANDON_MUTEXES_VA
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +384,15 @@ pub fn dispatch_va_at_with_host(
     if st.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_by_id_with_host(mut st, id, a)
+    }
+    if va == INTERNAL_RETIRE_THREAD_TLS_VA {
+        retire_thread_tls(mut st, MscorwksCoreHost.current_thread_id(), a.rcx)
+        return .Some(0u64)
+    }
+    if va == INTERNAL_ABANDON_MUTEXES_VA {
+        let tid = if a.rcx != 0u64 { a.u32(0u64) } else { MscorwksCoreHost.current_thread_id() }
+        abandon_mutexes(mut st, tid)
+        return .Some(0u64)
     }
     if decode_vtable_va(va) is .Some(target) {
         return .Some(dispatch_com_vtable(mut st, target.iface, target.slot, a))

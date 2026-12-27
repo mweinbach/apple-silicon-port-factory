@@ -44,6 +44,10 @@ pub const DATA_EXPORT_COUNT: u64 = 0u64
 pub const ORDINAL_EXPORT_COUNT: u64 = 0u64
 /// Exclusive upper bound of primary export dispatch tokens.
 pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
+/// Internal FLS callback dispatch VA retiring exiting-thread CLR TLS records.
+pub const INTERNAL_RETIRE_THREAD_TLS_VA: u64 = DISPATCH_BASE + 0x0000_F000u64
+/// Internal FLS callback dispatch VA abandoning private CLR mutexes on thread exit.
+pub const INTERNAL_ABANDON_MUTEXES_VA: u64 = DISPATCH_BASE + 0x0000_F010u64
 
 /// Base VA of internal COM vtable dispatch tokens (`0x1000` bytes = 256 slots per interface).
 pub const COM_VTABLE_BASE: u64 = DISPATCH_BASE + 0x0001_0000u64
@@ -300,6 +304,8 @@ pub struct MscorwksCoreState {
     pub ee_tls_callbacks: Vec<Option<EeTlsCallback>>
     pub ee_tls_records: Map<u32, u64>
     pub ee_tls_draining: Set<u32>
+    pub ee_fiber_tls_records: Map<u64, u64>
+    pub ee_fiber_tls_draining: Set<u64>
     pub ee_cookies: EeCookieTable
 
     // `zap573` private zapper handle table
@@ -366,6 +372,8 @@ pub fn MscorwksCoreState.new() -> MscorwksCoreState needs { port_guest_mem.Guest
         ee_tls_callbacks: move cbs
         ee_tls_records: Map.new()
         ee_tls_draining: Set.new()
+        ee_fiber_tls_records: Map.new()
+        ee_fiber_tls_draining: Set.new()
         ee_cookies: EeCookieTable.new()
         zappers: ZapperTable.new()
         state_managers: Map.new()
@@ -433,6 +441,8 @@ pub fn MscorwksCoreState.destroy_with_host(mut st: MscorwksCoreState) needs { po
     st.ee_tls_callbacks.clear()
     st.ee_tls_records.clear()
     st.ee_tls_draining.clear()
+    st.ee_fiber_tls_records.clear()
+    st.ee_fiber_tls_draining.clear()
     st.ee_cookies.clear()
     st.state_managers.clear()
     st.user_store.clear()

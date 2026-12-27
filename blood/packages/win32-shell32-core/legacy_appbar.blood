@@ -481,6 +481,28 @@ pub fn shell_app_bar_message(
 // SHLimitInputEdit@747 (`wine_edit.rs`)
 // ---------------------------------------------------------------------------
 
+priv fn cotask_alloc_size(
+    mut state: Shell32CoreState,
+    ptr: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    let sc = alloc_internal(mut state, 8u64)
+    if sc == 0u64 { return .None }
+    let _ = wr_u64(sc, 0u64)
+    let hr = Shell32CoreHost.co_get_malloc(1u32, sc)
+    let imalloc = rd_u64(sc) ?? 0u64
+    let _ = free_internal(mut state, sc)
+    if hr < 0i32 || imalloc == 0u64 || !readable_interface(imalloc, 7u64) {
+        if imalloc != 0u64 { com_call_release(mut state, imalloc) }
+        return .None
+    }
+    let sz_opt = match com_call(mut state, imalloc, 6u32, ptr, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) if v != std.u64.MAX => .Some(v)
+        _ => .None
+    }
+    com_call_release(mut state, imalloc)
+    sz_opt
+}
+
 pub fn read_cotask_limit_chars(
     mut state: Shell32CoreState,
     ptr: u64,
@@ -488,6 +510,8 @@ pub fn read_cotask_limit_chars(
     if ptr == 0u64 { return (S_OK, .None) }
     let sz_opt: Option<u64> = if Shell32CoreHost.guest_heap_size(ptr) is .Some(gs) {
         .Some(gs)
+    } else if cotask_alloc_size(mut state, ptr) is .Some(cs) {
+        .Some(cs)
     } else {
         internal_heap_size(state, ptr)
     }

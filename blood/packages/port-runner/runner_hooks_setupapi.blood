@@ -180,6 +180,24 @@ priv fn dispatch_setupapi_w25(
         return .Action(.Stop(.Fault { exit_code: EXIT_FAULT, reason: "setupapi VFS unavailable" }))
     }
     let idx_opt = win32_setupapi.export_index_from_va(va)
+    // Route `SetupDiGetClassDevs{A,W}(&GUID_DEVCLASS_DISPLAY, ...)` (non-interface,
+    // outside `WSHARD_DIAG`) to `win32-setupapi-b` so the returned `HDEVINFO` set
+    // and `DISPLAY_DEVINST` (`0x4450_0001`) stay consistent with `setupapi-b`
+    // (`SetupDiSetDevicePropertyW`, `SetupDiDeleteDevRegKey`, `CM_*`).
+    if idx_opt is .Some(0u64 | 1u64) && rcx != 0u64 && (r9 & 0x10u64) == 0u64 {
+        let lo = (try port_guest_mem.probe_ld64(rcx)).ok() ?? 0u64
+        let hi = (try port_guest_mem.probe_ld64(rcx + 8u64)).ok() ?? 0u64
+        if lo == 0x11CE_E325_4D36_E968u64 && hi == 0x1803_E12B_0008_C1BFu64 {
+            let entered = port_wave_abi.depth_enter(WSHARD_DIAG.to_u32())
+            if entered { let _ = port_wave_abi.depth_leave(WSHARD_DIAG.to_u32()) }
+            if entered {
+                let slot = if idx_opt == .Some(0u64) { 25u64 } else { 26u64 }
+                if setupapi_w25_call_b(slot, rcx, rdx, r8, r9, 0u64) is .Some(rax) {
+                    return .Value(.Some(rax))
+                }
+            }
+        }
+    }
     // `CM_Locate_DevNode{A,W}(out, NULL, flags)` returns `win32-setupapi-b` root `0x4450_0000`.
     if idx_opt is .Some(42u64 | 43u64) && rdx == 0u64 {
         let slot = if idx_opt == .Some(42u64) { 11u64 } else { 12u64 }

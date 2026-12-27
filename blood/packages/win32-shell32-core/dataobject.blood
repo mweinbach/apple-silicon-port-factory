@@ -811,3 +811,94 @@ pub fn shell_create_data_object(
     })
     return_com_interface(mut state, obj, iid_va, out_va)
 }
+
+priv fn drop_write_wide(out_va: u64, cch: u32, units: [u16]) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    Shell32CoreHost,
+} {
+    let n = low_u32(units.len())
+    if out_va == 0u64 { return n }
+    if cch == 0u32 { return 0u32 }
+    if !writable(out_va, cch.to_u64() * 2u64) { return 0u32 }
+    let cap = (cch - 1u32).to_u64()
+    let copy = if units.len() < cap { units.len() } else { cap }
+    for i in 0u64..copy { let _ = wr_u16(out_va + i * 2u64, units[i]) }
+    let _ = wr_u16(out_va + copy * 2u64, 0u16)
+    low_u32(copy)
+}
+
+priv fn drop_write_ansi(out_va: u64, cch: u32, bytes: [u8]) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    Shell32CoreHost,
+} {
+    let n = low_u32(bytes.len())
+    if out_va == 0u64 { return n }
+    if cch == 0u32 { return 0u32 }
+    if !writable(out_va, cch.to_u64()) { return 0u32 }
+    let cap = (cch - 1u32).to_u64()
+    let copy = if bytes.len() < cap { bytes.len() } else { cap }
+    for i in 0u64..copy { let _ = wr_u8(out_va + i, bytes[i]) }
+    let _ = wr_u8(out_va + copy, 0u8)
+    low_u32(copy)
+}
+
+/// Win32 `DragQueryFileA` / `DragQueryFileW` backed by `DROPFILES` in an `HGLOBAL`.
+pub fn shell_drag_query_file(
+    hdrop: u64,
+    i_file: u32,
+    out_va: u64,
+    cch: u32,
+    want_wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    if hdrop == 0u64 { return 0u32 }
+    let .Some(span) = Shell32CoreHost.global_lock_span(hdrop) else { return 0u32 }
+    defer Shell32CoreHost.global_unlock(hdrop)
+    if span.va == 0u64 || span.size < 20u64 { return 0u32 }
+    let .Some(p_files_u32) = rd_u32(span.va) else { return 0u32 }
+    let p_files = p_files_u32.to_u64()
+    let .Some(f_wide_u32) = rd_u32(span.va + 16u64) else { return 0u32 }
+    if p_files < 20u64 || p_files >= span.size { return 0u32 }
+    let src_wide = f_wide_u32 != 0u32
+    let pos = p_files
+    let count: u32 = 0u32
+    while true {
+        if src_wide {
+            if pos + 2u64 > span.size { return 0u32 }
+            let .Some(first) = rd_u16(span.va + pos) else { return 0u32 }
+            if first == 0u16 { break }
+            let start = pos
+            let cur: Vec<u16> = []
+            while pos + 2u64 <= span.size {
+                let .Some(u) = rd_u16(span.va + pos) else { return 0u32 }
+                pos += 2u64
+                if u == 0u16 { break }
+                if i_file == count { cur.push(u) }
+            }
+            if i_file == count {
+                if pos == start + 2u64 { return 0u32 }
+                if want_wide { return drop_write_wide(out_va, cch, cur.view_of()) }
+                let ares = Shell32CoreHost.wide_to_mb(0u32, 0u32, cur.view_of())
+                return if ares.ok { drop_write_ansi(out_va, cch, ares.bytes.view_of()) } else { 0u32 }
+            }
+        } else {
+            if pos + 1u64 > span.size { return 0u32 }
+            let .Some(first) = rd_u8(span.va + pos) else { return 0u32 }
+            if first == 0u8 { break }
+            let cur: Vec<u8> = []
+            while pos + 1u64 <= span.size {
+                let .Some(b) = rd_u8(span.va + pos) else { return 0u32 }
+                pos += 1u64
+                if b == 0u8 { break }
+                if i_file == count { cur.push(b) }
+            }
+            if i_file == count {
+                if !want_wide { return drop_write_ansi(out_va, cch, cur.view_of()) }
+                let wres = Shell32CoreHost.mb_to_wide(0u32, 0u32, cur.view_of())
+                return if wres.ok { drop_write_wide(out_va, cch, wres.units.view_of()) } else { 0u32 }
+            }
+        }
+        if count == std.u32.MAX - 1u32 { break }
+        count += 1u32
+    }
+    if i_file == std.u32.MAX { count } else { 0u32 }
+}

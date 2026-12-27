@@ -414,6 +414,8 @@ priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): Mscorw
 
     fn current_thread_id() -> u32 { std.sync.Shared.with_mutex(sh) { mut m => m.tid } }
     fn is_thread_a_fiber() -> bool { false }
+    fn current_fiber_id() -> u64 { 0u64 }
+    fn ensure_mutex_exit_fls(_tid: u32) {}
     fn runtime_started() -> bool { true }
     fn tls_alloc_runtime() -> Option<u32> {
         .Some(std.sync.Shared.with_mutex(sh) { mut m => {
@@ -748,6 +750,10 @@ test "slot 0x80 contract and DllRegistry registration match 82 exports" {
     assert is_export_va(iee_tok)
     assert is_dispatch_va(iee_tok)
     assert !is_dispatch_va(iee_tok + 1u64)
+    assert is_dispatch_va(INTERNAL_RETIRE_THREAD_TLS_VA)
+    assert !is_export_va(INTERNAL_RETIRE_THREAD_TLS_VA)
+    assert is_dispatch_va(INTERNAL_ABANDON_MUTEXES_VA)
+    assert !is_export_va(INTERNAL_ABANDON_MUTEXES_VA)
 
     // Seed target DLLs and confirm forwards resolve.
     reg.register_export("mscoree.dll", .Name("CorExitProcess"), .FnPtr(0x0000_9999_0001u64))

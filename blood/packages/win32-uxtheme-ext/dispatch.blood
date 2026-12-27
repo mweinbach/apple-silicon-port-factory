@@ -43,6 +43,9 @@ pub const INTERNAL_SET_PREFERRED_APP_MODE_VA: u64 = DISPATCH_BASE + 0x0001_00C0u
 /// Unexported internal bridge dispatch VA for ordinal `#136` `FlushMenuThemes`
 /// (invoked by `port-runner`'s `RunnerUxthemeBridgeHook` across `wuser32`).
 pub const INTERNAL_FLUSH_MENU_THEMES_VA: u64 = DISPATCH_BASE + 0x0001_00D0u64
+/// Unexported internal bridge dispatch VA for `animation_duration(part, state)`
+/// (`rcx = part: i32`, `rdx = state: i32`, `r8 = out_ms: *mut u32`).
+pub const INTERNAL_ANIMATION_DURATION_VA: u64 = DISPATCH_BASE + 0x0001_00E0u64
 
 priv fn dispatch_band_0(
     mut st: UxthemeExtState,
@@ -263,6 +266,20 @@ pub fn dispatch_va_at_with_host(
     if va == INTERNAL_FLUSH_MENU_THEMES_VA {
         flush_menu_themes()
         return .Some(0u64)
+    }
+    if va == INTERNAL_ANIMATION_DURATION_VA {
+        let out_va = a.r8
+        if out_va == 0u64 || !is_accessible(out_va, 4u64, true) {
+            return .Some(i32_to_rax(E_POINTER))
+        }
+        port_guest_mem.GuestMemSys.wr_u32(out_va, 0u32)
+        return match animation_duration(a.i32(0u64), a.i32(1u64)) {
+            .Some(ms) => {
+                port_guest_mem.GuestMemSys.wr_u32(out_va, ms)
+                .Some(i32_to_rax(S_OK))
+            }
+            .None => .Some(i32_to_rax(E_FAIL))
+        }
     }
     let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
     dispatch_by_id_with_host(mut st, id, a)

@@ -229,9 +229,18 @@ priv layer WaveInetCommCoreHost(
     }
 
     fn ras_combo_window_state(hwnd: u64) -> u32 {
-        // WaveHost does not expose non-subclassed system-class wndproc identity;
-        // distinguish invalid HWND (0) from valid unsupported HWND (2) honestly.
-        if wb_is_window(hwnd) { 2u32 } else { 0u32 }
+        if !wb_is_window(hwnd) { return 0u32 }
+        let (_, cur_tid) = wb_pid_tid() ?? (0u32, 0u32)
+        let .Some(wtid) = wb_window_tid(hwnd) else { return 2u32 }
+        if cur_tid == 0u32 || wtid != cur_tid { return 2u32 }
+        let .Some(cls) = wb_get_class_name(0x78u64, hwnd) else { return 2u32 }
+        if !wb_str_eq_ci(cls, "ComboBox") { return 2u32 }
+        let sa: [u64; 2] = [hwnd, 0xFFFF_FFF0u64] // GWL_STYLE
+        let style = if wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 4u64, sa) is .Some(r) { wb_u32(r.r0) } else { return 2u32 }
+        if (style & 0x30u32) != 0u32 { return 2u32 } // owner-draw fixed/variable
+        let pa: [u64; 2] = [hwnd, 0xFFFF_FFFCu64] // GWLP_WNDPROC
+        let proc = if wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, pa) is .Some(r) { r.r0 } else { return 2u32 }
+        if proc == 0xFFFF_0007u64 || proc == 0xFFFF_4000_2801_0040u64 { 1u32 } else { 2u32 }
     }
 
     fn send_message_a(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> Option<i64> {

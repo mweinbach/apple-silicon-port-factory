@@ -560,10 +560,12 @@ priv fn wave_op_sec_access_check_11(
         } else {
             let terr = win32_rt_base.tls_get_last_error()
             if terr == 1347u32 || tok_in == 0xFFFF_FFFF_FFFF_FFFBu64 {
+                let anon = terr == 1347u32
                 rep.r0 = 0u64
                 rep.r1 = 0u64
-                rep.ntstatus = WAVE_ST_ACCESS_DENIED
-                win32_rt_base.tls_set_last_error(5u32)
+                rep.win32_err = if anon { 1347u32 } else { 5u32 }
+                rep.ntstatus = if anon { 0xC000_00A6u32.cast_signed() } else { WAVE_ST_ACCESS_DENIED }
+                win32_rt_base.tls_set_last_error(rep.win32_err)
                 return port_wave_abi.WAVE_HOST_OK
             }
             let (prc, pimp) = wave_open_proc_imp_tok(h, page.0, page.0 + 8u64)

@@ -852,6 +852,11 @@ priv const KERNEL32_W25_OVERRIDES: [str; 30] = [
     "SetConsoleOutputCP"
 ]
 
+priv const SHELL32_DRAG_OVERRIDES: [str; 2] = [
+    "DragQueryFileA"
+    "DragQueryFileW"
+]
+
 priv fn init_and_register_w45(
     pa_range: Option<(u64, u64)>,
     mut reg: win32_abi_core.DllRegistry,
@@ -918,6 +923,10 @@ priv fn init_and_register_w45(
     let aud_idx = WSHARD_AUDIO.to_u64()
     if (b.shard_loaded_mask & (1u32 << WSHARD_AUDIO.to_u32())) != 0u32 && aud_idx < b.shard_exports.len() && !b.shard_exports[aud_idx].recs.is_empty() {
         apply_shard_dll_fn_overrides(mut reg, b.shard_exports[aud_idx], "winmm.dll")
+    }
+    let sh_idx = WSHARD_SHELL.to_u64()
+    if (b.shard_loaded_mask & (1u32 << WSHARD_SHELL.to_u32())) != 0u32 && sh_idx < b.shard_exports.len() && !b.shard_exports[sh_idx].recs.is_empty() {
+        apply_shard_dll_named_fn_overrides(mut reg, b.shard_exports[sh_idx], "shell32.dll", "shell32.dll", SHELL32_DRAG_OVERRIDES)
     }
     backfill_w45_companion_ordinals(mut reg)
     true
@@ -1036,6 +1045,10 @@ priv fn append_w45_mapper_exports(
     let aud_idx = WSHARD_AUDIO.to_u64()
     if aud_idx < cached.len() && !cached[aud_idx].recs.is_empty() {
         apply_shard_dll_eat_overrides(mut lists, cached[aud_idx], "winmm.dll")
+    }
+    let sh_idx = WSHARD_SHELL.to_u64()
+    if sh_idx < cached.len() && !cached[sh_idx].recs.is_empty() {
+        apply_shard_dll_named_eat_overrides(mut lists, cached[sh_idx], "shell32.dll", "shell32.dll", SHELL32_DRAG_OVERRIDES)
     }
     append_w45_companion_eat_ordinals(mut lists, reg)
 }

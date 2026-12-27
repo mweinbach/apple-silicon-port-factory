@@ -111,6 +111,7 @@ priv fn finalize_desktop(
 ) needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost } {
     let .Some(d) = state.desktops.remove(handle) else { return }
     d.phase = .Closed
+    d.destroying = true
     if rollback_tray_desktop { d.shell_owned = false }
     let hwnd = d.hwnd
     let tray_ptr = d.tray_ptr
@@ -170,7 +171,10 @@ priv fn desktop_wnd_proc(
         0x0016u32 => desktop_on_endsession(mut state, hwnd, wp)
         0x0002u32 | 0x0082u32 => {
             let info = ShdocvwCoreHost.inspect_window(hwnd)
-            if !info.exists || !info.destroying { return 0i64 }
+            let tracked = if desktop_handle_for_hwnd(state, hwnd) is .Some(tok) {
+                if state.desktops.get_view(tok) is .Some(d) { d.destroying && d.hwnd == hwnd } else { false }
+            } else { false }
+            if !info.exists || (!info.destroying && !tracked) { return 0i64 }
             if msg == WM_DESTROY { desktop_on_destroy(mut state, hwnd) }
             else { desktop_on_ncdestroy(mut state, hwnd) }
         }
@@ -328,7 +332,17 @@ priv fn desktop_on_endsession(
     if run {
         tray_set_var(mut state, tray_ptr, 0i32, 0u32)
         if ShdocvwCoreHost.inspect_window(hwnd).exists {
+            if state.desktops.remove(token) is .Some(d1) {
+                let cur = d1
+                cur.destroying = true
+                state.desktops.insert(token, move cur)
+            }
             let _ = ShdocvwCoreHost.destroy_window(hwnd)
+            if state.desktops.remove(token) is .Some(d2) {
+                let cur = d2
+                cur.destroying = false
+                state.desktops.insert(token, move cur)
+            }
         }
     }
     0i64
@@ -464,6 +478,7 @@ priv fn fn_sh_create_desktop(
         finalize_desktop(mut state, handle, true)
         return 0u64
     }
+    ShdocvwCoreHost.register_desktop_exit_fls(current_tid())
     handle
 }
 

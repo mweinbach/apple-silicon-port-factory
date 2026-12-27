@@ -150,6 +150,29 @@ priv fn shd_ensure_progman_class_unlocked() -> u32 needs { ShdocvwCoreHost, Shdo
     ERROR_SUCCESS
 }
 
+priv fn shd_set_desktop_destroying_unlocked(hwnd: u64, val: bool) needs { ShdocvwCoreStateLease } {
+    if ShdocvwCoreStateLease.take() is .Some(st) {
+        if desktop_handle_for_hwnd(st, hwnd) is .Some(tok) {
+            if st.desktops.remove(tok) is .Some(d0) {
+                let d = d0
+                d.destroying = val
+                st.desktops.insert(tok, move d)
+            }
+        }
+        ShdocvwCoreStateLease.put(move st)
+    }
+}
+
+priv fn shd_is_desktop_destroying_unlocked(hwnd: u64) -> bool needs { ShdocvwCoreStateLease } {
+    if ShdocvwCoreStateLease.take() is .Some(st) {
+        let out = if desktop_handle_for_hwnd(st, hwnd) is .Some(tok) {
+            if st.desktops.get_view(tok) is .Some(d) { d.destroying && d.hwnd == hwnd } else { false }
+        } else { false }
+        ShdocvwCoreStateLease.put(move st)
+        out
+    } else { false }
+}
+
 priv fn shd_finalize_desktop_unlocked(
     handle: u64,
     rollback_tray_desktop: bool,
@@ -159,6 +182,7 @@ priv fn shd_finalize_desktop_unlocked(
             .Some(d0) => {
                 let d = d0
                 d.phase = .Closed
+                d.destroying = true
                 if rollback_tray_desktop { d.shell_owned = false }
                 let hwnd = d.hwnd
                 let tray_ptr = d.tray_ptr
@@ -477,14 +501,18 @@ priv fn shd_desktop_wnd_proc_unlocked(
                 } else { .None }
                 if tp_opt is .Some(tp) {
                     let _ = shd_com_call_slot_unlocked(tp, 6u64, 0u64, 0u64)
-                    if ShdocvwCoreHost.inspect_window(hwnd).exists { let _ = ShdocvwCoreHost.destroy_window(hwnd) }
+                    if ShdocvwCoreHost.inspect_window(hwnd).exists {
+                        shd_set_desktop_destroying_unlocked(hwnd, true)
+                        let _ = ShdocvwCoreHost.destroy_window(hwnd)
+                        shd_set_desktop_destroying_unlocked(hwnd, false)
+                    }
                 }
             }
             0i64
         }
         0x0002u32 | 0x0082u32 => {
             let info = ShdocvwCoreHost.inspect_window(hwnd)
-            if !info.exists || !info.destroying { 0i64 }
+            if !info.exists || (!info.destroying && !shd_is_desktop_destroying_unlocked(hwnd)) { 0i64 }
             else if msg == WM_DESTROY { shd_on_destroy_unlocked(hwnd) }
             else { shd_on_ncdestroy_unlocked(hwnd) }
         }
@@ -558,6 +586,7 @@ priv fn shd_create_desktop_unlocked(pdt: u64) -> ShdocvwCoreUnlockedResult needs
     if !active_ok {
         shd_finalize_desktop_unlocked(handle, true); return .Handled(0u64)
     }
+    ShdocvwCoreHost.register_desktop_exit_fls(tid)
     .Handled(handle)
 }
 
@@ -614,11 +643,33 @@ priv fn shd_desktop_message_loop_unlocked(h_desktop: u64) -> ShdocvwCoreUnlocked
     .Handled(ret_i32(WIN_TRUE))
 }
 
+priv fn shd_clear_thread_desktops_unlocked(fls_tid: u64) -> ShdocvwCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease
+} {
+    let tid = if fls_tid != 0u64 { to_u32(fls_tid) } else { current_tid() }
+    if tid == 0u32 { return .Handled(0u64) }
+    let .Some(st) = ShdocvwCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { ShdocvwCoreStateLease.put(move st); return .Fallback }
+    let _ = st.exiting_threads.insert(tid)
+    let owned: Vec<u64> = []
+    let _ = st.desktops.for_each { k, v =>
+        if v.owner_tid == tid { owned.push(k) }
+    }
+    ShdocvwCoreStateLease.put(move st)
+    for h in owned {
+        shd_finalize_desktop_unlocked(h, true)
+    }
+    .Handled(0u64)
+}
+
 /// Dispatch desktop lifecycle and `Progman` window-procedure tokens under `ShdocvwCoreStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> ShdocvwCoreUnlockedResult needs { port_guest_mem.GuestMemSys, ShdocvwCoreHost, ShdocvwCoreStateLease } {
+    if va == INTERNAL_CLEAR_THREAD_DESKTOPS_VA {
+        return shd_clear_thread_desktops_unlocked(a.rcx)
+    }
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 52u32 { return shd_create_desktop_unlocked(a.rcx) }
         if id == 53u32 { return shd_desktop_message_loop_unlocked(a.rcx) }

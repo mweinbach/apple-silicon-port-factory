@@ -226,14 +226,50 @@ priv fn ee_tls_indices(mut st: MscorwksCoreState) -> Option<(u32, u32)> needs { 
     .Some((idx, fiber))
 }
 
+priv fn ee_find_fiber_tls_by_ptr(st: MscorwksCoreState, ptr: u64) -> Option<u64> {
+    if ptr == 0u64 { return .None }
+    let found: Option<u64> = .None
+    let _ = st.ee_fiber_tls_records.for_each { fk, fv =>
+        if fv == ptr && found.is_none() { found = .Some(fk) }
+    }
+    found
+}
+
 priv fn ee_tls_state(mut st: MscorwksCoreState, create: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
     let .Some((index, fiber)) = ee_tls_indices(mut st) else { return .None }
     let tid = MscorwksCoreHost.current_thread_id()
     let is_fiber = MscorwksCoreHost.is_thread_a_fiber()
+    let fiber_id = if is_fiber { MscorwksCoreHost.current_fiber_id() } else { 0u64 }
+    let fls_val = MscorwksCoreHost.fls_get(fiber)
+    if fiber_id != 0u64 {
+        if !st.ee_fiber_tls_records.contains(fiber_id) {
+            if st.ee_tls_records.lookup(tid) is .Some(tb) && tb != 0u64 && fls_val == tb {
+                let _ = st.ee_tls_records.remove(tid)
+                st.ee_fiber_tls_records.insert(fiber_id, tb)
+            }
+        }
+        let owned = st.ee_fiber_tls_records.lookup(fiber_id) ?? 0u64
+        let draining = st.ee_fiber_tls_draining.contains(fiber_id)
+        if !draining && fls_val != owned { return .None }
+        let ptr = owned
+        if create && ptr == 0u64 {
+            let .Some(blk) = scratch_alloc(mut st, EE_TLS_RECORD_BYTES) else { return .None }
+            let _ = MscorwksCoreHost.fls_set(fiber, blk)
+            st.ee_fiber_tls_records.insert(fiber_id, blk)
+            ptr = blk
+        }
+        return if ptr == 0u64 { .None } else { .Some(ptr) }
+    }
+    if !st.ee_tls_records.contains(tid) && fls_val != 0u64 {
+        if ee_find_fiber_tls_by_ptr(st, fls_val) is .Some(fk) {
+            let _ = st.ee_fiber_tls_records.remove(fk)
+            st.ee_tls_records.insert(tid, fls_val)
+        }
+    }
     let cached = if is_fiber { 0u64 } else { MscorwksCoreHost.tls_get(index) }
     let owned = st.ee_tls_records.lookup(tid) ?? 0u64
     let draining = st.ee_tls_draining.contains(tid)
-    if (cached != 0u64 && cached != owned) || (!draining && MscorwksCoreHost.fls_get(fiber) != owned) {
+    if (cached != 0u64 && cached != owned) || (!draining && fls_val != owned) {
         return .None
     }
     let ptr = owned
@@ -253,12 +289,54 @@ priv fn ee_tls_state(mut st: MscorwksCoreState, create: bool) -> Option<u64> nee
     .Some(ptr)
 }
 
+/// Begin draining a TLS record for exiting thread `tid` or deleted fiber owning `fls_value`.
+/// Returns `Some((is_fiber, fiber_key))` when matched and not already draining.
+pub fn ee_begin_retire_tls(
+    mut st: MscorwksCoreState,
+    tid: u32,
+    fls_value: u64,
+) -> Option<(bool, u64)> {
+    if st.destroyed || fls_value == 0u64 { return .None }
+    if st.ee_tls_records.lookup(tid) is .Some(p) && p == fls_value {
+        if st.ee_tls_draining.contains(tid) { return .None }
+        let _ = st.ee_tls_draining.insert(tid)
+        return .Some((false, 0u64))
+    }
+    if ee_find_fiber_tls_by_ptr(st, fls_value) is .Some(fk) {
+        if st.ee_fiber_tls_draining.contains(fk) { return .None }
+        let _ = st.ee_fiber_tls_draining.insert(fk)
+        return .Some((true, fk))
+    }
+    .None
+}
+
+/// Finish draining a TLS record previously claimed by `ee_begin_retire_tls`.
+pub fn ee_finish_retire_tls(
+    mut st: MscorwksCoreState,
+    tid: u32,
+    is_fiber: bool,
+    fiber_key: u64,
+    ptr: u64,
+) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
+    if st.ee_master_tls is .Some(index) {
+        if MscorwksCoreHost.tls_get(index) == ptr {
+            let _ = MscorwksCoreHost.tls_set(index, 0u64)
+        }
+    }
+    if is_fiber {
+        let _ = st.ee_fiber_tls_records.remove(fiber_key)
+        let _ = st.ee_fiber_tls_draining.remove(fiber_key)
+    } else {
+        let _ = st.ee_tls_records.remove(tid)
+        let _ = st.ee_tls_draining.remove(tid)
+    }
+    scratch_free(mut st, ptr)
+}
+
 /// Drain CLR TLS destructor callbacks for exiting thread `tid` (up to 32 passes).
 pub fn retire_thread_tls(mut st: MscorwksCoreState, tid: u32, fls_value: u64) needs { port_guest_mem.GuestMemSys, MscorwksCoreHost } {
-    if st.destroyed { return }
-    let .Some(ptr) = st.ee_tls_records.lookup(tid) else { return }
-    if ptr != fls_value || st.ee_tls_draining.contains(tid) { return }
-    let _ = st.ee_tls_draining.insert(tid)
+    let .Some((is_fiber, fiber_key)) = ee_begin_retire_tls(mut st, tid, fls_value) else { return }
+    let ptr = fls_value
     for _pass in 0u64..32u64 {
         let called = false
         for i in 0u64..EE_TLS_SLOTS {
@@ -279,14 +357,7 @@ pub fn retire_thread_tls(mut st: MscorwksCoreState, tid: u32, fls_value: u64) ne
         }
         if !called { break }
     }
-    if st.ee_master_tls is .Some(index) {
-        if MscorwksCoreHost.tls_get(index) == ptr {
-            let _ = MscorwksCoreHost.tls_set(index, 0u64)
-        }
-    }
-    let _ = st.ee_tls_records.remove(tid)
-    let _ = st.ee_tls_draining.remove(tid)
-    scratch_free(mut st, ptr)
+    ee_finish_retire_tls(mut st, tid, is_fiber, fiber_key, ptr)
 }
 
 // ---------------------------------------------------------------------------
@@ -347,6 +418,50 @@ priv fn ee_insert_cookie(mut st: MscorwksCoreState, slot: EeCookieSlot) -> u64 n
     c
 }
 
+/// Non-blocking single-step acquire of a private `IExecutionEngine` sync cookie.
+/// Returns `(status, chain_notify, mutex_owner_tid)` where `WAIT_TIMEOUT` means
+/// the object is currently nonsignaled / contended and `chain_notify` requests
+/// waking another waiter (manual-reset event or semaphore with remaining permits).
+pub fn ee_try_acquire_cookie(
+    mut st: MscorwksCoreState,
+    cookie: u64,
+    kind: u32,
+) -> (u32, bool, u32) needs { MscorwksCoreHost } {
+    let .Some(idx) = ee_find_slot(st.ee_cookies, cookie, kind) else {
+        MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
+        return (WAIT_FAILED, false, 0u32)
+    }
+    let s = st.ee_cookies.slots[idx]
+    if kind == EE_KIND_EVENT {
+        if !s.signaled { return (WAIT_TIMEOUT, false, 0u32) }
+        if !s.manual_reset {
+            s.signaled = false
+            st.ee_cookies.slots[idx] = s
+            return (WAIT_OBJECT_0, false, 0u32)
+        }
+        return (WAIT_OBJECT_0, true, 0u32)
+    }
+    if kind == EE_KIND_SEMAPHORE {
+        if s.sem_count <= 0i32 { return (WAIT_TIMEOUT, false, 0u32) }
+        s.sem_count -= 1i32
+        let more = s.sem_count > 0i32
+        st.ee_cookies.slots[idx] = s
+        return (WAIT_OBJECT_0, more, 0u32)
+    }
+    let tid = MscorwksCoreHost.current_thread_id()
+    let eff_tid = if tid == 0u32 { 1u32 } else { tid }
+    if s.owner_tid == 0u32 || s.owner_tid == eff_tid {
+        let was_abandoned = s.owner_tid == 0u32 && s.abandoned
+        s.owner_tid = eff_tid
+        if s.recursion < std.u32.MAX { s.recursion += 1u32 }
+        s.abandoned = false
+        st.ee_cookies.slots[idx] = s
+        let reg_tid = if kind == EE_KIND_MUTEX && tid != 0u32 { tid } else { 0u32 }
+        return (if was_abandoned { WAIT_ABANDONED_0 } else { WAIT_OBJECT_0 }, false, reg_tid)
+    }
+    (WAIT_TIMEOUT, false, 0u32)
+}
+
 priv fn ee_acquire_mutex_like(
     mut st: MscorwksCoreState,
     cookie: u64,
@@ -354,21 +469,9 @@ priv fn ee_acquire_mutex_like(
     timeout_ms: u32,
     alertable: bool,
 ) -> u32 needs { MscorwksCoreHost } {
-    let .Some(idx) = ee_find_slot(st.ee_cookies, cookie, kind) else {
-        MscorwksCoreHost.set_last_error(ERROR_INVALID_HANDLE)
-        return WAIT_FAILED
-    }
-    let tid = MscorwksCoreHost.current_thread_id()
-    let eff_tid = if tid == 0u32 { 1u32 } else { tid }
-    let s = st.ee_cookies.slots[idx]
-    if s.owner_tid == 0u32 || s.owner_tid == eff_tid {
-        let was_abandoned = s.owner_tid == 0u32 && s.abandoned
-        s.owner_tid = eff_tid
-        if s.recursion < std.u32.MAX { s.recursion += 1u32 }
-        s.abandoned = false
-        st.ee_cookies.slots[idx] = s
-        return if was_abandoned { WAIT_ABANDONED_0 } else { WAIT_OBJECT_0 }
-    }
+    let (res, _, reg_tid) = ee_try_acquire_cookie(mut st, cookie, kind)
+    if reg_tid != 0u32 { MscorwksCoreHost.ensure_mutex_exit_fls(reg_tid) }
+    if res != WAIT_TIMEOUT { return res }
     ee_wait_blocking(cookie, timeout_ms, alertable)
 }
 
@@ -649,6 +752,7 @@ pub fn dispatch_execution_engine_slot(
                 let tid = MscorwksCoreHost.current_thread_id()
                 s.owner_tid = if tid == 0u32 { 1u32 } else { tid }
                 s.recursion = 1u32
+                if tid != 0u32 { MscorwksCoreHost.ensure_mutex_exit_fls(tid) }
             }
             ee_insert_cookie(mut st, s)
         }

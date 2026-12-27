@@ -275,7 +275,14 @@ priv fn requires_separate_process(hwnd: u64) -> bool needs { ShdocvwExtHost } {
     let (_, hwnd_pid) = ShdocvwExtHost.get_window_thread_process_id(hwnd)
     if shell_pid == 0u32 || hwnd_pid != shell_pid { return false }
     if ShdocvwExtHost.sh_restricted(REST_SEPARATEPROCESS) != 0u32 { return true }
-    ShdocvwExtHost.sh_get_sep_process_setting()
+    match ShdocvwExtHost.reg_get_dword_w(
+        HKEY_CURRENT_USER,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+        "SeparateProcess",
+    ) {
+        .Some(v) => v != 0u32
+        .None => ShdocvwExtHost.sh_get_sep_process_setting()
+    }
 }
 
 priv fn is_new_window_mode() -> bool needs { ShdocvwExtHost } {

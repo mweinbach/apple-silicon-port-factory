@@ -559,7 +559,11 @@ pub fn com_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     if slot < COM_VTABLE_SLOT_COUNT { .Some(low_u32(slot)) } else { .None }
 }
 
-pub fn is_export_va(va: u64) -> bool { export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() }
+pub fn is_export_va(va: u64) -> bool {
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || va == DRAG_QUERY_FILE_A_VA
+        || va == DRAG_QUERY_FILE_W_VA
+}
 pub fn is_com_va(va: u64) -> bool { com_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() }
 pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) || is_com_va(va) }
 
@@ -610,6 +614,14 @@ pub fn register_exports_at(
             reg.register_forward(SHELL32_DLL, .Ordinal(e.1), e.2, .Name(e.3.clone()))
             count += 1u64
         }
+    }
+    if !reg.contains_direct(SHELL32_DLL, .Name("DragQueryFileA")) {
+        reg.register_export(SHELL32_DLL, .Name("DragQueryFileA"), .FnPtr(base + DRAG_QUERY_FILE_A_OFFSET))
+        count += 1u64
+    }
+    if !reg.contains_direct(SHELL32_DLL, .Name("DragQueryFileW")) {
+        reg.register_export(SHELL32_DLL, .Name("DragQueryFileW"), .FnPtr(base + DRAG_QUERY_FILE_W_OFFSET))
+        count += 1u64
     }
     count
 }
