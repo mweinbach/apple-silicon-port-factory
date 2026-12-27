@@ -707,13 +707,14 @@ priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
     fn get_dlg_item(hdlg: u64, id: i32) -> u64 { wb4c_get_dlg_item(hdlg, id) }
     fn end_dialog(hdlg: u64, result: i64) -> bool { wb_exp2("user32.dll", "EndDialog", hdlg, result.cast_unsigned(), 0u64) != 0u64 }
     fn dialog_box_indirect_param_w(template_bytes: [u8], dlgproc_va: u64, init_param: u64) -> i64 {
-        // `assoc450` is now unlocked in `lease_assoc.blood` (`0` `BUSY`),
-        // but keep the guard against wedging in `GetMessageW` until
-        // `win32-user-gdi-advapi/ext_boot.blood:668,1252` updates `WS_VISIBLE` /
-        // emits `WM_WINDOWPOSCHANGED` in `ShowWindow` and replaces the `GetDlgItem => 0` stub.
-        if (dlgproc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_7C00_0000u64 {
+        if !wb_is_interactive() && !wb3a_has_modal_driver() {
             wb_set_last_err(1459u32)
             return -1i64
+        }
+        if (dlgproc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_7C00_0000u64 {
+            let saved = wb_last_err()
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 1u64, dlgproc_va, 0u64)
+            wb_set_last_err(saved)
         }
         wb_dlg_indirect_bytes(template_bytes, 0u64, dlgproc_va, init_param)
     }
@@ -722,7 +723,15 @@ priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
             wb_set_last_err(1459u32)
             return 0i32
         }
-        wb_message_box_w(hwnd, body, caption, u_type)
+        let rt = wb_wbytes_z(body)
+        let rc = wb_wbytes_z(caption)
+        let off = wb_align8(rt.len())
+        let .Some(sc) = wb_scratch_alloc(off + rc.len()) else { return 0i32 }
+        defer wb_scratch_free(sc)
+        let _ = wb_stage_bytes(sc.va, rt.view_of())
+        let _ = wb_stage_bytes(sc.va + off, rc.view_of())
+        let a: [u64; 5] = [hwnd, sc.va, sc.va + off, u_type.to_u64(), 0u64]
+        wb_i32(wb_exp_r0("user32.dll", "MessageBoxExW", a, 0u64))
     }
     fn is_interactive_gui() -> bool { wb_is_interactive() }
     fn has_modal_driver() -> bool { wb3a_has_modal_driver() }

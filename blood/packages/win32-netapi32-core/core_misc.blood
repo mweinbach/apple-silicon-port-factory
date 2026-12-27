@@ -287,7 +287,20 @@ pub fn api_net_statistics_get(
     let saved_le = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved_le)
     if ascii_eq_ci(svc, "LanmanWorkstation") {
-        NetApi32CoreHost.wksta_statistics_get(server_va, level, options, bufptr_va)
+        let .Some((start_secs, sessions, use_count)) = NetApi32CoreHost.wksta_statistics_get() else {
+            return NERR_WKSTA_NOT_STARTED
+        }
+        match netapi_alloc(mut state, 216u32) {
+            .Ok(raw) => {
+                port_guest_mem.GuestMemSys.zero(raw, 216u64)
+                let _ = guest_write_u64(raw, start_secs.to_u64())
+                let _ = guest_write_u32(raw + 164u64, sessions)
+                let _ = guest_write_u32(raw + 200u64, use_count)
+                let _ = guest_write_u64(bufptr_va, raw)
+                NERR_SUCCESS
+            }
+            .Err(e) => e
+        }
     } else if ascii_eq_ci(svc, "LanmanServer") {
         if NetApi32CoreHost.guest_server_run(false).is_none() {
             return NERR_SERVER_NOT_STARTED

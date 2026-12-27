@@ -103,6 +103,9 @@ pub const WN_NO_NETWORK: u32 = 1222u32
 pub const WN_CANCEL: u32 = 1223u32
 pub const WN_NO_MORE_DEVICES: u32 = 1248u32
 pub const WN_NOT_CONNECTED: u32 = 2250u32
+pub const ERR_SESSION_CREDENTIAL_CONFLICT: u32 = 1219u32
+pub const NERR_USE_NOT_FOUND: u32 = 2250u32
+pub const NERR_BAD_ASG_TYPE: u32 = 2251u32
 
 pub const DEFAULT_PROVIDER_NAME: str = "Microsoft Windows Network"
 pub const LANMAN_SECTION_NAME: str = "LanmanWorkstation"
@@ -400,6 +403,22 @@ pub fn mpr_add_connection_impl(
     user_name: Option<str>,
     flags: u32,
 ) -> Result<(Option<str>, str, u64), u32> {
+    mpr_add_connection_impl_ext(
+        mut st, res_type, local_name, remote_name, comment, provider, user_name, flags, false,
+    )
+}
+
+pub fn mpr_add_connection_impl_ext(
+    mut st: Win32T3NetRas2State,
+    res_type: u32,
+    local_name: Option<str>,
+    remote_name: Option<str>,
+    comment: Option<str>,
+    provider: Option<str>,
+    user_name: Option<str>,
+    flags: u32,
+    count_uses: bool,
+) -> Result<(Option<str>, str, u64), u32> {
     if (flags & CONNECT_INTERACTIVE) != 0u32 {
         return .Err(WN_BAD_NETNAME)
     }
@@ -496,6 +515,28 @@ pub fn mpr_add_connection_impl(
         user_name: move usr
         resource_type: effective_type
         use_count: 1u32
+    }
+    if count_uses && assigned_local.is_none() {
+        if st.mpr_active.remove(key) is .Some(existing) {
+            let ex_user = match existing.user_name { .Some(u) => u.clone(), .None => "" }
+            let nw_user = match conn.user_name { .Some(u) => u.clone(), .None => "" }
+            if !ascii_eq_ci(ex_user, nw_user) {
+                st.mpr_active.insert(key, move existing)
+                return .Err(ERR_SESSION_CREDENTIAL_CONFLICT)
+            }
+            if existing.resource_type != effective_type {
+                st.mpr_active.insert(key, move existing)
+                return .Err(WN_BAD_DEV_TYPE)
+            }
+            if existing.use_count == std.u32.MAX {
+                st.mpr_active.insert(key, move existing)
+                return .Err(WN_OUT_OF_MEMORY)
+            }
+            existing.use_count += 1u32
+            let ex_gen = existing.generation
+            st.mpr_active.insert(key, move existing)
+            return .Ok((move assigned_local, remote, ex_gen))
+        }
     }
     let remember = assigned_local.is_some()
         && (flags & (CONNECT_UPDATE_PROFILE | CONNECT_TEMPORARY)) == CONNECT_UPDATE_PROFILE

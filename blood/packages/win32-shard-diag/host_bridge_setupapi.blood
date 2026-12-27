@@ -102,17 +102,20 @@ priv layer WaveSetupApiCoreHost(
         0u32
     }
     fn prompt_oem_disk(
-        _flags: u32,
-        _parent: u64,
-        _initial_path: str,
+        flags: u32,
+        parent: u64,
+        initial_path: str,
     ) -> win32_setupapi_core.OemDiskChoice fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_REQUIRES_INTERACTIVE)
+        wd_oem_prompt_disk(sh, flags, parent, initial_path)?
     }
     fn present_driver_prompt(
-        _parent: u64,
-        _body: str,
+        parent: u64,
+        body: str,
     ) -> bool fails { win32_setupapi_core.HostErr } {
-        fail win32_setupapi_core.HostErr.of(WB_ERR_REQUIRES_INTERACTIVE)
+        wd_oem_present_driver(parent, body)?
+    }
+    fn oem_dlg_dispatch(kind: u32, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+        wd_oem_dlg_dispatch(sh, kind, hwnd, msg, wp, lp)
     }
     fn add_mini_icon(hbm_image: u64, hbm_mask: u64) -> i32 { wd_w25_add_mini_icon(sh, hbm_image, hbm_mask) }
 
@@ -492,12 +495,30 @@ priv layer WaveSetupApiCoreHost(
         if rc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_NOT_SUPPORTED) }
         if rep.r0 == 0u64 { fail win32_setupapi_core.HostErr.of(wb_err_or(rep.win32_err, WB_ERR_GEN_FAILURE)) }
     }
-    fn query_driver_scope(
-        set: u64,
-        has_data: bool,
-        data_bytes: [u8; 32],
-    ) -> win32_setupapi_core.DriverScopeInfo fails { win32_setupapi_core.HostErr } {
-        wd_setup_query_driver_scope(sh, set, has_data, data_bytes)?
+    fn query_driver_scope(set: u64, has_data: bool, data_bytes: [u8; 32]) -> win32_setupapi_core.DriverScopeInfo fails { win32_setupapi_core.HostErr } {
+        let info = wd_setup_query_driver_scope(sh, set, has_data, data_bytes)?
+        if has_data && info.has_class && win32_setupapi_core.guid_eq(info.class_guid, win32_setupapi_core.GUID_ZERO) {
+            if wb_scratch_alloc(32u64) is .Some(sc) {
+                defer wb_scratch_free(sc)
+                let resv = std.bytes.load_u64_le(data_bytes, 24u64)
+                for idx in 0u64..4096u64 {
+                    port_guest_mem.GuestMemSys.zero(sc.0, 32u64)
+                    port_guest_mem.GuestMemSys.wr_u32(sc.0, 32u32)
+                    let ea: [u64; 3] = [set, idx, sc.0]
+                    let (erc, erep) = wd_peer_call_rep(SLOT_HEX_SETUPAPI_CORE, "setupapi.dll", "SetupDiEnumDeviceInfo", ea, true)
+                    if erc != port_wave_abi.WAVE_HOST_OK || erep.r0 == 0u64 { break }
+                    let di = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 20u64)
+                    let rv = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 24u64)
+                    if (info.devinst != 0u32 && di == info.devinst && (resv == 0u64 || rv == resv))
+                        || (info.devinst == 0u32 && rv == info.device_key)
+                    {
+                        let _ = (try port_guest_mem.read_into(sc.0 + 4u64, mut info.class_guid)).is_ok()
+                        break
+                    }
+                }
+            }
+        }
+        move info
     }
     fn update_driver_scope_params(
         set: u64,
@@ -1063,4 +1084,413 @@ priv layer WaveSetupApiBHost(
         let (rc, rep) = wb_dispatch_export("comctl32.dll", "DestroyPropertySheetPage", a)
         rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
     }
+}
+
+// ---------------------------------------------------------------------------
+// OEM disk & driver-selection modal dialog bridge (`0x2512_0011..=0x2512_0015`)
+// ---------------------------------------------------------------------------
+
+priv const WD_W25_KIND_OEM_DLG: u64 = 0x2512_0011u64
+priv const WD_W25_KIND_OEM_HWND: u64 = 0x2512_0012u64
+priv const WD_W25_KIND_BROWSE_DLG: u64 = 0x2512_0013u64
+priv const WD_W25_KIND_BROWSE_HWND: u64 = 0x2512_0014u64
+priv const WD_W25_KIND_BROWSE_CHUNK: u64 = 0x2512_0015u64
+priv const WD_OEM_CHUNK_BYTES: u64 = 4096u64
+priv const WD_OEM_MAX_CHUNKS: u64 = 64u64
+
+priv fn wd_oem_browse_put(tok: u64, hwnd: u64, extra: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let old_n = match wd_sh_lookup(WD_W25_KIND_BROWSE_DLG, tok) { .Some((_, f, _)) => f, .None => 0u64 }
+    let ok = if extra.len() <= WD_OEM_CHUNK_BYTES {
+        wd_sh_reg(WD_W25_KIND_BROWSE_DLG, tok, hwnd, 0u64, extra)
+    } else {
+        let nc = (extra.len() + WD_OEM_CHUNK_BYTES - 1u64) / WD_OEM_CHUNK_BYTES
+        if nc > WD_OEM_MAX_CHUNKS { return false }
+        let empty: [u8; 0] = []
+        let all_ok = for i in 0u64..nc {
+            let lo = i * WD_OEM_CHUNK_BYTES
+            let hi = std.num.min(lo + WD_OEM_CHUNK_BYTES, extra.len())
+            if !wd_sh_reg(WD_W25_KIND_BROWSE_CHUNK, (tok << 16u32) | i, 0u64, 0u64, extra[lo..hi]) {
+                break false
+            }
+        } else { true }
+        all_ok && wd_sh_reg(WD_W25_KIND_BROWSE_DLG, tok, hwnd, nc, empty)
+    }
+    let new_n = if extra.len() <= WD_OEM_CHUNK_BYTES { 0u64 } else { (extra.len() + WD_OEM_CHUNK_BYTES - 1u64) / WD_OEM_CHUNK_BYTES }
+    if ok && old_n > new_n {
+        for i in new_n..old_n { let _ = wd_sh_remove(WD_W25_KIND_BROWSE_CHUNK, (tok << 16u32) | i) }
+    }
+    ok
+}
+
+priv fn wd_oem_browse_get(tok: u64) -> Option<(u64, u64, Vec<u8>)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let (dh, nc, ex) = wd_sh_lookup(WD_W25_KIND_BROWSE_DLG, tok)?
+    if nc == 0u64 { return .Some((dh, 0u64, move ex)) }
+    if nc > WD_OEM_MAX_CHUNKS { return .None }
+    let b = std.bytes.Bytes.with_capacity(nc * WD_OEM_CHUNK_BYTES)
+    for i in 0u64..nc {
+        let (_, _, part) = wd_sh_lookup(WD_W25_KIND_BROWSE_CHUNK, (tok << 16u32) | i)?
+        b.push_bytes(part.view_of())
+    }
+    .Some((dh, nc, std.bytes.Bytes.into_vec(move b)))
+}
+
+priv fn wd_oem_alloc_tok(kind: u64, flags: u64, extra: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let ns = match wb_mono_boot_ns() { .Some((t, _)) => t, .None => 1u64 }
+    let seed = (ns & 0x3FFF_F000u64) + 1u64
+    for i in 0u64..1024u64 {
+        let cand = seed + i
+        if wd_sh_lookup(kind, cand).is_none() {
+            let ok = if kind == WD_W25_KIND_BROWSE_DLG { wd_oem_browse_put(cand, 0u64, extra) }
+                else { wd_sh_reg(kind, cand, 0u64, flags, extra) }
+            if ok { return cand }
+        }
+    }
+    0u64
+}
+
+priv fn wd_oem_reg_va(va: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    let a: [u64; 1] = [va]
+    let _ = wb_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 1u64, a)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn wd_oem_lookup_tok(kind: u64, hkind: u64, hwnd: u64, msg: u32, lp: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if msg == 0x0110u32 {
+        let (dh, _, _) = wd_sh_lookup(kind, lp)?
+        if dh == 0u64 { .Some(lp) } else { .None }
+    } else {
+        let (t, _, _) = wd_sh_lookup(hkind, hwnd)?
+        .Some(t)
+    }
+}
+
+priv fn wd_oem_get_item(hwnd: u64, id: u64) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [hwnd, id]
+    let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, a)
+    if rc == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+}
+
+priv fn wd_oem_send_item(hwnd: u64, id: u64, msg: u32, wp: u64, lp: u64) -> i64 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 5] = [hwnd, id, msg.to_u64(), wp, lp]
+    let (rc, rep) = wb_dispatch_export("user32.dll", "SendDlgItemMessageW", a)
+    if rc == port_wave_abi.WAVE_HOST_OK { rep.r0.cast_signed() } else { -1i64 }
+}
+
+priv fn wd_oem_set_text(hwnd: u64, id: u64, text: str) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wb_scratch_alloc(text.len() * 2u64 + 16u64) else { return }
+    defer wb_scratch_free(sc)
+    if wb_stage_wstr(sc.0, sc.1, text).is_some() && wd_oem_send_item(hwnd, id, 0x000Cu32, 0u64, sc.0) == 0i64 {
+        let a: [u64; 3] = [hwnd, id, sc.0]
+        let _ = wb_dispatch_export("user32.dll", "SetDlgItemTextW", a)
+    }
+}
+
+priv fn wd_oem_fill_list(hwnd: u64, id: u64, reset_msg: u32, add_msg: u32, items: [str]) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if reset_msg != 0u32 { let _ = wd_oem_send_item(hwnd, id, reset_msg, 0u64, 0u64) }
+    for s in items {
+        if wb_scratch_alloc(s.len() * 2u64 + 8u64) is .Some(sc) {
+            if wb_stage_wstr(sc.0, sc.1, s).is_some() { let _ = wd_oem_send_item(hwnd, id, add_msg, 0u64, sc.0) }
+            wb_scratch_free(sc)
+        }
+    }
+}
+
+priv fn wd_oem_get_text(hwnd: u64, id: u64) -> str needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wd_oem_get_item(hwnd, id) == 0u64 { return "" }
+    let .Some(sc) = wb_scratch_alloc(8200u64) else { return "" }
+    defer wb_scratch_free(sc)
+    let a: [u64; 4] = [hwnd, id, sc.0, 4098u64]
+    let (rc, rep) = wb_dispatch_export("user32.dll", "GetDlgItemTextW", a)
+    if rc != port_wave_abi.WAVE_HOST_OK { return "" }
+    let n = wb_lo32(rep.r0).to_u64()
+    if n > 4096u64 { "" } else { wb_read_wstr(sc.0, n + 1u64) ?? "" }
+}
+
+priv fn wd_oem_end(hwnd: u64, res: i64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [hwnd, res.cast_unsigned()]
+    let _ = wb_dispatch_export("user32.dll", "EndDialog", a)
+}
+
+priv fn wd_oem_present_driver(parent: u64, body: str) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} fails { win32_setupapi_core.HostErr } {
+    let (i_ok, i_live) = wb_is_interactive()
+    if !(i_ok && i_live) && !wd_w25_has_modal_driver() {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_REQUIRES_INTERACTIVE)
+    }
+    let cap = "Select a driver"
+    let .Some(sc) = wb_scratch_alloc((body.len() + cap.len()) * 2u64 + 64u64) else { fail win32_setupapi_core.HostErr.of(8u32) }
+    defer wb_scratch_free(sc)
+    let .Some(n1) = wb_stage_wstr(sc.0, sc.1, body) else { fail win32_setupapi_core.HostErr.of(87u32) }
+    let off2 = (n1 + 7u64) & (std.u64.MAX ^ 7u64)
+    if off2 >= sc.1 || wb_stage_wstr(sc.0 + off2, sc.1 - off2, cap).is_none() { fail win32_setupapi_core.HostErr.of(87u32) }
+    win32_rt_base.tls_set_last_error(0u32)
+    let a: [u64; 5] = [parent, sc.0, sc.0 + off2, 0x203u64, 0u64]
+    let (rc, rep) = wb_dispatch_export("user32.dll", "MessageBoxExW", a)
+    if rc != port_wave_abi.WAVE_HOST_OK { fail win32_setupapi_core.HostErr.of(WB_ERR_REQUIRES_INTERACTIVE) }
+    let r = wb_lo32(rep.r0)
+    if r == 6u32 { return true }
+    if r == 7u32 { return false }
+    let le = win32_rt_base.tls_get_last_error()
+    fail win32_setupapi_core.HostErr.of(if r == 0u32 && le != 0u32 { le } else { 1223u32 })
+}
+
+priv fn wd_oem_run_browse(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, owner: u64, initial_text: str,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (drives, start_opt) = provide { WaveSetupApiCoreHost(sh) } {
+        let ds = win32_setupapi_core.oem_guest_drives()
+        let st = win32_setupapi_core.oem_resolve_browse_start(initial_text, ds.view_of())
+        (move ds, move st)
+    }
+    let .Some(start) = move start_opt else { return .None }
+    let tmpl = win32_setupapi_core.oem_build_browse_template()
+    let .Some(sc) = wb_scratch_alloc(tmpl.len()) else { return .None }
+    defer wb_scratch_free(sc)
+    if !wb_stage_bytes(sc.0, tmpl.view_of()) { return .None }
+    let empty_s: [str; 0] = []
+    let ex0 = win32_setupapi_core.oem_pack_browse(start, "", drives.view_of(), empty_s, empty_s)
+    let tok = wd_oem_alloc_tok(WD_W25_KIND_BROWSE_DLG, 0u64, ex0.view_of())
+    if tok == 0u64 { return .None }
+    wd_oem_reg_va(win32_setupapi_core.INTERNAL_BROWSE_DLGPROC_VA)
+    let a: [u64; 5] = [0u64, sc.0, owner, win32_setupapi_core.INTERNAL_BROWSE_DLGPROC_VA, tok]
+    let (rc, rep) = wb_dispatch_export("user32.dll", "DialogBoxIndirectParamW", a)
+    let snap = wd_oem_browse_get(tok)
+    let _ = wd_sh_remove(WD_W25_KIND_BROWSE_DLG, tok)
+    let .Some((dh, nc, ex)) = move snap else { return .None }
+    for i in 0u64..nc { let _ = wd_sh_remove(WD_W25_KIND_BROWSE_CHUNK, (tok << 16u32) | i) }
+    if dh != 0u64 { let _ = wd_sh_remove(WD_W25_KIND_BROWSE_HWND, dh) }
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0.cast_signed() != 1i64 { return .None }
+    let bd = win32_setupapi_core.oem_unpack_browse(ex.view_of())?
+    if bd.sel.is_empty() { .None } else { .Some(move bd.sel) }
+}
+
+priv fn wd_oem_browse_refresh(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tok: u64, hwnd: u64, dir: str,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((folders, files)) = (provide { WaveSetupApiCoreHost(sh) } { win32_setupapi_core.oem_list_browse_dir(dir) }) else { return false }
+    let .Some((dh, _, ex)) = wd_oem_browse_get(tok) else { return false }
+    let .Some(bd) = win32_setupapi_core.oem_unpack_browse(ex.view_of()) else { return false }
+    let ex1 = win32_setupapi_core.oem_pack_browse(dir, bd.sel, bd.drives.view_of(), folders.view_of(), files.view_of())
+    let _ = wd_oem_browse_put(tok, dh, ex1.view_of())
+    wd_oem_set_text(hwnd, 200u64, dir)
+    wd_oem_set_text(hwnd, 204u64, if files.is_empty() { "" } else { files[0u64].clone() })
+    wd_oem_set_text(hwnd, 206u64, "")
+    let up = wd_oem_get_item(hwnd, 205u64)
+    if up != 0u64 {
+        let ea: [u64; 2] = [up, if win32_setupapi_core.oem_parent_dir(dir).is_some() { 1u64 } else { 0u64 }]
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, ea)
+    }
+    wd_oem_fill_list(hwnd, 202u64, 0x0184u32, 0x0180u32, folders.view_of())
+    wd_oem_fill_list(hwnd, 203u64, 0x0184u32, 0x0180u32, files.view_of())
+    for i in 0u64..bd.drives.len() {
+        if dir.len() >= bd.drives[i].len() && std.text.eq_ignore_ascii_case(dir[0u64..bd.drives[i].len()], bd.drives[i]) {
+            let _ = wd_oem_send_item(hwnd, 201u64, 0x014Eu32, i, 0u64)
+            break
+        }
+    }
+    true
+}
+
+priv fn wd_oem_browse_accept(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tok: u64, hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some((dh, _, ex)) = wd_oem_browse_get(tok) else { return }
+    let .Some(bd) = win32_setupapi_core.oem_unpack_browse(ex.view_of()) else { return }
+    let raw = wd_oem_get_text(hwnd, 204u64)
+    let act = provide { WaveSetupApiCoreHost(sh) } { win32_setupapi_core.oem_eval_browse_accept(bd.cur, raw) }
+    match move act {
+        .Select(pd) => {
+            let ex1 = win32_setupapi_core.oem_pack_browse(bd.cur, pd, bd.drives.view_of(), bd.folders.view_of(), bd.files.view_of())
+            let _ = wd_oem_browse_put(tok, dh, ex1.view_of())
+            wd_oem_end(hwnd, 1i64)
+        }
+        .Refresh(nd) => {
+            if !wd_oem_browse_refresh(sh, tok, hwnd, nd) {
+                wd_oem_set_text(hwnd, 206u64, "The specified file could not be found.")
+            }
+        }
+        .Error(m) => wd_oem_set_text(hwnd, 206u64, m)
+    }
+}
+
+priv fn wd_oem_browse_proc(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hwnd: u64, msg: u32, wp: u64, lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(tok) = wd_oem_lookup_tok(WD_W25_KIND_BROWSE_DLG, WD_W25_KIND_BROWSE_HWND, hwnd, msg, lp) else { return 0u64 }
+    let .Some((_, _, ex)) = wd_oem_browse_get(tok) else { return 0u64 }
+    let .Some(bd) = win32_setupapi_core.oem_unpack_browse(ex.view_of()) else { return 0u64 }
+    if msg == 0x0110u32 {
+        let empty: [u8; 0] = []
+        let _ = wd_oem_browse_put(tok, hwnd, ex.view_of())
+        let _ = wd_sh_reg(WD_W25_KIND_BROWSE_HWND, hwnd, tok, 0u64, empty)
+        wd_oem_fill_list(hwnd, 201u64, 0u32, 0x0143u32, bd.drives.view_of())
+        if !wd_oem_browse_refresh(sh, tok, hwnd, bd.cur) && !bd.drives.is_empty() {
+            let _ = wd_oem_browse_refresh(sh, tok, hwnd, bd.drives[0u64])
+        }
+        let ed = wd_oem_get_item(hwnd, 204u64)
+        if ed != 0u64 {
+            let fa: [u64; 1] = [ed]
+            let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, fa)
+            return 0u64
+        }
+        return 1u64
+    }
+    if msg == 0x0111u32 {
+        let id = (wp & 0xFFFFu64).to_u32()
+        let notify = ((wp >> 16u32) & 0xFFFFu64).to_u32()
+        let ok_src = lp == 0u64 || lp == wd_oem_get_item(hwnd, id.to_u64())
+        if id == 1u32 && notify == 0u32 { if ok_src { wd_oem_browse_accept(sh, tok, hwnd) }; return 1u64 }
+        if id == 2u32 && notify == 0u32 { if ok_src { wd_oem_end(hwnd, 2i64) }; return 1u64 }
+        if id == 205u32 && notify == 0u32 {
+            if ok_src && win32_setupapi_core.oem_parent_dir(bd.cur) is .Some(p) { let _ = wd_oem_browse_refresh(sh, tok, hwnd, p) }
+            return 1u64
+        }
+        if id == 201u32 && notify == 1u32 {
+            let s = wd_oem_send_item(hwnd, 201u64, 0x0147u32, 0u64, 0u64)
+            if s >= 0i64 && s.cast_unsigned() < bd.drives.len() { let _ = wd_oem_browse_refresh(sh, tok, hwnd, bd.drives[s.cast_unsigned()]) }
+            return 1u64
+        }
+        if id == 202u32 && notify == 2u32 {
+            let s = wd_oem_send_item(hwnd, 202u64, 0x0188u32, 0u64, 0u64)
+            if s >= 0i64 && s.cast_unsigned() < bd.folders.len() {
+                let name = bd.folders[s.cast_unsigned()]
+                let next: Option<str> = if name == ".." { win32_setupapi_core.oem_parent_dir(bd.cur) } else { .Some(win32_setupapi_core.oem_join_guest(bd.cur, name)) }
+                if next is .Some(t) { let _ = wd_oem_browse_refresh(sh, tok, hwnd, t) }
+            }
+            return 1u64
+        }
+        if id == 203u32 && (notify == 1u32 || notify == 2u32) {
+            let s = wd_oem_send_item(hwnd, 203u64, 0x0188u32, 0u64, 0u64)
+            if s >= 0i64 && s.cast_unsigned() < bd.files.len() {
+                wd_oem_set_text(hwnd, 204u64, bd.files[s.cast_unsigned()])
+                if notify == 2u32 { wd_oem_browse_accept(sh, tok, hwnd) }
+            }
+            return 1u64
+        }
+        return 0u64
+    }
+    if msg == 0x0010u32 { wd_oem_end(hwnd, 2i64); return 1u64 }
+    if msg == 0x0082u32 { let _ = wd_sh_remove(WD_W25_KIND_BROWSE_HWND, hwnd) }
+    0u64
+}
+
+priv fn wd_oem_prompt_disk(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, flags: u32, parent: u64, initial_path: str,
+) -> win32_setupapi_core.OemDiskChoice needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} fails { win32_setupapi_core.HostErr } {
+    let (i_ok, i_live) = wb_is_interactive()
+    if !(i_ok && i_live) && !wd_w25_has_modal_driver() {
+        fail win32_setupapi_core.HostErr.of(WB_ERR_REQUIRES_INTERACTIVE)
+    }
+    let init_text = if !initial_path.is_empty() { initial_path.clone() } else {
+        provide { WaveSetupApiCoreHost(sh) } {
+            let ds = win32_setupapi_core.oem_guest_drives()
+            if ds.is_empty() { "" } else { ds[0u64].clone() }
+        }
+    }
+    let tmpl = win32_setupapi_core.oem_build_main_template((flags & 0x0200u32) != 0u32)
+    let .Some(sc) = wb_scratch_alloc(tmpl.len()) else { fail win32_setupapi_core.HostErr.of(8u32) }
+    defer wb_scratch_free(sc)
+    if !wb_stage_bytes(sc.0, tmpl.view_of()) { fail win32_setupapi_core.HostErr.of(87u32) }
+    let ex0 = win32_setupapi_core.oem_pack_main(init_text, "")
+    let tok = wd_oem_alloc_tok(WD_W25_KIND_OEM_DLG, flags.to_u64(), ex0.view_of())
+    if tok == 0u64 { fail win32_setupapi_core.HostErr.of(8u32) }
+    wd_oem_reg_va(win32_setupapi_core.INTERNAL_OEM_DLGPROC_VA)
+    let a: [u64; 5] = [0u64, sc.0, parent, win32_setupapi_core.INTERNAL_OEM_DLGPROC_VA, tok]
+    let (rc, rep) = wb_dispatch_export("user32.dll", "DialogBoxIndirectParamW", a)
+    let snap = wd_sh_lookup(WD_W25_KIND_OEM_DLG, tok)
+    let _ = wd_sh_remove(WD_W25_KIND_OEM_DLG, tok)
+    let .Some((dh, mf, ex)) = move snap else { fail win32_setupapi_core.HostErr.of(1223u32) }
+    if dh != 0u64 { let _ = wd_sh_remove(WD_W25_KIND_OEM_HWND, dh) }
+    let derr = ((mf >> 40u32) & 0xFFFFu64).to_u32()
+    if derr != 0u32 { fail win32_setupapi_core.HostErr.of(derr) }
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0.cast_signed() < 0i64 {
+        let le = win32_rt_base.tls_get_last_error()
+        fail win32_setupapi_core.HostErr.of(if le != 0u32 { le } else { WB_ERR_INVALID_WINDOW })
+    }
+    if rep.r0.cast_signed() != 1i64 || ((mf >> 34u32) & 1u64) == 0u64 { fail win32_setupapi_core.HostErr.of(1223u32) }
+    let .Some((_, o1)) = wd_read_lp(ex.view_of(), 0u64) else { fail win32_setupapi_core.HostErr.of(1223u32) }
+    let .Some((acc, _)) = wd_read_lp(ex.view_of(), o1) else { fail win32_setupapi_core.HostErr.of(1223u32) }
+    win32_setupapi_core.OemDiskChoice { path: move acc, single_inf: ((mf >> 33u32) & 1u64) != 0u64 }
+}
+
+priv fn wd_oem_main_proc(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hwnd: u64, msg: u32, wp: u64, lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(tok) = wd_oem_lookup_tok(WD_W25_KIND_OEM_DLG, WD_W25_KIND_OEM_HWND, hwnd, msg, lp) else { return 0u64 }
+    let .Some((_, mf, ex)) = wd_sh_lookup(WD_W25_KIND_OEM_DLG, tok) else { return 0u64 }
+    let .Some((init_p, _)) = wd_read_lp(ex.view_of(), 0u64) else { return 0u64 }
+    if msg == 0x0110u32 {
+        let empty: [u8; 0] = []
+        let _ = wd_sh_reg(WD_W25_KIND_OEM_DLG, tok, hwnd, mf, ex.view_of())
+        let _ = wd_sh_reg(WD_W25_KIND_OEM_HWND, hwnd, tok, 0u64, empty)
+        wd_oem_set_text(hwnd, 102u64, init_p)
+        if (mf & 0x0200u64) != 0u64 {
+            let br = wd_oem_get_item(hwnd, 103u64)
+            if br != 0u64 { let ea: [u64; 2] = [br, 0u64]; let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, ea) }
+        }
+        let ed = wd_oem_get_item(hwnd, 102u64)
+        if ed != 0u64 { let fa: [u64; 1] = [ed]; let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, fa); return 0u64 }
+        return 1u64
+    }
+    if msg == 0x0111u32 {
+        if ((wp >> 16u32) & 0xFFFFu64) != 0u64 { return 0u64 }
+        let id = (wp & 0xFFFFu64).to_u32()
+        let ok_src = lp == 0u64 || lp == wd_oem_get_item(hwnd, id.to_u64())
+        if id == 1u32 {
+            if !ok_src { return 1u64 }
+            let entered = wd_oem_get_text(hwnd, 102u64)
+            match (provide { WaveSetupApiCoreHost(sh) } { win32_setupapi_core.oem_validate_path(entered) }) {
+                .Ok(c) => {
+                    let nf = mf | (1u64 << 34u32) | (if c.single_inf { 1u64 << 33u32 } else { 0u64 })
+                    let ex1 = win32_setupapi_core.oem_pack_main(init_p, c.path)
+                    let _ = wd_sh_reg(WD_W25_KIND_OEM_DLG, tok, hwnd, nf, ex1.view_of())
+                    wd_oem_end(hwnd, 1i64)
+                }
+                .Err(reason) => wd_oem_set_text(hwnd, 104u64, reason)
+            }
+            return 1u64
+        }
+        if id == 2u32 { if ok_src { wd_oem_end(hwnd, 2i64) }; return 1u64 }
+        if id == 103u32 {
+            if !ok_src || (mf & 0x0200u64) != 0u64 || ((mf >> 32u32) & 1u64) != 0u64 { return 1u64 }
+            let _ = wd_sh_reg(WD_W25_KIND_OEM_DLG, tok, hwnd, mf | (1u64 << 32u32), ex.view_of())
+            let picked = wd_oem_run_browse(sh, hwnd, wd_oem_get_text(hwnd, 102u64))
+            let _ = wd_sh_reg(WD_W25_KIND_OEM_DLG, tok, hwnd, mf & (std.u64.MAX ^ (1u64 << 32u32)), ex.view_of())
+            let (ok_w, live_w) = wb_is_window(hwnd)
+            if picked is .Some(dir) && ok_w && live_w {
+                wd_oem_set_text(hwnd, 102u64, dir)
+                wd_oem_set_text(hwnd, 104u64, "")
+            }
+            return 1u64
+        }
+        return 0u64
+    }
+    if msg == 0x0010u32 { wd_oem_end(hwnd, 2i64); return 1u64 }
+    if msg == 0x0082u32 { let _ = wd_sh_remove(WD_W25_KIND_OEM_HWND, hwnd) }
+    0u64
+}
+
+priv fn wd_oem_dlg_dispatch(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, kind: u32, hwnd: u64, msg: u32, wp: u64, lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if kind == 1u32 { wd_oem_browse_proc(sh, hwnd, msg, wp, lp) }
+    else { wd_oem_main_proc(sh, hwnd, msg, wp, lp) }
 }

@@ -358,29 +358,28 @@ priv layer WaveNetRas2Host: win32_t3_net_ras_2.NetRas2Host needs {
         wb_broadcast_device_change(drive_index, remove, luid)
     }
     fn show_warning_dialog(owner: u64, title: str, text: str) -> u32 {
-        if !wb_is_interactive() { return 1459u32 }
-        let .Some(sc) = wb_scratch_alloc((title.len() + text.len()) * 2u64 + 32u64) else { return WB_ERR_NOT_ENOUGH_MEMORY }
-        defer wb_scratch_free(sc)
-        let .Some(n1) = wb_stage_wstr(sc.0, sc.1, text) else { return WB_ERR_INVALID_PARAMETER }
-        if wb_stage_wstr(sc.0 + n1, sc.1 - n1, title).is_none() { return WB_ERR_INVALID_PARAMETER }
-        let a: [u64; 4] = [owner, sc.0, sc.0 + n1, 0x30u64] // MB_ICONWARNING | MB_OK
-        if wb_op(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 2u64, a).is_some() { 0u32 } else { 1459u32 }
+        wb_mpr_show_warning(owner, title, text)
     }
-    fn run_connect_dialog(_o: u64, _t: [u8], _d: [str], _r: str, _ro: bool) -> win32_t3_net_ras_2.ModalDialogResult {
-        .Error(1459u32)
+    fn run_connect_dialog(o: u64, t: [u8], d: [str], r: str, ro: bool) -> win32_t3_net_ras_2.ModalDialogResult {
+        wb_mpr_run_net_dlg(if ro { 1u32 } else { 0u32 }, o, t, d, r, win32_t3_net_ras_2.INTERNAL_MPR_NET_DLGPROC_VA)
     }
-    fn run_disconnect_dialog(_o: u64, _t: [u8], _r: [str]) -> win32_t3_net_ras_2.ModalDialogResult { .Error(1459u32) }
-    fn run_property_dialog(_o: u64, _t: [u8], _r: [str]) -> win32_t3_net_ras_2.ModalDialogResult { .Error(1459u32) }
-    fn run_reconnect_dialog(_o: u64, _t: [u8], _p: u64, _ev: u64) -> win32_t3_net_ras_2.ReconnectDialogResult {
-        .Error(1459u32)
+    fn run_disconnect_dialog(o: u64, t: [u8], r: [str]) -> win32_t3_net_ras_2.ModalDialogResult {
+        wb_mpr_run_net_dlg(2u32, o, t, r, "", win32_t3_net_ras_2.INTERNAL_MPR_NET_DLGPROC_VA)
+    }
+    fn run_property_dialog(o: u64, t: [u8], r: [str]) -> win32_t3_net_ras_2.ModalDialogResult {
+        wb_mpr_run_net_dlg(3u32, o, t, r, "", win32_t3_net_ras_2.INTERNAL_MPR_PROP_DLGPROC_VA)
+    }
+    fn run_reconnect_dialog(o: u64, t: [u8], p: u64, ev: u64) -> win32_t3_net_ras_2.ReconnectDialogResult {
+        wb_mpr_run_reconn_dlg(o, t, p, ev)
     }
     fn end_reconnect_dialog(hwnd: u64, result: i64) -> bool {
-        let a: [u64; 2] = [hwnd, result.cast_unsigned()]
-        (wb_call_export("user32.dll", "EndDialog", a) ?? 0u64) != 0u64
+        wb_mpr_end_reconn_dlg(hwnd, result)
     }
     fn post_reconnect_update(hwnd: u64, msg: u32, text_va: u64) -> bool {
-        let a: [u64; 4] = [hwnd, msg.to_u64(), 0u64, text_va]
-        if wb_op(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+        wb_mpr_post_reconn_update(hwnd, msg, text_va)
+    }
+    fn mpr_dlg_dispatch(kind: u32, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 {
+        wb_mpr_dlg_dispatch(kind, hwnd, msg, wp, lp)
     }
 }
 
@@ -411,4 +410,642 @@ priv fn wb_w25_reg_key_sd_explicit(hk: u64) -> Option<Vec<u8>> needs {
         if wb_rd_u16_le(data.view_of(), dacl_off + 4u64) == 0u16 { return .None }
     }
     .Some(move data)
+}
+
+// ---------------------------------------------------------------------------
+// MPR modal dialog bridges (`W25-modal-ras-setup-7`, `0x250F_0019..=0x250F_001D`)
+// ---------------------------------------------------------------------------
+
+priv const WB_KIND_W25_MPR_DLG: u64 = 0x250F_0019u64
+priv const WB_KIND_W25_MPR_DLG_HWND: u64 = 0x250F_001Au64
+priv const WB_KIND_W25_MPR_RECONN: u64 = 0x250F_001Bu64
+priv const WB_KIND_W25_MPR_RECONN_HWND: u64 = 0x250F_001Cu64
+priv const WB_KIND_W25_MPR_RECONN_PEND: u64 = 0x250F_001Du64
+
+priv const WB_MPR_MAX_SH_EXTRA: u64 = 256u64 * 1024u64
+priv const WB_MPR_IDC_LIST: u64 = 0x0401u64
+priv const WB_MPR_IDC_EDIT: u64 = 0x0402u64
+priv const WB_MPR_IDC_PROP_LIST: u64 = 0x0402u64
+priv const WB_MPR_IDC_RECONN_STATUS: u64 = 0x1B68u64
+priv const WB_MPR_WM_RECONN_UPDATE: u32 = 0x04C8u32
+
+priv fn wb_mpr_reg_native_va(va: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a: [u64; 1] = [va]
+    let _ = wb_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 1u64, a)
+}
+
+priv fn wb_mpr_sh_reg_buf(kind: u64, key: u64, val: u64, flags: u64, extra: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 4] = [kind, key, val, flags]
+    for i in 0u32..256u32 {
+        let (rc, _, _) = w25_op_buf_rc(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, a, extra, 0u64, 0u64, false)
+        if rc == port_wave_abi.WAVE_HOST_OK { return true }
+        if rc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT || !w25_idle_yield(i) { return false }
+    }
+    false
+}
+
+priv fn wb_mpr_sh_lookup_buf(kind: u64, key: u64) -> Option<(u64, u64, Vec<u8>)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [kind, key]
+    let empty: [u8; 0] = []
+    for i in 0u32..256u32 {
+        let (rc, rep, ex) = w25_op_buf_rc(
+            port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, a, empty, 2048u64, WB_MPR_MAX_SH_EXTRA, true,
+        )
+        if rc == port_wave_abi.WAVE_HOST_OK { return .Some((rep.r0, rep.r1, move ex)) }
+        if rc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT || !w25_idle_yield(i) { return .None }
+    }
+    .None
+}
+
+priv fn wb_mpr_show_warning(owner: u64, title: str, text: str) -> u32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_interactive() && !wb_w25_has_modal_driver() { return 1459u32 }
+    let need = (title.len() + text.len()) * 2u64 + 64u64
+    let .Some(sc) = wb_scratch_alloc(need) else { return WB_ERR_NOT_ENOUGH_MEMORY }
+    defer wb_scratch_free(sc)
+    let .Some(n1) = wb_stage_wstr(sc.0, sc.1, text) else { return WB_ERR_INVALID_PARAMETER }
+    let off2 = (n1 + 7u64) & (std.u64.MAX ^ 7u64)
+    if off2 >= sc.1 || wb_stage_wstr(sc.0 + off2, sc.1 - off2, title).is_none() { return WB_ERR_INVALID_PARAMETER }
+    let a: [u64; 5] = [owner, sc.0, sc.0 + off2, 0x30u64, 0u64] // MB_ICONWARNING | MB_OK
+    let res = wb_i32(wb_call_export("user32.dll", "MessageBoxExW", a) ?? 0u64)
+    if res > 0i32 { return 0u32 }
+    let le = wb_last_err()
+    if le != 0u32 { le } else { 1459u32 }
+}
+
+priv fn wb_mpr_get_dlg_item(hdlg: u64, id: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [hdlg, id]
+    if wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, a) is .Some(r) { r.r0 } else { 0u64 }
+}
+
+priv fn wb_mpr_end_dlg(hdlg: u64, res: i64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [hdlg, res.cast_unsigned()]
+    let _ = wb_call_export("user32.dll", "EndDialog", a)
+}
+
+priv fn wb_mpr_send_item(hdlg: u64, id: u64, msg: u32, wp: u64, lp: u64) -> i64 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 5] = [hdlg, id, msg.to_u64(), wp, lp]
+    (wb_call_export("user32.dll", "SendDlgItemMessageW", a) ?? 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
+}
+
+priv fn wb_mpr_is_visible(hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [hwnd]
+    (wb_call_export("user32.dll", "IsWindowVisible", a) ?? 0u64) != 0u64
+}
+
+priv fn wb_mpr_is_enabled(hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 1] = [hwnd]
+    (wb_call_export("user32.dll", "IsWindowEnabled", a) ?? 0u64) != 0u64
+}
+
+priv fn wb_mpr_win_style(hwnd: u64) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [hwnd, 0xFFFF_FFF0u64]
+    if wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 4u64, a) is .Some(r) { wb_u32(r.r0) } else { 0u32 }
+}
+
+priv fn wb_mpr_win_text(hwnd: u64, max_cch: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let cap = max_cch + 2u64
+    let .Some(sc) = wb_scratch_alloc(cap * 2u64) else { return .None }
+    defer wb_scratch_free(sc)
+    let a: [u64; 3] = [hwnd, sc.0, cap]
+    let n = wb_i32(wb_call_export("user32.dll", "GetWindowTextW", a) ?? 0u64)
+    if n < 0i32 || n.cast_unsigned().to_u64() > max_cch { return .None }
+    .Some(wb_read_wstr(sc.0, n.cast_unsigned().to_u64() + 1u64))
+}
+
+priv fn wb_mpr_cur_tid() -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match wb_pid_tid() { .Some((_, t)) => t, .None => 0u32 }
+}
+
+priv fn wb_mpr_verify_ctrl(dlg: u64, id: u64, expected: u64, cls_want: str) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if expected == 0u64 || wb_mpr_get_dlg_item(dlg, id) != expected || !wb_is_window(expected) { return false }
+    let cur = wb_mpr_cur_tid()
+    if cur != 0u32 && wb_window_tid(expected) != .Some(cur) { return false }
+    let pa: [u64; 1] = [expected]
+    let parent = wb_peer_call(0xA5u64, "user32.dll", "GetParent", pa, true) ?? 0u64
+    if parent != dlg { return false }
+    if wb_get_class_name(0xA5u64, expected) is .Some(cls) { wb_str_eq_ci(cls, cls_want) } else { false }
+}
+
+priv struct MprDlgData {
+    owner: u64
+    dlg_hwnd: u64
+    list_hwnd: u64
+    edit_hwnd: u64
+    ok_hwnd: u64
+    cancel_hwnd: u64
+    init_remote: str
+    result_remote: str
+    rows: Vec<str>
+}
+
+priv fn wb_mpr_pack_dlg(d: MprDlgData) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u64_le(d.owner)
+    b.push_u64_le(d.dlg_hwnd)
+    b.push_u64_le(d.list_hwnd)
+    b.push_u64_le(d.edit_hwnd)
+    b.push_u64_le(d.ok_hwnd)
+    b.push_u64_le(d.cancel_hwnd)
+    w25_push_str_lp32(mut b, d.init_remote)
+    w25_push_str_lp32(mut b, d.result_remote)
+    b.push_u32_le(wb_u32(d.rows.len()))
+    for r in d.rows.view_of() { w25_push_str_lp32(mut b, r) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wb_mpr_unpack_dlg(raw: [u8]) -> Option<MprDlgData> {
+    let owner = w25_rd_u64(raw, 0u64)?
+    let dlg_hwnd = w25_rd_u64(raw, 8u64)?
+    let list_hwnd = w25_rd_u64(raw, 16u64)?
+    let edit_hwnd = w25_rd_u64(raw, 24u64)?
+    let ok_hwnd = w25_rd_u64(raw, 32u64)?
+    let cancel_hwnd = w25_rd_u64(raw, 40u64)?
+    let off: u64 = 48u64
+    let init_remote = w25_rd_str_lp32(raw, mut off)?
+    let result_remote = w25_rd_str_lp32(raw, mut off)?
+    let n = w25_rd_u32(raw, off)?.to_u64()
+    off += 4u64
+    let rows: Vec<str> = Vec.with_capacity(std.num.min(n, 256u64))
+    for _ in 0u64..std.num.min(n, 1024u64) {
+        rows.push(w25_rd_str_lp32(raw, mut off)?)
+    }
+    .Some(MprDlgData { owner, dlg_hwnd, list_hwnd, edit_hwnd, ok_hwnd, cancel_hwnd, init_remote, result_remote, rows: move rows })
+}
+
+priv fn wb_mpr_dlg_meta(phase: u32, ended: bool, confirmed: bool, mode: u32, err: u32) -> u64 {
+    (phase.to_u64() & 0xFFu64)
+        | (if ended { 1u64 << 8u32 } else { 0u64 })
+        | (if confirmed { 1u64 << 16u32 } else { 0u64 })
+        | ((mode.to_u64() & 0xFFu64) << 24u32)
+        | (err.to_u64() << 32u32)
+}
+
+priv fn wb_mpr_run_net_dlg(
+    mode: u32,
+    owner: u64,
+    tmpl: [u8],
+    rows: [str],
+    init_remote: str,
+    proc_va: u64,
+) -> win32_t3_net_ras_2.ModalDialogResult needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_interactive() && !wb_w25_has_modal_driver() { return .Error(1459u32) }
+    if tmpl.is_empty() { return .Error(WB_ERR_INVALID_PARAMETER) }
+    let .Some(sc) = wb_scratch_alloc(tmpl.len()) else { return .Error(WB_ERR_NOT_ENOUGH_MEMORY) }
+    defer wb_scratch_free(sc)
+    if (try port_guest_mem.write_from(sc.0, tmpl)).is_err() { return .Error(WB_ERR_INVALID_PARAMETER) }
+    let rc_rows: Vec<str> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() { rc_rows.push(rows[i].clone()) }
+    let packed = wb_mpr_pack_dlg(MprDlgData {
+        owner, dlg_hwnd: 0u64, list_hwnd: 0u64, edit_hwnd: 0u64, ok_hwnd: 0u64, cancel_hwnd: 0u64,
+        init_remote: init_remote.clone(), result_remote: "", rows: move rc_rows,
+    })
+    let meta0 = wb_mpr_dlg_meta(0u32, false, false, mode, 0u32)
+    let seed = (w25_mono_100ns() & 0x3FFF_F000u64) + 1u64
+    let token: u64 = 0u64
+    for i in 0u64..1024u64 {
+        let cand = seed + i
+        if wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, cand).is_none()
+            && wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_DLG, cand, meta0, 0u64, packed.view_of())
+        {
+            token = cand
+            break
+        }
+    }
+    if token == 0u64 { return .Error(WB_ERR_NOT_ENOUGH_MEMORY) }
+    wb_mpr_reg_native_va(proc_va)
+    let a: [u64; 5] = [0u64, sc.0, owner, proc_va, token]
+    let res = (wb_call_export("user32.dll", "DialogBoxIndirectParamW", a) ?? 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
+    let snap = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, token)
+    let _ = w25_sh_remove_retry(WB_KIND_W25_MPR_DLG, token)
+    let .Some((meta, flags, ex)) = move snap else { return .Error(13u32) }
+    let ended = ((meta >> 8u32) & 1u64) != 0u64
+    let confirmed = ((meta >> 16u32) & 1u64) != 0u64
+    let derr = (meta >> 32u32).to_u32()
+    if wb_mpr_unpack_dlg(ex.view_of()) is .Some(d) {
+        if d.dlg_hwnd != 0u64 { let _ = w25_sh_remove_retry(WB_KIND_W25_MPR_DLG_HWND, d.dlg_hwnd) }
+        if derr != 0u32 { return .Error(derr) }
+        if res == -1i64 {
+            let le = wb_last_err()
+            return .Error(if le != 0u32 { le } else { 50u32 })
+        }
+        if res == 2i64 && ended { return .Cancelled }
+        if res != 1i64 || !confirmed || !ended { return .Error(13u32) }
+        return .Confirmed { selected_index: wb_u32(flags), remote_text: d.result_remote }
+    }
+    .Error(13u32)
+}
+
+priv fn wb_mpr_dlg_set_closed(token: u64, hwnd: u64, err: u32, end_code: i64, do_end: bool) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some((meta, flags, ex)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, token) else { return }
+    let phase = (meta & 0xFFu64).to_u32()
+    let ended = ((meta >> 8u32) & 1u64) != 0u64
+    let mode = ((meta >> 24u32) & 0xFFu64).to_u32()
+    let call_end = do_end && !ended && phase != 3u32
+    let next_ended = ended || call_end
+    let next_err = if phase != 3u32 && err != 0u32 { err } else { (meta >> 32u32).to_u32() }
+    let next_confirmed = if phase == 3u32 { ((meta >> 16u32) & 1u64) != 0u64 } else { false }
+    let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_DLG, token, wb_mpr_dlg_meta(3u32, next_ended, next_confirmed, mode, next_err), flags, ex.view_of())
+    if call_end { wb_mpr_end_dlg(hwnd, end_code) }
+}
+
+priv fn wb_mpr_verify_all(hwnd: u64, mode: u32, d: MprDlgData) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || d.dlg_hwnd != hwnd || !wb_is_window(hwnd) { return false }
+    let list_id = if mode == 3u32 { WB_MPR_IDC_PROP_LIST } else { WB_MPR_IDC_LIST }
+    if !wb_mpr_verify_ctrl(hwnd, list_id, d.list_hwnd, "ListBox") { return false }
+    if !wb_mpr_verify_ctrl(hwnd, 1u64, d.ok_hwnd, "Button") { return false }
+    if mode != 3u32 && !wb_mpr_verify_ctrl(hwnd, 2u64, d.cancel_hwnd, "Button") { return false }
+    if mode == 0u32 || mode == 1u32 {
+        if !wb_mpr_verify_ctrl(hwnd, WB_MPR_IDC_EDIT, d.edit_hwnd, "Edit") { return false }
+        if mode == 1u32 {
+            if (wb_mpr_win_style(d.edit_hwnd) & 0x0800u32) == 0u32 { return false }
+            if wb_mpr_win_text(d.edit_hwnd, 4096u64) != .Some(d.init_remote.clone()) { return false }
+        }
+    }
+    true
+}
+
+priv fn wb_mpr_list_matches(hwnd: u64, list_id: u64, rows: [str]) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let cnt = wb_mpr_send_item(hwnd, list_id, 0x018Bu32, 0u64, 0u64)
+    if cnt != rows.len().cast_signed() { return false }
+    let .Some(sc) = wb_scratch_alloc(8200u64) else { return false }
+    defer wb_scratch_free(sc)
+    for i in 0u64..rows.len() {
+        let len = wb_mpr_send_item(hwnd, list_id, 0x018Au32, i, 0u64) // LB_GETTEXTLEN
+        if len < 0i64 || len.cast_unsigned() > 4096u64 { return false }
+        let got = wb_mpr_send_item(hwnd, list_id, 0x0189u32, i, sc.0) // LB_GETTEXT
+        if got < 0i64 { return false }
+        if wb_read_wstr(sc.0, got.cast_unsigned() + 1u64) != rows[i] { return false }
+    }
+    true
+}
+
+priv fn wb_mpr_net_or_prop_proc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let token: u64 = if msg == 0x0110u32 {
+        let .Some((m, _, ex)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, lp) else { return 0u64 }
+        let .Some(d) = wb_mpr_unpack_dlg(ex.view_of()) else { return 0u64 }
+        if (m & 0xFFu64) != 0u64 || d.dlg_hwnd != 0u64 { return 0u64 }
+        lp
+    } else {
+        let (rc, tok, _) = w25_sh_lookup_retry(WB_KIND_W25_MPR_DLG_HWND, hwnd)
+        if rc != port_wave_abi.WAVE_HOST_OK { return 0u64 }
+        tok
+    }
+    let .Some((meta, flags, ex)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, token) else { return 0u64 }
+    let phase = (meta & 0xFFu64).to_u32()
+    let mode = ((meta >> 24u32) & 0xFFu64).to_u32()
+    let .Some(d) = wb_mpr_unpack_dlg(ex.view_of()) else { return 0u64 }
+    let list_id = if mode == 3u32 { WB_MPR_IDC_PROP_LIST } else { WB_MPR_IDC_LIST }
+    let empty: [u8; 0] = []
+    if msg == 0x0110u32 { // WM_INITDIALOG
+        if !wb_is_window(hwnd) { wb_mpr_dlg_set_closed(token, hwnd, 0u32, 0i64, false); return 1u64 }
+        d.dlg_hwnd = hwnd
+        let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_DLG_HWND, hwnd, token, 0u64, empty)
+        d.list_hwnd = wb_mpr_get_dlg_item(hwnd, list_id)
+        d.ok_hwnd = wb_mpr_get_dlg_item(hwnd, 1u64)
+        d.cancel_hwnd = wb_mpr_get_dlg_item(hwnd, 2u64)
+        if mode == 0u32 || mode == 1u32 { d.edit_hwnd = wb_mpr_get_dlg_item(hwnd, WB_MPR_IDC_EDIT) }
+        if !wb_mpr_verify_all(hwnd, mode, d) {
+            wb_mpr_dlg_set_closed(token, hwnd, 13u32, -1i64, true)
+            return 1u64
+        }
+        let p = wb_mpr_pack_dlg(d)
+        let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_DLG, token, meta, flags, p.view_of())
+        let .Some(sc) = wb_scratch_alloc(8208u64) else {
+            wb_mpr_dlg_set_closed(token, hwnd, 8u32, -1i64, true)
+            return 1u64
+        }
+        defer wb_scratch_free(sc)
+        let n_rows = if wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, token) is .Some((_, _, e2)) {
+            if wb_mpr_unpack_dlg(e2.view_of()) is .Some(d2) { d2.rows.len() } else { 0u64 }
+        } else { 0u64 }
+        for i in 0u64..n_rows {
+            let .Some((mi, _, ei)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, token) else { return 1u64 }
+            if (mi & 0xFFu64) != 0u64 { return 1u64 }
+            let .Some(di) = wb_mpr_unpack_dlg(ei.view_of()) else { return 1u64 }
+            if i >= di.rows.len() || wb_stage_wstr(sc.0, sc.1, di.rows[i]).is_none() {
+                wb_mpr_dlg_set_closed(token, hwnd, 13u32, -1i64, true); return 1u64
+            }
+            let added = wb_mpr_send_item(hwnd, list_id, 0x0180u32, 0u64, sc.0) // LB_ADDSTRING
+            let .Some((ma, _, _)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, token) else { return 1u64 }
+            if (ma & 0xFFu64) != 0u64 { return 1u64 }
+            if added != i.cast_signed() || !wb_mpr_verify_all(hwnd, mode, di) {
+                wb_mpr_dlg_set_closed(token, hwnd, 13u32, -1i64, true); return 1u64
+            }
+        }
+        if n_rows > 0u64 {
+            let _ = wb_mpr_send_item(hwnd, list_id, 0x0186u32, 0u64, 0u64) // LB_SETCURSEL
+        }
+        let .Some((mf, ff, ef)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, token) else { return 1u64 }
+        if (mf & 0xFFu64) != 0u64 { return 1u64 }
+        let .Some(df) = wb_mpr_unpack_dlg(ef.view_of()) else { return 1u64 }
+        let focus = if mode == 0u32 { df.edit_hwnd } else if mode == 3u32 { df.ok_hwnd } else { df.list_hwnd }
+        let fa: [u64; 1] = [focus]
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, fa)
+        let .Some((mf2, _, _)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_DLG, token) else { return 1u64 }
+        if (mf2 & 0xFFu64) != 0u64 { return 1u64 }
+        if !wb_mpr_verify_all(hwnd, mode, df) || (df.owner != 0u64 && !wb_is_window(df.owner)) {
+            wb_mpr_dlg_set_closed(token, hwnd, if df.owner != 0u64 && !wb_is_window(df.owner) { 6u32 } else { 13u32 }, -1i64, true)
+            return 1u64
+        }
+        let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_DLG, token, wb_mpr_dlg_meta(1u32, false, false, mode, 0u32), ff, ef.view_of())
+        return 0u64
+    }
+    if msg == 0x0111u32 { // WM_COMMAND
+        let id = (wp & 0xFFFFu64).to_u32()
+        let notify = ((wp >> 16u32) & 0xFFFFu64).to_u32()
+        if notify != 0u32 { return 0u64 }
+        if id == 1u32 {
+            if !wb_mpr_verify_ctrl(hwnd, 1u64, d.ok_hwnd, "Button") {
+                if phase == 1u32 { wb_mpr_dlg_set_closed(token, hwnd, 13u32, -1i64, true) }
+                return 1u64
+            }
+            if lp != 0u64 && lp != d.ok_hwnd { return 1u64 }
+            if !wb_mpr_is_enabled(d.ok_hwnd) || phase != 1u32 || !wb_mpr_is_visible(hwnd) { return 1u64 }
+            let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_DLG, token, wb_mpr_dlg_meta(2u32, false, false, mode, 0u32), flags, ex.view_of())
+            if !wb_mpr_verify_all(hwnd, mode, d) || !wb_mpr_list_matches(hwnd, list_id, d.rows.view_of()) {
+                wb_mpr_dlg_set_closed(token, hwnd, 13u32, -1i64, true); return 1u64
+            }
+            let sel: u32 = 0u32
+            if mode != 3u32 {
+                let s = wb_mpr_send_item(hwnd, list_id, 0x0188u32, 0u64, 0u64) // LB_GETCURSEL
+                if s < 0i64 || s.cast_unsigned() >= d.rows.len() {
+                    wb_mpr_dlg_set_closed(token, hwnd, 13u32, -1i64, true); return 1u64
+                }
+                sel = wb_u32(s.cast_unsigned())
+            }
+            if !wb_mpr_is_visible(hwnd) || !wb_mpr_verify_all(hwnd, mode, d) {
+                wb_mpr_dlg_set_closed(token, hwnd, 13u32, -1i64, true); return 1u64
+            }
+            if d.owner != 0u64 && !wb_is_window(d.owner) {
+                wb_mpr_dlg_set_closed(token, hwnd, 6u32, -1i64, true); return 1u64
+            }
+            if mode == 0u32 || mode == 1u32 {
+                let .Some(txt) = wb_mpr_win_text(d.edit_hwnd, 4096u64) else {
+                    wb_mpr_dlg_set_closed(token, hwnd, 13u32, -1i64, true); return 1u64
+                }
+                d.result_remote = move txt
+            }
+            let p2 = wb_mpr_pack_dlg(d)
+            let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_DLG, token, wb_mpr_dlg_meta(3u32, true, true, mode, 0u32), sel.to_u64(), p2.view_of())
+            wb_mpr_end_dlg(hwnd, 1i64)
+            return 1u64
+        }
+        if id == 2u32 {
+            let cancel_h = wb_mpr_get_dlg_item(hwnd, 2u64)
+            if lp != 0u64 && (cancel_h == 0u64 || lp != cancel_h) { return 1u64 }
+            wb_mpr_dlg_set_closed(token, hwnd, 0u32, 2i64, true)
+            return 1u64
+        }
+        return 0u64
+    }
+    if msg == 0x0018u32 && wp == 0u64 && phase != 3u32 { // WM_SHOWWINDOW hide
+        wb_mpr_dlg_set_closed(token, hwnd, 0u32, 2i64, mode != 3u32)
+        return 0u64
+    }
+    if (msg == 0x0046u32 || msg == 0x0047u32) && lp != 0u64 && phase != 3u32 && wb_probe(lp, 40u64, false) {
+        if (port_guest_mem.GuestMemSys.rd_u32(lp + 32u64) & 0x0080u32) != 0u32 {
+            wb_mpr_dlg_set_closed(token, hwnd, 0u32, 2i64, mode != 3u32)
+        }
+        return 0u64
+    }
+    if msg == 0x0010u32 { // WM_CLOSE
+        wb_mpr_dlg_set_closed(token, hwnd, 0u32, 2i64, true)
+        return 1u64
+    }
+    if msg == 0x0002u32 { // WM_DESTROY
+        wb_mpr_dlg_set_closed(token, hwnd, 0u32, 0i64, false)
+        return 0u64
+    }
+    if msg == 0x0082u32 { // WM_NCDESTROY
+        wb_mpr_dlg_set_closed(token, hwnd, 0u32, 0i64, false)
+        let _ = w25_sh_remove_retry(WB_KIND_W25_MPR_DLG_HWND, hwnd)
+        return 0u64
+    }
+    0u64
+}
+
+priv fn wb_mpr_read_wide_safe(va: u64, limit: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if va == 0u64 { return .None }
+    let raw: Vec<u8> = []
+    for i in 0u64..limit {
+        let p = va + i * 2u64
+        if !wb_probe(p, 2u64, false) { return .None }
+        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        if u == 0u16 {
+            let s = (try win32_rt_base.utf16le_to_utf8(raw.view_of())).ok()?
+            return .Some(move s)
+        }
+        raw.push((u & 0xFFu16).to_u8())
+        raw.push((u >> 8u16).to_u8())
+    }
+    .None
+}
+
+priv fn wb_mpr_pack_reconn(owner: u64, tid: u64, dlg_hwnd: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64_le(owner)
+    b.push_u64_le(tid)
+    b.push_u64_le(dlg_hwnd)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn wb_mpr_run_reconn_dlg(
+    owner: u64,
+    tmpl: [u8],
+    key: u64,
+    ready: u64,
+) -> win32_t3_net_ras_2.ReconnectDialogResult needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    // Keep headless modal-driver gating disabled until SendMessageTimeoutW
+    // (win32-user32-core/lease.blood:1065-1088 id 118, host_bridge_a.blood:618-625)
+    // is unlocked and honors timeout_ms (otherwise cross-thread UI sync deadlocks
+    // slot 0x26); once landed, gate on !wb_is_interactive() && !wb_w25_has_modal_driver().
+    if !wb_is_interactive() { return .Error(1459u32) }
+    if tmpl.is_empty() { return .Error(WB_ERR_INVALID_PARAMETER) }
+    let .Some(sc) = wb_scratch_alloc(tmpl.len()) else { return .Error(WB_ERR_NOT_ENOUGH_MEMORY) }
+    defer wb_scratch_free(sc)
+    if (try port_guest_mem.write_from(sc.0, tmpl)).is_err() { return .Error(WB_ERR_INVALID_PARAMETER) }
+    let tid = wb_mpr_cur_tid().to_u64()
+    let ex0 = wb_mpr_pack_reconn(owner, tid, 0u64)
+    if !wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN, key, 0u64, ready, ex0.view_of()) {
+        return .Error(WB_ERR_NOT_ENOUGH_MEMORY)
+    }
+    let empty: [u8; 0] = []
+    let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN_PEND, key, 0u64, 0u64, empty)
+    let proc_va = win32_t3_net_ras_2.INTERNAL_MPR_RECONN_DLGPROC_VA
+    wb_mpr_reg_native_va(proc_va)
+    let a: [u64; 5] = [0u64, sc.0, owner, proc_va, key]
+    let res = (wb_call_export("user32.dll", "DialogBoxIndirectParamW", a) ?? 0xFFFF_FFFF_FFFF_FFFFu64).cast_signed()
+    let snap = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN, key)
+    let _ = w25_sh_remove_retry(WB_KIND_W25_MPR_RECONN, key)
+    let _ = w25_sh_remove_retry(WB_KIND_W25_MPR_RECONN_PEND, key)
+    if snap is .Some((meta, _, ex)) {
+        let dh = w25_rd_u64(ex.view_of(), 16u64) ?? 0u64
+        if dh != 0u64 { let _ = w25_sh_remove_retry(WB_KIND_W25_MPR_RECONN_HWND, dh) }
+        let closed = (meta & 1u64) != 0u64
+        let init_err = (meta >> 32u32).to_u32()
+        if init_err != 0u32 { return .Error(init_err) }
+        if res == -1i64 {
+            let le = wb_last_err()
+            return .Error(if le != 0u32 { le } else { 31u32 })
+        }
+        if !closed { return .Cancelled }
+        if res == 1223i64 { return .Cancelled }
+        return .Completed(wb_u32(res.cast_unsigned()))
+    }
+    .Error(31u32)
+}
+
+priv fn wb_mpr_end_reconn_dlg(hwnd: u64, result: i64) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let (rc, key, _) = w25_sh_lookup_retry(WB_KIND_W25_MPR_RECONN_HWND, hwnd)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        if wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN, key) is .Some((meta, ready, ex)) {
+            if (meta & 1u64) != 0u64 { return true }
+            let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN, key, meta | 3u64, ready, ex.view_of())
+        }
+    }
+    let a: [u64; 2] = [hwnd, result.cast_unsigned()]
+    (wb_call_export("user32.dll", "EndDialog", a) ?? 0u64) != 0u64
+}
+
+priv fn wb_mpr_post_reconn_update(hwnd: u64, msg: u32, text_va: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let (rc, key, _) = w25_sh_lookup_retry(WB_KIND_W25_MPR_RECONN_HWND, hwnd)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        if wb_mpr_read_wide_safe(text_va, 0x30Cu64).is_none() {
+            win32_rt_base.tls_set_last_error(998u32)
+            return false
+        }
+        if wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN_PEND, key) is .Some((cnt, _, ex)) {
+            if cnt >= 64u64 {
+                win32_rt_base.tls_set_last_error(1159u32)
+                return false
+            }
+            let b = std.bytes.Bytes.with_capacity(ex.len() + 8u64)
+            b.push_bytes(ex.view_of())
+            b.push_u64_le(text_va)
+            let nv = std.bytes.Bytes.into_vec(move b)
+            let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN_PEND, key, cnt + 1u64, 0u64, nv.view_of())
+        }
+    }
+    let a: [u64; 4] = [hwnd, msg.to_u64(), text_va, 0u64]
+    if wb_op(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+}
+
+priv fn wb_mpr_reconn_proc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    if msg == 0x0110u32 { // WM_INITDIALOG
+        let key = lp
+        let .Some((meta, ready, ex)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN, key) else { return 0u64 }
+        let owner = w25_rd_u64(ex.view_of(), 0u64) ?? 0u64
+        let tid = w25_rd_u64(ex.view_of(), 8u64) ?? 0u64
+        let old_h = w25_rd_u64(ex.view_of(), 16u64) ?? 0u64
+        if tid != wb_mpr_cur_tid().to_u64() || old_h != 0u64 || !wb_is_window(hwnd) { return 0u64 }
+        let ex1 = wb_mpr_pack_reconn(owner, tid, hwnd)
+        let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN, key, meta, ready, ex1.view_of())
+        let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN_HWND, hwnd, key, 0u64, empty)
+        let err: u32 = 0u32
+        if !wb_probe(key, 8u64, true) {
+            err = 998u32
+        } else {
+            port_guest_mem.GuestMemSys.wr_u64(key, hwnd)
+            if wb_handle_kind(ready) != .Some(WB_W25_HANDLE_KIND_EVENT) || !wb_event_set(ready) {
+                err = WB_ERR_INVALID_HANDLE
+            }
+        }
+        if err != 0u32 {
+            let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN, key, (err.to_u64() << 32u32) | 3u64, ready, ex1.view_of())
+            wb_mpr_end_dlg(hwnd, -1i64)
+            win32_rt_base.tls_set_last_error(err)
+        }
+        return 1u64
+    }
+    let (rc, key, _) = w25_sh_lookup_retry(WB_KIND_W25_MPR_RECONN_HWND, hwnd)
+    if rc != port_wave_abi.WAVE_HOST_OK { return 0u64 }
+    if msg == 0x0082u32 { // WM_NCDESTROY
+        if wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN, key) is .Some((meta, ready, ex)) {
+            let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN, key, meta | 1u64, ready, ex.view_of())
+        }
+        let _ = w25_sh_remove_retry(WB_KIND_W25_MPR_RECONN_HWND, hwnd)
+        return 0u64
+    }
+    if msg == 0x0111u32 && (wp & 0xFFFFu64) == 2u64 {
+        let _ = wb_mpr_end_reconn_dlg(hwnd, 1223i64)
+        return 1u64
+    }
+    if msg == WB_MPR_WM_RECONN_UPDATE {
+        let .Some((meta, _, _)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN, key) else { return 1u64 }
+        if (meta & 1u64) != 0u64 || !wb_probe(key, 8u64, false) || port_guest_mem.GuestMemSys.rd_u64(key) != hwnd {
+            return 1u64
+        }
+        if wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN_PEND, key) is .Some((cnt, _, ex)) {
+            let found_idx: Option<u64> = .None
+            for i in 0u64..cnt {
+                if w25_rd_u64(ex.view_of(), i * 8u64) == .Some(wp) { found_idx = .Some(i); break }
+            }
+            if found_idx is .Some(fi) {
+                let b = std.bytes.Bytes.with_capacity(if ex.len() >= 8u64 { ex.len() - 8u64 } else { 0u64 })
+                for i in 0u64..cnt {
+                    if i != fi { b.push_u64_le(w25_rd_u64(ex.view_of(), i * 8u64) ?? 0u64) }
+                }
+                let nv = std.bytes.Bytes.into_vec(move b)
+                let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN_PEND, key, cnt - 1u64, 0u64, nv.view_of())
+            }
+        }
+        if wb_mpr_read_wide_safe(wp, 0x30Cu64) is .Some(raw_txt) {
+            let clean = win32_t3_net_ras_2.mpr_sanitize_dialog_text(raw_txt, 0x30Cu64)
+            if wb_scratch_alloc(clean.len() * 2u64 + 16u64) is .Some(sc) {
+                if wb_stage_wstr(sc.0, sc.1, clean).is_some() {
+                    if wb_mpr_send_item(hwnd, WB_MPR_IDC_RECONN_STATUS, 0x000Cu32, 0u64, sc.0) == 0i64 {
+                        let sa: [u64; 3] = [hwnd, WB_MPR_IDC_RECONN_STATUS, sc.0]
+                        let _ = wb_call_export("user32.dll", "SetDlgItemTextW", sa)
+                    }
+                }
+                wb_scratch_free(sc)
+            }
+        }
+        return 1u64
+    }
+    0u64
+}
+
+priv fn wb_mpr_dlg_dispatch(kind: u32, hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if kind == 2u32 { wb_mpr_reconn_proc(hwnd, msg, wp, lp) }
+    else { wb_mpr_net_or_prop_proc(hwnd, msg, wp, lp) }
 }

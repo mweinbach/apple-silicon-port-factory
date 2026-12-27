@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mpr/uses.rs
+// (Copyright 2026 Port Factory authors; Wine 12.0-rc2 winnetwk.h / lmuse.h).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Internal guest redirector `NetUse*` entry points shared between `netapi32`,
+/// `wkscli`, and `mpr` via `INTERNAL_MPR_USE_{ADD,DEL,MAPPINGS}_VA` (never
+/// publicly exported and never reusing `ADDCONNECTNOTIFYSTRUCTA.dwFlags`).
+namespace win32_t3_net_ras_2
+
+priv fn mpr_use_matching_key(st: Win32T3NetRas2State, name: str) -> Option<str> {
+    let key = mpr_canonical_key(name)
+    if st.mpr_active.contains(key) { return .Some(move key) }
+    for k in st.mpr_active.keys_view() {
+        if st.mpr_active.get_view(k) is .Some(row) {
+            if ascii_eq_ci(row.remote_name, name) { return .Some(k.clone()) }
+        }
+    }
+    .None
+}
+
+/// Add a use-counted `NetUseAdd` redirector entry (`mpr/uses.rs::add`).
+pub fn mpr_use_add_internal(
+    mut st: Win32T3NetRas2State,
+    local_va: u64,
+    remote_va: u64,
+    assignment: u32,
+    user_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let local = mpr_read_wide_opt(local_va) ?? ""
+    let remote = mpr_read_wide_opt(remote_va) ?? ""
+    let user = mpr_read_wide_opt(user_va)
+    let .Some(unc) = mpr_parse_unc(remote) else { return WN_BAD_NETNAME }
+    let .Some(share) = unc.share else { return WN_BAD_NETNAME }
+    if !unc.suffix.is_empty() { return WN_BAD_NETNAME }
+    let is_ipc = ascii_eq_ci(share, "IPC$")
+    if is_ipc && !local.is_empty() { return NERR_BAD_ASG_TYPE }
+    let kind: u32 = if assignment == 0u32 && !is_ipc {
+        RESOURCETYPE_DISK
+    } else if assignment == 1u32 && !is_ipc {
+        RESOURCETYPE_PRINT
+    } else if assignment == 3u32 && is_ipc {
+        RESOURCETYPE_ANY
+    } else if assignment == std.u32.MAX {
+        RESOURCETYPE_ANY
+    } else {
+        return NERR_BAD_ASG_TYPE
+    }
+    match mpr_add_connection_impl_ext(
+        mut st,
+        kind,
+        .Some(local),
+        .Some(remote),
+        .None,
+        .None,
+        user,
+        CONNECT_TEMPORARY,
+        true,
+    ) {
+        .Ok(_) => WN_SUCCESS
+        .Err(code) => if code == WN_BAD_DEV_TYPE { NERR_BAD_ASG_TYPE } else { code }
+    }
+}
+
+/// Decrement or remove a `NetUseDel` redirector entry (`mpr/uses.rs::remove`).
+pub fn mpr_use_del_internal(
+    mut st: Win32T3NetRas2State,
+    name_va: u64,
+    force: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    let .Some(name) = mpr_read_wide_opt(name_va) else { return NERR_USE_NOT_FOUND }
+    let .Some(key) = mpr_use_matching_key(st, name) else { return NERR_USE_NOT_FOUND }
+    let .Some(row) = st.mpr_active.remove(key) else { return NERR_USE_NOT_FOUND }
+    if force != 2u32 && row.use_count > 1u32 {
+        row.use_count -= 1u32
+        st.mpr_active.insert(key, move row)
+    }
+    WN_SUCCESS
+}
+
+priv fn mpr_use_push_lp(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(low_u32(raw.len()))
+    b.push_bytes(raw.view_of())
+}
+
+/// Pack live active redirector rows with exact `use_count` (`mpr/uses.rs::mappings`).
+/// Layout: `u32 row_count`, followed per row by `u32 assignment`, `u32 use_count`,
+/// and four `u32 len + utf8` strings: `local`, `remote`, `user`, `domain`.
+pub fn mpr_use_mappings_internal(
+    st: Win32T3NetRas2State,
+    only_name_va: u64,
+    buf_va: u64,
+    cap_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetRas2Host } {
+    if cap_va == 0u64 || !accessible(cap_va, 4u64, true) { return WN_BAD_POINTER }
+    let filter_name: Option<str> = if only_name_va != 0u64 { mpr_read_wide_opt(only_name_va) } else { .None }
+    let want_key: Option<str> = match filter_name {
+        .Some(ref_n) if !ref_n.is_empty() => mpr_use_matching_key(st, ref_n)
+        _ => .None
+    }
+    let has_filter = filter_name is .Some(n) && !n.is_empty()
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_u32_le(0u32)
+    let count: u32 = 0u32
+    for k in st.mpr_active.keys_view() {
+        if has_filter {
+            let matches = match want_key { .Some(wk) => wk == k, .None => false }
+            if !matches { continue }
+        }
+        let .Some(row) = st.mpr_active.get_view(k) else { continue }
+        let local = match row.local_name { .Some(s) => s.clone(), .None => "" }
+        let remote = row.remote_name.clone()
+        let identity = match row.user_name { .Some(s) => s.clone(), .None => "" }
+        let (domain, user) = if (try identity.find(r"\")) is .Ok(pos) {
+            (identity[0u64..pos].clone(), identity[pos + 1u64..identity.len()].clone())
+        } else {
+            ("", move identity)
+        }
+        let is_ipc = match mpr_parse_unc(remote) {
+            .Some(u) => match u.share { .Some(sh) => ascii_eq_ci(sh, "IPC$"), .None => false }
+            .None => false
+        }
+        let assignment: u32 = if is_ipc {
+            3u32
+        } else if row.resource_type == RESOURCETYPE_PRINT {
+            1u32
+        } else {
+            0u32
+        }
+        b.push_u32_le(assignment)
+        b.push_u32_le(row.use_count)
+        mpr_use_push_lp(mut b, local)
+        mpr_use_push_lp(mut b, remote)
+        mpr_use_push_lp(mut b, user)
+        mpr_use_push_lp(mut b, domain)
+        count += 1u32
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    raw.items[0] = low_u8(count.to_u64())
+    raw.items[1] = low_u8((count >> 8u32).to_u64())
+    raw.items[2] = low_u8((count >> 16u32).to_u64())
+    raw.items[3] = low_u8((count >> 24u32).to_u64())
+    let cap = rd_u32(cap_va).to_u64()
+    if raw.len() > std.u32.MAX.to_u64() { return WN_OUT_OF_MEMORY }
+    wr_u32(cap_va, low_u32(raw.len()))
+    if buf_va == 0u64 || cap < raw.len() { return WN_MORE_DATA }
+    if !accessible(buf_va, raw.len(), true) { return WN_BAD_POINTER }
+    wr_bytes(buf_va, raw.view_of())
+    WN_SUCCESS
+}

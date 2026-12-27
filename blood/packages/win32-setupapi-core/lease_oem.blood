@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/setupapi/oemdisk269.rs and
+// crates/win32-rt/src/misc/setupapi/drivers/selection.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Lease-unlocked handlers for `SetupDiAskForOEMDisk` (`51`),
+/// `SetupDiCallClassInstaller` (`53`), `SetupDiSelectDevice` (`83`), and
+/// `SetupDiSelectOEMDrv` (`84`), plus `DLGTEMPLATE` builders and guest-VFS
+/// OEM path/browse helpers used by `win32-shard-diag`.
+namespace win32_setupapi_core
+
+priv const OEM_WS_POPUP: u32 = 0x8000_0000u32
+priv const OEM_WS_CHILD: u32 = 0x4000_0000u32
+priv const OEM_WS_VISIBLE: u32 = 0x1000_0000u32
+priv const OEM_WS_DISABLED: u32 = 0x0800_0000u32
+priv const OEM_WS_CAPTION: u32 = 0x00C0_0000u32
+priv const OEM_WS_BORDER: u32 = 0x0080_0000u32
+priv const OEM_WS_SYSMENU: u32 = 0x0008_0000u32
+priv const OEM_WS_VSCROLL: u32 = 0x0020_0000u32
+priv const OEM_WS_GROUP: u32 = 0x0002_0000u32
+priv const OEM_WS_TABSTOP: u32 = 0x0001_0000u32
+priv const OEM_WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+priv const OEM_DS_MODALFRAME: u32 = 0x0000_0080u32
+priv const OEM_DS_CENTER: u32 = 0x0000_0800u32
+priv const OEM_SS_NOPREFIX: u32 = 0x0000_0080u32
+priv const OEM_ES_AUTOHSCROLL: u32 = 0x0000_0080u32
+priv const OEM_BS_DEFPUSHBUTTON: u32 = 0x0000_0001u32
+priv const OEM_LBS_NOTIFY: u32 = 0x0000_0001u32
+priv const OEM_CBS_DROPDOWNLIST: u32 = 0x0000_0003u32
+
+priv const OEM_CLS_BUTTON: u16 = 0x0080u16
+priv const OEM_CLS_EDIT: u16 = 0x0081u16
+priv const OEM_CLS_STATIC: u16 = 0x0082u16
+priv const OEM_CLS_LISTBOX: u16 = 0x0083u16
+priv const OEM_CLS_COMBOBOX: u16 = 0x0085u16
+priv const OEM_MAX_STR_CCH: u64 = 4095u64
+priv const OEM_MAX_DIR_SCAN: u64 = 4096u64
+
+priv fn oem_push_wide_z(mut b: std.bytes.Bytes, text: str) {
+    let units = win32_rt_base.utf8_to_utf16_units(text)
+    let n = std.num.min(units.len(), OEM_MAX_STR_CCH)
+    for i in 0u64..n {
+        if units[i] == 0u16 { break }
+        b.push_u16_le(units[i])
+    }
+    b.push_u16_le(0u16)
+}
+
+priv fn oem_tmpl_new(title: str, w: u16, h: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_u32_le(OEM_WS_POPUP | OEM_WS_CAPTION | OEM_WS_SYSMENU | OEM_DS_MODALFRAME | OEM_DS_CENTER)
+    b.push_u32_le(OEM_WS_EX_DLGMODALFRAME)
+    b.push_u16_le(0u16); b.push_u16_le(0u16); b.push_u16_le(0u16)
+    b.push_u16_le(w); b.push_u16_le(h); b.push_u16_le(0u16); b.push_u16_le(0u16)
+    oem_push_wide_z(mut b, title)
+    move b
+}
+
+priv fn oem_tmpl_ctl(
+    mut b: std.bytes.Bytes, mut cnt: u16, cls: u16, id: u16,
+    extra: u32, x: u16, y: u16, w: u16, h: u16, title: str,
+) {
+    while (b.len() & 3u64) != 0u64 { b.push_byte(0u8) }
+    b.push_u32_le(OEM_WS_CHILD | OEM_WS_VISIBLE | extra)
+    b.push_u32_le(0u32)
+    b.push_u16_le(x); b.push_u16_le(y); b.push_u16_le(w); b.push_u16_le(h)
+    b.push_u16_le(id); b.push_u16_le(0xFFFFu16); b.push_u16_le(cls)
+    oem_push_wide_z(mut b, title)
+    b.push_u16_le(0u16)
+    cnt += 1u16
+}
+
+priv fn oem_tmpl_finish(move b: std.bytes.Bytes, cnt: u16) -> Vec<u8> {
+    let raw = std.bytes.Bytes.into_vec(move b)
+    if raw.len() >= 10u64 {
+        raw.items[8] = (cnt & 0xFFu16).to_u8()
+        raw.items[9] = ((cnt >> 8u16) & 0xFFu16).to_u8()
+    }
+    move raw
+}
+
+/// Build the in-memory `DLGTEMPLATE` for "Install From Disk" (`oemdisk269.rs`).
+pub fn oem_build_main_template(no_browse: bool) -> Vec<u8> {
+    let b = oem_tmpl_new("Install From Disk", 270u16, 126u16)
+    let c: u16 = 0u16
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_STATIC, 100u16, OEM_SS_NOPREFIX, 10u16, 10u16, 250u16, 24u16,
+        "Insert the manufacturer's installation disk, and then make sure that the correct drive is selected below.")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_STATIC, 101u16, OEM_SS_NOPREFIX, 10u16, 40u16, 250u16, 10u16,
+        "Copy manufacturer's files from:")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_EDIT, 102u16, OEM_WS_TABSTOP | OEM_WS_BORDER | OEM_ES_AUTOHSCROLL, 10u16, 52u16, 190u16, 14u16, "")
+    let bs = OEM_WS_TABSTOP | if no_browse { OEM_WS_DISABLED } else { 0u32 }
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_BUTTON, 103u16, bs, 206u16, 51u16, 54u16, 16u16, "&Browse...")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_STATIC, 104u16, OEM_SS_NOPREFIX, 10u16, 72u16, 250u16, 24u16, "")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_BUTTON, 1u16, OEM_WS_TABSTOP | OEM_BS_DEFPUSHBUTTON, 148u16, 102u16, 52u16, 16u16, "OK")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_BUTTON, 2u16, OEM_WS_TABSTOP, 208u16, 102u16, 52u16, 16u16, "Cancel")
+    oem_tmpl_finish(move b, c)
+}
+
+/// Build the in-memory `DLGTEMPLATE` for nested "Locate File" (`oemdisk269.rs`).
+pub fn oem_build_browse_template() -> Vec<u8> {
+    let b = oem_tmpl_new("Locate File", 316u16, 178u16)
+    let c: u16 = 0u16
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_STATIC, 200u16, OEM_SS_NOPREFIX, 8u16, 8u16, 248u16, 12u16, "")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_BUTTON, 205u16, OEM_WS_TABSTOP, 262u16, 6u16, 46u16, 15u16, "&Up")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_LISTBOX, 202u16, OEM_WS_TABSTOP | OEM_WS_GROUP | OEM_WS_BORDER | OEM_WS_VSCROLL | OEM_LBS_NOTIFY, 8u16, 24u16, 144u16, 78u16, "")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_LISTBOX, 203u16, OEM_WS_TABSTOP | OEM_WS_GROUP | OEM_WS_BORDER | OEM_WS_VSCROLL | OEM_LBS_NOTIFY, 160u16, 24u16, 148u16, 78u16, "")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_COMBOBOX, 201u16, OEM_WS_TABSTOP | OEM_WS_GROUP | OEM_WS_BORDER | OEM_WS_VSCROLL | OEM_CBS_DROPDOWNLIST, 8u16, 108u16, 92u16, 64u16, "")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_EDIT, 204u16, OEM_WS_TABSTOP | OEM_WS_BORDER | OEM_ES_AUTOHSCROLL, 108u16, 108u16, 200u16, 14u16, "")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_STATIC, 206u16, OEM_SS_NOPREFIX, 8u16, 128u16, 300u16, 18u16, "")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_BUTTON, 1u16, OEM_WS_TABSTOP | OEM_BS_DEFPUSHBUTTON, 196u16, 152u16, 52u16, 16u16, "&Open")
+    oem_tmpl_ctl(mut b, mut c, OEM_CLS_BUTTON, 2u16, OEM_WS_TABSTOP, 256u16, 152u16, 52u16, 16u16, "Cancel")
+    oem_tmpl_finish(move b, c)
+}
+
+pub fn oem_is_component(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0u64..name.len() {
+        let ch = name.byte(i)
+        if ch == 0u8 || ch == 92u8 || ch == 47u8 || ch == 58u8 || ch < 32u8 { return false }
+    }
+    true
+}
+
+pub fn oem_is_inf_name(name: str) -> bool {
+    name.len() > 4u64 && ends_with_ci(name, ".inf") && oem_is_component(name)
+}
+
+pub fn oem_trim_input(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2u64 && s.byte(0u64) == 34u8 && s.byte(s.len() - 1u64) == 34u8 {
+        return s[1u64..(s.len() - 1u64)].trim()
+    }
+    move s
+}
+
+priv fn oem_has_ctrl(s: str) -> bool {
+    for cp in s.chars() {
+        if cp < 0x20u32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) { return true }
+    }
+    false
+}
+
+priv fn oem_is_unc(s: str) -> bool {
+    s.len() >= 2u64 && (s.byte(0u64) == 92u8 || s.byte(0u64) == 47u8) && (s.byte(1u64) == 92u8 || s.byte(1u64) == 47u8)
+}
+
+priv fn oem_strip_trail_bs(s: str) -> str {
+    let end = s.len()
+    while end > 3u64 && s.byte(end - 1u64) == 92u8 { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+pub fn oem_parent_dir(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0u64 && path.byte(end - 1u64) == 92u8 { end -= 1u64 }
+    if end <= 2u64 { return .None }
+    let trimmed = path[0u64..end]
+    let last: Option<u64> = .None
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 92u8 { last = .Some(i) }
+    }
+    let .Some(idx) = last else { return .None }
+    if idx <= 2u64 {
+        let r = trimmed[0u64..2u64].clone()
+        r.push(r"\")
+        .Some(move r)
+    } else {
+        .Some(trimmed[0u64..idx].clone())
+    }
+}
+
+pub fn oem_join_guest(dir: str, leaf: str) -> str {
+    let end = dir.len()
+    while end > 0u64 && dir.byte(end - 1u64) == 92u8 { end -= 1u64 }
+    let out = dir[0u64..end].clone()
+    out.push(r"\")
+    out.push(leaf)
+    move out
+}
+
+pub fn oem_leaf(path: str) -> str {
+    let last: u64 = 0u64
+    let found = false
+    for i in 0u64..path.len() {
+        if path.byte(i) == 92u8 { last = i; found = true }
+    }
+    if found { path[(last + 1u64)..path.len()].clone() } else { path.clone() }
+}
+
+priv fn oem_drive_root(letter: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(3u64)
+    b.push_byte(letter); b.push_byte(58u8); b.push_byte(92u8)
+    (try b.to_str()).ok() ?? ""
+}
+
+pub fn oem_guest_drives() -> Vec<str> needs { SetupApiCoreHost } {
+    let out: Vec<str> = []
+    let ch: u8 = 65u8
+    while ch <= 90u8 {
+        let root = oem_drive_root(ch)
+        let dt = SetupApiCoreHost.drive_type(root)
+        if dt > 1u32 && dt != 4u32 && SetupApiCoreHost.is_mounted(root) {
+            out.push(move root)
+        }
+        ch += 1u8
+    }
+    move out
+}
+
+pub fn oem_normalize_path(raw: str) -> Result<str, str> needs { SetupApiCoreHost } {
+    let trimmed = oem_trim_input(raw)
+    if trimmed.is_empty() { return .Err("Specify a local folder or .inf file path.") }
+    if str_contains_byte(trimmed, '%') || oem_has_ctrl(trimmed) {
+        return .Err("The specified path contains invalid characters.")
+    }
+    if oem_is_unc(trimmed) { return .Err("Only local guest filesystem paths are supported.") }
+    let abs = oem_strip_trail_bs(SetupApiCoreHost.path_absolute(trimmed))
+    if oem_is_unc(abs) || !is_valid_mapped_guest_path(abs) {
+        return .Err("Only local guest filesystem paths are supported.")
+    }
+    let dt = if abs.len() >= 2u64 { SetupApiCoreHost.drive_type("${abs[0u64..2u64]}\\") } else { 0u32 }
+    if dt == 4u32 { return .Err("Only local guest filesystem paths are supported.") }
+    if win32_rt_base.utf16_code_unit_len(abs) >= MAX_PATH_CHARS {
+        return .Err("The specified path exceeds MAX_PATH.")
+    }
+    .Ok(move abs)
+}
+
+pub fn oem_dir_has_inf(dir: str) -> bool needs { SetupApiCoreHost } {
+    let .Ok(entries) = (try SetupApiCoreHost.read_dir_mapped(dir, true)) else { return false }
+    let n = std.num.min(entries.len(), OEM_MAX_DIR_SCAN)
+    for i in 0u64..n {
+        if entries[i].is_file && entries[i].matches_mount && oem_is_inf_name(entries[i].name) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate a typed OEM path; returns `.Ok(OemDiskChoice)` or `.Err(status_msg)`.
+pub fn oem_validate_path(raw: str) -> Result<OemDiskChoice, str> needs { SetupApiCoreHost } {
+    let norm = match oem_normalize_path(raw) { .Ok(n) => move n, .Err(m) => return .Err(m) }
+    if !SetupApiCoreHost.is_mounted(norm) { return .Err("The specified path could not be found.") }
+    let st = match (try SetupApiCoreHost.stat_mapped(norm, false)) {
+        .Ok(s) => s
+        .Err(_) => return .Err("The specified path could not be found.")
+    }
+    if st.is_symlink { return .Err("The specified path is not a valid local folder or .inf file.") }
+    if st.is_dir {
+        if !oem_dir_has_inf(norm) {
+            return .Err("The specified location does not contain information about your hardware.")
+        }
+        return .Ok(OemDiskChoice { path: move norm, single_inf: false })
+    }
+    if st.is_file {
+        if !oem_is_inf_name(oem_leaf(norm)) {
+            return .Err("Select a folder containing .inf files or a valid .inf file.")
+        }
+        return .Ok(OemDiskChoice { path: move norm, single_inf: true })
+    }
+    .Err("The specified path is not a valid local folder or .inf file.")
+}
+
+priv fn oem_sort_ci(mut xs: Vec<str>) {
+    xs.sort_by { a, b => oem_cmp_ci(a, b) }
+}
+
+priv fn oem_cmp_ci(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0u64..n {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la < lb { return .Less }
+        if la > lb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// List `(folders, inf_files)` for the nested "Locate File" browser dialog.
+pub fn oem_list_browse_dir(dir: str) -> Option<(Vec<str>, Vec<str>)> needs { SetupApiCoreHost } {
+    let .Ok(entries) = (try SetupApiCoreHost.read_dir_mapped(dir, true)) else { return .None }
+    let folders: Vec<str> = []
+    let files: Vec<str> = []
+    for e in move entries {
+        if !oem_is_component(e.name) { continue }
+        if e.is_dir && folders.len() < OEM_MAX_DIR_SCAN {
+            folders.push(move e.name)
+        } else if e.is_file && e.matches_mount && oem_is_inf_name(e.name) && files.len() < OEM_MAX_DIR_SCAN {
+            files.push(move e.name)
+        }
+    }
+    oem_sort_ci(mut folders)
+    oem_sort_ci(mut files)
+    if oem_parent_dir(dir).is_some() {
+        let with_up: Vec<str> = Vec.with_capacity(folders.len() + 1u64)
+        with_up.push("..")
+        for f in move folders { with_up.push(move f) }
+        return .Some((move with_up, move files))
+    }
+    .Some((move folders, move files))
+}
+
+pub fn oem_resolve_browse_start(initial_text: str, drives: [str]) -> Option<str> needs { SetupApiCoreHost } {
+    if oem_normalize_path(initial_text) is .Ok(norm) {
+        if SetupApiCoreHost.is_mounted(norm) {
+            if (try SetupApiCoreHost.stat_mapped(norm, false)) is .Ok(st) && !st.is_symlink {
+                if st.is_dir { return .Some(move norm) }
+                if st.is_file {
+                    if oem_parent_dir(norm) is .Some(p) { return .Some(move p) }
+                }
+            }
+        }
+        if oem_list_browse_dir(norm).is_some() { return .Some(move norm) }
+    }
+    if drives.is_empty() { .None } else { .Some(drives[0u64].clone()) }
+}
+
+pub enum OemBrowseAccept {
+    Select(str)
+    Refresh(str)
+    Error(str)
+}
+
+pub struct OemBrowseData {
+    pub cur: str
+    pub sel: str
+    pub drives: Vec<str>
+    pub folders: Vec<str>
+    pub files: Vec<str>
+}
+
+pub fn oem_eval_browse_accept(cur: str, raw_input: str) -> OemBrowseAccept needs { SetupApiCoreHost } {
+    let trimmed = oem_trim_input(raw_input)
+    let cand = if trimmed.is_empty() { cur.clone() }
+        else if trimmed.len() >= 2u64 && trimmed.byte(1u64) == 58u8 { trimmed.clone() }
+        else { oem_join_guest(cur, trimmed) }
+    let norm = match oem_normalize_path(cand) {
+        .Ok(n) => move n
+        .Err(m) => return .Error(move m)
+    }
+    if SetupApiCoreHost.is_mounted(norm) {
+        if (try SetupApiCoreHost.stat_mapped(norm, false)) is .Ok(st) && !st.is_symlink {
+            if st.is_file {
+                if oem_is_inf_name(oem_leaf(norm)) {
+                    if oem_parent_dir(norm) is .Some(pd) { return .Select(move pd) }
+                }
+                return .Error("Select a valid .inf file.")
+            }
+            if st.is_dir {
+                if !trimmed.is_empty() && !std.text.eq_ignore_ascii_case(norm, cur) {
+                    return .Refresh(move norm)
+                }
+                if oem_dir_has_inf(norm) { return .Select(move norm) }
+                return .Error("The selected folder does not contain any .inf files.")
+            }
+        }
+    } else if !trimmed.is_empty() && oem_list_browse_dir(norm).is_some() {
+        return .Refresh(move norm)
+    }
+    .Error("The specified file could not be found.")
+}
+
+priv fn oem_push_lp(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn oem_push_vec(mut b: std.bytes.Bytes, xs: [str]) {
+    b.push_u32_le(xs.len().to_u32())
+    for s in xs { oem_push_lp(mut b, s) }
+}
+
+priv fn oem_rd_u32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32) | (b[off + 2u64].to_u32() << 16u32) | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn oem_read_lp(b: [u8], mut off: u64) -> Option<str> {
+    if off + 4u64 > b.len() { return .None }
+    let n = oem_rd_u32(b, off).to_u64()
+    if off + 4u64 + n > b.len() { return .None }
+    let s = std.text.from_utf8_lossy(b[off + 4u64..off + 4u64 + n])
+    off += 4u64 + n
+    .Some(move s)
+}
+
+priv fn oem_read_vec(b: [u8], mut off: u64) -> Option<Vec<str>> {
+    if off + 4u64 > b.len() { return .None }
+    let n = oem_rd_u32(b, off).to_u64()
+    off += 4u64
+    if n > OEM_MAX_DIR_SCAN + 1u64 { return .None }
+    let out: Vec<str> = Vec.with_capacity(std.num.min(n, 256u64))
+    for _ in 0u64..n { out.push(oem_read_lp(b, mut off)?) }
+    .Some(move out)
+}
+
+pub fn oem_pack_browse(cur: str, sel: str, drives: [str], folders: [str], files: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    oem_push_lp(mut b, cur)
+    oem_push_lp(mut b, sel)
+    oem_push_vec(mut b, drives)
+    oem_push_vec(mut b, folders)
+    oem_push_vec(mut b, files)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn oem_unpack_browse(raw: [u8]) -> Option<OemBrowseData> {
+    let off = 0u64
+    let cur = oem_read_lp(raw, mut off)?
+    let sel = oem_read_lp(raw, mut off)?
+    let drives = oem_read_vec(raw, mut off)?
+    let folders = oem_read_vec(raw, mut off)?
+    let files = oem_read_vec(raw, mut off)?
+    .Some(OemBrowseData { cur: move cur, sel: move sel, drives: move drives, folders: move folders, files: move files })
+}
+
+pub fn oem_pack_main(init_path: str, acc_path: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    oem_push_lp(mut b, init_path)
+    oem_push_lp(mut b, acc_path)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// Lease-unlocked SetupAPI driver/OEM entry points (IDs 51, 53, 83, 84)
+// ---------------------------------------------------------------------------
+
+priv fn setup_ask_oem_disk_u(set: u64, data_va: u64) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    if data_va != 0u64 && !mem_accessible(data_va, 32u64, false) {
+        return .Handled(bool_rax(drv_finish(ERROR_INVALID_PARAMETER)))
+    }
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return .Handled(bool_rax(drv_finish(e)))
+    }
+    let before = q.0
+    let .Some(st) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    let active = st.oem_prompt_active
+    SetupApiCoreStateLease.put(move st)
+    if active { return .Handled(bool_rax(drv_finish(ERROR_BUSY))) }
+    let werr = SetupApiCoreHost.validate_owner_window(before.parent)
+    if werr != 0u32 { return .Handled(bool_rax(drv_finish(werr))) }
+    if SetupApiCoreHost.non_interactive_mode() || (before.flags & DI_QUIETINSTALL) != 0u32 {
+        return .Handled(bool_rax(drv_finish(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)))
+    }
+    let .Some(st1) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    if st1.oem_prompt_active {
+        SetupApiCoreStateLease.put(move st1)
+        return .Handled(bool_rax(drv_finish(ERROR_BUSY)))
+    }
+    st1.oem_prompt_active = true
+    SetupApiCoreStateLease.put(move st1)
+    let pres = try SetupApiCoreHost.prompt_oem_disk(before.flags, before.parent, before.driver_path)
+    if SetupApiCoreStateLease.take() is .Some(st2) {
+        st2.oem_prompt_active = false
+        SetupApiCoreStateLease.put(move st2)
+    }
+    let choice = match pres {
+        .Ok(c) => c
+        .Err(e) => return .Handled(bool_rax(drv_finish(e.code)))
+    }
+    let vc = validate_oem_choice(choice)
+    if vc != 0u32 { return .Handled(bool_rax(drv_finish(vc))) }
+    let werr2 = SetupApiCoreHost.validate_owner_window(before.parent)
+    if werr2 != 0u32 { return .Handled(bool_rax(drv_finish(werr2))) }
+    if SetupApiCoreHost.non_interactive_mode() {
+        return .Handled(bool_rax(drv_finish(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)))
+    }
+    let q2 = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return .Handled(bool_rax(drv_finish(e)))
+    }
+    if q2.1 != q.1 || !bytes32_eq(q2.2, q.2)
+        || q2.0.flags != before.flags || q2.0.parent != before.parent || q2.0.driver_path != before.driver_path
+    {
+        return .Handled(bool_rax(drv_finish(ERROR_INVALID_PARAMETER)))
+    }
+    let nf = if choice.single_inf { before.flags | DI_ENUMSINGLEINF } else { before.flags & ~DI_ENUMSINGLEINF }
+    match (try SetupApiCoreHost.update_driver_scope_params(set, q.1, q.2, nf, before.flags_ex, choice.path)) {
+        .Ok(()) => .Handled(bool_rax(drv_finish(ERROR_SUCCESS)))
+        .Err(e) => .Handled(bool_rax(drv_finish(e.code)))
+    }
+}
+
+priv fn select_device_inner_u(set: u64, data_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
+    let q = match query_scope_va(set, data_va) { .Ok(r) => r, .Err(e) => return e }
+    let before = q.0
+    if !before.has_class || guid_eq(before.class_guid, GUID_ZERO) { return ERROR_NO_ASSOCIATED_CLASS }
+    if (before.flags & DI_QUIETINSTALL) != 0u32 || SetupApiCoreHost.non_interactive_mode() {
+        return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+    }
+    if (before.flags & (DI_SHOWOEM | DI_USECI_SELECTSTRINGS)) != 0u32 { return ERROR_NOT_SUPPORTED }
+    let .Some(st) = SetupApiCoreStateLease.take() else { return ERROR_BUSY }
+    let slot = ensure_driver_scope_slot(mut st, set, before.device_key)
+    let cres = collect_select_choices(before.flags, q.1, st.driver_lists[slot].class_list.view_of(), st.driver_lists[slot].compat_list.view_of())
+    let prev_sel = st.driver_lists[slot].selected
+    let cc0 = snapshot_cookies(st.driver_lists[slot].class_list.view_of())
+    let mc0 = snapshot_cookies(st.driver_lists[slot].compat_list.view_of())
+    SetupApiCoreStateLease.put(move st)
+    let choices = match cres { .Ok(c) => c, .Err(e) => return e }
+    if choices.len() == 0u64 {
+        if !before.driver_path.is_empty() { return ERROR_DI_BAD_PATH }
+        if (before.flags & (DI_SHOWCOMPAT | DI_SHOWCLASS)) == DI_SHOWCOMPAT { return ERROR_NO_COMPAT_DRIVERS }
+        return ERROR_NO_CLASS_DRIVER_LIST
+    }
+    for i in 0u64..choices.len() {
+        let body = match format_choice_text(choices[i].2.clone(), i, choices.len()) { .Ok(b) => b, .Err(e) => return e }
+        let accepted = match (try SetupApiCoreHost.present_driver_prompt(before.parent, body)) {
+            .Ok(b) => b, .Err(e) => return e.code
+        }
+        if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
+        let q2 = match query_scope_va(set, data_va) { .Ok(r) => r, .Err(e) => return e }
+        let .Some(st2) = SetupApiCoreStateLease.take() else { return ERROR_BUSY }
+        let slot2 = ensure_driver_scope_slot(mut st2, set, q2.0.device_key)
+        let same = q2.0.device_key == before.device_key
+            && q2.1 == q.1 && bytes32_eq(q2.2, q.2)
+            && guid_eq(q2.0.class_guid, before.class_guid)
+            && q2.0.flags == before.flags && q2.0.parent == before.parent
+            && opt_sel_eq(st2.driver_lists[slot2].selected, prev_sel)
+            && cookies_eq(cc0.view_of(), snapshot_cookies(st2.driver_lists[slot2].class_list.view_of()).view_of())
+            && cookies_eq(mc0.view_of(), snapshot_cookies(st2.driver_lists[slot2].compat_list.view_of()).view_of())
+        if !same {
+            SetupApiCoreStateLease.put(move st2)
+            return ERROR_INVALID_PARAMETER
+        }
+        if accepted {
+            if q.1 && !guest_write_exact(data_va + 4u64, before.class_guid) {
+                SetupApiCoreStateLease.put(move st2)
+                return ERROR_INVALID_USER_BUFFER
+            }
+            st2.driver_lists[slot2].selected = .Some((choices[i].0, choices[i].1))
+            SetupApiCoreStateLease.put(move st2)
+            return ERROR_SUCCESS
+        }
+        SetupApiCoreStateLease.put(move st2)
+    }
+    ERROR_CANCELLED
+}
+
+priv fn setup_select_device_u(set: u64, data_va: u64) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    let tid = SetupApiCoreHost.current_thread_id()
+    let .Some(st) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    if !st.selecting_threads.insert(tid) {
+        SetupApiCoreStateLease.put(move st)
+        return .Handled(bool_rax(drv_finish(ERROR_BUSY)))
+    }
+    SetupApiCoreStateLease.put(move st)
+    let rc = select_device_inner_u(set, data_va)
+    if SetupApiCoreStateLease.take() is .Some(sc) {
+        let _ = sc.selecting_threads.remove(tid)
+        SetupApiCoreStateLease.put(move sc)
+    }
+    .Handled(bool_rax(drv_finish(rc)))
+}
+
+priv fn revalidate_oem_snapshot_u(
+    set: u64, data_va: u64, eff_parent: u64, before: DriverScopeInfo,
+    has_data: bool, dbytes: [u8; 32], prev_sel: Option<(u32, u64)>,
+    cc0: [(u64, u32, u32, u64)], mc0: [(u64, u32, u32, u64)],
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease } {
+    let werr = SetupApiCoreHost.validate_owner_window(eff_parent)
+    if werr != 0u32 { return werr }
+    if SetupApiCoreHost.non_interactive_mode() { return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION }
+    if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
+    let q = match query_scope_va(set, data_va) { .Ok(r) => r, .Err(e) => return e }
+    let .Some(st) = SetupApiCoreStateLease.take() else { return ERROR_BUSY }
+    let cur_sel: Option<(u32, u64)> = .None
+    let cur_cc: Vec<(u64, u32, u32, u64)> = Vec.new()
+    let cur_mc: Vec<(u64, u32, u32, u64)> = Vec.new()
+    if st.driver_scope_index.lookup((set, q.0.device_key)) is .Some(slot) {
+        cur_sel = st.driver_lists[slot].selected
+        cur_cc = snapshot_cookies(st.driver_lists[slot].class_list.view_of())
+        cur_mc = snapshot_cookies(st.driver_lists[slot].compat_list.view_of())
+    }
+    SetupApiCoreStateLease.put(move st)
+    let same = q.0.device_key == before.device_key
+        && q.1 == has_data && bytes32_eq(q.2, dbytes)
+        && guid_eq(q.0.class_guid, before.class_guid)
+        && q.0.flags == before.flags && q.0.flags_ex == before.flags_ex
+        && q.0.parent == before.parent && q.0.driver_path == before.driver_path
+        && opt_sel_eq(cur_sel, prev_sel)
+        && cookies_eq(cc0, cur_cc.view_of())
+        && cookies_eq(mc0, cur_mc.view_of())
+    if !same { return ERROR_INVALID_PARAMETER }
+    check_no_registered_installer(set, q.0)
+}
+
+priv fn select_oem_drv_inner_u(parent: u64, set: u64, data_va: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    if data_va != 0u64 && !mem_accessible(data_va, 32u64, false) { return ERROR_INVALID_PARAMETER }
+    if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
+    let q = match query_scope_va(set, data_va) { .Ok(r) => r, .Err(e) => return e }
+    let before = q.0
+    if !before.has_class || guid_eq(before.class_guid, GUID_ZERO) { return ERROR_NO_ASSOCIATED_CLASS }
+    let eff_parent = if parent != 0u64 { parent } else { before.parent }
+    let werr = SetupApiCoreHost.validate_owner_window(eff_parent)
+    if werr != 0u32 { return werr }
+    if SetupApiCoreHost.non_interactive_mode() || (before.flags & DI_QUIETINSTALL) != 0u32 {
+        return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+    }
+    if (before.flags & DI_NODI_DEFAULTACTION) != 0u32 { return ERROR_DI_DO_DEFAULT }
+    if (before.flags & DI_USECI_SELECTSTRINGS) != 0u32
+        || (before.flags_ex & (DI_FLAGSEX_DRIVERLIST_FROM_URL | DI_FLAGSEX_ALTPLATFORM_DRVSEARCH)) != 0u32
+    {
+        return ERROR_NOT_SUPPORTED
+    }
+    let ic = check_no_registered_installer(set, before)
+    if ic != 0u32 { return ic }
+    let .Some(st0) = SetupApiCoreStateLease.take() else { return ERROR_BUSY }
+    if st0.oem_prompt_active {
+        SetupApiCoreStateLease.put(move st0)
+        return ERROR_BUSY
+    }
+    let slot0 = ensure_driver_scope_slot(mut st0, set, before.device_key)
+    let prev_sel = st0.driver_lists[slot0].selected
+    let cc0 = snapshot_cookies(st0.driver_lists[slot0].class_list.view_of())
+    let mc0 = snapshot_cookies(st0.driver_lists[slot0].compat_list.view_of())
+    st0.oem_prompt_active = true
+    SetupApiCoreStateLease.put(move st0)
+
+    let pres = try SetupApiCoreHost.prompt_oem_disk(before.flags, eff_parent, before.driver_path)
+    if SetupApiCoreStateLease.take() is .Some(st1) {
+        st1.oem_prompt_active = false
+        SetupApiCoreStateLease.put(move st1)
+    }
+    let choice = match pres { .Ok(c) => c, .Err(e) => return e.code }
+    let vc = validate_oem_choice(choice)
+    if vc != 0u32 { return vc }
+    let re1 = revalidate_oem_snapshot_u(set, data_va, eff_parent, before, q.1, q.2, prev_sel, cc0.view_of(), mc0.view_of())
+    if re1 != 0u32 { return re1 }
+
+    let .Some(sts) = SetupApiCoreStateLease.take() else { return ERROR_BUSY }
+    if sts.active_searches.contains(set) {
+        SetupApiCoreStateLease.put(move sts)
+        return ERROR_BUSY
+    }
+    let scookie = alloc_cookie(mut sts)
+    sts.active_searches.insert(set, ActiveSearch { cookie: scookie, cancelled: false, owner_tid: SetupApiCoreHost.current_thread_id() })
+    SetupApiCoreStateLease.put(move sts)
+    let models_res = driver_scan_search(
+        choice.path,
+        DriverScanOpts { single: choice.single_inf, recursive: (before.flags_ex & DI_FLAGSEX_RECURSIVESEARCH) != 0u32, published: false },
+        before.class_guid,
+    )
+    let cancelled = match SetupApiCoreStateLease.take() {
+        .Some(ste) => {
+            let c = match ste.active_searches.lookup(set) { .Some(s) => s.cancelled, .None => true }
+            let _ = ste.active_searches.remove(set)
+            SetupApiCoreStateLease.put(move ste)
+            c
+        }
+        .None => true
+    }
+    if cancelled { return ERROR_CANCELLED }
+    let models = match models_res { .Ok(ms) => ms, .Err(e) => return e }
+    let hardware: Map<str, u32> = if before.has_device {
+        index_id_positions(SetupApiCoreHost.device_ids(set, before.device_key, false).view_of())
+    } else { Map.new() }
+    let compatible: Map<str, u32> = if before.has_device {
+        index_id_positions(SetupApiCoreHost.device_ids(set, before.device_key, true).view_of())
+    } else { Map.new() }
+    let excl_cls = match (try SetupApiCoreHost.is_excluded_class(before.class_guid)) {
+        .Ok(b) => b, .Err(e) => return e.code
+    }
+    let scan_fex = before.flags_ex & ~DI_FLAGSEX_INSTALLEDDRIVER
+    let .Some(stb) = SetupApiCoreStateLease.take() else { return ERROR_BUSY }
+    let staged_class = build_candidates(mut stb, SPDIT_CLASSDRIVER, scan_fex, excl_cls, hardware, compatible, false, "", "", "", models.view_of())
+    let staged_compat: Vec<DriverRecord> = if before.has_device {
+        build_candidates(mut stb, SPDIT_COMPATDRIVER, scan_fex, excl_cls, hardware, compatible, false, "", "", "", models.view_of())
+    } else { Vec.new() }
+    SetupApiCoreStateLease.put(move stb)
+    let choices = match collect_select_choices(before.flags, q.1, staged_class.view_of(), staged_compat.view_of()) {
+        .Ok(c) => c, .Err(e) => return e
+    }
+    if choices.len() == 0u64 { return ERROR_DI_BAD_PATH }
+
+    for i in 0u64..choices.len() {
+        let body = match format_choice_text(choices[i].2.clone(), i, choices.len()) { .Ok(b) => b, .Err(e) => return e }
+        let accepted = match (try SetupApiCoreHost.present_driver_prompt(eff_parent, body)) {
+            .Ok(b) => b, .Err(e) => return e.code
+        }
+        let re2 = revalidate_oem_snapshot_u(set, data_va, eff_parent, before, q.1, q.2, prev_sel, cc0.view_of(), mc0.view_of())
+        if re2 != 0u32 { return re2 }
+        if accepted {
+            if q.1 && !guest_write_exact(data_va + 4u64, before.class_guid) { return ERROR_INVALID_USER_BUFFER }
+            let nf = before.flags & ~(DI_COMPAT_FROM_CLASS | DI_MULTMFGS | DI_DIDCOMPAT)
+            nf = if choice.single_inf { nf | DI_ENUMSINGLEINF } else { nf & ~DI_ENUMSINGLEINF }
+            nf = nf | DI_DIDCLASS
+            if has_multiple_mfgs(staged_class.view_of()) { nf = nf | DI_MULTMFGS }
+            let nfex = (before.flags_ex & ~(DI_FLAGSEX_INSTALLEDDRIVER | DI_FLAGSEX_DIDCOMPATINFO)) | DI_FLAGSEX_DIDINFOLIST
+            if q.1 { nf = nf | DI_DIDCOMPAT; nfex = nfex | DI_FLAGSEX_DIDCOMPATINFO }
+            match (try SetupApiCoreHost.update_driver_scope_params(set, q.1, q.2, nf, nfex, choice.path)) {
+                .Ok(()) => {}
+                .Err(e) => return e.code
+            }
+            let .Some(stf) = SetupApiCoreStateLease.take() else { return ERROR_BUSY }
+            let slot = ensure_driver_scope_slot(mut stf, set, before.device_key)
+            stf.driver_lists[slot].class_list = staged_class
+            stf.driver_lists[slot].compat_list = staged_compat
+            stf.driver_lists[slot].selected = .Some((choices[i].0, choices[i].1))
+            SetupApiCoreStateLease.put(move stf)
+            return ERROR_SUCCESS
+        }
+    }
+    ERROR_CANCELLED
+}
+
+priv fn setup_select_oem_drv_u(parent: u64, set: u64, data_va: u64) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    let tid = SetupApiCoreHost.current_thread_id()
+    let .Some(st) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    if !st.selecting_threads.insert(tid) {
+        SetupApiCoreStateLease.put(move st)
+        return .Handled(bool_rax(drv_finish(ERROR_BUSY)))
+    }
+    SetupApiCoreStateLease.put(move st)
+    let rc = select_oem_drv_inner_u(parent, set, data_va)
+    if SetupApiCoreStateLease.take() is .Some(sc) {
+        let _ = sc.selecting_threads.remove(tid)
+        SetupApiCoreStateLease.put(move sc)
+    }
+    .Handled(bool_rax(drv_finish(rc)))
+}
+
+priv fn setup_call_class_installer_u(function: u32, set: u64, data_va: u64) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    let q = match query_scope_va(set, data_va) {
+        .Ok(r) => r
+        .Err(e) => return .Handled(bool_rax(drv_finish(e)))
+    }
+    let scope = q.0
+    if function == DIF_SELECTDEVICE {
+        let has_inst: bool = if scope.has_device {
+            match (try SetupApiCoreHost.has_device_installer(set, scope.device_key)) {
+                .Ok(b) => b, .Err(e) => return .Handled(bool_rax(drv_finish(e.code)))
+            }
+        } else {
+            if !scope.has_class { return .Handled(bool_rax(drv_finish(ERROR_NO_ASSOCIATED_CLASS))) }
+            match (try SetupApiCoreHost.has_class_installer(scope.class_guid)) {
+                .Ok(b) => b, .Err(e) => return .Handled(bool_rax(drv_finish(e.code)))
+            }
+        }
+        if has_inst { return .Handled(bool_rax(drv_finish(ERROR_CALL_NOT_IMPLEMENTED))) }
+        if (scope.flags & DI_NODI_DEFAULTACTION) != 0u32 { return .Handled(bool_rax(drv_finish(ERROR_DI_DO_DEFAULT))) }
+        return setup_select_device_u(set, data_va)
+    }
+    let .Some(st) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
+    let r = api_setup_di_call_class_installer(mut st, function, set, data_va)
+    SetupApiCoreStateLease.put(move st)
+    .Handled(bool_rax(r))
+}

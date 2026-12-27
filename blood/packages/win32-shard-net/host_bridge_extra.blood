@@ -6,6 +6,7 @@ namespace win32_shard_net
 
 priv const NB_KIND_PRIV_FRAME: u64 = 0x5B01u64
 priv const NB_KIND_SVC_RUN: u64 = 0xA802u64
+priv const NB_SVC_KEY_WKSTA: u64 = 1u64
 priv const NB_SVC_KEY_SERVER: u64 = 2u64
 priv const NB_PEER_FLAG_PRESERVE_LE: u16 = 8u16
 priv const NB_STATUS_ACCESS_DENIED: i32 = -0x3FFF_FFDEi32 // 0xC000_0022
@@ -422,7 +423,7 @@ priv fn nb_create_security_object(
     fail win32_netapi32_core.HostNtStatus.of(NB_STATUS_NOT_IMPLEMENTED)
 }
 
-priv fn nb_scm_server_run() -> Option<win32_netapi32_core.HostServerRun> needs {
+priv fn nb_scm_service_run_secs(svc_name: str, key: u64) -> Option<u32> needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
     let saved = win32_rt_base.tls_get_last_error()
@@ -430,12 +431,12 @@ priv fn nb_scm_server_run() -> Option<win32_netapi32_core.HostServerRun> needs {
     let hscm = nb_fwd(port_wave_abi.WAVE_OP_SCM_OP, 0u64, [0u64, 0u64, 1u64])?
     if hscm == 0u64 { return .None }
     defer { let _ = nb_fwd(port_wave_abi.WAVE_OP_SCM_OP, 4u64, [hscm]) }
-    let nm_va = nb_stage_wstr("LanmanServer")
+    let nm_va = nb_stage_wstr(svc_name)
     if nm_va == 0u64 { return .None }
     defer nb_scratch_free(nm_va)
     let hsvc = nb_fwd(port_wave_abi.WAVE_OP_SCM_OP, 2u64, [hscm, nm_va, 4u64])?
     if hsvc == 0u64 {
-        let _ = nb_fwd(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, [NB_KIND_SVC_RUN, NB_SVC_KEY_SERVER])
+        let _ = nb_fwd(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, [NB_KIND_SVC_RUN, key])
         return .None
     }
     defer { let _ = nb_fwd(port_wave_abi.WAVE_OP_SCM_OP, 4u64, [hsvc]) }
@@ -445,21 +446,65 @@ priv fn nb_scm_server_run() -> Option<win32_netapi32_core.HostServerRun> needs {
     if (nb_fwd(port_wave_abi.WAVE_OP_SCM_OP, 10u64, [hsvc, ss_va]) ?? 0u64) == 0u64 { return .None }
     let st = port_guest_mem.GuestMemSys.rd_u32(ss_va + 4u64)
     if st != 4u32 && st != 7u32 {
-        let _ = nb_fwd(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, [NB_KIND_SVC_RUN, NB_SVC_KEY_SERVER])
+        let _ = nb_fwd(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, [NB_KIND_SVC_RUN, key])
         return .None
     }
     let lrep = port_wave_abi.WaveHostRep.zero()
     let start_secs: u32 = if nb_fwd_rep(
-        port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, [NB_KIND_SVC_RUN, NB_SVC_KEY_SERVER], mut lrep,
+        port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, [NB_KIND_SVC_RUN, key], mut lrep,
     ) == port_wave_abi.WAVE_HOST_OK {
         nb_lo32(lrep.r0)
     } else {
         let ft = nb_now_filetime()
         let secs = if ft >= NB_FILETIME_UNIX_EPOCH { nb_lo32((ft - NB_FILETIME_UNIX_EPOCH) / 10_000_000u64) } else { 0u32 }
-        let _ = nb_fwd(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, [NB_KIND_SVC_RUN, NB_SVC_KEY_SERVER, secs.to_u64(), 0u64])
+        let _ = nb_fwd(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, [NB_KIND_SVC_RUN, key, secs.to_u64(), 0u64])
         secs
     }
+    .Some(start_secs)
+}
+
+priv fn nb_scm_server_run() -> Option<win32_netapi32_core.HostServerRun> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let start_secs = nb_scm_service_run_secs("LanmanServer", NB_SVC_KEY_SERVER)?
     .Some(win32_netapi32_core.HostServerRun { start_secs, permission_errors: 0u32 })
+}
+
+priv fn nb_unc_host_lower(remote: str) -> Option<str> {
+    let rest = if remote.len() >= 8u64 && std.text.eq_ignore_ascii_case(remote[0u64..8u64], "\\\\?\\UNC\\") {
+        remote[8u64..remote.len()]
+    } else if remote.starts_with("\\\\") {
+        remote[2u64..remote.len()]
+    } else { return .None }
+    let end = rest.len()
+    for i in 0u64..rest.len() {
+        if rest.byte(i) == 92u8 { end = i; break }
+    }
+    let host = rest[0u64..end]
+    if host.is_empty() || host == "." || host == ".." || host == "?" { return .None }
+    let b = std.bytes.Bytes.with_capacity(host.len())
+    for i in 0u64..host.len() {
+        let c = host.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    .Some(std.text.from_utf8_lossy(b.view_of()))
+}
+
+priv fn nb_wksta_statistics_get() -> Option<(u32, u32, u32)> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let start_secs = nb_scm_service_run_secs("LanmanWorkstation", NB_SVC_KEY_WKSTA)?
+    let rows = nb_use_mappings(.None)
+    let use_count: u32 = 0u32
+    let hosts: Vec<str> = []
+    for row in move rows {
+        use_count = std.u32.saturating_add(use_count, row.count)
+        if nb_unc_host_lower(row.remote) is .Some(h) && !hosts.contains(h) {
+            hosts.push(move h)
+        }
+    }
+    let sessions: u32 = if hosts.len() > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { nb_lo32(hosts.len()) }
+    .Some((start_secs, sessions, use_count))
 }
 
 priv fn nb_outbound_trust_names() -> Vec<Vec<u16>> needs {
@@ -536,75 +581,60 @@ priv fn nb_query_server_aliases() -> Vec<str> needs {
     move out
 }
 
-priv fn nb_eq_ascii_ci(a: str, b: str) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        let ca = a.byte(i)
-        let cb = b.byte(i)
-        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
-        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
-        if la != lb { return false }
-    }
-    true
-}
-
-priv fn nb_wnet_user_for(name: str) -> (str, str) needs {
-    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
-} {
-    if name.is_empty() { return ("", "") }
-    let nv = nb_stage_wstr(name)
-    if nv == 0u64 { return ("", "") }
-    defer nb_scratch_free(nv)
-    let sc = nb_scratch_alloc(1040u64)
-    if sc == 0u64 { return ("", "") }
-    defer nb_scratch_free(sc)
-    port_guest_mem.GuestMemSys.wr_u32(sc, 512u32)
-    let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 3u64, [nv, sc + 16u64, sc]) else { return ("", "") }
-    if nb_lo32(r) != 0u32 { return ("", "") }
-    let raw = nb_read_wstr(sc + 16u64, 511u64)
-    if (try raw.find("\\")) is .Ok(pos) {
-        (raw[0u64..pos].clone(), raw[pos + 1u64..raw.len()].clone())
-    } else {
-        ("", move raw)
-    }
+priv fn nb_unpack_lp32_str(raw: [u8], mut off: u64) -> Option<str> {
+    if off > raw.len() || raw.len() - off < 4u64 { return .None }
+    let n = std.bytes.load_u32_le(raw, off).to_u64()
+    off += 4u64
+    if n > raw.len() - off { return .None }
+    let s = std.text.from_utf8_lossy(raw[off..(off + n)])
+    off += n
+    .Some(move s)
 }
 
 priv fn nb_use_mappings(only_name: Option<str>) -> Vec<win32_netapi32_core.HostUseMapping> needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
+    let nv = if only_name is .Some(w) && !w.is_empty() { nb_stage_wstr(w) } else { 0u64 }
+    defer nb_scratch_free(nv)
     let sc = nb_scratch_alloc(16384u64)
     if sc == 0u64 { return [] }
     defer nb_scratch_free(sc)
-    let h_va = sc
-    let cnt_va = sc + 8u64
-    let sz_va = sc + 12u64
+    let cap_va = sc
     let buf_va = sc + 16u64
-    port_guest_mem.GuestMemSys.wr_u64(h_va, 0u64)
-    let .Some(or) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 6u64, [1u64, 0u64, 0u64, 0u64, h_va]) else { return [] }
-    let he = port_guest_mem.GuestMemSys.rd_u64(h_va)
-    if nb_lo32(or) != 0u32 || he == 0u64 { return [] }
-    defer { let _ = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 7u64, [he]) }
-    let out: Vec<win32_netapi32_core.HostUseMapping> = []
-    for _ in 0u64..64u64 {
-        port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0xFFFF_FFFFu32)
-        port_guest_mem.GuestMemSys.wr_u32(sz_va, 16368u32)
-        let .Some(er) = nb_peer_call(0x5Bu64, "mpr.dll", "WNetEnumResourceW", [he, cnt_va, buf_va, sz_va], false) else {
-            break
-        }
-        if nb_lo32(er) != 0u32 { break }
-        let cnt = port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64()
-        if cnt == 0u64 { break }
-        for i in 0u64..std.num.min(cnt, 256u64) {
-            let p = buf_va + i * 48u64
-            let ty = port_guest_mem.GuestMemSys.rd_u32(p + 4u64)
-            let loc = nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 16u64), 260u64)
-            let rem = nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 24u64), 1024u64)
-            if only_name is .Some(want) && !nb_eq_ascii_ci(loc, want) && !nb_eq_ascii_ci(rem, want) { continue }
-            let (domain, user) = if !loc.is_empty() { nb_wnet_user_for(loc) } else { nb_wnet_user_for(rem) }
-            out.push(win32_netapi32_core.HostUseMapping {
-                local: move loc, remote: move rem, assignment: ty, count: 1u32, user: move user, domain: move domain,
-            })
-        }
+    port_guest_mem.GuestMemSys.wr_u32(cap_va, 16368u32)
+    let .Some(r0) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 10u64, [nv, buf_va, cap_va]) else { return [] }
+    let st = nb_lo32(r0)
+    let big: u64 = 0u64
+    defer nb_scratch_free(big)
+    let src_va = buf_va
+    let need = port_guest_mem.GuestMemSys.rd_u32(cap_va).to_u64()
+    if st == NB_ERR_MORE_DATA && need > 16368u64 && need <= 1024u64 * 1024u64 {
+        big = nb_scratch_alloc(need)
+        if big == 0u64 { return [] }
+        port_guest_mem.GuestMemSys.wr_u32(cap_va, need.to_u32())
+        let .Some(r1) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 10u64, [nv, big, cap_va]) else { return [] }
+        st = nb_lo32(r1)
+        src_va = big
+        need = port_guest_mem.GuestMemSys.rd_u32(cap_va).to_u64()
+    }
+    if st != 0u32 || need < 4u64 { return [] }
+    let .Some(raw) = nb_read_bytes(src_va, need) else { return [] }
+    let v = raw.view_of()
+    let rows = std.bytes.load_u32_le(v, 0u64).to_u64()
+    let off: u64 = 4u64
+    let out: Vec<win32_netapi32_core.HostUseMapping> = Vec.with_capacity(std.num.min(rows, 1024u64))
+    for _ in 0u64..std.num.min(rows, 4096u64) {
+        if off > v.len() || v.len() - off < 8u64 { break }
+        let assignment = std.bytes.load_u32_le(v, off)
+        let count = std.bytes.load_u32_le(v, off + 4u64)
+        off += 8u64
+        let .Some(loc) = nb_unpack_lp32_str(v, mut off) else { break }
+        let .Some(rem) = nb_unpack_lp32_str(v, mut off) else { break }
+        let .Some(user) = nb_unpack_lp32_str(v, mut off) else { break }
+        let .Some(domain) = nb_unpack_lp32_str(v, mut off) else { break }
+        out.push(win32_netapi32_core.HostUseMapping {
+            local: move loc, remote: move rem, assignment, count, user: move user, domain: move domain,
+        })
     }
     move out
 }

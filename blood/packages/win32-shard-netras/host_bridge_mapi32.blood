@@ -1069,13 +1069,15 @@ priv layer WaveMapi32ExtHost(
     }
     fn output_watch_release(watch: u64) { wb_output_watch_release(watch) }
     fn dialog_box_indirect_param_w(template_va: u64, owner: u64, dlgproc_va: u64, lparam: u64) -> i64 {
-        // Refuse same-slot (`0x7B`) modal dialog procedures while `BMAPIAddress`
-        // holds slot `0x7B` and `DialogBoxIndirectParamW` lacks `WS_VISIBLE` /
-        // `GetDlgItem` wiring in `win32-user-gdi-advapi/ext_boot.blood` (would
-        // wedge in the modal pump).
-        if (dlgproc_va & BAND_PREFIX_MASK) == BAND_PREFIX_VAL && slot_of(dlgproc_va) == 0x7Bu64 {
+        if !wb_is_interactive() && !wb_w25_has_modal_driver() {
             win32_rt_base.tls_set_last_error(1459u32)
             return -1i64
+        }
+        if (dlgproc_va & BAND_PREFIX_MASK) == BAND_PREFIX_VAL && slot_of(dlgproc_va) == 0x7Bu64 {
+            let saved = wb_last_err()
+            let ka: [u64; 1] = [dlgproc_va]
+            let _ = wb_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 1u64, ka)
+            win32_rt_base.tls_set_last_error(saved)
         }
         let full_owner = wb_full_window_handle(owner)
         let a: [u64; 5] = [0u64, template_va, full_owner, dlgproc_va, lparam]

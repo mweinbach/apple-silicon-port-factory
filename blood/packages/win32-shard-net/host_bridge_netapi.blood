@@ -289,15 +289,7 @@ priv layer WaveNetApi32CoreHost(
         nb_query_emulated_domains_sibling(sh)
     }
     fn query_server_aliases() -> Vec<str> { nb_query_server_aliases() }
-    fn wksta_statistics_get(server_va: u64, level: u32, options: u32, out_buf_va: u64) -> u32 {
-        let .Some(r) = nb_call_dll_other(
-            "netapi32.dll",
-            "NetWkstaStatisticsGet",
-            0x5Bu64,
-            [server_va, level.to_u64(), options.to_u64(), out_buf_va],
-        ) else { return NB_NERR_WKSTA_NOT_STARTED }
-        nb_lo32(r)
-    }
+    fn wksta_statistics_get() -> Option<(u32, u32, u32)> { nb_wksta_statistics_get() }
 
     // SAM bridge (`0x1004` subops `13..=28`, persistent per-runner store).
     fn sam_replica_source() -> str fails { win32_netapi32_core.HostErr } { nb_w25_sam_replica_source()? }
@@ -403,19 +395,14 @@ priv layer WaveNetApi32CoreHost(
     }
 
     fn use_add(local: str, remote: str, assignment: u32, user: Option<str>) -> u32 {
-        let nr = nb_scratch_alloc(48u64)
         let loc_v = if local.is_empty() { 0u64 } else { nb_stage_wstr(local) }
         let rem_v = nb_stage_wstr(remote)
         let usr_v = if user is .Some(u) { nb_stage_wstr(u) } else { 0u64 }
-        defer nb_scratch_free(nr)
         defer nb_scratch_free(loc_v)
         defer nb_scratch_free(rem_v)
         defer nb_scratch_free(usr_v)
-        if nr == 0u64 || rem_v == 0u64 { return NB_ERR_NOT_SUPPORTED }
-        port_guest_mem.GuestMemSys.wr_u32(nr + 4u64, assignment)
-        port_guest_mem.GuestMemSys.wr_u64(nr + 16u64, loc_v)
-        port_guest_mem.GuestMemSys.wr_u64(nr + 24u64, rem_v)
-        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 4u64, [nr, 0u64, usr_v, 0u64]) else {
+        if rem_v == 0u64 { return NB_ERR_NOT_SUPPORTED }
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 8u64, [loc_v, rem_v, assignment.to_u64(), usr_v]) else {
             return NB_ERR_NOT_SUPPORTED
         }
         nb_lo32(r)
@@ -424,7 +411,7 @@ priv layer WaveNetApi32CoreHost(
         let nv = nb_stage_wstr(name)
         if nv == 0u64 { return NB_ERR_NOT_SUPPORTED }
         defer nb_scratch_free(nv)
-        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 5u64, [nv, 0u64, force.to_u64()]) else {
+        let .Some(r) = nb_fwd(port_wave_abi.WAVE_OP_NET_WNET_RPC, 9u64, [nv, force.to_u64()]) else {
             return NB_ERR_NOT_SUPPORTED
         }
         nb_lo32(r)

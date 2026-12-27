@@ -216,10 +216,20 @@ pub fn try_dispatch_unlocked(
 ) -> SetupApiCoreUnlockedResult needs {
     port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
 } {
+    if va == INTERNAL_OEM_DLGPROC_VA {
+        return .Handled(SetupApiCoreHost.oem_dlg_dispatch(0u32, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+    }
+    if va == INTERNAL_BROWSE_DLGPROC_VA {
+        return .Handled(SetupApiCoreHost.oem_dlg_dispatch(1u32, a.rcx, low_u32(a.rdx), a.r8, a.r9))
+    }
     let .Some(id) = export_id_from_va(va) else { return .Fallback }
     match id {
         36u32 | 38u32 => setup_commit_unlocked(a.rcx, a.rdx, a.r8, a.r9, true)
         37u32 => setup_commit_unlocked(a.rcx, a.rdx, a.r8, a.r9, false)
+        51u32 => setup_ask_oem_disk_u(a.rcx, a.rdx)
+        53u32 => setup_call_class_installer_u(low_u32(a.rcx), a.rdx, a.r8)
+        83u32 => setup_select_device_u(a.rcx, a.rdx)
+        84u32 => setup_select_oem_drv_u(a.rcx, a.rdx, a.r8)
         120u32 => setup_install_file_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), .Standard, 0u64, false)
         121u32 => setup_install_file_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), .Extended, a.arg(8u64), false)
         122u32 => setup_install_file_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), .Extended, a.arg(8u64), true)

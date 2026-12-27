@@ -520,26 +520,6 @@ priv fn wb_str_eq_ci(a: str, b: str) -> bool {
     true
 }
 
-priv fn wb_wnet_user_for(name: str) -> (str, str) needs {
-    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
-} {
-    if name.is_empty() { return ("", "") }
-    let .Some(sc) = wb_scratch_alloc(name.len() * 2u64 + 1056u64) else { return ("", "") }
-    defer wb_scratch_free(sc)
-    let nv = sc.0 + 1040u64
-    if wb_stage_wstr(nv, sc.1 - 1040u64, name).is_none() { return ("", "") }
-    port_guest_mem.GuestMemSys.wr_u32(sc.0, 512u32)
-    let a: [u64; 3] = [nv, sc.0 + 16u64, sc.0]
-    let .Some(r) = wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 3u64, a) else { return ("", "") }
-    if wb_u32(r.r0) != 0u32 { return ("", "") }
-    let raw = wb_read_wstr(sc.0 + 16u64, 511u64)
-    if (try raw.find("\\")) is .Ok(pos) {
-        (raw[0u64..pos].clone(), raw[pos + 1u64..raw.len()].clone())
-    } else {
-        ("", move raw)
-    }
-}
-
 priv fn wb_mpr_enum_connected(only_local: Option<str>) -> Vec<win32_t3_net_ras_5.MprMapping> needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
@@ -547,38 +527,44 @@ priv fn wb_mpr_enum_connected(only_local: Option<str>) -> Vec<win32_t3_net_ras_5
     defer win32_rt_base.tls_set_last_error(saved)
     let .Some(sc) = wb_scratch_alloc(16384u64) else { return [] }
     defer wb_scratch_free(sc)
-    let h_va = sc.0
-    let cnt_va = sc.0 + 8u64
-    let sz_va = sc.0 + 12u64
+    let cap_va = sc.0
     let buf_va = sc.0 + 16u64
-    port_guest_mem.GuestMemSys.wr_u64(h_va, 0u64)
-    let oa: [u64; 5] = [1u64, 0u64, 0u64, 0u64, h_va] // RESOURCE_CONNECTED, RESOURCETYPE_ANY
-    let .Some(or) = wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 6u64, oa) else { return [] }
-    let he = port_guest_mem.GuestMemSys.rd_u64(h_va)
-    if wb_u32(or.r0) != 0u32 || he == 0u64 { return [] }
-    defer { let ca: [u64; 1] = [he]; let _ = wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 7u64, ca) }
-    let out: Vec<win32_t3_net_ras_5.MprMapping> = []
-    for _ in 0u64..64u64 {
-        port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0xFFFF_FFFFu32)
-        port_guest_mem.GuestMemSys.wr_u32(sz_va, 16368u32)
-        let ea: [u64; 4] = [he, cnt_va, buf_va, sz_va]
-        let .Some(er) = wb_peer_call(0xA8u64, "mpr.dll", "WNetEnumResourceW", ea, true) else { break }
-        let st = wb_u32(er)
-        if st != 0u32 { break }
-        let cnt = port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64()
-        if cnt == 0u64 { break }
-        for i in 0u64..std.num.min(cnt, 256u64) {
-            let p = buf_va + i * 48u64
-            let ty = port_guest_mem.GuestMemSys.rd_u32(p + 4u64)
-            let loc = wb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 16u64), 260u64)
-            let rem = wb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(p + 24u64), 1024u64)
-            if only_local is .Some(want) && !wb_str_eq_ci(loc, want) { continue }
-            let (domain, user) = if !loc.is_empty() { wb_wnet_user_for(loc) } else { wb_wnet_user_for(rem) }
-            let assign: u32 = if ty == 1u32 { 0u32 } else if ty == 2u32 { 1u32 } else { 0xFFFF_FFFFu32 }
-            out.push(win32_t3_net_ras_5.MprMapping {
-                local: move loc, remote: move rem, user: move user, domain: move domain, assignment: assign, count: 1u32,
-            })
-        }
+    port_guest_mem.GuestMemSys.wr_u32(cap_va, 16368u32)
+    let qa: [u64; 3] = [0u64, buf_va, cap_va]
+    let .Some(r0) = wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 10u64, qa) else { return [] }
+    let st = wb_u32(r0.r0)
+    let big: (u64, u64) = (0u64, 0u64)
+    defer wb_scratch_free(big)
+    let src_va = buf_va
+    let need = port_guest_mem.GuestMemSys.rd_u32(cap_va).to_u64()
+    if st == 234u32 && need > 16368u64 && need <= 1024u64 * 1024u64 {
+        let .Some(bs) = wb_scratch_alloc(need) else { return [] }
+        big = bs
+        port_guest_mem.GuestMemSys.wr_u32(cap_va, need.to_u32())
+        let qa2: [u64; 3] = [0u64, big.0, cap_va]
+        let .Some(r1) = wb_op(port_wave_abi.WAVE_OP_NET_WNET_RPC, 10u64, qa2) else { return [] }
+        st = wb_u32(r1.r0)
+        src_va = big.0
+        need = port_guest_mem.GuestMemSys.rd_u32(cap_va).to_u64()
+    }
+    if st != 0u32 || need < 4u64 { return [] }
+    let .Some(raw) = wb_read_bytes(src_va, need) else { return [] }
+    let v = raw.view_of()
+    let rows = (w25_rd_u32(v, 0u64) ?? 0u32).to_u64()
+    let off: u64 = 4u64
+    let out: Vec<win32_t3_net_ras_5.MprMapping> = Vec.with_capacity(std.num.min(rows, 1024u64))
+    for _ in 0u64..std.num.min(rows, 4096u64) {
+        let .Some(assign) = w25_rd_u32(v, off) else { break }
+        let .Some(count) = w25_rd_u32(v, off + 4u64) else { break }
+        off += 8u64
+        let .Some(loc) = w25_rd_str_lp32(v, mut off) else { break }
+        let .Some(rem) = w25_rd_str_lp32(v, mut off) else { break }
+        let .Some(user) = w25_rd_str_lp32(v, mut off) else { break }
+        let .Some(domain) = w25_rd_str_lp32(v, mut off) else { break }
+        if only_local is .Some(want) && !wb_str_eq_ci(loc, want) { continue }
+        out.push(win32_t3_net_ras_5.MprMapping {
+            local: move loc, remote: move rem, user: move user, domain: move domain, assignment: assign, count,
+        })
     }
     move out
 }
