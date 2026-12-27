@@ -198,6 +198,13 @@ pub fn duplicate_token_ex_raw(
     if orig.token_type == TOKEN_IMPERSONATION && imp_level > orig.imp_level {
         return .Err(ERROR_BAD_IMPERSONATION_LEVEL)
     }
+    // Match Windows `DuplicateTokenEx` / `DuplicateToken` and
+    // `crates/win32-rt/src/advapi32.rs:3129-3152`: `existing` only requires
+    // `TOKEN_DUPLICATE`; `access == 0` copies `orig.access`, while non-zero
+    // `access` grants rights on the new token object without capping to
+    // `orig.access` (required by standard `OpenProcessToken(TOKEN_DUPLICATE) ->
+    // DuplicateToken[Ex](wider)` callers). Handle-level non-widening for
+    // `ntdll!NtDuplicateToken` lives on `duplicate_guest_token` (`token.blood`).
     let new_access = if access == 0u32 { orig.access } else { token_access_mask(access) }
     let .Some(snap) = snapshot_token_data(state, orig.data_id) else {
         return .Err(ERROR_INVALID_HANDLE)

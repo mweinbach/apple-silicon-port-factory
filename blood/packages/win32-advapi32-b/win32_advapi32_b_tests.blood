@@ -868,3 +868,61 @@ test "audit alarms catalog policy safer credentials protect efs and destroy" {
         assert dispatch_va(mut st, DISPATCH_BASE, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)).is_none()
     }
 }
+
+test "duplicate_token_ex_windows_semantics_vs_nt_non_widening" {
+    provide { port_guest_mem.GuestMemSys, MockAdvapi32BHost } {
+        let .Ok(page) = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+
+        let st = Advapi32BState.new()
+        let out_q = page + 16u64
+        let out_dq = page + 24u64
+        let out_dup = page + 32u64
+        let out_donly = page + 40u64
+        assert open_process_token_inner(mut st, win32_abi_core.CURRENT_PROCESS_HANDLE, TOKEN_QUERY, out_q) == WIN32_TRUE
+        assert open_process_token_inner(mut st, win32_abi_core.CURRENT_PROCESS_HANDLE, TOKEN_DUPLICATE | TOKEN_QUERY, out_dq) == WIN32_TRUE
+        assert open_process_token_inner(mut st, win32_abi_core.CURRENT_PROCESS_HANDLE, TOKEN_DUPLICATE, out_donly) == WIN32_TRUE
+        let h_q = port_guest_mem.GuestMemSys.rd_u64(out_q)
+        let h_dq = port_guest_mem.GuestMemSys.rd_u64(out_dq)
+        let h_donly = port_guest_mem.GuestMemSys.rd_u64(out_donly)
+
+        // Missing TOKEN_DUPLICATE is rejected by both `DuplicateTokenEx` and `NtDuplicateToken`.
+        assert duplicate_token_ex_raw(mut st, h_q, 0u32, SECURITY_IMPERSONATION, TOKEN_PRIMARY) == .Err(ERROR_ACCESS_DENIED)
+        assert (try duplicate_guest_token(mut st, h_q, 0u32, .None, false, TOKEN_PRIMARY)) == .Err(HostWin32Error { code: ERROR_ACCESS_DENIED })
+
+        // `DuplicateTokenEx`: access == 0 inherits `orig.access`; subset narrows.
+        let .Ok(h_same) = duplicate_token_ex_raw(mut st, h_dq, 0u32, SECURITY_IMPERSONATION, TOKEN_PRIMARY) else { assert false; return }
+        assert st.token_handles.lookup(h_same).is_some()
+        assert (try resolve_token_handle(mut st, h_same, TOKEN_DUPLICATE | TOKEN_QUERY)).is_ok()
+        assert (try resolve_token_handle(mut st, h_same, TOKEN_IMPERSONATE)) == .Err(HostWin32Error { code: ERROR_ACCESS_DENIED })
+
+        let .Ok(h_sub) = duplicate_token_ex_raw(mut st, h_dq, TOKEN_QUERY, SECURITY_IMPERSONATION, TOKEN_IMPERSONATION) else { assert false; return }
+        assert (try resolve_token_handle(mut st, h_sub, TOKEN_QUERY)).is_ok()
+        assert (try resolve_token_handle(mut st, h_sub, TOKEN_DUPLICATE)) == .Err(HostWin32Error { code: ERROR_ACCESS_DENIED })
+
+        // `DuplicateTokenEx` / `DuplicateToken` allow requesting wider rights on the new token
+        // (matching Windows SDK and `advapi32.rs:3149`).
+        let .Ok(h_all) = duplicate_token_ex_raw(mut st, h_dq, TOKEN_ALL_ACCESS, SECURITY_IMPERSONATION, TOKEN_IMPERSONATION) else { assert false; return }
+        assert (try resolve_token_handle(mut st, h_all, TOKEN_ALL_ACCESS)).is_ok()
+        let .Ok(h_max) = duplicate_token_ex_raw(mut st, h_dq, 0x0200_0000u32, SECURITY_IMPERSONATION, TOKEN_IMPERSONATION) else { assert false; return }
+        assert (try resolve_token_handle(mut st, h_max, TOKEN_ALL_ACCESS)).is_ok()
+        assert duplicate_token_inner(mut st, h_donly, SECURITY_IMPERSONATION, out_dup) == WIN32_TRUE
+        let h_dt = port_guest_mem.GuestMemSys.rd_u64(out_dup)
+        assert (try resolve_token_handle(mut st, h_dt, TOKEN_IMPERSONATE | TOKEN_QUERY)).is_ok()
+
+        // Impersonation level elevation is rejected.
+        let .Ok(h_id) = duplicate_token_ex_raw(mut st, h_dq, TOKEN_DUPLICATE, 1u32, TOKEN_IMPERSONATION) else { assert false; return }
+        assert duplicate_token_ex_raw(mut st, h_id, TOKEN_QUERY, SECURITY_IMPERSONATION, TOKEN_IMPERSONATION) == .Err(ERROR_BAD_IMPERSONATION_LEVEL)
+
+        // `duplicate_guest_token` (`NtDuplicateToken`) enforces non-widening against `src.access`.
+        assert (try duplicate_guest_token(mut st, h_dq, TOKEN_IMPERSONATE, .Some(SECURITY_IMPERSONATION), false, TOKEN_IMPERSONATION))
+            == .Err(HostWin32Error { code: ERROR_ACCESS_DENIED })
+        let .Ok(h_nt_max) = (try duplicate_guest_token(mut st, h_dq, 0x0200_0000u32, .Some(SECURITY_IMPERSONATION), false, TOKEN_IMPERSONATION)) else { assert false; return }
+        assert (try resolve_token_handle(mut st, h_nt_max, TOKEN_DUPLICATE | TOKEN_QUERY)).is_ok()
+        assert (try resolve_token_handle(mut st, h_nt_max, TOKEN_IMPERSONATE)) == .Err(HostWin32Error { code: ERROR_ACCESS_DENIED })
+        st.destroy()
+    }
+}

@@ -57,3 +57,255 @@ test "shcore_ext_lease_dispatch_and_relinquish_phase" {
         if rem is .Some(s) { s.destroy() } else { assert false }
     }
 }
+
+priv const RS_FN_QI: u64 = 0x3100_0000u64
+priv const RS_FN_ADDREF: u64 = 0x3100_0010u64
+priv const RS_FN_RELEASE: u64 = 0x3100_0020u64
+priv const RS_FN_CHANGED: u64 = 0x3100_0030u64
+
+// Mock sink layout (40 bytes): +0 vtbl, +8 refs, +12 calls, +16 last_scale,
+// +20 revoke_dev, +24 revoke_cookie, +28 revoke_hr, +32 reenter_scale, +36 busy_hits.
+priv fn rs_init_sink(obj: u64, vtbl: u64, rev_dev: i32) needs { port_guest_mem.GuestMemSys } {
+    wr_u64(obj, vtbl)
+    wr_u32(obj + 8u64, 1u32)
+    wr_u32(obj + 12u64, 0u32)
+    wr_u32(obj + 16u64, 0u32)
+    wr_i32(obj + 20u64, rev_dev)
+    wr_u32(obj + 24u64, 0u32)
+    wr_i32(obj + 28u64, -1i32)
+    wr_u32(obj + 32u64, 0u32)
+    wr_u32(obj + 36u64, 0u32)
+}
+
+priv fn rs_dispatch_reentrant(va: u64, a: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, ShcoreExtStateLease
+} {
+    provide { ReentrantScaleHost } {
+        match try_dispatch_unlocked(va, a) {
+            .Handled(v) => .Some(v)
+            _ => .None
+        }
+    }
+}
+
+priv layer ReentrantScaleHost: ShcoreExtHost needs { port_guest_mem.GuestMemSys, ShcoreExtStateLease } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
+    fn heap_alloc_size(_addr: u64) -> Option<u64> { .None }
+    fn output_span_still_valid(addr: u64, len: u64, _token: u64) -> bool { is_valid_guest_span(addr, len) }
+    fn output_span_token(_addr: u64, _len: u64) -> u64 { 0u64 }
+    fn is_valid_com_method(addr: u64) -> bool { addr >= RS_FN_QI && addr <= RS_FN_CHANGED }
+    fn module_from_address(_addr: u64) -> u64 { 0u64 }
+    fn is_module_live(_base: u64) -> bool { true }
+    fn can_invoke_guest_hooks() -> bool { true }
+    fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
+        if fn_va == RS_FN_QI { return .Some(ret_i32(E_NOINTERFACE)) }
+        if fn_va == RS_FN_ADDREF && args.len() >= 1u64 {
+            let r = rd_u32(args[0] + 8u64) + 1u32
+            wr_u32(args[0] + 8u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == RS_FN_RELEASE && args.len() >= 1u64 {
+            let cur = rd_u32(args[0] + 8u64)
+            let r = if cur > 0u32 { cur - 1u32 } else { 0u32 }
+            wr_u32(args[0] + 8u64, r)
+            return .Some(r.to_u64())
+        }
+        if fn_va == RS_FN_CHANGED && args.len() >= 2u64 {
+            let obj = args[0]
+            wr_u32(obj + 12u64, rd_u32(obj + 12u64) + 1u32)
+            wr_u32(obj + 16u64, low_u32(args[1]))
+            let rc = rd_u32(obj + 24u64)
+            if rc != 0u32 {
+                wr_u32(obj + 24u64, 0u32)
+                let rdev = rd_i32(obj + 20u64)
+                let rev_va = DISPATCH_BASE + 16u64 * DISPATCH_STRIDE
+                let ra = Win64Args.from_host_call(rdev.cast_unsigned().to_u64(), rc.to_u64(), 0u64, 0u64, 0u64)
+                match rs_dispatch_reentrant(rev_va, ra) {
+                    .Some(v) => wr_i32(obj + 28u64, low_u32(v).cast_signed())
+                    .None => wr_u32(obj + 36u64, rd_u32(obj + 36u64) + 1u32)
+                }
+            }
+            let next_s = rd_u32(obj + 32u64)
+            if next_s != 0u32 {
+                wr_u32(obj + 32u64, 0u32)
+                let set_va = DISPATCH_BASE + 96u64 * DISPATCH_STRIDE
+                let sa = Win64Args.from_host_call(0u64, next_s.to_u64(), 0u64, 0u64, 0u64)
+                if rs_dispatch_reentrant(set_va, sa).is_none() {
+                    wr_u32(obj + 36u64, rd_u32(obj + 36u64) + 1u32)
+                }
+            }
+            return .Some(0u64)
+        }
+        .None
+    }
+    fn co_task_mem_alloc(_bytes: u64) -> u64 { 0u64 }
+    fn co_task_mem_free(_ptr: u64) -> bool { false }
+    fn co_create_ftm(_outer_va: u64) -> u64 fails { HrError } { fail .Hr(E_NOINTERFACE) }
+    fn sh_create_mem_stream(_data: [u8]) -> u64 { 0u64 }
+    fn sh_get_size_shared(_data_va: u64) -> Option<u32> { .None }
+    fn create_hstring(_text: str) -> u64 fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn hstring_to_str(_hs: u64) -> Option<str> { .None }
+    fn mb_to_wide(_cp: u32, _bytes: [u8]) -> Vec<u16> fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn wide_to_mb(_cp: u32, _units: [u16]) -> Vec<u8> fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn resolve_cp(_cp: u32) -> u32 { CP_UTF8 }
+    fn reg_open_key_w(_hkey: u64, _subkey: Option<str>, _access: u32) -> u64 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn reg_create_key_w(_hkey: u64, _subkey: Option<str>, _access: u32, _inherit_volatile: bool) -> u64 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn reg_close_key(_hkey: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_query_value_w(_hkey: u64, _name: Option<str>) -> RegValue fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn reg_set_value_w(_hkey: u64, _name: Option<str>, _ty: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_set_key_value_w(_hkey: u64, _subkey: Option<str>, _name: Option<str>, _ty: u32, _data: [u8]) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_value_w(_hkey: u64, _name: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_key_value_w(_hkey: u64, _subkey: Option<str>, _name: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_key_w(_hkey: u64, _subkey: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_delete_tree_w(_hkey: u64, _subkey: Option<str>) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_copy_tree_w(_src: u64, _subkey: Option<str>, _dst: u64) -> u32 { ERROR_NOT_SUPPORTED }
+    fn reg_enum_key_w(_hkey: u64, _index: u32) -> Vec<u16> fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn reg_enum_value_w(_hkey: u64, _index: u32) -> RegEnumValue fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn reg_query_info_key(_hkey: u64) -> RegKeyInfo fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn expand_env_strings_w(_input: [u16]) -> Option<Vec<u16>> { .None }
+    fn path_unexpand_env_strings_w(_path: [u16]) -> Option<Vec<u16>> { .None }
+    fn sh_reg_get_bool_us_w(_subkey: str, _name: Option<str>, _default_val: i32) -> Option<i32> { .None }
+    fn create_file_w(_path: str, _access: u32, _share: u32, _disposition: u32, _attrs: u32) -> u64 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn close_handle(_handle: u64) -> bool { false }
+    fn duplicate_handle(_handle: u64, _same_access: bool) -> u64 fails { Win32Error } { fail .Code(ERROR_INVALID_HANDLE) }
+    fn get_file_kind(_handle: u64) -> u32 { FILE_KIND_UNKNOWN }
+    fn get_file_info(_handle: u64) -> FileInfo fails { Win32Error } { fail .Code(ERROR_INVALID_HANDLE) }
+    fn read_file(_handle: u64, _count: u32) -> Vec<u8> fails { Win32Error } { fail .Code(ERROR_INVALID_HANDLE) }
+    fn write_file(_handle: u64, _data: [u8]) -> u32 fails { Win32Error } { fail .Code(ERROR_INVALID_HANDLE) }
+    fn set_file_pointer(_handle: u64, _distance: i64, _origin: u32) -> u64 fails { Win32Error } { fail .Code(ERROR_INVALID_HANDLE) }
+    fn set_end_of_file(_handle: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn flush_file_buffers(_handle: u64) -> u32 { ERROR_INVALID_HANDLE }
+    fn clear_delete_on_close(_handle: u64) {}
+    fn get_file_attributes_w(_path: str) -> u32 { INVALID_FILE_ATTRIBUTES }
+    fn sh_create_directory_ex_w(_hwnd: u64, _path: str) -> u32 { ERROR_NOT_SUPPORTED }
+    fn get_drive_type(_drive_num: i32) -> i32 { 0i32 }
+    fn get_module_file_name_w(_hmodule: u64) -> Option<str> { .None }
+    fn load_resource_bytes(_hmodule: u64, _name_va: u64, _type_va: u64) -> Vec<u8> fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn load_dll_resource_bytes(_module_path: str, _name_va: u64, _type_va: u64) -> Vec<u8> fails { Win32Error } { fail .Code(ERROR_MOD_NOT_FOUND) }
+    fn oplock_open_path(_path: str, _open_reparse_point: bool) -> OplockHoldInfo fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn oplock_open_handle(_h_file: u64, _with_folder_watch: bool) -> OplockHoldInfo fails { HrError } { fail .Hr(HRESULT_ERROR_INVALID_HANDLE) }
+    fn oplock_probe_no_conflict(_hold_token: u64) -> i32 { HRESULT_ERROR_OPLOCK_NOT_GRANTED }
+    fn oplock_release_hold(_hold_token: u64) {}
+    fn oplock_set_active_count(_count: u64) {}
+    fn open_pinned_local_file(_path: str) -> PinnedFileOpen fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn verify_pinned_identity(_token: u64, _identity: FileIdentity, _win_path: str) -> bool { false }
+    fn verify_pinned_fd(_token: u64, _identity: FileIdentity) -> Option<FileInfo> { .None }
+    fn pread_pinned(_token: u64, _offset: u64, _count: u32) -> Vec<u8> fails { HrError } { fail .Hr(E_NOTIMPL) }
+    fn close_pinned_file(_token: u64) {}
+    fn create_event(_manual_reset: bool, _initial_state: bool) -> u64 { 0u64 }
+    fn is_event_handle(_handle: u64) -> bool { false }
+    fn set_event(_handle: u64) -> bool { false }
+    fn create_mutex() -> u64 fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn wait_single(_handle: u64, _timeout_ms: u32) -> u32 { WAIT_FAILED }
+    fn release_mutex(_handle: u64) -> bool { false }
+    fn msg_wait_single(_handle: u64, _timeout_ms: u32, _wake_mask: u32) -> u32 { WAIT_FAILED }
+    fn peek_message_noop() {}
+    fn alloc_subscription_handle(_sub_id: u32) -> u64 { 0u64 }
+    fn is_subscription_handle_alive(_handle: u64) -> bool { false }
+    fn sh_create_thread_with_handle(_proc_va: u64, _data_va: u64, _flags: u32, _cb_va: u64, _out_handle_va: u64) -> Option<i32> { .None }
+    fn get_os_version() -> OsVersionInfo { OsVersionInfo { platform_id: 2u32, major: 10u32, minor: 0u32, build: 19045u32, suite_mask: 0x0100u16, product_type: 1u8 } }
+    fn get_product_info(_major: u32, _minor: u32) -> Option<u32> { .None }
+    fn is_wow64_process() -> bool { false }
+    fn get_system_metrics(_index: i32) -> i32 { 0i32 }
+    fn primary_dpi() -> u32 { 96u32 }
+    fn system_dpi() -> u32 { 96u32 }
+    fn dpi_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn guest_monitors() -> Vec<MonitorInfo> { [] }
+    fn query_primary_dpi_scale_rel() -> DpiScaleRel fails { Win32Error } { fail .Code(ERROR_NOT_SUPPORTED) }
+    fn apply_dpi_override(_step: i32, _all_monitors: bool) -> u32 { ERROR_NOT_SUPPORTED }
+    fn on_interactive_station() -> bool { false }
+    fn broadcast_setting_change(_wparam: u64) {}
+    fn window_info(_hwnd: u64) -> WindowInfo { WindowInfo {} }
+    fn window_has_queue(_hwnd: u64) -> bool { false }
+    fn get_window_prop_w(_hwnd: u64, _name: str) -> u64 { 0u64 }
+    fn get_ancestor(_hwnd: u64, _flags: u32) -> u64 { 0u64 }
+    fn get_parent(_hwnd: u64) -> u64 { 0u64 }
+    fn get_window_owner(_hwnd: u64) -> u64 { 0u64 }
+    fn get_foreground_window() -> u64 { 0u64 }
+    fn map_rect_to_screen(_hwnd: u64, _left: i32, _top: i32, _right: i32, _bottom: i32) -> Option<(i32, i32, i32, i32)> { .None }
+    fn post_message_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: u64) -> bool { false }
+    fn register_window_message_w(_name: str) -> u32 { 0u32 }
+    fn set_windows_hook_ex_callwndproc(_proc_va: u64, _tid: u32) -> u64 { 0u64 }
+    fn unhook_windows_hook_ex(_hhk: u64) -> bool { false }
+    fn call_next_hook_ex(_hhk: u64, _code: i32, _wparam: u64, _lparam: i64) -> i64 { 0i64 }
+    fn def_window_proc_w(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> i64 { 0i64 }
+    fn get_window_wndproc(_hwnd: u64) -> u64 { 0u64 }
+    fn set_window_wndproc(_hwnd: u64, _proc_va: u64) -> u64 { 0u64 }
+    fn subclass_set(_hwnd: u64, _proc_va: u64, _id: u64, _ref_data: u64) -> SubclassHostResult { .Unhandled }
+    fn subclass_get(_hwnd: u64, _proc_va: u64, _id: u64, _out_va: u64) -> SubclassHostResult { .Unhandled }
+    fn subclass_remove(_hwnd: u64, _proc_va: u64, _id: u64) -> SubclassHostResult { .Unhandled }
+    fn subclass_def(_hwnd: u64, _msg: u32, _wparam: u64, _lparam: i64) -> Option<i64> { .None }
+}
+
+test "shcore_ext_scale_sink_reentrant_self_revoke_cross_revoke_and_supersede" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try ShcoreExtState.new()) else { assert false; return }
+        let mem = state_heap_alloc(mut st, 1024u64, true)
+        assert mem != 0u64
+        let vtbl = mem
+        wr_u64(vtbl + 0u64, RS_FN_QI)
+        wr_u64(vtbl + 8u64, RS_FN_ADDREF)
+        wr_u64(vtbl + 16u64, RS_FN_RELEASE)
+        wr_u64(vtbl + 24u64, RS_FN_CHANGED)
+        let sink0 = mem + 64u64
+        let sink1 = mem + 128u64
+        let c0_va = mem + 256u64
+        let c1_va = mem + 264u64
+        rs_init_sink(sink0, vtbl, 0i32)
+        rs_init_sink(sink1, vtbl, 1i32)
+
+        let reg_va = DISPATCH_BASE + 95u64 * DISPATCH_STRIDE
+        let set_va = DISPATCH_BASE + 96u64 * DISPATCH_STRIDE
+        let rev_va = DISPATCH_BASE + 16u64 * DISPATCH_STRIDE
+        let box = std.sync.Shared.new_mutex(Option<ShcoreExtState>.Some(move st))
+        provide { TestShcoreLease(box.share()) } {
+            provide { ReentrantScaleHost } {
+                assert try_dispatch_unlocked(reg_va, Win64Args.from_host_call(0u64, sink0, c0_va, 0u64, 0u64)) is .Handled(0u64)
+                assert try_dispatch_unlocked(reg_va, Win64Args.from_host_call(1u64, sink1, c1_va, 0u64, 0u64)) is .Handled(0u64)
+                let c0 = rd_u32(c0_va)
+                let c1 = rd_u32(c1_va)
+                assert c0 != 0u32 && c1 != 0u32 && c0 != c1
+                assert rd_u32(sink0 + 8u64) == 2u32 && rd_u32(sink1 + 8u64) == 2u32
+
+                // Reentrant self-revoke on sink0 releases ref back to 1; sink1 still fires.
+                wr_u32(sink0 + 24u64, c0)
+                assert try_dispatch_unlocked(set_va, Win64Args.from_host_call(0u64, 150u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+                assert rd_u32(sink0 + 12u64) == 1u32 && rd_u32(sink0 + 16u64) == 150u32
+                assert rd_i32(sink0 + 28u64) == S_OK && rd_u32(sink0 + 36u64) == 0u32
+                assert rd_u32(sink0 + 8u64) == 1u32
+                assert rd_u32(sink1 + 12u64) == 1u32 && rd_u32(sink1 + 16u64) == 150u32
+                assert try_dispatch_unlocked(rev_va, Win64Args.from_host_call(0u64, c0.to_u64(), 0u64, 0u64, 0u64)) is .Handled(v) && low_u32(v).cast_signed() == E_INVALIDARG
+                assert try_dispatch_unlocked(rev_va, Win64Args.from_host_call(1u64, c1.to_u64(), 0u64, 0u64, 0u64)) is .Handled(0u64)
+                assert rd_u32(sink1 + 8u64) == 1u32
+
+                // Reentrant cross-revoke (sink0 revokes sink1): sink1 skipped and released.
+                rs_init_sink(sink0, vtbl, 1i32)
+                rs_init_sink(sink1, vtbl, 1i32)
+                assert try_dispatch_unlocked(reg_va, Win64Args.from_host_call(0u64, sink0, c0_va, 0u64, 0u64)) is .Handled(0u64)
+                assert try_dispatch_unlocked(reg_va, Win64Args.from_host_call(1u64, sink1, c1_va, 0u64, 0u64)) is .Handled(0u64)
+                let cA = rd_u32(c0_va)
+                let cB = rd_u32(c1_va)
+                wr_u32(sink0 + 24u64, cB)
+                assert try_dispatch_unlocked(set_va, Win64Args.from_host_call(0u64, 175u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+                assert rd_u32(sink0 + 12u64) == 1u32 && rd_i32(sink0 + 28u64) == S_OK
+                assert rd_u32(sink1 + 12u64) == 0u32 && rd_u32(sink1 + 8u64) == 1u32
+
+                // Reentrant scale update (125 -> 225) supersedes stale 125 for sink1.
+                assert try_dispatch_unlocked(reg_va, Win64Args.from_host_call(1u64, sink1, c1_va, 0u64, 0u64)) is .Handled(0u64)
+                let cB2 = rd_u32(c1_va)
+                wr_u32(sink0 + 12u64, 0u32)
+                wr_u32(sink1 + 12u64, 0u32)
+                wr_u32(sink0 + 32u64, 225u32)
+                assert try_dispatch_unlocked(set_va, Win64Args.from_host_call(0u64, 125u64, 0u64, 0u64, 0u64)) is .Handled(0u64)
+                assert rd_u32(sink0 + 12u64) == 2u32 && rd_u32(sink0 + 16u64) == 225u32
+                assert rd_u32(sink1 + 12u64) == 1u32 && rd_u32(sink1 + 16u64) == 225u32
+                assert try_dispatch_unlocked(rev_va, Win64Args.from_host_call(0u64, cA.to_u64(), 0u64, 0u64, 0u64)) is .Handled(0u64)
+                assert try_dispatch_unlocked(rev_va, Win64Args.from_host_call(1u64, cB2.to_u64(), 0u64, 0u64, 0u64)) is .Handled(0u64)
+                assert rd_u32(sink0 + 8u64) == 1u32 && rd_u32(sink1 + 8u64) == 1u32
+            }
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

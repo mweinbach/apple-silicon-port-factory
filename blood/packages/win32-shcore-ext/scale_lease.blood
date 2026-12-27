@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shcore/{factory137,scale54,scales}.rs
+// (adapted from Wine 12.0-rc2 dlls/shcore/main.c; Copyright 2002 Jon Griffiths,
+// 2016 Sebastian Lackner, and the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+// Unlocked (`ShcoreExtStateLease`) dispatchers for `#227 RegisterScaleChangeSink`,
+// `RevokeScaleChangeNotifications`, `#228 SetDesignModeScaleFactor`,
+// `#240 UpdateScalingInfoCache`, `#245 RegisterScaleChangeSinkForWindow`, and
+// `#249 RevokeScaleChangeNotificationsForWindow`, releasing `ShcoreExtState`
+// across `AddRef` / `Release` / `ScaleChanged` guest COM callbacks so re-entrant
+// self-revoke, cross-revoke, and nested scale updates succeed without `BUSY`.
+namespace win32_shcore_ext
+
+priv fn shc_com_add_ref_unlocked(obj: u64) -> bool needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    if obj == 0u64 { return false }
+    shc_com_call_raw_unlocked(obj, 1u64, []).is_some()
+}
+
+priv fn shc_dispatch_dev_scales_unlocked(
+    items: [PendingDevScale],
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    for it in items {
+        let .Some(st) = ShcoreExtStateLease.take() else { return }
+        let cur_gen = if it.device == 0i32 { st.dev_gen_0 } else { st.dev_gen_1 }
+        if cur_gen != it.generation {
+            ShcoreExtStateLease.put(move st)
+            continue
+        }
+        let sink_va: u64 = 0u64
+        for e in st.dev_sinks.view_of() {
+            if e.device == it.device && e.cookie == it.cookie && e.reg_id == it.reg_id {
+                sink_va = e.sink_va
+                break
+            }
+        }
+        if sink_va == 0u64 {
+            ShcoreExtStateLease.put(move st)
+            continue
+        }
+        let add_opt = validated_com_method_or_self(st, sink_va, 1u64)
+        let sc_opt = validated_com_method_or_self(st, sink_va, 3u64)
+        ShcoreExtStateLease.put(move st)
+        if sc_opt is .Some(sc_fn) {
+            // Pin `sink_va` across the unlocked callback so a re-entrant self-revoke
+            // cannot drop its last refcount while `ScaleChanged` is still executing.
+            let pinned = if add_opt is .Some(add_fn) {
+                let _ = shc_invoke_fn_unlocked(add_fn, [sink_va])
+                true
+            } else {
+                false
+            }
+            let _ = shc_invoke_fn_unlocked(sc_fn, [sink_va, it.scale.to_u64()])
+            if pinned { shc_release_weak_unlocked(sink_va) }
+        }
+    }
+}
+
+priv fn shc_scaling_window_destroyed_unlocked(
+    hwnd: u64,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    let .Some(st) = ShcoreExtStateLease.take() else { return }
+    let removed = st.scaling_cache.remove(hwnd)
+    ShcoreExtStateLease.put(move st)
+    let .Some(e) = removed else { return }
+    for s in e.sinks.view_of() {
+        if readable_com(s.sink_va, 3u64) { shc_com_release_unlocked(s.sink_va) }
+    }
+}
+
+priv fn shc_refresh_scaling_entry_unlocked(
+    hwnd: u64,
+    set_design: bool,
+    new_design: u32,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    if hwnd != 0u64 && !s54_win_exists(hwnd) {
+        shc_scaling_window_destroyed_unlocked(hwnd)
+        return
+    }
+    let pair = compute_window_scale_and_dpi(hwnd)
+    let .Some(st) = ShcoreExtStateLease.take() else { return }
+    let .Some(e) = st.scaling_cache.remove(hwnd) else {
+        ShcoreExtStateLease.put(move st)
+        return
+    }
+    if set_design {
+        e.has_design = true
+        e.design_scale = new_design
+    }
+    let target = if e.has_design { e.design_scale } else { pair.0 }
+    let flags: u64 = 0u64
+    if target != e.scale {
+        e.scale = target
+        flags |= SCF_SCALE
+    }
+    if pair.1 != e.dpi {
+        e.dpi = pair.1
+        flags |= SCF_PHYSICAL
+    }
+    let wins: Vec<WinScaleNotif> = []
+    let sink_vas: Vec<u64> = []
+    if flags != 0u64 {
+        for w in e.windows.view_of() { wins.push(w) }
+        if (flags & SCF_SCALE) != 0u64 {
+            for s in e.sinks.view_of() { sink_vas.push(s.sink_va) }
+        }
+    }
+    st.scaling_cache.insert(hwnd, move e)
+    ShcoreExtStateLease.put(move st)
+    if flags == 0u64 { return }
+    for w in wins.view_of() {
+        if s54_win_exists(w.hwnd) {
+            let _ = ShcoreExtHost.post_message_w(w.hwnd, w.msg, flags, 0u64)
+        }
+    }
+    for sv in sink_vas.view_of() {
+        if readable_com(sv, 4u64) {
+            let pinned = shc_com_add_ref_unlocked(sv)
+            let _ = shc_com_call_hr_unlocked(sv, 3u64, [target.to_u64()])
+            if pinned { shc_com_release_unlocked(sv) }
+        }
+    }
+}
+
+priv fn shc_revoke_dev_sink_raw_unlocked(
+    device: i32,
+    cookie: u32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease } {
+    if (device != 0i32 && device != 1i32) || (cookie & SINK_COOKIE_HIGH_BIT) == 0u32 {
+        return .Some(E_INVALIDARG)
+    }
+    let .Some(st) = ShcoreExtStateLease.take() else { return .None }
+    let kept: Vec<DeviceSinkEntry> = []
+    let removed_va: u64 = 0u64
+    let found = false
+    for e in st.dev_sinks.view_of() {
+        if !found && e.device == device && e.cookie == cookie {
+            found = true
+            removed_va = e.sink_va
+        } else {
+            kept.push(e)
+        }
+    }
+    st.dev_sinks = move kept
+    ShcoreExtStateLease.put(move st)
+    if !found { return .Some(E_INVALIDARG) }
+    shc_release_weak_unlocked(removed_va)
+    .Some(S_OK)
+}
+
+priv fn shc_register_dev_sink_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let device = a.i32(0u64)
+    let sink = a.arg(1u64)
+    let cookie_va = a.arg(2u64)
+    if !accessible_bytes(cookie_va, 4u64, true) { return .Handled(ret_i32(E_POINTER)) }
+    wr_u32(cookie_va, 0u32)
+    if device != 0i32 && device != 1i32 { return .Handled(ret_i32(E_INVALIDARG)) }
+    let .Some(st0) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        ShcoreExtStateLease.put(move st0)
+        return .Fallback
+    }
+    let add_opt: Option<u64> = if valid_com_vtable_or_self(st0, sink, 4u64) {
+        validated_com_method_or_self(st0, sink, 1u64)
+    } else {
+        .None
+    }
+    ShcoreExtStateLease.put(move st0)
+    let .Some(add_fn) = add_opt else { return .Handled(ret_i32(E_POINTER)) }
+    let _ = shc_invoke_fn_unlocked(add_fn, [sink])
+    let cur_scale = get_scale_factor_for_device_val()
+    let .Some(st) = ShcoreExtStateLease.take() else {
+        shc_release_weak_unlocked(sink)
+        return .StateUnavailable
+    }
+    if st.dev_sinks.len() >= MAX_DEVICE_SINKS {
+        ShcoreExtStateLease.put(move st)
+        shc_release_weak_unlocked(sink)
+        return .Handled(ret_i32(E_OUTOFMEMORY))
+    }
+    let init_s = if st.dev_has_design { st.dev_design_scale } else { cur_scale }
+    if device == 0i32 && st.dev_last_scale_0 == 0u32 { st.dev_last_scale_0 = init_s }
+    if device == 1i32 && st.dev_last_scale_1 == 0u32 { st.dev_last_scale_1 = init_s }
+    let token: u32 = 0u32
+    while true {
+        let next = wrapping_add_u32(st.dev_sink_seq, 1u32) & (SINK_COOKIE_HIGH_BIT ^ 0xFFFF_FFFFu32)
+        st.dev_sink_seq = if next == 0u32 { 1u32 } else { next }
+        let cand = SINK_COOKIE_HIGH_BIT | st.dev_sink_seq
+        let used = for e in st.dev_sinks.view_of() {
+            if e.cookie == cand { break true }
+        } else {
+            false
+        }
+        if !used {
+            token = cand
+            break
+        }
+    }
+    let reg_id = st.alloc_id()
+    st.dev_sinks.push(DeviceSinkEntry { reg_id, device, cookie: token, sink_va: sink })
+    ShcoreExtStateLease.put(move st)
+    if !accessible_bytes(cookie_va, 4u64, true) {
+        let _ = shc_revoke_dev_sink_raw_unlocked(device, token)
+        return .Handled(ret_i32(E_POINTER))
+    }
+    wr_u32(cookie_va, token)
+    .Handled(ret_i32(S_OK))
+}
+
+priv fn shc_revoke_scale_notifs_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let device = a.i32(0u64)
+    let cookie = a.u32(1u64)
+    if (cookie & SINK_COOKIE_HIGH_BIT) != 0u32 {
+        return match shc_revoke_dev_sink_raw_unlocked(device, cookie) {
+            .Some(hr) => .Handled(ret_i32(hr))
+            .None => .StateUnavailable
+        }
+    }
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let r = revoke_scale_change_notifications(mut st, a)
+    ShcoreExtStateLease.put(move st)
+    .Handled(r)
+}
+
+priv fn shc_set_design_scale_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let scale = a.u32(1u64)
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        ShcoreExtStateLease.put(move st)
+        return .Fallback
+    }
+    st.cache_has_design = true
+    st.cache_design_scale = scale
+    st.dev_has_design = true
+    st.dev_design_scale = scale
+    let keys: Vec<u64> = []
+    for k in st.scaling_cache.keys_view() { keys.push(k) }
+    let items: Vec<PendingDevScale> = []
+    collect_dev_deliveries(mut st, 0i32, scale, mut items)
+    collect_dev_deliveries(mut st, 1i32, scale, mut items)
+    ShcoreExtStateLease.put(move st)
+    shc_dispatch_dev_scales_unlocked(items.view_of())
+    for k in keys.view_of() {
+        shc_refresh_scaling_entry_unlocked(k, true, scale)
+    }
+    .Handled(ret_i32(S_OK))
+}
+
+priv fn shc_update_scaling_cache_unlocked() -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let dev_scale = get_scale_factor_for_device_val()
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        ShcoreExtStateLease.put(move st)
+        return .Fallback
+    }
+    let s = if st.dev_has_design { st.dev_design_scale } else { dev_scale }
+    let items: Vec<PendingDevScale> = []
+    collect_dev_deliveries(mut st, 0i32, s, mut items)
+    collect_dev_deliveries(mut st, 1i32, s, mut items)
+    let keys: Vec<u64> = []
+    for k in st.scaling_cache.keys_view() { keys.push(k) }
+    ShcoreExtStateLease.put(move st)
+    shc_dispatch_dev_scales_unlocked(items.view_of())
+    for k in keys.view_of() {
+        shc_refresh_scaling_entry_unlocked(k, false, 0u32)
+    }
+    .Handled(ret_i32(S_OK))
+}
+
+priv fn shc_register_win_sink_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let hwnd = a.arg(0u64)
+    let sink = a.arg(1u64)
+    let cookie_va = a.arg(2u64)
+    if !accessible_bytes(cookie_va, 4u64, true) { return .Handled(ret_i32(E_POINTER)) }
+    wr_u32(cookie_va, 0u32)
+    if !readable_com(sink, 4u64) { return .Handled(ret_i32(E_POINTER)) }
+    let .Some(probe) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    ShcoreExtStateLease.put(move probe)
+    let _ = shc_com_add_ref_unlocked(sink)
+    let .Some(st) = ShcoreExtStateLease.take() else {
+        shc_com_release_unlocked(sink)
+        return .StateUnavailable
+    }
+    let hr = ensure_scaling_entry(mut st, hwnd)
+    if hr < 0i32 {
+        ShcoreExtStateLease.put(move st)
+        shc_com_release_unlocked(sink)
+        return .Handled(ret_i32(hr))
+    }
+    let .Some(e) = st.scaling_cache.remove(hwnd) else {
+        ShcoreExtStateLease.put(move st)
+        shc_com_release_unlocked(sink)
+        return .Handled(ret_i32(E_INVALIDARG))
+    }
+    let tok = next_cache_cookie(mut e)
+    e.sinks.push(WinScaleSink { sink_va: sink, cookie: tok })
+    st.scaling_cache.insert(hwnd, move e)
+    ShcoreExtStateLease.put(move st)
+    wr_u32(cookie_va, tok)
+    .Handled(ret_i32(S_OK))
+}
+
+priv fn shc_revoke_win_notifs_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let hwnd = a.arg(0u64)
+    let cookie = a.u32(1u64)
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let .Some(e) = st.scaling_cache.remove(hwnd) else {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(ret_i32(if hwnd == 0u64 { E_INVALIDARG } else { S_OK }))
+    }
+    let kept_w: Vec<WinScaleNotif> = []
+    let found_w = false
+    for w in e.windows.view_of() {
+        if !found_w && w.cookie == cookie { found_w = true } else { kept_w.push(w) }
+    }
+    e.windows = move kept_w
+    let removed_sink: u64 = 0u64
+    let found_s = false
+    if !found_w {
+        let kept_s: Vec<WinScaleSink> = []
+        for s in e.sinks.view_of() {
+            if !found_s && s.cookie == cookie {
+                found_s = true
+                removed_sink = s.sink_va
+            } else {
+                kept_s.push(s)
+            }
+        }
+        e.sinks = move kept_s
+    }
+    st.scaling_cache.insert(hwnd, move e)
+    ShcoreExtStateLease.put(move st)
+    if found_s && removed_sink != 0u64 && readable_com(removed_sink, 3u64) {
+        shc_com_release_unlocked(removed_sink)
+    }
+    .Handled(ret_i32(if found_w || found_s { S_OK } else { E_INVALIDARG }))
+}
