@@ -225,6 +225,17 @@ pub fn dq_core_shutdown(
     }
 }
 
+/// Return the `wake_id` of the current-thread `DispatcherQueue` bound to `tid`, or `0`.
+pub fn thread_dispatcher_wake_id(st: Win32T3Winrt2State, tid: u32) -> u64 {
+    if st.destroyed || tid == 0u32 { return 0u64 }
+    let .Some(qva) = st.thread_queues.get_cloned(tid) else { return 0u64 }
+    let .Some(ie) = lookup_iface(st, qva) else { return 0u64 }
+    let .Some(qobj) = get_obj(st, ie.obj_id) else { return 0u64 }
+    let .Some(c) = st.dq_cores.get_view(qobj.meta) else { return 0u64 }
+    if c.shutting_down || c.dedicated || c.owner_tid != tid { return 0u64 }
+    c.wake_id
+}
+
 /// Current-thread dispatcher IOCP completion helper (mirrors `coremessaging::dispatcher_completion`).
 pub fn dispatcher_completion(
     mut st: Win32T3Winrt2State,

@@ -666,7 +666,7 @@ priv fn t4s_dwm_confirm_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, 
             }
         }
     }
-    let _ = t4s_with_state(ctx) { mut st =>
+    let wake_conns: Vec<u64> = t4s_with_state<Vec<u64>>(ctx) { mut st =>
         let fr = st.frames.remove(fid) ?? T4sFrameRec { fid }
         if is_record || fr.start_time == 0u64 {
             fr.start_time = rec_start
@@ -710,16 +710,35 @@ priv fn t4s_dwm_confirm_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, 
             st.clock_c2 = 0u32
             st.clock_c3 = 1u32
             st.clock_c4 = 0u32
+            []
         } else {
             if fid >= st.next_frame_id { st.next_frame_id = std.u64.saturating_add(fid, 1u64) }
             if fid > st.confirmed_batch_frame { st.confirmed_batch_frame = fid }
             if fid > st.latest_confirmed_fid { st.latest_confirmed_fid = fid }
             if fid > st.latest_presented_fid { st.latest_presented_fid = fid }
             st.channel_pending = Map.new()
+            let done_conns: Vec<u64> = []
+            if !st.conn_sync_waiters.is_empty() {
+                let prev_w = std.mem.take(mut st.conn_sync_waiters)
+                let kept_w: Vec<(u64, u64, u32)> = []
+                for i in 0u64..prev_w.len() {
+                    let (wid, wconn, rem) = prev_w[i]
+                    if rem <= 1u32 {
+                        if !done_conns.contains(wconn) { done_conns.push(wconn) }
+                    } else {
+                        kept_w.push((wid, wconn, rem - 1u32))
+                    }
+                }
+                st.conn_sync_waiters = move kept_w
+            }
+            move done_conns
         }
-    }
+    } ?? []
     if !is_record {
         t4_wake_notify_all(ctx.h, T4S_WAKE_CHANNEL_TAG)
+        for i in 0u64..wake_conns.len() {
+            t4_wake_notify_all(ctx.h, T4S_WAKE_SYNC_TAG | (wake_conns[i] & 0xFFFF_FFFFu64))
+        }
     }
     t4_ok(mut rep, 1u64)
 }
@@ -879,8 +898,23 @@ priv fn t4s_dwm_wait_channel(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, m
     }
 }
 
+priv fn t4s_dwm_remove_sync_waiter(ctx: WaveHostCtx, wid: u64) needs { port_guest_mem.GuestMemSys } {
+    if wid == 0u64 { return }
+    let _ = t4s_with_state(ctx) { mut st =>
+        if !st.conn_sync_waiters.is_empty() {
+            let prev_w = std.mem.take(mut st.conn_sync_waiters)
+            let kept_w: Vec<(u64, u64, u32)> = []
+            for i in 0u64..prev_w.len() {
+                if prev_w[i].0 != wid { kept_w.push(prev_w[i]) }
+            }
+            st.conn_sync_waiters = move kept_w
+        }
+    }
+}
+
 priv fn t4s_dwm_wait_sync(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
     let conn = req.a0
+    let deferred = req.a1 != 0u64
     let ticket = req.a2
     let wkey = T4S_WAKE_SYNC_TAG | (conn & 0xFFFF_FFFFu64)
     if (req.flags & 1u16) != 0u16 {
@@ -893,16 +927,46 @@ priv fn t4s_dwm_wait_sync(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut 
     }
     let tms = t4s_lo32_u(req.a3)
     let has_dl = tms != 0xFFFF_FFFFu32
+    let (already, wid): (bool, u64) = t4s_with_state<(bool, u64)>(ctx) { mut st =>
+        let cur = st.conn_sync_ticket.lookup(conn) ?? 0u64
+        if ticket == 0u64 || ticket <= cur {
+            (true, 0u64)
+        } else if has_dl && tms == 0u32 {
+            (false, 0u64)
+        } else {
+            let id = t4s_next(mut st)
+            st.conn_sync_waiters.push((id, conn, if deferred { 2u32 } else { 1u32 }))
+            (false, id)
+        }
+    } ?? (true, 0u64)
+    if already { return t4_ok(mut rep, 0u64) }
+    if has_dl && tms == 0u32 { return t4_ok(mut rep, 0x0000_0102u64) }
     let dl = if has_dl { std.u64.saturating_add(t4_mono_ns(), tms.to_u64() * 1_000_000u64) } else { 0u64 }
     loop {
         let ep = t4_wake_epoch(ctx.h, wkey)
         let done = t4s_with_state(ctx) { mut st =>
             let cur = st.conn_sync_ticket.lookup(conn) ?? 0u64
-            ticket == 0u64 || ticket <= cur
+            if ticket <= cur {
+                true
+            } else {
+                let pending = for i in 0u64..st.conn_sync_waiters.len() {
+                    if st.conn_sync_waiters[i].0 == wid { break true }
+                } else { false }
+                !pending
+            }
         } ?? true
-        if done { return t4_ok(mut rep, 0u64) }
-        if is_process_exiting(ctx.h) { return t4_ok(mut rep, 0x0000_0102u64) }
-        let .Some(step) = t4_step_timeout(has_dl, dl) else { return t4_ok(mut rep, 0x0000_0102u64) }
+        if done {
+            t4s_dwm_remove_sync_waiter(ctx, wid)
+            return t4_ok(mut rep, 0u64)
+        }
+        if is_process_exiting(ctx.h) {
+            t4s_dwm_remove_sync_waiter(ctx, wid)
+            return t4_ok(mut rep, 0x0000_0102u64)
+        }
+        let .Some(step) = t4_step_timeout(has_dl, dl) else {
+            t4s_dwm_remove_sync_waiter(ctx, wid)
+            return t4_ok(mut rep, 0x0000_0102u64)
+        }
         t4_wake_wait(ctx.h, wkey, ep, step)
     }
 }

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32/palette.rs (Wine 12.0-rc2).
+// Copyright 1993-1994 Alexandre Julliard, 1996 Alex Korobka,
+// 2011 Huw Davies, 2021 Jacek Caban for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_gdi32_a` (slot `0x04`), releasing `SLOT_GDI32_A` across redirected
+/// `pfnSelectPalette` / `pfnRealizePalette` guest hook callbacks so hooks can
+/// re-enter `SelectPalette` / `RealizePalette` without `BUSY`.
+namespace win32_gdi32_a
+
+priv const EXPORT_ID_REALIZE_PALETTE: u32 = 149u32
+priv const EXPORT_ID_SELECT_PALETTE: u32 = 163u32
+
+/// Ownership-transfer lease over `Gdi32AState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Gdi32AStateLease {
+    fn take() -> Option<Gdi32AState>
+    fn put(move st: Gdi32AState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Gdi32AUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn try_palette_hook_unlocked(
+    is_select: bool,
+    hdc: u64,
+    hpal: u64,
+    bg: u16,
+) -> Gdi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32AHost, Gdi32AStateLease } {
+    let .Some(s0) = Gdi32AStateLease.take() else { return .StateUnavailable }
+    if s0.destroyed || s0.data_page == 0u64 {
+        Gdi32AStateLease.put(move s0)
+        return .Fallback
+    }
+    let cell_va = if is_select { s0.data_page } else { s0.data_page + 8u64 }
+    let entry_va = if is_select { s0.select_palette_entry_va } else { s0.realize_palette_entry_va }
+    let mask: u8 = if is_select { 1u8 } else { 2u8 }
+    let ptr = rd_u64(cell_va) ?? 0u64
+    if ptr == entry_va {
+        Gdi32AStateLease.put(move s0)
+        return .Fallback
+    }
+    let tid = current_tid()
+    let active = s0.palette_hook_active.lookup(tid) ?? 0u8
+    if (active & mask) != 0u8 {
+        Gdi32AStateLease.put(move s0)
+        return .Fallback
+    }
+    if !Gdi32AHost.is_valid_callback(ptr) {
+        Gdi32AStateLease.put(move s0)
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(0u64)
+    }
+    s0.palette_hook_active.insert(tid, active | mask)
+    Gdi32AStateLease.put(move s0)
+    let res = Gdi32AHost.call_guest_callback(ptr, hdc, hpal, bg.to_u64(), 0u64)
+    if Gdi32AStateLease.take() is .Some(s1) {
+        let after = (s1.palette_hook_active.lookup(tid) ?? 0u8) & (mask ^ 0xFFu8)
+        if after == 0u8 {
+            let _ = s1.palette_hook_active.remove(tid)
+        } else {
+            s1.palette_hook_active.insert(tid, after)
+        }
+        Gdi32AStateLease.put(move s1)
+    }
+    if res is .Some(v) {
+        .Handled(if is_select { v } else { low_u32(v).to_u64() })
+    } else {
+        set_last_error(ERR_CALL_NOT_IMPLEMENTED)
+        .Handled(0u64)
+    }
+}
+
+/// Dispatch `SelectPalette` / `RealizePalette` without holding `SLOT_GDI32_A`
+/// whenever the corresponding writable `pfn*` data cell is redirected.
+/// All other exports return `.Fallback` for the standard locked dispatcher.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Gdi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32AHost, Gdi32AStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == EXPORT_ID_SELECT_PALETTE {
+        return try_palette_hook_unlocked(true, a.rcx, a.rdx, low_u16(a.r8))
+    }
+    if id == EXPORT_ID_REALIZE_PALETTE {
+        return try_palette_hook_unlocked(false, a.rcx, 0u64, 0u16)
+    }
+    .Fallback
+}

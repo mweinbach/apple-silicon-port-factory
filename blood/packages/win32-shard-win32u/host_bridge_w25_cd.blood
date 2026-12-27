@@ -282,6 +282,66 @@ priv fn wb3d_wait_keyed_mutex(_sid: u32, lid: u32, _timeout_100ns: Option<u64>) 
     rc == port_wave_abi.WAVE_HOST_OK && rep.ntstatus == 0i32
 }
 
+priv const WB3D_SHK_KM_WAIT_EV: u64 = 0x2504_00EEu64
+
+priv fn wb3d_prepare_keyed_mutex_wait(sid: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if sid == 0u32 { return 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let key = sid.to_u64()
+    if wb_shared_lookup_le(WB3D_SHK_KM_WAIT_EV, key) is .Some(p) && p.0 != 0u64 {
+        if wb_dup_handle_self(p.0) is .Ok(dup) && dup != 0u64 {
+            return dup
+        }
+    }
+    let h = wb_fwd(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, [0u64, 1u64, 0u64, 0u64]) ?? 0u64
+    if h == 0u64 { return 0u64 }
+    if !wb_shared_reg_le(WB3D_SHK_KM_WAIT_EV, key, h, 0u64) {
+        let _ = wb_close_handle(h)
+        return 0u64
+    }
+    wb_dup_handle_self(h).ok() ?? 0u64
+}
+
+priv fn wb3d_wait_keyed_mutex_handle(ev_h: u64, timeout_100ns: Option<u64>) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ev_h == 0u64 { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let ms: u64 = match timeout_100ns {
+        .None => 0xFFFF_FFFFu64
+        .Some(ticks) => {
+            let q = (ticks / 10000u64) + (if (ticks % 10000u64) != 0u64 { 1u64 } else { 0u64 })
+            if q >= 0xFFFF_FFFFu64 { 0xFFFF_FFFEu64 } else { q }
+        }
+    }
+    let r = wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, [ev_h, ms])
+    let _ = wb_close_handle(ev_h)
+    wb_u32(r ?? 0xFFFF_FFFFu64) == 0u32
+}
+
+priv fn wb3d_wake_keyed_mutex(sid: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if sid == 0u32 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let key = sid.to_u64()
+    if wb_shared_lookup_le(WB3D_SHK_KM_WAIT_EV, key) is .Some(p) {
+        wb_shared_remove_le(WB3D_SHK_KM_WAIT_EV, key)
+        if p.0 != 0u64 {
+            let _ = wb_fwd(port_wave_abi.WAVE_OP_EVENT_OP, 0u64, [p.0])
+            let _ = wb_close_handle(p.0)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Window, IAM, dialog, and `0x1903:0xAF` state overlay
 // ---------------------------------------------------------------------------
@@ -1017,7 +1077,7 @@ priv fn wb3d_coremsg_attach_slot(hwnd: u64, capacity: u32) -> Result<(u32, u64),
     }
     if rep.r0 != 0u64 {
         let saved = win32_rt_base.tls_get_last_error()
-        let iocp = wb_w2f_coremsg_attach(hwnd)
+        let iocp = wb_w2f_dup_coremsg_iocp(wb_w2f_coremsg_attach(hwnd))
         win32_rt_base.tls_set_last_error(saved)
         .Ok((wb_u32(rep.r1), if iocp != 0u64 { iocp } else { rep.r2 }))
     } else {

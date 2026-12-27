@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/keyed_mutex.rs (Wine 12.0-rc2).
+// Copyright 2016 Henri Verbeet, 2019 Zhiyi Zhang,
+// 2024-2025 Rémi Bernon for CodeWeavers.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked blocking dispatchers for
+/// `win32_win32u_c` (slot `0x52`), releasing `SLOT_WIN32U_C` while
+/// `NtGdiDdDDIAcquireKeyedMutex` / `NtGdiDdDDIAcquireKeyedMutex2` wait on a
+/// contended keyed mutex so another thread can release or abandon it without
+/// deadlocking on the shard slot (`win32u_keyed`).
+namespace win32_win32u_c
+
+priv const EXPORT_ID_ACQUIRE_KEYED_MUTEX: u32 = 24u32
+priv const EXPORT_ID_ACQUIRE_KEYED_MUTEX2: u32 = 25u32
+
+/// Ownership-transfer lease over `Win32uCState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Win32uCStateLease {
+    fn take() -> Option<Win32uCState>
+    fn put(move st: Win32uCState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Win32uCUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn km_acquire_unlocked(
+    pkt_va: u64,
+    extended: bool,
+) -> Win32uCUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uCHost, Win32uCStateLease } {
+    let pkt_len = if extended { 48u64 } else { 32u64 }
+    if !km_packet_ok(pkt_va, pkt_len, true) {
+        return .Handled(ret_status(STATUS_INVALID_PARAMETER))
+    }
+    let .Some(local) = rd_u32(pkt_va) else {
+        return .Handled(ret_status(STATUS_INVALID_PARAMETER))
+    }
+    let .Some(key) = rd_u64(pkt_va + 8u64) else {
+        return .Handled(ret_status(STATUS_INVALID_PARAMETER))
+    }
+    let .Some(to_ptr) = rd_u64(pkt_va + 16u64) else {
+        return .Handled(ret_status(STATUS_INVALID_PARAMETER))
+    }
+    let limit = match km_parse_timeout(to_ptr) {
+        .Ok(v) => v
+        .Err(s) => return .Handled(ret_status(s))
+    }
+    let (buf_ptr, buf_len) = match km_read_buf_desc(pkt_va, 32u64, extended, true) {
+        .Ok(v) => v
+        .Err(s) => return .Handled(ret_status(s))
+    }
+    let fence_va = pkt_va + 24u64
+    let owner = km_owner_token()
+    let start_ft = if limit.is_some() { Win32uCHost.now_filetime() } else { 0u64 }
+    let waited = false
+    let res = loop {
+        let .Some(st) = Win32uCStateLease.take() else { return .StateUnavailable }
+        if st.destroyed {
+            Win32uCStateLease.put(move st)
+            return .Fallback
+        }
+        let .Some(shared) = st.km_local.lookup(local) else {
+            Win32uCStateLease.put(move st)
+            break STATUS_INVALID_PARAMETER
+        }
+        let .Some(entry) = st.km_global.remove(shared) else {
+            Win32uCStateLease.put(move st)
+            break STATUS_INVALID_PARAMETER
+        }
+        if buf_len != 0u64 && buf_len != entry.private_data.len() {
+            st.km_global.insert(shared, move entry)
+            Win32uCStateLease.put(move st)
+            break STATUS_INVALID_PARAMETER
+        }
+        if waited {
+            if !valid_guest(pkt_va, pkt_len, true) || (buf_len != 0u64 && !valid_guest(buf_ptr, buf_len, true)) {
+                st.km_global.insert(shared, move entry)
+                Win32uCStateLease.put(move st)
+                break STATUS_INVALID_PARAMETER
+            }
+        }
+        if entry.abandoned {
+            st.km_global.insert(shared, move entry)
+            Win32uCStateLease.put(move st)
+            break STATUS_ABANDONED
+        }
+        if !entry.has_owner && entry.key == key {
+            if buf_len != 0u64 && !wr_bytes(buf_ptr, entry.private_data.view_of()) {
+                st.km_global.insert(shared, move entry)
+                Win32uCStateLease.put(move st)
+                break STATUS_INVALID_PARAMETER
+            }
+            if !wr_u64(fence_va, entry.fence) {
+                st.km_global.insert(shared, move entry)
+                Win32uCStateLease.put(move st)
+                break STATUS_INVALID_PARAMETER
+            }
+            entry.has_owner = true
+            entry.owner_thread = owner
+            entry.owner_local = local
+            st.km_global.insert(shared, move entry)
+            Win32uCStateLease.put(move st)
+            break STATUS_SUCCESS
+        }
+        st.km_global.insert(shared, move entry)
+        let rem: Option<u64> = match limit {
+            .None => .None
+            .Some(total) => {
+                if total == 0u64 {
+                    Win32uCStateLease.put(move st)
+                    break STATUS_TIMEOUT
+                }
+                let elapsed = if start_ft != 0u64 {
+                    sat_sub_u64(Win32uCHost.now_filetime(), start_ft)
+                } else {
+                    0u64
+                }
+                if elapsed >= total {
+                    Win32uCStateLease.put(move st)
+                    break STATUS_TIMEOUT
+                }
+                .Some(total - elapsed)
+            }
+        }
+        // Register and duplicate the wait event while still holding `SLOT_WIN32U_C`
+        // so a concurrent release/abandon cannot signal and close it before we arm.
+        let ev_h = Win32uCHost.prepare_keyed_mutex_wait(shared)
+        Win32uCStateLease.put(move st)
+        if ev_h == 0u64 {
+            break STATUS_TIMEOUT
+        }
+        waited = true
+        if !Win32uCHost.wait_keyed_mutex_handle(ev_h, rem) {
+            break STATUS_TIMEOUT
+        }
+    }
+    if res == STATUS_ABANDONED || res == STATUS_TIMEOUT {
+        let _ = wr_u64(fence_va, 0u64)
+    }
+    .Handled(ret_status(res))
+}
+
+/// Dispatch `NtGdiDdDDIAcquireKeyedMutex{,2}` without holding `SLOT_WIN32U_C`
+/// across contended waits. All other exports return `.Fallback`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Win32uCUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uCHost, Win32uCStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == EXPORT_ID_ACQUIRE_KEYED_MUTEX {
+        return km_acquire_unlocked(a.rcx, false)
+    }
+    if id == EXPORT_ID_ACQUIRE_KEYED_MUTEX2 {
+        return km_acquire_unlocked(a.rcx, true)
+    }
+    .Fallback
+}

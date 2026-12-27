@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/{dconn,composition,focus301}.rs
+// and Wine 12.0-rc2 dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked blocking/re-entrant dispatchers
+/// for `win32_win32u_f` (slot `0x55`), releasing `SLOT_WIN32U_F` across
+/// `NtDCompositionSyncWait`, `NtDCompositionWaitForChannel`,
+/// `NtUserNotifyOverlayWindow`, and `NtUserWaitForRedirectionStartComplete`
+/// (`zero_focus301`, `zero_redirect660`, `zero_sync538`).
+namespace win32_win32u_f
+
+priv const EXPORT_ID_DCOMP_SYNC_WAIT: u32 = 35u32
+priv const EXPORT_ID_DCOMP_WAIT_FOR_CHANNEL: u32 = 37u32
+priv const EXPORT_ID_NOTIFY_OVERLAY_WINDOW: u32 = 105u32
+priv const EXPORT_ID_WAIT_REDIR_START: u32 = 143u32
+
+/// Ownership-transfer lease over `Win32uFState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Win32uFStateLease {
+    fn take() -> Option<Win32uFState>
+    fn put(move st: Win32uFState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Win32uFUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn sync_wait_u(
+    deferred_raw: i32,
+) -> Win32uFUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uFHost, Win32uFStateLease } {
+    let saved_le = get_last_error()
+    let .Some(state) = Win32uFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Win32uFStateLease.put(move state)
+        return .Fallback
+    }
+    let cid = state.active_conn_id
+    if cid == 0u64 {
+        Win32uFStateLease.put(move state)
+        return .Handled(ret_i32(ST_ACCESS_DENIED))
+    }
+    let .Some(c) = state.conns.lookup(cid) else {
+        Win32uFStateLease.put(move state)
+        return .Handled(ret_i32(ST_ACCESS_DENIED))
+    }
+    if c.retired {
+        Win32uFStateLease.put(move state)
+        return .Handled(ret_i32(ST_ACCESS_DENIED))
+    }
+    if c.waiters >= 256u64 || c.submitted == std.u64.MAX {
+        Win32uFStateLease.put(move state)
+        return .Handled(ret_i32(ST_NO_MEMORY))
+    }
+    let ticket = c.submitted + 1u64
+    let updated = c
+    updated.submitted = ticket
+    updated.waiters = c.waiters + 1u64
+    state.conns.insert(cid, updated)
+    signal_conn_by_id(state, cid)
+    Win32uFStateLease.put(move state)
+    let deferred = deferred_raw != WIN_FALSE
+    let st_code = Win32uFHost.wait_connection_sync(cid, deferred, ticket, 2000u32)
+    if Win32uFStateLease.take() is .Some(after_st) {
+        if after_st.conns.lookup(cid) is .Some(after) {
+            let dec = after
+            dec.waiters = sat_sub_u64(after.waiters, 1u64)
+            after_st.conns.insert(cid, dec)
+        }
+        Win32uFStateLease.put(move after_st)
+    }
+    set_last_error(saved_le)
+    .Handled(ret_i32(st_code))
+}
+
+priv fn wait_for_channel_u(
+    channel: u32,
+    all: i32,
+) -> Win32uFUnlockedResult needs { Win32uFHost, Win32uFStateLease } {
+    let .Some(state) = Win32uFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Win32uFStateLease.put(move state)
+        return .Fallback
+    }
+    if is_dwm_channel(state, channel) {
+        Win32uFStateLease.put(move state)
+        return .Handled(ret_i32(ST_INVALID_PARAMETER))
+    }
+    let .Some(ch) = state.channels.get_view(channel) else {
+        Win32uFStateLease.put(move state)
+        return .Handled(ret_i32(ST_ACCESS_DENIED))
+    }
+    if ch.completions_pending == 0u64 {
+        Win32uFStateLease.put(move state)
+        return .Handled(ret_i32(ST_SUCCESS))
+    }
+    Win32uFStateLease.put(move state)
+    .Handled(ret_i32(Win32uFHost.wait_channel_completions(channel, all != WIN_FALSE)))
+}
+
+priv fn notify_overlay_window_u(
+    hwnd: u64,
+    enable_raw: i32,
+) -> Win32uFUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uFHost, Win32uFStateLease } {
+    if hwnd == 0u64 || hwnd == DESKTOP_HWND || !Win32uFHost.job_allows_session_handle(hwnd) {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_WINDOW_HANDLE)))
+    }
+    let .Some(w) = Win32uFHost.window_snap(hwnd) else {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_WINDOW_HANDLE)))
+    }
+    if w.destroying {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_WINDOW_HANDLE)))
+    }
+    let .Some(state) = Win32uFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Win32uFStateLease.put(move state)
+        return .Fallback
+    }
+    let enable = enable_raw != WIN_FALSE
+    let should_broadcast = false
+    if enable {
+        if !state.overlay_windows.contains(hwnd) {
+            if state.overlay_windows.len() >= MAX_OVERLAY_WINDOWS {
+                Win32uFStateLease.put(move state)
+                return .Handled(ret_i32(fail_bool(ERR_NOT_ENOUGH_MEMORY)))
+            }
+            should_broadcast = state.overlay_windows.len() == 0u64
+            let _ = state.overlay_windows.insert(hwnd)
+        }
+    } else if state.overlay_windows.remove(hwnd) {
+        should_broadcast = state.overlay_windows.len() == 0u64
+    }
+    let tid = 0u32
+    let do_notify = false
+    if should_broadcast {
+        tid = Win32uFHost.current_tid()
+        let cur = state.overlay_broadcast_depth.lookup(tid) ?? 0u32
+        if cur < MAX_BROADCAST_DEPTH {
+            state.overlay_broadcast_depth.insert(tid, cur + 1u32)
+            do_notify = true
+        }
+    }
+    Win32uFStateLease.put(move state)
+    if do_notify {
+        let saved = get_last_error()
+        Win32uFHost.notify_setting_change(SPI_SETDROPSHADOW)
+        set_last_error(saved)
+        if Win32uFStateLease.take() is .Some(after_st) {
+            let after = after_st.overlay_broadcast_depth.lookup(tid) ?? 0u32
+            if after <= 1u32 {
+                let _ = after_st.overlay_broadcast_depth.remove(tid)
+            } else {
+                after_st.overlay_broadcast_depth.insert(tid, after - 1u32)
+            }
+            Win32uFStateLease.put(move after_st)
+        }
+    }
+    .Handled(ret_i32(WIN_TRUE))
+}
+
+priv fn wait_redir_start_u() -> Win32uFUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uFHost, Win32uFStateLease } {
+    let saved_le = get_last_error()
+    let ev_id = 0u64
+    loop {
+        let .Some(state) = Win32uFStateLease.take() else {
+            set_last_error(saved_le)
+            return .StateUnavailable
+        }
+        if state.destroyed {
+            Win32uFStateLease.put(move state)
+            set_last_error(saved_le)
+            return .Fallback
+        }
+        if ev_id == 0u64 {
+            ev_id = state.redirection_event_id
+        }
+        prune_dead_conn_handles(mut state)
+        if state.redirection_event_id == 0u64
+            || state.redirection_event_id != ev_id
+            || state.redirection_event_signaled
+            || !conn_is_connected(state)
+        {
+            Win32uFStateLease.put(move state)
+            set_last_error(saved_le)
+            return .Handled(ret_i32(WIN_TRUE))
+        }
+        Win32uFStateLease.put(move state)
+        if Win32uFHost.wait_event_blocking(ev_id) {
+            set_last_error(saved_le)
+            return .Handled(ret_i32(WIN_TRUE))
+        }
+    }
+}
+
+/// Dispatch blocking and broadcast-notifying `win32u-f` exports without holding
+/// `SLOT_WIN32U_F`. All other exports return `.Fallback`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Win32uFUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uFHost, Win32uFStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == EXPORT_ID_DCOMP_SYNC_WAIT {
+        return sync_wait_u(a.i32(0u64))
+    }
+    if id == EXPORT_ID_DCOMP_WAIT_FOR_CHANNEL {
+        return wait_for_channel_u(a.u32(0u64), a.i32(1u64))
+    }
+    if id == EXPORT_ID_NOTIFY_OVERLAY_WINDOW {
+        return notify_overlay_window_u(a.rcx, a.i32(1u64))
+    }
+    if id == EXPORT_ID_WAIT_REDIR_START {
+        return wait_redir_start_u()
+    }
+    .Fallback
+}

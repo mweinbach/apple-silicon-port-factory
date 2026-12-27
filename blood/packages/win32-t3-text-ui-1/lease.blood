@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/comdlg32.rs (Wine 11.23/12.0-rc2).
+// Copyright 1998, 1999 Bertho A. Stultiens, 2005 Steven Edwards for
+// CodeWeavers, and the Wine project authors.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_t3_text_ui_1` (slot `0xAE`), releasing `SLOT_T3_TEXT_UI_1` across
+/// `comdlg32` `WantArrows`, `dwLBSubclass`, and `dwOKSubclass` window-procedure
+/// callbacks (`zero_comdlg32_retail`).
+namespace win32_t3_text_ui_1
+
+priv const EXPORT_ID_WANT_ARROWS: u32 = 81u32
+priv const EXPORT_ID_DW_LB_SUBCLASS: u32 = 82u32
+priv const EXPORT_ID_DW_OK_SUBCLASS: u32 = 83u32
+
+/// Ownership-transfer lease over `Win32T3TextUi1State` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Win32T3TextUi1StateLease {
+    fn take() -> Option<Win32T3TextUi1State>
+    fn put(move st: Win32T3TextUi1State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum TextUi1UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn comdlg_dw_lb_subclass_u(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if msg == WM_KILLFOCUS {
+        let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
+        let h_ok = if parent == 0u64 {
+            0u64
+        } else {
+            Win32T3TextUi1Host.user32_get_dlg_item(parent, IDOK_CTRL)
+        }
+        let to_ok = h_ok != 0u64 && h_ok == wp
+        let .Some(st) = Win32T3TextUi1StateLease.take() else { return .StateUnavailable }
+        if st.destroyed {
+            Win32T3TextUi1StateLease.put(move st)
+            return .Fallback
+        }
+        st.comdlg_kill_focus_ok = to_ok
+        Win32T3TextUi1StateLease.put(move st)
+        if !to_ok && parent != 0u64 {
+            let prop = Win32T3TextUi1Host.user32_get_prop_atom(parent, COMMDLG_PROP_ATOM)
+            if read_u32_checked(prop, OFN_DIR_CURSEL_OFFSET) is .Some(val) {
+                let sel = wrap_sub32(val, 1u32).to_u64()
+                let _ = Win32T3TextUi1Host.user32_send_message_w(hwnd, LB_SETCURSEL, sel, 0i64)
+            }
+        }
+    }
+    let proc_va = class_wndproc("ListBox", WNDPROC_HANDLE_DEFAULT_CTRL)
+    .Handled(i64_to_rax(Win32T3TextUi1Host.user32_call_window_proc_w(proc_va, hwnd, msg, wp, lp)))
+}
+
+priv fn comdlg_dw_ok_subclass_u(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let was_ok = false
+    if msg == WM_KILLFOCUS {
+        let .Some(st) = Win32T3TextUi1StateLease.take() else { return .StateUnavailable }
+        if st.destroyed {
+            Win32T3TextUi1StateLease.put(move st)
+            return .Fallback
+        }
+        if st.comdlg_kill_focus_ok {
+            st.comdlg_kill_focus_ok = false
+            was_ok = true
+        }
+        Win32T3TextUi1StateLease.put(move st)
+    }
+    if was_ok {
+        let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
+        if parent != 0u64 {
+            let prop = Win32T3TextUi1Host.user32_get_prop_atom(parent, COMMDLG_PROP_ATOM)
+            if read_u32_checked(prop, OFN_DIR_CURSEL_OFFSET) is .Some(val) {
+                let sel = wrap_sub32(val, 1u32).to_u64()
+                let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(
+                    parent,
+                    LST2_ID,
+                    LB_SETCURSEL,
+                    sel,
+                    0i64,
+                )
+            }
+        }
+    }
+    let proc_va = class_wndproc("Button", WNDPROC_HANDLE_BUTTON)
+    .Handled(i64_to_rax(Win32T3TextUi1Host.user32_call_window_proc_w(proc_va, hwnd, msg, wp, lp)))
+}
+
+/// Dispatch `WantArrows`, `dwLBSubclass`, and `dwOKSubclass` without holding
+/// `SLOT_T3_TEXT_UI_1` across guest window-procedure callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == EXPORT_ID_WANT_ARROWS {
+        return .Handled(i64_to_rax(comdlg_want_arrows(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))))
+    }
+    if id == EXPORT_ID_DW_LB_SUBCLASS {
+        return comdlg_dw_lb_subclass_u(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
+    }
+    if id == EXPORT_ID_DW_OK_SUBCLASS {
+        return comdlg_dw_ok_subclass_u(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
+    }
+    .Fallback
+}

@@ -853,14 +853,19 @@ priv fn sib_c_km_retain(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, tok: u
 
 priv fn sib_c_km_drop(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, id: u64, abandon: bool) needs {
     port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
 } {
     sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
                 if !value.is_empty() {
                     let s32 = wb_u32(id)
-                    if abandon { win32_win32u_c.km_nt_share_abandon(mut value[0], s32) }
-                    else { win32_win32u_c.km_nt_share_drop(mut value[0], s32) }
+                    if abandon {
+                        win32_win32u_c.km_nt_share_abandon(mut value[0], s32)
+                        wb3d_wake_keyed_mutex(s32)
+                    } else {
+                        win32_win32u_c.km_nt_share_drop(mut value[0], s32)
+                    }
                 }
                 tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
             }

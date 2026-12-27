@@ -1,0 +1,372 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/dcomp.rs (Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_t3_gfx_1` (slot `0x8E`), releasing `SLOT_T3_GFX_1` across external
+/// COM `QueryInterface` / `Release` callbacks in shared-target `SetRoot` and
+/// `dcomp.dll` `#1039` / `#1041` (`zero_visual53`).
+namespace win32_t3_gfx_1
+
+priv const EXPORT_ID_DCOMP_ORD_1039: u32 = 65u32
+priv const EXPORT_ID_DCOMP_ORD_1041: u32 = 67u32
+
+/// Ownership-transfer lease over `Gfx1State` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Gfx1StateLease {
+    fn take() -> Option<Gfx1State>
+    fn put(move st: Gfx1State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Gfx1UnlockedResult {
+    Handled(DispatchResult)
+    StateUnavailable
+    Fallback
+}
+
+priv fn gfx1_ext_com_qi_u(
+    obj: u64,
+    iid: port_bytes.Guid,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+    let qi = ext_com_slot(obj, 0u64)?
+    let _ = ext_com_slot(obj, 2u64)?
+    let sc = 0u64
+    if Gfx1StateLease.take() is .Some(st) {
+        sc = heap_alloc(mut st, 24u64) ?? 0u64
+        Gfx1StateLease.put(move st)
+    }
+    if sc == 0u64 { return .None }
+    let _ = guest_wr_guid(sc, iid)
+    let _ = guest_wr_u64(sc + 16u64, 0u64)
+    let raw_opt = Gfx1Host.call_guest8(qi, obj, sc, sc + 16u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let out = guest_rd_u64(sc + 16u64) ?? 0u64
+    if Gfx1StateLease.take() is .Some(st) {
+        heap_free(mut st, sc)
+        Gfx1StateLease.put(move st)
+    }
+    let raw = raw_opt?
+    if low_i32(raw) >= 0i32 && out > 0xFFFFu64 { .Some(out) } else { .None }
+}
+
+priv fn gfx1_release_any_u(obj: u64) needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+    if obj <= 0xFFFFu64 { return }
+    let is_ext = false
+    if Gfx1StateLease.take() is .Some(st) {
+        if com_lookup_face(st, obj).is_some() {
+            dcomp_any_release(mut st, obj)
+        } else {
+            is_ext = true
+        }
+        Gfx1StateLease.put(move st)
+    }
+    if is_ext {
+        ext_com_release(obj)
+    }
+}
+
+priv fn dcomp_resolve_dev_from_arg_u(
+    ptr: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+    if ptr <= 0xFFFFu64 { return .None }
+    let .Some(st0) = Gfx1StateLease.take() else { return .None }
+    let direct: Option<u32> = if com_lookup_face(st0, ptr) is .Some(fe) {
+        if fe.kind == CK_DCOMP_DEV1 || fe.kind == CK_DCOMP_DEV2 || fe.kind == CK_DCOMP_DEV3 {
+            .Some(fe.obj_id)
+        } else if fe.kind == CK_DCOMP_VISUAL {
+            if st0.dcomp_shared_visual_owners.get_cloned(fe.obj_id) is .Some(od) {
+                if st0.dcomp_devices.contains(od) { .Some(od) } else { .None }
+            } else { .None }
+        } else { .None }
+    } else { .None }
+    Gfx1StateLease.put(move st0)
+    if direct.is_some() { return direct }
+
+    let iids: [port_bytes.Guid; 4] = [
+        IID_IDCOMPOSITION_DESKTOP_DEVICE,
+        IID_IDCOMPOSITION_DEVICE,
+        IID_IDCOMPOSITION_DEVICE2,
+        IID_IDCOMPOSITION_DEVICE3,
+    ]
+    for i in 0u64..4u64 {
+        if gfx1_ext_com_qi_u(ptr, iids[i]) is .Some(cand) {
+            let found: Option<u32> = .None
+            if Gfx1StateLease.take() is .Some(st1) {
+                found = match com_lookup_face(st1, cand) {
+                    .Some(cfe) => if cfe.kind == CK_DCOMP_DEV1 || cfe.kind == CK_DCOMP_DEV2 || cfe.kind == CK_DCOMP_DEV3 {
+                        .Some(cfe.obj_id)
+                    } else { .None }
+                    .None => .None
+                }
+                Gfx1StateLease.put(move st1)
+            }
+            gfx1_release_any_u(cand)
+            if found.is_some() { return found }
+        }
+    }
+    .None
+}
+
+priv fn dcomp_ord_1041_finish(
+    mut st: Gfx1State,
+    dev_id: u32,
+    out_vis: u64,
+    out_h: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Gfx1Host } {
+    if !st.dcomp_devices.contains(dev_id) {
+        return win32_abi_core.E_INVALIDARG
+    }
+    let .Some((vis_id, vis_va)) = dcomp_new_visual(mut st, dev_id, false, 0u64) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.dcomp_shared_visual_owners.insert(vis_id, dev_id)
+    if st.dcomp_devices.remove(dev_id) is .Some(d) {
+        d.has_shared = true
+        st.dcomp_devices.insert(dev_id, move d)
+    }
+    let sv_id = next_u64_id(mut st)
+    let .Some(h) = Gfx1Host.handle_alloc_dcomp(DCOMP_HANDLE_KIND_SHARED_VISUAL, sv_id) else {
+        let _ = dcomp_visual_release(mut st, vis_id)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    if h == 0u64 || h == win32_abi_core.INVALID_HANDLE_VALUE {
+        let _ = dcomp_visual_release(mut st, vis_id)
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    st.dcomp_shared_visuals.insert(sv_id, SharedVisualRec { host_visual_id: vis_id, owner_dev: dev_id })
+    if !guest_wr_u64(out_vis, vis_va) || !guest_wr_u64(out_h, h) {
+        let _ = guest_wr_u64(out_vis, 0u64)
+        let _ = guest_wr_u64(out_h, win32_abi_core.INVALID_HANDLE_VALUE)
+        let _ = st.dcomp_shared_visuals.remove(sv_id)
+        Gfx1Host.handle_close(h)
+        let _ = dcomp_visual_release(mut st, vis_id)
+        return win32_abi_core.E_INVALIDARG
+    }
+    win32_abi_core.S_OK
+}
+
+priv fn dcomp_ord_1041_u(
+    dev_or_vis: u64,
+    out_vis: u64,
+    out_h: u64,
+) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+    if !guest_writable(out_vis, 8u64) || !guest_writable(out_h, 8u64) {
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    if !guest_wr_u64(out_vis, 0u64) || !guest_wr_u64(out_h, win32_abi_core.INVALID_HANDLE_VALUE) {
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let .Some(dev_id) = dcomp_resolve_dev_from_arg_u(dev_or_vis) else {
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let .Some(st) = Gfx1StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Gfx1StateLease.put(move st)
+        return .Fallback
+    }
+    let hr = dcomp_ord_1041_finish(mut st, dev_id, out_vis, out_h)
+    Gfx1StateLease.put(move st)
+    .Handled(ret_hr(hr))
+}
+
+priv fn dcomp_ord_1039_u(
+    dev_or_vis: u64,
+    out_vis: u64,
+    out_target: u64,
+) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+    if !guest_writable(out_vis, 8u64) || !guest_writable(out_target, 8u64) {
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    if !guest_wr_u64(out_vis, 0u64) || !guest_wr_u64(out_target, 0u64) {
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let .Some(dev_id) = dcomp_resolve_dev_from_arg_u(dev_or_vis) else {
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let .Some(st) = Gfx1StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Gfx1StateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(sc) = heap_alloc(mut st, 24u64) else {
+        Gfx1StateLease.put(move st)
+        return .Handled(ret_hr(win32_abi_core.E_OUTOFMEMORY))
+    }
+    let hr = dcomp_ord_1041_finish(mut st, dev_id, sc, sc + 8u64)
+    if hr < 0i32 {
+        heap_free(mut st, sc)
+        Gfx1StateLease.put(move st)
+        return .Handled(ret_hr(hr))
+    }
+    let vis_va = guest_rd_u64(sc) ?? 0u64
+    let h = guest_rd_u64(sc + 8u64) ?? 0u64
+    let hr2 = dcomp_ord_1038(mut st, h, sc + 16u64)
+    if h != 0u64 && h != win32_abi_core.INVALID_HANDLE_VALUE { Gfx1Host.handle_close(h) }
+    let tgt_va = guest_rd_u64(sc + 16u64) ?? 0u64
+    heap_free(mut st, sc)
+    if hr2 < 0i32 {
+        dcomp_any_release(mut st, vis_va)
+        Gfx1StateLease.put(move st)
+        return .Handled(ret_hr(hr2))
+    }
+    if !guest_wr_u64(out_vis, vis_va) || !guest_wr_u64(out_target, tgt_va) {
+        let _ = guest_wr_u64(out_vis, 0u64)
+        let _ = guest_wr_u64(out_target, 0u64)
+        dcomp_any_release(mut st, tgt_va)
+        dcomp_any_release(mut st, vis_va)
+        Gfx1StateLease.put(move st)
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    Gfx1StateLease.put(move st)
+    .Handled(ret_hr(win32_abi_core.S_OK))
+}
+
+priv fn shared_target_set_root_u(
+    this_va: u64,
+    vis_va: u64,
+) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+    if vis_va == 0u64 {
+        return .Fallback
+    }
+    let .Some(st0) = Gfx1StateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        Gfx1StateLease.put(move st0)
+        return .Fallback
+    }
+    let .Some(fe0) = com_lookup_kind(st0, this_va, CK_DCOMP_SHARED_TARGET) else {
+        Gfx1StateLease.put(move st0)
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let id = fe0.obj_id
+    let dup_h0 = match st0.dcomp_shared_targets.get_view(id) {
+        .Some(t) => t.dup_handle
+        .None => {
+            Gfx1StateLease.put(move st0)
+            return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+        }
+    }
+    let .Some(sv_id0) = Gfx1Host.handle_resolve_dcomp(dup_h0, DCOMP_HANDLE_KIND_SHARED_VISUAL) else {
+        Gfx1StateLease.put(move st0)
+        return .Handled(ret_hr(win32_abi_core.E_HANDLE))
+    }
+    if !st0.dcomp_shared_visuals.contains(sv_id0) {
+        Gfx1StateLease.put(move st0)
+        return .Handled(ret_hr(win32_abi_core.E_HANDLE))
+    }
+    if com_lookup_kind(st0, vis_va, CK_DCOMP_VISUAL).is_some() {
+        let a = Win64Args.from_host_call(this_va, vis_va, 0u64, 0u64, 0u64)
+        let r = dcomp_dispatch_shared_target(mut st0, 3u64, a)
+        Gfx1StateLease.put(move st0)
+        return .Handled(r)
+    }
+    Gfx1StateLease.put(move st0)
+
+    let .Some(unw) = gfx1_ext_com_qi_u(vis_va, IID_IDCOMPOSITION_VISUAL) else {
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let .Some(st1) = Gfx1StateLease.take() else {
+        ext_com_release(unw)
+        return .StateUnavailable
+    }
+    if st1.destroyed {
+        Gfx1StateLease.put(move st1)
+        gfx1_release_any_u(unw)
+        return .Fallback
+    }
+    if com_lookup_kind(st1, unw, CK_DCOMP_VISUAL).is_none() {
+        Gfx1StateLease.put(move st1)
+        gfx1_release_any_u(unw)
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let .Some(fe1) = com_lookup_kind(st1, this_va, CK_DCOMP_SHARED_TARGET) else {
+        dcomp_any_release(mut st1, unw)
+        Gfx1StateLease.put(move st1)
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let (dup_h, cur_root) = match st1.dcomp_shared_targets.get_view(fe1.obj_id) {
+        .Some(t) => (t.dup_handle, t.root_va)
+        .None => {
+            dcomp_any_release(mut st1, unw)
+            Gfx1StateLease.put(move st1)
+            return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+        }
+    }
+    let .Some(sv_id) = Gfx1Host.handle_resolve_dcomp(dup_h, DCOMP_HANDLE_KIND_SHARED_VISUAL) else {
+        dcomp_any_release(mut st1, unw)
+        Gfx1StateLease.put(move st1)
+        return .Handled(ret_hr(win32_abi_core.E_HANDLE))
+    }
+    let .Some(sv) = st1.dcomp_shared_visuals.get_view(sv_id) else {
+        dcomp_any_release(mut st1, unw)
+        Gfx1StateLease.put(move st1)
+        return .Handled(ret_hr(win32_abi_core.E_HANDLE))
+    }
+    let host_vid = sv.host_visual_id
+    let host_dev = sv.owner_dev
+    let .Some(nr_fe) = com_lookup_kind(st1, unw, CK_DCOMP_VISUAL) else {
+        dcomp_any_release(mut st1, unw)
+        Gfx1StateLease.put(move st1)
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    if cur_root == unw {
+        dcomp_any_release(mut st1, unw)
+        Gfx1StateLease.put(move st1)
+        return .Handled(ret_hr(win32_abi_core.S_OK))
+    }
+    let host_live = st1.dcomp_devices.contains(host_dev) && st1.dcomp_visuals.contains(host_vid)
+    if host_live && dcomp_visual_subtree_contains(st1, nr_fe.obj_id, host_vid) {
+        dcomp_any_release(mut st1, unw)
+        Gfx1StateLease.put(move st1)
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let .Some(t) = st1.dcomp_shared_targets.remove(fe1.obj_id) else {
+        dcomp_any_release(mut st1, unw)
+        Gfx1StateLease.put(move st1)
+        return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
+    }
+    let old_root = t.root_va
+    let was_att = t.attached_to_host
+    let attached = false
+    if host_live {
+        if st1.dcomp_visuals.remove(host_vid) is .Some(hv) {
+            if vec_find_u64(hv.children.view_of(), unw).is_none() {
+                if dcomp_any_retain(mut st1, unw) {
+                    hv.children.push(unw)
+                    attached = true
+                }
+            }
+            st1.dcomp_visuals.insert(host_vid, move hv)
+        }
+    }
+    t.root_va = unw
+    t.attached_to_host = attached
+    st1.dcomp_shared_targets.insert(fe1.obj_id, move t)
+    if was_att { dcomp_shared_target_detach(mut st1, dup_h, old_root) }
+    if old_root != 0u64 { dcomp_any_release(mut st1, old_root) }
+    Gfx1StateLease.put(move st1)
+    .Handled(ret_hr(win32_abi_core.S_OK))
+}
+
+/// Dispatch shared-target `SetRoot` and `dcomp` `#1039`/`#1041` without holding
+/// `SLOT_T3_GFX_1` across guest COM `QueryInterface` / `Release` callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Gfx1UnlockedResult needs { port_guest_mem.GuestMemSys, Gfx1Host, Gfx1StateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == EXPORT_ID_DCOMP_ORD_1039 {
+            return dcomp_ord_1039_u(a.rcx, a.rdx, a.r8)
+        }
+        if id == EXPORT_ID_DCOMP_ORD_1041 {
+            return dcomp_ord_1041_u(a.rcx, a.rdx, a.r8)
+        }
+        return .Fallback
+    }
+    if vtable_target_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some((kind, slot)) {
+        if kind == CK_DCOMP_SHARED_TARGET && slot == 3u64 {
+            return shared_target_set_root_u(a.rcx, a.rdx)
+        }
+    }
+    .Fallback
+}

@@ -544,6 +544,9 @@ priv fn wb_w2f_coremsg_iocp(create: bool) -> u64 needs {
     let h = wb_call("kernel32.dll", "CreateIoCompletionPort", [std.u64.MAX, 0u64, 0u64, 0u64]) ?? 0u64
     if h != 0u64 {
         let _ = wb_shared_reg_le(WB_SHK_W2F_COREMSG_IOCP, tid, h, 0u64)
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = wb3e_comp_bool(0xB1u64, 0u16, [0u64])
+        win32_rt_base.tls_set_last_error(saved)
     }
     h
 }
@@ -557,6 +560,24 @@ priv fn wb_w2f_coremsg_attach(hwnd: u64) -> u64 needs {
     if iocp == 0u64 { return 0u64 }
     let _ = wb_shared_reg_le(WB_SHK_W2F_COREMSG_WIN, hwnd, iocp, 0u64)
     iocp
+}
+
+priv fn wb_w2f_dup_coremsg_iocp(h: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let out_va = wb_alloc(8u64)
+    if out_va == 0u64 { return 0u64 }
+    let ok = (wb_fwd(
+        port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64,
+        [WB_CUR_PROC, h, WB_CUR_PROC, out_va, 0u64, 0u64, 2u64],
+    ) ?? 0u64) != 0u64
+    let dst = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    wb_free(out_va, 8u64)
+    if ok { dst } else { 0u64 }
 }
 
 priv fn wb_w2f_coremsg_registered(hwnd: u64) -> bool needs {

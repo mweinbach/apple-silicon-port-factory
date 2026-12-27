@@ -478,6 +478,7 @@ priv fn wb_nt_tag_kind(tag: u64) -> win32_win32u_b.NtObjKind {
 }
 
 priv const WB_SHK_NT_NAMED: u64 = 0x5732_200Bu64
+priv const WB_SHK_W25_NT_NAMED_REV: u64 = 0x2504_00EFu64
 priv const WB_SHK_NT_HANDLES: u64 = 0x5732_200Cu64
 priv const WB_NT_TAG_SWAPCHAIN: u64 = 6u64
 priv const WB_ST_OBJECT_NAME_COLLISION: i32 = -1073741771i32
@@ -671,7 +672,14 @@ priv fn wb_nt_named_register(name: str, tag: u64, obj_id: u64) -> bool needs {
             if wb_ascii_eq_ci(stored, norm) {
                 if wb_nt_has_live_handle(etag, eobj) { return false }
                 let nb = std.bytes.of_str(norm)
-                return wb_shared_reg_extra_le(WB_SHK_NT_NAMED, slot, obj_id, tag, nb.view_of())
+                let ok = wb_shared_reg_extra_le(WB_SHK_NT_NAMED, slot, obj_id, tag, nb.view_of())
+                if ok {
+                    if etag != tag || eobj != obj_id {
+                        wb_shared_remove_le(WB_SHK_W25_NT_NAMED_REV, wb_nt_obj_key(etag, eobj))
+                    }
+                    let _ = wb_shared_reg_extra_le(WB_SHK_W25_NT_NAMED_REV, wb_nt_obj_key(tag, obj_id), obj_id, tag, nb.view_of())
+                }
+                return ok
             }
         } else if free_slot.is_none() {
             free_slot = .Some(slot)
@@ -679,7 +687,11 @@ priv fn wb_nt_named_register(name: str, tag: u64, obj_id: u64) -> bool needs {
     }
     let .Some(target) = free_slot else { return false }
     let nb = std.bytes.of_str(norm)
-    wb_shared_reg_extra_le(WB_SHK_NT_NAMED, target, obj_id, tag, nb.view_of())
+    let ok = wb_shared_reg_extra_le(WB_SHK_NT_NAMED, target, obj_id, tag, nb.view_of())
+    if ok {
+        let _ = wb_shared_reg_extra_le(WB_SHK_W25_NT_NAMED_REV, wb_nt_obj_key(tag, obj_id), obj_id, tag, nb.view_of())
+    }
+    ok
 }
 
 priv fn wb_nt_named_unregister(name: str, tag: u64, obj_id: u64) needs {
@@ -697,6 +709,7 @@ priv fn wb_nt_named_unregister(name: str, tag: u64, obj_id: u64) needs {
         let stored = wb_utf8_slice_or(raw.view_of(), 0u64, raw.len(), "")
         if wb_ascii_eq_ci(stored, norm) && eobj == obj_id && (tag == 0u64 || etag == tag) {
             wb_shared_remove_le(WB_SHK_NT_NAMED, slot)
+            wb_shared_remove_le(WB_SHK_W25_NT_NAMED_REV, wb_nt_obj_key(etag, eobj))
             return
         }
     }

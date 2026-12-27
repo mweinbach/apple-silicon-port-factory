@@ -186,14 +186,20 @@ priv fn km_destroy(
     let .Some(shared) = state.km_local.remove(local) else { return STATUS_INVALID_PARAMETER }
     let .Some(entry) = state.km_global.remove(shared) else { return STATUS_INVALID_PARAMETER }
     entry.opens -= 1u32
+    let abandoned_now = false
     if entry.has_owner && entry.owner_local == local {
         entry.abandoned = true
         entry.has_owner = false
         entry.owner_thread = 0u64
         entry.owner_local = 0u32
+        abandoned_now = true
     }
+    let should_wake = abandoned_now || entry.opens == 0u32
     if entry.opens > 0u32 {
         state.km_global.insert(shared, move entry)
+    }
+    if should_wake {
+        Win32uCHost.wake_keyed_mutex(shared)
     }
     STATUS_SUCCESS
 }
@@ -329,6 +335,7 @@ priv fn km_release(
     entry.owner_thread = 0u64
     entry.owner_local = 0u32
     state.km_global.insert(shared, move entry)
+    Win32uCHost.wake_keyed_mutex(shared)
     STATUS_SUCCESS
 }
 
@@ -508,6 +515,7 @@ pub fn km_local_key_release(
     entry.owner_thread = 0u64
     entry.owner_local = 0u32
     state.km_global.insert(lk.shared_id, move entry)
+    Win32uCHost.wake_keyed_mutex(lk.shared_id)
     STATUS_SUCCESS
 }
 

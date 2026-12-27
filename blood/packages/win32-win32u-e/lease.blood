@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/win32u/act298.rs and Wine 12.0-rc2
+// dlls/win32u/win32u.spec (LGPL-2.1-or-later).
+// Copyright 1993, 1994 Alexandre Julliard, 1996, 1997 Alex Korobka,
+// 2002, 2003 Shachar Shemesh, 2021 Jacek Caban for CodeWeavers,
+// and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_win32u_e` (slot `0x54`), releasing `SLOT_WIN32U_E` across activation
+/// transition window-message notifications (`set_active_window` / `WM_NCACTIVATE`
+/// / `WM_ACTIVATE`) so re-entrant `NtUser{Configure,Destroy,SetForegroundRedirectionFor}ActivationObject`
+/// calls do not fail with `BUSY` (`zero_act298`).
+namespace win32_win32u_e
+
+priv const EXPORT_ID_CONFIGURE_AO: u32 = 33u32
+priv const EXPORT_ID_DESTROY_AO: u32 = 40u32
+priv const EXPORT_ID_SET_FG_REDIR_AO: u32 = 87u32
+
+/// Ownership-transfer lease over `Win32uEState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Win32uEStateLease {
+    fn take() -> Option<Win32uEState>
+    fn put(move st: Win32uEState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Win32uEUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn ao_read_foreground_u() -> Option<u64> needs { Win32uEStateLease } {
+    let .Some(st) = Win32uEStateLease.take() else { return .None }
+    let fg = st.ao_foreground
+    Win32uEStateLease.put(move st)
+    .Some(fg)
+}
+
+priv fn ao_dec_depth_u() needs { Win32uEStateLease } {
+    if Win32uEStateLease.take() is .Some(st) {
+        st.ao_transition_depth = sat_sub_u32(st.ao_transition_depth, 1u32)
+        Win32uEStateLease.put(move st)
+    }
+}
+
+priv fn ao_apply_transition_u(
+    tr: AoTransition,
+) needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+    let saved_err = get_last_error()
+    match tr {
+        .None => {}
+        .Activate { target_luid, target_hwnd, target_gen, target_tid, quiet } => {
+            Win32uEHost.clip_cursor_clear()
+            if !quiet {
+                let entered = false
+                if Win32uEStateLease.take() is .Some(st) {
+                    if st.ao_transition_depth < MAX_AO_TRANSITION_DEPTH {
+                        st.ao_transition_depth += 1u32
+                        entered = true
+                    }
+                    Win32uEStateLease.put(move st)
+                }
+                if entered {
+                    if ao_live_window(target_hwnd, target_gen, target_tid).is_some() {
+                        let top = ao_top_level_of(target_hwnd)
+                        if top != 0u64 {
+                            if Win32uEHost.window_info(top) is .Some(tw) {
+                                let top_gen = tw.generation
+                                let top_tid = tw.tid
+                                if ao_read_foreground_u() == .Some(target_luid)
+                                    && ao_live_window(target_hwnd, target_gen, target_tid).is_some()
+                                    && ao_live_window(top, top_gen, top_tid).is_some()
+                                {
+                                    Win32uEHost.set_active_window(top, false)
+                                    if ao_live_window(top, top_gen, top_tid).is_none()
+                                        && (Win32uEHost.get_active_window() == top || Win32uEHost.get_focus_window() == top)
+                                    {
+                                        Win32uEHost.zap_active_and_focus()
+                                        Win32uEHost.cursor_update_state()
+                                    } else if ao_read_foreground_u() != .Some(target_luid)
+                                        && Win32uEHost.get_focus_window() == top
+                                    {
+                                        let cur_active = Win32uEHost.get_active_window()
+                                        if cur_active != top {
+                                            Win32uEHost.set_focus_window(cur_active)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ao_dec_depth_u()
+                }
+            }
+        }
+        .Zap { old_hwnd, old_gen, old_tid, send_messages } => {
+            Win32uEHost.clip_cursor_clear()
+            if send_messages {
+                let entered = false
+                if Win32uEStateLease.take() is .Some(st) {
+                    if st.ao_transition_depth < MAX_AO_TRANSITION_DEPTH {
+                        st.ao_transition_depth += 1u32
+                        entered = true
+                    }
+                    Win32uEStateLease.put(move st)
+                }
+                if entered {
+                    if ao_live_window(old_hwnd, old_gen, old_tid).is_some() {
+                        let old_top = ao_top_level_of(old_hwnd)
+                        if old_top != 0u64 && Win32uEHost.get_active_window() == old_top {
+                            if Win32uEHost.window_info(old_top) is .Some(tw) {
+                                let top_gen = tw.generation
+                                let top_tid = tw.tid
+                                if ao_read_foreground_u() == .Some(0u64)
+                                    && Win32uEHost.get_active_window() == old_top
+                                    && ao_live_window(old_top, top_gen, top_tid).is_some()
+                                {
+                                    Win32uEHost.zap_active_and_focus()
+                                    if ao_live_window(old_top, top_gen, top_tid).is_some() {
+                                        let _ = Win32uEHost.send_message(old_top, WM_NCACTIVATE, 0u64, 0i64)
+                                    }
+                                    if Win32uEHost.get_active_window() == 0u64
+                                        && ao_read_foreground_u() == .Some(0u64)
+                                        && ao_live_window(old_top, top_gen, top_tid).is_some()
+                                    {
+                                        let _ = Win32uEHost.send_message(old_top, WM_ACTIVATE, WA_INACTIVE, 0i64)
+                                    }
+                                    if Win32uEHost.get_active_window() == 0u64
+                                        && Win32uEHost.get_focus_window() == old_top
+                                    {
+                                        Win32uEHost.set_focus_window(0u64)
+                                    }
+                                    Win32uEHost.cursor_update_state()
+                                }
+                            }
+                        }
+                    }
+                    ao_dec_depth_u()
+                }
+            }
+        }
+    }
+    set_last_error(saved_err)
+}
+
+priv fn configure_ao_u(
+    p_luid_va: u64,
+    reason: u32,
+    behavior: u32,
+    mask: u32,
+    value: u32,
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+    let .Some(luid) = ao_read_u64(p_luid_va) else {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+    let .Some(state) = Win32uEStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Win32uEStateLease.put(move state)
+        return .Fallback
+    }
+    if reason == AOSCR_SYSTEM {
+        if behavior == AOCB_DEFAULT {
+            // Allowed directly.
+        } else if behavior == AOCB_NO_ACTIVATION_EVENTS {
+            let pid = current_pid()
+            let .Some(obj) = state.ao_objects.lookup(luid) else {
+                Win32uEStateLease.put(move state)
+                return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+            }
+            if obj.owner_pid != pid {
+                Win32uEStateLease.put(move state)
+                return .Handled(ret_i32(fail_bool(ERR_ACCESS_DENIED)))
+            }
+            if ao_live_window(obj.hwnd, obj.owner_gen, obj.owner_tid).is_none() {
+                Win32uEStateLease.put(move state)
+                return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+            }
+        } else {
+            Win32uEStateLease.put(move state)
+            return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+        }
+    } else if reason == AOSCR_INPUT {
+        Win32uEStateLease.put(move state)
+        return .Handled(ret_i32(fail_bool(ERR_ACCESS_DENIED)))
+    } else {
+        Win32uEStateLease.put(move state)
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+
+    let .Some(obj) = state.ao_objects.lookup(luid) else {
+        Win32uEStateLease.put(move state)
+        return .Handled(ret_i32(fail_bool(ERR_NOT_FOUND)))
+    }
+    if ao_live_window(obj.hwnd, obj.owner_gen, obj.owner_tid).is_none() {
+        Win32uEStateLease.put(move state)
+        return .Handled(ret_i32(fail_bool(ERR_NOT_FOUND)))
+    }
+    if behavior == AOCB_NO_ACTIVATION_EVENTS && !ao_is_process_foreground(state, current_pid()) {
+        Win32uEStateLease.put(move state)
+        return .Handled(ret_i32(fail_bool(ERR_ACCESS_DENIED)))
+    }
+    let old_state = obj.ao_state
+    let desired = (old_state & (mask ^ 0xFFFF_FFFFu32)) | (value & mask)
+    let diff = desired ^ old_state
+    let low_diff = diff & (AO_STATE_ACTIVATABLE | AO_STATE_NO_SYSTEM_ACTIVATION)
+    if low_diff != 0u32 {
+        state.ao_objects.insert(luid, ActivationObject {
+            hwnd: obj.hwnd
+            owner_gen: obj.owner_gen
+            owner_tid: obj.owner_tid
+            owner_pid: obj.owner_pid
+            cookie: obj.cookie
+            ao_state: old_state ^ low_diff
+            redirection_luid: obj.redirection_luid
+        })
+    }
+    let tr: AoTransition = if (diff & AO_STATE_FOREGROUND) == 0u32 {
+        .None
+    } else if (old_state & AO_STATE_FOREGROUND) == 0u32 {
+        match ao_set_foreground(mut state, luid, reason, behavior) {
+            .Ok(t) => t
+            .Err(code) => {
+                Win32uEStateLease.put(move state)
+                return .Handled(ret_i32(fail_bool(code)))
+            }
+        }
+    } else {
+        ao_zap_foreground(mut state, behavior != AOCB_NO_ACTIVATION_EVENTS)
+    }
+    Win32uEStateLease.put(move state)
+    ao_apply_transition_u(tr)
+    .Handled(ret_i32(WIN_TRUE))
+}
+
+priv fn destroy_ao_u(
+    p_luid_va: u64,
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+    let .Some(luid) = ao_read_u64(p_luid_va) else {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+    let tid = current_tid()
+    let .Some(state) = Win32uEStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Win32uEStateLease.put(move state)
+        return .Fallback
+    }
+    let .Some(obj) = state.ao_objects.lookup(luid) else {
+        Win32uEStateLease.put(move state)
+        return .Handled(ret_i32(WIN_TRUE))
+    }
+    if obj.owner_tid != tid {
+        Win32uEStateLease.put(move state)
+        return .Handled(ret_i32(fail_bool(ERR_ACCESS_DENIED)))
+    }
+    let tr: AoTransition = if (obj.ao_state & AO_STATE_FOREGROUND) != 0u32 {
+        ao_zap_foreground(mut state, true)
+    } else {
+        .None
+    }
+    let _ = state.ao_objects.remove(luid)
+    Win32uEStateLease.put(move state)
+    ao_apply_transition_u(tr)
+    .Handled(ret_i32(WIN_TRUE))
+}
+
+priv fn set_fg_redir_ao_u(
+    p_src_va: u64,
+    p_dst_va: u64,
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+    let .Some(src_luid) = ao_read_u64(p_src_va) else {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+    let .Some(dst_luid) = ao_read_u64(p_dst_va) else {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+    let .Some(state) = Win32uEStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        Win32uEStateLease.put(move state)
+        return .Fallback
+    }
+    let .Some(src) = state.ao_objects.lookup(src_luid) else {
+        Win32uEStateLease.put(move state)
+        return .Handled(ret_i32(fail_bool(ERR_NOT_FOUND)))
+    }
+    let tr: AoTransition = if dst_luid == 0u64 {
+        state.ao_objects.insert(src_luid, ActivationObject {
+            hwnd: src.hwnd
+            owner_gen: src.owner_gen
+            owner_tid: src.owner_tid
+            owner_pid: src.owner_pid
+            cookie: src.cookie
+            ao_state: src.ao_state
+            redirection_luid: 0u64
+        })
+        .None
+    } else {
+        let .Some(dst) = state.ao_objects.lookup(dst_luid) else {
+            Win32uEStateLease.put(move state)
+            return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+        }
+        state.ao_objects.insert(src_luid, ActivationObject {
+            hwnd: src.hwnd
+            owner_gen: src.owner_gen
+            owner_tid: src.owner_tid
+            owner_pid: src.owner_pid
+            cookie: src.cookie
+            ao_state: src.ao_state
+            redirection_luid: dst_luid
+        })
+        if (src.ao_state & AO_STATE_FOREGROUND) != 0u32 && (dst.ao_state & AO_STATE_ACTIVATABLE) != 0u32 {
+            ao_set_foreground(mut state, dst_luid, AOSCR_SYSTEM, AOCB_DEFAULT).ok() ?? .None
+        } else {
+            .None
+        }
+    }
+    Win32uEStateLease.put(move state)
+    ao_apply_transition_u(tr)
+    .Handled(ret_i32(WIN_TRUE))
+}
+
+/// Dispatch activation-object transition exports without holding `SLOT_WIN32U_E`
+/// across window-activation messages. All other exports return `.Fallback`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == EXPORT_ID_CONFIGURE_AO {
+        return configure_ao_u(a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.u32(4u64))
+    }
+    if id == EXPORT_ID_DESTROY_AO {
+        return destroy_ao_u(a.rcx)
+    }
+    if id == EXPORT_ID_SET_FG_REDIR_AO {
+        return set_fg_redir_ao_u(a.rcx, a.rdx)
+    }
+    .Fallback
+}

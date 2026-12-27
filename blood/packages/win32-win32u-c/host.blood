@@ -48,6 +48,14 @@ pub service Win32uCHost {
     /// Optional cooperative wait hook for contended keyed mutex acquisition.
     /// Returning `false` ends the wait with `STATUS_TIMEOUT` (never deadlocks).
     fn wait_keyed_mutex(shared_id: u32, local_id: u32, timeout_100ns: Option<u64>) -> bool
+    /// Arm (while holding `Win32uCStateLease`) and return a duplicated manual-reset
+    /// event handle for `shared_id`, or `0` if unavailable.
+    fn prepare_keyed_mutex_wait(shared_id: u32) -> u64
+    /// Wait on (and close) the handle returned by `prepare_keyed_mutex_wait` after
+    /// releasing `Win32uCStateLease`. Returns `true` when signaled, `false` on timeout.
+    fn wait_keyed_mutex_handle(event_handle: u64, timeout_100ns: Option<u64>) -> bool
+    /// Signal and retire the shared wait event for `shared_id` (while holding the slot).
+    fn wake_keyed_mutex(shared_id: u32)
 
     // IAM / IMM / window station / desktop
     fn iam_access(caller_tid: u32) -> Option<IamAccessSnap>
@@ -307,6 +315,9 @@ pub layer Win32uCHost.Unavailable: Win32uCHost needs { port_guest_mem.GuestMemSy
     fn kmt_enum_adapters2(_v2_va: u64) -> i32 { STATUS_NOT_SUPPORTED }
     fn dxgi_monitor_exclusively_owned(_monitor_id: u32) -> bool { false }
     fn wait_keyed_mutex(_shared_id: u32, _local_id: u32, _timeout_100ns: Option<u64>) -> bool { false }
+    fn prepare_keyed_mutex_wait(_shared_id: u32) -> u64 { 0u64 }
+    fn wait_keyed_mutex_handle(_event_handle: u64, _timeout_100ns: Option<u64>) -> bool { false }
+    fn wake_keyed_mutex(_shared_id: u32) {}
 
     fn iam_access(_caller_tid: u32) -> Option<IamAccessSnap> { .None }
     fn iam_is_eligible_shell_window(_hwnd: u64) -> bool { false }

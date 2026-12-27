@@ -22,6 +22,8 @@ priv const WB_KIND_W25_THUNK_PAGE: u64 = 0x2508_0001u64
 priv const WB_KIND_W25_AT_HOST: u64 = 0x2508_0002u64
 priv const WB_KIND_W25_DQ_WORKER: u64 = 0x2508_0003u64
 priv const WB_KIND_W25_DQ_WAKE: u64 = 0x2508_0004u64
+priv const WB_KIND_W25_DQ_IOCP_WAKE: u64 = 0x2508_0011u64
+priv const WB_KIND_W2F_COREMSG_IOCP: u64 = 0x5732_2012u64
 priv const WB_KIND_W25_EMPTY_ATTR_VIEW: u64 = 0x2508_0005u64
 priv const WB_KIND_W25_BINDING_TRIM: u64 = 0x2508_0006u64
 priv const WB_KIND_W25_DQ_BY_TID: u64 = 0x2508_0007u64
@@ -954,6 +956,20 @@ priv fn wb_w25_dq_drain_if_worker(
     true
 }
 
+priv fn wb_w25_ensure_dq_iocp_wake(wake_id: u64, tid: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wake_id == 0u64 || tid == 0u32 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wb_shared_lookup_8(WB_KIND_W25_DQ_IOCP_WAKE, wake_id) is .Some((ot, _, _, _)) && ot != 0u64 {
+        return
+    }
+    let empty: [u8; 0] = []
+    let _ = wb_shared_register(WB_KIND_W25_DQ_IOCP_WAKE, wake_id, tid.to_u64(), 0u64, empty)
+}
+
 priv fn wb_w25_wake_dq_port(wake_id: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -967,7 +983,23 @@ priv fn wb_w25_wake_dq_port(wake_id: u64) -> bool needs {
         wb_w25_set_event(wake_id)
         return true
     }
-    false
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((owner_tid, armed, _, _)) = wb_shared_lookup_8(WB_KIND_W25_DQ_IOCP_WAKE, wake_id) else {
+        return false
+    }
+    if owner_tid == 0u64 { return false }
+    let .Some((iocp, _, _, _)) = wb_shared_lookup_8(WB_KIND_W2F_COREMSG_IOCP, owner_tid) else {
+        return false
+    }
+    if iocp == 0u64 { return false }
+    if armed == 0u64 {
+        let posted = (wb_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, [iocp, 0u64, 0u64, 0u64]) ?? 0u64) != 0u64
+        if !posted { return false }
+        let empty: [u8; 0] = []
+        let _ = wb_shared_register(WB_KIND_W25_DQ_IOCP_WAKE, wake_id, owner_tid, 1u64, empty)
+    }
+    true
 }
 
 priv fn wb_w25_remove_dq_wake(wake_id: u64) -> bool needs {
@@ -975,12 +1007,45 @@ priv fn wb_w25_remove_dq_wake(wake_id: u64) -> bool needs {
     port_wave_abi.WaveHostSys,
 } {
     if wake_id == 0u64 { return false }
-    let .Some((ev, _, _, _)) = wb_shared_lookup_8(WB_KIND_W25_DQ_WAKE, wake_id) else {
+    if wb_shared_lookup_8(WB_KIND_W25_DQ_WAKE, wake_id) is .Some((ev, _, _, _)) {
+        let _ = wb_shared_remove(WB_KIND_W25_DQ_WAKE, wake_id)
+        wb_w25_close_handle(ev)
+        return true
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((owner_tid, armed, _, _)) = wb_shared_lookup_8(WB_KIND_W25_DQ_IOCP_WAKE, wake_id) else {
         return false
     }
-    let _ = wb_shared_remove(WB_KIND_W25_DQ_WAKE, wake_id)
-    wb_w25_close_handle(ev)
-    true
+    if armed == 0u64 || owner_tid == 0u64 { return false }
+    let empty: [u8; 0] = []
+    let _ = wb_shared_register(WB_KIND_W25_DQ_IOCP_WAKE, wake_id, owner_tid, 0u64, empty)
+    let .Some((iocp, _, _, _)) = wb_shared_lookup_8(WB_KIND_W2F_COREMSG_IOCP, owner_tid) else {
+        return false
+    }
+    if iocp == 0u64 { return false }
+    let .Some(sc) = wb_scratch_alloc(24u64) else { return false }
+    defer wb_scratch_free(sc)
+    let kept: Vec<(u32, u64, u64)> = []
+    let found = false
+    for _ in 0u64..16u64 {
+        let r = wb_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 2u64, [iocp, sc.0, sc.0 + 8u64, sc.0 + 16u64, 0u64])
+        if wb_u32_lo(r ?? 0u64) == 0u32 { break }
+        let nb = port_guest_mem.GuestMemSys.rd_u32(sc.0)
+        let ck = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
+        let ov = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+        if !found && nb == 0u32 && ck == 0u64 && ov == 0u64 {
+            found = true
+            if kept.is_empty() { break }
+        } else {
+            kept.push((nb, ck, ov))
+        }
+    }
+    for i in 0u64..kept.len() {
+        let (nb, ck, ov) = kept[i]
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, [iocp, nb.to_u64(), ck, ov])
+    }
+    found
 }
 
 // ---------------------------------------------------------------------------

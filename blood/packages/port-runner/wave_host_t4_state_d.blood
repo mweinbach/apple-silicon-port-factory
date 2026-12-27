@@ -16,31 +16,84 @@ priv fn t4s_dispatch_d(
         0xB0u64 => {
             if req.a0 == 0u64 { return t4_ok2(mut rep, 0u64, 1400u64) }
             let cap = std.num.max(t4s_lo32_u(req.a1), 1u32)
-            let res: Option<(u32, u64)> = t4s_with_state<Option<(u32, u64)>>(ctx) { mut st =>
-                if st.coremsg_slots.contains(req.a0) {
-                    Option.None
-                } else {
-                    let sl = t4s_lo32_u(st.coremsg_slots.len())
-                    let n = t4s_next(mut st)
-                    let tk = 0x434D_0000u64 | n
-                    st.coremsg_slots.insert(req.a0, (sl, tk, cap))
-                    .Some((sl, tk))
+            let keys: Vec<u64> = t4s_with_state<Vec<u64>>(ctx) { mut st =>
+                let ks: Vec<u64> = []
+                let kv = st.coremsg_slots.keys_view()
+                for i in 0u64..kv.len() { ks.push(kv[i]) }
+                move ks
+            } ?? []
+            let dead: Vec<u64> = if keys.is_empty() {
+                []
+            } else {
+                t4s_with_uga(ctx.h) { mut u =>
+                    let ds: Vec<u64> = []
+                    for i in 0u64..keys.len() {
+                        if win32_user_gdi_advapi.t4_window_style(u, keys[i]).is_none() {
+                            ds.push(keys[i])
+                        }
+                    }
+                    move ds
+                } ?? []
+            }
+            let res: Result<(u32, u64), u64> = t4s_with_state<Result<(u32, u64), u64>>(ctx) { mut st =>
+                for i in 0u64..dead.len() {
+                    let _ = st.coremsg_slots.remove(dead[i])
                 }
-            } ?? .None
+                if st.coremsg_slots.contains(req.a0) {
+                    Result.Err(87u64)
+                } else {
+                    let used: Vec<u32> = []
+                    let kv = st.coremsg_slots.keys_view()
+                    for i in 0u64..kv.len() {
+                        if st.coremsg_slots.get_view(kv[i]) is .Some(rec) {
+                            used.push(rec.0)
+                        }
+                    }
+                    let free_sl = for cand in 0u32..cap {
+                        if !used.contains(cand) { break cand }
+                    } else { cap }
+                    if free_sl >= cap {
+                        Result.Err(1247u64)
+                    } else {
+                        let n = t4s_next(mut st)
+                        let tk = 0x434D_0000u64 | n
+                        st.coremsg_slots.insert(req.a0, (free_sl, tk, cap))
+                        Result.Ok((free_sl, tk))
+                    }
+                }
+            } ?? .Err(87u64)
             match res {
-                .Some((slot, tok)) => t4s_ok3(mut rep, 1u64, slot.to_u64(), tok)
-                .None => t4_ok2(mut rep, 0u64, 87u64)
+                .Ok((slot, tok)) => t4s_ok3(mut rep, 1u64, slot.to_u64(), tok)
+                .Err(err) => t4_ok2(mut rep, 0u64, err)
             }
         }
         0xB1u64 => {
             let act = t4s_lo32_u(req.a0)
             let tid = t4_cur_tid(ctx.h)
-            if act > 4u32 { return t4_ok(mut rep, 0u64) }
+            // Map win32u `DispatcherAction` (`Attach=0, Remove=1, Cancel=2, Rearm=3, Drain=4`)
+            // to `win32-t3-winrt-2` `DQ_COMP_*` (`Attach=0, Cancel=1, Rearm=2, Remove=3, Drain=4`).
+            let dq_act: u64 = match act {
+                0u32 => 0u64
+                1u32 => 3u64
+                2u32 => 1u64
+                3u32 => 2u64
+                4u32 => 4u64
+                _ => return t4_ok(mut rep, 0u64)
+            }
             if act == 4u32 {
                 let _ = t4s_with_state(ctx) { mut st => let _ = st.thread_work.remove(tid) }
             }
+            let ok: u64 = match t4_call_va_args(
+                ctx,
+                port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+                0xFFFF_4000_8C02_0000u64,
+                [dq_act],
+            ) {
+                .Some(r) => if (r & 0xFFFF_FFFFu64) != 0u64 { 1u64 } else { 0u64 }
+                .None => 0u64
+            }
             t4_wake_notify_all(ctx.h, T4S_WAKE_QUEUE_TAG | tid.to_u64())
-            t4_ok(mut rep, 1u64)
+            t4_ok(mut rep, ok)
         }
         0xB2u64 => {
             let tid = t4s_lo32_u(req.a0)

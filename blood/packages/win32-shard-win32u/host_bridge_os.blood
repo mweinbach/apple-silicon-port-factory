@@ -124,10 +124,11 @@ priv fn wb_event_wait_by_oid(oid: u64) -> bool needs {
     defer win32_rt_base.tls_set_last_error(saved)
     let h = if wb_shared_lookup(WB_SHK_EVENT_OBJ, oid) is .Some(pair) { pair.0 } else { oid }
     if h == 0u64 { return false }
-    // Non-blocking poll: callers hold their `ShardPkgTable` slot lease across this call,
-    // so an `INFINITE` wait would deadlock the signaler thread on the same slot.
-    let r = wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, [h, 0u64])
-    wb_u32(r ?? 0xFFFF_FFFFu64) == 0u32
+    // Bounded wait slice (`25 ms`) so `wait_redir_start_u` can periodically prune
+    // closed `NtDCompositionCreateConnection` handles via `prune_dead_conn_handles`
+    // while `SLOT_WIN32U_F` is released. Returns `false` strictly on `WAIT_TIMEOUT`.
+    let r = wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, [h, 25u64])
+    wb_u32(r ?? 0xFFFF_FFFFu64) != 0x0000_0102u32
 }
 
 priv fn wb_event_dup_by_oid(oid: u64, access: u32) -> u64 needs {

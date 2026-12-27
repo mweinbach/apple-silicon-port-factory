@@ -6,6 +6,27 @@
 /// sibling-sharing layers replace `<Host>.Unavailable`.
 namespace win32_shard_win32u
 
+priv fn try_bridge_unlocked_gdi32_a(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_gdi32_a.Gdi32AStateLease,
+} {
+    let a = win32_gdi32_a.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let pending: std.sync.Shared<std.sync.Mutex<Vec<WbPendingTextBlit>>> = std.sync.Shared.new(std.sync.Mutex.new([]))
+    let res = provide { WaveGdi32AHost(sh.share(), WbGdiASnap {}, pending.share()) } {
+        win32_gdi32_a.try_dispatch_unlocked(req.va, a)
+    }
+    std.sync.Shared.release_mutex(move pending)
+    match res {
+        .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_gdi32_a(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_gdi32_a.Gdi32AState,
@@ -129,6 +150,25 @@ priv fn bridge_win32u_b(
     }
 }
 
+priv fn try_bridge_unlocked_win32u_c(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_win32u_c.Win32uCStateLease,
+} {
+    let a = win32_win32u_c.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveWin32uCHost(sh.share()) } {
+        win32_win32u_c.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_win32u_c(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_win32u_c.Win32uCState,
@@ -161,6 +201,25 @@ priv fn bridge_win32u_d(
     rep
 }
 
+priv fn try_bridge_unlocked_win32u_e(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_win32u_e.Win32uEStateLease,
+} {
+    let a = win32_win32u_e.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveWin32uEHost(sh.share()) } {
+        win32_win32u_e.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn bridge_win32u_e(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_win32u_e.Win32uEState,
@@ -181,6 +240,40 @@ priv fn bridge_win32u_e(
         wb_w2f_set_suppress_bit(2u64, after)
     }
     rep
+}
+
+priv fn try_bridge_unlocked_win32u_f(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_win32u_f.Win32uFStateLease,
+} {
+    let a = win32_win32u_f.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let res = provide { WaveWin32uFHost(sh.share()) } {
+        win32_win32u_f.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(rax) => {
+            let ov_va = win32_win32u_f.DISPATCH_BASE + (105u64 * win32_win32u_f.DISPATCH_STRIDE)
+            if req.va == ov_va && rax != 0u64 && req.rcx != 0u64 {
+                let on: u64 = if win32_win32u_f.Win32uFStateLease.take() is .Some(st) {
+                    let cur = if win32_win32u_f.is_overlay_window(st, req.rcx) { 1u64 } else { 0u64 }
+                    win32_win32u_f.Win32uFStateLease.put(move st)
+                    cur
+                } else {
+                    if wb_u32(req.rdx) != 0u32 { 1u64 } else { 0u64 }
+                }
+                let saved = win32_rt_base.tls_get_last_error()
+                let _ = wb3e_comp_bool(0x36u64, 1u16, [req.rcx, on])
+                win32_rt_base.tls_set_last_error(saved)
+            }
+            .Replied(port_wave_abi.WaveCallReply.continue_rax(rax))
+        }
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
 }
 
 priv fn bridge_win32u_f(

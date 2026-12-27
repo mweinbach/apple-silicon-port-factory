@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Unit tests for `Gdi32AStateLease` and `try_dispatch_unlocked` verifying that
+// `SLOT_GDI32_A` is released across redirected `pfnSelectPalette` /
+// `pfnRealizePalette` callbacks so hooks can re-enter without `BUSY`.
+namespace win32_gdi32_a
+
+priv const LEASE_TEST_HOOK_SELECT: u64 = 0x0000_7FF7_CAFE_0001u64
+priv const LEASE_TEST_HOOK_REALIZE: u64 = 0x0000_7FF7_CAFE_0002u64
+priv const LEASE_TEST_HOOK_BAD: u64 = 0x0000_7FF7_CAFE_DEADu64
+
+priv fn gdi_a_release_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<Gdi32AState>>>) {
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv layer Gdi32ATestLease(
+    move cell: std.sync.Shared<std.sync.Mutex<Option<Gdi32AState>>>,
+): Gdi32AStateLease needs { port_guest_mem.GuestMemSys } {
+    defer gdi_a_release_cell(move cell)
+    fn take() -> Option<Gdi32AState> {
+        std.sync.Shared.with_mutex(cell) { mut slot => std.mem.take(mut slot) }
+    }
+    fn put(move st: Gdi32AState) {
+        std.sync.Shared.with_mutex(cell) { mut slot => slot = .Some(move st) }
+    }
+}
+
+priv layer Gdi32ALeaseHost(log_va: u64): Gdi32AHost needs { port_guest_mem.GuestMemSys, Gdi32AStateLease } {
+    fn probe_guest_buffer(va: u64, bytes: u64, _write: bool) -> bool {
+        bytes == 0u64 || (va != 0u64 && checked_add64(va, bytes).is_some())
+    }
+    fn is_valid_callback(fn_va: u64) -> bool {
+        fn_va == LEASE_TEST_HOOK_SELECT || fn_va == LEASE_TEST_HOOK_REALIZE
+    }
+    fn call_guest_callback(fn_va: u64, a0: u64, a1: u64, _a2: u64, _a3: u64) -> Option<u64> {
+        // Confirm the lease is released while inside the hook and re-enter with guard set.
+        let .Some(st) = Gdi32AStateLease.take() else { return .None }
+        let n = (rd_u64(log_va) ?? 0u64) + 1u64
+        let _ = wr_u64(log_va, n)
+        Gdi32AStateLease.put(move st)
+        if fn_va == LEASE_TEST_HOOK_SELECT {
+            let va = DISPATCH_BASE + (EXPORT_ID_SELECT_PALETTE.to_u64() * DISPATCH_STRIDE)
+            let prev = provide { Gdi32AHost.Unavailable } {
+                let nested = try_dispatch_unlocked(va, Win64Args.from_host_call(a0, a1, 0u64, 0u64, 0u64))
+                assert nested is .Fallback
+                if Gdi32AStateLease.take() is .Some(st2) {
+                    let p = gdi_select_palette(mut st2, a0, a1, 0i32)
+                    Gdi32AStateLease.put(move st2)
+                    p
+                } else { 0u64 }
+            }
+            return .Some(prev ^ 0x10u64)
+        }
+        if fn_va == LEASE_TEST_HOOK_REALIZE {
+            let va = DISPATCH_BASE + (EXPORT_ID_REALIZE_PALETTE.to_u64() * DISPATCH_STRIDE)
+            let cnt = provide { Gdi32AHost.Unavailable } {
+                let nested = try_dispatch_unlocked(va, Win64Args.from_host_call(a0, 0u64, 0u64, 0u64, 0u64))
+                assert nested is .Fallback
+                if Gdi32AStateLease.take() is .Some(st2) {
+                    let c = gdi_realize_palette(mut st2, a0)
+                    Gdi32AStateLease.put(move st2)
+                    c
+                } else { 0u32 }
+            }
+            return .Some((cnt + 7u32).to_u64())
+        }
+        .None
+    }
+    fn current_process_id() -> u32 { 4u32 }
+    fn external_object_type(_h: u64) -> u32 { 0u32 }
+    fn external_dc_current_object(_hdc: u64, _t: u32) -> u64 { 0u64 }
+    fn external_dc_hwnd(_hdc: u64) -> u64 { 0u64 }
+    fn external_dc_is_outer(_hdc: u64) -> bool { false }
+    fn external_bitmap_info(_hbm: u64) -> Option<ExternalBitmapInfo> { .None }
+    fn external_bitmap_read(_hbm: u64) -> Option<Vec<u8>> { .None }
+    fn external_bitmap_write(_hbm: u64, _bits: [u8]) -> bool { false }
+    fn external_brush_info(_hbr: u64) -> Option<HostBrushInfo> { .None }
+    fn external_pen_info(_hpen: u64) -> Option<HostPenInfo> { .None }
+    fn external_font_info(_hfont: u64) -> Option<HostFontInfo> { .None }
+    fn forget_dc_pixel_format(_hdc: u64) {}
+    fn display_metrics(_s: Option<u32>) -> HostDisplayMetrics { HostDisplayMetrics {} }
+    fn display_source_by_name(_n: Option<str>) -> Option<u32> { .Some(0u32) }
+    fn display_topology_digest() -> u64 { 1u64 }
+    fn window_rect(_h: u64) -> Option<GdiRect> { .None }
+    fn client_rect(_h: u64) -> Option<GdiRect> { .None }
+    fn client_origin_screen(_h: u64) -> Option<GdiPoint> { .None }
+    fn window_shape_rects(_h: u64) -> Option<Vec<GdiRect>> { .None }
+    fn window_from_dc(_h: u64) -> u64 { 0u64 }
+    fn invalidate_rect(_h: u64, _r: Option<GdiRect>, _e: bool) -> bool { false }
+    fn window_display_source(_h: u64) -> Option<u32> { .None }
+    fn global_lock_info(_h: u64) -> Option<(u64, u64)> { .None }
+    fn global_unlock(_h: u64) {}
+    fn create_printer_dc(_d: str, _dv: str, _o: str, _dm: u64, _w: bool, _i: bool) -> u64 { 0u64 }
+    fn font_get_metrics_w(_h: u64, _f: u64, _o: u64) -> i32 { -1i32 }
+    fn font_get_text_extent(_h: u64, _f: u64, _t: u64, _c: i32, _w: bool, _o: u64) -> i32 { -1i32 }
+    fn font_text_out(_h: u64, _x: i32, _y: i32, _t: u64, _c: i32, _w: bool) -> i32 { -1i32 }
+    fn font_add_mem_resource(_v: u64, _s: u32, _r: u64, _n: u64) -> u64 { 0u64 }
+    fn font_remove_mem_resource(_h: u64) -> bool { false }
+    fn font_set_eudc_enabled(_e: bool) -> bool { false }
+    fn font_release(_h: u64) {}
+    fn font_alloc_handle() -> u64 { 0u64 }
+    fn path_is_recording(_h: u64) -> bool { false }
+    fn path_move_to(_h: u64, _x: i32, _y: i32) {}
+    fn path_record_box(_h: u64, _r: GdiRect, _c: bool, _cw: i32, _ch: i32) -> bool { false }
+    fn path_record_arc(_h: u64, _r: GdiRect, _s: GdiPoint, _e: GdiPoint, _cw: bool, _k: u8) -> bool { false }
+    fn path_record_figures(_h: u64, _p: [i32], _c: [u32], _cl: bool, _fc: bool, _b: bool) -> bool { false }
+    fn path_stroke_region(
+        _h: u64, _w: i32, _s: u32, _m: f32, _d: [f64], _p: [i32], _c: [u32], _cl: [u8], _clip: GdiRect,
+    ) -> Option<Vec<GdiRect>> { .None }
+    fn meta_kind(_h: u64) -> u32 { 0u32 }
+    fn meta_record_attr(_h: u64, _t: u32, _w: [u32]) -> bool { false }
+    fn meta_start_page(_h: u64) -> bool { false }
+    fn meta_select_palette(_h: u64, _p: u64, _e: [u32]) -> bool { false }
+    fn meta_select_dc_color(_h: u64, _i: u32, _c: u32) -> bool { false }
+    fn meta_record_clip(_h: u64, _r: [GdiRect], _m: i32) -> bool { false }
+    fn meta_record_words(_h: u64, _t: u32, _w: [u32], _b: GdiRect, _s: bool) -> bool { false }
+    fn meta_record_shape(_h: u64, _t: u32, _c: [i32]) -> bool { false }
+    fn meta_record_figures(_h: u64, _p: [i32], _c: [u32], _cl: bool, _fc: bool, _b: bool) -> bool { false }
+    fn meta_record_gradient(_h: u64, _v: [u8], _m: [u8], _p: u32, _md: u32) -> bool { false }
+    fn meta_record_pat_blt(_h: u64, _x: i32, _y: i32, _w: i32, _ht: i32, _r: u32) -> bool { false }
+    fn meta_record_bitmap(
+        _h: u64, _s: u64, _k: u32, _dx: i32, _dy: i32, _dw: i32, _dh: i32,
+        _sx: i32, _sy: i32, _sw: i32, _sh: i32, _r: u32,
+    ) -> bool { false }
+    fn icm_enabled(_h: u64) -> bool { false }
+    fn icm_translate_color(_h: u64, c: u32) -> u32 { c }
+    fn icm_correct_palette(_h: u64, _p: u64, _e: [u32], _f: u32, _c: u32) -> Option<Vec<u32>> { .None }
+    fn adapter_population_digest() -> (u64, u64) { (0u64, 0u64) }
+    fn display_change_digest() -> u64 { 1u64 }
+    fn monitor_set_digest() -> u64 { 1u64 }
+    fn dwm_composition_enabled() -> bool { false }
+    fn dwm_ensure_composed_event(_n: str, _i: bool) -> i32 { -1i32 }
+    fn dwm_signal_composed_event(_n: str) {}
+    fn kmt_gamma_for_source(_s: u32) -> Option<Vec<u16>> { .None }
+    fn d3dkmt_open_adapter_from_gdi_display_name(_d: u64) -> i32 { NTSTATUS_UNSUCCESSFUL }
+}
+
+test "gdi32-a lease releases slot across palette hooks and preserves guard" {
+    provide { port_guest_mem.GuestMemSys } {
+        let log_va = alloc_zero(4096u64)
+        let pg = alloc_zero(4096u64)
+        let st = Gdi32AState.new()?
+        let sel_va = DISPATCH_BASE + (EXPORT_ID_SELECT_PALETTE.to_u64() * DISPATCH_STRIDE)
+        let rel_va = DISPATCH_BASE + (EXPORT_ID_REALIZE_PALETTE.to_u64() * DISPATCH_STRIDE)
+        let (dc, bm, pal) = provide { Gdi32AHost.Unavailable } {
+            initialize_palette_exports(mut st, sel_va, rel_va)
+            let (d, b) = make_dc_bm32(mut st, 4u32, 4u32)
+            let _ = wr_u16(pg, 0x0300u16)
+            let _ = wr_u16(pg + 2u64, 1u16)
+            let _ = wr_u32(pg + 4u64, 0x0011_2233u32)
+            (d, b, gdi_create_palette(mut st, pg))
+        }
+        assert pal != 0u64
+        let data_page = st.data_page
+        let cell: std.sync.Shared<std.sync.Mutex<Option<Gdi32AState>>> =
+            std.sync.Shared.new(std.sync.Mutex.new(.Some(move st)))
+        provide { Gdi32ATestLease(cell.share()) } {
+            provide { Gdi32ALeaseHost(log_va) } {
+                // Unpatched cells fall back to the locked dispatcher.
+                assert try_dispatch_unlocked(sel_va, Win64Args.from_host_call(dc, pal, 0u64, 0u64, 0u64)) is .Fallback
+                assert try_dispatch_unlocked(rel_va, Win64Args.from_host_call(dc, 0u64, 0u64, 0u64, 0u64)) is .Fallback
+
+                // Patched pfnSelectPalette releases lease and allows re-entrant call.
+                let _ = wr_u64(data_page, LEASE_TEST_HOOK_SELECT)
+                let r_sel = try_dispatch_unlocked(sel_va, Win64Args.from_host_call(dc, pal, 0u64, 0u64, 0u64))
+                assert r_sel is .Handled(v) && v == (stock_handle(DEFAULT_PALETTE) ^ 0x10u64)
+                assert rd_u64(log_va) == .Some(1u64)
+
+                // Patched pfnRealizePalette releases lease and allows re-entrant call.
+                let _ = wr_u64(data_page + 8u64, LEASE_TEST_HOOK_REALIZE)
+                let r_rel = try_dispatch_unlocked(rel_va, Win64Args.from_host_call(dc, 0u64, 0u64, 0u64, 0u64))
+                assert r_rel is .Handled(v) && v == 7u64
+                assert rd_u64(log_va) == .Some(2u64)
+
+                // Invalid callback fails closed with ERROR_INVALID_PARAMETER.
+                let _ = wr_u64(data_page, LEASE_TEST_HOOK_BAD)
+                let r_bad = try_dispatch_unlocked(sel_va, Win64Args.from_host_call(dc, pal, 0u64, 0u64, 0u64))
+                assert r_bad is .Handled(v) && v == 0u64
+                assert get_last_error() == ERR_INVALID_PARAMETER
+
+                // Cleanup via re-acquired state (confirms lease returned and guard cleared).
+                let .Some(end_st) = Gdi32AStateLease.take() else {
+                    assert false
+                    return
+                }
+                assert end_st.palette_hook_active.is_empty()
+                destroy_dc_bm(mut end_st, dc, bm)
+                let _ = delete_internal_object(mut end_st, pal)
+                end_st.destroy()
+            }
+        }
+        std.sync.Shared.release_mutex(move cell)
+        free_page(pg, 4096u64)
+        free_page(log_va, 4096u64)
+    }
+}

@@ -535,8 +535,14 @@ priv layer WaveWin32uBHost(
     fn yield_now() { let _ = wb_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 6u64, []) } // live
 
     fn allocate_luid() -> Option<u64> { wb_allocate_luid() } // live
-    fn nt_insert_object(k: win32_win32u_b.NtObjKind, id: u64, acc: u32, g: bool, _f: u32) -> u64 {
-        wb_nt_insert_obj(k, id, acc, g)
+    fn nt_insert_object(k: win32_win32u_b.NtObjKind, id: u64, acc: u32, g: bool, f: u32) -> u64 {
+        let h = wb_nt_insert_obj(k, id, acc, g)
+        if h != 0u64 && (f & 1u32) != 0u32 { // HANDLE_FLAG_INHERIT (mapped from OBJ_INHERIT)
+            let saved = win32_rt_base.tls_get_last_error()
+            let _ = wb_call("kernel32.dll", "SetHandleInformation", [h, 1u64, 1u64])
+            win32_rt_base.tls_set_last_error(saved)
+        }
+        h
     } // live
     fn nt_lookup_object(h: u64) -> Option<win32_win32u_b.NtObjRef> { wb_nt_lookup_obj(h) } // live
     fn nt_close_handle(h: u64) -> i32 {

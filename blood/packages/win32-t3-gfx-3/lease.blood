@@ -1,0 +1,443 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/ddraw.rs (Wine 12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_t3_gfx_3` (slot `0x90`), releasing `SLOT_T3_GFX_3` across DDRAWI
+/// driver lock/unlock callbacks in `InternalLock` / `InternalUnlock` and
+/// running stateless `GetNextMipMap` without claiming the slot (`zero_mip115`).
+namespace win32_t3_gfx_3
+
+priv const EXPORT_ID_GET_NEXT_MIP_MAP: u32 = 7u32
+priv const EXPORT_ID_INTERNAL_LOCK: u32 = 10u32
+priv const EXPORT_ID_INTERNAL_UNLOCK: u32 = 11u32
+
+/// Ownership-transfer lease over `Win32T3Gfx3State` (matches
+/// `gen_win32_shards.py` `"lease_service": true` contract).
+pub service Win32T3Gfx3StateLease {
+    fn take() -> Option<Win32T3Gfx3State>
+    fn put(move st: Win32T3Gfx3State)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum Gfx3UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn gfx3_rollback_lock_u(
+    surf_gbl: u64,
+    dd_gbl: u64,
+    owned_node: u64,
+    owned_node_id: u64,
+) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease } {
+    if Win32T3Gfx3StateLease.take() is .Some(st) {
+        rollback_ddrawi_lock(mut st, surf_gbl, dd_gbl, owned_node, owned_node_id)
+        Win32T3Gfx3StateLease.put(move st)
+    }
+}
+
+priv fn gfx3_heap_alloc_zero_u(
+    size: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3Gfx3StateLease } {
+    let .Some(st) = Win32T3Gfx3StateLease.take() else { return .None }
+    let p = heap_alloc_zero(mut st, size)
+    Win32T3Gfx3StateLease.put(move st)
+    .Some(p)
+}
+
+priv fn gfx3_heap_free_u(ptr: u64) needs { port_guest_mem.GuestMemSys, Win32T3Gfx3StateLease } {
+    if ptr == 0u64 { return }
+    if Win32T3Gfx3StateLease.take() is .Some(st) {
+        heap_free(mut st, ptr)
+        Win32T3Gfx3StateLease.put(move st)
+    }
+}
+
+priv fn ddrawi_internal_lock_u(
+    surf_lcl: u64,
+    lp_bits: u64,
+    lp_rect: u64,
+    dw_flags: u32,
+) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease } {
+    if !is_accessible(surf_lcl, SURF_LCL_MIN_SIZE, false) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+    let surf_more = raw_rd_u64(surf_lcl, OFF_SURF_LCL_MORE)
+    let surf_gbl = raw_rd_u64(surf_lcl, OFF_SURF_LCL_GBL)
+    if !is_accessible(surf_more, SURF_MORE_MIN_SIZE_LOCK, false)
+        || !is_accessible(surf_gbl, SURF_GBL_MIN_SIZE, true)
+    {
+        return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+    }
+    let dd_lcl = raw_rd_u64(surf_more, OFF_SURF_MORE_DD_LCL)
+    if !is_accessible(dd_lcl, DD_LCL_MIN_SIZE_LOCK, false) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+    let dd_gbl = raw_rd_u64(dd_lcl, OFF_DD_LCL_GBL)
+    if !is_accessible(dd_gbl, DD_GBL_MIN_SIZE, true) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+
+    let lcl_flags = raw_rd_u32(surf_lcl, OFF_SURF_LCL_FLAGS)
+    let dds_caps = raw_rd_u32(surf_lcl, OFF_SURF_LCL_CAPS)
+    let gbl_flags = raw_rd_u32(surf_gbl, OFF_SURF_GBL_FLAGS)
+
+    let win16_cond = ((dw_flags & DDILOCK_SURFACE_WIN16) != 0u32 && (gbl_flags & DDRAWISURFGBL_SYSMEMREQUESTED) == 0u32)
+        || ((dw_flags & DDILOCK_VIDMEM_WIN16) != 0u32 && (dds_caps & DDSCAPS_VIDEOMEMORY) != 0u32)
+    let need_win16_lock = win16_cond && (raw_rd_u32(dd_gbl, OFF_DD_GBL_FLAGS) & DDRAWI_DISPLAYDRV) != 0u32
+
+    if (dw_flags & DDILOCK_CHECK_LOST) != 0u32 && (lcl_flags & DDRAWISURF_INVALID) != 0u32 {
+        return .Handled(i32_to_rax(DDERR_SURFACELOST))
+    }
+
+    let has_rect = lp_rect != 0u64
+    let req_rect = if has_rect { raw_rd_rect(lp_rect, 0u64) } else { Rect {} }
+
+    let allow_multilock = (raw_rd_u32(dd_lcl, OFF_DD_LCL_FLAGS) & DDRAWILCL_MULTILOCK_ALLOW) != 0u32
+        && (raw_rd_u32(surf_more, OFF_SURF_MORE_CAPS2) & SURFMORE_CAPS2_MULTILOCK) != 0u32
+
+    let usage = raw_rd_u32(surf_gbl, OFF_SURF_GBL_USAGE_COUNT)
+    if usage == std.u32.MAX { return .Handled(i32_to_rax(DDERR_SURFACEBUSY)) }
+    if !allow_multilock {
+        let rect_list = raw_rd_u64(surf_gbl, OFF_SURF_GBL_RECT_LIST)
+        if has_rect {
+            if rect_list == 0u64 {
+                if usage > 0u32 { return .Handled(i32_to_rax(DDERR_SURFACEBUSY)) }
+            } else {
+                let cur = rect_list
+                let visited: Set<u64> = Set.new()
+                while cur != 0u64 && visited.len() < MIP_MAX_LIST_STEPS {
+                    if !visited.insert(cur) || !is_accessible(cur, RECT_LIST_SIZE, false) {
+                        return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+                    }
+                    if rect_intersects(raw_rd_rect(cur, OFF_RECT_LIST_RECT), req_rect) {
+                        return .Handled(i32_to_rax(DDERR_SURFACEBUSY))
+                    }
+                    cur = raw_rd_u64(cur, OFF_RECT_LIST_LINK)
+                }
+                if cur != 0u64 { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+            }
+        } else if usage > 0u32 || rect_list != 0u64 {
+            return .Handled(i32_to_rax(DDERR_SURFACEBUSY))
+        }
+    }
+
+    let ddcb = raw_rd_u64(dd_lcl, OFF_DD_LCL_DDCB)
+    if !is_accessible(ddcb, DDCB_MIN_SIZE, false) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+    let use_hel = (dds_caps & DDSCAPS_SYSTEMMEMORY) != 0u32 || (lcl_flags & DDRAWISURF_HELCB) != 0u32
+    let is_exebuf = (dds_caps & DDSCAPS_EXECUTEBUFFER) != 0u32
+    let (invoke_fn, data_cb) = select_ddhal_lock_cbs(ddcb, use_hel, is_exebuf)
+    if data_cb != 0u64 && invoke_fn != 0u64 && !Win32T3Gfx3Host.valid_callback(invoke_fn) {
+        return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+    }
+
+    let owned_node = 0u64
+    let owned_node_id = 0u64
+    if !allow_multilock && has_rect {
+        let old_head = raw_rd_u64(surf_gbl, OFF_SURF_GBL_RECT_LIST)
+        let .Some(st) = Win32T3Gfx3StateLease.take() else { return .StateUnavailable }
+        let alloc_res = alloc_owned_rect_node(mut st, surf_gbl, old_head, req_rect, dd_lcl)
+        Win32T3Gfx3StateLease.put(move st)
+        let .Some((np, nid)) = alloc_res else {
+            return .Handled(i32_to_rax(DDERR_OUTOFMEMORY))
+        }
+        raw_wr_u64(surf_gbl, OFF_SURF_GBL_RECT_LIST, np)
+        owned_node = np
+        owned_node_id = nid
+    }
+
+    raw_wr_u64(dd_gbl, OFF_DD_GBL_HDD, raw_rd_u64(dd_lcl, OFF_DD_LCL_HDD))
+    raw_wr_u32(surf_gbl, OFF_SURF_GBL_USAGE_COUNT, usage + 1u32)
+    if (gbl_flags & DDRAWISURFGBL_SYSMEMREQUESTED) == 0u32 {
+        let new_cnt = sat_add_u32(raw_rd_u32(dd_gbl, OFF_DD_GBL_SURFACE_LOCK_COUNT), 1u32)
+        raw_wr_u32(dd_gbl, OFF_DD_GBL_SURFACE_LOCK_COUNT, new_cnt)
+    }
+
+    let handled = 0u32
+    let surf_data = 0u64
+    let dd_rval = DD_OK
+    if data_cb != 0u64 && invoke_fn != 0u64 {
+        let .Some(ld_va) = gfx3_heap_alloc_zero_u(DDHAL_LOCKDATA_SIZE) else {
+            gfx3_rollback_lock_u(surf_gbl, dd_gbl, owned_node, owned_node_id)
+            return .StateUnavailable
+        }
+        if ld_va == 0u64 {
+            gfx3_rollback_lock_u(surf_gbl, dd_gbl, owned_node, owned_node_id)
+            return .Handled(i32_to_rax(DDERR_OUTOFMEMORY))
+        }
+        raw_wr_u64(ld_va, OFF_LOCKDATA_LP_DD, dd_gbl)
+        raw_wr_u64(ld_va, OFF_LOCKDATA_LP_SURF, surf_lcl)
+        raw_wr_u32(ld_va, OFF_LOCKDATA_HAS_RECT, if has_rect { 1u32 } else { 0u32 })
+        if has_rect { raw_wr_rect(ld_va, OFF_LOCKDATA_RECT, req_rect) }
+        raw_wr_i32(ld_va, OFF_LOCKDATA_DDRVAL, DD_OK)
+        raw_wr_u64(ld_va, OFF_LOCKDATA_LOCK_CB, data_cb)
+        raw_wr_u32(ld_va, OFF_LOCKDATA_FLAGS, dw_flags & DDLOCK_DRIVER_MASK)
+
+        for attempt in 0u32..MIP_MAX_WAIT_RETRIES {
+            if attempt > 0u32 && !Win32T3Gfx3Host.valid_callback(invoke_fn) {
+                handled = 0u32
+                break
+            }
+            handled = match Win32T3Gfx3Host.call_guest8(invoke_fn, ld_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
+                .Some(ret) => low_u32(ret)
+                .None => 0u32
+            }
+            dd_rval = raw_rd_i32(ld_va, OFF_LOCKDATA_DDRVAL)
+            if handled == DDHAL_DRIVER_HANDLED
+                && dd_rval == DDERR_WASSTILLDRAWING
+                && (dw_flags & DDLOCK_WAIT) != 0u32
+            {
+                continue
+            }
+            break
+        }
+        surf_data = raw_rd_u64(ld_va, OFF_LOCKDATA_SURF_DATA)
+        dd_rval = raw_rd_i32(ld_va, OFF_LOCKDATA_DDRVAL)
+        gfx3_heap_free_u(ld_va)
+    }
+
+    if handled != DDHAL_DRIVER_HANDLED {
+        if is_accessible(lp_bits, 8u64, true) {
+            port_guest_mem.GuestMemSys.wr_u64(lp_bits, INVALID_LOCK_BITS_SENTINEL)
+        }
+        gfx3_rollback_lock_u(surf_gbl, dd_gbl, owned_node, owned_node_id)
+        return .Handled(i32_to_rax(DDERR_SURFACEBUSY))
+    }
+
+    if dd_rval == DD_OK {
+        if surf_data == BADBAD_LOCK_BITS_SENTINEL && (dw_flags & DDILOCK_CHECK_BADBAD) != 0u32 {
+            dd_rval = DDERR_CANTLOCKSURFACE
+        }
+        if !is_accessible(lp_bits, 8u64, true) {
+            gfx3_rollback_lock_u(surf_gbl, dd_gbl, owned_node, owned_node_id)
+            return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+        }
+        port_guest_mem.GuestMemSys.wr_u64(lp_bits, surf_data)
+    }
+
+    if dd_rval != DD_OK {
+        gfx3_rollback_lock_u(surf_gbl, dd_gbl, owned_node, owned_node_id)
+        return .Handled(i32_to_rax(dd_rval))
+    }
+
+    let no_syslock = (dw_flags & DDLOCK_NOSYSLOCK) != 0u32
+    if owned_node != 0u64 {
+        let node_live = false
+        if Win32T3Gfx3StateLease.take() is .Some(st) {
+            node_live = finish_owned_rect_node(mut st, owned_node, owned_node_id, surf_data, need_win16_lock && no_syslock)
+            Win32T3Gfx3StateLease.put(move st)
+        }
+        if node_live && need_win16_lock && !no_syslock && is_accessible(dd_gbl, DD_GBL_MIN_SIZE, true) {
+            let w16 = sat_add_u32(raw_rd_u32(dd_gbl, OFF_DD_GBL_WIN16_LOCK_CNT), 1u32)
+            raw_wr_u32(dd_gbl, OFF_DD_GBL_WIN16_LOCK_CNT, w16)
+        }
+    } else if need_win16_lock {
+        if no_syslock {
+            if is_accessible(surf_gbl, SURF_GBL_MIN_SIZE, true) {
+                let gf = raw_rd_u32(surf_gbl, OFF_SURF_GBL_FLAGS) | DDRAWISURFGBL_LOCKNOTHOLDINGWIN16LOCK
+                raw_wr_u32(surf_gbl, OFF_SURF_GBL_FLAGS, gf)
+            }
+        } else if is_accessible(dd_gbl, DD_GBL_MIN_SIZE, true) {
+            let w16 = sat_add_u32(raw_rd_u32(dd_gbl, OFF_DD_GBL_WIN16_LOCK_CNT), 1u32)
+            raw_wr_u32(dd_gbl, OFF_DD_GBL_WIN16_LOCK_CNT, w16)
+        }
+    }
+    .Handled(i32_to_rax(DD_OK))
+}
+
+priv fn ddrawi_internal_unlock_u(
+    surf_lcl: u64,
+    lp_surface_data: u64,
+    lp_rect: u64,
+    dw_flags: u32,
+) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease } {
+    if !is_accessible(surf_lcl, SURF_LCL_MIN_SIZE, false) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+    let surf_more = raw_rd_u64(surf_lcl, OFF_SURF_LCL_MORE)
+    let surf_gbl = raw_rd_u64(surf_lcl, OFF_SURF_LCL_GBL)
+    if !is_accessible(surf_more, SURF_MORE_MIN_SIZE_UNLOCK, false)
+        || !is_accessible(surf_gbl, SURF_GBL_MIN_SIZE, true)
+    {
+        return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+    }
+    let dd_lcl = raw_rd_u64(surf_more, OFF_SURF_MORE_DD_LCL)
+    if !is_accessible(dd_lcl, DD_LCL_MIN_SIZE_UNLOCK, false) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+    let dd_gbl = raw_rd_u64(dd_lcl, OFF_DD_LCL_GBL)
+    if !is_accessible(dd_gbl, DD_GBL_MIN_SIZE, true) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+
+    let usage = raw_rd_u32(surf_gbl, OFF_SURF_GBL_USAGE_COUNT)
+    if usage == 0u32 { return .Handled(i32_to_rax(DDERR_NOTLOCKED)) }
+
+    let lcl_flags = raw_rd_u32(surf_lcl, OFF_SURF_LCL_FLAGS)
+    let dds_caps = raw_rd_u32(surf_lcl, OFF_SURF_LCL_CAPS)
+    let ddcb = raw_rd_u64(dd_lcl, OFF_DD_LCL_DDCB)
+    let (invoke_fn, data_cb) = if ddcb == 0u64 {
+        (0u64, 0u64)
+    } else if is_accessible(ddcb, DDCB_MIN_SIZE, false) {
+        let use_hel = (dds_caps & DDSCAPS_SYSTEMMEMORY) != 0u32 || (lcl_flags & DDRAWISURF_HELCB) != 0u32
+        let is_exebuf = (dds_caps & DDSCAPS_EXECUTEBUFFER) != 0u32
+        select_ddhal_unlock_cbs(ddcb, use_hel, is_exebuf)
+    } else {
+        return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+    }
+    if data_cb != 0u64 && invoke_fn != 0u64 && !Win32T3Gfx3Host.valid_callback(invoke_fn) {
+        return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+    }
+
+    let rect_list = raw_rd_u64(surf_gbl, OFF_SURF_GBL_RECT_LIST)
+    let held_win16 = false
+    let unlinked_node = 0u64
+    if rect_list != 0u64 {
+        if lp_rect == 0u64 && lp_surface_data == 0u64 {
+            if !is_accessible(rect_list, RECT_LIST_SIZE, false) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+            if raw_rd_u64(rect_list, OFF_RECT_LIST_LINK) != 0u64 { return .Handled(i32_to_rax(DDERR_INVALIDRECT)) }
+            if raw_rd_u64(rect_list, OFF_RECT_LIST_OWNER) != dd_lcl { return .Handled(i32_to_rax(DDERR_NOTLOCKED)) }
+            let rflags = raw_rd_u32(rect_list, OFF_RECT_LIST_FLAGS)
+            raw_wr_u64(surf_gbl, OFF_SURF_GBL_RECT_LIST, 0u64)
+            held_win16 = (rflags & ACCESSRECT_NOTHOLDINGWIN16LOCK) == 0u32
+            unlinked_node = rect_list
+        } else {
+            let has_want = lp_rect != 0u64
+            let want_rect = if has_want { raw_rd_rect(lp_rect, 0u64) } else { Rect {} }
+            let prev = 0u64
+            let cur = rect_list
+            let visited: Set<u64> = Set.new()
+            let found = false
+            let f_prev = 0u64
+            let f_node = 0u64
+            let f_next = 0u64
+            let f_flags = 0u32
+            while cur != 0u64 && visited.len() < MIP_MAX_LIST_STEPS {
+                if !visited.insert(cur) || !is_accessible(cur, RECT_LIST_SIZE, false) {
+                    return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+                }
+                let next = raw_rd_u64(cur, OFF_RECT_LIST_LINK)
+                let matched = if has_want {
+                    rect_equals(raw_rd_rect(cur, OFF_RECT_LIST_RECT), want_rect)
+                } else {
+                    raw_rd_u64(cur, OFF_RECT_LIST_SURF_DATA) == lp_surface_data
+                }
+                if matched {
+                    if raw_rd_u64(cur, OFF_RECT_LIST_OWNER) != dd_lcl { return .Handled(i32_to_rax(DDERR_NOTLOCKED)) }
+                    found = true
+                    f_prev = prev
+                    f_node = cur
+                    f_next = next
+                    f_flags = raw_rd_u32(cur, OFF_RECT_LIST_FLAGS)
+                    break
+                }
+                prev = cur
+                cur = next
+            }
+            if !found {
+                return .Handled(i32_to_rax(if cur != 0u64 { DDERR_INVALIDPARAMS } else { DDERR_NOTLOCKED }))
+            }
+            if f_prev == 0u64 {
+                raw_wr_u64(surf_gbl, OFF_SURF_GBL_RECT_LIST, f_next)
+            } else {
+                if !is_accessible(f_prev, RECT_LIST_SIZE, true) { return .Handled(i32_to_rax(DDERR_INVALIDPARAMS)) }
+                raw_wr_u64(f_prev, OFF_RECT_LIST_LINK, f_next)
+            }
+            held_win16 = (f_flags & ACCESSRECT_NOTHOLDINGWIN16LOCK) == 0u32
+            unlinked_node = f_node
+        }
+    } else {
+        let gflags = raw_rd_u32(surf_gbl, OFF_SURF_GBL_FLAGS)
+        raw_wr_u32(surf_gbl, OFF_SURF_GBL_FLAGS, gflags & bitnot32(DDRAWISURFGBL_LOCK_STATE_MASK))
+        held_win16 = (gflags & DDRAWISURFGBL_LOCKNOTHOLDINGWIN16LOCK) == 0u32
+    }
+
+    if unlinked_node != 0u64 {
+        let .Some(st) = Win32T3Gfx3StateLease.take() else { return .StateUnavailable }
+        retire_owned_rect_node(mut st, unlinked_node, surf_gbl)
+        Win32T3Gfx3StateLease.put(move st)
+    }
+
+    raw_wr_u32(surf_gbl, OFF_SURF_GBL_USAGE_COUNT, usage - 1u32)
+    let gbl_flags = raw_rd_u32(surf_gbl, OFF_SURF_GBL_FLAGS)
+    if (gbl_flags & DDRAWISURFGBL_SYSMEMREQUESTED) == 0u32 {
+        let lock_cnt = sat_sub_u32(raw_rd_u32(dd_gbl, OFF_DD_GBL_SURFACE_LOCK_COUNT), 1u32)
+        raw_wr_u32(dd_gbl, OFF_DD_GBL_SURFACE_LOCK_COUNT, lock_cnt)
+    }
+
+    let ddrval = DD_OK
+    if data_cb != 0u64 && invoke_fn != 0u64 {
+        if gfx3_heap_alloc_zero_u(DDHAL_UNLOCKDATA_SIZE) is .Some(ud_va) && ud_va != 0u64 {
+            raw_wr_u64(ud_va, OFF_UNLOCKDATA_LP_DD, dd_gbl)
+            raw_wr_u64(ud_va, OFF_UNLOCKDATA_LP_SURF, surf_lcl)
+            raw_wr_i32(ud_va, OFF_UNLOCKDATA_DDRVAL, DD_OK)
+            raw_wr_u64(ud_va, OFF_UNLOCKDATA_UNLOCK_CB, data_cb)
+            if Win32T3Gfx3Host.call_guest8(invoke_fn, ud_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) is .Some(ret) {
+                if low_u32(ret) == DDHAL_DRIVER_HANDLED {
+                    ddrval = raw_rd_i32(ud_va, OFF_UNLOCKDATA_DDRVAL)
+                }
+            }
+            gfx3_heap_free_u(ud_va)
+        }
+    }
+
+    let win16_cond = ((dw_flags & DDILOCK_SURFACE_WIN16) != 0u32 && (gbl_flags & DDRAWISURFGBL_SYSMEMREQUESTED) == 0u32)
+        || ((dw_flags & DDILOCK_VIDMEM_WIN16) != 0u32 && (dds_caps & DDSCAPS_VIDEOMEMORY) != 0u32)
+    if win16_cond
+        && held_win16
+        && is_accessible(dd_gbl, DD_GBL_MIN_SIZE, true)
+        && (raw_rd_u32(dd_gbl, OFF_DD_GBL_FLAGS) & DDRAWI_DISPLAYDRV) != 0u32
+    {
+        let w16 = raw_rd_u32(dd_gbl, OFF_DD_GBL_WIN16_LOCK_CNT)
+        if w16 != 0u32 {
+            raw_wr_u32(dd_gbl, OFF_DD_GBL_WIN16_LOCK_CNT, w16 - 1u32)
+        }
+    }
+    .Handled(i32_to_rax(ddrval))
+}
+
+/// Dispatch `GetNextMipMap`, `InternalLock`, and `InternalUnlock` without holding
+/// `SLOT_T3_GFX_3` across DDRAWI guest callbacks. All other exports return `.Fallback`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Gfx3UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host, Win32T3Gfx3StateLease } {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    if id == EXPORT_ID_GET_NEXT_MIP_MAP {
+        return .Handled(get_next_mip_map(a.rcx))
+    }
+    if id == EXPORT_ID_INTERNAL_LOCK {
+        let lp_surf_lcl = a.rcx
+        let lp_bits = a.rdx
+        let lp_rect = a.r8
+        let dw_flags = a.u32(3u64)
+        if lp_surf_lcl == 0u64 || !is_accessible(lp_bits, 8u64, true) {
+            return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+        }
+        if lp_rect != 0u64 && !is_accessible(lp_rect, 16u64, false) {
+            return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+        }
+        return match Win32T3Gfx3Host.ddraw_lookup_live_surface(lp_surf_lcl) {
+            .Live(surf_id) => {
+                Win32T3Gfx3Host.ddraw_release_surface_pin(surf_id)
+                .Fallback
+            }
+            .ForgedOrRetired => .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+            .NotRuntime => ddrawi_internal_lock_u(lp_surf_lcl, lp_bits, lp_rect, dw_flags)
+        }
+    }
+    if id == EXPORT_ID_INTERNAL_UNLOCK {
+        let lp_surf_lcl = a.rcx
+        let lp_surface_data = a.rdx
+        let lp_rect = a.r8
+        let dw_flags = a.u32(3u64)
+        if lp_surf_lcl == 0u64 {
+            return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+        }
+        if lp_rect != 0u64 && !is_accessible(lp_rect, 16u64, false) {
+            return .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+        }
+        return match Win32T3Gfx3Host.ddraw_lookup_live_surface(lp_surf_lcl) {
+            .Live(surf_id) => {
+                Win32T3Gfx3Host.ddraw_release_surface_pin(surf_id)
+                .Fallback
+            }
+            .ForgedOrRetired => .Handled(i32_to_rax(DDERR_INVALIDPARAMS))
+            .NotRuntime => ddrawi_internal_unlock_u(lp_surf_lcl, lp_surface_data, lp_rect, dw_flags)
+        }
+    }
+    .Fallback
+}
