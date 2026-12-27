@@ -572,58 +572,15 @@ priv layer WaveWinStorageCHost(
     fn validate_owner_window(hwnd: u64) -> u32 { ws_validate_owner(hwnd) }
 
     fn open_string_resource_store(dll: str, mui: str) -> Option<u64> {
-        let saved = ws_get_last_error()
-        defer ws_set_last_error(saved)
-        let cands: Vec<str> = []
-        let sbuf = ws_scratch_alloc(528u64)
-        let sys_dir = ""
-        if sbuf != 0u64 {
-            let slen = ws_u32(ws_call_export("kernel32.dll", "GetSystemDirectoryW", [sbuf, 260u64]) ?? 0u64)
-            if slen > 0u32 && slen < 260u32 {
-                let raw = ws_read_wstr(sbuf, slen.to_u64() + 1u64)
-                sys_dir = if raw.ends_with("\\") || raw.ends_with("/") {
-                    raw[0u64..(raw.len() - 1u64)].clone()
-                } else {
-                    move raw
-                }
-            }
-            ws_scratch_free(sbuf)
-        }
-        if !mui.is_empty() {
-            if !sys_dir.is_empty() {
-                cands.push("$sys_dir\\en-US\\$mui")
-                cands.push("$sys_dir\\$mui")
-            }
-            cands.push("en-US\\$mui")
-            cands.push(mui.clone())
-        }
-        if !dll.is_empty() {
-            if !sys_dir.is_empty() {
-                cands.push("$sys_dir\\$dll")
-            }
-            cands.push(dll.clone())
-        }
-        for i in 0u64..cands.len() {
-            let dva = ws_stage_u16z(cands[i])
-            if dva == 0u64 { continue }
-            let hm = ws_fwd_u64(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 0u64, [dva, 0u64, 2u64]) ?? 0u64
-            ws_scratch_free(dva)
-            if hm != 0u64 { return .Some(hm) }
-        }
-        .None
+        ws_mui_open_store(dll, mui)
     }
 
     fn load_string_resource(store_id: u64, id: u32, max_cch: u32) -> Option<Vec<u16>> {
-        let cap = std.num.min(if max_cch == 0u32 { 256u64 } else { max_cch.to_u64() }, 4096u64)
-        let bva = ws_scratch_alloc(cap * 2u64)
-        if bva == 0u64 { return .None }
-        defer ws_scratch_free(bva)
-        let n = ws_i32(ws_call_export("user32.dll", "LoadStringW", [store_id, id.to_u64(), bva, cap]) ?? 0u64)
-        if n <= 0i32 { .None } else { .Some(ws_read_u16_n(bva, std.num.min(n.to_u64(), cap))) }
+        ws_mui_load_string(store_id, id, max_cch)
     }
 
     fn close_string_resource_store(store_id: u64) {
-        if store_id != 0u64 { let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, [store_id]) }
+        ws_mui_close_store(store_id)
     }
 
     fn format_system_message(hr: i32, has_arg1: bool, arg1: [u16]) -> Option<Vec<u16>> {

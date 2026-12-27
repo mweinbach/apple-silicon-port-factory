@@ -326,6 +326,92 @@ priv fn mapi_hr_dispatch_notifications_u(flags: u32) -> Mapi32ExtUnlockedResult 
     .Handled(hr_ret(S_OK))
 }
 
+/// Cooperative idle tick that releases `Mapi32ExtState` across the guest
+/// `FNIDLE` callback so routines can self-deregister, disable, or change
+/// themselves without tripping slot `0x7B` `BUSY` re-entrancy.
+pub fn dispatch_idle_tick_unlocked() -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Mapi32ExtHost, Mapi32ExtStateLease
+} {
+    let tid = Mapi32ExtHost.current_thread_id()
+    let busy = Mapi32ExtHost.queue_is_busy_for_idle()
+    let quit = Mapi32ExtHost.has_pending_quit()
+    let now = Mapi32ExtHost.interrupt_time_100ns()
+    let input = idle_last_input_100ns(now)
+    let .Some(st0) = Mapi32ExtStateLease.take() else {
+        Mapi32ExtHost.idle_schedule(tid, .Some(sat_add64(now, TICKS_PER_CSEC)))
+        return .None
+    }
+    if st0.destroyed || !st0.idle_active || tid != st0.idle_owner_tid {
+        Mapi32ExtStateLease.put(move st0)
+        return .None
+    }
+    let owner_tid = st0.idle_owner_tid
+    let chosen_idx: Option<u64> = .None
+    if !quit {
+        let best_pri: i16 = -32768i16
+        for i in 0u64..st0.idle_jobs.len() {
+            let job = st0.idle_jobs[i]
+            if idle_routine_enabled(job) && (!busy || job.priority > 0i16) && idle_routine_deadline(job, input) <= now {
+                if chosen_idx.is_none() || job.priority >= best_pri {
+                    chosen_idx = .Some(i)
+                    best_pri = job.priority
+                }
+            }
+        }
+    }
+    let to_call: Option<(u32, u64, u64)> = .None
+    if chosen_idx is .Some(idx) {
+        let job = st0.idle_jobs[idx]
+        st0.idle_jobs.items[idx] = IdleRoutine {
+            tag: job.tag
+            callback: job.callback
+            context: job.context
+            priority: job.priority
+            period: job.period
+            options: job.options
+            started: now
+            called: true
+        }
+        st0.idle_running_tag = job.tag
+        if is_valid_fn_target(st0, job.callback) {
+            to_call = .Some((job.tag, job.callback, job.context))
+        } else {
+            let kept: Vec<IdleRoutine> = []
+            for i in 0u64..st0.idle_jobs.len() {
+                let r = st0.idle_jobs[i]
+                if r.tag != job.tag || r.callback != job.callback { kept.push(r) }
+            }
+            st0.idle_jobs = move kept
+            st0.idle_running_tag = 0u32
+        }
+    }
+    Mapi32ExtStateLease.put(move st0)
+    if to_call is .Some((_, cb, ctx)) {
+        let _ = Mapi32ExtHost.call_guest8(cb, ctx, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+    let now2 = Mapi32ExtHost.interrupt_time_100ns()
+    let input2 = idle_last_input_100ns(now2)
+    let next_sched: Option<(u64, Option<u64>)> = .None
+    if Mapi32ExtStateLease.take() is .Some(st1) {
+        st1.idle_running_tag = 0u32
+        if !st1.destroyed && st1.idle_active {
+            st1.idle_posted = false
+            st1.idle_retry_100ns = sat_add64(now2, TICKS_PER_CSEC)
+            let next = next_idle_deadline(st1, input2)
+            next_sched = .Some((st1.idle_owner_tid, next))
+        }
+        Mapi32ExtStateLease.put(move st1)
+    }
+    match next_sched {
+        .Some((otid, next)) => {
+            let _ = owner_tid
+            Mapi32ExtHost.idle_schedule(otid, next)
+            next
+        }
+        .None => .None
+    }
+}
+
 /// Dispatch threaded advise-sink entry points and `WNDPROC_NOTIFY_VA` without
 /// holding `Mapi32ExtState` across window creation/destruction or `OnNotify`.
 pub fn try_dispatch_unlocked(

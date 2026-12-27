@@ -327,6 +327,268 @@ priv fn wsa_ftc_create_instance_u(
     .Handled(i32_to_rax(hr))
 }
 
+priv fn wsa_scratch_alloc_u(bytes: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, WinstorageAStateLease
+} {
+    let .Some(st) = WinstorageAStateLease.take() else { return .None }
+    let va = scratch_alloc(mut st, bytes)
+    WinstorageAStateLease.put(move st)
+    va
+}
+
+priv fn wsa_scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, WinstorageAStateLease } {
+    if va != 0u64 {
+        if WinstorageAStateLease.take() is .Some(st) {
+            scratch_free(mut st, va)
+            WinstorageAStateLease.put(move st)
+        }
+    }
+}
+
+priv fn wsa_writable_guest_u(addr: u64, len: u64) -> bool needs { WinstorageAHost, WinstorageAStateLease } {
+    let .Some(st) = WinstorageAStateLease.take() else { return false }
+    let ok = !st.destroyed && writable_guest(st, addr, len)
+    WinstorageAStateLease.put(move st)
+    ok
+}
+
+priv fn wsa_com_call_hr_checked_u(
+    obj: u64,
+    slot: u32,
+    args: [u64],
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    let _ = validated_com_method(obj, slot)?
+    let .Some(rax) = wsa_call_com_raw_u(obj, slot, args) else { return .Err(E_POINTER) }
+    .Ok((rax & 0xFFFF_FFFFu64).to_u32().cast_signed())
+}
+
+priv fn wsa_pv_clear_u(pv: [u8]) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if pv.len() < PROPVARIANT_SIZE { return }
+    let vt = std.bytes.load_u16_le(pv, 0u64)
+    if vt == VT_EMPTY || (vt & VT_BYREF) != 0u16 { return }
+    if vt == VT_LPWSTR || vt == VT_LPSTR || vt == VT_CLSID {
+        let p = std.bytes.load_u64_le(pv, 8u64)
+        if p != 0u64 { let _ = WinstorageAHost.co_task_mem_free(p) }
+    } else if vt == VT_BSTR {
+        let b = std.bytes.load_u64_le(pv, 8u64)
+        if b >= 4u64 && readable(b - 4u64, 4u64) { let _ = WinstorageAHost.bstr_free(b) }
+    } else if vt == VT_DISPATCH || vt == VT_UNKNOWN || vt == VT_STREAM || vt == VT_STORAGE || vt == VT_STREAMED_OBJECT || vt == VT_STORED_OBJECT {
+        wsa_com_release_u(std.bytes.load_u64_le(pv, 8u64))
+    } else if vt == VT_BLOB || vt == VT_BLOB_OBJECT || vt == VT_BSTR_BLOB {
+        let p = std.bytes.load_u64_le(pv, 16u64)
+        if p != 0u64 { let _ = WinstorageAHost.co_task_mem_free(p) }
+    }
+}
+
+priv fn wsa_get_app_id_root_u(folder: u64) -> Result<Option<(u64, u64, u64)>, i32> needs {
+    port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease
+} {
+    let .Some(sc) = wsa_scratch_alloc_u(48u64) else { return .Err(E_OUTOFMEMORY) }
+    defer wsa_scratch_free_u(sc)
+    let ha = wsa_com_call_hr_checked_u(folder, 6u32, [SFGAO_FS_OR_STORAGE.to_u64(), sc])?
+    let attrib = guest_rd_u32(sc) ?? 0u32
+    if ha < 0i32 || attrib != 0u32 { return if ha < 0i32 { .Err(ha) } else { .Ok(.None) } }
+    let cur = match wsa_com_qi_u(folder, IID_ISHELL_ITEM2) {
+        .Ok(i) => i
+        .Err(hr) => return if hr == E_NOINTERFACE { .Ok(.None) } else { .Err(hr) }
+    }
+    if validated_com_method(cur, 2u32) is .Err(eh) { return .Err(eh) }
+    let seen: Vec<u64> = []
+    let _ = write_pkey(sc, FMTID_APP_USER_MODEL, PID_APP_USER_MODEL_ID)
+    for _ in 0u64..MAX_PARENT_DEPTH {
+        if seen.contains(cur) { wsa_com_release_u(cur); return .Ok(.None) }
+        seen.push(cur)
+        let _ = (try port_guest_mem.zero(sc + 24u64, PROPVARIANT_SIZE)).is_ok()
+        let hp = match wsa_com_call_hr_checked_u(cur, 13u32, [sc, sc + 24u64]) {
+            .Ok(h) => h
+            .Err(h) => { wsa_com_release_u(cur); return .Err(h) }
+        }
+        let .Some(pv_bytes) = guest_read_vec(sc + 24u64, PROPVARIANT_SIZE) else {
+            wsa_com_release_u(cur)
+            return .Err(E_POINTER)
+        }
+        let vt = std.bytes.load_u16_le(pv_bytes.view_of(), 0u64)
+        if hp >= 0i32 && vt != VT_EMPTY {
+            let ex = extract_validated_app_id(pv_bytes.view_of())
+            wsa_pv_clear_u(pv_bytes.view_of())
+            match ex {
+                .Ok((id_va, id_bytes)) => return .Ok(.Some((cur, id_va, id_bytes)))
+                .Err(eh) => { wsa_com_release_u(cur); return .Err(eh) }
+            }
+        }
+        wsa_pv_clear_u(pv_bytes.view_of())
+        let _ = guest_wr_u64(sc + 24u64, 0u64)
+        let hpar = match wsa_com_call_hr_checked_u(cur, 4u32, [sc + 24u64]) {
+            .Ok(h) => h
+            .Err(h) => { wsa_com_release_u(cur); return .Err(h) }
+        }
+        let parent_raw = guest_rd_u64(sc + 24u64) ?? 0u64
+        wsa_com_release_u(cur)
+        if hpar < 0i32 || parent_raw == 0u64 { return .Ok(.None) }
+        if validated_com_method(parent_raw, 2u32) is .Err(eh) { return .Err(eh) }
+        let next = match wsa_com_qi_u(parent_raw, IID_ISHELL_ITEM2) {
+            .Ok(n) => { wsa_com_release_u(parent_raw); n }
+            .Err(hr) => {
+                wsa_com_release_u(parent_raw)
+                return if hr == E_NOINTERFACE { .Ok(.None) } else { .Err(hr) }
+            }
+        }
+        if validated_com_method(next, 2u32) is .Err(eh) { return .Err(eh) }
+        cur = next
+    }
+    wsa_com_release_u(cur)
+    .Ok(.None)
+}
+
+priv fn wsa_commit_parent_appid_u(
+    out_id: u64,
+    out_item: u64,
+    out_exp: u64,
+    app_id_va: u64,
+    app_id_bytes: u64,
+    resolved_item: u64,
+    is_explorer: bool,
+    hr_final: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    let ok_w = wsa_writable_guest_u(out_id, 8u64)
+        && (out_item == 0u64 || wsa_writable_guest_u(out_item, 8u64))
+        && (out_exp == 0u64 || wsa_writable_guest_u(out_exp, 4u64))
+    if !ok_w {
+        let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+        wsa_com_release_u(resolved_item)
+        return E_POINTER
+    }
+    if appid_outputs_alias(out_id, out_item, out_exp) || appid_outputs_alias_span(out_id, out_item, out_exp, app_id_va, app_id_bytes) {
+        let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+        wsa_com_release_u(resolved_item)
+        return E_INVALIDARG
+    }
+    if resolved_item != 0u64 {
+        if validated_com_method(resolved_item, 2u32) is .Err(eh) {
+            let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+            wsa_com_release_u(resolved_item)
+            return eh
+        }
+        let vt = guest_rd_u64(resolved_item) ?? 0u64
+        if appid_outputs_alias_span(out_id, out_item, out_exp, resolved_item, 8u64) || appid_outputs_alias_span(out_id, out_item, out_exp, vt, 24u64) {
+            let _ = WinstorageAHost.co_task_mem_free(app_id_va)
+            wsa_com_release_u(resolved_item)
+            return E_INVALIDARG
+        }
+    }
+    let _ = guest_wr_u64(out_id, app_id_va)
+    if resolved_item != 0u64 { let _ = guest_wr_u64(out_item, resolved_item) }
+    if out_exp != 0u64 { let _ = guest_wr_u32(out_exp, (if is_explorer { WIN32_TRUE } else { WIN32_FALSE }).cast_unsigned()) }
+    hr_final
+}
+
+priv fn wsa_resolve_item_u(
+    resolver: u64,
+    slot: u32,
+    arg0: u64,
+    sc: u64,
+    out_app_item: u64,
+) -> Result<(u64, i32), i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if out_app_item == 0u64 { return .Ok((0u64, S_OK)) }
+    if resolver == 0u64 { return .Err(E_POINTER) }
+    let _ = guest_wr_u64(sc, 0u64)
+    let hr = wsa_com_call_hr_checked_u(resolver, slot, [arg0, sc])?
+    let raw = guest_rd_u64(sc) ?? 0u64
+    if hr < 0i32 || raw == 0u64 || validated_com_method(raw, 2u32).is_err() {
+        return .Err(if hr < 0i32 { hr } else { E_POINTER })
+    }
+    .Ok((raw, hr))
+}
+
+priv fn wsa_determine_parent_appid_u(
+    app_resolver: u64,
+    folder_item: u64,
+    out_app_item: u64,
+    out_app_id: u64,
+    out_is_explorer: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if out_app_id == 0u64 || !wsa_writable_guest_u(out_app_id, 8u64) { return E_POINTER }
+    if appid_outputs_alias(out_app_id, out_app_item, out_is_explorer) { return E_INVALIDARG }
+    if (folder_item != 0u64 && appid_outputs_alias_span(out_app_id, out_app_item, out_is_explorer, folder_item, 8u64))
+        || (app_resolver != 0u64 && appid_outputs_alias_span(out_app_id, out_app_item, out_is_explorer, app_resolver, 8u64))
+    {
+        return E_INVALIDARG
+    }
+    write_null_out(out_app_id)
+    if out_app_item != 0u64 {
+        if !wsa_writable_guest_u(out_app_item, 8u64) { return E_POINTER }
+        write_null_out(out_app_item)
+    }
+    if out_is_explorer != 0u64 {
+        if !wsa_writable_guest_u(out_is_explorer, 4u64) { return E_POINTER }
+        let _ = guest_wr_u32(out_is_explorer, WIN32_FALSE.cast_unsigned())
+    }
+    if folder_item == 0u64 { return E_POINTER }
+    if validated_com_method(folder_item, 1u32) is .Err(eh) { return eh }
+    if validated_com_method(folder_item, 2u32) is .Err(eh) { return eh }
+    wsa_com_add_ref_u(folder_item)
+    defer wsa_com_release_u(folder_item)
+    let resolver: u64 = if out_app_item != 0u64 && app_resolver != 0u64 {
+        if validated_com_method(app_resolver, 1u32) is .Err(eh) { return eh }
+        if validated_com_method(app_resolver, 2u32) is .Err(eh) { return eh }
+        wsa_com_add_ref_u(app_resolver)
+        app_resolver
+    } else {
+        0u64
+    }
+    defer wsa_com_release_u(resolver)
+    let item2 = match wsa_com_qi_u(folder_item, IID_ISHELL_ITEM2) {
+        .Ok(i) => i
+        .Err(hr) => return hr
+    }
+    defer wsa_com_release_u(item2)
+    let .Some(sc) = wsa_scratch_alloc_u(32u64) else { return E_OUTOFMEMORY }
+    defer wsa_scratch_free_u(sc)
+    let ha = match wsa_com_call_hr_checked_u(folder_item, 6u32, [SFGAO_FS_OR_STORAGE.to_u64(), sc]) {
+        .Ok(h) => h
+        .Err(h) => return h
+    }
+    let attrib = guest_rd_u32(sc) ?? 0u32
+    if ha < 0i32 { return ha }
+    if attrib == 0u32 {
+        let _ = write_pkey(sc, FMTID_APP_USER_MODEL, PID_APP_USER_MODEL_ID)
+        let _ = guest_wr_u64(sc + 24u64, 0u64)
+        let hd = match wsa_com_call_hr_checked_u(item2, 17u32, [sc, sc + 24u64]) {
+            .Ok(h) => h
+            .Err(h) => return h
+        }
+        let direct_id = guest_rd_u64(sc + 24u64) ?? 0u64
+        if hd >= 0i32 {
+            if direct_id != 0u64 { let _ = WinstorageAHost.co_task_mem_free(direct_id) }
+            return DESTS_E_DIRECT_APPID
+        }
+        match wsa_get_app_id_root_u(folder_item) {
+            .Err(hr) => return hr
+            .Ok(.Some((root_item2, app_id_va, app_id_bytes))) => {
+                let res = wsa_resolve_item_u(resolver, 14u32, root_item2, sc, out_app_item)
+                wsa_com_release_u(root_item2)
+                match res {
+                    .Err(hr) => { let _ = WinstorageAHost.co_task_mem_free(app_id_va); return hr }
+                    .Ok((resolved_item, hr_final)) => return wsa_commit_parent_appid_u(
+                        out_app_id, out_app_item, out_is_explorer, app_id_va, app_id_bytes, resolved_item, false, hr_final,
+                    )
+                }
+            }
+            .Ok(.None) => {}
+        }
+    }
+    let (exp_va, exp_bytes) = match alloc_cotask_wide(EXPLORER_APP_ID) {
+        .Ok(pair) => pair
+        .Err(_) => return E_OUTOFMEMORY
+    }
+    match wsa_resolve_item_u(resolver, 8u32, exp_va, sc, out_app_item) {
+        .Err(hr) => { let _ = WinstorageAHost.co_task_mem_free(exp_va); hr }
+        .Ok((resolved_item, hr_final)) => wsa_commit_parent_appid_u(
+            out_app_id, out_app_item, out_is_explorer, exp_va, exp_bytes, resolved_item, true, hr_final,
+        )
+    }
+}
+
 priv fn wsa_lookup_com_u(
     this_va: u64,
     expected_kind: u32,
@@ -343,8 +605,28 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinstorageAUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
-    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(3u32) {
-        return wsa_ftc_create_instance_u(a.rdx, a.r8)
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(eid) {
+        if eid == 3u32 {
+            return wsa_ftc_create_instance_u(a.rdx, a.r8)
+        }
+        if eid == 14u32 {
+            let .Some(st) = WinstorageAStateLease.take() else { return .StateUnavailable }
+            let dead = st.destroyed
+            WinstorageAStateLease.put(move st)
+            if dead { return .Handled(i32_to_rax(E_INVALIDARG)) }
+            return .Handled(i32_to_rax(wsa_determine_parent_appid_u(
+                a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64),
+            )))
+        }
+        if eid == 75u32 {
+            let .Some(st) = WinstorageAStateLease.take() else { return .StateUnavailable }
+            let dead = st.destroyed
+            WinstorageAStateLease.put(move st)
+            if dead { return .Handled(0u64) }
+            return .Handled(i32_to_rax(sh_sys_error_message_box(
+                a.rcx, a.rdx, a.u32(2u64), a.u32(3u64), a.arg(4u64), a.u32(5u64),
+            )))
+        }
     }
     let .Some(target) = decode_vtable_va(va) else { return .Fallback }
     match target.iface {

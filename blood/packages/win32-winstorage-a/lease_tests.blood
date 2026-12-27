@@ -42,6 +42,10 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
         let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageAState>>([]))
         let z = Win64Args.default()
         let create_va = DISPATCH_BASE + 3u64 * DISPATCH_STRIDE
+        let det_va = DISPATCH_BASE + 14u64 * DISPATCH_STRIDE
+        let sys_err_va = DISPATCH_BASE + 75u64 * DISPATCH_STRIDE
+        assert is_dispatch_va(INTERNAL_CONFIRM213_DLGPROC_VA)
+        assert !is_dispatch_va(DISPATCH_END)
         let ftc_qi = lt_wsa_vt(VT_FTC_CONTAINER, 0u32)
         let ftc_add = lt_wsa_vt(VT_FTC_CONTAINER, 1u32)
         let ftc_rel = lt_wsa_vt(VT_FTC_CONTAINER, 2u32)
@@ -52,6 +56,8 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
             assert try_dispatch_unlocked(ftc_add, z) is .Fallback
             assert try_dispatch_unlocked(create_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(det_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(sys_err_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(ftc_qi, z) is .StateUnavailable
             assert try_dispatch_unlocked(ftc_rel, z) is .StateUnavailable
             assert try_dispatch_unlocked(enum_rel, z) is .StateUnavailable
@@ -66,6 +72,8 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
         provide { TestWsaLease(slot.share()) } {
             WinstorageAStateLease.put(move st)
             assert try_dispatch_unlocked(create_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(det_va, z) == .Handled(i32_to_rax(E_POINTER))
+            assert try_dispatch_unlocked(sys_err_va, z) == .Handled(i32_to_rax(IDCANCEL))
             assert try_dispatch_unlocked(ftc_qi, z) == .Handled(i32_to_rax(E_INVALIDARG))
             assert try_dispatch_unlocked(ftc_rel, z) == .Handled(i32_to_rax(E_INVALIDARG))
             assert try_dispatch_unlocked(enum_rel, z) == .Handled(i32_to_rax(E_INVALIDARG))
@@ -78,6 +86,7 @@ test "winstorage_a_lease_fallback_unavailable_and_handled" {
             back.destroy()
             WinstorageAStateLease.put(move back)
             assert try_dispatch_unlocked(create_va, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(det_va, z) == .Handled(i32_to_rax(E_INVALIDARG))
             assert try_dispatch_unlocked(ftc_qi, z) == .Handled(i32_to_rax(E_INVALIDARG))
             assert WinstorageAStateLease.take() is .Some(_)
         }

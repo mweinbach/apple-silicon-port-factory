@@ -1278,3 +1278,90 @@ test "setupapi b devquery filters notifications propsheet cb and map cr" {
         }
     }
 }
+
+priv fn mk_min_pe_version(machine: u16, magic: u16, ms: u32, ls: u32, lang: u16) -> Vec<u8> {
+    let pe: Vec<u8> = Vec.with_capacity(0x600u64)
+    for _ in 0u64..0x600u64 { pe.push(0u8) }
+    // DOS header + e_lfanew = 0x80
+    pe[0u64] = 0x4Du8
+    pe[1u64] = 0x5Au8
+    pe[0x3Cu64] = 0x80u8
+    // PE\0\0 + COFF header (Machine = machine, NumberOfSections = 1, SizeOfOptionalHeader = 0xF0)
+    pe[0x80u64] = 0x50u8
+    pe[0x81u64] = 0x45u8
+    pe[0x84u64] = (machine & 0xFFu16).to_u8()
+    pe[0x85u64] = (machine >> 8u16).to_u8()
+    pe[0x86u64] = 1u8
+    pe[0x94u64] = 0xF0u8
+    // Optional header: Magic, NumberOfRvaAndSizes = 16, ResourceDir RVA = 0x1000, Size = 0x400
+    pe[0x98u64] = (magic & 0xFFu16).to_u8()
+    pe[0x99u64] = (magic >> 8u16).to_u8()
+    let dd_off: u64 = if magic == 0x010Bu16 { 0x98u64 + 96u64 } else { 0x98u64 + 112u64 }
+    pe[dd_off - 4u64] = 16u8
+    pe[dd_off + 17u64] = 0x10u8
+    pe[dd_off + 21u64] = 0x04u8
+    // Single .rsrc section at 0x80 + 24 + 0xF0 = 0x188: VSize=0x400, VAddr=0x1000, RSize=0x400, RPtr=0x200
+    let sec: u64 = 0x188u64
+    pe[sec + 9u64] = 0x04u8
+    pe[sec + 13u64] = 0x10u8
+    pe[sec + 17u64] = 0x04u8
+    pe[sec + 21u64] = 0x02u8
+    // Root dir @ 0x200: 1 ID entry (RT_VERSION=16 -> subdir 0x18)
+    let rb: u64 = 0x200u64
+    pe[rb + 14u64] = 1u8
+    pe[rb + 16u64] = 16u8
+    pe[rb + 20u64] = 0x18u8
+    pe[rb + 23u64] = 0x80u8
+    // Name dir @ 0x218: 1 ID entry (1 -> subdir 0x30)
+    pe[rb + 0x18u64 + 14u64] = 1u8
+    pe[rb + 0x18u64 + 16u64] = 1u8
+    pe[rb + 0x18u64 + 20u64] = 0x30u8
+    pe[rb + 0x18u64 + 23u64] = 0x80u8
+    // Lang dir @ 0x230: 1 ID entry (lang -> data entry 0x48)
+    pe[rb + 0x30u64 + 14u64] = 1u8
+    pe[rb + 0x30u64 + 16u64] = (lang & 0xFFu16).to_u8()
+    pe[rb + 0x30u64 + 17u64] = (lang >> 8u16).to_u8()
+    pe[rb + 0x30u64 + 20u64] = 0x48u8
+    // Data entry @ 0x248: DataRVA = 0x1060, Size = 0xA4
+    pe[rb + 0x48u64] = 0x60u8
+    pe[rb + 0x49u64] = 0x10u8
+    pe[rb + 0x4Cu64] = 0xA4u8
+    // VS_VERSION_INFO node @ 0x260: wLen=0xA4, wValLen=52, wType=0, key="VS_VERSION_INFO\0" (32B -> end 0x286, align4 0x288)
+    let vb: u64 = rb + 0x60u64
+    pe[vb] = 0xA4u8
+    pe[vb + 2u64] = 52u8
+    let key = win32_rt_base.utf8_to_utf16le_z("VS_VERSION_INFO")
+    for i in 0u64..key.len() { pe[vb + 6u64 + i] = key[i] }
+    let ffi = vb + 40u64
+    let sig: [u8; 4] = [0xBDu8, 0x04u8, 0xEFu8, 0xFEu8]
+    for i in 0u64..4u64 { pe[ffi + i] = sig[i] }
+    for i in 0u32..4u32 {
+        pe[ffi + 8u64 + i.to_u64()] = ((ms >> (i * 8u32)) & 0xFFu32).to_u8()
+        pe[ffi + 12u64 + i.to_u64()] = ((ls >> (i * 8u32)) & 0xFFu32).to_u8()
+    }
+    // VarFileInfo @ vb + 92: wLen=72, wValLen=0, key="VarFileInfo\0" (24B -> +30, align4 +32)
+    let vf = vb + 92u64
+    pe[vf] = 72u8
+    let vfk = win32_rt_base.utf8_to_utf16le_z("VarFileInfo")
+    for i in 0u64..vfk.len() { pe[vf + 6u64 + i] = vfk[i] }
+    // Translation @ vf + 32: wLen=40, wValLen=4, key="Translation\0" (24B -> +30, align4 +32)
+    let tr = vf + 32u64
+    pe[tr] = 40u8
+    pe[tr + 2u64] = 4u8
+    let trk = win32_rt_base.utf8_to_utf16le_z("Translation")
+    for i in 0u64..trk.len() { pe[tr + 6u64 + i] = trk[i] }
+    pe[tr + 32u64] = (lang & 0xFFu16).to_u8()
+    pe[tr + 33u64] = (lang >> 8u16).to_u8()
+    pe[tr + 34u64] = 0xB0u8
+    pe[tr + 35u64] = 0x04u8
+    move pe
+}
+
+test "setupapi b pe version fallback accepts machine zero and pe32" {
+    let pe64 = mk_min_pe_version(0u16, 0x020Bu16, 0x000A_0001u32, 0x0002_0003u32, 0x0409u16)
+    assert parse_pe_file_version_fallback(pe64.view_of()) == .Some((0x000A_0001_0002_0003u64, 0x0409u16))
+    let pe32 = mk_min_pe_version(0x014Cu16, 0x010Bu16, 0x0004_0005u32, 0x0006_0007u32, 0x0407u16)
+    assert parse_pe_file_version_fallback(pe32.view_of()) == .Some((0x0004_0005_0006_0007u64, 0x0407u16))
+    assert parse_pe_file_version_fallback([]) is .None
+    assert parse_pe_file_version_fallback(pe64[0u64..0x100u64]) is .None
+}

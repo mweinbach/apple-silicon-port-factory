@@ -484,6 +484,170 @@ pub fn op_center_window_relative_to_parent(hwnd: u64) needs { SetupApiBHost } {
     let _ = SetupApiBHost.move_window(hwnd, px, py, w, h, false)
 }
 
+priv const ERROR_RESOURCE_DATA_NOT_FOUND_VER: u32 = 1812u32
+priv const MAX_VER_IMAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_VER_PE_SECTIONS: u64 = 128u64
+priv const MAX_VER_RSRC_ENTRIES: u64 = 4096u64
+priv const RT_VERSION_ID: u32 = 16u32
+priv const VS_FFI_SIG: u32 = 0xFEEF_04BDu32
+
+priv fn ver_rva_slice(
+    pe: [u8],
+    sec_off: u64,
+    num_sec: u64,
+    rva: u32,
+    len: u64,
+) -> Option<(u64, u64)> {
+    if len == 0u64 { return .None }
+    for i in 0u64..num_sec {
+        let s = sec_off + i * 40u64
+        let vsz = rd_u32_le(pe, s + 8u64).to_u64()
+        let vrva = rd_u32_le(pe, s + 12u64)
+        let rsz = rd_u32_le(pe, s + 16u64).to_u64()
+        let rptr = rd_u32_le(pe, s + 20u64).to_u64()
+        if rva < vrva { continue }
+        let off = (rva - vrva).to_u64()
+        let limit = if vsz != 0u64 && vsz < rsz { vsz } else { rsz }
+        if off >= limit || len > limit - off { return .None }
+        if rptr > pe.len() || off > pe.len() - rptr || len > pe.len() - rptr - off { return .None }
+        return .Some((rptr + off, len))
+    }
+    .None
+}
+
+priv fn ver_rsrc_pick(pe: [u8], r_base: u64, r_len: u64, dir_off: u64, want: u32, want_alt: u32, allow_first: bool) -> Option<u32> {
+    if dir_off > r_len || r_len - dir_off < 16u64 { return .None }
+    let named = rd_u16_le(pe, r_base + dir_off + 12u64).to_u64()
+    let ids = rd_u16_le(pe, r_base + dir_off + 14u64).to_u64()
+    let total = named + ids
+    if ids == 0u64 || total > MAX_VER_RSRC_ENTRIES || total * 8u64 > r_len - dir_off - 16u64 { return .None }
+    let id_base = r_base + dir_off + 16u64 + named * 8u64
+    let alt_hit: Option<u32> = .None
+    let first_hit: Option<u32> = .None
+    for i in 0u64..ids {
+        let e = id_base + i * 8u64
+        let raw_id = rd_u32_le(pe, e)
+        if (raw_id & 0x8000_0000u32) != 0u32 { continue }
+        let val = rd_u32_le(pe, e + 4u64)
+        if raw_id == want { return .Some(val) }
+        if want_alt != 0xFFFF_FFFFu32 && raw_id == want_alt && alt_hit.is_none() { alt_hit = .Some(val) }
+        if allow_first && first_hit.is_none() { first_hit = .Some(val) }
+    }
+    if alt_hit.is_some() { alt_hit } else { first_hit }
+}
+
+priv fn ver_align4(v: u64) -> u64 { (v + 3u64) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 3u64) }
+
+priv fn ver_parse_node(buf: [u8], off: u64, limit: u64) -> Option<(u64, u64, u64, u16, u16, u64, u64)> {
+    if off >= limit || limit - off < 6u64 { return .None }
+    let wlen = rd_u16_le(buf, off).to_u64()
+    if wlen < 6u64 || wlen > limit - off { return .None }
+    let end = off + wlen
+    let vlen = rd_u16_le(buf, off + 2u64)
+    let wtype = rd_u16_le(buf, off + 4u64)
+    if wtype != 0u16 && wtype != 1u16 { return .None }
+    let key_off = off + 6u64
+    let cur = key_off
+    let found = false
+    while end - cur >= 2u64 {
+        if rd_u16_le(buf, cur) == 0u16 {
+            found = true
+            break
+        }
+        cur += 2u64
+    }
+    if !found { return .None }
+    let key_chars = (cur - key_off) / 2u64
+    let val_off = ver_align4(cur + 2u64)
+    if val_off > end { return .None }
+    let vbytes = vlen.to_u64() * (if wtype == 1u16 { 2u64 } else { 1u64 })
+    if vbytes > end - val_off { return .None }
+    let child_off = ver_align4(val_off + vbytes)
+    .Some((key_off, key_chars, val_off, vlen, wtype, if child_off > end { end } else { child_off }, end))
+}
+
+priv fn ver_key_eq_ci(buf: [u8], key_off: u64, key_chars: u64, lit: str) -> bool {
+    let lb = std.bytes.of_str(lit)
+    if key_chars != lb.len() { return false }
+    for i in 0u64..key_chars {
+        let u = rd_u16_le(buf, key_off + i * 2u64)
+        if u > 0x7Fu16 { return false }
+        let a = u.to_u8()
+        let b = lb[i]
+        let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl { return false }
+    }
+    true
+}
+
+priv fn ver_find_child(buf: [u8], start: u64, end: u64, name: str) -> Option<(u64, u64, u16, u16, u64, u64)> {
+    let pos = start
+    while pos < end && end - pos >= 6u64 {
+        let .Some((ko, kc, vo, vl, wt, co, ne)) = ver_parse_node(buf, pos, end) else { return .None }
+        if ver_key_eq_ci(buf, ko, kc, name) { return .Some((vo, vl.to_u64(), vl, wt, co, ne)) }
+        let next = ver_align4(ne)
+        if next <= pos || next >= end { break }
+        pos = next
+    }
+    .None
+}
+
+/// Fallback PE32/PE32+ `RT_VERSION` parser for images accepted by Windows
+/// `version.dll` whose COFF `Machine` header is 0 or non-AMD64 (e.g. resource-only
+/// DLLs rejected by `pe_image.Pe.parse`'s strict AMD64 check).
+priv fn parse_pe_file_version_fallback(pe: [u8]) -> Option<(u64, u16)> {
+    if pe.len() < 64u64 || rd_u16_le(pe, 0u64) != 0x5A4Du16 { return .None }
+    let pe_off = rd_u32_le(pe, 0x3Cu64).to_u64()
+    if pe_off < 64u64 || pe_off > pe.len() || pe.len() - pe_off < 26u64 { return .None }
+    if rd_u32_le(pe, pe_off) != 0x0000_4550u32 { return .None }
+    let num_sec = rd_u16_le(pe, pe_off + 6u64).to_u64()
+    let opt_sz = rd_u16_le(pe, pe_off + 20u64).to_u64()
+    if num_sec == 0u64 || num_sec > MAX_VER_PE_SECTIONS || opt_sz < 2u64 { return .None }
+    let opt_off = pe_off + 24u64
+    if opt_sz > pe.len() - opt_off { return .None }
+    let sec_off = opt_off + opt_sz
+    if num_sec * 40u64 > pe.len() - sec_off { return .None }
+    let magic = rd_u16_le(pe, opt_off)
+    let (nrva_rel, dd_rel): (u64, u64) = if magic == 0x010Bu16 {
+        (92u64, 96u64)
+    } else if magic == 0x020Bu16 {
+        (108u64, 112u64)
+    } else {
+        return .None
+    }
+    if dd_rel + 24u64 > opt_sz || rd_u32_le(pe, opt_off + nrva_rel) <= 2u32 { return .None }
+    let rsrc_rva = rd_u32_le(pe, opt_off + dd_rel + 16u64)
+    let rsrc_sz = rd_u32_le(pe, opt_off + dd_rel + 20u64).to_u64()
+    if rsrc_rva == 0u32 || rsrc_sz < 16u64 { return .None }
+    let .Some((r_base, r_len)) = ver_rva_slice(pe, sec_off, num_sec, rsrc_rva, rsrc_sz) else { return .None }
+    let .Some(te) = ver_rsrc_pick(pe, r_base, r_len, 0u64, RT_VERSION_ID, 0xFFFF_FFFFu32, false) else { return .None }
+    if (te & 0x8000_0000u32) == 0u32 { return .None }
+    let .Some(ne) = ver_rsrc_pick(pe, r_base, r_len, (te & 0x7FFF_FFFFu32).to_u64(), 1u32, 0xFFFF_FFFFu32, true) else { return .None }
+    if (ne & 0x8000_0000u32) == 0u32 { return .None }
+    let .Some(le) = ver_rsrc_pick(pe, r_base, r_len, (ne & 0x7FFF_FFFFu32).to_u64(), 0x0409u32, 0u32, true) else { return .None }
+    if (le & 0x8000_0000u32) != 0u32 { return .None }
+    let doff = (le & 0x7FFF_FFFFu32).to_u64()
+    if doff > r_len || r_len - doff < 16u64 { return .None }
+    let data_rva = rd_u32_le(pe, r_base + doff)
+    let data_sz = rd_u32_le(pe, r_base + doff + 4u64).to_u64()
+    let .Some((v_base, v_len)) = ver_rva_slice(pe, sec_off, num_sec, data_rva, data_sz) else { return .None }
+    let vbuf = pe[v_base..(v_base + v_len)]
+    let .Some((ko, kc, vo, vl, wt, co, end)) = ver_parse_node(vbuf, 0u64, vbuf.len()) else { return .None }
+    if !ver_key_eq_ci(vbuf, ko, kc, "VS_VERSION_INFO") || wt != 0u16 || vl < 16u16 { return .None }
+    if rd_u32_le(vbuf, vo) != VS_FFI_SIG { return .None }
+    let ms = rd_u32_le(vbuf, vo + 8u64).to_u64()
+    let ls = rd_u32_le(vbuf, vo + 12u64).to_u64()
+    let lang: u16 = 0u16
+    if ver_find_child(vbuf, co, end, "VarFileInfo") is .Some((_, _, _, _, vco, vend)) {
+        if ver_find_child(vbuf, vco, vend, "Translation") is .Some((tvo, _, tvl, twt, _, _)) {
+            let tbytes = tvl.to_u64() * (if twt == 1u16 { 2u64 } else { 1u64 })
+            if tbytes >= 4u64 { lang = rd_u16_le(vbuf, tvo) }
+        }
+    }
+    .Some(((ms << 32u32) | ls, lang))
+}
+
 pub fn op_get_version_info_from_image(
     file_name: u64,
     file_version: u64,
@@ -500,8 +664,26 @@ pub fn op_get_version_info_from_image(
         set_err(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
-    let .Some((ver, lang)) = SetupApiBHost.get_file_version_info(path) else {
-        return WIN32_FALSE
+    let info_opt = SetupApiBHost.get_file_version_info(path)
+    let .Some((ver, lang)) = info_opt else {
+        match SetupApiBHost.fs_read_file(path, MAX_VER_IMAGE_BYTES) {
+            .Ok(bytes) => match parse_pe_file_version_fallback(bytes.view_of()) {
+                .Some((v, l)) => {
+                    let _ = guest_wr_u64(file_version, v)
+                    let _ = guest_wr_u16(lang_id, l)
+                    set_err(ERROR_SUCCESS)
+                    return WIN32_TRUE
+                }
+                .None => {
+                    set_err(ERROR_RESOURCE_DATA_NOT_FOUND_VER)
+                    return WIN32_FALSE
+                }
+            }
+            .Err(err) => {
+                set_err(err)
+                return WIN32_FALSE
+            }
+        }
     }
     let _ = guest_wr_u64(file_version, ver)
     let _ = guest_wr_u16(lang_id, lang)

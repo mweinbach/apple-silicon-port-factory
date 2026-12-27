@@ -1024,8 +1024,9 @@ priv layer WaveMapi32ExtHost(
     fn idle_schedule(owner_tid: u64, due_100ns: Option<u64>) { wb_w25_idle_schedule(owner_tid, due_100ns) }
     fn queue_alive(tid: u64) -> bool { wb_queue_alive(tid) }
     fn queue_is_busy_for_idle() -> bool {
-        let a: [u64; 1] = [0x04FFu64] // QS_ALLINPUT
-        (wb_peer_call(0x7Bu64, "user32.dll", "GetQueueStatus", a, true) ?? 0u64) != 0u64
+        // Peek non-destructively so `GetQueueStatus`'s changed-bits latch is not reset
+        // and our own incoming sent-message wakeup (`QS_SENDMESSAGE`) is ignored.
+        wb_peek_msg(0u64, 0u32, 0u32, false)
     }
     fn has_pending_quit() -> bool { wb_peek_msg(0u64, 0x0012u32, 0x0012u32, false) }
     fn has_pending_end_session() -> bool { wb_peek_msg(0u64, 0x0016u32, 0x0016u32, false) }

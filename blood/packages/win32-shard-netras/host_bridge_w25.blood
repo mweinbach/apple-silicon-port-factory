@@ -18,11 +18,12 @@ namespace win32_shard_netras
 // ---------------------------------------------------------------------------
 
 priv const WB_KIND_W25_MAPI_IDLE: u64 = 0x250F_0001u64
-priv const WB_KIND_W25_THUNK_PAGE: u64 = 0x250F_0002u64
 priv const WB_KIND_W25_WORKGROUP: u64 = 0x250F_0003u64
 priv const WB_KIND_W25_RTUTILS_WAIT: u64 = 0x250F_0004u64
 priv const WB_KIND_W25_NSI_DEV: u64 = 0x250F_0005u64
 priv const WB_KIND_W25_CURL_META: u64 = 0x250F_0006u64
+// Reserved W25-tail-sh-mapi-5 (`0x250F_0018..=0x250F_001F`).
+priv const WB_KIND_W25_MAPI_IDLE_DUE: u64 = 0x250F_0018u64
 
 priv const WB_W25_ERR_NOT_FOUND: u32 = 1168u32
 priv const WB_W25_MAX_MIB_IO: u64 = 8u64 * 1024u64 * 1024u64
@@ -32,10 +33,6 @@ priv const WB_W25_MAX_CURL_IO: u64 = 16u64 * 1024u64 * 1024u64
 priv const WB_W25_HTTP_ACCEPT_CAP: u64 = 2u64 * 1024u64 * 1024u64 + 65_536u64
 priv const WB_W25_HTTP_ACCEPT_WAIT_MS: u64 = 25u64
 
-priv const WB_W25_MEM_COMMIT_RESERVE: u64 = 0x3000u64
-priv const WB_W25_MEM_RELEASE: u64 = 0x8000u64
-priv const WB_W25_PAGE_READWRITE: u64 = 0x04u64
-priv const WB_W25_PAGE_EXECUTE_READ: u64 = 0x20u64
 priv const WB_W25_HANDLE_KIND_EVENT: u64 = 2u64
 
 priv const WB_W25_CURLE_OK: i32 = 0i32
@@ -164,42 +161,6 @@ priv fn w25_mono_100ns() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_ab
     }
 }
 
-priv fn w25_ensure_thunk_page() -> Option<u64> needs {
-    port_guest_mem.GuestMemSys,
-    port_wave_abi.WaveHostSys,
-} {
-    if wb_shared_lookup(WB_KIND_W25_THUNK_PAGE, 1u64) is .Some((va, _)) && va != 0u64 {
-        return .Some(va)
-    }
-    let ca: [u64; 0] = []
-    let .Some(cr) = wb_op(port_wave_abi.WAVE_OP_CAN_INVOKE_GUEST, 0u64, ca) else { return .None }
-    if cr.r0 == 0u64 { return .None }
-    let aa: [u64; 4] = [0u64, 4096u64, WB_W25_MEM_COMMIT_RESERVE, WB_W25_PAGE_READWRITE]
-    let .Some(ar) = wb_op(port_wave_abi.WAVE_OP_VM_ALLOC, 0u64, aa) else { return .None }
-    let page = ar.r0
-    if page == 0u64 { return .None }
-    // Immutable W^X thunk: `xor eax, eax; ret`.
-    let code: [u8; 3] = [0x31u8, 0xC0u8, 0xC3u8]
-    if (try port_guest_mem.write_from(page, code)).is_err() {
-        let fa: [u64; 3] = [page, 0u64, WB_W25_MEM_RELEASE]
-        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
-        return .None
-    }
-    let pa: [u64; 4] = [page, 4096u64, WB_W25_PAGE_EXECUTE_READ, 0u64]
-    let .Some(pr) = wb_op(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, pa) else {
-        let fa: [u64; 3] = [page, 0u64, WB_W25_MEM_RELEASE]
-        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
-        return .None
-    }
-    if pr.r0 == 0u64 {
-        let fa: [u64; 3] = [page, 0u64, WB_W25_MEM_RELEASE]
-        let _ = wb_op(port_wave_abi.WAVE_OP_VM_FREE, 0u64, fa)
-        return .None
-    }
-    let _ = wb_shared_reg(WB_KIND_W25_THUNK_PAGE, 1u64, page, 0u64)
-    .Some(page)
-}
-
 // ---------------------------------------------------------------------------
 // Modal driver hook query (`0x0C0B:10`) & modal dialog pump (`0x0C06`)
 // ---------------------------------------------------------------------------
@@ -246,8 +207,89 @@ priv fn wb_w25_pump_modal_dialog_step(hdlg: u64) -> bool needs {
 }
 
 // ---------------------------------------------------------------------------
-// MAPI idle-engine threadpool timer (`0x0906:6..=9` + `0x1701..=0x1703`)
+// MAPI idle-engine alarm thread & owner-queue wakeup window (`0x0905:0` + `0x0C07:0`)
 // ---------------------------------------------------------------------------
+
+priv fn w25_idle_yield(attempt: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = if attempt < 8u32 {
+        let empty: [u64; 0] = []
+        wb_op_rc(port_wave_abi.WAVE_OP_THREAD_OP, 6u64, empty, mut rep)
+    } else {
+        let sa: [u64; 1] = [1u64]
+        wb_op_rc(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, sa, mut rep)
+    }
+    rc != port_wave_abi.WAVE_HOST_TRAP
+}
+
+priv fn w25_sh_reg_retry(kind: u64, key: u64, val: u64, flags: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 4] = [kind, key, val, flags]
+    for i in 0u32..256u32 {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_op_rc(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, a, mut rep)
+        if rc == port_wave_abi.WAVE_HOST_OK { return true }
+        if rc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT || !w25_idle_yield(i) { return false }
+    }
+    false
+}
+
+priv fn w25_sh_lookup_retry(kind: u64, key: u64) -> (i32, u64, u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [kind, key]
+    for i in 0u32..256u32 {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_op_rc(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, a, mut rep)
+        if rc == port_wave_abi.WAVE_HOST_OK { return (rc, rep.r0, rep.r1) }
+        if rc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT || !w25_idle_yield(i) { return (rc, 0u64, 0u64) }
+    }
+    (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64, 0u64)
+}
+
+priv fn w25_sh_remove_retry(kind: u64, key: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [kind, key]
+    for i in 0u32..256u32 {
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = wb_op_rc(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, a, mut rep)
+        if rc == port_wave_abi.WAVE_HOST_OK { return .Some((rep.r0, rep.r1)) }
+        if rc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT || !w25_idle_yield(i) { return .None }
+    }
+    .None
+}
+
+priv fn w25_idle_lookup() -> (i32, u64, u64, u64, u32, u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [WB_KIND_W25_MAPI_IDLE, 0u64]
+    let empty: [u8; 0] = []
+    for i in 0u32..256u32 {
+        let (rc, rep, ex) = w25_op_buf_rc(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, a, empty, 32u64, 32u64, true)
+        if rc == port_wave_abi.WAVE_HOST_OK {
+            let sl = ex.view_of()
+            if rep.r0 == 0u64 || sl.len() < 24u64 { return (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u32, 0u64) }
+            let ev = w25_rd_u64(sl, 0u64) ?? 0u64
+            let msg = wb_u32(w25_rd_u64(sl, 8u64) ?? 0u64)
+            let gen = w25_rd_u64(sl, 16u64) ?? 0u64
+            if ev == 0u64 || msg == 0u32 || gen == 0u64 { return (port_wave_abi.WAVE_HOST_NOT_FOUND, 0u64, 0u64, 0u64, 0u32, 0u64) }
+            return (rc, rep.r0, rep.r1, ev, msg, gen)
+        }
+        if rc != port_wave_abi.WAVE_HOST_BUSY_REENTRANT || !w25_idle_yield(i) {
+            return (rc, 0u64, 0u64, 0u64, 0u32, 0u64)
+        }
+    }
+    (port_wave_abi.WAVE_HOST_BUSY_REENTRANT, 0u64, 0u64, 0u64, 0u32, 0u64)
+}
 
 priv fn wb_w25_idle_init(owner_tid: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
@@ -256,19 +298,47 @@ priv fn wb_w25_idle_init(owner_tid: u64) -> bool needs {
     if owner_tid == 0u64 { return false }
     let saved = wb_last_err()
     defer win32_rt_base.tls_set_last_error(saved)
-    if wb_shared_lookup(WB_KIND_W25_MAPI_IDLE, 0u64) is .Some((pti, _)) && pti != 0u64 {
-        return true
-    }
-    let .Some(cb_va) = w25_ensure_thunk_page() else { return false }
-    let ca: [u64; 3] = [cb_va, owner_tid, 0u64]
-    let .Some(cr) = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 6u64, ca) else { return false }
-    let pti = cr.r0
-    if pti == 0u64 { return false }
-    if !wb_shared_reg(WB_KIND_W25_MAPI_IDLE, 0u64, pti, owner_tid) {
-        let xa: [u64; 1] = [pti]
-        let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 9u64, xa)
+    if w25_idle_lookup().0 == port_wave_abi.WAVE_HOST_OK { return true }
+    let win = wb_create_msg_window(
+        win32_mapi32_ext.INTERNAL_IDLE_WNDPROC_VA,
+        "MAPI Idle Window",
+        "MAPI Idle wakeup message",
+    )
+    if win.hwnd == 0u64 || win.wakeup_msg == 0u32 { return false }
+    let ev = wb_event_create(false, false, .None)
+    if ev == 0u64 {
+        let da: [u64; 1] = [win.hwnd]
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, da)
         return false
     }
+    let (g_rc, prev_gen, _) = w25_sh_lookup_retry(WB_KIND_W25_MAPI_IDLE_DUE, 1u64)
+    let gen = (if g_rc == port_wave_abi.WAVE_HOST_OK { prev_gen } else { 0u64 }) + 1u64
+    let _ = w25_sh_reg_retry(WB_KIND_W25_MAPI_IDLE_DUE, 1u64, gen, 0u64)
+    let _ = w25_sh_reg_retry(WB_KIND_W25_MAPI_IDLE_DUE, 0u64, 0u64, 0u64)
+    let ex = std.bytes.Bytes.with_capacity(24u64)
+    ex.push_u64_le(ev)
+    ex.push_u64_le(win.wakeup_msg.to_u64())
+    ex.push_u64_le(gen)
+    if !wb_w2c_sh_reg(WB_KIND_W25_MAPI_IDLE, 0u64, win.hwnd, owner_tid, ex.view_of()) {
+        let _ = wb_close_handle(ev)
+        let da: [u64; 1] = [win.hwnd]
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, da)
+        return false
+    }
+    let ta: [u64; 6] = [0u64, 0u64, win32_mapi32_ext.INTERNAL_IDLE_WORKER_VA, gen, 0u64, 0u64]
+    let hth = match wb_op(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64, ta) {
+        .Some(r) => r.r0
+        .None => 0u64
+    }
+    if hth == 0u64 {
+        let _ = w25_sh_remove_retry(WB_KIND_W25_MAPI_IDLE, 0u64)
+        let _ = w25_sh_remove_retry(WB_KIND_W25_MAPI_IDLE_DUE, 0u64)
+        let _ = wb_close_handle(ev)
+        let da: [u64; 1] = [win.hwnd]
+        let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, da)
+        return false
+    }
+    let _ = w25_sh_reg_retry(WB_KIND_W25_MAPI_IDLE, 1u64, hth, gen)
     true
 }
 
@@ -278,48 +348,111 @@ priv fn wb_w25_idle_deinit() needs {
 } {
     let saved = wb_last_err()
     defer win32_rt_base.tls_set_last_error(saved)
-    let .Some((pti, _)) = wb_shared_remove(WB_KIND_W25_MAPI_IDLE, 0u64) else { return }
-    if pti == 0u64 { return }
-    let da: [u64; 4] = [pti, 0u64, 0u64, 0u64]
-    let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 7u64, da) // disarm
-    let wa: [u64; 2] = [pti, 1u64]
-    let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 8u64, wa) // cancel pending
-    let xa: [u64; 1] = [pti]
-    let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 9u64, xa) // close
+    let (irc, hwnd, _, ev, _, _) = w25_idle_lookup()
+    let _ = w25_sh_remove_retry(WB_KIND_W25_MAPI_IDLE, 0u64)
+    let hth = match w25_sh_remove_retry(WB_KIND_W25_MAPI_IDLE, 1u64) {
+        .Some((h, _)) => h
+        .None => 0u64
+    }
+    let _ = w25_sh_remove_retry(WB_KIND_W25_MAPI_IDLE_DUE, 0u64)
+    if irc != port_wave_abi.WAVE_HOST_OK {
+        if hth != 0u64 { let _ = wb_close_handle(hth) }
+        return
+    }
+    // Destroying `hwnd` unblocks any in-flight cross-thread `SendMessageW` on the alarm thread.
+    let da: [u64; 1] = [hwnd]
+    let _ = wb_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 2u64, da)
+    let _ = wb_event_set(ev)
+    if hth != 0u64 {
+        let _ = wb_wait_single(hth, 5000u32)
+        let _ = wb_close_handle(hth)
+    }
+    let _ = wb_close_handle(ev)
 }
 
-priv fn wb_w25_idle_schedule(owner_tid: u64, due_100ns: Option<u64>) needs {
+priv fn wb_w25_idle_schedule(_owner_tid: u64, due_100ns: Option<u64>) needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     let saved = wb_last_err()
     defer win32_rt_base.tls_set_last_error(saved)
-    let .Some((pti, stored_tid)) = wb_shared_lookup(WB_KIND_W25_MAPI_IDLE, 0u64) else { return }
-    if pti == 0u64 { return }
-    let eff_tid = if owner_tid != 0u64 { owner_tid } else { stored_tid }
-    match due_100ns {
-        .None => {
-            let da: [u64; 4] = [pti, 0u64, 0u64, 0u64]
-            let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 7u64, da)
-            let _ = wb_shared_reg(WB_KIND_W25_MAPI_IDLE, 0u64, pti, eff_tid)
+    let (irc, _, _, ev, _, _) = w25_idle_lookup()
+    if irc != port_wave_abi.WAVE_HOST_OK { return }
+    let (due, flag): (u64, u64) = match due_100ns {
+        .None => (0u64, 0u64)
+        .Some(d) => (d, 1u64)
+    }
+    let _ = w25_sh_reg_retry(WB_KIND_W25_MAPI_IDLE_DUE, 0u64, due, flag)
+    let _ = wb_event_set(ev)
+}
+
+priv fn wb_w25_idle_wndproc(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_mapi32_ext.Mapi32ExtStateLease,
+} {
+    let (irc, idle_hwnd, _, _, wakeup_msg, _) = w25_idle_lookup()
+    if irc == port_wave_abi.WAVE_HOST_OK && idle_hwnd == hwnd && msg == wakeup_msg {
+        provide { WaveMapi32ExtHost(sh.share()) } {
+            let _ = win32_mapi32_ext.dispatch_idle_tick_unlocked()
         }
-        .Some(due) => {
-            let now = w25_mono_100ns()
-            let ft_raw: u64 = if due <= now {
-                0u64
-            } else {
-                let delta = std.num.min(due - now, 0x7FFF_FFFF_FFFF_FFFFu64)
-                (0i64 - delta.cast_signed()).cast_unsigned()
-            }
-            if wb_scratch_alloc(16u64) is .Some(sc) {
-                defer wb_scratch_free(sc)
-                port_guest_mem.GuestMemSys.wr_u64(sc.0, ft_raw)
-                let sa: [u64; 4] = [pti, sc.0, 0u64, 0u64]
-                let _ = wb_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 7u64, sa)
-            }
-            let ex = std.bytes.Bytes.with_capacity(8u64)
-            ex.push_u64_le(due)
-            let _ = wb_w2c_sh_reg(WB_KIND_W25_MAPI_IDLE, 0u64, pti, eff_tid, ex.view_of())
+        return 0u64
+    }
+    let a: [u64; 4] = [hwnd, msg.to_u64(), wp, lp]
+    if wb_op(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, a) is .Some(r) { r.r0 } else { 0u64 }
+}
+
+priv fn w25_idle_wait(ev: u64, ms: u32) -> (bool, bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 2] = [ev, ms.to_u64()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb_op_rc(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, a, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return (false, false) }
+    if rep.r0 == 0u64 { (true, false) } else if rep.r0 == 258u64 { (true, true) } else { (false, false) }
+}
+
+priv fn wb_w25_idle_worker_loop(my_gen: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    loop {
+        let (irc, hwnd, owner_tid, ev, wakeup_msg, gen) = w25_idle_lookup()
+        if irc == port_wave_abi.WAVE_HOST_BUSY_REENTRANT {
+            if !w25_idle_yield(8u32) { return 0u64 }
+            continue
+        }
+        if irc != port_wave_abi.WAVE_HOST_OK || gen != my_gen || !wb_is_window(hwnd) { return 0u64 }
+        let (drc, due, flag) = w25_sh_lookup_retry(WB_KIND_W25_MAPI_IDLE_DUE, 0u64)
+        if drc == port_wave_abi.WAVE_HOST_TRAP { return 0u64 }
+        if drc == port_wave_abi.WAVE_HOST_BUSY_REENTRANT {
+            if !w25_idle_yield(8u32) { return 0u64 }
+            continue
+        }
+        if drc != port_wave_abi.WAVE_HOST_OK || flag == 0u64 {
+            let (ok, timed_out) = w25_idle_wait(ev, 50u32)
+            if !ok || (timed_out && !wb_queue_alive(owner_tid)) { return 0u64 }
+            continue
+        }
+        let now = w25_mono_100ns()
+        if due > now {
+            let rem_ms = std.num.max(1u64, std.num.min((due - now + 9_999u64) / 10_000u64, 50u64))
+            let (ok, timed_out) = w25_idle_wait(ev, wb_u32(rem_ms))
+            if !ok || (timed_out && !wb_queue_alive(owner_tid)) { return 0u64 }
+            continue
+        }
+        let _ = w25_sh_reg_retry(WB_KIND_W25_MAPI_IDLE_DUE, 0u64, 0u64, 0u64)
+        let sa: [u64; 4] = [hwnd, wakeup_msg.to_u64(), 0u64, 0u64]
+        let srep = port_wave_abi.WaveHostRep.zero()
+        if wb_op_rc(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, sa, mut srep) == port_wave_abi.WAVE_HOST_TRAP {
+            return 0u64
         }
     }
 }

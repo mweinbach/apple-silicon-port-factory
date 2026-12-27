@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Bounded guest PE32/PE32+ `.rsrc` `RT_STRING` loader (matching the
+/// `GuestStringResourceStore` contract in `windows.storage`) and unlocked
+/// `DialogBoxIndirectParamW` modal error dialog bridge for `SHSysErrorMessageBox`.
+///
+/// Zero invented fallback strings: missing, corrupt, truncated, or
+/// non-`RT_STRING` satellite `.mui` / `.dll` images fail cleanly.
+///
+/// Reserved `W25-tail-sh-mapi-5` shared-handle `kind` IDs (`0x2506_0022..=0x2506_003F`):
+/// - `WS_KIND_W25_MUI_STORE`       (`0x2506_0022`): `token` -> resolved guest PE/MUI path
+/// - `WS_KIND_W25_CONFIRM213_DLG`  (`0x2506_0023`): `token` -> `(hwnd, packed_flags)`
+/// - `WS_KIND_W25_CONFIRM213_HWND` (`0x2506_0024`): `hwnd`  -> `token`
+namespace win32_shard_winstor
+
+priv const WS_KIND_W25_MUI_STORE: u64 = 0x2506_0022u64
+priv const WS_KIND_W25_CONFIRM213_DLG: u64 = 0x2506_0023u64
+priv const WS_KIND_W25_CONFIRM213_HWND: u64 = 0x2506_0024u64
+
+priv const WS_MUI_MAX_FILE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const WS_MUI_MAX_SECTIONS: u64 = 128u64
+priv const WS_MUI_MAX_DIR_ENTRIES: u64 = 4096u64
+priv const WS_MUI_MAX_BLOCK_BYTES: u64 = 256u64 * 1024u64
+priv const WS_MUI_RT_STRING: u32 = 6u32
+priv const WS_MUI_LANG_EN_US: u16 = 0x0409u16
+
+priv const WS_C213_MB_TYPEMASK: u32 = 0x0000_000Fu32
+priv const WS_C213_MB_TASKMODAL: u32 = 0x0000_2000u32
+priv const WS_C213_WM_CLOSE: u32 = 0x0010u32
+priv const WS_C213_WM_NCDESTROY: u32 = 0x0082u32
+priv const WS_C213_WM_INITDIALOG: u32 = 0x0110u32
+priv const WS_C213_WM_COMMAND: u32 = 0x0111u32
+priv const WS_C213_STM_SETICON: u32 = 0x0170u32
+priv const WS_C213_IDOK: i32 = 1i32
+priv const WS_C213_IDCANCEL: i32 = 2i32
+priv const WS_C213_IDNO: i32 = 7i32
+priv const WS_C213_IDTRYAGAIN: i32 = 10i32
+priv const WS_C213_IDCONTINUE: i32 = 11i32
+priv const WS_C213_IDICON: i32 = 20i32
+priv const WS_C213_WS_CHILD: u32 = 0x4000_0000u32
+priv const WS_C213_GWL_STYLE: u64 = 0xFFFF_FFF0u64
+priv const WS_C213_GW_HWNDNEXT: u64 = 2u64
+priv const WS_C213_TOKEN_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+priv fn ws_mui_u16(b: [u8], off: u64) -> u16 { std.bytes.load_u16_le(b, off) }
+priv fn ws_mui_u32(b: [u8], off: u64) -> u32 { std.bytes.load_u32_le(b, off) }
+
+priv fn ws_mui_rva_span(
+    pe: [u8],
+    sec_off: u64,
+    num_sec: u64,
+    rva: u32,
+    len: u64,
+) -> Option<(u64, u64)> {
+    if len == 0u64 { return .None }
+    for i in 0u64..num_sec {
+        let s = sec_off + i * 40u64
+        let vsz = ws_mui_u32(pe, s + 8u64).to_u64()
+        let vrva = ws_mui_u32(pe, s + 12u64)
+        let rsz = ws_mui_u32(pe, s + 16u64).to_u64()
+        let rptr = ws_mui_u32(pe, s + 20u64).to_u64()
+        if rva < vrva { continue }
+        let off = (rva - vrva).to_u64()
+        let limit = if vsz != 0u64 && vsz < rsz { vsz } else { rsz }
+        if off >= limit || len > limit - off { return .None }
+        if rptr > pe.len() || off > pe.len() - rptr || len > pe.len() - rptr - off { return .None }
+        return .Some((rptr + off, len))
+    }
+    .None
+}
+
+priv fn ws_mui_find_id(pe: [u8], r_base: u64, r_len: u64, dir_off: u64, target_id: u32) -> Option<u32> {
+    if dir_off > r_len || r_len - dir_off < 16u64 { return .None }
+    let named = ws_mui_u16(pe, r_base + dir_off + 12u64).to_u64()
+    let ids = ws_mui_u16(pe, r_base + dir_off + 14u64).to_u64()
+    let total = named + ids
+    if ids == 0u64 || total > WS_MUI_MAX_DIR_ENTRIES || total * 8u64 > r_len - dir_off - 16u64 {
+        return .None
+    }
+    let id_base = r_base + dir_off + 16u64 + named * 8u64
+    for i in 0u64..ids {
+        let e = id_base + i * 8u64
+        let raw = ws_mui_u32(pe, e)
+        if (raw & 0x8000_0000u32) == 0u32 && raw == target_id {
+            return .Some(ws_mui_u32(pe, e + 4u64))
+        }
+    }
+    .None
+}
+
+/// Validate PE32/PE32+ headers and locate `(sec_off, num_sec, r_base, r_len, name_dir_off)`
+/// for `RT_STRING` (type 6).
+priv fn ws_mui_locate_rt_string(pe: [u8]) -> Option<(u64, u64, u64, u64, u64)> {
+    if pe.len() < 64u64 || ws_mui_u16(pe, 0u64) != 0x5A4Du16 { return .None }
+    let pe_off = ws_mui_u32(pe, 0x3Cu64).to_u64()
+    if pe_off < 64u64 || pe_off > pe.len() || pe.len() - pe_off < 26u64 { return .None }
+    if ws_mui_u32(pe, pe_off) != 0x0000_4550u32 { return .None }
+    let num_sec = ws_mui_u16(pe, pe_off + 6u64).to_u64()
+    let opt_sz = ws_mui_u16(pe, pe_off + 20u64).to_u64()
+    if num_sec == 0u64 || num_sec > WS_MUI_MAX_SECTIONS || opt_sz < 2u64 { return .None }
+    let opt_off = pe_off + 24u64
+    if opt_sz > pe.len() - opt_off { return .None }
+    let sec_off = opt_off + opt_sz
+    if num_sec * 40u64 > pe.len() - sec_off { return .None }
+    let magic = ws_mui_u16(pe, opt_off)
+    let (nrva_rel, dd_rel): (u64, u64) = if magic == 0x010Bu16 {
+        (92u64, 96u64)
+    } else if magic == 0x020Bu16 {
+        (108u64, 112u64)
+    } else {
+        return .None
+    }
+    if dd_rel + 24u64 > opt_sz || ws_mui_u32(pe, opt_off + nrva_rel) <= 2u32 { return .None }
+    let rsrc_rva = ws_mui_u32(pe, opt_off + dd_rel + 16u64)
+    let rsrc_sz = ws_mui_u32(pe, opt_off + dd_rel + 20u64).to_u64()
+    if rsrc_rva == 0u32 || rsrc_sz < 16u64 { return .None }
+    let .Some((r_base, r_len)) = ws_mui_rva_span(pe, sec_off, num_sec, rsrc_rva, rsrc_sz) else {
+        return .None
+    }
+    let .Some(te) = ws_mui_find_id(pe, r_base, r_len, 0u64, WS_MUI_RT_STRING) else { return .None }
+    if (te & 0x8000_0000u32) == 0u32 { return .None }
+    let name_dir_off = (te & 0x7FFF_FFFFu32).to_u64()
+    if name_dir_off > r_len || r_len - name_dir_off < 16u64 { return .None }
+    .Some((sec_off, num_sec, r_base, r_len, name_dir_off))
+}
+
+priv fn ws_mui_pick_lang(pe: [u8], r_base: u64, r_len: u64, lang_dir_off: u64, pref: u16) -> Option<u64> {
+    if lang_dir_off > r_len || r_len - lang_dir_off < 16u64 { return .None }
+    let named = ws_mui_u16(pe, r_base + lang_dir_off + 12u64).to_u64()
+    let ids = ws_mui_u16(pe, r_base + lang_dir_off + 14u64).to_u64()
+    let total = named + ids
+    if ids == 0u64 || total > WS_MUI_MAX_DIR_ENTRIES || total * 8u64 > r_len - lang_dir_off - 16u64 {
+        return .None
+    }
+    let id_base = r_base + lang_dir_off + 16u64 + named * 8u64
+    let en_us: Option<u64> = .None
+    let neutral: Option<u64> = .None
+    let first_valid: Option<u64> = .None
+    for i in 0u64..ids {
+        let e = id_base + i * 8u64
+        let raw_lang = ws_mui_u32(pe, e)
+        let data_field = ws_mui_u32(pe, e + 4u64)
+        if (raw_lang & 0x8000_0000u32) != 0u32 || (data_field & 0x8000_0000u32) != 0u32 { continue }
+        let doff = data_field.to_u64()
+        if doff > r_len || r_len - doff < 16u64 { continue }
+        let lid = (raw_lang & 0xFFFFu32).to_u16()
+        if pref != 0u16 && lid == pref { return .Some(doff) }
+        if lid == WS_MUI_LANG_EN_US && en_us.is_none() { en_us = .Some(doff) }
+        if lid == 0u16 && neutral.is_none() { neutral = .Some(doff) }
+        if first_valid.is_none() { first_valid = .Some(doff) }
+    }
+    if en_us.is_some() { en_us } else if neutral.is_some() { neutral } else { first_valid }
+}
+
+priv fn ws_mui_load_from_bytes(pe: [u8], res_id: u32, max_cch: u64, pref_lang: u16) -> Option<Vec<u16>> {
+    if res_id > 0xFFFFu32 || max_cch <= 1u64 { return .None }
+    let .Some((sec_off, num_sec, r_base, r_len, name_dir_off)) = ws_mui_locate_rt_string(pe) else {
+        return .None
+    }
+    let block_id = (res_id >> 4u32) + 1u32
+    let .Some(be) = ws_mui_find_id(pe, r_base, r_len, name_dir_off, block_id) else { return .None }
+    if (be & 0x8000_0000u32) == 0u32 { return .None }
+    let lang_dir_off = (be & 0x7FFF_FFFFu32).to_u64()
+    let .Some(doff) = ws_mui_pick_lang(pe, r_base, r_len, lang_dir_off, pref_lang) else { return .None }
+    let data_rva = ws_mui_u32(pe, r_base + doff)
+    let data_sz = ws_mui_u32(pe, r_base + doff + 4u64).to_u64()
+    if data_sz < 2u64 || data_sz > WS_MUI_MAX_BLOCK_BYTES { return .None }
+    let .Some((b_base, b_len)) = ws_mui_rva_span(pe, sec_off, num_sec, data_rva, data_sz) else {
+        return .None
+    }
+    let slot = (res_id & 0x0Fu32).to_u64()
+    let pos: u64 = 0u64
+    for idx in 0u64..16u64 {
+        if pos > b_len || b_len - pos < 2u64 { return .None }
+        let elen = ws_mui_u16(pe, b_base + pos).to_u64()
+        pos += 2u64
+        if elen * 2u64 > b_len - pos { return .None }
+        if idx == slot {
+            if elen == 0u64 { return .None }
+            let take = std.num.min(elen, max_cch - 1u64)
+            let out: Vec<u16> = Vec.with_capacity(take)
+            for k in 0u64..take {
+                let u = ws_mui_u16(pe, b_base + pos + k * 2u64)
+                if u == 0u16 { break }
+                out.push(u)
+            }
+            return if out.is_empty() { .None } else { .Some(move out) }
+        }
+        pos += elen * 2u64
+    }
+    .None
+}
+
+priv fn ws_mui_preferred_lang() -> u16 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u64; 0] = []
+    let tid = (ws_u32(ws_call_export("kernel32.dll", "GetThreadUILanguage", empty) ?? 0u64) & 0xFFFFu32).to_u16()
+    if tid != 0u16 { return tid }
+    (ws_u32(ws_call_export("kernel32.dll", "GetUserDefaultUILanguage", empty) ?? 0u64) & 0xFFFFu32).to_u16()
+}
+
+priv fn ws_mui_locale_name(lang: u16) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if lang == 0u16 { return .None }
+    let buf = ws_scratch_alloc(180u64)
+    if buf == 0u64 { return .None }
+    defer ws_scratch_free(buf)
+    let n = ws_i32(ws_call_export("kernel32.dll", "LCIDToLocaleName", [lang.to_u64(), buf, 85u64, 0u64]) ?? 0u64)
+    if n <= 1i32 || n > 85i32 { return .None }
+    let s = ws_read_wstr(buf, n.to_u64())
+    if s.is_empty() || s.len() > 32u64 { return .None }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8
+        if !ok { return .None }
+    }
+    .Some(move s)
+}
+
+priv fn ws_mui_push_unique(mut list: Vec<str>, cand: str) {
+    for i in 0u64..list.len() {
+        if std.text.eq_ignore_ascii_case(list[i], cand) { return }
+    }
+    list.push(cand.clone())
+}
+
+priv fn ws_mui_candidates(dll: str, mui: str, pref_lang: u16) -> Vec<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let out: Vec<str> = []
+    let sbuf = ws_scratch_alloc(528u64)
+    if sbuf == 0u64 { return move out }
+    let slen = ws_u32(ws_call_export("kernel32.dll", "GetSystemDirectoryW", [sbuf, 260u64]) ?? 0u64)
+    let raw = if slen > 0u32 && slen < 260u32 { ws_read_wstr(sbuf, slen.to_u64() + 1u64) } else { "" }
+    ws_scratch_free(sbuf)
+    let end = raw.len()
+    while end > 0u64 && (raw.byte(end - 1u64) == 92u8 || raw.byte(end - 1u64) == 47u8) { end -= 1u64 }
+    if end == 0u64 { return move out }
+    let sys_dir = raw[0u64..end].clone()
+    if !mui.is_empty() {
+        if ws_mui_locale_name(pref_lang) is .Some(loc) {
+            ws_mui_push_unique(mut out, "$sys_dir\\$loc\\$mui")
+        }
+        ws_mui_push_unique(mut out, "$sys_dir\\en-US\\$mui")
+        ws_mui_push_unique(mut out, "$sys_dir\\$mui")
+    }
+    if !dll.is_empty() {
+        ws_mui_push_unique(mut out, "$sys_dir\\$dll")
+    }
+    move out
+}
+
+priv fn ws_mui_open_store(dll: str, mui: str) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let pref = ws_mui_preferred_lang()
+    let cands = ws_mui_candidates(dll, mui, pref)
+    for i in 0u64..cands.len() {
+        let p = cands[i].clone()
+        if ws_read_file_all(p, WS_MUI_MAX_FILE_BYTES) is .Ok(bytes) {
+            if ws_mui_locate_rt_string(bytes.view_of()).is_some() {
+                return ws_shared_path_insert(WS_KIND_W25_MUI_STORE, p)
+            }
+        }
+    }
+    .None
+}
+
+priv fn ws_mui_load_string(store_id: u64, id: u32, max_cch: u32) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let .Some(p) = ws_shared_path_lookup(WS_KIND_W25_MUI_STORE, store_id) else { return .None }
+    let .Ok(bytes) = ws_read_file_all(p, WS_MUI_MAX_FILE_BYTES) else { return .None }
+    let cap = if max_cch == 0u32 { 256u64 } else { max_cch.to_u64() }
+    ws_mui_load_from_bytes(bytes.view_of(), id, cap, ws_mui_preferred_lang())
+}
+
+priv fn ws_mui_close_store(store_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    ws_shared_path_remove(WS_KIND_W25_MUI_STORE, store_id)
+}
+
+priv fn ws_mui_load_string_for_module(dll: str, mui: str, res_id: u32, max_cch: u64) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let pref = ws_mui_preferred_lang()
+    let cands = ws_mui_candidates(dll, mui, pref)
+    for i in 0u64..cands.len() {
+        if ws_read_file_all(cands[i].clone(), WS_MUI_MAX_FILE_BYTES) is .Ok(bytes) {
+            if ws_mui_locate_rt_string(bytes.view_of()).is_some() {
+                return ws_mui_load_from_bytes(bytes.view_of(), res_id, max_cch, pref)
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// `SHSysErrorMessageBox` unlocked modal dialog (`DialogBoxIndirectParamW`)
+// ---------------------------------------------------------------------------
+
+priv fn ws_c213_is_interactive() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn ws_c213_get_dlg_item(hwnd: u64, id: i32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, [hwnd, ws_i32_u64(id)]) ?? 0u64
+}
+
+priv fn ws_c213_end_dialog(hwnd: u64, result: i64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let _ = ws_call_export("user32.dll", "EndDialog", [hwnd, result.cast_unsigned()])
+}
+
+priv fn ws_c213_disable_task_windows() -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let disabled: Vec<u64> = []
+    let (_, cur_tid) = ws_pid_tid()
+    if cur_tid == 0u32 { return move disabled }
+    let seen: Vec<u64> = []
+    let cur = ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 12u64, [0u64]) ?? 0u64
+    for _ in 0u64..1024u64 {
+        if cur == 0u64 || seen.contains(cur) { break }
+        seen.push(cur)
+        let style = ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 4u64, [cur, WS_C213_GWL_STYLE]) ?? 0u64)
+        let tid = ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [cur, 0u64]) ?? 0u64)
+        if (style & WS_C213_WS_CHILD) == 0u32 && tid == cur_tid {
+            let enabled = ws_u32(ws_call_export("user32.dll", "IsWindowEnabled", [cur]) ?? 0u64) != 0u32
+            if enabled {
+                let prev = ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, [cur, 0u64]) ?? 1u64)
+                if prev == 0u32 { disabled.push(cur) }
+            }
+        }
+        let next = ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, [cur, WS_C213_GW_HWNDNEXT]) ?? 0u64
+        if next == cur { break }
+        cur = next
+    }
+    move disabled
+}
+
+priv fn ws_c213_restore_windows(disabled: [u64]) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_get_last_error()
+    defer ws_set_last_error(saved)
+    let i = disabled.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = disabled[i]
+        if (ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, [h]) ?? 0u64) != 0u64 {
+            let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 11u64, [h, 1u64])
+        }
+    }
+}
+
+priv fn ws_confirm213_present_modal(
+    owner: u64,
+    style: u32,
+    template: [u8],
+    default_button: i32,
+    icon: u32,
+) -> win32_winstorage_a.HostI32Result needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let interactive = ws_c213_is_interactive()
+    if !interactive && !ws_w25_has_modal_driver() {
+        return .Unavailable
+    }
+    let oc = ws_validate_owner(owner)
+    if oc != WS_ERR_SUCCESS {
+        ws_set_last_error(oc)
+        return .Handled(0i32)
+    }
+    if template.is_empty() { return .Handled(0i32) }
+    let tva = ws_stage_bytes(template)
+    if tva == 0u64 { return .Handled(0i32) }
+    defer ws_scratch_free(tva)
+    let disabled: Vec<u64> = if owner == 0u64 && (style & WS_C213_MB_TASKMODAL) != 0u32 {
+        ws_c213_disable_task_windows()
+    } else {
+        []
+    }
+    defer ws_c213_restore_windows(disabled.view_of())
+    let is_mb_ok = (style & WS_C213_MB_TYPEMASK) == 0u32
+    let flags = (default_button.cast_unsigned().to_u64() & 0xFFFFu64)
+        | (icon.to_u64() << 16u32)
+        | (if is_mb_ok { 1u64 << 48u32 } else { 0u64 })
+        | (if interactive { 1u64 << 49u32 } else { 0u64 })
+    let empty: [u8; 0] = []
+    let token: u64 = 0u64
+    for _ in 0u64..16u64 {
+        let raw = ws_rand_token() & WS_C213_TOKEN_MASK
+        let cand = if raw == 0u64 { 1u64 } else { raw }
+        if ws_w25_shared_lookup(WS_KIND_W25_CONFIRM213_DLG, cand, 0u64).is_none()
+            && ws_w25_shared_reg(WS_KIND_W25_CONFIRM213_DLG, cand, 0u64, flags, empty)
+        {
+            token = cand
+            break
+        }
+    }
+    if token == 0u64 { return .Handled(0i32) }
+    defer {
+        if ws_w25_shared_remove(WS_KIND_W25_CONFIRM213_DLG, token) is .Some((bound_hwnd, _))
+            && bound_hwnd != 0u64
+        {
+            let _ = ws_w25_shared_remove(WS_KIND_W25_CONFIRM213_HWND, bound_hwnd)
+        }
+    }
+    let res = ws_call_export(
+        "user32.dll",
+        "DialogBoxIndirectParamW",
+        [0u64, tva, owner, win32_winstorage_a.INTERNAL_CONFIRM213_DLGPROC_VA, token],
+    ) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    let r = ws_i32(res)
+    if r <= 0i32 { .Handled(0i32) } else { .Handled(r) }
+}
+
+priv fn ws_confirm213_dlgproc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u8; 0] = []
+    if msg == WS_C213_WM_INITDIALOG {
+        let .Some((bound, flags, _)) = ws_w25_shared_lookup(WS_KIND_W25_CONFIRM213_DLG, lp, 0u64) else {
+            return 0u64
+        }
+        if bound != 0u64 { return 0u64 }
+        let _ = ws_w25_shared_reg(WS_KIND_W25_CONFIRM213_DLG, lp, hwnd, flags, empty)
+        let _ = ws_w25_shared_reg(WS_KIND_W25_CONFIRM213_HWND, hwnd, lp, 0u64, empty)
+        let def_btn = (flags & 0xFFFFu64).to_u16().to_i16().to_i32()
+        let icon = ((flags >> 16u32) & 0xFFFF_FFFFu64).to_u32()
+        let interactive = ((flags >> 49u32) & 1u64) != 0u64
+        if interactive {
+            let db = ws_c213_get_dlg_item(hwnd, def_btn)
+            if !ws_w25_is_native_control(db) {
+                ws_set_last_error(50u32) // ERROR_NOT_SUPPORTED
+                ws_c213_end_dialog(hwnd, 0i64)
+                return 1u64
+            }
+        }
+        if icon != 0u32 {
+            let hicon = ws_call_export("user32.dll", "LoadIconW", [0u64, icon.to_u64()]) ?? 0u64
+            let ctrl = ws_c213_get_dlg_item(hwnd, WS_C213_IDICON)
+            if hicon != 0u64 && ctrl != 0u64 {
+                let _ = ws_fwd_u64(
+                    port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64,
+                    [ctrl, WS_C213_STM_SETICON.to_u64(), hicon, 0u64],
+                )
+            }
+        }
+        let btn = ws_c213_get_dlg_item(hwnd, def_btn)
+        if btn != 0u64 {
+            let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, [btn])
+            return 0u64
+        }
+        return 1u64
+    }
+    let .Some((token, _, _)) = ws_w25_shared_lookup(WS_KIND_W25_CONFIRM213_HWND, hwnd, 0u64) else {
+        return 0u64
+    }
+    if msg == WS_C213_WM_NCDESTROY {
+        let _ = ws_w25_shared_remove(WS_KIND_W25_CONFIRM213_HWND, hwnd)
+        return 0u64
+    }
+    let .Some((_, flags, _)) = ws_w25_shared_lookup(WS_KIND_W25_CONFIRM213_DLG, token, 0u64) else {
+        return 0u64
+    }
+    let is_mb_ok = ((flags >> 48u32) & 1u64) != 0u64
+    if msg == WS_C213_WM_COMMAND {
+        let id = (wp & 0xFFFFu64).to_u16().to_i16().to_i32()
+        let notify = ((wp >> 16u32) & 0xFFFFu64).to_u32()
+        let ok_id = (id >= WS_C213_IDOK && id <= WS_C213_IDNO)
+            || id == WS_C213_IDTRYAGAIN || id == WS_C213_IDCONTINUE
+        if notify != 0u32 || !ok_id { return 1u64 }
+        let target = ws_c213_get_dlg_item(hwnd, id)
+        if target == 0u64 {
+            if id == WS_C213_IDCANCEL && is_mb_ok && ws_c213_get_dlg_item(hwnd, WS_C213_IDOK) != 0u64 {
+                ws_c213_end_dialog(hwnd, WS_C213_IDOK.to_i64())
+            }
+            return 1u64
+        }
+        if lp != 0u64 && lp != target { return 1u64 }
+        ws_c213_end_dialog(hwnd, id.to_i64())
+        return 1u64
+    }
+    if msg == WS_C213_WM_CLOSE {
+        if ws_c213_get_dlg_item(hwnd, WS_C213_IDCANCEL) != 0u64 {
+            ws_c213_end_dialog(hwnd, WS_C213_IDCANCEL.to_i64())
+        } else if is_mb_ok && ws_c213_get_dlg_item(hwnd, WS_C213_IDOK) != 0u64 {
+            ws_c213_end_dialog(hwnd, WS_C213_IDOK.to_i64())
+        }
+        return 1u64
+    }
+    0u64
+}

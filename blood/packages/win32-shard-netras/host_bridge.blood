@@ -144,6 +144,13 @@ priv fn try_bridge_unlocked_mapi32_ext(
     port_wave_abi.WaveHostSys,
     win32_mapi32_ext.Mapi32ExtStateLease,
 } {
+    if req.va == win32_mapi32_ext.INTERNAL_IDLE_WNDPROC_VA {
+        let rv = wb_w25_idle_wndproc(sh, req.rcx, wb_u32(req.rdx), req.r8, req.r9)
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(rv))
+    }
+    if req.va == win32_mapi32_ext.INTERNAL_IDLE_WORKER_VA {
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(wb_w25_idle_worker_loop(req.rcx)))
+    }
     let a = win32_mapi32_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveMapi32ExtHost(sh.share()) } {
         win32_mapi32_ext.try_dispatch_unlocked(req.va, a)

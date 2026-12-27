@@ -696,7 +696,7 @@ priv layer WaveWinstorageAHost(
     }
 
     fn vfs_find_files(pattern: str, limit: u64) -> win32_winstorage_a.HostFindResult {
-        match ws_find_files(pattern, limit) {
+        match ws_find_files_opt(pattern, limit, false) {
             .Ok(rows) => {
                 let out: Vec<win32_winstorage_a.VfsFindEntry> = Vec.with_capacity(rows.len())
                 for i in 0u64..rows.len() {
@@ -740,33 +740,12 @@ priv layer WaveWinstorageAHost(
     }
 
     fn dialog_load_shell32_string(res_id: u32, max_cch: u64) -> Option<Vec<u16>> {
-        let cap = std.num.min(if max_cch == 0u64 { 256u64 } else { max_cch }, 4096u64)
-        let nva = ws_stage_u16z("shell32.dll")
-        let bva = ws_scratch_alloc(cap * 2u64)
-        defer { ws_scratch_free(nva); ws_scratch_free(bva) }
-        if nva == 0u64 || bva == 0u64 { return .None }
-        let hmod = ws_fwd_u64(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 0u64, [nva, 0u64, 2u64]) ?? 0u64
-        if hmod == 0u64 { return .None }
-        defer { let _ = ws_fwd_u64(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, [hmod]) }
-        let n = ws_i32(ws_call_export("user32.dll", "LoadStringW", [hmod, res_id.to_u64(), bva, cap]) ?? 0u64)
-        if n <= 0i32 { .None } else { .Some(ws_read_u16_n(bva, std.num.min(n.to_u64(), cap))) }
+        ws_mui_load_string_for_module("shell32.dll", "shell32.dll.mui", res_id, max_cch)
     }
 
     fn dialog_present_modal(
-        owner: u64, caption: str, body: str, style: u32, _template: [u8], _default_button: i32, _icon: u32,
+        owner: u64, _caption: str, _body: str, style: u32, template: [u8], default_button: i32, icon: u32,
     ) -> win32_winstorage_a.HostI32Result {
-        let ireq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION)
-        let irep = port_wave_abi.WaveHostRep.zero()
-        if port_wave_abi.host_call(mut ireq, mut irep) != port_wave_abi.WAVE_HOST_OK || irep.r0 == 0u64 {
-            return .Unavailable
-        }
-        let bva = ws_stage_u16z(body)
-        let cva = ws_stage_u16z(caption)
-        defer { ws_scratch_free(bva); ws_scratch_free(cva) }
-        if bva == 0u64 || cva == 0u64 { return .Unavailable }
-        match ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_TIMER_HOOK, 2u64, [owner, bva, cva, style.to_u64()]) {
-            .Some(v) => .Handled(ws_i32(v))
-            .None => .Unavailable
-        }
+        ws_confirm213_present_modal(owner, style, template, default_button, icon)
     }
 }
