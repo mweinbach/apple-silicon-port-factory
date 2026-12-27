@@ -307,15 +307,31 @@ priv fn wave_op_handles_sync(
                         return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
                     }
                     let ring_opt = win32_kernel32.iocp_acquire_ring(k32, req.a0)
+                    let is_job = ring_opt.is_none() && win32_kernel32.is_job_handle(k32, req.a0)
                     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
                     if ring_opt is .Some(rv) {
                         win32_kernel32.iocp_release_ring(rv)
                         rep.r0 = 1u64
                         rep.r1 = wave_handle_kind_code(.Other)
+                    } else if is_job {
+                        rep.r0 = 1u64
+                        rep.r1 = 15u64
+                        rep.r2 = 0u64
+                        rep.r3 = 1u64
                     } else {
                         rep.r0 = 0u64
                         rep.r1 = 0u64
                     }
+                } else if t4_ke_query_meta(req.a0) is .Some((kacc, khc, kfl)) {
+                    rep.r0 = 1u64
+                    rep.r1 = 13u64
+                    rep.r2 = kacc.to_u64()
+                    rep.r3 = khc.to_u64() | (kfl.to_u64() << 32u32)
+                } else if t4_ktm_query_meta(req.a0) is .Some(tfl) {
+                    rep.r0 = 1u64
+                    rep.r1 = 14u64
+                    rep.r2 = 0x001F_003Fu64
+                    rep.r3 = 1u64 | (tfl.to_u64() << 32u32)
                 } else {
                     rep.r0 = 0u64
                     rep.r1 = 0u64
@@ -340,8 +356,33 @@ priv fn wave_op_handles_sync(
                         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
                     }
                 }
+                if oid == 0u64 {
+                    if t4_ke_oid_of(req.a0) is .Some(koid) { oid = koid }
+                }
                 if oid == 0u64 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
                 rep.r0 = oid
+                port_wave_abi.WAVE_HOST_OK
+            }
+            4u64 => {
+                let target_pid = (req.a0 & 0xFFFF_FFFFu64).to_u32()
+                let inside = with_k32_slot(h) { mut slot =>
+                    if slot is .Some(k32) { win32_kernel32.is_pid_in_any_job(k32, target_pid) } else { false }
+                }
+                rep.r0 = 1u64
+                rep.r1 = if inside { 1u64 } else { 0u64 }
+                port_wave_abi.WAVE_HOST_OK
+            }
+            5u64 => {
+                let info_opt: Option<(u32, u32)> = with_k32_slot(h) { mut slot =>
+                    if slot is .Some(k32) { win32_kernel32.pipe_handle_access_flags(k32, req.a0) } else { Option<(u32, u32)>.None }
+                }
+                if info_opt is .Some((acc, fl)) {
+                    rep.r0 = 1u64
+                    rep.r1 = acc.to_u64()
+                    rep.r2 = fl.to_u64()
+                } else {
+                    rep.r0 = 0u64
+                }
                 port_wave_abi.WAVE_HOST_OK
             }
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG

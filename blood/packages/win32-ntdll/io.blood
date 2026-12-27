@@ -1059,6 +1059,18 @@ pub fn nt_query_information_file(
             let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 4u64)
             STATUS_SUCCESS
         }
+        7u32 => {
+            // `FileEaInformation`: 4-byte packed EA size (patched by runner from `win32-ntdll-c`).
+            if len64 < 4u64 {
+                let _ = write_io_status_block(io_status_va, STATUS_INFO_LENGTH_MISMATCH, 0)
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if !guest_write_u32(info_va, 0u32) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 4u64)
+            STATUS_SUCCESS
+        }
         16u32 => {
             // `FileModeInformation`: expose the 5 Windows file-mode flags (`0x02..=0x20`).
             if len64 < 4u64 {
@@ -1070,6 +1082,62 @@ pub fn nt_query_information_file(
             }
             let _ = write_io_status_block(io_status_va, STATUS_SUCCESS, 4u64)
             STATUS_SUCCESS
+        }
+        18u32 => {
+            // `FileAllInformation`: 96B fixed + 4B `FileNameLength` + UTF-16LE name without drive.
+            if len64 < 100u64 {
+                let _ = write_io_status_block(io_status_va, STATUS_INFO_LENGTH_MISMATCH, 0)
+                return STATUS_INFO_LENGTH_MISMATCH
+            }
+            if info_va == 0 { return STATUS_ACCESS_VIOLATION }
+            let meta = match fs_stat_raw(snap.raw_fd) {
+                .Ok(m) => m
+                .Err(e) => return map_io_err(e)
+            }
+            let mtime = timestamp_to_filetime(meta.modified)
+            let ctime = if meta.changed.ns != 0 { timestamp_to_filetime(meta.changed) } else { mtime }
+            let atime = mtime
+            let (f_host, f_win): (str, str) = match state.handles.get(file_handle) {
+                .Some(.File(f)) => (f.host_path.clone(), f.win_path.clone())
+                _ => ("", "")
+            }
+            if !f_host.is_empty() && nt_get_file_time_override(state, f_host) is .Some((hc, cv, ha, av)) {
+                if hc { ctime = cv }
+                if ha { atime = av }
+            }
+            let attrs = if snap.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL }
+            let eof = if snap.is_dir { 0u64 } else { meta.len }
+            let aligned_eof = if eof == 0 { 0u64 } else { align_up64(eof, GUEST_PAGE_SIZE) ?? eof }
+            let alloc_sz = std.num.max(snap.allocation_size, aligned_eof)
+            let rel_win = if f_win.len() >= 2u64 && f_win.byte(1u64) == 58u8 {
+                f_win[2u64..f_win.len()].clone()
+            } else { f_win }
+            let raw_u16 = win32_rt_base.utf8_to_utf16le_z(rel_win)
+            let total_name_bytes = if raw_u16.len() >= 2u64 { raw_u16.len() - 2u64 } else { 0u64 }
+            let hdr: [u8; 100] = [0u8; 100]
+            std.bytes.store_u64_le_slice(mut hdr, 0, ctime)
+            std.bytes.store_u64_le_slice(mut hdr, 8, atime)
+            std.bytes.store_u64_le_slice(mut hdr, 16, mtime)
+            std.bytes.store_u64_le_slice(mut hdr, 24, ctime)
+            std.bytes.store_u32_le_slice(mut hdr, 32, attrs)
+            std.bytes.store_u64_le_slice(mut hdr, 40, alloc_sz)
+            std.bytes.store_u64_le_slice(mut hdr, 48, eof)
+            std.bytes.store_u32_le_slice(mut hdr, 56, 1u32)
+            hdr[60] = if snap.delete_pending { 1u8 } else { 0u8 }
+            hdr[61] = if snap.is_dir { 1u8 } else { 0u8 }
+            std.bytes.store_u32_le_slice(mut hdr, 76, snap.access)
+            std.bytes.store_u64_le_slice(mut hdr, 80, snap.position)
+            std.bytes.store_u32_le_slice(mut hdr, 88, snap.options & 0x0000_003Eu32)
+            std.bytes.store_u32_le_slice(mut hdr, 96, total_name_bytes.to_u32())
+            if !guest_write_bytes(info_va, hdr) { return STATUS_ACCESS_VIOLATION }
+            let avail = (len64 - 100u64) & (std.u64.MAX ^ 1u64)
+            let copy_n = std.num.min(total_name_bytes, avail)
+            if copy_n > 0u64 && !guest_write_bytes(info_va + 100u64, raw_u16.view_of()[0u64..copy_n]) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            let st = if copy_n < total_name_bytes { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS }
+            let _ = write_io_status_block(io_status_va, st, 100u64 + copy_n)
+            st
         }
         _ => STATUS_NOT_IMPLEMENTED
     }

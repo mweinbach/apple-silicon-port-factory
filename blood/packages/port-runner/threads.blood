@@ -1827,6 +1827,12 @@ priv fn wait_single_on_nt_state(
     target_h: u64,
     cached_tid: u64,
 ) -> (WaitProbe, bool) needs { port_guest_mem.GuestMemSys } {
+    if target_h == win32_abi_core.CURRENT_PROCESS_HANDLE {
+        return (if nt.exit_code.is_some() { WaitProbe.Ready(0u32) } else { WaitProbe.Busy }, false)
+    }
+    if target_h == win32_abi_core.CURRENT_THREAD_HANDLE {
+        return (WaitProbe.Busy, false)
+    }
     match nt.handles.get(target_h) {
         .Some(.Event(ev)) => {
             if nt.handle_access_of(target_h) is .Some(acc) && (acc & 0x0010_0000u32) == 0u32 {
@@ -1943,7 +1949,11 @@ priv fn try_wait_multiple_any_borrowed(
         if slot is .Some(nt) {
             let n = translated.len()
             for i in 0u64..n {
-                match nt.handles.get(translated[i]) {
+                let th_i = translated[i]
+                if th_i == win32_abi_core.CURRENT_PROCESS_HANDLE || th_i == win32_abi_core.CURRENT_THREAD_HANDLE {
+                    continue
+                }
+                match nt.handles.get(th_i) {
                     .Some(.Event(_)) => {
                         if nt.handle_access_of(translated[i]) is .Some(acc) && (acc & 0x0010_0000u32) == 0u32 {
                             return .NtError(win32_ntdll.STATUS_ACCESS_DENIED)
@@ -1957,7 +1967,15 @@ priv fn try_wait_multiple_any_borrowed(
                 }
             }
             for i in 0u64..n {
-                match nt.handles.get(translated[i]) {
+                let th_i = translated[i]
+                if th_i == win32_abi_core.CURRENT_PROCESS_HANDLE {
+                    if nt.exit_code.is_some() { return .Ready(i.to_u32()) }
+                    continue
+                }
+                if th_i == win32_abi_core.CURRENT_THREAD_HANDLE {
+                    continue
+                }
+                match nt.handles.get(th_i) {
                     .Some(.Event(ev)) => {
                         if (try ev.try_wait()).ok() ?? false {
                             return .Ready(i.to_u32())
@@ -5064,4 +5082,697 @@ priv fn w25_unmap_pe_datafile(base: u64) -> bool needs { port_guest_mem.GuestMem
         return true
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Wave 25 `ntdll-rt-3` helpers (shared with `wave_host_t4_sys{,_b}.blood`)
+// ---------------------------------------------------------------------------
+
+priv const W25_SHK_LOCK_IOSB: u64 = 0x2502_006Du64
+priv const W25_ST_ACCESS_DENIED: u64 = 0xC000_0022u64
+priv const W25_ST_OBJ_NAME_COLLISION: u64 = 0xC000_0035u64
+priv const W25_KTM_KIND_TX: u32 = 3u32
+
+priv fn w25_with_kstate<R>(
+    f: (mut WaveWin32KernelState) -> R,
+) -> Option<R> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
+    defer close_wave_host_ctx(move ctx)
+    t4_with_kstate(ctx, f)
+}
+
+priv fn w25_strip_bno_prefix(s: str) -> str {
+    let low = wave_ascii_lower_str(s)
+    let p1 = "\\sessions\\1\\basenamedobjects\\"
+    let p2 = "\\basenamedobjects\\"
+    if low.starts_with(p1) { return s[p1.len()..s.len()].clone() }
+    if low.starts_with(p2) { return s[p2.len()..s.len()].clone() }
+    s.clone()
+}
+
+priv fn t4_ke_normalize_access(access: u32) -> u32 {
+    let res = access & 0x0FFF_FFFFu32
+    if (access & 0x8000_0000u32) != 0u32 { res = res | 0x0002_0001u32 }
+    if (access & 0x4000_0000u32) != 0u32 { res = res | 0x0002_0002u32 }
+    if (access & 0x2000_0000u32) != 0u32 { res = res | 0x0002_0000u32 }
+    if (access & 0x1000_0000u32) != 0u32 { res = res | 0x000F_0003u32 }
+    res
+}
+
+priv fn t4_ke_remove_in_kstate(mut st: WaveWin32KernelState, ke_h: u64) -> bool {
+    let .Some(obj) = st.keyed_events.remove(ke_h) else { return false }
+    if !obj.norm_name.is_empty() && st.keyed_event_names.lookup(obj.norm_name) == .Some(ke_h) {
+        let repl: u64 = 0u64
+        if obj.obj_id != 0u64 {
+            let ks = st.keyed_events.keys_view()
+            for i in 0u64..ks.len() {
+                if st.keyed_events.get_view(ks[i]) is .Some(other) && other.obj_id == obj.obj_id {
+                    repl = ks[i]
+                    break
+                }
+            }
+        }
+        if repl != 0u64 {
+            st.keyed_event_names.insert(obj.norm_name.clone(), repl)
+        } else {
+            let _ = st.keyed_event_names.remove(obj.norm_name)
+        }
+    }
+    true
+}
+
+priv fn t4_ke_acquire_impl(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let access = u32_lo(req.a0)
+    let has_name = (req.a1 & 1u64) != 0u64
+    let create = (req.a1 & 2u64) != 0u64
+    let distinct = req.a2 != 0u64
+    let obj_flags = (req.a1 >> 32u32).to_u32()
+    let icase = (obj_flags & 0x40u32) != 0u32
+    let open_if = (obj_flags & 0x80u32) != 0u32
+    let hflags: u32 = if (obj_flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
+    let name = if has_name {
+        let .Some(s) = wave_read_utf8(req, 4096u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+        move s
+    } else {
+        ""
+    }
+    let norm = if has_name {
+        let stripped = if distinct { w25_strip_bno_prefix(name) } else { name.clone() }
+        if icase { wave_ascii_lower_str(stripped) } else { stripped }
+    } else {
+        ""
+    }
+    if distinct && has_name && !norm.is_empty() {
+        let has_ke = t4_with_kstate(ctx) { st =>
+            if st.keyed_event_names.contains(norm) { return true }
+            if icase {
+                let kks = st.keyed_event_names.keys_view()
+                for i in 0u64..kks.len() {
+                    if wave_ascii_lower_str(kks[i]) == norm { return true }
+                }
+            }
+            false
+        } ?? false
+        if !has_ke {
+            let nt_items: Vec<(str, str)> = with_nt_slot(ctx.h) { mut slot =>
+                if slot is .Some(nt) { win32_ntdll.nt_list_named_sync(nt) } else { [] }
+            }
+            for it in nt_items {
+                let it_s = w25_strip_bno_prefix(it.0)
+                if it_s == norm || (icase && wave_ascii_lower_str(it_s) == norm) {
+                    return t4_ok2(mut rep, 0u64, T4_ST_OBJ_TYPE_MISMATCH)
+                }
+            }
+        }
+    }
+    let (rh, st_u): (u64, u64) = t4_with_kstate(ctx) { mut st =>
+        if has_name && !norm.is_empty() {
+            let existing_opt = st.keyed_event_names.lookup(norm)
+            if existing_opt.is_none() && icase {
+                let kks = st.keyed_event_names.keys_view()
+                for i in 0u64..kks.len() {
+                    if wave_ascii_lower_str(kks[i]) == norm {
+                        existing_opt = st.keyed_event_names.lookup(kks[i])
+                        break
+                    }
+                }
+            }
+            let prev_opt: Option<(u64, str, str, u64)> = if existing_opt is .Some(existing) {
+                if st.keyed_events.get_view(existing) is .Some(prev) {
+                    .Some((existing, prev.name.clone(), prev.norm_name.clone(), if prev.obj_id != 0u64 { prev.obj_id } else { existing }))
+                } else { .None }
+            } else { .None }
+            if prev_opt is .Some((existing, p_name, p_norm, p_oid)) {
+                if !distinct {
+                    return (existing, if create { T4_ST_OBJ_NAME_EXISTS } else { T4_ST_SUCCESS })
+                }
+                if create && !open_if {
+                    return (0u64, W25_ST_OBJ_NAME_COLLISION)
+                }
+                let nh = st.next_ke_h
+                st.next_ke_h = std.u64.wrapping_add(nh, 4u64)
+                st.keyed_events.insert(nh, T4KeyedEventObj { access, flags: hflags, obj_id: p_oid, name: move p_name, norm_name: move p_norm })
+                return (nh, if create { T4_ST_OBJ_NAME_EXISTS } else { T4_ST_SUCCESS })
+            }
+            if !create { return (0u64, T4_ST_OBJ_NAME_NOT_FOUND) }
+        } else if !create {
+            return (0u64, T4_ST_OBJ_NAME_NOT_FOUND)
+        }
+        let nh = st.next_ke_h
+        st.next_ke_h = std.u64.wrapping_add(nh, 4u64)
+        let oid = st.next_ke_oid
+        st.next_ke_oid = std.u64.wrapping_add(oid, 1u64)
+        st.keyed_events.insert(nh, T4KeyedEventObj { access, flags: hflags, obj_id: oid, name: name.clone(), norm_name: norm.clone() })
+        if has_name && !norm.is_empty() { st.keyed_event_names.insert(norm.clone(), nh) }
+        (nh, T4_ST_SUCCESS)
+    } ?? (0u64, T4_ST_NO_MEMORY)
+    t4_ok2(mut rep, rh, st_u)
+}
+
+priv fn t4_ke_pair_impl(
+    ctx: WaveHostCtx,
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let ke_h = req.a0
+    let key = req.a1
+    let flags = req.a2
+    if flags == 4u64 {
+        let ok = ke_h != 0u64 && (t4_with_kstate(ctx) { st => st.keyed_events.contains(ke_h) } ?? false)
+        return t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+    }
+    if flags == 8u64 {
+        let ok = t4_with_kstate(ctx) { mut st => t4_ke_remove_in_kstate(mut st, ke_h) } ?? false
+        return t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+    }
+    let is_rel = (flags & 1u64) != 0u64
+    let has_to = (flags & 2u64) != 0u64
+    let to_ns = req.a3
+    if (key & 1u64) != 0u64 { return t4_ok(mut rep, T4_ST_INVALID_PARAM) }
+    let (slot_rc, slot_id): (u64, u64) = if ke_h == 0u64 {
+        (T4_ST_SUCCESS, 0u64)
+    } else {
+        t4_with_kstate(ctx) { st =>
+            let .Some(obj) = st.keyed_events.get_view(ke_h) else { return (T4_ST_INVALID_HANDLE, 0u64) }
+            let need: u32 = if is_rel { 2u32 } else { 1u32 }
+            if (obj.access & need) == 0u32 { return (W25_ST_ACCESS_DENIED, 0u64) }
+            (T4_ST_SUCCESS, if obj.obj_id != 0u64 { obj.obj_id } else { ke_h })
+        } ?? (T4_ST_INVALID_HANDLE, 0u64)
+    }
+    if slot_rc != T4_ST_SUCCESS {
+        if slot_rc == T4_ST_INVALID_HANDLE && ke_h != 0u64 {
+            let is_other_nt = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { nt.handles.kind_of(ke_h).is_some() } else { false }
+            }
+            if is_other_nt { return t4_ok(mut rep, T4_ST_OBJ_TYPE_MISMATCH) }
+        }
+        return t4_ok(mut rep, slot_rc)
+    }
+    let skey = t4_ke_slot_key(slot_id, key)
+    let wkey = T4_WAKE_TAG_KEYED ^ t4_hash_u64(slot_id ^ std.u64.wrapping_mul(key, 0x9E37_79B9_7F4A_7C15u64))
+    let (init_rc, ticket): (u64, u64) = t4_with_kstate(ctx) { mut st =>
+        let slot = st.keyed_slots.remove(skey) ?? T4KeyedSlot {}
+        let peer_matched = if is_rel {
+            if !slot.waiters.is_empty() {
+                let peer = slot.waiters[0]
+                let _ = t4_remove_u64_once(mut slot.waiters, peer)
+                let _ = slot.matched.insert(peer)
+                true
+            } else { false }
+        } else {
+            if !slot.releasers.is_empty() {
+                let peer = slot.releasers[0]
+                let _ = t4_remove_u64_once(mut slot.releasers, peer)
+                let _ = slot.matched.insert(peer)
+                true
+            } else { false }
+        }
+        if peer_matched {
+            st.keyed_slots.insert(skey.clone(), move slot)
+            return (T4_ST_SUCCESS, 0u64)
+        }
+        if has_to && to_ns == 0u64 {
+            if !slot.waiters.is_empty() || !slot.releasers.is_empty() || slot.matched.len() > 0u64 {
+                st.keyed_slots.insert(skey.clone(), move slot)
+            }
+            return (T4_ST_TIMEOUT, 0u64)
+        }
+        let tk = st.next_ke_ticket
+        st.next_ke_ticket = std.u64.wrapping_add(tk, 1u64)
+        if is_rel { slot.releasers.push(tk) } else { slot.waiters.push(tk) }
+        st.keyed_slots.insert(skey.clone(), move slot)
+        (T4_ST_TIMEOUT, tk)
+    } ?? (T4_ST_INVALID_HANDLE, 0u64)
+    if init_rc == T4_ST_SUCCESS {
+        t4_wake_notify_all(h, wkey)
+        return t4_ok(mut rep, T4_ST_SUCCESS)
+    }
+    if init_rc != T4_ST_TIMEOUT || ticket == 0u64 { return t4_ok(mut rep, init_rc) }
+    let now = t4_mono_ns()
+    let deadline = if has_to {
+        if to_ns > std.u64.MAX - now { std.u64.MAX } else { now + to_ns }
+    } else {
+        0u64
+    }
+    loop {
+        let ep = t4_wake_epoch(h, wkey)
+        let done = t4_with_kstate(ctx) { mut st =>
+            if st.keyed_slots.remove(skey) is .Some(slot) {
+                let hit = slot.matched.remove(ticket)
+                if !slot.waiters.is_empty() || !slot.releasers.is_empty() || slot.matched.len() > 0u64 {
+                    st.keyed_slots.insert(skey.clone(), move slot)
+                }
+                hit
+            } else { false }
+        } ?? false
+        if done { return t4_ok(mut rep, T4_ST_SUCCESS) }
+        let expired = is_destroying(h) || is_process_exiting(h) || t4_step_timeout(has_to, deadline).is_none()
+        if expired {
+            let late_hit = t4_with_kstate(ctx) { mut st =>
+                if st.keyed_slots.remove(skey) is .Some(slot) {
+                    let hit = slot.matched.remove(ticket)
+                    if !hit {
+                        if is_rel { let _ = t4_remove_u64_once(mut slot.releasers, ticket) }
+                        else { let _ = t4_remove_u64_once(mut slot.waiters, ticket) }
+                    }
+                    if !slot.waiters.is_empty() || !slot.releasers.is_empty() || slot.matched.len() > 0u64 {
+                        st.keyed_slots.insert(skey.clone(), move slot)
+                    }
+                    hit
+                } else { false }
+            } ?? false
+            return t4_ok(mut rep, if late_hit { T4_ST_SUCCESS } else { T4_ST_TIMEOUT })
+        }
+        let step = t4_step_timeout(has_to, deadline) ?? 0u64
+        t4_wake_wait(h, wkey, ep, step)
+    }
+}
+
+priv fn t4_ke_is_live(ke_h: u64) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if ke_h < T4_KE_HANDLE_FIRST { return false }
+    w25_with_kstate { st => st.keyed_events.contains(ke_h) } ?? false
+}
+
+priv fn t4_ke_query_meta(ke_h: u64) -> Option<(u32, u32, u32)> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if ke_h < T4_KE_HANDLE_FIRST { return .None }
+    w25_with_kstate { st =>
+        let .Some(obj) = st.keyed_events.get_view(ke_h) else { return Option<(u32, u32, u32)>.None }
+        let hc: u32 = 0u32
+        let ks = st.keyed_events.keys_view()
+        for i in 0u64..ks.len() {
+            if st.keyed_events.get_view(ks[i]) is .Some(o) && o.obj_id == obj.obj_id { hc += 1u32 }
+        }
+        Option<(u32, u32, u32)>.Some((obj.access, if hc == 0u32 { 1u32 } else { hc }, obj.flags))
+    } ?? .None
+}
+
+priv fn t4_ke_oid_of(ke_h: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if ke_h < T4_KE_HANDLE_FIRST { return .None }
+    w25_with_kstate { st =>
+        if st.keyed_events.get_view(ke_h) is .Some(obj) {
+            Option<u64>.Some(if obj.obj_id != 0u64 { obj.obj_id } else { ke_h })
+        } else { Option<u64>.None }
+    } ?? .None
+}
+
+priv fn t4_ke_close(ke_h: u64) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    w25_with_kstate { mut st => t4_ke_remove_in_kstate(mut st, ke_h) } ?? false
+}
+
+priv fn t4_ke_set_flags(ke_h: u64, mask: u32, fl: u32) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    w25_with_kstate { mut st =>
+        let .Some(obj) = st.keyed_events.remove(ke_h) else { return false }
+        let nf = (obj.flags & (0xFFFF_FFFFu32 ^ mask)) | (fl & mask)
+        st.keyed_events.insert(ke_h, T4KeyedEventObj { access: obj.access, flags: nf, obj_id: obj.obj_id, name: obj.name, norm_name: obj.norm_name })
+        true
+    } ?? false
+}
+
+priv fn t4_ke_duplicate(
+    h: RunnerHandle,
+    src_proc: u64,
+    src_h: u64,
+    dst_proc: u64,
+    dst_va: u64,
+    desired_access: u32,
+    inherit: bool,
+    options: u32,
+) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if (options & (0xFFFF_FFFFu32 ^ 7u32)) != 0u32 { return 0xC000_000Du32 }
+    let (src_ok, dst_ok) = with_nt_slot(h) { mut slot =>
+        if slot is .Some(nt) {
+            (win32_ntdll.is_current_process_handle(nt, src_proc), dst_proc == 0u64 || win32_ntdll.is_current_process_handle(nt, dst_proc))
+        } else { (false, false) }
+    }
+    if !src_ok { return 0xC000_0008u32 }
+    if !dst_ok { return 0xC000_00BBu32 }
+    let want_out = dst_proc != 0u64 && dst_va != 0u64
+    if want_out {
+        if !runner_subpage_probe(h, dst_va, 8u64, true) { return 0xC000_0005u32 }
+        if !runner_subpage_write(h, dst_va, w25_u64_le(0u64)) { return 0xC000_0005u32 }
+    }
+    let close_src = (options & 1u32) != 0u32
+    let (st_u, new_h): (u32, u64) = w25_with_kstate { mut st =>
+        let (s_acc, s_fl, s_oid, s_name, s_norm) = match st.keyed_events.get_view(src_h) {
+            .Some(o) => (o.access, o.flags, if o.obj_id != 0u64 { o.obj_id } else { src_h }, o.name.clone(), o.norm_name.clone())
+            .None => return (0xC000_0008u32, 0u64)
+        }
+        let n_acc = if (options & 2u32) != 0u32 || (desired_access & 0x0200_0000u32) != 0u32 {
+            s_acc
+        } else {
+            let norm_a = t4_ke_normalize_access(desired_access)
+            if (norm_a & (0xFFFF_FFFFu32 ^ s_acc)) != 0u32 { return (0xC000_0022u32, 0u64) }
+            norm_a
+        }
+        let n_fl = if (options & 4u32) != 0u32 { s_fl } else if inherit { 1u32 } else { 0u32 }
+        let out_h: u64 = if want_out {
+            let nh = st.next_ke_h
+            st.next_ke_h = std.u64.wrapping_add(nh, 4u64)
+            st.keyed_events.insert(nh, T4KeyedEventObj { access: n_acc, flags: n_fl, obj_id: s_oid, name: move s_name, norm_name: move s_norm })
+            nh
+        } else { 0u64 }
+        (0u32, out_h)
+    } ?? (0xC000_0008u32, 0u64)
+    if st_u != 0u32 { return st_u }
+    if want_out && new_h != 0u64 && !runner_subpage_write(h, dst_va, w25_u64_le(new_h)) {
+        let _ = t4_ke_close(new_h)
+        return 0xC000_0005u32
+    }
+    if close_src { let _ = t4_ke_close(src_h) }
+    0u32
+}
+
+priv fn t4_ktm_is_live(ktm_h: u64) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if ktm_h < T4_KTM_HANDLE_FIRST { return false }
+    w25_with_kstate { st => st.ktm_handles.contains(ktm_h) } ?? false
+}
+
+priv fn t4_ktm_close(ktm_h: u64) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    w25_with_kstate { mut st =>
+        let removed = st.ktm_handles.remove(ktm_h).is_some()
+        let _ = st.ktm_rolled_back.remove(ktm_h)
+        removed
+    } ?? false
+}
+
+priv fn t4_ke_pair_direct(
+    h: RunnerHandle,
+    handle: u64,
+    key: u64,
+    alertable: u8,
+    timeout_va: u64,
+    is_release: bool,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    if (key & 1u64) != 0u64 { return 0xC000_00EFu64 }
+    if alertable != 0u8 { return 0xC000_00BBu64 }
+    let (has_to, to_ns): (bool, u64) = if timeout_va == 0u64 {
+        (false, 0u64)
+    } else {
+        let tb: [u8; 8] = [0u8; 8]
+        let ok_rd = if port_guest_mem.has_subpage_flag() {
+            runner_subpage_read(h, timeout_va, mut tb)
+        } else {
+            probe_guest_readable(timeout_va, 8u64) && (try port_guest_mem.read_into(timeout_va, mut tb)).is_ok()
+        }
+        if !ok_rd { return 0xC000_0005u64 }
+        let raw = std.bytes.load_u64_le(tb, 0u64).cast_signed()
+        let ns = t4_nt_timeout_to_rel_ns(raw)
+        let eff = if raw != 0i64 && ns > 0u64 && ns < 1000u64 { 1000u64 } else { ns }
+        (true, eff)
+    }
+    if handle == win32_ntdll.CURRENT_PROCESS_HANDLE || handle == win32_ntdll.CURRENT_THREAD_HANDLE {
+        return T4_ST_OBJ_TYPE_MISMATCH
+    }
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return 0xC000_00BBu64 }
+    defer close_wave_host_ctx(move ctx)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE)
+    req.a0 = handle
+    req.a1 = key
+    req.a2 = (if is_release { 1u64 } else { 0u64 }) | (if has_to { 2u64 } else { 0u64 })
+    req.a3 = to_ns
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = t4_ke_pair_impl(ctx, h, req, mut rep)
+    rep.r0
+}
+
+priv fn t4_ktm_query_meta(ktm_h: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if ktm_h < T4_KTM_HANDLE_FIRST { return .None }
+    w25_with_kstate { st =>
+        if st.ktm_handles.lookup(ktm_h) is .Some(e) {
+            Option<u32>.Some(if e.inherit { 1u32 } else { 0u32 })
+        } else { Option<u32>.None }
+    } ?? .None
+}
+
+priv fn t4_ktm_set_flags(ktm_h: u64, mask: u32, fl: u32) -> bool needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    w25_with_kstate { mut st =>
+        let .Some(e) = st.ktm_handles.lookup(ktm_h) else { return false }
+        let cur: u32 = if e.inherit { 1u32 } else { 0u32 }
+        let nf = (cur & (0xFFFF_FFFFu32 ^ mask)) | (fl & mask)
+        st.ktm_handles.insert(ktm_h, T4KtmEntry { kind: e.kind, obj_id: e.obj_id, inherit: (nf & 1u32) != 0u32, rolled_back: e.rolled_back })
+        true
+    } ?? false
+}
+
+priv fn t4_ktm_is_signaled(h: RunnerHandle, ktm_h: u64) -> Option<bool> needs { RunnerHostServices, RunnerBaseLayers } {
+    let info: Option<(u32, bool)> = w25_with_kstate { st =>
+        let .Some(e) = st.ktm_handles.lookup(ktm_h) else { return Option<(u32, bool)>.None }
+        if e.rolled_back { return Option<(u32, bool)>.Some((e.kind, true)) }
+        let ks = st.ktm_handles.keys_view()
+        for i in 0u64..ks.len() {
+            if st.ktm_handles.lookup(ks[i]) is .Some(o) && o.kind == e.kind && o.obj_id == e.obj_id && o.rolled_back {
+                return Option<(u32, bool)>.Some((e.kind, true))
+            }
+        }
+        Option<(u32, bool)>.Some((e.kind, false))
+    } ?? .None
+    let (kind, rb) = info?
+    if rb { return .Some(true) }
+    if kind != W25_KTM_KIND_TX { return .Some(false) }
+    let .Some(bp) = acquire_burst_page(h) else { return .Some(false) }
+    defer release_burst_page(h, bp)
+    port_guest_mem.GuestMemSys.wr_u32(bp.0, 0u32)
+    let saved = win32_rt_base.tls_get_last_error()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let qa: [u64; 7] = [ktm_h, bp.0, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let rc = wave_call_export(h, "ktmw32.dll", "GetTransactionInformation", qa, mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+    if rc == port_wave_abi.WAVE_HOST_OK && (rep.r0 & 0xFFFF_FFFFu64) != 0u64 {
+        let outcome = port_guest_mem.GuestMemSys.rd_u32(bp.0)
+        return .Some(outcome == 2u32 || outcome == 3u32)
+    }
+    .Some(false)
+}
+
+priv fn t4_wait_special_single(
+    h: RunnerHandle,
+    raw_h: u64,
+    timeout_ms: u32,
+    alertable: u32,
+) -> Option<WaitResult> needs { RunnerHostServices, RunnerBaseLayers } {
+    if t4_ke_query_meta(raw_h) is .Some((acc, _, _)) {
+        if (acc & 0x0010_0000u32) == 0u32 {
+            win32_rt_base.tls_set_last_error(5u32)
+            return .Some(.Done(WAIT_FAILED_U32))
+        }
+        return .Some(.Done(0u32))
+    }
+    if !t4_ktm_is_live(raw_h) { return .None }
+    let has_dl = timeout_ms != INFINITE_MS
+    let start_ns = if has_dl && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
+    let dl_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    loop {
+        let ep = t4_wake_epoch(h, T4_WAKE_TAG_KTM)
+        match t4_ktm_is_signaled(h, raw_h) {
+            .Some(true) => return .Some(.Done(0u32))
+            .None => {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+                return .Some(.Done(WAIT_FAILED_U32))
+            }
+            .Some(false) => {}
+        }
+        if alertable != 0u32 && check_current_thread_apc_inplace(h) == .Some(true) {
+            return .Some(.Done(win32_kernel32.WAIT_IO_COMPLETION))
+        }
+        let ab = check_wait_abort(h)
+        if !(ab is .None) { return .Some(wait_abort_result(ab)) }
+        if timeout_ms == 0u32 { return .Some(.Done(WAIT_TIMEOUT_U32)) }
+        let step: u64 = 10_000_000u64
+        if has_dl {
+            let now = std.sys.Clock.now()
+            if now >= dl_ns { return .Some(.Done(WAIT_TIMEOUT_U32)) }
+            step = std.num.min(step, dl_ns - now)
+        }
+        t4_wake_wait(h, T4_WAKE_TAG_KTM, ep, step)
+    }
+}
+
+priv fn t4_wait_special_multiple(
+    h: RunnerHandle,
+    count: u32,
+    handles_va: u64,
+    wait_all: u32,
+    timeout_ms: u32,
+    alertable: u32,
+) -> Option<WaitResult> needs { RunnerHostServices, RunnerBaseLayers } {
+    if count == 0u32 || count > 64u32 || handles_va == 0u64 { return .None }
+    let n = count.to_u64()
+    let raw: Vec<u64> = Vec.with_capacity(n)
+    let hbuf: [u8; 8] = [0u8; 8]
+    let has_spec = false
+    for i in 0u64..n {
+        let .Some(sva) = (try std.u64.checked_add(handles_va, i * 8u64)).ok() else {
+            return .None
+        }
+        if !runner_subpage_read(h, sva, mut hbuf) { return .None }
+        let hv = std.bytes.load_u64_le(hbuf, 0u64)
+        if t4_ke_is_live(hv) || t4_ktm_is_live(hv) { has_spec = true }
+        raw.push(hv)
+    }
+    if !has_spec { return .None }
+    let seen_ke_oids: Vec<u64> = []
+    let seen_raw: Vec<u64> = []
+    for i in 0u64..n {
+        let hv = raw[i]
+        if wait_all != 0u32 && seen_raw.contains(hv) {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Some(.Done(WAIT_FAILED_U32))
+        }
+        seen_raw.push(hv)
+        if t4_ke_query_meta(hv) is .Some((acc, _, _)) {
+            if (acc & 0x0010_0000u32) == 0u32 {
+                win32_rt_base.tls_set_last_error(5u32)
+                return .Some(.Done(WAIT_FAILED_U32))
+            }
+            if wait_all != 0u32 {
+                let oid = t4_ke_oid_of(hv) ?? hv
+                if seen_ke_oids.contains(oid) {
+                    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+                    return .Some(.Done(WAIT_FAILED_U32))
+                }
+                seen_ke_oids.push(oid)
+            }
+        } else if t4_ktm_is_live(hv) {
+        } else if hv == win32_abi_core.CURRENT_PROCESS_HANDLE || hv == win32_abi_core.CURRENT_THREAD_HANDLE {
+        } else {
+            let valid_nt = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { nt.handles.kind_of(hv).is_some() } else { false }
+            }
+            if !valid_nt && resolve_wait_handle(h, hv).is_none() {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+                return .Some(.Done(WAIT_FAILED_U32))
+            }
+        }
+    }
+    let has_dl = timeout_ms != INFINITE_MS
+    let start_ns = if has_dl && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
+    let dl_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    let nt_tid = current_nt_tid_u64()
+    loop {
+        let ep = t4_wake_epoch(h, T4_WAKE_TAG_KTM)
+        if wait_all == 0u32 {
+            for i in 0u64..n {
+                let hv = raw[i]
+                if t4_ke_is_live(hv) { return .Some(.Done(i.to_u32())) }
+                if t4_ktm_is_signaled(h, hv) == .Some(true) { return .Some(.Done(i.to_u32())) }
+                if resolve_wait_handle(h, hv) is .Some(th) {
+                    if try_wait_single_borrowed(h, th, mut nt_tid, 0u64) is .Ready(_) {
+                        return .Some(.Done(i.to_u32()))
+                    }
+                }
+            }
+        } else {
+            let all_ok = for i in 0u64..n {
+                let hv = raw[i]
+                if !t4_ke_is_live(hv) && t4_ktm_is_signaled(h, hv) != .Some(true) {
+                    break false
+                }
+            } else { true }
+            if all_ok { return .Some(.Done(0u32)) }
+        }
+        if alertable != 0u32 && check_current_thread_apc_inplace(h) == .Some(true) {
+            return .Some(.Done(win32_kernel32.WAIT_IO_COMPLETION))
+        }
+        let ab = check_wait_abort(h)
+        if !(ab is .None) { return .Some(wait_abort_result(ab)) }
+        if timeout_ms == 0u32 { return .Some(.Done(WAIT_TIMEOUT_U32)) }
+        let step: u64 = 10_000_000u64
+        if has_dl {
+            let now = std.sys.Clock.now()
+            if now >= dl_ns { return .Some(.Done(WAIT_TIMEOUT_U32)) }
+            step = std.num.min(step, dl_ns - now)
+        }
+        t4_wake_wait(h, T4_WAKE_TAG_KTM, ep, step)
+    }
+}
+
+priv fn t4_exec_passive_read(
+    ctx: WaveHostCtx,
+    proc_h: u64,
+    addr: u64,
+    buf: u64,
+    sz: u64,
+    out_ret: u64,
+) -> (u64, u64, u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(page) = acquire_burst_page(ctx.h) else { return (0u64, 0u64, 0u64) }
+    defer release_burst_page(ctx.h, page)
+    port_guest_mem.GuestMemSys.wr_u64(page.0 + 0x20u64, out_ret)
+    if w25_ntdll_c_internal(8u64, proc_h, addr, buf, sz, page.0) is .Some(r) && (r >> 32u32) != 0u64 {
+        return (1u64, r & 0xFFFF_FFFFu64, 0u64)
+    }
+    (0u64, 0u64, 0u64)
+}
+
+priv fn t4_dev_set_cm_prop(
+    ctx: WaveHostCtx,
+    tok: u64,
+    raw: [u8],
+    pid: u32,
+    ty: u32,
+) needs { RunnerHostServices } {
+    if raw.len() < 16u64 || raw.len() > 3900u64 { return }
+    let .Some(page) = acquire_burst_page(ctx.h) else { return }
+    defer release_burst_page(ctx.h, page)
+    if (try port_guest_mem.write_from(page.0, raw[0u64..16u64])).is_err() { return }
+    port_guest_mem.GuestMemSys.wr_u32(page.0 + 16u64, pid)
+    let dlen = raw.len() - 16u64
+    let buf_va: u64 = if ty != 0u32 && dlen > 0u64 {
+        if (try port_guest_mem.write_from(page.0 + 32u64, raw[16u64..raw.len()])).is_err() { return }
+        page.0 + 32u64
+    } else { 0u64 }
+    let sz: u64 = if ty != 0u32 { dlen } else { 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a: [u64; 6] = [tok, page.0, ty.to_u64(), buf_va, sz, 0u64]
+    let _ = t4_call_export(ctx, "setupapi.dll", "CM_Set_DevNode_PropertyW", a)
+}
+
+priv fn w25_rtl_query_wnf_state_data(
+    h: RunnerHandle,
+    stamp_va: u64,
+    name: u64,
+    cb_va: u64,
+    ctx_va: u64,
+    type_id_va: u64,
+) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(bp) = acquire_burst_page(h) else { return 0xC000_0017u32 }
+    defer release_burst_page(h, bp)
+    port_guest_mem.GuestMemSys.wr_u64(bp.0, name)
+    port_guest_mem.GuestMemSys.wr_u32(bp.0 + 8u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(bp.0 + 12u64, 4u32)
+    port_guest_mem.GuestMemSys.wr_u32(bp.0 + 16u64, 0u32)
+    let saved = win32_rt_base.tls_get_last_error()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let qa: [u64; 6] = [bp.0, type_id_va, 0u64, bp.0 + 8u64, bp.0 + 16u64, bp.0 + 12u64]
+    let rc = wave_call_export(h, "ntdll.dll", "NtQueryWnfStateData", qa, mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+    if rc != port_wave_abi.WAVE_HOST_OK { return 0xC000_00BBu32 }
+    let st = (rep.r0 & 0xFFFF_FFFFu64).to_u32()
+    if st.cast_signed() < 0i32 { return st }
+    let stamp = port_guest_mem.GuestMemSys.rd_u32(bp.0 + 8u64)
+    let length = port_guest_mem.GuestMemSys.rd_u32(bp.0 + 12u64)
+    if cb_va == 0u64 || !wdh_is_valid_callback(h, cb_va) { return 0xC000_0005u32 }
+    if stamp_va != 0u64 && !runner_subpage_write(h, stamp_va, w25_u32_le(stamp)) {
+        return 0xC000_0005u32
+    }
+    let cb_args: [u64; 6] = [name, stamp.to_u64(), type_id_va, ctx_va, bp.0 + 16u64, length.to_u64()]
+    match invoke_guest_callback_args(h, cb_va, cb_args) {
+        .Ok(rax) => (rax & 0xFFFF_FFFFu64).to_u32()
+        .Err(_) => 0xC000_0001u32
+    }
+}
+
+priv fn w25_sync_desktop_job_restriction(restricted: bool) needs { RunnerHostServices, RunnerBaseLayers } {
+    let _ = w25_with_t4s({ mut st =>
+        if restricted {
+            let _ = st.job_restricted.insert(win32_user_gdi_advapi.HWND_DESKTOP_PSEUDO)
+        } else {
+            let _ = st.job_restricted.remove(win32_user_gdi_advapi.HWND_DESKTOP_PSEUDO)
+        }
+    })
 }

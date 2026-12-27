@@ -981,6 +981,9 @@ priv fn wh_handle_kind_name(k: u64) -> str {
         10u64 => "Heap"
         11u64 => "Key"
         12u64 => "Unknown"
+        13u64 => "KeyedEvent"
+        14u64 => "TmTx"
+        15u64 => "Job"
         _ => "Unknown"
     }
 }
@@ -992,6 +995,9 @@ priv fn wh_event_oid(h: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, 
 
 priv const WH_W25_SHK_SG_ACTIVE: u64 = 0x2502_006Au64
 priv const WH_W25_SHK_APC_EXTRA: u64 = 0x2502_006Cu64
+priv const WH_W25_SHK_LOCK_IOSB: u64 = 0x2502_006Du64
+priv const WH_WIN32U_SHK_NT_OBJ: u64 = 0x5732_100Cu64
+priv const WH_WIN32U_SHK_NT_HANDLES: u64 = 0x5732_200Cu64
 priv const WH_W25_SHK_TP_IOCP: u64 = 0x2501_0002u64
 priv const WH_W25_SHK_BIND_IO_ST: u64 = 0x2501_001Eu64
 
@@ -1060,9 +1066,17 @@ priv fn wh_handle_identity(
     if h == WH_CURRENT_THR { return .Some((6u64, wh_thread_tid(self_slot, h).to_u64())) }
     let .Some(k) = wh_handle_kind(h) else { return .None }
     let oid = match k {
-        2u64 | 8u64 => wh_event_oid(h) ?? 0u64
+        2u64 | 8u64 | 13u64 => wh_event_oid(h) ?? 0u64
         6u64 => wh_thread_tid(self_slot, h).to_u64()
         _ => 0u64
+    }
+    if k == 2u64 && oid != 0u64 {
+        if wh_v2_sh_get_pair(WH_WIN32U_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
+            let tag = (fl >> 32u32) & 0xFFu64
+            if tag != 0u64 {
+                return .Some((0x100u64 + tag, obj_id))
+            }
+        }
     }
     .Some((k, oid))
 }

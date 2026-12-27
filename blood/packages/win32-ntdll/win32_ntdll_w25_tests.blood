@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for Wave 25 `win32_ntdll` additions (pseudo-handle wait validation,
+/// `HeapTable.live_page_region`, `ProcessAffinityUpdateMode` class 45, and
+/// `FileEaInformation` / `FileAllInformation` classes 7 & 18).
+namespace win32_ntdll
+
+test "w25 heap live_page_region and process affinity update mode class 45" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let state = NtdllState.with_drive_c("/tmp")?
+        defer state.destroy()
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+
+        let heap = rtl_create_heap(mut state, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64)
+        assert heap != 0u64
+        let blk = rtl_allocate_heap(mut state, heap, 0u32, 64u64)
+        assert blk != 0u64
+        assert state.heaps.live_page_region(blk & (std.u64.MAX ^ 4095u64), 4096u64).is_some()
+        assert state.heaps.live_page_region(0x0000_0000_0001_0000u64, 4096u64).is_none()
+
+        let out_va = page + 17u64
+        let ret_va = page + 33u64
+        assert nt_query_information_process(state, CURRENT_PROCESS_HANDLE, 45u32, out_va, 3u32, ret_va) == STATUS_INFO_LENGTH_MISMATCH
+        assert (guest_read_u32(ret_va) ?? 0u32) == 4u32
+        let _ = guest_write_u32(out_va, 0xCAFEu32)
+        assert nt_query_information_process(state, CURRENT_PROCESS_HANDLE, 45u32, out_va, 4u32, ret_va) == STATUS_SUCCESS
+        assert (guest_read_u32(ret_va) ?? 0u32) == 4u32 && (guest_read_u32(out_va) ?? 9u32) == 0u32
+        assert nt_query_information_process(state, 0u64, 45u32, out_va, 4u32, ret_va) == STATUS_INVALID_HANDLE
+
+        let _ = rtl_free_heap(mut state, heap, 0u32, blk)
+        assert rtl_destroy_heap(mut state, heap) == 0u64
+    }
+}
+
+test "w25 wait multiple recognizes current process and thread pseudo handles" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+    } {
+        let state = NtdllState.with_drive_c("/tmp")?
+        defer state.destroy()
+        assert validate_waitable_handle(state, CURRENT_PROCESS_HANDLE) == STATUS_SUCCESS
+        assert validate_waitable_handle(state, CURRENT_THREAD_HANDLE) == STATUS_SUCCESS
+        assert try_acquire_handle(mut state, CURRENT_PROCESS_HANDLE, 1u64) is .Busy
+        assert try_acquire_handle(mut state, CURRENT_THREAD_HANDLE, 1u64) is .Busy
+    }
+}

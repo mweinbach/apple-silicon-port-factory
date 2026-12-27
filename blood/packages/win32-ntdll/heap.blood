@@ -154,6 +154,40 @@ pub fn HeapTable.block_gen_for_range(t: HeapTable, va: u64, len: u64) -> Option<
     .None
 }
 
+/// Return `(alloc_base, region_size_from_page)` when `page_base` overlaps any
+/// live tracked heap allocation whose `vm_alloc` backing bypassed `state.vm.allocs`.
+pub fn HeapTable.live_page_region(t: HeapTable, page_base: u64, page_size: u64) -> Option<(u64, u64)> {
+    if page_base == 0u64 || page_size == 0u64 { return .None }
+    let page_end = std.u64.saturating_add(page_base, page_size)
+    let mask = std.u64.MAX ^ (page_size - 1u64)
+    let p0 = page_base >> 16u32
+    if t.page_blocks.get_view(p0) is .Some(bucket) {
+        for i in 0u64..bucket.len() {
+            let base = bucket[i]
+            if t.live_blocks.lookup(base) is .Some(m) {
+                let end = std.u64.saturating_add(base, std.num.max(m.size, 1u64))
+                if base < page_end && end > page_base {
+                    let ab = base & mask
+                    let re = std.u64.saturating_add(end, page_size - 1u64) & mask
+                    return .Some((ab, if re > page_base { re - page_base } else { page_size }))
+                }
+            }
+        }
+    }
+    for i in 0u64..t.large_blocks.len() {
+        let base = t.large_blocks[i]
+        if t.live_blocks.lookup(base) is .Some(m) {
+            let end = std.u64.saturating_add(base, std.num.max(m.size, 1u64))
+            if base < page_end && end > page_base {
+                let ab = base & mask
+                let re = std.u64.saturating_add(end, page_size - 1u64) & mask
+                return .Some((ab, if re > page_base { re - page_base } else { page_size }))
+            }
+        }
+    }
+    .None
+}
+
 /// Win64 `RTL_HEAP_PARAMETERS` structure layout (`ntifs.h`, 96 bytes).
 priv const RTL_HEAP_PARAMS_SIZE: u64 = 96u64
 priv const RTL_HEAP_PARAMS_OFF_INITIAL_COMMIT: u64 = 0x38u64

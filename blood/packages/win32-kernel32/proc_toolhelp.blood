@@ -34,6 +34,9 @@ priv const JOB_INFO_BASIC_UI_RESTRICTIONS: u32 = 4
 priv const JOB_INFO_END_OF_JOB_TIME: u32 = 6
 priv const JOB_INFO_ASSOC_COMPLETION_PORT: u32 = 7
 priv const JOB_INFO_EXTENDED_LIMIT: u32 = 9
+priv const JOB_INFO_GROUP_INFORMATION: u32 = 11
+priv const JOB_INFO_GROUP_INFORMATION_EX: u32 = 14
+priv const JOB_OBJECT_UILIMIT_HANDLES: u32 = 0x0000_0001
 
 priv const JOB_BASIC_ACCOUNTING_SIZE: u32 = 48
 priv const JOB_BASIC_LIMIT_SIZE: u32 = 64
@@ -412,6 +415,36 @@ priv fn lookup_snapshot_id(state: Kernel32State, h_snap: u64) -> Option<u64> {
     }
 }
 
+/// Return `true` iff `h` is a live `CreateJobObject` handle owned by `state`.
+pub fn is_job_handle(state: Kernel32State, h: u64) -> bool {
+    lookup_job_id(state, h).is_some()
+}
+
+/// Return `true` iff `pid` is currently assigned to any live job object.
+pub fn is_pid_in_any_job(state: Kernel32State, pid: u32) -> bool {
+    let ks = state.jobs.keys_view()
+    for i in 0u64..ks.len() {
+        if state.jobs.get_view(ks[i]) is .Some(job) && job.processes.contains(pid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` iff the current process belongs to a job with `JOB_OBJECT_UILIMIT_HANDLES` (`0x1`).
+pub fn has_current_process_ui_limit_handles(state: Kernel32State) -> bool needs { port_guest_mem.GuestMemSys } {
+    let pid = get_current_process_id(state)
+    let ks = state.jobs.keys_view()
+    for i in 0u64..ks.len() {
+        if state.jobs.get_view(ks[i]) is .Some(job) {
+            if job.processes.contains(pid) && (job.ui_restrictions & JOB_OBJECT_UILIMIT_HANDLES) != 0u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// `AssignProcessToJobObject(hJob, hProcess)`.
 pub fn assign_process_to_job_object(
     mut state: Kernel32State,
@@ -516,6 +549,19 @@ pub fn query_information_job_object(
     info_va: u64,
     cb: u32,
     ret_len_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    query_information_job_object_with_mask(state, h_job, info_class, info_va, cb, ret_len_va, 1u64)
+}
+
+/// `QueryInformationJobObject` supplying the group-0 processor `affinity_mask`.
+pub fn query_information_job_object_with_mask(
+    state: Kernel32State,
+    h_job: u64,
+    info_class: u32,
+    info_va: u64,
+    cb: u32,
+    ret_len_va: u64,
+    affinity_mask: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if h_job == 0 {
         set_last_error_raw(ERROR_INVALID_HANDLE)
@@ -632,6 +678,33 @@ pub fn query_information_job_object(
             }
             if fit < assigned {
                 set_last_error_raw(ERROR_MORE_DATA)
+                return 0
+            }
+            1
+        }
+        JOB_INFO_GROUP_INFORMATION => {
+            guest_write_opt_u32(ret_len_va, 2u32)
+            if cb < 2u32 {
+                set_last_error_raw(ERROR_MORE_DATA)
+                return 0
+            }
+            let buf: [u8; 2] = [0u8; 2]
+            if !guest_write_bytes(info_va, buf) {
+                set_last_error_raw(ERROR_NOACCESS)
+                return 0
+            }
+            1
+        }
+        JOB_INFO_GROUP_INFORMATION_EX => {
+            guest_write_opt_u32(ret_len_va, 16u32)
+            if cb < 16u32 {
+                set_last_error_raw(ERROR_MORE_DATA)
+                return 0
+            }
+            let buf: [u8; 16] = [0u8; 16]
+            std.bytes.store_u64_le_slice(mut buf, 0, affinity_mask)
+            if !guest_write_bytes(info_va, buf) {
+                set_last_error_raw(ERROR_NOACCESS)
                 return 0
             }
             1

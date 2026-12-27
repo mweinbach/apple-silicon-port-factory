@@ -45,6 +45,8 @@ priv const W45_NT_CONTINUE_VA: u64 = 0xFFFF_4000_1C00_02C0u64
 priv const W45_NT_CONTINUE_EX_VA: u64 = 0xFFFF_4000_1C00_02D0u64
 priv const W45_NT_GET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_0390u64
 priv const W45_NT_SET_CONTEXT_THREAD_VA: u64 = 0xFFFF_4000_1C00_04F0u64
+priv const W45_NT_RELEASE_KEYED_EVENT_VA: u64 = 0xFFFF_4000_1F00_04D0u64
+priv const W45_NT_WAIT_FOR_KEYED_EVENT_VA: u64 = 0xFFFF_4000_1F00_05F0u64
 priv const W45_GET_PROCESS_ID_VA: u64 = 0xFFFF_4000_2300_05D0u64
 priv const W45_GET_PROCESS_ID_OF_THREAD_VA: u64 = 0xFFFF_4000_2300_05E0u64
 priv const W45_QUERY_FULL_PROCESS_IMAGE_NAME_W_VA: u64 = 0xFFFF_4000_2300_0A30u64
@@ -2178,7 +2180,8 @@ priv fn refresh_kuser_times_at(
     if kuser_va == 0u64 {
         return
     }
-    let intr_100ns = std.u64.saturating_sub(now_ns, boot_ns) / 100u64
+    let _ = boot_ns
+    let intr_100ns = now_ns / 100u64
     let sys_ft = win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall())
     let _ = (try port_mapper.update_kuser_shared_data_time(kuser_va, intr_100ns, sys_ft)).is_ok()
 }
@@ -6540,6 +6543,13 @@ priv fn dispatch_ntdll_call(
     if id == win32_ntdll.EXP_RTL_RESTORE_CONTEXT {
         return runner_rtl_restore_context(h, mut cpu, args.arg(0u64), args.arg(1u64))
     }
+    if id == win32_ntdll.EXP_RTL_QUERY_WNF_STATE_DATA {
+        let st = w25_rtl_query_wnf_state_data(h, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), args.arg(4u64))
+        return .Continue { rax: st.to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_PULSE_EVENT && t4_ke_is_live(args.arg(0u64)) {
+        return .Continue { rax: 0xC000_0024u64 }
+    }
     if id == win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT && is_k32_child_tag(args.arg(0u64)) {
         if !(probe_child_wait_no_poll(h, args.arg(0u64)) is .NotChild) {
             let ms = match parse_nt_timeout_ms_for_child(h, args.arg(2u64)) {
@@ -6564,13 +6574,38 @@ priv fn dispatch_ntdll_call(
         let wtype = args.u32(2u64)
         if cnt >= 1u32 && cnt <= 64u32 && h_va != 0u64 && (wtype == win32_ntdll.WAIT_ALL || wtype == win32_ntdll.WAIT_ANY) {
             let has_tag = false
+            let has_spec = false
             let hbuf: [u8; 8] = [0u8; 8]
             for i in 0u64..cnt.to_u64() {
-                if runner_subpage_read(h, h_va + i * 8u64, mut hbuf)
-                    && is_k32_child_tag(std.bytes.load_u64_le(hbuf, 0u64))
-                {
-                    has_tag = true
-                    break
+                if runner_subpage_read(h, h_va + i * 8u64, mut hbuf) {
+                    let hv = std.bytes.load_u64_le(hbuf, 0u64)
+                    if is_k32_child_tag(hv) { has_tag = true }
+                    if t4_ke_is_live(hv) || t4_ktm_is_live(hv) { has_spec = true }
+                }
+            }
+            if has_spec {
+                let ms = match parse_nt_timeout_ms_for_child(h, args.arg(4u64)) {
+                    .Ok(v) => v
+                    .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+                }
+                let wait_all = if wtype == win32_ntdll.WAIT_ALL { 1u32 } else { 0u32 }
+                let saved_le = win32_rt_base.tls_get_last_error()
+                if t4_wait_special_multiple(h, cnt, h_va, wait_all, ms, args.u32(3u64) & 1u32) is .Some(wr) {
+                    return match wr {
+                        .Done(rc) => {
+                            let werr = if rc == WAIT_FAILED_U32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+                            if rc == WAIT_FAILED_U32 { win32_rt_base.tls_set_last_error(saved_le) }
+                            if rc == win32_kernel32.WAIT_IO_COMPLETION { let _ = deliver_pending_apcs(h) }
+                            let st_u: u64 = if rc == WAIT_FAILED_U32 && werr != 0u32 {
+                                w25_win32_err_to_nt(werr).to_u64()
+                            } else {
+                                win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64()
+                            }
+                            .Continue { rax: st_u }
+                        }
+                        .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForMultipleObjects" })
+                        .Exiting => .Stop(.ThreadExit { code: 0u32 })
+                    }
                 }
             }
             if has_tag || port_guest_mem.has_subpage_flag() {
@@ -6602,6 +6637,30 @@ priv fn dispatch_ntdll_call(
     }
     if id == win32_ntdll.EXP_RTL_CAPTURE_STACK_BACK_TRACE {
         return .Continue { rax: w1_capture_stack_back_trace(h, args.u32(0u64), args.u32(1u64), args.r8, args.r9).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT && (t4_ke_is_live(args.arg(0u64)) || t4_ktm_is_live(args.arg(0u64))) {
+        let ms = match parse_nt_timeout_ms_for_child(h, args.arg(2u64)) {
+            .Ok(v) => v
+            .Err(st) => return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+        }
+        let saved_le = win32_rt_base.tls_get_last_error()
+        if t4_wait_special_single(h, args.arg(0u64), ms, args.u32(1u64) & 1u32) is .Some(wr) {
+            return match wr {
+                .Done(rc) => {
+                    let werr = if rc == WAIT_FAILED_U32 { win32_rt_base.tls_get_last_error() } else { 0u32 }
+                    if rc == WAIT_FAILED_U32 { win32_rt_base.tls_set_last_error(saved_le) }
+                    if rc == win32_kernel32.WAIT_IO_COMPLETION { let _ = deliver_pending_apcs(h) }
+                    let st_u: u64 = if rc == WAIT_FAILED_U32 && werr != 0u32 {
+                        w25_win32_err_to_nt(werr).to_u64()
+                    } else {
+                        win32_ntdll.status_to_u32(wait_rc_to_ntstatus(rc)).to_u64()
+                    }
+                    .Continue { rax: st_u }
+                }
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in NtWaitForSingleObject" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            }
+        }
     }
     if id == win32_ntdll.EXP_NT_WAIT_FOR_SINGLE_OBJECT && w25_is_lpc_port_handle(args.arg(0u64)) {
         let ms = match parse_nt_timeout_ms_for_child(h, args.arg(2u64)) {
@@ -6688,6 +6747,19 @@ priv fn dispatch_ntdll_call(
         }
         return .Continue { rax: w25_win32_err_to_nt(err).to_u64() }
     }
+    if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && t4_ke_is_live(args.arg(1u64)) {
+        let inh = (args.u32(5u64) & 2u32) != 0u32
+        let st = t4_ke_duplicate(h, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), args.u32(4u64), inh, args.u32(6u64))
+        return .Continue { rax: st.to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && t4_ke_is_live(args.arg(0u64)) {
+        let closed = t4_ke_close(args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
+    if id == win32_ntdll.EXP_NT_CLOSE && t4_ktm_is_live(args.arg(0u64)) {
+        let closed = t4_ktm_close(args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
     if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && w25_is_passive_handle(args.arg(1u64)) {
         let inh = (args.u32(5u64) & 2u32) != 0u32
         let st = w25_passive_duplicate(h, args.arg(1u64), args.u32(4u64), inh, args.u32(6u64), args.arg(3u64))
@@ -6725,11 +6797,14 @@ priv fn dispatch_ntdll_call(
         let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
             return reentrant_busy_action(h, "kernel32 NtClose(ext)")
         }
+        let was_job = win32_kernel32.is_job_handle(k32, hobj)
         let saved_le = win32_rt_base.tls_get_last_error()
         let ok = win32_kernel32.close_k32_handle(mut k32, hobj) != 0u32
         win32_rt_base.tls_set_last_error(saved_le)
+        let job_rest = if was_job && ok { win32_kernel32.has_current_process_ui_limit_handles(k32) } else { false }
         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         if ok { let _ = w2d_shared_take(W25_SHK_IOCP_BIND_RT, hobj) }
+        if was_job && ok { w25_sync_desktop_job_restriction(job_rest) }
         return .Continue { rax: win32_ntdll.status_to_u32(if ok { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
     }
     if id == win32_ntdll.EXP_NT_CLOSE && is_thread_handle(args.arg(0u64)) {
@@ -6829,6 +6904,34 @@ priv fn dispatch_ntdll_call(
     }
     let outcome = win32_ntdll.dispatch_ntdll_by_id(mut nt, id, eff_args)
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if id == win32_ntdll.EXP_NT_QUERY_INFORMATION_FILE {
+        let qcls = args.u32(4u64)
+        let qok = match outcome {
+            .Return(0u32) | .Return(0x8000_0005u32) => true
+            _ => false
+        }
+        if qok && (qcls == 7u32 || qcls == 18u32) && args.arg(2u64) != 0u64 {
+            let ea_sz = (w25_ntdll_c_internal(10u64, args.arg(0u64), 0u64, 0u64, 0u64, 0u64) ?? 0u64).to_u32()
+            if ea_sz != 0u32 {
+                let dst = if qcls == 7u32 { args.arg(2u64) } else { args.arg(2u64) + 72u64 }
+                let _ = runner_subpage_write(h, dst, w25_u32_le(ea_sz))
+            }
+        }
+    }
+    if id == win32_ntdll.EXP_NT_QUERY_INFO_PROCESS && args.u32(1u64) == 45u32 && outcome is .Return(0u32) && args.arg(2u64) != 0u64 {
+        if acquire_burst_page(h) is .Some(bp) {
+            defer release_burst_page(h, bp)
+            port_guest_mem.GuestMemSys.wr_u32(bp.0, 0u32)
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let qa: [u64; 2] = [win32_ntdll.CURRENT_PROCESS_HANDLE, bp.0]
+            let rc = wave_call_export(h, "kernelbase.dll", "QueryProcessAffinityUpdateMode", qa, mut rep)
+            win32_rt_base.tls_set_last_error(saved_le)
+            if rc == port_wave_abi.WAVE_HOST_OK && (rep.r0 & 0xFFFF_FFFFu64) != 0u64 {
+                let _ = runner_subpage_write(h, args.arg(2u64), w25_u32_le(port_guest_mem.GuestMemSys.rd_u32(bp.0)))
+            }
+        }
+    }
     if dup_bpage is .Some(bp) && dup_orig_dst != 0u64 {
         let should_copy = match outcome {
             .Return(0u32) | .Return(0xC000_0022u32) => true
@@ -7661,6 +7764,16 @@ priv fn dispatch_kernel32_call_body(
         || id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX
     {
         let alertable = if id == win32_kernel32.EXP_WAIT_FOR_SINGLE_OBJECT_EX { args.u32(2u64) } else { 0u32 }
+        if t4_wait_special_single(h, args.arg(0u64), args.u32(1u64), alertable) is .Some(wr) {
+            return match wr {
+                .Done(rc) => {
+                    if rc == win32_kernel32.WAIT_IO_COMPLETION { let _ = deliver_pending_apcs(h) }
+                    .Continue { rax: rc.to_u64() }
+                }
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in WaitForSingleObject" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            }
+        }
         if w25_is_lpc_port_handle(args.arg(0u64)) {
             return match w25_wait_lpc_port_unlocked(h, args.arg(0u64), args.u32(1u64), alertable) {
                 .Done(rc) => {
@@ -7686,6 +7799,16 @@ priv fn dispatch_kernel32_call_body(
         || id == win32_kernel32.EXP_WAIT_FOR_MULTIPLE_OBJECTS_EX
     {
         let alertable = if id == win32_kernel32.EXP_WAIT_FOR_MULTIPLE_OBJECTS_EX { args.u32(4u64) } else { 0u32 }
+        if t4_wait_special_multiple(h, args.u32(0u64), args.arg(1u64), args.u32(2u64), args.u32(3u64), alertable) is .Some(wr) {
+            return match wr {
+                .Done(rc) => {
+                    if rc == win32_kernel32.WAIT_IO_COMPLETION { let _ = deliver_pending_apcs(h) }
+                    .Continue { rax: rc.to_u64() }
+                }
+                .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in WaitForMultipleObjects" })
+                .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            }
+        }
         return match wait_multiple_unlocked(h, args.u32(0u64), args.arg(1u64), args.u32(2u64), args.u32(3u64), alertable) {
             .Done(rc) => {
                 if rc == win32_kernel32.WAIT_IO_COMPLETION {
@@ -7840,6 +7963,12 @@ priv fn dispatch_kernel32_call_body(
             if !ok { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER) }
             return .Continue { rax: if ok { 1u64 } else { 0u64 } }
         }
+        if t4_ke_is_live(hobj) || t4_ktm_is_live(hobj) {
+            let ok = (mask & (0xFFFF_FFFFu32 ^ 3u32)) == 0u32
+                && (if t4_ke_is_live(hobj) { t4_ke_set_flags(hobj, mask, fl) } else { t4_ktm_set_flags(hobj, mask, fl) })
+            if !ok { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER) }
+            return .Continue { rax: if ok { 1u64 } else { 0u64 } }
+        }
         if w25_is_ntdll_c_handle(hobj) {
             if (mask & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 {
                 win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
@@ -7861,6 +7990,16 @@ priv fn dispatch_kernel32_call_body(
                 return .Continue { rax: 0u64 }
             }
         }
+    }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE && t4_ke_is_live(args.arg(0u64)) {
+        let closed = t4_ke_close(args.arg(0u64))
+        if !closed { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE) }
+        return .Continue { rax: if closed { 1u64 } else { 0u64 } }
+    }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE && t4_ktm_is_live(args.arg(0u64)) {
+        let closed = t4_ktm_close(args.arg(0u64))
+        if !closed { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE) }
+        return .Continue { rax: if closed { 1u64 } else { 0u64 } }
     }
     if id == win32_kernel32.EXP_CLOSE_HANDLE && w25_is_debug_obj_handle(args.arg(0u64)) {
         let closed = w25_ntdll_core_close_debug(args.arg(0u64))
@@ -7901,6 +8040,12 @@ priv fn dispatch_kernel32_call_body(
         if try_cancel_ws2_or_nsi_io_w25(h, args.arg(0u64), ov_arg, is_ex) is .Some(ok) {
             return .Continue { rax: ok.to_u64() }
         }
+    }
+    if id == win32_kernel32.EXP_DUPLICATE_HANDLE && t4_ke_is_live(args.arg(1u64)) {
+        let st = t4_ke_duplicate(h, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64), args.u32(4u64), args.u32(5u64) != 0u32, args.u32(6u64))
+        if st == 0u32 { return .Continue { rax: 1u64 } }
+        win32_rt_base.tls_set_last_error(w25_nt_to_win32_err(st))
+        return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_DUPLICATE_HANDLE && w25_is_passive_handle(args.arg(1u64)) {
         let st = w25_passive_duplicate(h, args.arg(1u64), args.u32(4u64), args.u32(5u64) != 0u32, args.u32(6u64), args.arg(3u64))
@@ -8062,9 +8207,12 @@ priv fn dispatch_kernel32_call_body(
                 } else {
                     .None
                 }
+                let was_job = win32_kernel32.is_job_handle(k32, hobj)
                 let ok = win32_kernel32.close_k32_handle(mut k32, hobj).to_u64()
+                let job_rest = if was_job && ok != 0u64 { win32_kernel32.has_current_process_ui_limit_handles(k32) } else { false }
                 put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
                 if ok != 0u64 {
+                    if was_job { w25_sync_desktop_job_restriction(job_rest) }
                     let _ = w2d_shared_take(W25_SHK_IOCP_BIND_RT, hobj)
                     if child_info_opt is .Some(ci) {
                         release_child_proc_ref(h, ci.host_handle_id, hobj)
@@ -8135,6 +8283,41 @@ priv fn dispatch_kernel32_call_body(
     }
 
     // 4. General `kernel32` dispatch (takes `k32` then `nt` in canonical lock order).
+    if id == win32_kernel32.EXP_LOCK_FILE_EX && args.arg(5u64) != 0u64 {
+        if w2d_shared_take(W25_SHK_LOCK_IOSB, args.arg(5u64)) is .Some((iosb_va, _, _)) {
+            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+                return reentrant_busy_action(h, "kernel32!LockFileEx")
+            }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                return reentrant_busy_action(h, "kernel32!LockFileEx")
+            }
+            let rv = win32_kernel32.lock_file_ex_with_iosb(
+                mut k32, nt, args.arg(0u64), args.u32(1u64), args.u32(2u64),
+                args.u32(3u64), args.u32(4u64), args.arg(5u64), iosb_va,
+            )
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            if rv != 0u32 { notify_sync_change(h) }
+            return .Continue { rax: rv.to_u64() }
+        }
+    }
+    if id == win32_kernel32.EXP_CONNECT_NAMED_PIPE && args.arg(1u64) != 0u64 {
+        if w2d_shared_take(W25_SHK_LOCK_IOSB, args.arg(1u64)) is .Some((iosb_va, _, _)) {
+            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+                return reentrant_busy_action(h, "kernel32!ConnectNamedPipe")
+            }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                return reentrant_busy_action(h, "kernel32!ConnectNamedPipe")
+            }
+            let rv = win32_kernel32.connect_named_pipe_with_iosb(mut k32, nt, args.arg(0u64), args.arg(1u64), iosb_va)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            notify_sync_change(h)
+            return .Continue { rax: rv.to_u64() }
+        }
+    }
     if id == win32_kernel32.EXP_TLS_FREE && args.rcx < 64u64 {
         let pinned = std.sync.Shared.with(h.inner) { ri => ri.pinned_tls_mask_lo.load(.Acquire) }
         if (pinned & (1u64 << args.rcx)) != 0u64 {
@@ -8195,8 +8378,17 @@ priv fn dispatch_kernel32_call_body(
             }
         }
     }
+    let sync_job_opt: Option<bool> = if (id == win32_kernel32.EXP_ASSIGN_PROCESS_TO_JOB_OBJECT
+        || (id == win32_kernel32.EXP_SET_INFORMATION_JOB_OBJECT && args.u32(1u64) == 4u32))
+        && outcome is .Return64(ok) && ok != 0u64
+    {
+        .Some(win32_kernel32.has_current_process_ui_limit_handles(k32))
+    } else {
+        .None
+    }
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    if sync_job_opt is .Some(restricted) { w25_sync_desktop_job_restriction(restricted) }
     if (id == win32_kernel32.EXP_READ_FILE || id == win32_kernel32.EXP_WRITE_FILE)
         && outcome is .Return64(ok) && ok != 0u64 && args.arg(4u64) != 0u64
         && com_shared_lookup(W25_SHK_SG_ACTIVE, w25_cur_tid()).is_none()
@@ -10196,6 +10388,9 @@ priv fn dispatch_host_call(
             } {
                 dispatch_runner_synth(h, slot, rcx, rdx, r8, r9, mut cpu)
             }
+        }
+        .WShard(sid, va) if sid == WSHARD_NTDLL && (va == W45_NT_RELEASE_KEYED_EVENT_VA || va == W45_NT_WAIT_FOR_KEYED_EVENT_VA) => {
+            .Continue { rax: t4_ke_pair_direct(h, rcx, rdx, (r8 & 0xFFu64).to_u8(), r9, va == W45_NT_RELEASE_KEYED_EVENT_VA) }
         }
         .WShard(sid, va) => match try_dispatch_thread_ctx_wshard(h, sid, va, rcx, rdx) {
             .Some(act) => act
@@ -14378,6 +14573,11 @@ priv fn run_config_inner(
         .Some(t) => t.to_mapper_config("")
         .None => port_mapper.MapperConfig.default()
     }
+    let (host_pid_raw, _) = std.sys.Fs.temp_seed("port-runner")
+    let host_pid = host_pid_raw.to_u64() & 0xFFFF_FFFFu64
+    if host_pid != 0u64 {
+        mcfg.pid = host_pid
+    }
     mcfg.strict = false
     mcfg.allow_wine_stubs = true
     mcfg.strict_builtin_data_rva = true
@@ -14611,7 +14811,7 @@ priv fn run_config_inner(
     let kuser_va = mapper.kuser_shared_data_va()
     let kuser_is_direct = mapper.kuser_is_direct()
     let boot_ns = std.sys.Clock.now()
-    let _ = (try mapper.update_kuser_times(0u64, win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall()))).is_ok()
+    let _ = (try mapper.update_kuser_times(boot_ns / 100u64, win32_ntdll.timestamp_to_filetime(std.sys.Clock.wall()))).is_ok()
 
     let search_dirs: Vec<str> = [exe_dir.clone()]
     if game_dir != exe_dir {
@@ -14769,6 +14969,9 @@ priv fn run_config_inner(
     }
 
     let k32_cfg = win32_kernel32.Kernel32Config.new(cmdline)
+    if host_pid != 0u64 {
+        k32_cfg.pid = host_pid.to_u32()
+    }
     let guest_pid = k32_cfg.pid
     k32_cfg.image_base = exe_base
     k32_cfg.exe_path = exe_win_path.clone()

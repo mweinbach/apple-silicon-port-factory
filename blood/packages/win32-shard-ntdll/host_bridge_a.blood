@@ -163,10 +163,22 @@ priv layer WaveNtdllCoreHost(
     fn compare_objects(first: u64, second: u64) -> i32 {
         // Do not call `kernelbase.dll!CompareObjectHandles` (`wkernel` slot `0x03`),
         // which delegates straight back into `ntdll!NtCompareObjects`.
-        let .Some((k1, oid1)) = wh_handle_identity(WH_SLOT_NTDLL_CORE, first) else {
+        let id1_opt: Option<(u64, u64)> = match wh_handle_identity(WH_SLOT_NTDLL_CORE, first) {
+            .Some(v) => .Some(v)
+            .None => if win32_ntdll_c.is_owned_handle(first) && wh_w25_query_ntdll_c_object(sh.share(), first).is_some() {
+                .Some((0x200u64, first))
+            } else { .None }
+        }
+        let .Some((k1, oid1)) = id1_opt else {
             return WH_ST_INVALID_HANDLE
         }
-        let .Some((k2, oid2)) = wh_handle_identity(WH_SLOT_NTDLL_CORE, second) else {
+        let id2_opt: Option<(u64, u64)> = match wh_handle_identity(WH_SLOT_NTDLL_CORE, second) {
+            .Some(v) => .Some(v)
+            .None => if win32_ntdll_c.is_owned_handle(second) && wh_w25_query_ntdll_c_object(sh.share(), second).is_some() {
+                .Some((0x200u64, second))
+            } else { .None }
+        }
+        let .Some((k2, oid2)) = id2_opt else {
             return WH_ST_INVALID_HANDLE
         }
         if first == second { return WH_ST_SUCCESS }
@@ -364,6 +376,48 @@ priv layer WaveNtdllCoreHost(
                 return wh_w25_query_ntdll_c_object(sh.share(), handle)
             }
             return .None
+        }
+        if k == 2u64 {
+            if wh_event_oid(handle) is .Some(oid) {
+                if wh_v2_sh_get_pair(WH_WIN32U_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
+                    if ((fl >> 32u32) & 0xFFu64) == 5u64 {
+                        let hk = (5u64 << 56u32) | (obj_id & 0x00FF_FFFF_FFFF_FFFFu64)
+                        let tracked = if wh_v2_sh_get_pair(WH_WIN32U_SHK_NT_HANDLES, hk) is .Some((cnt, _)) {
+                            wh_u32(cnt)
+                        } else {
+                            0u32
+                        }
+                        let eff_hc = std.num.max(hc, std.num.max(tracked, 1u32))
+                        let eff_acc = if access != 0u32 && access != 0x001F_0003u32 { access } else { wh_u32(fl) }
+                        return .Some(win32_ntdll_core.ObjectQueryInfo {
+                            type_name: "DxgkDisplayManagerObject"
+                            object_name: .None
+                            flags
+                            granted_access: eff_acc
+                            handle_count: eff_hc
+                            pointer_count: eff_hc
+                            has_type_mapping: true
+                            pool_type: 0u32
+                            generic_mapping: [0x0002_0000u32, 0x0002_0000u32, 0x0002_0000u32, 0x001F_0000u32]
+                            valid_access: 0x001F_0000u32
+                        })
+                    }
+                }
+            }
+        }
+        if k == 13u64 {
+            return .Some(win32_ntdll_core.ObjectQueryInfo {
+                type_name: "KeyedEvent"
+                object_name: .None
+                flags
+                granted_access: access
+                handle_count: hc
+                pointer_count: hc
+                has_type_mapping: true
+                pool_type: 0u32
+                generic_mapping: [0x0002_0001u32, 0x0002_0002u32, 0x0002_0000u32, 0x000F_0003u32]
+                valid_access: 0x001F_0003u32
+            })
         }
         .Some(win32_ntdll_core.ObjectQueryInfo {
             type_name: wh_handle_kind_name(k)
@@ -673,6 +727,26 @@ priv layer WaveNtdllCoreHost(
     }
 
     fn reg_open_key(hkey: u64, sub: str, sam: u32) -> (u32, u64) {
+        if hkey >= WH_HKEY_CLASSES_ROOT && hkey <= WH_HKEY_CURRENT_CONFIG {
+            let root_sam: u64 = if sub.is_empty() { sam.to_u64() } else { 0x000F_003Fu64 }
+            let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_CERT_STORE_OP, 21u64, 2u16, hkey, root_sam, 0u64, 0u64)
+            if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 && rep.r1 != 0u64 {
+                let raw_root = rep.r1
+                if sub.is_empty() {
+                    wh_reg_record_path(raw_root, hkey, "")
+                    return (0u32, raw_root)
+                }
+                let ca: [u64; 1] = [raw_root]
+                defer { let _ = wh_call_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 1u64, ca) }
+                return match wh_reg_open(raw_root, sub, 0u32, sam) {
+                    .Ok(h) => {
+                        wh_reg_record_path(h, hkey, sub)
+                        (0u32, h)
+                    }
+                    .Err(e) => (e, 0u64)
+                }
+            }
+        }
         match wh_reg_open(hkey, sub, 0u32, sam) {
             .Ok(h) => (0u32, h)
             .Err(e) => (e, 0u64)

@@ -124,6 +124,17 @@ priv fn wb_w3f_pipe_endpoint_role(
     let flags = port_guest_mem.GuestMemSys.rd_u32(sc.0)
     let pid = wb_pid_tid().0
     if (flags & 1u32) != 0u32 {
+        win32_rt_base.tls_set_last_error(0u32)
+        let ok_peek = (wb_dispatch_u64("kernel32.dll", "PeekNamedPipe", [handle, 0u64, 0u64, 0u64, 0u64, 0u64]) ?? 0u64) != 0u64
+        if !ok_peek {
+            let pe = win32_rt_base.tls_get_last_error()
+            if pe == 536u32 || pe == 233u32 {
+                return .Server { connected_client_pid: .None, server_pid: pid, anonymous: false }
+            }
+            if pe == 109u32 {
+                return .Server { connected_client_pid: .Some(pid), server_pid: pid, anonymous: false }
+            }
+        }
         port_guest_mem.GuestMemSys.wr_u32(sc.0 + 4u64, 0u32)
         let ok_st = (wb_dispatch_u64("kernel32.dll", "GetNamedPipeHandleStateW", [handle, 0u64, sc.0 + 4u64, 0u64, 0u64, 0u64, 0u64]) ?? 0u64) != 0u64
         let inst = if ok_st { port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64) } else { 0u32 }

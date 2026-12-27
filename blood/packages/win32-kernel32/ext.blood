@@ -658,20 +658,8 @@ pub fn get_string_type_w(
     1
 }
 
-priv fn format_win32_error_text(code: u32) -> str {
-    match code {
-        0 => "The operation completed successfully."
-        2 => "The system cannot find the file specified."
-        3 => "The system cannot find the path specified."
-        5 => "Access is denied."
-        6 => "The handle is invalid."
-        8 => "Not enough memory resources are available to process this command."
-        50 => "The request is not supported."
-        87 => "The parameter is incorrect."
-        122 => "The data area passed to a system call is too small."
-        183 => "Cannot create a file when that file already exists."
-        _ => "Win32 error $code"
-    }
+priv fn format_win32_error_text(code: u32) -> Option<str> {
+    lookup_win32_system_message(code)
 }
 
 pub fn format_message_a(
@@ -686,7 +674,10 @@ pub fn format_message_a(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let msg = format_win32_error_text(msg_id)
+    let .Some(msg) = format_win32_error_text(msg_id) else {
+        set_last_error_raw(win32_abi_core.ERROR_MR_MID_NOT_FOUND)
+        return 0
+    }
     let raw = std.bytes.of_str(msg)
     if (flags & FORMAT_MESSAGE_ALLOCATE_BUFFER) != 0u32 {
         let need = std.num.max(raw.len() + 1, size.to_u64())
@@ -718,7 +709,10 @@ pub fn format_message_w(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    let msg = format_win32_error_text(msg_id)
+    let .Some(msg) = format_win32_error_text(msg_id) else {
+        set_last_error_raw(win32_abi_core.ERROR_MR_MID_NOT_FOUND)
+        return 0
+    }
     let utf16 = win32_rt_base.utf8_to_utf16le_z(msg)
     let units = (utf16.len() / 2) - 1
     if (flags & FORMAT_MESSAGE_ALLOCATE_BUFFER) != 0u32 {

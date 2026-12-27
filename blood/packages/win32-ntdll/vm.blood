@@ -1693,18 +1693,22 @@ pub fn nt_query_virtual_memory(
                 (a.base, a.alloc_protect, found_len, found_state, found_prot, a.mem_type)
             }
             .None => {
-                let max_user: u64 = 0x0000_7FFF_FFFF_0000
-                let free_span = match find_next_alloc_above(state.vm, page_base) {
-                    .Some(nb) => nb - page_base
-                    .None => {
-                        if page_base < max_user {
-                            max_user - page_base
-                        } else {
-                            return STATUS_INVALID_PARAMETER
+                if state.heaps.live_page_region(page_base, GUEST_PAGE_SIZE) is .Some((hab, hsz)) {
+                    (hab, PAGE_READWRITE, hsz, MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE)
+                } else {
+                    let max_user: u64 = 0x0000_7FFF_FFFF_0000
+                    let free_span = match find_next_alloc_above(state.vm, page_base) {
+                        .Some(nb) => nb - page_base
+                        .None => {
+                            if page_base < max_user {
+                                max_user - page_base
+                            } else {
+                                return STATUS_INVALID_PARAMETER
+                            }
                         }
                     }
+                    (0u64, 0u32, free_span, MEM_FREE, PAGE_NOACCESS, 0u32)
                 }
-                (0u64, 0u32, free_span, MEM_FREE, PAGE_NOACCESS, 0u32)
             }
         }
     let buf: [u8; 48] = [0u8; 48]

@@ -693,6 +693,12 @@ priv fn try_acquire_handle(
     handle: u64,
     tid: u64,
 ) -> TryAcquireOutcome needs { port_guest_mem.GuestMemSys } {
+    if handle == CURRENT_PROCESS_HANDLE {
+        return if state.exit_code.is_some() { .Acquired(.ProcessExited) } else { .Busy }
+    }
+    if handle == CURRENT_THREAD_HANDLE {
+        return .Busy
+    }
     let now = port_guest_mem.cntvct_ordered()
     let is_proc = state.handles.kind_of(handle) == .Some(.Process)
     let proc_exited = state.exit_code.is_some()
@@ -793,6 +799,9 @@ priv fn rollback_acquired(
 }
 
 priv fn validate_waitable_handle(state: NtdllState, handle: u64) -> i32 {
+    if handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE {
+        return STATUS_SUCCESS
+    }
     let .Some(kind) = state.handles.kind_of(handle) else { return STATUS_INVALID_HANDLE }
     if state.handle_access.lookup(handle) is .Some(acc) && (acc & SYNCHRONIZE) == 0u32 {
         return STATUS_ACCESS_DENIED
@@ -850,6 +859,9 @@ priv fn record_or_detect_dup_wait_obj(
     mut seen_keys: Vec<SyncObjKey>,
     mut seen_timers: Vec<u64>,
 ) -> bool {
+    if handle == CURRENT_PROCESS_HANDLE || handle == CURRENT_THREAD_HANDLE {
+        return false
+    }
     let key_opt: Option<SyncObjKey> = match state.handles.get(handle) {
         .Some(.Event(ev)) => .Some(.Event(ev.addr))
         .Some(.Mutant(mtx)) => .Some(.Mutant(mtx.addr))

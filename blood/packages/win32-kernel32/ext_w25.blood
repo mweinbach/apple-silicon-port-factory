@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 helpers split out of `ext.blood` (keeping `ext.blood <= 1,500` LOC):
+///   - `lookup_win32_system_message` (honest `ERROR_MR_MID_NOT_FOUND` on unknown codes).
+///   - `create_symbolic_link_w_vfs` (VFS-contained `std.sys.Fs.symlink`).
+namespace win32_kernel32
+
+priv fn lookup_win32_system_message(code_in: u32) -> Option<str> {
+    let code = if (code_in & 0xFFFF_0000u32) == 0x8007_0000u32 {
+        code_in & 0xFFFFu32
+    } else {
+        code_in
+    }
+    match code {
+        0u32 => .Some("The operation completed successfully.")
+        1u32 => .Some("Incorrect function.")
+        2u32 => .Some("The system cannot find the file specified.")
+        3u32 => .Some("The system cannot find the path specified.")
+        4u32 => .Some("The system cannot open the file.")
+        5u32 => .Some("Access is denied.")
+        6u32 => .Some("The handle is invalid.")
+        8u32 => .Some("Not enough memory resources are available to process this command.")
+        12u32 => .Some("The access code is invalid.")
+        13u32 => .Some("The data is invalid.")
+        14u32 => .Some("Not enough memory resources are available to complete this operation.")
+        15u32 => .Some("The system cannot find the drive specified.")
+        19u32 => .Some("The media is write protected.")
+        21u32 => .Some("The device is not ready.")
+        32u32 => .Some("The process cannot access the file because it is being used by another process.")
+        33u32 => .Some("The process cannot access the file because another process has locked a portion of the file.")
+        50u32 => .Some("The request is not supported.")
+        80u32 => .Some("The file exists.")
+        87u32 => .Some("The parameter is incorrect.")
+        111u32 => .Some("The file name is too long.")
+        112u32 => .Some("There is not enough space on the disk.")
+        120u32 => .Some("This function is not supported on this system.")
+        122u32 => .Some("The data area passed to a system call is too small.")
+        123u32 => .Some("The filename, directory name, or volume label syntax is incorrect.")
+        126u32 => .Some("The specified module could not be found.")
+        127u32 => .Some("The specified procedure could not be found.")
+        145u32 => .Some("The directory is not empty.")
+        183u32 => .Some("Cannot create a file when that file already exists.")
+        206u32 => .Some("The filename or extension is too long.")
+        232u32 => .Some("The pipe is being closed.")
+        233u32 => .Some("No process is on the other end of the pipe.")
+        258u32 => .Some("The wait operation timed out.")
+        259u32 => .Some("No more data is available.")
+        995u32 => .Some("The I/O operation has been aborted because of either a thread exit or an application request.")
+        997u32 => .Some("Overlapped I/O operation is in progress.")
+        998u32 => .Some("Invalid access to memory location.")
+        1004u32 => .Some("Invalid flags.")
+        1168u32 => .Some("Element not found.")
+        1314u32 => .Some("A required privilege is not held by the client.")
+        1400u32 => .Some("Invalid window handle.")
+        1459u32 => .Some("This operation requires an interactive window station.")
+        1814u32 => .Some("The specified resource name cannot be found in the image file.")
+        _ => .None
+    }
+}
+
+priv fn win_path_is_abs_w25(p: str) -> bool {
+    if p.is_empty() { return false }
+    let b0 = p.byte(0u64)
+    if b0 == '\\' || b0 == '/' { return true }
+    if p.len() >= 2u64 && p.byte(1u64) == ':' {
+        return (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    }
+    false
+}
+
+priv fn win_parent_dir_w25(norm: str) -> str {
+    let sep: u64 = std.u64.MAX
+    for i in 0u64..norm.len() {
+        let b = norm.byte(i)
+        if b == '\\' || b == '/' { sep = i }
+    }
+    if sep == std.u64.MAX { return "C:\\" }
+    if sep == 2u64 && norm.byte(1u64) == ':' { return norm[0u64..3u64].clone() }
+    if sep == 0u64 { return "\\" }
+    norm[0u64..sep].clone()
+}
+
+/// `CreateSymbolicLinkW(lpSymlinkFileName, lpTargetFileName, dwFlags)` backed by
+/// `std.sys.Fs.symlink` with both endpoints resolved inside the guest VFS.
+pub fn create_symbolic_link_w_vfs(
+    mut nt: win32_ntdll.NtdllState,
+    sym_va: u64,
+    target_va: u64,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if sym_va == 0u64 || target_va == 0u64 || (flags & (std.u32.MAX ^ 3u32)) != 0u32 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0u32
+    }
+    let .Some(sym_w) = read_guest_wstr(sym_va, ERROR_INVALID_PARAMETER) else { return 0u32 }
+    let .Some(target_w) = read_guest_wstr(target_va, ERROR_INVALID_PARAMETER) else { return 0u32 }
+    if sym_w.is_empty() || target_w.is_empty() {
+        set_last_error_raw(ERROR_INVALID_NAME)
+        return 0u32
+    }
+    let .Some(sym_host) = resolve_ci_cached(mut nt, sym_w) else { return 0u32 }
+    let target_host: str = if win_path_is_abs_w25(target_w) {
+        let .Some(th) = resolve_ci_cached(mut nt, target_w) else { return 0u32 }
+        move th
+    } else {
+        let sym_rw = nt.rewrite_win_path(sym_w)
+        let sym_norm = match (try nt.vfs.normalize(sym_rw)) {
+            .Ok(n) => move n
+            .Err(e) => {
+                fail_vfs(e)
+                return 0u32
+            }
+        }
+        let parent_win = win_parent_dir_w25(sym_norm)
+        let joined = match (try win32_rt_base.normalize_win_path(target_w, parent_win)) {
+            .Ok(j) => move j
+            .Err(e) => {
+                fail_vfs(e)
+                return 0u32
+            }
+        }
+        let .Some(th) = resolve_ci_cached(mut nt, joined) else { return 0u32 }
+        move th
+    }
+    match (try std.sys.Fs.symlink(target_host, sym_host)) {
+        .Ok(_) => {
+            nt.vfs.invalidate_path(sym_host)
+            set_last_error_raw(ERROR_SUCCESS)
+            1u32
+        }
+        .Err(e) => {
+            set_last_error_raw(map_io_error(e))
+            0u32
+        }
+    }
+}

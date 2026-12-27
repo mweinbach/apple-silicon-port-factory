@@ -456,7 +456,7 @@ priv layer WaveNtdllCHost(
     fn file_lock(
         handle: u64,
         event: u64,
-        _iosb: u64,
+        iosb: u64,
         _apc_ctx: u64,
         start: u64,
         len: u64,
@@ -468,6 +468,10 @@ priv layer WaveNtdllCHost(
         port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, wh_u32(start))
         port_guest_mem.GuestMemSys.wr_u32(sc.0 + 20u64, wh_u32(start >> 32u32))
         port_guest_mem.GuestMemSys.wr_u64(sc.0 + 24u64, event)
+        if iosb != 0u64 {
+            wh_v2_sh_set_pair(WH_W25_SHK_LOCK_IOSB, sc.0, iosb, wh_w25_cur_tid())
+        }
+        defer { if iosb != 0u64 { wh_shared_remove(WH_W25_SHK_LOCK_IOSB, sc.0) } }
         let a: [u64; 6] = [
             handle, flags.to_u64(), 0u64, wh_u32(len).to_u64(), wh_u32(len >> 32u32).to_u64(), sc.0,
         ]

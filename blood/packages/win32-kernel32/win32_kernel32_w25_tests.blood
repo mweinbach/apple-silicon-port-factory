@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for Wave 25 `win32_kernel32` additions (`lookup_win32_system_message`,
+/// job helpers/group queries, and pipe access/flags).
+namespace win32_kernel32
+
+test "w25 lookup_win32_system_message returns honest none on unknown code" {
+    assert lookup_win32_system_message(5u32) == .Some("Access is denied.")
+    assert lookup_win32_system_message(0x8007_0002u32) == .Some("The system cannot find the file specified.")
+    assert lookup_win32_system_message(0x0000_BEEFu32).is_none()
+}
+
+test "w25 job membership ui limit mask and group info queries" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let state = make_p5b_k32()
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+
+        let hjob = create_job_object_a(mut state, 0u64, 0u64)
+        assert hjob != 0u64
+        assert is_job_handle(state, hjob)
+        assert !is_job_handle(state, 0x1234u64)
+        assert !is_pid_in_any_job(state, 4242u32)
+        assert assign_process_to_job_object(mut state, hjob, CURRENT_PROCESS_HANDLE) == 1u32
+        assert is_pid_in_any_job(state, 4242u32)
+        assert !has_current_process_ui_limit_handles(state)
+
+        // 0x20 is JOB_OBJECT_UILIMIT_DESKTOP, not JOB_OBJECT_UILIMIT_HANDLES (0x1).
+        let _ = guest_write_u32(page, 0x20u32)
+        assert set_information_job_object(mut state, hjob, 4u32, page, 4u32) == 1u32
+        assert !has_current_process_ui_limit_handles(state)
+        let _ = guest_write_u32(page, 0x1u32)
+        assert set_information_job_object(mut state, hjob, 4u32, page, 4u32) == 1u32
+        assert has_current_process_ui_limit_handles(state)
+        let _ = guest_write_u32(page, 0u32)
+        assert set_information_job_object(mut state, hjob, 4u32, page, 4u32) == 1u32
+        assert !has_current_process_ui_limit_handles(state)
+
+        // Class 11 (JobObjectGroupInformation) and 14 (JobObjectGroupInformationEx).
+        let out_va = page + 65u64
+        let ret_va = page + 129u64
+        assert query_information_job_object_with_mask(state, hjob, 11u32, out_va, 1u32, ret_va, 0xFu64) == 0u32
+        assert get_last_error() == ERROR_MORE_DATA && (guest_read_u32(ret_va) ?? 0u32) == 2u32
+        assert query_information_job_object_with_mask(state, hjob, 11u32, out_va, 2u32, ret_va, 0xFu64) == 1u32
+        assert (guest_read_u32(ret_va) ?? 0u32) == 2u32 && (guest_read_u16(out_va) ?? 9u16) == 0u16
+
+        assert query_information_job_object_with_mask(state, hjob, 14u32, out_va, 8u32, ret_va, 0xFu64) == 0u32
+        assert get_last_error() == ERROR_MORE_DATA && (guest_read_u32(ret_va) ?? 0u32) == 16u32
+        assert query_information_job_object_with_mask(state, hjob, 14u32, out_va, 16u32, ret_va, 0xFu64) == 1u32
+        assert (guest_read_u32(ret_va) ?? 0u32) == 16u32 && (guest_read_u64(out_va) ?? 0u64) == 0xFu64
+        assert (guest_read_u64(out_va + 8u64) ?? 1u64) == 0u64
+
+        assert close_k32_handle(mut state, hjob) == 1u32
+        assert !is_pid_in_any_job(state, 4242u32)
+    }
+}
+
+test "w25 pipe_handle_access_flags reports anon and named pipe rights" {
+    provide { port_guest_mem.GuestMemSys } {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let state = make_p5b_k32()
+        let page = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+
+        assert create_pipe(mut state, page, page + 8u64, 0u64, 0u32) == 1u32
+        let hr = guest_read_u64(page) ?? 0u64
+        let hw = guest_read_u64(page + 8u64) ?? 0u64
+        assert pipe_handle_access_flags(state, hr) == .Some((win32_ntdll.FILE_READ_DATA | win32_ntdll.SYNCHRONIZE, 0u32))
+        assert pipe_handle_access_flags(state, hw) == .Some((win32_ntdll.FILE_WRITE_DATA | win32_ntdll.SYNCHRONIZE, 0u32))
+        assert pipe_handle_access_flags(state, 0xDEADu64).is_none()
+        assert close_k32_handle(mut state, hr) == 1u32
+        assert close_k32_handle(mut state, hw) == 1u32
+    }
+}

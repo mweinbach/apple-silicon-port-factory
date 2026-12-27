@@ -36,7 +36,7 @@ priv const T4_ST_OBJ_TYPE_MISMATCH: u64 = 0xC000_0024u64
 priv const T4_ST_OBJ_NAME_NOT_FOUND: u64 = 0xC000_0034u64
 priv const T4_ST_NOT_SUPPORTED: u64 = 0xC000_00BBu64
 priv const T4_ST_PROC_TERMINATING: u64 = 0xC000_010Au64
-priv const T4_ST_TX_ALREADY_ABORTED: u64 = 0xC019_0003u64
+priv const T4_ST_TX_ALREADY_ABORTED: u64 = 0xC019_0013u64
 
 priv const T4_WAKE_TAG_ALERT: u64 = 0x2501_0001_0000_0000u64
 priv const T4_WAKE_TAG_LPC: u64 = 0x2501_0002_0000_0000u64
@@ -54,6 +54,8 @@ priv const T4_MAX_IO: u64 = 4u64 * 1024u64 * 1024u64
 
 priv struct T4KeyedEventObj {
     access: u32 = 0u32
+    flags: u32 = 0u32
+    obj_id: u64 = 0u64
     name: str = ""
     norm_name: str = ""
 }
@@ -103,6 +105,7 @@ priv struct WaveWin32KernelState {
     keyed_event_names: Map<str, u64> = Map.new()
     keyed_slots: Map<str, T4KeyedSlot> = Map.new()
     next_ke_h: u64 = T4_KE_HANDLE_FIRST
+    next_ke_oid: u64 = 1u64
     next_ke_ticket: u64 = 1u64
     ktm_handles: Map<u64, T4KtmEntry> = Map.new()
     ktm_rolled_back: Set<u64> = Set.new()
@@ -251,6 +254,8 @@ priv enum T4BaseOp {
     OidEncode { extended: bool, enc: u32, sty: u64, sinfo: u64, out_va: u64, sz_va: u64 }
     OidFormat { enc: u32, ftype: u32, flags: u32, params: u64, sty: u64, encoded: u64, enc_len: u32, out_va: u64, sz_va: u64 }
     EkuOids { out_va: u64, cap: u64 }
+    PassiveRead { proc_h: u64, addr: u64, buf: u64, sz: u64, out_ret: u64 }
+    WnfSetStereo { en: bool }
 }
 
 priv fn t4_exec_base_op(ctx: WaveHostCtx, op: T4BaseOp) -> (u64, u64, u64) needs { RunnerHostServices, RunnerBaseLayers } {
@@ -288,6 +293,11 @@ priv fn t4_exec_base_op(ctx: WaveHostCtx, op: T4BaseOp) -> (u64, u64, u64) needs
             t4_exec_crypt32_c_format(ctx, enc, ftype, flags, params, sty, encoded, enc_len, out_va, sz_va)
         }
         .EkuOids { out_va, cap } => (t4_exec_crypt32_c_eku_oids(ctx, out_va, cap), 0u64, 0u64)
+        .PassiveRead { proc_h, addr, buf, sz, out_ret } => t4_exec_passive_read(ctx, proc_h, addr, buf, sz, out_ret)
+        .WnfSetStereo { en } => {
+            let _ = w25_ntdll_c_internal(9u64, if en { 1u64 } else { 0u64 }, 0u64, 0u64, 0u64, 0u64)
+            (1u64, 0u64, 0u64)
+        }
     }
 }
 
@@ -508,7 +518,11 @@ priv fn t4_sys_kernel_state(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
             }
             t4_ok(mut rep, 1u64)
         }
-        2u64 | 3u64 => t4_ok(mut rep, 0u64)
+        2u64 => {
+            let (hit, st_u, _) = t4_run_base_op(ctx, .PassiveRead { proc_h: req.a0, addr: req.a1, buf: req.a2, sz: req.a3, out_ret: req.a4 })
+            t4_ok2(mut rep, hit, st_u)
+        }
+        3u64 => t4_ok(mut rep, 0u64)
         11u64 => {
             let tids: Vec<u32> = []
             if req.in_len > 0u32 {
@@ -785,6 +799,7 @@ priv fn t4_sys_kernel_state(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
                 st.wnf_stereo = en
                 p
             } ?? false
+            let _ = t4_run_base_op(ctx, .WnfSetStereo { en })
             t4_ok(mut rep, if prev { 1u64 } else { 0u64 })
         }
         51u64 => {
@@ -881,37 +896,7 @@ priv fn t4_kstate_wait_debug(
 }
 
 priv fn t4_kstate_keyed_acquire(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let access = u32_lo(req.a0)
-    let has_name = (req.a1 & 1u64) != 0u64
-    let create = (req.a1 & 2u64) != 0u64
-    let obj_flags = (req.a1 >> 32u32).to_u32()
-    let name = if has_name {
-        let .Some(s) = wave_read_utf8(req, 4096u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
-        move s
-    } else {
-        ""
-    }
-    let norm = if has_name {
-        if (obj_flags & 0x40u32) != 0u32 { wave_ascii_lower_str(name) } else { name.clone() }
-    } else {
-        ""
-    }
-    let (rh, st_u): (u64, u64) = t4_with_kstate(ctx) { mut st =>
-        if has_name && !norm.is_empty() {
-            if st.keyed_event_names.lookup(norm) is .Some(existing) && st.keyed_events.contains(existing) {
-                return (existing, if create { T4_ST_OBJ_NAME_EXISTS } else { T4_ST_SUCCESS })
-            }
-            if !create { return (0u64, T4_ST_OBJ_NAME_NOT_FOUND) }
-        } else if !create {
-            return (0u64, T4_ST_OBJ_NAME_NOT_FOUND)
-        }
-        let nh = st.next_ke_h
-        st.next_ke_h = std.u64.wrapping_add(nh, 4u64)
-        st.keyed_events.insert(nh, T4KeyedEventObj { access, name: name.clone(), norm_name: norm.clone() })
-        if has_name && !norm.is_empty() { st.keyed_event_names.insert(norm.clone(), nh) }
-        (nh, T4_ST_SUCCESS)
-    } ?? (0u64, T4_ST_NO_MEMORY)
-    t4_ok2(mut rep, rh, st_u)
+    t4_ke_acquire_impl(ctx, req, mut rep)
 }
 
 priv fn t4_kstate_keyed_pair(
@@ -920,114 +905,7 @@ priv fn t4_kstate_keyed_pair(
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices } {
-    let ke_h = req.a0
-    let key = req.a1
-    let flags = req.a2
-    if flags == 4u64 {
-        let ok = ke_h != 0u64 && (t4_with_kstate(ctx) { st => st.keyed_events.contains(ke_h) } ?? false)
-        return t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
-    }
-    if flags == 8u64 {
-        let ok = t4_with_kstate(ctx) { mut st =>
-            if st.keyed_events.remove(ke_h) is .Some(obj) {
-                if !obj.norm_name.is_empty() && st.keyed_event_names.lookup(obj.norm_name) == .Some(ke_h) {
-                    let _ = st.keyed_event_names.remove(obj.norm_name)
-                }
-                true
-            } else {
-                false
-            }
-        } ?? false
-        return t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
-    }
-    let is_rel = (flags & 1u64) != 0u64
-    let has_to = (flags & 2u64) != 0u64
-    let to_ns = req.a3
-    if (key & 1u64) != 0u64 { return t4_ok(mut rep, T4_ST_INVALID_PARAM) }
-    let skey = t4_ke_slot_key(ke_h, key)
-    let wkey = T4_WAKE_TAG_KEYED ^ t4_hash_u64(ke_h ^ std.u64.wrapping_mul(key, 0x9E37_79B9_7F4A_7C15u64))
-    let (init_rc, ticket): (u64, u64) = t4_with_kstate(ctx) { mut st =>
-        if ke_h != 0u64 && !st.keyed_events.contains(ke_h) { return (T4_ST_INVALID_HANDLE, 0u64) }
-        let slot = st.keyed_slots.remove(skey) ?? T4KeyedSlot {}
-        let peer_matched = if is_rel {
-            if !slot.waiters.is_empty() {
-                let peer = slot.waiters[0]
-                let _ = t4_remove_u64_once(mut slot.waiters, peer)
-                let _ = slot.matched.insert(peer)
-                true
-            } else {
-                false
-            }
-        } else {
-            if !slot.releasers.is_empty() {
-                let peer = slot.releasers[0]
-                let _ = t4_remove_u64_once(mut slot.releasers, peer)
-                let _ = slot.matched.insert(peer)
-                true
-            } else {
-                false
-            }
-        }
-        if peer_matched {
-            st.keyed_slots.insert(skey.clone(), move slot)
-            return (T4_ST_SUCCESS, 0u64)
-        }
-        let tk = st.next_ke_ticket
-        st.next_ke_ticket = std.u64.wrapping_add(tk, 1u64)
-        if is_rel { slot.releasers.push(tk) } else { slot.waiters.push(tk) }
-        st.keyed_slots.insert(skey.clone(), move slot)
-        (T4_ST_TIMEOUT, tk)
-    } ?? (T4_ST_INVALID_HANDLE, 0u64)
-    if init_rc == T4_ST_SUCCESS {
-        t4_wake_notify_all(h, wkey)
-        return t4_ok(mut rep, T4_ST_SUCCESS)
-    }
-    if init_rc != T4_ST_TIMEOUT || ticket == 0u64 { return t4_ok(mut rep, init_rc) }
-    let now = t4_mono_ns()
-    let deadline = if has_to {
-        if to_ns > std.u64.MAX - now { std.u64.MAX } else { now + to_ns }
-    } else {
-        0u64
-    }
-    loop {
-        let ep = t4_wake_epoch(h, wkey)
-        let done = t4_with_kstate(ctx) { mut st =>
-            if st.keyed_slots.remove(skey) is .Some(slot) {
-                let hit = slot.matched.remove(ticket)
-                if !slot.waiters.is_empty() || !slot.releasers.is_empty() || slot.matched.len() > 0u64 {
-                    st.keyed_slots.insert(skey.clone(), move slot)
-                }
-                hit
-            } else {
-                false
-            }
-        } ?? false
-        if done { return t4_ok(mut rep, T4_ST_SUCCESS) }
-        let expired = is_destroying(h) || is_process_exiting(h) || t4_step_timeout(has_to, deadline).is_none()
-        if expired {
-            let late_hit = t4_with_kstate(ctx) { mut st =>
-                if st.keyed_slots.remove(skey) is .Some(slot) {
-                    let hit = slot.matched.remove(ticket)
-                    if !hit {
-                        if is_rel {
-                            let _ = t4_remove_u64_once(mut slot.releasers, ticket)
-                        } else {
-                            let _ = t4_remove_u64_once(mut slot.waiters, ticket)
-                        }
-                    }
-                    if !slot.waiters.is_empty() || !slot.releasers.is_empty() || slot.matched.len() > 0u64 {
-                        st.keyed_slots.insert(skey.clone(), move slot)
-                    }
-                    hit
-                } else {
-                    false
-                }
-            } ?? false
-            return t4_ok(mut rep, if late_hit { T4_ST_SUCCESS } else { T4_ST_TIMEOUT })
-        }
-        let step = t4_step_timeout(has_to, deadline) ?? 0u64
-        t4_wake_wait(h, wkey, ep, step)
-    }
+    t4_ke_pair_impl(ctx, h, req, mut rep)
 }
 
 priv fn t4_kstate_hal_lock(

@@ -602,6 +602,18 @@ pub fn connect_named_pipe(
     h_pipe: u64,
     ov_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
+    connect_named_pipe_with_iosb(mut state, nt, h_pipe, ov_va, ov_va)
+}
+
+/// `ConnectNamedPipe` reading `hEvent` from `ov_va` and completing/pending into `iosb_va`
+/// (16-byte `IO_STATUS_BLOCK` when called from `NtFsControlFile(FSCTL_PIPE_LISTEN)`).
+pub fn connect_named_pipe_with_iosb(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_pipe: u64,
+    ov_va: u64,
+    iosb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(raw) = resolve_k32_ext_handle(state, h_pipe) else {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0u32
@@ -633,9 +645,10 @@ pub fn connect_named_pipe(
                 return 0u32
             }
             let h_ev = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
-            complete_overlapped_io(nt, ov_va, h_ev, 0i32, 0u64)
+            let dst = if iosb_va != 0u64 { iosb_va } else { ov_va }
+            complete_overlapped_io(nt, dst, h_ev, 0i32, 0u64)
             if (raw_ev & 1u64) == 0u64 {
-                iocp_notify_handle_completion(state, h_pipe, 0u32, ov_va)
+                iocp_notify_handle_completion(state, h_pipe, 0u32, dst)
             }
         }
         set_last_error_raw(ERROR_PIPE_CONNECTED)
@@ -661,10 +674,17 @@ pub fn connect_named_pipe(
             return 0u32
         }
         let h_ev = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+        let dst = if iosb_va != 0u64 { iosb_va } else { ov_va }
+        let dst_sz: u64 = if dst != ov_va { 16u64 } else { 32u64 }
+        if checked_add64(dst, dst_sz).is_none() {
+            state.named_pipes.servers.insert(sid, move srv)
+            set_last_error_raw(ERROR_NOACCESS)
+            return 0u32
+        }
         if h_ev != 0u64 { let _ = reset_event(nt, h_ev) }
-        let _ = guest_write_u64(ov_va, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
-        let _ = guest_write_u64(ov_va + 8u64, 0u64)
-        srv.pending_ov = ov_va
+        let _ = guest_write_u64(dst, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
+        let _ = guest_write_u64(dst + 8u64, 0u64)
+        srv.pending_ov = dst
         srv.pending_event = h_ev
         srv.pending_skip_iocp = (raw_ev & 1u64) != 0u64
         srv.pending_handle = h_pipe
@@ -1396,4 +1416,33 @@ pub fn cancel_io_ex_with_state(
         return 1u32
     }
     cancel_io_ex(h_file, lp_overlapped)
+}
+
+/// Return `(access_mask, open_flags)` (`FILE_FLAG_OVERLAPPED`) for a live
+/// anonymous or named pipe handle.
+pub fn pipe_handle_access_flags(state: Kernel32State, h_pipe: u64) -> Option<(u32, u32)> {
+    if lookup_pipe_end(state, h_pipe) is .Some(pe) {
+        let acc = if pe.is_write { win32_ntdll.FILE_WRITE_DATA } else { win32_ntdll.FILE_READ_DATA }
+        return .Some((acc | win32_ntdll.SYNCHRONIZE, 0u32))
+    }
+    match lookup_named_pipe(state, h_pipe) {
+        .Some(.NamedPipeServer(sid)) => match state.named_pipes.servers.get_view(sid) {
+            .Some(srv) => {
+                let r = if (srv.direction & PIPE_ACCESS_INBOUND) != 0u32 { win32_ntdll.FILE_READ_DATA } else { 0u32 }
+                let w = if (srv.direction & PIPE_ACCESS_OUTBOUND) != 0u32 { win32_ntdll.FILE_WRITE_DATA } else { 0u32 }
+                let fl = if srv.overlapped { 0x4000_0000u32 } else { 0u32 }
+                .Some((r | w | win32_ntdll.SYNCHRONIZE, fl))
+            }
+            .None => .None
+        }
+        .Some(.NamedPipeClient(cid)) => match state.named_pipes.clients.get_view(cid) {
+            .Some(cli) => {
+                let r = if cli.can_read { win32_ntdll.FILE_READ_DATA } else { 0u32 }
+                let w = if cli.can_write { win32_ntdll.FILE_WRITE_DATA } else { 0u32 }
+                .Some((r | w | win32_ntdll.SYNCHRONIZE, 0u32))
+            }
+            .None => .None
+        }
+        _ => .None
+    }
 }

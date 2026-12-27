@@ -478,11 +478,42 @@ pub fn lock_file_ex(
     len_hi: u32,
     ov_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    lock_file_ex_impl(mut state, nt, h_file, flags, reserved, len_lo, len_hi, ov_va, 0u64)
+}
+
+/// Like `lock_file_ex`, reading `(offset, hEvent)` from `ov_va` while keying
+/// pending completion, 16-byte IOSB writes, and `CancelIoEx` on `iosb_va`.
+pub fn lock_file_ex_with_iosb(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    flags: u32,
+    reserved: u32,
+    len_lo: u32,
+    len_hi: u32,
+    ov_va: u64,
+    iosb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    lock_file_ex_impl(mut state, nt, h_file, flags, reserved, len_lo, len_hi, ov_va, iosb_va)
+}
+
+priv fn lock_file_ex_impl(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    flags: u32,
+    reserved: u32,
+    len_lo: u32,
+    len_hi: u32,
+    ov_va: u64,
+    iosb_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     if reserved != 0u32 {
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0u32
     }
     let .Some((offset, raw_ev)) = read_lock_overlapped(ov_va) else { return 0u32 }
+    let target_va = if iosb_va != 0u64 { iosb_va } else { ov_va }
     let len = (len_hi.to_u64() << 32u64) | len_lo.to_u64()
     let exclusive = (flags & LOCKFILE_EXCLUSIVE_LOCK) != 0u32
     let fail_imm = (flags & LOCKFILE_FAIL_IMMEDIATELY) != 0u32
@@ -502,8 +533,8 @@ pub fn lock_file_ex(
             if has_file_lock_conflict(state, key, offset, len, exclusive) {
                 let h_ev = raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
                 if h_ev != 0u64 { let _ = reset_event(nt, h_ev) }
-                let _ = guest_write_u64(ov_va, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
-                let _ = guest_write_u64(ov_va + 8u64, 0u64)
+                let _ = guest_write_u64(target_va, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
+                let _ = guest_write_u64(target_va + 8u64, 0u64)
                 state.pending_file_locks.push(PendingFileLock {
                     file_key: move key
                     raw_fd
@@ -511,7 +542,7 @@ pub fn lock_file_ex(
                     offset
                     len
                     exclusive
-                    ov_va
+                    ov_va: target_va
                     raw_ev
                     tid: get_current_thread_id()
                 })
@@ -520,7 +551,7 @@ pub fn lock_file_ex(
             }
         }
     }
-    lock_file_common(mut state, nt, h_file, offset, len, exclusive, ov_va, raw_ev)
+    lock_file_common(mut state, nt, h_file, offset, len, exclusive, target_va, raw_ev)
 }
 
 /// `UnlockFile(hFile, dwFileOffsetLow, dwFileOffsetHigh, nNumberOfBytesToUnlockLow, nNumberOfBytesToUnlockHigh)`.

@@ -1143,7 +1143,7 @@ priv fn t4_sys_setupapi_op(
                 rep.r2 = tok
                 return port_wave_abi.WAVE_HOST_OK
             }
-            if otype == 1u32 {
+            if otype == 1u32 || otype == 3u32 {
                 let .Some(page) = acquire_burst_page(h) else { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
                 defer release_burst_page(h, page)
                 port_guest_mem.GuestMemSys.wr_u32(page.0, 0u32)
@@ -1153,12 +1153,12 @@ priv fn t4_sys_setupapi_op(
                     let dn = port_guest_mem.GuestMemSys.rd_u32(page.0).to_u64()
                     let _ = t4_with_kstate(ctx) { mut st => st.dev_objects.insert(k.clone(), dn) }
                     rep.r0 = 1u64
-                    rep.r1 = 1u64
+                    rep.r1 = otype.to_u64()
                     rep.r2 = dn
                     return port_wave_abi.WAVE_HOST_OK
                 }
             }
-            t4_ok2(mut rep, 0u64, T4_E_NOTFOUND.to_u64())
+            t4_ok2(mut rep, 0u64, if otype == 3u32 { 0x8007_0002u64 } else { T4_E_NOTFOUND.to_u64() })
         }
         33u64 => {
             let kind = u32_lo(req.a0)
@@ -1179,6 +1179,7 @@ priv fn t4_sys_setupapi_op(
                     st.dev_props.insert(k.clone(), T4DevPropEntry { ty, data: data.clone() })
                 }
             }
+            if kind == 1u32 || kind == 3u32 { t4_dev_set_cm_prop(ctx, tok, raw.view_of(), pid, ty) }
             t4_ok(mut rep, 0u64)
         }
         _ => port_wave_abi.WAVE_HOST_UNAVAILABLE

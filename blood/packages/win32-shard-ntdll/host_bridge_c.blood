@@ -269,7 +269,15 @@ priv layer WaveNtdllDHost(
     }
 
     fn keyed_event_acquire(a: u32, hn: bool, n: str, of: u32, c: bool) -> win32_ntdll_d.HandleStatus {
-        wh_w25_keyed_event_acquire(a, hn, n, of, c)
+        let fl = (if hn { 1u64 } else { 0u64 }) | (if c { 2u64 } else { 0u64 }) | (of.to_u64() << 32u32)
+        let nb: Vec<u8> = if hn { std.bytes.of_str(n) } else { [] }
+        let (rc, rep, _) = wh_call_bufs_auto(
+            port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 40u64, 0u16,
+            a.to_u64(), fl, 1u64, nb.view_of(), 0u64,
+        )
+        if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WH_ST_NOT_SUPPORTED) }
+        let st = wh_i32(rep.r1)
+        if rep.r0 != 0u64 && st >= 0i32 { .Ok { handle: rep.r0, status: st } } else { .Err(st) }
     }
     fn keyed_event_pair(h: u64, k: u64, r: bool, ht: bool, ns: u64) -> i32 {
         wh_w25_keyed_event_pair(h, k, r, ht, ns)
@@ -795,7 +803,18 @@ priv layer WaveNtdllDHost(
             }
             _ => win32_ntdll_d.FILE_KIND_OTHER
         }
-        .Some(win32_ntdll_d.FileHandleInfo { kind, access: 0u32, flags: 0u32, win_path: wp, has_host_path: !wp.is_empty() })
+        let (access, flags): (u32, u32) = if ft == 3u32 {
+            let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 5u64, 0u16, h, 0u64, 0u64, 0u64)
+            if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+                (wh_u32(rep.r1), wh_u32(rep.r2))
+            } else { (0u32, 0u32) }
+        } else if ft == 1u32 {
+            let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 2u64, 0u16, h, 0u64, 0u64, 0u64)
+            if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { (wh_u32(rep.r2), 0u32) } else { (0u32, 0u32) }
+        } else {
+            (0u32, 0u32)
+        }
+        .Some(win32_ntdll_d.FileHandleInfo { kind, access, flags, win_path: wp, has_host_path: !wp.is_empty() })
     }
     fn file_stat_dev_ino(h: u64) -> Option<win32_ntdll_d.DevIno> {
         if wh_v2_file_bhfi(h) is .Some((_, _, vol, ino)) { .Some(win32_ntdll_d.DevIno { dev: vol, ino }) } else { .None }
@@ -842,12 +861,16 @@ priv layer WaveNtdllDHost(
         let (ok, err) = wh_call_ext_bool(WH_SLOT_NTDLL_D, "kernel32.dll", "GetNamedPipeHandleStateW", a, WH_ERR_NOT_SUPPORTED)
         if ok { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0)) } else { .Err(err) }
     }
-    fn pipe_connect(h: u64, _ov: bool, event_h: u64, _io: u64, _apc: u64) -> win32_ntdll_d.PipeOpRes {
+    fn pipe_connect(h: u64, overlapped: bool, event_h: u64, iosb: u64, _apc: u64) -> win32_ntdll_d.PipeOpRes {
         let .Some(sc) = wh_scratch_alloc(32u64) else { return .Err(WH_ERR_NOT_ENOUGH_MEMORY) }
         defer wh_scratch_free(sc)
         port_guest_mem.GuestMemSys.zero(sc.0, 32u64)
         port_guest_mem.GuestMemSys.wr_u64(sc.0 + 24u64, event_h)
-        let ov_va = if event_h != 0u64 { sc.0 } else { 0u64 }
+        let ov_va = if event_h != 0u64 || overlapped { sc.0 } else { 0u64 }
+        if ov_va != 0u64 && iosb != 0u64 {
+            wh_v2_sh_set_pair(WH_W25_SHK_LOCK_IOSB, sc.0, iosb, wh_w25_cur_tid())
+        }
+        defer { if ov_va != 0u64 && iosb != 0u64 { wh_shared_remove(WH_W25_SHK_LOCK_IOSB, sc.0) } }
         let a: [u64; 2] = [h, ov_va]
         let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_VFS_DEVICE_IO, 5u64, a, WH_ERR_NOT_SUPPORTED)
         wh_nd_pipe_err(ok, err)
