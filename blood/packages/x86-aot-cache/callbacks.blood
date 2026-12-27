@@ -21,6 +21,10 @@ priv const GUARD_EH_CONTINUATION_TABLE_PRESENT: u32 = 0x0040_0000u32
 priv const MAX_CALLBACK_SCOPE_ENTRIES: u64 = 256u64
 priv const MAX_CALLBACK_FH_UNWIND: u64 = 512u64
 priv const MAX_CALLBACK_FH_HANDLERS: u64 = 64u64
+priv const MAX_CALLBACK_THROW_TYPES: u64 = 64u64
+priv const MAX_TYPE_DESC_NAME_LEN: u64 = 256u64
+priv const THROW_INFO_ATTR_VALID: u32 = 0x1Fu32
+priv const CATCHABLE_TYPE_PROP_VALID: u32 = 0xFFu32
 priv const MAX_CALLBACK_EH_CONT: u64 = 1_000_000u64
 
 /// Semantic category of a statically discovered PE32+ callback root.
@@ -108,6 +112,161 @@ priv fn pe_fits_rva(pe: pe_image.Pe, rva: u64, len: u64) -> bool {
         return false
     }
     (try pe.bytes_at(rva.to_u32(), len)).is_ok()
+}
+
+/// Return `true` iff `rva` points to a plausible MSVC C++ FH3 `FuncInfo` table
+/// (`magic` in `0x19930520..=0x19930522`, outside PE headers, fitting 40 bytes).
+priv fn is_fh3_func_info_rva(pe: pe_image.Pe, fi_rva: u32) -> bool {
+    if fi_rva < 0x400u32 || !pe_fits_rva(pe, fi_rva.to_u64(), 40u64) {
+        return false
+    }
+    if pe_read_u32(pe, fi_rva.to_u64()) is .Some(raw_magic) {
+        let magic = raw_magic & 0x1FFF_FFFFu32
+        magic >= 0x1993_0520u32 && magic <= 0x1993_0522u32
+    } else {
+        false
+    }
+}
+
+/// Follow `RUNTIME_FUNCTION_INDIRECT` and `UNW_FLAG_CHAININFO` hops from `unwind_rva`
+/// and return the associated MSVC FH3 `FuncInfo` RVA, or `0` if none applies.
+priv fn resolve_fh3_func_info_rva(pe: pe_image.Pe, unwind_rva: u32) -> u32 {
+    let ui = unwind_rva
+    let hops: u32 = 0u32
+    while ui != 0u32 && hops < MAX_UNWIND_CHAIN_HOPS {
+        hops += 1u32
+        if (ui & 1u32) != 0u32 {
+            let ind = (ui & (std.u32.MAX ^ 1u32)).to_u64()
+            let .Some(u2) = pe_read_u32(pe, ind + 8u64) else { return 0u32 }
+            ui = u2
+            continue
+        }
+        let .Ok(uhdr) = try pe.bytes_at(ui, 4u64) else { return 0u32 }
+        let .Some(info) = pe_image.UnwindInfoHeader.parse(uhdr) else { return 0u32 }
+        let padded = (info.count_of_codes.to_u64() + 1u64) & (std.u64.MAX ^ 1u64)
+        let tail = ui.to_u64() + 4u64 + padded * 2u64
+        if (info.flags & UNW_FLAG_CHAININFO) != 0u8 {
+            let .Some(u2) = pe_read_u32(pe, tail + 8u64) else { return 0u32 }
+            ui = u2
+            continue
+        }
+        if (info.flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) == 0u8 {
+            return 0u32
+        }
+        let .Some(fi_rva) = pe_read_u32(pe, tail + 4u64) else { return 0u32 }
+        return if is_fh3_func_info_rva(pe, fi_rva) { fi_rva } else { 0u32 }
+    }
+    0u32
+}
+
+priv fn span_read_u32_le(data: [u8], spans: [CodeSpan], rva: u64) -> Option<u32> {
+    let .Some(off) = read_ro_slice(data, spans, rva, 4u64) else { return .None }
+    .Some(std.bytes.load_u32_le(data, off))
+}
+
+priv fn is_valid_msvc_type_descriptor(data: [u8], data_spans: [CodeSpan], td_rva: u64) -> bool {
+    if td_rva < 0x400u64 || (td_rva & 3u64) != 0u64 {
+        return false
+    }
+    let .Some(si) = find_span_idx(data_spans, td_rva) else { return false }
+    let sp = data_spans[si]
+    let rel = td_rva - sp.rva_start
+    let avail = sp.rva_end - td_rva
+    let off = sp.data_off + rel
+    if avail < 19u64 || off + avail > data.len() {
+        return false
+    }
+    if std.bytes.load_u64_le(data, off + 8u64) != 0u64 || data[off + 16u64] != 0x2Eu8 {
+        return false
+    }
+    let scan_end = std.num.min(avail, 16u64 + MAX_TYPE_DESC_NAME_LEN)
+    let saw_char = false
+    for k in 17u64..scan_end {
+        let b = data[off + k]
+        if b == 0u8 {
+            return saw_char
+        }
+        if b < 0x21u8 || b > 0x7Eu8 {
+            return false
+        }
+        saw_char = true
+    }
+    false
+}
+
+/// Strictly validate an MSVC x64 `_CxxThrowException` `ThrowInfo` descriptor at `ti_rva`
+/// and append its executable helper RVAs (`pmfnUnwind`, `pForwardCompat`, and each
+/// `CatchableType.copyFunction`) to `edges` only when every nested table is well-formed.
+priv fn push_throw_info_edges(
+    data: [u8],
+    spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    data_spans: [CodeSpan],
+    base_va: u64,
+    ti_rva: u64,
+    mut edges: Vec<EdgeSpec>,
+) {
+    if ti_rva < 0x400u64 || (ti_rva & 3u64) != 0u64 {
+        return
+    }
+    let .Some(ti_off) = read_ro_slice(data, ro_spans, ti_rva, 16u64) else { return }
+    let attr = std.bytes.load_u32_le(data, ti_off)
+    if (attr & (std.u32.MAX ^ THROW_INFO_ATTR_VALID)) != 0u32 {
+        return
+    }
+    let unwind = std.bytes.load_u32_le(data, ti_off + 4u64).to_u64()
+    let fcompat = std.bytes.load_u32_le(data, ti_off + 8u64).to_u64()
+    let cta_rva = std.bytes.load_u32_le(data, ti_off + 12u64).to_u64()
+    if cta_rva < 0x400u64 || (cta_rva & 3u64) != 0u64 {
+        return
+    }
+    let .Some(n_ct_u32) = span_read_u32_le(data, ro_spans, cta_rva) else { return }
+    let n_ct = n_ct_u32.to_u64()
+    if n_ct == 0u64 || n_ct > MAX_CALLBACK_THROW_TYPES {
+        return
+    }
+    let .Some(cta_off) = read_ro_slice(data, ro_spans, cta_rva + 4u64, n_ct * 4u64) else { return }
+    let found: Vec<u64> = []
+    if unwind != 0u64 {
+        if !is_plausible_code_entry(data, spans, base_va, unwind) {
+            return
+        }
+        found.push(unwind)
+    }
+    if fcompat != 0u64 {
+        if !is_plausible_code_entry(data, spans, base_va, fcompat) {
+            return
+        }
+        found.push(fcompat)
+    }
+    for i in 0u64..n_ct {
+        let ct_rva = std.bytes.load_u32_le(data, cta_off + i * 4u64).to_u64()
+        if ct_rva < 0x400u64 || (ct_rva & 3u64) != 0u64 {
+            return
+        }
+        let .Some(ct_off) = read_ro_slice(data, ro_spans, ct_rva, 28u64) else { return }
+        let props = std.bytes.load_u32_le(data, ct_off)
+        if (props & (std.u32.MAX ^ CATCHABLE_TYPE_PROP_VALID)) != 0u32 {
+            return
+        }
+        let ptype = std.bytes.load_u32_le(data, ct_off + 4u64).to_u64()
+        let size_or_off = std.bytes.load_u32_le(data, ct_off + 20u64)
+        let copy_fn = std.bytes.load_u32_le(data, ct_off + 24u64).to_u64()
+        if size_or_off > 0x1000_0000u32 || !is_valid_msvc_type_descriptor(data, data_spans, ptype) {
+            return
+        }
+        if copy_fn != 0u64 {
+            if !is_plausible_code_entry(data, spans, base_va, copy_fn) {
+                return
+            }
+            found.push(copy_fn)
+        }
+    }
+    for fn_rva in found {
+        if (try port_bytes.checked_add_u64(base_va, fn_rva)) is .Ok(va) {
+            edges.push(EdgeSpec { target: va, depth: 0u32, is_jt: false, same_pdata_root: false, hint: .None })
+        }
+    }
 }
 
 /// Strictly validate and parse an MSVC C++ Frame Handler 4 (`FuncInfo4`) table at `fi_rva`.

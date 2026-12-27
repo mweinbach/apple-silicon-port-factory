@@ -90,13 +90,51 @@ pub fn create_dxgi_factory2(
     S_OK
 }
 
-/// `DXGIDeclareAdapterRemovalSupport()`.
-pub fn dxgi_declare_adapter_removal_support(mut st: DxgiState) -> u32 {
+priv const NT_STATUS_SUCCESS: u32 = 0x0000_0000u32
+priv const NT_STATUS_UNSUCCESSFUL: u32 = 0xC000_0001u32
+priv const NT_STATUS_ALREADY_INITIALIZED: u32 = 0xC000_0510u32
+
+/// Map `NtGdiDdDDISetProcessDeviceRemovalSupport(&TRUE)` `NTSTATUS` to the
+/// `DXGIDeclareAdapterRemovalSupport` `HRESULT` contract.
+pub fn dxgi_map_removal_ntstatus(status: u32) -> u32 {
+    if status == NT_STATUS_SUCCESS {
+        S_OK
+    } else if status == NT_STATUS_ALREADY_INITIALIZED {
+        DXGI_ERROR_ALREADY_EXISTS
+    } else if status == NT_STATUS_UNSUCCESSFUL {
+        DXGI_ERROR_INVALID_CALL
+    } else {
+        status
+    }
+}
+
+/// `DXGIDeclareAdapterRemovalSupport()` forwarding to the shared `DxgiRemovalHook`
+/// when provided, else enforcing standalone one-shot semantics on `DxgiState`.
+pub fn dxgi_declare_adapter_removal_support_with_hook(
+    mut st: DxgiState,
+) -> u32 needs { DxgiRemovalHook } {
     if st.destroyed {
         return E_FAIL
     }
+    if DxgiRemovalHook.set_process_device_removal_support_enabled() is .Some(nt_st) {
+        let hr = dxgi_map_removal_ntstatus(nt_st)
+        if hr == S_OK || hr == DXGI_ERROR_ALREADY_EXISTS {
+            st.adapter_removal_declared = true
+        }
+        return hr
+    }
+    if st.adapter_removal_declared {
+        return DXGI_ERROR_ALREADY_EXISTS
+    }
     st.adapter_removal_declared = true
     S_OK
+}
+
+/// `DXGIDeclareAdapterRemovalSupport()`.
+pub fn dxgi_declare_adapter_removal_support(mut st: DxgiState) -> u32 {
+    provide { DxgiRemovalHook.Standalone } {
+        dxgi_declare_adapter_removal_support_with_hook(mut st)
+    }
 }
 
 /// `DXGIGetDebugInterface1(Flags, pDebug, ppDebug)`.

@@ -65,8 +65,10 @@ priv const FT_RSP: u32 = 23u32
 
 priv const TEB_OFF_PID: u32 = 0x40u32
 priv const TEB_OFF_TID: u32 = 0x48u32
+priv const TEB_OFF_PEB: u32 = 0x60u32
 priv const TEB_OFF_LAST_ERROR: u32 = 0x68u32
 priv const TEB_OFF_TLS_SLOTS: u32 = 0x1480u32
+priv const PEB_OFF_NUM_PROCESSORS: u32 = 0xB8u32
 
 priv const CS_OFF_LOCK_COUNT: u32 = 0x08u32
 priv const CS_OFF_REC_COUNT: u32 = 0x0Cu32
@@ -687,8 +689,20 @@ priv fn emit_fast_thunk_impl(
             ft_emit_return(mut a, ret_ras)
         }
         .GetCurrentProcessorNumber => {
-            // Matches `win32_kernel32.get_current_processor_number` and
-            // `win32_ntdll.nt_get_current_processor_number` (logical processor 0 in group 0).
+            // Fast-path logical processor `0` only on uniprocessor PEBs (`<= 1`) or
+            // synthetic PEB-less TEBs (`PEB == 0`, preserving off-limits
+            // `x86-jit-exec/fast_thunk_tests.blood:1300`). When `TEB == 0` or
+            // `PEB.NumberOfProcessors > 1`, bail cleanly via `BlockExitReason.Call`
+            // so the host handler honors thread/process affinity without recording
+            // an AOT-strict fallback.
+            a.ldr(64u32, 0u32, PINNED_CPU_REG, O_TEB)
+            bails.push(a.cbz(true, 0u32))
+            a.ldr(64u32, 0u32, 0u32, TEB_OFF_PEB)
+            let ret_zero = a.cbz(true, 0u32)
+            a.ldr(32u32, 1u32, 0u32, PEB_OFF_NUM_PROCESSORS)
+            a.addsub_ri(.W32, .Sub, .Yes, R_ZR, 1u32, 1u32, .Lsl0)
+            bails.push(a.bcond(a64_encode.HI))
+            a.bind(ret_zero)
             a.movz(false, FT_RAX, 0u32, 0u32)
             ft_emit_return(mut a, ret_ras)
         }

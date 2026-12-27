@@ -227,6 +227,22 @@ pub layer DxgiD3d10Hook.Unsupported: DxgiD3d10Hook {
     fn register_layers(_p_layers_va: u64, _num_layers: u32) -> u32 { E_NOTIMPL }
 }
 
+/// Optional additive process-wide WDDM removal-support hook backing
+/// `DXGIDeclareAdapterRemovalSupport` (mirrors Windows `dxgi.dll` forwarding a
+/// 1-byte `BOOLEAN = 1` to `win32u!NtGdiDdDDISetProcessDeviceRemovalSupport`
+/// without altering existing `dispatch_va` / `dispatch_va_ext` `needs` sets).
+pub service DxgiRemovalHook default DxgiRemovalHook.Standalone {
+    /// Invoke `NtGdiDdDDISetProcessDeviceRemovalSupport(&TRUE)` on the shared
+    /// process-wide `win32u` KMT state. Return `.Some(ntstatus)` when wired, or
+    /// `.None` to use `DxgiState.adapter_removal_declared` standalone.
+    fn set_process_device_removal_support_enabled() -> Option<u32>
+}
+
+/// Default standalone `DxgiRemovalHook` (defers to `DxgiState.adapter_removal_declared`).
+pub layer DxgiRemovalHook.Standalone: DxgiRemovalHook {
+    fn set_process_device_removal_support_enabled() -> Option<u32> { .None }
+}
+
 // ---------------------------------------------------------------------------
 // Adapter, output & display-mode descriptors
 // ---------------------------------------------------------------------------

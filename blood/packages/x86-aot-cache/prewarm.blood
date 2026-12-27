@@ -347,6 +347,7 @@ priv struct PdataRange {
     begin_rva: u32
     end_rva: u32
     root_rva: u32
+    fh3_info_rva: u32 = 0u32
 }
 
 @derive(Copy)
@@ -613,6 +614,7 @@ priv struct CompileConfig {
     pref_base: u64
     img_size: u64
     allow_cross_pdata_liveness: bool = false
+    is_pe: bool = false
 }
 
 @derive(Copy)
@@ -705,21 +707,29 @@ priv fn is_cross_pdata_interior(
     }
 }
 
-/// Emit edges for `lea reg, [rip + disp32]` instructions targeting clean `.pdata`-less
-/// executable leaf function entries (e.g. function-pointer callbacks stored in tables).
+/// Emit edges for `lea reg, [rip + disp32]` instructions targeting:
+/// 1. Clean `.pdata`-less executable leaf entries (function-pointer callbacks, including
+///    inside freestanding PE32+ images with no `.pdata` directory).
+/// 2. MSVC FH3 catch-funclet continuation labels (`lea rax, [rip + disp32]` into a sibling
+///    `.pdata` range sharing the same FH3 `FuncInfo` RVA).
+/// 3. Strictly validated MSVC C++ `ThrowInfo` helpers (`pmfnUnwind`, `pForwardCompat`, and
+///    `CatchableType.copyFunction`) in PE32+ read-only data.
 priv fn push_lea_leaf_edges(
     insns: [x86_ir.DecodedInsn],
     count: u64,
     data: [u8],
     spans: [CodeSpan],
+    ro_spans: [CodeSpan],
+    data_spans: [CodeSpan],
     pdata: [PdataRange],
     base_va: u64,
-    cur_root: Option<u32>,
+    cur_pr: Option<PdataRange>,
     cur_depth: u32,
     leaf_limit: u32,
+    is_pe: bool,
     mut edges: Vec<EdgeSpec>,
 ) {
-    if pdata.is_empty() || count == 0u64 {
+    if count == 0u64 || (!is_pe && pdata.is_empty()) {
         return
     }
     let n = std.num.min(count, insns.len())
@@ -728,29 +738,46 @@ priv fn push_lea_leaf_edges(
         if ins.mnemonic != .Lea || ins.op_count < 2u8 {
             continue
         }
+        let op0 = ins.op(0u8)
         let op1 = ins.op(1u8)
         if op1.kind != .Mem || !op1.mem.is_ip_rel() {
             continue
         }
         let ea = jt_rip_ea(ins, op1.mem)
-        let .Some(ea_rva) = va_to_exec_rva(spans, base_va, ea) else {
-            continue
-        }
-        if find_pdata_range(pdata, ea_rva).is_some() {
-            continue
-        }
-        if !is_clean_code_entry(data, spans, base_va, ea_rva) {
-            continue
-        }
-        let edge_depth: u32 = if cur_root.is_some() {
-            0u32
-        } else {
-            if cur_depth >= leaf_limit {
+        if va_to_exec_rva(spans, base_va, ea) is .Some(ea_rva) {
+            if find_pdata_range(pdata, ea_rva) is .Some(dpr) {
+                if cur_pr is .Some(cpr)
+                    && cpr.fh3_info_rva != 0u32
+                    && dpr.fh3_info_rva == cpr.fh3_info_rva
+                    && dpr.begin_rva != cpr.begin_rva
+                    && op0.kind == .Reg
+                    && op0.reg == .RAX
+                    && is_plausible_code_entry(data, spans, base_va, ea_rva)
+                {
+                    edges.push(EdgeSpec { target: ea, depth: 0u32, is_jt: false, same_pdata_root: false, hint: .None })
+                }
                 continue
             }
-            cur_depth + 1u32
+            if !is_clean_code_entry(data, spans, base_va, ea_rva) {
+                continue
+            }
+            let edge_depth: u32 = if cur_pr.is_some() {
+                0u32
+            } else {
+                if cur_depth >= leaf_limit {
+                    continue
+                }
+                cur_depth + 1u32
+            }
+            edges.push(EdgeSpec { target: ea, depth: edge_depth, is_jt: false, same_pdata_root: false, hint: .None })
+        } else if is_pe
+            && op0.kind == .Reg
+            && op0.reg.bit_width() == 64u16
+            && ea >= base_va
+            && (ea - base_va) <= std.u32.MAX.to_u64()
+        {
+            push_throw_info_edges(data, spans, ro_spans, data_spans, base_va, ea - base_va, mut edges)
         }
-        edges.push(EdgeSpec { target: ea, depth: edge_depth, is_jt: false, same_pdata_root: false, hint: .None })
     }
 }
 
@@ -2629,6 +2656,7 @@ priv fn compile_one_item(
     data: [u8],
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    data_spans: [CodeSpan],
     ro_bytes: [u8],
     pdata: [PdataRange],
     cfg: CompileConfig,
@@ -2648,8 +2676,9 @@ priv fn compile_one_item(
     }
     let sp = spans[si]
     let span_rva_end = sp.rva_end
+    let cur_pr = find_pdata_range(pdata, rva)
     let cur_root: Option<u32> = .None
-    if find_pdata_range(pdata, rva) is .Some(pr) {
+    if cur_pr is .Some(pr) {
         cur_root = .Some(pr.root_rva)
         let pr_end = pr.end_rva.to_u64()
         if pr_end < span_rva_end {
@@ -2839,7 +2868,7 @@ priv fn compile_one_item(
                         push_call_edge(spans, pdata, base_va, cur_root, first_call_target, item.depth, cfg.leaf_limit, mut edges)
                     }
                 }
-                push_lea_leaf_edges(insns.view_of(), 1u64, data, spans, pdata, base_va, cur_root, item.depth, cfg.leaf_limit, mut edges)
+                push_lea_leaf_edges(insns.view_of(), 1u64, data, spans, ro_spans, data_spans, pdata, base_va, cur_pr, item.depth, cfg.leaf_limit, cfg.is_pe, mut edges)
             }
             BatchOutcome {
                 va
@@ -2918,11 +2947,14 @@ priv fn compile_one_item(
                         entry_compiled_n.to_u64(),
                         data,
                         spans,
+                        ro_spans,
+                        data_spans,
                         pdata,
                         base_va,
-                        cur_root,
+                        cur_pr,
                         item.depth,
                         cfg.leaf_limit,
+                        cfg.is_pe,
                         mut edges,
                     )
                 }
@@ -2945,6 +2977,7 @@ priv fn compile_batch(
     data: [u8],
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    data_spans: [CodeSpan],
     ro_bytes: [u8],
     pdata: [PdataRange],
     cfg: CompileConfig,
@@ -2958,7 +2991,7 @@ priv fn compile_batch(
     let out: Vec<BatchOutcome> = Vec.with_capacity(hi - lo)
     let i = lo
     while i < hi {
-        out.push(compile_one_item(data, spans, ro_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items[i], wave_hints))
+        out.push(compile_one_item(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items[i], wave_hints))
         i += 1u64
     }
     out
@@ -2968,6 +3001,7 @@ priv fn compile_wave_seq(
     data: [u8],
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    data_spans: [CodeSpan],
     ro_bytes: [u8],
     pdata: [PdataRange],
     cfg: CompileConfig,
@@ -2982,7 +3016,7 @@ priv fn compile_wave_seq(
     for bi in 0u64..n_batches {
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        batches.push(compile_batch(data, spans, ro_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi))
+        batches.push(compile_batch(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi))
     }
     batches
 }
@@ -2991,6 +3025,7 @@ priv fn compile_wave_par(
     data: [u8],
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    data_spans: [CodeSpan],
     ro_bytes: [u8],
     pdata: [PdataRange],
     cfg: CompileConfig,
@@ -3002,13 +3037,13 @@ priv fn compile_wave_par(
 ) -> Vec<Vec<BatchOutcome>> needs { std.tasks.Tasks } {
     let total = wave_items.len()
     if workers <= 1u32 || total < PARALLEL_MIN_BLOCKS {
-        return compile_wave_seq(data, spans, ro_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints)
+        return compile_wave_seq(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints)
     }
     let n_batches = (total + PARALLEL_BATCH_BLOCKS - 1u64) / PARALLEL_BATCH_BLOCKS
     std.tasks.for_n_bounded(n_batches, workers.to_u64()) { bi =>
         let lo = bi * PARALLEL_BATCH_BLOCKS
         let hi = std.num.min(lo + PARALLEL_BATCH_BLOCKS, total)
-        compile_batch(data, spans, ro_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi)
+        compile_batch(data, spans, ro_spans, data_spans, ro_bytes, pdata, cfg, skip_hook_vas, lse2_strict_rvas, wave_items, wave_hints, lo, hi)
     }
 }
 
@@ -3355,6 +3390,7 @@ priv fn recompile_block_for_verify(
         pref_base: cfg.pref_base
         img_size: cfg.img_size
         allow_cross_pdata_liveness: cfg.allow_cross_pdata_liveness
+        is_pe: cfg.is_pe
     }
     let is_pe_verify = !spans.is_empty()
         && spans[0u64].rva_start > 0u64
@@ -3408,7 +3444,8 @@ priv fn build_pe_pdata(pe: pe_image.Pe) -> Vec<PdataRange> {
             continue
         }
         let root_rva = resolve_pdata_root(pe, rf)
-        pdata.push(PdataRange { begin_rva: rf.begin_rva, end_rva: rf.end_rva, root_rva })
+        let fh3_info_rva = resolve_fh3_func_info_rva(pe, rf.unwind_rva)
+        pdata.push(PdataRange { begin_rva: rf.begin_rva, end_rva: rf.end_rva, root_rva, fh3_info_rva })
     }
     pdata.sort_unstable_by { a, b =>
         let c = cmp_u64(a.begin_rva.to_u64(), b.begin_rva.to_u64())
@@ -3514,6 +3551,7 @@ priv fn prewarm_spans_seq(
     img_size: u64,
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    data_spans: [CodeSpan],
     pdata: [PdataRange],
     mut seeds: Vec<SeedRoot>,
     pdata_functions: u64,
@@ -3526,6 +3564,10 @@ priv fn prewarm_spans_seq(
     let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
     let cfg = make_compile_config_with_jit(opts, eff_jit, base_va, pref_base, img_size)
     if is_pe {
+        cfg.is_pe = true
+        if pdata.is_empty() && opts.max_closure_depth == DEFAULT_MAX_CLOSURE_DEPTH {
+            cfg.leaf_limit = cfg.intra_limit
+        }
         apply_pe_win64_cfg(mut cfg, opts.flags_dead_at_ret_override)
     }
     let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
@@ -3536,7 +3578,7 @@ priv fn prewarm_spans_seq(
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_seq(data, spans, ro_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of())
+        let batches = compile_wave_seq(data, spans, ro_spans, data_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of())
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
@@ -3554,6 +3596,7 @@ priv fn prewarm_spans_par(
     img_size: u64,
     spans: [CodeSpan],
     ro_spans: [CodeSpan],
+    data_spans: [CodeSpan],
     pdata: [PdataRange],
     mut seeds: Vec<SeedRoot>,
     pdata_functions: u64,
@@ -3567,6 +3610,10 @@ priv fn prewarm_spans_par(
     let state = init_prewarm_state(mut seeds, pdata_functions, pdata_chained)
     let cfg = make_compile_config_with_jit(opts, eff_jit, base_va, pref_base, img_size)
     if is_pe {
+        cfg.is_pe = true
+        if pdata.is_empty() && opts.max_closure_depth == DEFAULT_MAX_CLOSURE_DEPTH {
+            cfg.leaf_limit = cfg.intra_limit
+        }
         apply_pe_win64_cfg(mut cfg, opts.flags_dead_at_ret_override)
     }
     let skip_sorted = sort_skip_hook_vas(opts.skip_hook_vas.view_of())
@@ -3577,7 +3624,7 @@ priv fn prewarm_spans_par(
         if wave_items.is_empty() {
             break
         }
-        let batches = compile_wave_par(data, spans, ro_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of(), workers)
+        let batches = compile_wave_par(data, spans, ro_spans, data_spans, ro_view, pdata, cfg, skip_sorted.view_of(), lse2_strict_sorted.view_of(), wave_items.view_of(), wave_hints.view_of(), workers)
         if apply_wave_batches(mut state, move batches, opts.max_blocks, opts.max_host_code_bytes, opts.max_skipped_records) {
             break
         }
@@ -3634,7 +3681,8 @@ pub fn prewarm_code(
     }
     let seeds = prepare_code_seeds(code, base_va, roots, spans.view_of(), opts)
     let empty_pdata: [PdataRange; 0] = []
-    prewarm_spans_seq(name, key, eff_jit, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
+    let empty_data: [CodeSpan; 0] = []
+    prewarm_spans_seq(name, key, eff_jit, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_data, empty_pdata, mut seeds, 0u64, 0u64, opts)?
 }
 
 /// Parallel variant of `prewarm_code` over `std.tasks.Tasks`. Compiles deterministic
@@ -3657,7 +3705,8 @@ pub fn prewarm_code_parallel(
     }
     let seeds = prepare_code_seeds(code, base_va, roots, spans.view_of(), opts)
     let empty_pdata: [PdataRange; 0] = []
-    prewarm_spans_par(name, key, eff_jit, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_pdata, mut seeds, 0u64, 0u64, opts)?
+    let empty_data: [CodeSpan; 0] = []
+    prewarm_spans_par(name, key, eff_jit, code, base_va, base_va, code.len(), spans.view_of(), spans.view_of(), empty_data, empty_pdata, mut seeds, 0u64, 0u64, opts)?
 }
 
 priv fn build_pe_ro_spans(pe: pe_image.Pe) -> Vec<CodeSpan> {
@@ -3667,6 +3716,38 @@ priv fn build_pe_ro_spans(pe: pe_image.Pe) -> Vec<CodeSpan> {
     for i in 0u64..pe.sections.len() {
         let sec = pe.sections[i]
         if sec.is_write() || (!sec.is_read() && !sec.is_exec()) {
+            continue
+        }
+        let rva = sec.rva.to_u64()
+        let span_len = if is_file {
+            std.num.min(sec.mem_size(), sec.raw_size).to_u64()
+        } else {
+            sec.mem_size().to_u64()
+        }
+        let data_off = if is_file { sec.raw_offset.to_u64() } else { rva }
+        if span_len == 0u64 || data_off >= data_len {
+            continue
+        }
+        let avail = std.num.min(span_len, data_len - data_off)
+        let rva_end = std.u64.saturating_add(rva, avail)
+        if rva_end > rva {
+            spans.push(CodeSpan { rva_start: rva, rva_end, data_off })
+        }
+    }
+    spans.sort_unstable_by { a, b =>
+        let c = cmp_u64(a.rva_start, b.rva_start)
+        if c == .Equal { cmp_u64(a.rva_end, b.rva_end) } else { c }
+    }
+    spans
+}
+
+priv fn build_pe_data_spans(pe: pe_image.Pe) -> Vec<CodeSpan> {
+    let spans: Vec<CodeSpan> = []
+    let data_len = pe.data().len()
+    let is_file = pe.layout() == .File
+    for i in 0u64..pe.sections.len() {
+        let sec = pe.sections[i]
+        if sec.is_exec() || !sec.is_read() {
             continue
         }
         let rva = sec.rva.to_u64()
@@ -4251,6 +4332,7 @@ priv struct PreparedPe {
     key: aot_format.AotKey
     spans: Vec<CodeSpan>
     ro_spans: Vec<CodeSpan>
+    data_spans: Vec<CodeSpan>
     pdata: Vec<PdataRange>
     seeds: Vec<SeedRoot>
     pdata_functions: u64
@@ -4278,6 +4360,7 @@ priv fn prepare_pe(
     }
     let spans = build_pe_exec_spans(pe)
     let ro_spans = build_pe_ro_spans(pe)
+    let data_spans = build_pe_data_spans(pe)
     let data = pe.data()
     let seeds: Vec<SeedRoot> = []
 
@@ -4308,7 +4391,8 @@ priv fn prepare_pe(
             continue
         }
         let root_rva = resolve_pdata_root(pe, rf)
-        pdata.push(PdataRange { begin_rva: rf.begin_rva, end_rva: rf.end_rva, root_rva })
+        let fh3_info_rva = resolve_fh3_func_info_rva(pe, rf.unwind_rva)
+        pdata.push(PdataRange { begin_rva: rf.begin_rva, end_rva: rf.end_rva, root_rva, fh3_info_rva })
         if root_rva == rf.begin_rva {
             pdata_functions += 1u64
             let entry_rva = skip_leading_int3(data, spans.view_of(), rf.begin_rva, rf.end_rva)
@@ -4356,6 +4440,7 @@ priv fn prepare_pe(
         key
         spans: move spans
         ro_spans: move ro_spans
+        data_spans: move data_spans
         pdata: move pdata
         seeds: move seeds
         pdata_functions
@@ -4389,6 +4474,7 @@ pub fn prewarm_pe(
         prep.img_size,
         prep.spans.view_of(),
         prep.ro_spans.view_of(),
+        prep.data_spans.view_of(),
         prep.pdata.view_of(),
         mut prep.seeds,
         prep.pdata_functions,
@@ -4418,6 +4504,7 @@ pub fn prewarm_pe_parallel(
         prep.img_size,
         prep.spans.view_of(),
         prep.ro_spans.view_of(),
+        prep.data_spans.view_of(),
         prep.pdata.view_of(),
         mut prep.seeds,
         prep.pdata_functions,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// Wave 25 networking runner hooks (`.Process`-free, `<= 800` LOC):
+/// Wave 25 networking runner hooks (`.Process`-free, `<= 820` LOC):
 /// - `dispatch_net_w25`: bridges `win32-net` with `win32-dnsapi-ext` (`0x62`),
 ///   `win32-wininet-ext` (`0x66`), and `win32-winhttp-ext` (`0x67`), delivers
 ///   WinINet `HANDLE_CREATED` / `HANDLE_CLOSING` callbacks with `ext.net`
@@ -688,6 +688,19 @@ priv fn runner_ws2_queue_apcs_w25(
     win32_rt_base.tls_set_last_error(saved_le)
 }
 
+priv fn w25_ws2_watch_arity(id: u32) -> u64 {
+    if id == 14u32 { 9u64 } else if id == 112u32 { 3u64 } else { 4u64 }
+}
+
+priv fn w25_read_stack_arg_guarded(rsp: u64, sl: u64, sb: u64, idx: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if rsp == 0u64 || idx < 4u64 { return 0u64 }
+    let off = 0x20u64 + (idx - 4u64) * 8u64
+    if rsp > std.u64.MAX - off - 8u64 { return 0u64 }
+    let addr = rsp + off
+    if (sl != 0u64 || sb != 0u64) && (addr < sl || addr + 8u64 > sb) { return 0u64 }
+    (try port_guest_mem.probe_ld64(addr)).ok() ?? 0u64
+}
+
 priv fn runner_dispatch_ws2_watch_call_w25(
     h: RunnerHandle,
     id: u32,
@@ -697,15 +710,15 @@ priv fn runner_dispatch_ws2_watch_call_w25(
     r9: u64,
     cpu: x86_cpu.Cpu,
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
-    let wargs: [u64; 10] = [
-        rcx, rdx, r8, r9,
-        x86_exec.read_win64_arg(cpu, 4u64) ?? 0u64,
-        x86_exec.read_win64_arg(cpu, 5u64) ?? 0u64,
-        x86_exec.read_win64_arg(cpu, 6u64) ?? 0u64,
-        x86_exec.read_win64_arg(cpu, 7u64) ?? 0u64,
-        x86_exec.read_win64_arg(cpu, 8u64) ?? 0u64,
-        x86_exec.read_win64_arg(cpu, 9u64) ?? 0u64,
-    ]
+    let wargs: [u64; 10] = [rcx, rdx, r8, r9, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let arity = w25_ws2_watch_arity(id)
+    if arity > 4u64 {
+        let tf = get_thread_frame(h)
+        let rsp = cpu.gpr[x86_cpu.GPR_RSP]
+        for i in 4u64..arity {
+            wargs[i] = w25_read_stack_arg_guarded(rsp, tf.stack_limit, tf.stack_base, i)
+        }
+    }
     let cur_tid = win32_kernel32.get_current_thread_id()
     let .Some(ws) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_WS2, ri_h.ws2) } else {
         return reentrant_busy_action(h, "ws2_32")

@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for MSVC FH3 catch-continuation `lea rax`, `ThrowInfo`
+/// dtor/copy-ctor discovery (and strict rejection), and `.pdata`-less `lea`
+/// callback + closure-depth discovery.
+namespace x86_aot_cache
+
+priv fn fh3_write_lea_rip(mut img: [u8], at: u64, modrm_reg: u8, target: u64) fails { port_bytes.BytesError } {
+    // `48 8D <modrm> <disp32>` (7 bytes); disp32 = target - (at + 7).
+    let disp = (target.to_i64() - (at + 7u64).to_i64()).to_i32().cast_unsigned()
+    port_bytes.write_bytes(mut img, at, [0x48u8, 0x8Du8, (modrm_reg << 3u8) | 0x05u8])?
+    port_bytes.write_u32_le(mut img, at + 3u64, disp)?
+}
+
+test "prewarm discovers FH3 catch continuation and ThrowInfo helpers and rejects corrupt TypeDescriptor" {
+    let base: u64 = 0x1_4000_0000u64
+    let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    let ro = pe_image.consts.IMAGE_SCN_CNT_INITIALIZED_DATA | pe_image.consts.IMAGE_SCN_MEM_READ
+    let rw = ro | pe_image.consts.IMAGE_SCN_MEM_WRITE
+    // Mapped layout: .text @ 0x1000, .rdata @ 0x2000, .data @ 0x3000, .pdata @ 0x4000.
+    let secs: [(str, u32, u32, u32, u32, u32); 4] = [
+        (".text", 0x1000u32, 0x1000u32, 0x1000u32, 0x1000u32, rx),
+        (".rdata", 0x2000u32, 0x1000u32, 0x2000u32, 0x1000u32, ro),
+        (".data", 0x3000u32, 0x1000u32, 0x3000u32, 0x1000u32, rw),
+        (".pdata", 0x4000u32, 0x1000u32, 0x4000u32, 0x1000u32, ro),
+    ]
+    let pe_vec = build_custom_pe(base, 0x5000u32, 0x5000u64, secs)?
+    let img = pe_vec.view_of_mut()
+    let opt: u64 = 0x98u64
+    port_bytes.write_u32_le(mut img, opt + 16u64, 0x1000u32)? // AddressOfEntryPoint
+
+    // Fill .text with 0xCC padding.
+    for i in 0x1000u64..0x2000u64 {
+        img[i] = 0xCCu8
+    }
+    // Parent [0x1000..0x1040): `lea rdx, [rip+0x2100]` (valid ThrowInfo), `lea rdx, [rip+0x2200]`
+    // (corrupt ThrowInfo), `jmp 0x1020`, `int3`, continuation @ 0x1018 (`mov eax, 7; ret`), exit @ 0x1020.
+    fh3_write_lea_rip(mut img, 0x1000u64, 2u8, 0x2100u64)?
+    fh3_write_lea_rip(mut img, 0x1007u64, 2u8, 0x2200u64)?
+    port_bytes.write_bytes(mut img, 0x100Eu64, [0xEBu8, 0x10u8])? // jmp +0x10 -> 0x1020
+    write_ret_case(mut img, 0x1018u64, 7u8)?
+    write_ret_case(mut img, 0x1020u64, 1u8)?
+
+    // Catch funclet [0x1050..0x1060): `lea rax, [rip+0x1018]; ret` (same FH3 FuncInfo).
+    fh3_write_lea_rip(mut img, 0x1050u64, 0u8, 0x1018u64)?
+    port_bytes.write_bytes(mut img, 0x1057u64, [0xC3u8])?
+
+    // Unrelated sibling [0x1070..0x1080): `lea rax, [rip+0x1010]; ret` (no FH3 -> must NOT seed 0x1010).
+    write_ret_case(mut img, 0x1010u64, 99u8)?
+    fh3_write_lea_rip(mut img, 0x1070u64, 0u8, 0x1010u64)?
+    port_bytes.write_bytes(mut img, 0x1077u64, [0xC3u8])?
+
+    // `.pdata`-less leaf helpers referenced by valid ThrowInfo (`0x1100` dtor, `0x1110` copy ctor)
+    // and corrupt ThrowInfo (`0x1120` must NOT be compiled).
+    write_ret_case(mut img, 0x1100u64, 2u8)?
+    write_ret_case(mut img, 0x1110u64, 3u8)?
+    write_ret_case(mut img, 0x1120u64, 4u8)?
+
+    // UNWIND_INFO for parent (0x2000) and catch funclet (0x2010), both pointing to FH3 FuncInfo @ 0x2040.
+    // UNWIND_INFO for unrelated sibling (0x2020), flags = 0.
+    for ui in [0x2000u64, 0x2010u64] {
+        port_bytes.write_bytes(mut img, ui, [0x19u8, 0u8, 0u8, 0u8])? // ver=1, flags=EHANDLER|UHANDLER (3)
+        port_bytes.write_u32_le(mut img, ui + 4u64, 0x1020u32)?       // handler
+        port_bytes.write_u32_le(mut img, ui + 8u64, 0x2040u32)?       // FH3 FuncInfo RVA
+    }
+    port_bytes.write_bytes(mut img, 0x2020u64, [0x01u8, 0u8, 0u8, 0u8])?
+
+    // FH3 FuncInfo @ 0x2040 (40 bytes): magic = 0x19930522, 1 try block, 1 catch handler @ 0x1050.
+    port_bytes.write_u32_le(mut img, 0x2040u64, 0x1993_0522u32)?
+    port_bytes.write_u32_le(mut img, 0x204Cu64, 1u32)?      // nTryBlocks
+    port_bytes.write_u32_le(mut img, 0x2050u64, 0x2080u32)? // dispTryBlockMap
+    port_bytes.write_u32_le(mut img, 0x208Cu64, 1u32)?      // nCatches
+    port_bytes.write_u32_le(mut img, 0x2090u64, 0x20A0u32)? // dispHandlerArray
+    port_bytes.write_u32_le(mut img, 0x20ACu64, 0x1050u32)? // dispOfHandler
+
+    // Valid ThrowInfo @ 0x2100 -> unwind=0x1100, cta=0x2120 -> ct=0x2130 (copy=0x1110, pType=0x3000).
+    port_bytes.write_u32_le(mut img, 0x2100u64, 0u32)?
+    port_bytes.write_u32_le(mut img, 0x2104u64, 0x1100u32)?
+    port_bytes.write_u32_le(mut img, 0x2108u64, 0u32)?
+    port_bytes.write_u32_le(mut img, 0x210Cu64, 0x2120u32)?
+    port_bytes.write_u32_le(mut img, 0x2120u64, 1u32)?
+    port_bytes.write_u32_le(mut img, 0x2124u64, 0x2130u32)?
+    port_bytes.write_u32_le(mut img, 0x2130u64, 0u32)?
+    port_bytes.write_u32_le(mut img, 0x2134u64, 0x3000u32)?
+    port_bytes.write_u32_le(mut img, 0x2144u64, 8u32)?
+    port_bytes.write_u32_le(mut img, 0x2148u64, 0x1110u32)?
+    // TypeDescriptor @ 0x3000: pVFTable, spare=0, name=".?AULeaf@@\0".
+    port_bytes.write_u64_le(mut img, 0x3000u64, base + 0x2F00u64)?
+    port_bytes.write_u64_le(mut img, 0x3008u64, 0u64)?
+    port_bytes.write_bytes(mut img, 0x3010u64, b".?AULeaf@@\0")?
+
+    // Corrupt ThrowInfo @ 0x2200 -> unwind=0x1120, TypeDescriptor name lacks leading '.'.
+    port_bytes.write_u32_le(mut img, 0x2200u64, 0u32)?
+    port_bytes.write_u32_le(mut img, 0x2204u64, 0x1120u32)?
+    port_bytes.write_u32_le(mut img, 0x220Cu64, 0x2220u32)?
+    port_bytes.write_u32_le(mut img, 0x2220u64, 1u32)?
+    port_bytes.write_u32_le(mut img, 0x2224u64, 0x2230u32)?
+    port_bytes.write_u32_le(mut img, 0x2234u64, 0x3040u32)?
+    port_bytes.write_bytes(mut img, 0x3050u64, b"NOT_RTTI\0")?
+
+    // .pdata (3 RUNTIME_FUNCTION entries = 36 bytes).
+    let ed = opt + 112u64 + pe_image.consts.IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8u64
+    port_bytes.write_u32_le(mut img, ed, 0x4000u32)?
+    port_bytes.write_u32_le(mut img, ed + 4u64, 36u32)?
+    port_bytes.write_u32_le(mut img, 0x4000u64, 0x1000u32)?
+    port_bytes.write_u32_le(mut img, 0x4004u64, 0x1040u32)?
+    port_bytes.write_u32_le(mut img, 0x4008u64, 0x2000u32)?
+    port_bytes.write_u32_le(mut img, 0x400Cu64, 0x1050u32)?
+    port_bytes.write_u32_le(mut img, 0x4010u64, 0x1060u32)?
+    port_bytes.write_u32_le(mut img, 0x4014u64, 0x2010u32)?
+    port_bytes.write_u32_le(mut img, 0x4018u64, 0x1070u32)?
+    port_bytes.write_u32_le(mut img, 0x401Cu64, 0x1080u32)?
+    port_bytes.write_u32_le(mut img, 0x4020u64, 0x2020u32)?
+
+    let res = prewarm_pe_bytes("fh3_test.exe", pe_vec.view_of(), .Mapped, .None, [], PrewarmOptions.default())?
+    assert has_block(res.image, base + 0x1018u64).is_some()
+    assert has_block(res.image, base + 0x1010u64).is_none()
+    assert has_block(res.image, base + 0x1100u64).is_some()
+    assert has_block(res.image, base + 0x1110u64).is_some()
+    assert has_block(res.image, base + 0x1120u64).is_none()
+}
+
+test "prewarm discovers RIP-relative callback LEA in pdata-less PE32+" {
+    let base: u64 = 0x1_4000_0000u64
+    let rx = pe_image.consts.IMAGE_SCN_CNT_CODE
+        | pe_image.consts.IMAGE_SCN_MEM_EXECUTE
+        | pe_image.consts.IMAGE_SCN_MEM_READ
+    let secs: [(str, u32, u32, u32, u32, u32); 1] = [
+        (".text", 0x1000u32, 0x1000u32, 0x1000u32, 0x1000u32, rx),
+    ]
+    let pe_vec = build_custom_pe(base, 0x2000u32, 0x2000u64, secs)?
+    let img = pe_vec.view_of_mut()
+    port_bytes.write_u32_le(mut img, 0x98u64 + 16u64, 0x1000u32)?
+    for i in 0x1000u64..0x2000u64 {
+        img[i] = 0xCCu8
+    }
+    // `entry` loads callback `0x1080` (16-byte aligned, after 0xCC) into `rdx` and returns.
+    fh3_write_lea_rip(mut img, 0x1000u64, 2u8, 0x1080u64)?
+    port_bytes.write_bytes(mut img, 0x1007u64, [0xC3u8])?
+    write_ret_case(mut img, 0x1080u64, 42u8)?
+
+    let res = prewarm_pe_bytes("nopdata.exe", pe_vec.view_of(), .Mapped, .None, [], PrewarmOptions.default())?
+    assert has_block(res.image, base + 0x1000u64).is_some()
+    assert has_block(res.image, base + 0x1080u64).is_some()
+}

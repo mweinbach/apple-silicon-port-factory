@@ -1353,3 +1353,59 @@ test "headless zero-extent swapchain creation falls back to 1280x720 for non-nul
         assert com_release(mut st, mut dev, fac) == 0
     }
 }
+
+priv layer TestFixedRemovalHook(status: Option<u32>): DxgiRemovalHook {
+    fn set_process_device_removal_support_enabled() -> Option<u32> { status }
+}
+
+test "DXGIDeclareAdapterRemovalSupport is one-shot standalone and maps DxgiRemovalHook NTSTATUS" {
+    assert dxgi_map_removal_ntstatus(0u32) == S_OK
+    assert dxgi_map_removal_ntstatus(0xC000_0510u32) == DXGI_ERROR_ALREADY_EXISTS
+    assert dxgi_map_removal_ntstatus(0xC000_0001u32) == DXGI_ERROR_INVALID_CALL
+    assert dxgi_map_removal_ntstatus(0xC000_000Du32) == 0xC000_000Du32
+
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.default_headless())?
+        defer st.destroy_with_device(mut dev)
+        let args = Win64Args.from_host_call(0, 0, 0, 0, 0)
+
+        // Hook returning STATUS_UNSUCCESSFUL (device already created) -> DXGI_ERROR_INVALID_CALL without setting flag.
+        let r_un = provide { TestFixedRemovalHook(.Some(0xC000_0001u32)) } {
+            dispatch_va_with_removal(mut st, mut dev, export_va(3), args)
+        }
+        assert r_un == .Some(DXGI_ERROR_INVALID_CALL.to_u64())
+        assert !st.adapter_removal_declared
+
+        // Hook returning STATUS_ALREADY_INITIALIZED -> DXGI_ERROR_ALREADY_EXISTS.
+        let r_dup = provide { TestFixedRemovalHook(.Some(0xC000_0510u32)) } {
+            dispatch_va_with_removal(mut st, mut dev, export_va(3), args)
+        }
+        assert r_dup == .Some(DXGI_ERROR_ALREADY_EXISTS.to_u64())
+        assert st.adapter_removal_declared
+
+        // Standalone path is one-shot (first S_OK, second DXGI_ERROR_ALREADY_EXISTS).
+        let st2 = DxgiState.new(AdapterInfo.default_headless())?
+        defer st2.destroy_with_device(mut dev)
+        assert dxgi_declare_adapter_removal_support(mut st2) == S_OK
+        assert st2.adapter_removal_declared
+        assert dxgi_declare_adapter_removal_support(mut st2) == DXGI_ERROR_ALREADY_EXISTS
+
+        // Hook returning STATUS_SUCCESS -> S_OK and sets adapter_removal_declared.
+        let st3 = DxgiState.new(AdapterInfo.default_headless())?
+        defer st3.destroy_with_device(mut dev)
+        let r_ok = provide { TestFixedRemovalHook(.Some(0u32)) } {
+            dispatch_va_with_removal(mut st3, mut dev, export_va(3), args)
+        }
+        assert r_ok == .Some(S_OK.to_u64())
+        assert st3.adapter_removal_declared
+
+        // Destroyed state fails with E_FAIL even when a hook is provided.
+        st3.destroy_with_device(mut dev)
+        let r_dead = provide { TestFixedRemovalHook(.Some(0u32)) } {
+            dxgi_declare_adapter_removal_support_with_hook(mut st3)
+        }
+        assert r_dead == E_FAIL
+    }
+}

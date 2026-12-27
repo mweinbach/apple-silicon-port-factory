@@ -432,6 +432,24 @@ pub fn dispatch_va_with_d3d10(
     dispatch_va(mut st, mut dev, va, args)
 }
 
+/// Additive dispatcher forwarding `DXGIDeclareAdapterRemovalSupport` (export 3)
+/// to `DxgiRemovalHook`, delegating all other thunk VAs to `dispatch_va`.
+pub fn dispatch_va_with_removal(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook, DxgiRemovalHook } {
+    if !st.is_dxgi_va(va) {
+        return .None
+    }
+    let method_id = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if method_id == 3u64 {
+        return .Some(dxgi_declare_adapter_removal_support_with_hook(mut st).to_u64())
+    }
+    dispatch_va(mut st, mut dev, va, args)
+}
+
 /// Extended dispatcher forwarding waitable handles, external back-buffer ref checks,
 /// resize-target notifications, vblank pacing, and device retains to `DxgiExtHook`.
 pub fn dispatch_va_ext(

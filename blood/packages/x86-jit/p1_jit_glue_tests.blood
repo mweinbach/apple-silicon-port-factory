@@ -104,15 +104,43 @@ test "p1 apft expanded 39-entry fast thunks aliases ecv and bailouts" {
         let rp = exec_block_pinned_with_buf(pb.enter(), t_proc, cpu_pg, mut cp, 32u64)?
         assert rp.next_rip == sentinel && cp.gpr[x86_cpu.GPR_RAX] == std.u64.MAX
 
-        // `GetCurrentProcessorNumber` -> 0.
-        let t_cpu = p1g_make_tramp(mut arena, 0x1002u64, read_static_fast_thunk_addr(bank0, .GetCurrentProcessorNumber))?
+        // `GetCurrentProcessorNumber`:
+        // - `teb == 0` -> bail cleanly to host (`BlockExitReason.Call`, preserving `RAX`/`RSP`).
+        // - `teb != 0, peb == 0` or `PEB.NumberOfProcessors == 1` -> `0` inline.
+        // - `teb != 0, PEB.NumberOfProcessors > 1` -> bail cleanly to host for affinity lookup.
+        let gva_cpu: u64 = 0x1002u64
+        let t_cpu = p1g_make_tramp(mut arena, gva_cpu, read_static_fast_thunk_addr(bank0, .GetCurrentProcessorNumber))?
+        let peb_va = data_pg + 0x200u64
         port_guest_mem.wr_u64(rsp_top, sentinel)?
         let cc = x86_cpu.Cpu.new()
         cc.write_gpr(.RSP, rsp_top)
         cc.gpr[x86_cpu.GPR_RAX] = 0xFFFF_FFFF_1234_5678u64
         cc.jx.table = rt.ctx_addr()
-        let rc = exec_block_pinned_with_buf(pb.enter(), t_cpu, cpu_pg, mut cc, 32u64)?
-        assert rc.next_rip == sentinel && cc.gpr[x86_cpu.GPR_RAX] == 0u64
+        let rc0 = exec_block_pinned_with_buf(pb.enter(), t_cpu, cpu_pg, mut cc, 32u64)?
+        assert rc0.next_rip == gva_cpu && cc.jx.target == BlockExitReason.Call.to_u64()
+        assert cc.gpr[x86_cpu.GPR_RAX] == 0xFFFF_FFFF_1234_5678u64 && cc.read_gpr(.RSP) == rsp_top
+
+        port_guest_mem.wr_u64(teb_pg + 0x60u64, 0u64)?
+        cc.jx.teb = teb_pg
+        let rc1 = exec_block_pinned_with_buf(pb.enter(), t_cpu, cpu_pg, mut cc, 32u64)?
+        assert rc1.next_rip == sentinel && cc.gpr[x86_cpu.GPR_RAX] == 0u64
+
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        port_guest_mem.wr_u64(teb_pg + 0x60u64, peb_va)?
+        port_guest_mem.wr_u32(peb_va + 0xB8u64, 1u32)?
+        cc.write_gpr(.RSP, rsp_top)
+        cc.gpr[x86_cpu.GPR_RAX] = 0xCAFE_BABEu64
+        let rc2 = exec_block_pinned_with_buf(pb.enter(), t_cpu, cpu_pg, mut cc, 32u64)?
+        assert rc2.next_rip == sentinel && cc.gpr[x86_cpu.GPR_RAX] == 0u64
+
+        port_guest_mem.wr_u64(rsp_top, sentinel)?
+        port_guest_mem.wr_u32(peb_va + 0xB8u64, 4u32)?
+        cc.write_gpr(.RSP, rsp_top)
+        cc.gpr[x86_cpu.GPR_RAX] = 0xDEAD_BEEFu64
+        let rc3 = exec_block_pinned_with_buf(pb.enter(), t_cpu, cpu_pg, mut cc, 32u64)?
+        assert rc3.next_rip == gva_cpu && cc.jx.target == BlockExitReason.Call.to_u64()
+        assert cc.gpr[x86_cpu.GPR_RAX] == 0xDEAD_BEEFu64 && cc.read_gpr(.RSP) == rsp_top
+        port_guest_mem.wr_u64(teb_pg + 0x60u64, 0u64)?
 
         // `EncodePointer` / `DecodePointer`: bail when `table == 0` or `cookie == 0`, XOR when set.
         let gva_enc: u64 = 0x1003u64
