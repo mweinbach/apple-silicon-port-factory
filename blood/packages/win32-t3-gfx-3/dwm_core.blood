@@ -393,9 +393,12 @@ pub fn dwm_get_transport_attributes(
 priv fn clock_sample() -> (u32, u32, u64, u64) needs { Win32T3Gfx3Host } {
     let (rn, rd) = Win32T3Gfx3Host.primary_refresh_rational()
     let (num, den) = if rd != 0u32 && rn >= rd { (rn, rd) } else { (60u32, 1u32) }
-    let raw_period = (QPC_FREQUENCY.cast_unsigned() * den.to_u64()) / num.to_u64()
+    let qf_raw = Win32T3Gfx3Host.qpc_freq()
+    let freq = if qf_raw > 0i64 { qf_raw.cast_unsigned() } else { QPC_FREQUENCY.cast_unsigned() }
+    let raw_period = (freq * den.to_u64()) / num.to_u64()
     let period = max_u64(raw_period, 1u64)
-    let now = interrupt_time_100ns()
+    let qn_raw = Win32T3Gfx3Host.qpc_now()
+    let now = if qn_raw > 0i64 { qn_raw.cast_unsigned() } else { interrupt_time_100ns() }
     (num, den, now - (now % period), period)
 }
 

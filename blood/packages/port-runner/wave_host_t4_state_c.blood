@@ -68,14 +68,51 @@ priv fn t4s_dispatch_c(
         0x0Bu64 => t4s_cursor_icon_frame(ctx, req, mut rep)
         0x0Cu64 => t4s_cursor_duplication(ctx, req, mut rep)
         0x0Du64 => {
+            if (req.flags & 1u16) != 0u16 {
+                let now_ms = t4_mono_ns() / 1_000_000u64
+                let _ = t4s_with_state(ctx) { mut st =>
+                    st.glass_active = req.a0 != 0u64 && req.a1 > 0u64
+                    st.glass_deadline_ms = if st.glass_active {
+                        std.u64.saturating_add(now_ms, req.a1)
+                    } else {
+                        0u64
+                    }
+                    if req.a2 != 0u64 { st.glass_arrow = req.a2 }
+                    if req.a3 != 0u64 { st.glass_appstart = req.a3 }
+                    if req.a4 != 0u64 { st.glass_cd = req.a4 }
+                }
+                return t4_ok(mut rep, 1u64)
+            }
             let raw = req.a0
             let vis = req.a1 != 0u64
             let disp_dpi = (t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_display_info(u).2 }) ?? 96u32
+            let now_ms = t4_mono_ns() / 1_000_000u64
             let eff = t4s_with_state(ctx) { mut st =>
                 if !vis || st.cursor_hidden_no_cap {
                     0u64
                 } else {
-                    st.dpi_cursors.lookup("$raw:$disp_dpi") ?? raw
+                    let base = st.dpi_cursors.lookup("$raw:$disp_dpi") ?? raw
+                    if st.glass_active {
+                        if now_ms < st.glass_deadline_ms {
+                            let is_elig = base == 0x0006_7F00u64
+                                || base == 0x0006_7F8Au64
+                                || base == 0x0006_7F97u64
+                                || (st.glass_arrow != 0u64 && base == st.glass_arrow)
+                                || (st.glass_appstart != 0u64 && base == st.glass_appstart)
+                                || (st.glass_cd != 0u64 && base == st.glass_cd)
+                            if is_elig {
+                                if st.glass_appstart != 0u64 { st.glass_appstart } else { 0x0006_7F8Au64 }
+                            } else {
+                                base
+                            }
+                        } else {
+                            st.glass_active = false
+                            st.glass_deadline_ms = 0u64
+                            base
+                        }
+                    } else {
+                        base
+                    }
                 }
             } ?? 0u64
             t4_ok(mut rep, eff)
@@ -948,14 +985,35 @@ priv fn t4s_cursor_icon_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, 
 }
 
 priv fn t4s_cursor_duplication(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let hit = t4s_with_state<Option<(i32, i32, i32, i32, u32, u32, Vec<u8>)>>(ctx) { mut st =>
-        if !st.cur_cursor_has || !st.cur_cursor_vis || st.cur_cursor == 0u64 {
-            .None
-        } else if st.cursors.get_view(st.cur_cursor) is .Some(ci) {
-            .Some((st.cur_cursor_x, st.cur_cursor_y, ci.hot_x.cast_signed(), ci.hot_y.cast_signed(), ci.width, ci.height, ci.color_bytes.clone()))
-        } else { .None }
-    } ?? .None
-    let .Some((x, y, hx, hy, w, h, bgra)) = hit else { return t4_ok(mut rep, 0u64) }
+    let live = t4s_with_uga<(u64, bool, i32, i32)>(ctx.h) { mut u =>
+        (
+            win32_user_gdi_advapi.t4_get_active_cursor(u),
+            win32_user_gdi_advapi.t4_is_window_cursor_visible(u),
+            u.ext.cursor_x,
+            u.ext.cursor_y,
+        )
+    } ?? (0u64, false, 0i32, 0i32)
+    let res = t4s_with_state<(Option<(i32, i32, i32, i32, u32, u32, Vec<u8>)>, i32, i32, u64, u64)>(ctx) { mut st =>
+        let (cur_h, vis, cx, cy) = if st.cur_cursor_has {
+            (st.cur_cursor, st.cur_cursor_vis, live.2, live.3)
+        } else {
+            live
+        }
+        let vis_ok: u64 = if vis && !st.cursor_hidden_no_cap { 1u64 } else { 0u64 }
+        if vis_ok == 0u64 || cur_h == 0u64 {
+            (.None, cx, cy, vis_ok, cur_h)
+        } else if st.cursors.get_view(cur_h) is .Some(ci) && !ci.color_bytes.is_empty() {
+            let hx = ci.hot_x.cast_signed()
+            let hy = ci.hot_y.cast_signed()
+            (.Some((cx - hx, cy - hy, hx, hy, ci.width, ci.height, ci.color_bytes.clone())), cx, cy, vis_ok, cur_h)
+        } else {
+            (.None, cx, cy, vis_ok, cur_h)
+        }
+    } ?? (.None, 0i32, 0i32, 0u64, 0u64)
+    let (hit, cx, cy, vis_ok, cur_h) = res
+    let .Some((x, y, hx, hy, w, h, bgra)) = hit else {
+        return t4s_ok4(mut rep, 0u64, t4s_pack_i(cx, cy), vis_ok, cur_h)
+    }
     rep.r1 = t4s_pack_i(x, y)
     rep.r2 = t4s_pack_i(hx, hy)
     rep.r3 = t4s_pack_u(w, h)
@@ -986,17 +1044,89 @@ priv fn t4s_gdi_draw_icon_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq
     let .Some(buf) = t4_read_in(req, T4S_MAX_IN_BYTES) else { return t4_ok(mut rep, 0u64) }
     let off: u64 = 0u64
     let bgra = wave_rd_lp(buf.view_of(), mut off) ?? []
+    let mask = wave_rd_lp(buf.view_of(), mut off) ?? []
+    let brush = req.a3
+    let flags = t4s_lo32_u(req.a4)
     let fw = t4s_lo32_u(req.a5)
     let fh = t4s_hi32_u(req.a5)
+    let depth = t4s_lo32_u(req.a6)
     let dx = t4s_lo32_i(req.a1)
     let dy = t4s_hi32_i(req.a1)
     let dw = if t4s_lo32_i(req.a2) > 0i32 { t4s_lo32_i(req.a2) } else { fw.cast_signed() }
     let dh = if t4s_hi32_i(req.a2) > 0i32 { t4s_hi32_i(req.a2) } else { fh.cast_signed() }
+    let want_mask = (flags & 1u32) != 0u32
+    let want_image = (flags & 2u32) != 0u32
     let ok = t4s_with_uga(ctx.h) { mut u =>
-        if bgra.is_empty() {
-            win32_user_gdi_advapi.t4_is_live_dc(u.gdi32, req.a0)
+        if !u.gdi32.is_live_dc(req.a0) {
+            false
+        } else if dw <= 0i32 || dh <= 0i32 || fw == 0u32 || fh == 0u32 {
+            true
         } else {
-            win32_user_gdi_advapi.t4_blend_bgra_to_dc(mut u, req.a0, dx, dy, dw, dh, bgra.view_of(), fw, fh)
+            if brush != 0u64 {
+                let _ = win32_user_gdi_advapi.fill_rect_gdi(
+                    mut u.gdi32, req.a0,
+                    win32_user_gdi_advapi.Rect { left: dx, top: dy, right: dx + dw, bottom: dy + dh },
+                    brush,
+                )
+            }
+            let fwu = fw.to_u64()
+            let fhu = fh.to_u64()
+            let dwu = dw.cast_unsigned().to_u64()
+            let dhu = dh.cast_unsigned().to_u64()
+            let mstride = ((fwu + 15u64) / 16u64) * 2u64
+            let has_mask = mask.len() >= mstride * fhu
+            let has_color = bgra.len() >= fwu * fhu * 4u64
+            if dwu > 4096u64 || dhu > 4096u64 || (!has_color && !has_mask) {
+                true
+            } else {
+                let has_alpha = false
+                if depth == 32u32 && has_color {
+                    let pcnt = fwu * fhu
+                    for pi in 0u64..pcnt {
+                        if bgra[pi * 4u64 + 3u64] != 0u8 {
+                            has_alpha = true
+                            break
+                        }
+                    }
+                }
+                let scaled = Vec.zeroed_u8(dwu * dhu * 4u64)
+                for y in 0u64..dhu {
+                    let sy = (y * fhu) / dhu
+                    for x in 0u64..dwu {
+                        let sx = (x * fwu) / dwu
+                        let doff = (y * dwu + x) * 4u64
+                        let mbit: u8 = if has_mask {
+                            let shift = (7u64 - (sx & 7u64)).to_u8()
+                            (mask[sy * mstride + (sx >> 3u64)] >> shift) & 1u8
+                        } else {
+                            0u8
+                        }
+                        if want_mask && !want_image {
+                            let v: u8 = if mbit != 0u8 { 0xFFu8 } else { 0x00u8 }
+                            scaled[doff] = v
+                            scaled[doff + 1u64] = v
+                            scaled[doff + 2u64] = v
+                            scaled[doff + 3u64] = 0xFFu8
+                        } else if has_color {
+                            let soff = (sy * fwu + sx) * 4u64
+                            let sa = bgra[soff + 3u64]
+                            if want_mask && has_mask && mbit != 0u8 && (sa == 0u8 || !has_alpha) {
+                                scaled[doff + 3u64] = 0u8
+                            } else {
+                                scaled[doff] = bgra[soff]
+                                scaled[doff + 1u64] = bgra[soff + 1u64]
+                                scaled[doff + 2u64] = bgra[soff + 2u64]
+                                scaled[doff + 3u64] = if has_alpha { sa } else { 0xFFu8 }
+                            }
+                        } else if want_mask && has_mask && mbit == 0u8 {
+                            scaled[doff + 3u64] = 0xFFu8
+                        }
+                    }
+                }
+                win32_user_gdi_advapi.t4_blend_bgra_to_dc(
+                    mut u, req.a0, dx, dy, dw, dh, scaled.view_of(), dwu.to_u32(), dhu.to_u32(),
+                )
+            }
         }
     } ?? false
     t4_ok(mut rep, if ok { 1u64 } else { 0u64 })

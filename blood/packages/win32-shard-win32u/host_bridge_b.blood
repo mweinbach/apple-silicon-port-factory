@@ -90,7 +90,10 @@ priv fn wb_call_ext(
     }
 }
 
-priv fn wb_conv_core_snap(s: WbWinSnap) -> win32_win32u_core.WindowInfoSnap {
+priv fn wb_conv_core_snap(s: WbWinSnap) -> win32_win32u_core.WindowInfoSnap needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
     win32_win32u_core.WindowInfoSnap {
         hwnd: s.hwnd
         identity: s.hwnd
@@ -102,6 +105,7 @@ priv fn wb_conv_core_snap(s: WbWinSnap) -> win32_win32u_core.WindowInfoSnap {
         message_only: s.message_only
         text_len: s.text_len
         is_top_level: s.top_level
+        on_default_desktop: wb_on_default_desktop(s.hwnd)
     }
 }
 
@@ -284,7 +288,10 @@ priv layer WaveWin32uCoreHost(
         let .Some(s) = wb_window_snap(hwnd) else { return .None }
         .Some(wb_conv_core_snap(s))
     } // live
-    fn dwm_composition_attr(hwnd: u64, attr: u32) -> u32 { wb_dwm_attr_u32(hwnd, attr).ok() ?? 0u32 } // live
+    fn dwm_composition_attr(hwnd: u64, attr: u32) -> u32 {
+        let q = if attr == 13u32 { 14u32 } else { attr }
+        wb_dwm_attr_u32(hwnd, q).ok() ?? 0u32
+    } // live
     fn dwm_get_accent(hwnd: u64) -> (u32, u32, u32, u32) { wb_w2f_dwm_get_accent(hwnd) } // live
     fn dwm_set_tab_target(hwnd: u64, target: u32) -> Result<(), u32> { wb3c_dwm_set_tab_target(hwnd, target) } // live
 
@@ -526,9 +533,9 @@ priv layer WaveWin32uBHost(
     fn km_close_local(lid: u64) { wb3c_km_close_local(lid) } // live
     fn km_acquire(lid: u64, k: u64, t: u32) -> i32 { wb3c_km_acquire(lid, k, t) } // live
     fn km_release_key(lid: u64, k: u64) -> i32 { wb3c_km_release_key(lid, k) } // live
-    fn flip_mark_pending(th: u64, l: u64) -> Result<u64, i32> { wb3c_flip_mark_pending(th, l) } // live
+    fn flip_mark_pending(th: u64, l: u64) -> Result<u64, i32> { wb5f_sib_e_flip_mark_pending(sh, th, l) } // live
     fn flip_is_retired(flip_id: u64) -> bool { sib_e_flip_retired(sh, flip_id) } // live
-    fn flip_complete(flip_id: u64) { wb3c_flip_complete(flip_id) } // live
+    fn flip_complete(flip_id: u64) { wb5f_sib_e_flip_complete(sh, flip_id) } // live
 
     fn dxgi_adapter_luid() -> u64 { wb_kmt_adapter_luid() } // live
     fn adapter_has_open_luid(luid: u64) -> bool { sib_core_has_luid(sh, luid) } // live

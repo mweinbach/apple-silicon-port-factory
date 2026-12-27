@@ -229,6 +229,7 @@ priv fn sib_d_set_grouping(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, ena
 
 priv fn sib_iam_window_destroyed(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, hwnd: u64) needs {
     port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
 } {
     if hwnd == 0u64 { return }
     sh.with { tbl =>
@@ -261,6 +262,7 @@ priv fn sib_iam_window_destroyed(sh: std.sync.Shared<port_wave_abi.ShardPkgTable
             .Invalid | .Reentrant | .Contended => {}
         }
     }
+    wb5f_sib_window_destroyed_ef(sh, hwnd)
 }
 
 priv fn sib_e_ink_pen_hidden(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> bool needs {
@@ -288,13 +290,17 @@ priv fn sib_d_shared_resolve_inner(
     req_access: u32,
     add_ref: bool,
 ) -> win32_win32u_f.SharedResResolve needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let live = wb_handle_kind(handle).is_some()
     let ext = wb_kmt_resolve_ext_shared(handle)
     sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
                 if value.is_empty() { value.push(win32_win32u_d.Win32uDState.new()) }
                 let out: win32_win32u_f.SharedResResolve = if value[0u64].shared_handles.lookup(handle) is .Some(gr) {
-                    if (gr.access & req_access) != req_access {
+                    if !live {
+                        let _ = value[0u64].shared_handles.remove(handle)
+                        .ErrStatus(WB_ST_INVALID_HANDLE)
+                    } else if (gr.access & req_access) != req_access {
                         .ErrStatus(WB_ST_ACCESS_DENIED)
                     } else if value[0u64].shared_objs.remove(gr.obj_id) is .Some(obj) {
                         let o = obj
@@ -308,6 +314,20 @@ priv fn sib_d_shared_resolve_inner(
                     }
                 } else {
                     match ext {
+                        .Shared(oid, acc) => {
+                            if (acc & req_access) != req_access {
+                                .ErrStatus(WB_ST_ACCESS_DENIED)
+                            } else if value[0u64].shared_objs.remove(oid) is .Some(obj) {
+                                let o = obj
+                                if add_ref { o.extra_refs += 1u32 }
+                                let rt = o.resource_type
+                                let ht = o.trigger_id != 0u64
+                                value[0u64].shared_objs.insert(oid, o)
+                                .Ok { obj_id: oid, resource_type: rt, source_access: acc, has_trigger: ht }
+                            } else {
+                                .ErrStatus(WB_ST_INVALID_HANDLE)
+                            }
+                        }
                         .Trigger(tid) => {
                             let existing = value[0u64].trigger_bridges.lookup(tid) ?? 0u64
                             if existing != 0u64 && value[0u64].shared_objs.remove(existing) is .Some(obj) {

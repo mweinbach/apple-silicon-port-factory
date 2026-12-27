@@ -404,6 +404,13 @@ priv fn fn_nt_dcomp_commit_sync_object(
         if Win32uFHost.is_any_kernel_handle(sync_handle) { return ST_OBJECT_TYPE_MISMATCH }
         return ST_INVALID_HANDLE
     }
+    if entry.host_backed && !Win32uFHost.is_any_kernel_handle(sync_handle) {
+        if entry.kind == .DCompSync {
+            let _ = state.local_handles.remove(sync_handle)
+            close_sync_obj_ref(mut state, entry.obj_id)
+        }
+        return ST_INVALID_HANDLE
+    }
     if entry.kind != .DCompSync { return ST_OBJECT_TYPE_MISMATCH }
     let .Some(obj) = state.syncs.lookup(entry.obj_id) else { return ST_INVALID_HANDLE }
     if !obj.committed {
@@ -587,7 +594,10 @@ pub fn software_cursor_enabled(state: Win32uFState) -> bool {
 priv fn fn_nt_user_enable_software_cursor_for_screen_capture(
     mut state: Win32uFState,
     enable: i32,
-) -> i32 needs { Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let saved_le = get_last_error()
+    prune_dead_conn_handles(mut state)
+    set_last_error(saved_le)
     if !conn_is_connected(state) { return WIN_FALSE }
     if state.cursor_request != enable {
         let was_en = state.software_cursor_count != 0u32
@@ -671,6 +681,15 @@ priv fn fn_nt_token_manager_open_section_and_events(
     }
     if !valid_io(sec_va, 8u64, true) || !valid_io(size_va, 8u64, true)
         || !valid_io(ready_va, 8u64, true) || !valid_io(start_va, 8u64, true)
+    {
+        return ST_ACCESS_VIOLATION
+    }
+    if ranges_overlap(sec_va, 8u64, size_va, 8u64)
+        || ranges_overlap(sec_va, 8u64, ready_va, 8u64)
+        || ranges_overlap(sec_va, 8u64, start_va, 8u64)
+        || ranges_overlap(size_va, 8u64, ready_va, 8u64)
+        || ranges_overlap(size_va, 8u64, start_va, 8u64)
+        || ranges_overlap(ready_va, 8u64, start_va, 8u64)
     {
         return ST_ACCESS_VIOLATION
     }

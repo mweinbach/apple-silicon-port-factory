@@ -175,6 +175,7 @@ priv fn dcomp_record_commit_frame(
             st.dcomp_frames.frames_head = 0u64
         }
     }
+    Gfx1Host.win32u_record_commit_frame(id, start_time, frame_period, luid, target_hwnds)
     Gfx1Host.win32u_confirm_channel_batches(id)
     id
 }
@@ -580,6 +581,10 @@ priv fn dcomp_dev2_open_shared_resource(
     if iid != IID_IDCOMPOSITION_ANIMATION_TRIGGER { return win32_abi_core.E_INVALIDARG }
     if Gfx1Host.handle_resolve_dcomp(handle, DCOMP_HANDLE_KIND_ANIM_TRIGGER) is .Some(sid) {
         if st.dcomp_trigger_states.contains(sid) {
+            return trig_publish(mut st, dev_id, sid, false, out_va)
+        }
+        if Gfx1Host.win32u_shared_trigger_id(handle) is .Some(csid) && csid == sid {
+            st.dcomp_trigger_states.insert(sid, SharedTriggerState { refs: 1u32, has_time: false, time_val: 0i64, trigger_time: .None })
             return trig_publish(mut st, dev_id, sid, false, out_va)
         }
     }

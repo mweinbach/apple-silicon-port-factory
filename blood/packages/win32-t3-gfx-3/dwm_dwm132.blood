@@ -44,7 +44,17 @@ priv fn tab_switch_clock_guid() -> Guid16 {
 }
 
 priv fn now_qpc() -> i64 needs { Win32T3Gfx3Host } {
-    interrupt_time_100ns().cast_signed()
+    let q = Win32T3Gfx3Host.qpc_now()
+    if q > 0i64 { q } else { interrupt_time_100ns().cast_signed() }
+}
+
+priv fn ms_to_qpc_ticks(ms: i64) -> i64 needs { Win32T3Gfx3Host } {
+    let f = Win32T3Gfx3Host.qpc_freq()
+    let hz = if f > 0i64 { f } else { QPC_FREQUENCY }
+    match checked_mul_i64(ms, hz) {
+        .Some(p) => p / 1000i64
+        .None => sat_add_i64(ms / 1000i64, hz)
+    }
 }
 
 priv fn is_top_level_window(w: WindowInfo) -> bool {
@@ -321,7 +331,7 @@ priv fn coordinator_tick(mut st: Win32T3Gfx3State) needs { Win32T3Gfx3Host } {
     let drop_it = false
     if clk.has_tab && (clk.state is .Cancelled | .Finished) {
         retire_pending_clock(mut st, tg)
-        if sat_sub_i64(now, clk.updated_qpc) >= QPC_FREQUENCY {
+        if sat_sub_i64(now, clk.updated_qpc) >= ms_to_qpc_ticks(1000i64) {
             drop_it = true
         }
     }
@@ -358,7 +368,7 @@ priv fn tab_schedule(mut st: Win32T3Gfx3State, mut clk: AnimClock) -> Vec<TabTar
         if clk.trigger_id is .Some(tid) {
             Win32T3Gfx3Host.dcomp_clock_trigger_set_time(tid, true, clk.start_time)
         }
-        clk.tab.deadline = sat_add_i64(clk.start_time, clk.max_commit_timeout_ms.to_i64() * TICKS_PER_MS)
+        clk.tab.deadline = sat_add_i64(clk.start_time, ms_to_qpc_ticks(clk.max_commit_timeout_ms.to_i64()))
         tab_advance(mut st, mut clk, now)
     }
     move live
@@ -431,7 +441,7 @@ priv fn prune_clocks_if_full(mut st: Win32T3Gfx3State, now: i64) needs { Win32T3
         }
     }
     if st.anim_clocks.len() >= MAX_ANIM_CLOCKS {
-        let stale_ticks = sat_mul_i64(QPC_FREQUENCY, 60i64)
+        let stale_ticks = ms_to_qpc_ticks(60_000i64)
         let keys2 = st.anim_clocks.keys()
         for g in move keys2 {
             let drop_it = match st.anim_clocks.get_view(g) {
@@ -780,7 +790,7 @@ priv fn begin_transition_inner(
         if !clk.has_tab {
             clk.has_tab = true
             clk.tab = TabSchedule {
-                deadline: sat_add_i64(now, clk.create_timeout_ms.to_i64() * TICKS_PER_MS)
+                deadline: sat_add_i64(now, ms_to_qpc_ticks(clk.create_timeout_ms.to_i64()))
                 components: Map.new()
             }
         }

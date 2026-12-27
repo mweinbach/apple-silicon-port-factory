@@ -945,10 +945,19 @@ priv fn wb_kmt_alloc_shared_res_handle(obj_id: u64, access: u32) -> u64 needs {
 } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
+    if obj_id != 0u64 && wb_shared_lookup_le(WB5F_SHK_SHARED_OBJ_OID, obj_id) is .Some(p) && p.0 != 0u64 {
+        let dup = wb_event_dup_by_oid(p.0, 0x001F_0003u32)
+        if dup != 0u64 {
+            return dup
+        }
+    }
     let .Some((h, oid)) = wb_event_create_pair(true, false) else { return 0u64 }
     if !wb_shared_reg_le(WB_SHK_SHARED_RES_HANDLE, oid, obj_id, access.to_u64()) {
         let _ = wb_close_handle(h)
         return 0u64
+    }
+    if obj_id != 0u64 {
+        let _ = wb_shared_reg_le(WB5F_SHK_SHARED_OBJ_OID, obj_id, oid, 0u64)
     }
     h
 }
@@ -960,6 +969,9 @@ priv fn wb_kmt_resolve_ext_shared(h: u64) -> win32_win32u_d.HostHandleResolve ne
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
     if wb_event_oid(h) is .Some(oid) {
+        if wb_shared_lookup_le(WB_SHK_SHARED_RES_HANDLE, oid) is .Some(p) && p.0 != 0u64 {
+            return .Shared(p.0, wb_u32(p.1))
+        }
         if wb_shared_lookup_le(WB_SHK_SHARED_TRIGGER_ID, oid) is .Some(p) && p.0 != 0u64 {
             return .Trigger(p.0)
         }

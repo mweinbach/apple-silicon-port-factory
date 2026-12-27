@@ -22,12 +22,18 @@ priv const DDSD2_OFF_PITCH: u64 = 16u64
 priv const DDSD2_OFF_SURFACE: u64 = 40u64
 priv const DDSD2_OFF_DDPF: u64 = 80u64
 priv const DDSD2_OFF_DDPF_BPP: u64 = 92u64
+priv const DDSD2_OFF_CAPS: u64 = 112u64
 
+priv const DDSD_CAPS: u32 = 0x0000_0001u32
 priv const DDSD_HEIGHT: u32 = 0x0000_0002u32
 priv const DDSD_WIDTH: u32 = 0x0000_0004u32
 priv const DDSD_PITCH: u32 = 0x0000_0008u32
 priv const DDSD_LPSURFACE: u32 = 0x0000_0800u32
 priv const DDSD_PIXELFORMAT: u32 = 0x0000_1000u32
+priv const DDSD_LINEARSIZE: u32 = 0x0008_0000u32
+priv const DDSCAPS_SYSTEMMEMORY: u32 = 0x0000_0800u32
+priv const DDSCAPS_VIDEOMEMORY: u32 = 0x0000_4000u32
+priv const DD_MAX_SURFACE_ALLOC: u64 = 64u64 * 1024u64 * 1024u64
 
 priv const DDPF_RGB: u32 = 0x0000_0040u32
 priv const DDERR_SURFACEBUSY: i32 = -2005532237i32
@@ -72,7 +78,10 @@ priv struct DdSurfaceData {
     bpp: u32
     pitch: u32
     pix_va: u64
+    pix_len: u64
     locked: bool
+    uniqueness: u32
+    attached: Vec<u64>
     desc: Vec<u8>
 }
 
@@ -250,7 +259,10 @@ priv fn dd_create_surface_obj(
     let _ = (try port_bytes.write_u32_le(mut desc.view_of_mut(), DDSD2_OFF_PITCH, pitch)).is_ok()
     let _ = (try port_bytes.write_u64_le(mut desc.view_of_mut(), DDSD2_OFF_SURFACE, 0u64)).is_ok()
     let .Some(pix_va) = heap_alloc_zeroed(mut st, total) else { return DDERR_OUTOFMEMORY }
-    let sdata = DdSurfaceData { width: w, height: h, bpp, pitch, pix_va, locked: false, desc: move desc }
+    let sdata = DdSurfaceData {
+        width: w, height: h, bpp, pitch, pix_va, pix_len: total,
+        locked: false, uniqueness: 1u32, attached: Vec.new(), desc: move desc,
+    }
     let .Some(sva) = dd_alloc_obj(mut st, .Surface, .Some(move sdata)) else {
         heap_free_ptr(mut st, pix_va)
         return DDERR_OUTOFMEMORY
@@ -303,11 +315,14 @@ priv fn dd_iunknown(
     let next_rc = if obj.ref_count > 0u32 { obj.ref_count - 1u32 } else { 0u32 }
     if next_rc == 0u32 {
         let gva = obj.guest_va
-        let pva: u64 = match obj.surface {
-            .Some(s) => s.pix_va
-            .None => 0u64
+        let pva: u64 = 0u64
+        let to_rel: Vec<u64> = Vec.new()
+        if obj.surface is .Some(s) {
+            pva = s.pix_va
+            to_rel = s.attached.clone()
         }
         dd_retire_obj(mut st, idx, gva, pva)
+        dd_release_surface_list(mut st, move to_rel)
         return ret_u64(0u64)
     }
     obj.ref_count = next_rc
@@ -345,6 +360,8 @@ priv fn dispatch_ddraw_com(
     if rel < DDRAW_COM_SLOT_CLIP {
         let slot = rel - DDRAW_COM_SLOT_SURF
         if slot < 3u64 { return dd_iunknown(mut st, .Surface, slot, args) }
+        if slot == 3u64 { return ret_hr(dd_surf_add_attached(mut st, args.rcx, args.rdx)) }
+        if slot == 8u64 { return ret_hr(dd_surf_delete_attached(mut st, args.rcx, args.r8)) }
         if slot == 22u64 {
             let desc_va = args.rdx
             if desc_va == 0 || (guest_rd_u32(desc_va) ?? 0u32) != DDSD2_SIZE { return ret_hr(DDERR_INVALIDPARAMS) }
@@ -397,10 +414,37 @@ priv fn dispatch_ddraw_com(
                 dd_put_obj(mut st, idx, move obj)
                 return ret_hr(DDERR_INVALIDPARAMS)
             }
-            let hr = if s.locked { s.locked = false; DD_OK } else { DDERR_NOTLOCKED }
+            let hr = if s.locked {
+                s.locked = false
+                s.uniqueness = dd_next_uniqueness(s.uniqueness)
+                DD_OK
+            } else {
+                DDERR_NOTLOCKED
+            }
             obj.surface = .Some(move s)
             dd_put_obj(mut st, idx, move obj)
             return ret_hr(hr)
+        }
+        if slot == 43u64 {
+            let out_va = args.rdx
+            if out_va == 0u64 { return ret_hr(DDERR_INVALIDPARAMS) }
+            let .Some((idx, obj)) = dd_take_obj(mut st, args.rcx, .Surface) else { return ret_hr(DDERR_INVALIDPARAMS) }
+            let u = match obj.surface {
+                .Some(s) => s.uniqueness
+                .None => 0u32
+            }
+            dd_put_obj(mut st, idx, move obj)
+            let ok = guest_wr_u32(out_va, u)
+            return ret_hr(if ok { DD_OK } else { DDERR_INVALIDPARAMS })
+        }
+        if slot == 44u64 {
+            let .Some((idx, obj)) = dd_take_obj(mut st, args.rcx, .Surface) else { return ret_hr(DDERR_INVALIDPARAMS) }
+            if std.mem.replace(mut obj.surface, .None) is .Some(s) {
+                s.uniqueness = dd_next_uniqueness(s.uniqueness)
+                obj.surface = .Some(move s)
+            }
+            dd_put_obj(mut st, idx, move obj)
+            return ret_hr(DD_OK)
         }
         return ret_hr(DDERR_UNSUPPORTED)
     }
@@ -468,4 +512,188 @@ priv fn ddraw_create_clipper_state(
     let .Some(va) = dd_alloc_obj(mut st, .Clipper, .None) else { return DDERR_OUTOFMEMORY }
     let _ = guest_wr_u64(out_clipper_va, va)
     DD_OK
+}
+
+priv fn dd_next_uniqueness(cur: u32) -> u32 {
+    let n = std.u32.wrapping_add(cur, 1u32)
+    if n == 0u32 { 1u32 } else { n }
+}
+
+priv fn dd_release_surface_list(
+    mut st: GdiplusState,
+    move initial: Vec<u64>,
+) needs { port_guest_mem.GuestMemSys } {
+    let queue = move initial
+    while queue.try_pop() is .Some(cva) {
+        let .Some((cidx, cobj)) = dd_take_obj(mut st, cva, .Surface) else { continue }
+        let nrc = if cobj.ref_count > 0u32 { cobj.ref_count - 1u32 } else { 0u32 }
+        if nrc == 0u32 {
+            let pva: u64 = 0u64
+            if cobj.surface is .Some(cs) {
+                pva = cs.pix_va
+                for i in 0u64..cs.attached.len() { queue.push(cs.attached[i]) }
+            }
+            dd_retire_obj(mut st, cidx, cobj.guest_va, pva)
+        } else {
+            cobj.ref_count = nrc
+            dd_put_obj(mut st, cidx, move cobj)
+        }
+    }
+}
+
+priv fn dd_surf_add_attached(mut st: GdiplusState, this_va: u64, child_va: u64) -> i32 {
+    if child_va == 0u64 || child_va == this_va { return DDERR_INVALIDPARAMS }
+    let .Some((tidx, tobj)) = dd_take_obj(mut st, this_va, .Surface) else { return DDERR_INVALIDPARAMS }
+    let .Some((cidx, cobj)) = dd_take_obj(mut st, child_va, .Surface) else {
+        dd_put_obj(mut st, tidx, move tobj)
+        return DDERR_INVALIDPARAMS
+    }
+    let .Some(ts) = std.mem.replace(mut tobj.surface, .None) else {
+        dd_put_obj(mut st, cidx, move cobj)
+        dd_put_obj(mut st, tidx, move tobj)
+        return DDERR_INVALIDPARAMS
+    }
+    let dup = for i in 0u64..ts.attached.len() {
+        if ts.attached[i] == child_va { break true }
+    } else { false }
+    if !dup {
+        ts.attached.push(child_va)
+        cobj.ref_count = std.u32.saturating_add(cobj.ref_count, 1u32)
+    }
+    tobj.surface = .Some(move ts)
+    dd_put_obj(mut st, cidx, move cobj)
+    dd_put_obj(mut st, tidx, move tobj)
+    DD_OK
+}
+
+priv fn dd_surf_delete_attached(
+    mut st: GdiplusState,
+    this_va: u64,
+    child_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let .Some((tidx, tobj)) = dd_take_obj(mut st, this_va, .Surface) else { return DDERR_INVALIDPARAMS }
+    let .Some(ts) = std.mem.replace(mut tobj.surface, .None) else {
+        dd_put_obj(mut st, tidx, move tobj)
+        return DDERR_INVALIDPARAMS
+    }
+    let kept: Vec<u64> = Vec.new()
+    let drop_list: Vec<u64> = Vec.new()
+    for i in 0u64..ts.attached.len() {
+        let a = ts.attached[i]
+        if child_va == 0u64 || a == child_va { drop_list.push(a) } else { kept.push(a) }
+    }
+    let removed = !drop_list.is_empty()
+    ts.attached = move kept
+    tobj.surface = .Some(move ts)
+    dd_put_obj(mut st, tidx, move tobj)
+    dd_release_surface_list(mut st, move drop_list)
+    if child_va == 0u64 || removed { DD_OK } else { DDERR_INVALIDPARAMS }
+}
+
+priv fn dd_bridge_get_attached(
+    mut st: GdiplusState,
+    surf_va: u64,
+    out_buf_va: u64,
+    cap: u64,
+    out_cnt_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_cnt_va == 0u64 || !guest_wr_u64(out_cnt_va, 0u64) { return 0u64 }
+    let .Some((idx, obj)) = dd_take_obj(mut st, surf_va, .Surface) else { return 0u64 }
+    let list: Vec<u64> = match obj.surface {
+        .Some(s) => s.attached.clone()
+        .None => Vec.new()
+    }
+    dd_put_obj(mut st, idx, move obj)
+    let _ = guest_wr_u64(out_cnt_va, list.len())
+    let n = if list.len() < cap { list.len() } else { cap }
+    for i in 0u64..n {
+        if !guest_wr_u64(out_buf_va + i * 8u64, list[i]) { return 0u64 }
+    }
+    1u64
+}
+
+priv fn dd_bridge_get_pixels(
+    mut st: GdiplusState,
+    surf_va: u64,
+    out_va_va: u64,
+    out_len_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some((idx, obj)) = dd_take_obj(mut st, surf_va, .Surface) else { return 0u64 }
+    let pair = match obj.surface {
+        .Some(s) => (s.pix_va, s.pix_len)
+        .None => (0u64, 0u64)
+    }
+    dd_put_obj(mut st, idx, move obj)
+    if pair.0 == 0u64 { return 0u64 }
+    let _ = guest_wr_u64(out_va_va, pair.0)
+    let _ = guest_wr_u64(out_len_va, pair.1)
+    1u64
+}
+
+priv fn dd_bridge_bump_uniqueness(mut st: GdiplusState, surf_va: u64) -> u64 {
+    let .Some((idx, obj)) = dd_take_obj(mut st, surf_va, .Surface) else { return 0u64 }
+    if std.mem.replace(mut obj.surface, .None) is .Some(s) {
+        s.uniqueness = dd_next_uniqueness(s.uniqueness)
+        obj.surface = .Some(move s)
+    }
+    dd_put_obj(mut st, idx, move obj)
+    1u64
+}
+
+priv fn dd_bridge_realloc(
+    mut st: GdiplusState,
+    surf_va: u64,
+    total_bytes: u64,
+    alloc_type: u32,
+    pitch_or_size: i32,
+    height: u32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if alloc_type < 2u32 || alloc_type > 4u32 || total_bytes == 0u64 { return 2u64 }
+    if total_bytes > DD_MAX_SURFACE_ALLOC { return 1u64 }
+    let .Some((idx, obj)) = dd_take_obj(mut st, surf_va, .Surface) else { return 2u64 }
+    let .Some(s) = std.mem.replace(mut obj.surface, .None) else {
+        dd_put_obj(mut st, idx, move obj)
+        return 2u64
+    }
+    dd_put_obj(mut st, idx, move obj)
+    let .Some(new_va) = heap_alloc_zeroed(mut st, total_bytes) else {
+        if dd_take_obj(mut st, surf_va, .Surface) is .Some((i2, o2)) {
+            o2.surface = .Some(move s)
+            dd_put_obj(mut st, i2, move o2)
+        }
+        return 1u64
+    }
+    let old_va = s.pix_va
+    s.pix_va = new_va
+    s.pix_len = total_bytes
+    let p_u = if pitch_or_size > 0i32 { pitch_or_size.cast_unsigned() } else { 0u32 }
+    s.pitch = p_u
+    if alloc_type == 2u32 && height > 0u32 { s.height = height }
+    let flags = (try port_bytes.read_u32_le(s.desc.view_of(), DDSD2_OFF_FLAGS)).ok() ?? 0u32
+    let caps = (try port_bytes.read_u32_le(s.desc.view_of(), DDSD2_OFF_CAPS)).ok() ?? 0u32
+    let nf = flags | DDSD_CAPS
+    let nc = caps
+    if alloc_type == 2u32 {
+        nf = (nf | DDSD_PITCH | DDSD_HEIGHT) & (DDSD_LINEARSIZE ^ 0xFFFF_FFFFu32)
+        nc = (nc | DDSCAPS_VIDEOMEMORY) & (DDSCAPS_SYSTEMMEMORY ^ 0xFFFF_FFFFu32)
+    } else if alloc_type == 3u32 {
+        nf = (nf | DDSD_LINEARSIZE) & (DDSD_PITCH ^ 0xFFFF_FFFFu32)
+        nc = (nc | DDSCAPS_VIDEOMEMORY) & (DDSCAPS_SYSTEMMEMORY ^ 0xFFFF_FFFFu32)
+    } else {
+        nf = (nf | DDSD_LINEARSIZE) & (DDSD_PITCH ^ 0xFFFF_FFFFu32)
+        nc = (nc | DDSCAPS_SYSTEMMEMORY) & (DDSCAPS_VIDEOMEMORY ^ 0xFFFF_FFFFu32)
+    }
+    let _ = (try port_bytes.write_u32_le(mut s.desc.view_of_mut(), DDSD2_OFF_FLAGS, nf)).is_ok()
+    if alloc_type == 2u32 && height > 0u32 {
+        let _ = (try port_bytes.write_u32_le(mut s.desc.view_of_mut(), DDSD2_OFF_HEIGHT, height)).is_ok()
+    }
+    let _ = (try port_bytes.write_u32_le(mut s.desc.view_of_mut(), DDSD2_OFF_PITCH, p_u)).is_ok()
+    let _ = (try port_bytes.write_u32_le(mut s.desc.view_of_mut(), DDSD2_OFF_CAPS, nc)).is_ok()
+    s.uniqueness = dd_next_uniqueness(s.uniqueness)
+    if dd_take_obj(mut st, surf_va, .Surface) is .Some((i2, o2)) {
+        o2.surface = .Some(move s)
+        dd_put_obj(mut st, i2, move o2)
+    }
+    if old_va != 0u64 { heap_free_ptr(mut st, old_va) }
+    0u64
 }

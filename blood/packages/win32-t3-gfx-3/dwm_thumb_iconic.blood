@@ -499,9 +499,10 @@ priv fn release_thumb_link(kind: ThumbLinkKind) needs { Win32T3Gfx3Host } {
     }
 }
 
-/// Prune dead thumbnail entries and release any retired direct visual leases.
-pub fn prune_dead_thumbnails(mut st: Win32T3Gfx3State) needs { Win32T3Gfx3Host } {
-    if st.destroyed { return }
+/// Prune dead thumbnail entries, release any retired direct visual leases, and return their IDs.
+pub fn prune_dead_thumbnails_retired(mut st: Win32T3Gfx3State) -> Vec<u64> needs { Win32T3Gfx3Host } {
+    let retired: Vec<u64> = Vec.new()
+    if st.destroyed { return move retired }
     let keys = st.thumbnails.keys()
     for k in move keys {
         let dead = match st.thumbnails.get_view(k) {
@@ -510,10 +511,19 @@ pub fn prune_dead_thumbnails(mut st: Win32T3Gfx3State) needs { Win32T3Gfx3Host }
         }
         if dead {
             if st.thumbnails.remove(k) is .Some(rec) {
+                if rec.link_kind is .Direct(lid) && lid != 0u64 {
+                    retired.push(lid)
+                }
                 release_thumb_link(rec.link_kind)
             }
         }
     }
+    move retired
+}
+
+/// Prune dead thumbnail entries and release any retired direct visual leases.
+pub fn prune_dead_thumbnails(mut st: Win32T3Gfx3State) needs { Win32T3Gfx3Host } {
+    let _ = prune_dead_thumbnails_retired(mut st)
 }
 
 priv fn thumb_forget_window(mut st: Win32T3Gfx3State, hwnd: u64) needs { Win32T3Gfx3Host } {
@@ -582,6 +592,21 @@ pub fn insert_direct_thumbnail(
         desktop_exclude: Vec.new()
     })
     .Some(identity)
+}
+
+/// Cross-slice helper inserting a direct thumbnail resolved from raw HWNDs.
+pub fn insert_direct_thumbnail_by_hwnd(
+    mut st: Win32T3Gfx3State,
+    id: u64,
+    dest_hwnd: u64,
+    src_hwnd: u64,
+    options: ThumbOptions,
+    on_desktop: bool,
+    lease_id: u64,
+) -> Option<u64> needs { Win32T3Gfx3Host } {
+    let dest = ep_capture(dest_hwnd)?
+    let source = if on_desktop { ep_desktop() } else { ep_capture(src_hwnd)? }
+    insert_direct_thumbnail(mut st, id, dest, source, options, on_desktop, lease_id)
 }
 
 /// Cross-slice hook mirroring `thumbnail::rollback_direct_if_identity`.

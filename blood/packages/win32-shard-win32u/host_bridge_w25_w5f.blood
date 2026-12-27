@@ -1,0 +1,538 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 W5-F helpers for `win32_shard_win32u`:
+/// - `win32-win32u-f` internal bridge dispatch (`confirm_channel_batches`, `run_queued_work`).
+/// - Cross-shard `win32-t3-gfx-3` internal bridge calls (flick overlay compositing
+///   and direct-thumbnail ID preflight).
+/// - In-shard sibling `win32-win32u-e` flip pending/complete and `win32-win32u-{e,f}`
+///   window-destroyed forwarding.
+/// - Anonymous thread-impersonation check (`STATUS_CANT_OPEN_ANONYMOUS`) for `wb_default_user_sid`.
+/// - 5x5 affine composition `P * T` of persistent desktop color transform and
+///   transient `magnification.dll!MagGetFullscreenColorEffect`.
+/// - StartGlass feedback state synchronization to `0x1903:0x0D`.
+namespace win32_shard_win32u
+
+// Reserved `wwin32u` shared-handle kinds (`0x2504_00E0..=0x2504_00FF`).
+priv const WB5F_SHK_SHARED_OBJ_OID: u64 = 0x2504_00E0u64
+priv const WB5F_SHK_KMT_RES_LUID: u64 = 0x2504_00E1u64
+// Internal `t4_state.thread_work` selector bit (not a guest handle tag; bit 48).
+priv const WB5F_ARRANGE_WORK_BIT: u64 = 0x0001_0000_0000_0000u64
+
+priv const WB5F_GFX3_FLICK_COMPOSE_VA: u64 = 0xFFFF_4000_9002_0000u64
+priv const WB5F_GFX3_PREFLIGHT_THUMB_VA: u64 = 0xFFFF_4000_9002_0010u64
+priv const WB5F_GFX3_INSERT_THUMB_VA: u64 = 0xFFFF_4000_9002_0020u64
+priv const WB5F_GFX3_ROLLBACK_THUMB_VA: u64 = 0xFFFF_4000_9002_0030u64
+priv const WB5F_GFX3_PRUNE_THUMB_VA: u64 = 0xFFFF_4000_9002_0040u64
+priv const WB5F_GFX3_REQ_ICONIC_VA: u64 = 0xFFFF_4000_9002_0050u64
+priv const WB5F_CUR_THREAD: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+priv const WB5F_ST_CANT_OPEN_ANONYMOUS: i32 = -0x3FFF_FF5Ai32 // 0xC000_00A6
+priv const WB5F_ERR_CANT_OPEN_ANONYMOUS: u32 = 1347u32
+priv const WB5F_ST_ACCESS_DENIED_U32: u32 = 0xC000_0022u32
+
+priv fn wb5f_call_va(fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if fn_va == 0u64 { return .None }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT)
+    req.a0 = fn_va
+    let (ok, sc_va, sc_sz) = wb_fill_call_args(mut req, args)
+    if !ok { return .None }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call(mut req, mut rep)
+    wb_free(sc_va, sc_sz)
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn wb5f_win32u_f_try_internal(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_win32u_f.Win32uFState,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let base = win32_win32u_f.INTERNAL_W25_BASE
+    let stride = win32_win32u_f.DISPATCH_STRIDE
+    if req.va < base || req.va >= base + win32_win32u_f.INTERNAL_W25_COUNT * stride {
+        return .None
+    }
+    let slot = (req.va - base) / stride
+    let rax: u64 = provide { WaveWin32uFHost(sh.share()) } {
+        match slot {
+            0u64 => {
+                win32_win32u_f.confirm_channel_batches(mut st, req.rcx)
+                1u64
+            }
+            1u64 => {
+                if (req.rcx & WB5F_ARRANGE_WORK_BIT) != 0u64 {
+                    if wb5f_sib_c_arrange_run_queued(sh, req.rcx ^ WB5F_ARRANGE_WORK_BIT) { 1u64 } else { 0u64 }
+                } else if win32_win32u_f.run_queued_work(mut st, req.rcx) {
+                    1u64
+                } else {
+                    0u64
+                }
+            }
+            2u64 => {
+                sh.with { tbl =>
+                    match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+                        .Claimed { lease, value } => {
+                            if !value.is_empty() {
+                                win32_win32u_d.shared_visual_release_thumbnail_lease(mut value[0u64], req.rcx)
+                            }
+                            tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                        }
+                        .Invalid | .Reentrant | .Contended => {}
+                    }
+                }
+                1u64
+            }
+            3u64 => {
+                win32_win32u_f.on_window_destroyed(mut st, req.rcx)
+                sib_iam_window_destroyed(sh, req.rcx)
+                1u64
+            }
+            _ => 0u64
+        }
+    }
+    .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+}
+
+priv fn wb5f_sib_c_arrange_run_queued(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op_id: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    provide { WaveWin32uCHost(sh.share()) } {
+        let ran = false
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        ran = win32_win32u_c.arrange_run_queued(mut value[0u64], op_id)
+                    }
+                    tbl.release<Vec<win32_win32u_c.Win32uCState>>(SLOT_WIN32U_C, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+        ran
+    }
+}
+
+priv fn wb5f_compose_overlays_bgra(x: i32, y: i32, w: u32, h: u32, bv: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let pt = wb_pack_pt(x, y)
+    let sz = wb3e_pack_u(w, h)
+    let _ = wb3e_comp_u64(0x39u64, 0u16, [pt, sz, bv])
+    if bv != 0u64 && w > 0u32 && h > 0u32 {
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = wb5f_call_va(WB5F_GFX3_FLICK_COMPOSE_VA, [pt, sz, bv])
+        win32_rt_base.tls_set_last_error(saved)
+    }
+}
+
+priv fn wb5f_preflight_direct_thumbnail(thumb_id: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb5f_call_va(WB5F_GFX3_PREFLIGHT_THUMB_VA, [thumb_id]) is .Some(r) {
+        let st = wb_i32(r)
+        if st != 0i32 { return st }
+    }
+    wb3d_dwm_preflight_direct_thumbnail(thumb_id)
+}
+
+priv fn wb5f_insert_direct_thumbnail(
+    thumb_id: u64,
+    dest_hwnd: u64,
+    src_hwnd: u64,
+    desktop: bool,
+    opts: win32_win32u_d.HostThumbnailOptions,
+    lease_id: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = wb3d_encode_thumb_opts(opts)
+    let va = wb_alloc(70u64)
+    if va != 0u64 {
+        let b = std.bytes.Bytes.with_capacity(70u64)
+        b.push_u64_le(thumb_id)
+        b.push_u64_le(dest_hwnd)
+        b.push_u64_le(src_hwnd)
+        b.push_u64_le(lease_id)
+        b.push_byte(if desktop { 1u8 } else { 0u8 })
+        b.push_bytes(raw.view_of())
+        let wrote = (try port_guest_mem.write_from(va, b.view_of())).is_ok()
+        let res: Option<u64> = if wrote { wb5f_call_va(WB5F_GFX3_INSERT_THUMB_VA, [va]) } else { .None }
+        wb_free(va, 70u64)
+        if res is .Some(id) {
+            return if id != 0u64 { .Ok(id) } else { .Err(WB_ST_INVALID_PARAM) }
+        }
+    }
+    wb3d_dwm_insert_direct_thumbnail(thumb_id, dest_hwnd, src_hwnd, desktop, opts, lease_id)
+}
+
+priv fn wb5f_rollback_direct_thumbnail(thumb_id: u64, identity: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb5f_call_va(WB5F_GFX3_ROLLBACK_THUMB_VA, [thumb_id, identity]) is .Some(r) {
+        return r != 0u64
+    }
+    wb3d_dwm_rollback_direct_thumbnail(thumb_id, identity)
+}
+
+priv fn wb5f_prune_dead_thumbnails() -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let out: Vec<u64> = []
+    let cap: u64 = 128u64
+    let va = wb_alloc(cap * 8u64)
+    if va != 0u64 {
+        if wb5f_call_va(WB5F_GFX3_PRUNE_THUMB_VA, [va, cap]) is .Some(cnt) {
+            let n = if cnt < cap { cnt } else { cap }
+            for i in 0u64..n {
+                out.push(port_guest_mem.GuestMemSys.rd_u64(va + i * 8u64))
+            }
+        }
+        wb_free(va, cap * 8u64)
+    }
+    let extra = wb3d_dwm_prune_dead_thumbnails()
+    for i in 0u64..extra.len() { out.push(extra[i]) }
+    move out
+}
+
+priv fn wb5f_request_iconic_for_direct(
+    dest_hwnd: u64,
+    src_hwnd: u64,
+    opts: win32_win32u_d.HostThumbnailOptions,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = wb3d_encode_thumb_opts(opts)
+    let va = wb_alloc(53u64)
+    if va != 0u64 {
+        let b = std.bytes.Bytes.with_capacity(53u64)
+        b.push_u64_le(dest_hwnd)
+        b.push_u64_le(src_hwnd)
+        b.push_bytes(raw.view_of())
+        let wrote = (try port_guest_mem.write_from(va, b.view_of())).is_ok()
+        let ok = wrote && wb5f_call_va(WB5F_GFX3_REQ_ICONIC_VA, [va]).is_some()
+        wb_free(va, 53u64)
+        if ok { return }
+    }
+    wb3d_dwm_request_iconic_for_direct(dest_hwnd, src_hwnd, opts)
+}
+
+priv fn wb5f_check_flip_resource_cached(rid: u64, acc: u32, luid: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if (acc & 0x000F_0000u32) != 0x000F_0000u32 { return WB5F_ST_ACCESS_DENIED_U32 }
+    let .Some((acc_tag, cached_luid)) = wb_shared_lookup_le(WB5F_SHK_KMT_RES_LUID, rid) else {
+        return WB_ST_OBJECT_TYPE_MISMATCH.cast_unsigned()
+    }
+    if (acc_tag & 0x000F_0000u64) != 0x000F_0000u64 || cached_luid != luid {
+        return WB5F_ST_ACCESS_DENIED_U32
+    }
+    0u32
+}
+
+priv fn wb5f_sib_e_flip_mark_pending(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    th: u64,
+    luid: u64,
+) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let handled: Option<Result<u64, i32>> = provide { WaveWin32uEHost(sh.share()) } {
+        let out: Option<Result<u64, i32>> = .None
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        let res = win32_win32u_e.flip_mark_pending(mut value[0u64], th, luid)
+                        out = match res {
+                            .Ok(pid) => .Some(.Ok(pid))
+                            .Err(st) => .Some(.Err(st.cast_signed()))
+                        }
+                    }
+                    tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+        out
+    }
+    match handled {
+        .Some(r) => r
+        .None => wb3c_flip_mark_pending(th, luid)
+    }
+}
+
+priv fn wb5f_sib_e_flip_complete(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    flip_id: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let done = provide { WaveWin32uEHost(sh.share()) } {
+        let ok = false
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        win32_win32u_e.flip_pending_complete(mut value[0u64], flip_id)
+                        ok = true
+                    }
+                    tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+        ok
+    }
+    if !done { wb3c_flip_complete(flip_id) }
+}
+
+priv fn wb5f_sib_window_destroyed_ef(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    provide { WaveWin32uEHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        win32_win32u_e.on_window_destroyed(mut value[0u64], hwnd)
+                    }
+                    tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+    }
+    provide { WaveWin32uFHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        win32_win32u_f.on_window_destroyed(mut value[0u64], hwnd)
+                    }
+                    tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+    }
+}
+
+priv fn wb5f_check_thread_not_anonymous() -> Result<(), i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let out_va = wb_alloc(8u64)
+    if out_va == 0u64 { return .Ok(()) }
+    defer wb_free(out_va, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    // OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok) reports
+    // ERROR_CANT_OPEN_ANONYMOUS (1347) when ImpersonateAnonymousToken is active.
+    if wb_call("advapi32.dll", "OpenThreadToken", [WB5F_CUR_THREAD, 0x0008u64, 1u64, out_va]) is .Some(ok) {
+        if ok != 0u64 {
+            let tok = port_guest_mem.GuestMemSys.rd_u64(out_va)
+            if tok != 0u64 { let _ = wb_close_handle(tok) }
+        } else if win32_rt_base.tls_get_last_error() == WB5F_ERR_CANT_OPEN_ANONYMOUS {
+            return .Err(WB5F_ST_CANT_OPEN_ANONYMOUS)
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    // NtOpenThreadTokenEx(ThreadHandle, DesiredAccess, OpenAsSelf, HandleAttributes, TokenHandle)
+    let res = wb_call("ntdll.dll", "NtOpenThreadTokenEx", [WB5F_CUR_THREAD, 0x0008u64, 0u64, 0u64, out_va])
+    let tok = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    if res is .Some(raw) {
+        let st = wb_i32(raw)
+        if st == WB5F_ST_CANT_OPEN_ANONYMOUS {
+            return .Err(WB5F_ST_CANT_OPEN_ANONYMOUS)
+        }
+        if st >= 0i32 && tok != 0u64 {
+            let _ = wb_close_handle(tok)
+        }
+    }
+    .Ok(())
+}
+
+priv fn wb5f_ident_5x5() -> [f32; 25] {
+    let m: [f32; 25] = [0.0f32; 25]
+    for i in 0u64..5u64 { m[i * 5u64 + i] = 1.0f32 }
+    m
+}
+
+priv fn wb5f_is_ident_5x5(m: [f32; 25]) -> bool {
+    for r in 0u64..5u64 {
+        for c in 0u64..5u64 {
+            let exp: f32 = if r == c { 1.0f32 } else { 0.0f32 }
+            if m[r * 5u64 + c] != exp { return false }
+        }
+    }
+    true
+}
+
+priv fn wb5f_read_mag_transient_5x5() -> Option<[f32; 25]> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let va = wb_alloc(100u64)
+    if va == 0u64 { return .None }
+    defer wb_free(va, 100u64)
+    port_guest_mem.GuestMemSys.zero(va, 100u64)
+    let ok = (wb_call("magnification.dll", "MagGetFullscreenColorEffect", [va]) ?? 0u64) != 0u64
+    if !ok { return .None }
+    let t: [f32; 25] = [0.0f32; 25]
+    for i in 0u64..25u64 {
+        let bits = (try port_guest_mem.rd_u32(va + i * 4u64)).ok() ?? 0u32
+        t[i] = std.f32.from_bits(bits)
+    }
+    if wb5f_is_ident_5x5(t) { .None } else { .Some(t) }
+}
+
+priv fn wb5f_mag_get_color_5x4() -> Option<[f32; 20]> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let p_opt = wb_shared_lookup_extra_le(WB_SHK_W2F_MAG_COLOR, 0u64)
+    let t_opt = wb5f_read_mag_transient_5x5()
+    if t_opt is .None {
+        return wb_w2f_mag_get_color_5x4()
+    }
+    let .Some(t) = t_opt else { return .None }
+    let p = wb5f_ident_5x5()
+    if p_opt is .Some((_, _, raw)) && raw.len() >= 100u64 {
+        for i in 0u64..25u64 {
+            let bits = wb_w2f_rd_u32_le(raw.view_of(), i * 4u64) ?? 0u32
+            p[i] = std.f32.from_bits(bits)
+        }
+    }
+    let out: [f32; 20] = [0.0f32; 20]
+    for r in 0u64..5u64 {
+        for c in 0u64..4u64 {
+            let sum: f32 = 0.0f32
+            for k in 0u64..5u64 {
+                sum = sum + p[r * 5u64 + k] * t[k * 5u64 + c]
+            }
+            out[r * 4u64 + c] = sum
+        }
+    }
+    .Some(out)
+}
+
+priv fn wb5f_sync_start_glass(active: bool, deadline_ms: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let now_ms = wb_mono_ms()
+    let rem_ms = if active && deadline_ms > now_ms { deadline_ms - now_ms } else { 0u64 }
+    let arrow = if active && rem_ms > 0u64 { wb_call("user32.dll", "LoadCursorW", [0u64, 32512u64]) ?? 0u64 } else { 0u64 }
+    let appstart = if active && rem_ms > 0u64 { wb_call("user32.dll", "LoadCursorW", [0u64, 32650u64]) ?? 0u64 } else { 0u64 }
+    let cd = if active && rem_ms > 0u64 { wb_call("user32.dll", "LoadCursorW", [0u64, 32663u64]) ?? 0u64 } else { 0u64 }
+    let _ = wb3e_comp_bool(0x0Du64, 1u16, [if active { 1u64 } else { 0u64 }, rem_ms, arrow, appstart, cd])
+}
+
+priv fn wb5f_cursor_duplication() -> Option<win32_win32u_e.DuplicationCursor> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let ea: [u64; 0] = []
+    let ei: [u8; 0] = []
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, out) = wb3e_comp_buf(0x0Cu64, 0u16, ea, ei, 65536u64, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let (px, py) = wb_cursor_pos()
+    if rep.r0 != 0u64 {
+        let hx = wb3e_lo32_i(rep.r2)
+        let hy = wb3e_hi32_i(rep.r2)
+        return .Some(win32_win32u_e.DuplicationCursor {
+            x: px - hx,
+            y: py - hy,
+            hot_x: hx,
+            hot_y: hy,
+            width: wb3e_lo32_u(rep.r3),
+            height: wb3e_hi32_u(rep.r3),
+            bgra: move out,
+        })
+    }
+    if rep.r2 == 0u64 { return .None }
+    let cur_h = if rep.r3 != 0u64 {
+        rep.r3
+    } else {
+        wb_call("user32.dll", "GetCursor", []) ?? 0u64
+    }
+    if cur_h == 0u64 { return .None }
+    let (_, hx_u, hy_u, hbm_mask, hbm_color) = wb_cursor_icon_info(cur_h)?
+    defer {
+        if hbm_mask != 0u64 { let _ = wb_call("gdi32.dll", "DeleteObject", [hbm_mask]) }
+        if hbm_color != 0u64 { let _ = wb_call("gdi32.dll", "DeleteObject", [hbm_color]) }
+    }
+    if hbm_color == 0u64 { return .None }
+    let sc = wb_alloc(96u64)
+    if sc == 0u64 { return .None }
+    defer wb_free(sc, 96u64)
+    port_guest_mem.GuestMemSys.zero(sc, 96u64)
+    let got = wb_u32(wb_call("gdi32.dll", "GetObjectW", [hbm_color, 32u64, sc]) ?? 0u64)
+    if got < 24u32 { return .None }
+    let bw = port_guest_mem.GuestMemSys.rd_u32(sc + 4u64).cast_signed()
+    let bh = port_guest_mem.GuestMemSys.rd_u32(sc + 8u64).cast_signed()
+    if bw <= 0i32 || bh == 0i32 { return .None }
+    let uw = bw.cast_unsigned().to_u64()
+    let uh = if bh < 0i32 { (0i64 - bh.to_i64()).cast_unsigned() } else { bh.cast_unsigned().to_u64() }
+    if uw > 512u64 || uh > 512u64 { return .None }
+    let nbytes = uw * uh * 4u64
+    let memdc = wb_call("gdi32.dll", "CreateCompatibleDC", [0u64]) ?? 0u64
+    if memdc == 0u64 { return .None }
+    defer { let _ = wb_call("gdi32.dll", "DeleteDC", [memdc]) }
+    let pix_va = wb_alloc(nbytes)
+    if pix_va == 0u64 { return .None }
+    defer wb_free(pix_va, nbytes)
+    port_guest_mem.GuestMemSys.zero(pix_va, nbytes)
+    let bmi = sc + 40u64
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 0u64, 40u32)
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 4u64, uw.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 8u64, (0i64 - uh.cast_signed()).cast_unsigned().to_u32())
+    port_guest_mem.GuestMemSys.wr_u16(bmi + 12u64, 1u16)
+    port_guest_mem.GuestMemSys.wr_u16(bmi + 14u64, 32u16)
+    port_guest_mem.GuestMemSys.wr_u32(bmi + 16u64, 0u32)
+    let lines = wb_u32(wb_call("gdi32.dll", "GetDIBits", [memdc, hbm_color, 0u64, uh, pix_va, bmi, 0u64]) ?? 0u64)
+    if lines == 0u32 { return .None }
+    let bgra = Vec.zeroed_u8(nbytes)
+    if (try port_guest_mem.read_into(pix_va, mut bgra.view_of_mut())).is_err() { return .None }
+    let hx = hx_u.cast_signed()
+    let hy = hy_u.cast_signed()
+    .Some(win32_win32u_e.DuplicationCursor {
+        x: px - hx,
+        y: py - hy,
+        hot_x: hx,
+        hot_y: hy,
+        width: uw.to_u32(),
+        height: uh.to_u32(),
+        bgra: move bgra,
+    })
+}

@@ -201,6 +201,7 @@ priv fn wb_default_user_sid() -> Result<Vec<u8>, i32> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    if wb5f_check_thread_not_anonymous() is .Err(st) { return .Err(st) }
     let empty: [u8; 0] = []
     if wb_buf_bytes(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 4u64, 0u64, empty) is .Some(sid) {
         if !sid.is_empty() { return .Ok(move sid) }
@@ -302,7 +303,12 @@ priv fn wb_dwm_ensure_event(name: str, initial: bool) -> i32 needs {
     let rep = port_wave_abi.WaveHostRep.zero()
     let rc = wb_fwd_rep(port_wave_abi.WAVE_OP_EVENT_CREATE_OPEN, 2u64, [0u64, 1u64, i, ns.0], mut rep)
     wb_free(ns.0, ns.1)
-    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return -1i32 }
+    if rc != port_wave_abi.WAVE_HOST_OK { return -1i32 }
+    if rep.r0 == 0u64 {
+        let err = if rep.win32_err != 0u32 { rep.win32_err } else { win32_rt_base.tls_get_last_error() }
+        if err == 6u32 || err == 183u32 { return 0i32 }
+        return -1i32
+    }
     if rep.win32_err == 183u32 {
         let _ = wb_close_handle(rep.r0)
         return 0i32

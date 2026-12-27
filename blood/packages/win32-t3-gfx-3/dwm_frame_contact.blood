@@ -731,3 +731,30 @@ priv fn flick_compose_desktop_at(
     }
     st.active_flick = .Some(move active)
 }
+
+/// Composite any active flick glyph directly onto a guest BGRA capture buffer.
+pub fn flick_compose_desktop_guest(
+    mut st: Win32T3Gfx3State,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    bits_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if st.destroyed || st.active_flick.is_none() || bits_va == 0u64 || width == 0u32 || height == 0u32 {
+        return false
+    }
+    let .Some(px) = checked_mul64(width.to_u64(), height.to_u64()) else { return false }
+    let .Some(total) = checked_mul64(px, 4u64) else { return false }
+    if total > 64u64 * 1024u64 * 1024u64 || !is_accessible(bits_va, total, true) {
+        return false
+    }
+    let buf = Vec.zeroed_u8(total)
+    if (try port_guest_mem.read_into(bits_va, mut buf.view_of_mut())).is_err() {
+        return false
+    }
+    let now = interrupt_time_100ns()
+    let comp = composition_enabled()
+    flick_compose_desktop_at(mut st, cap_x, cap_y, width, height, mut buf.view_of_mut(), now, comp)
+    (try port_guest_mem.write_from(bits_va, buf.view_of())).is_ok()
+}

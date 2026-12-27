@@ -869,11 +869,21 @@ priv fn wb_e_kmt_resolve_object(
     let .Some(r) = wb_nt_lookup_obj(handle) else { return .Err(WB_ST_INVALID_HANDLE.cast_unsigned()) }
     if !(r.kind is .DxgkShared) { return .Err(WB_ST_OBJECT_TYPE_MISMATCH.cast_unsigned()) }
     let want_res = kind is .SharedResource
-    let res: Result<(u64, u32), i32> = sh.with { tbl =>
+    let res: Result<(u64, u32, Option<u64>), i32> = sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
-                let v: Result<(u64, u32), i32> = if !value.is_empty() {
-                    win32_win32u_b.kmt_retain_shared_object(mut value[0u64], r.obj_id, want_res)
+                let v: Result<(u64, u32, Option<u64>), i32> = if !value.is_empty() {
+                    match win32_win32u_b.kmt_retain_shared_object(mut value[0u64], r.obj_id, want_res) {
+                        .Ok((id, acc)) => {
+                            let luid: Option<u64> = if want_res {
+                                win32_win32u_b.kmt_shared_object_luid(value[0u64], id)
+                            } else {
+                                .None
+                            }
+                            .Ok((id, acc, luid))
+                        }
+                        .Err(e) => .Err(e)
+                    }
                 } else {
                     Result.Err(WB_ST_INVALID_HANDLE)
                 }
@@ -884,9 +894,12 @@ priv fn wb_e_kmt_resolve_object(
         }
     }
     match res {
-        .Ok((id, acc)) => {
+        .Ok((id, acc, luid_opt)) => {
             let eff = if r.is_grant { r.access } else { acc }
             let _ = wb_shared_reg_le(WB_SHK_KMT_OBJ_ACCESS, id, eff.to_u64(), 0u64)
+            if luid_opt is .Some(rl) {
+                let _ = wb_shared_reg_le(WB5F_SHK_KMT_RES_LUID, id, eff.to_u64() | (1u64 << 32u64), rl)
+            }
             .Ok(id)
         }
         .Err(st) => .Err(st.cast_unsigned())
@@ -913,7 +926,8 @@ priv fn wb_e_kmt_check_flip(
                 tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
                 st.cast_unsigned()
             }
-            .Invalid | .Reentrant | .Contended => WB_ST_INVALID_HANDLE.cast_unsigned()
+            .Reentrant => wb5f_check_flip_resource_cached(rid, acc, luid)
+            .Invalid | .Contended => WB_ST_INVALID_HANDLE.cast_unsigned()
         }
     }
 }

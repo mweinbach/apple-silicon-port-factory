@@ -33,21 +33,7 @@ priv fn t4s_dispatch_b(
             } ?? 0u64
             t4_ok(mut rep, g)
         }
-        0xD1u64 => {
-            let fid = req.a0
-            let now = t4_mono_ns()
-            let _ = t4s_with_state(ctx) { mut st =>
-                let fr = st.frames.remove(fid) ?? T4sFrameRec { fid }
-                if fr.start_time == 0u64 { fr.start_time = now }
-                fr.confirmed = true
-                st.frames.insert(fid, fr)
-                if fid > st.confirmed_batch_frame { st.confirmed_batch_frame = fid }
-                if fid > st.latest_confirmed_fid { st.latest_confirmed_fid = fid }
-                st.channel_pending = Map.new()
-            }
-            t4_wake_notify_all(ctx.h, T4S_WAKE_CHANNEL_TAG)
-            t4_ok(mut rep, 1u64)
-        }
+        0xD1u64 => t4s_dwm_confirm_frame(ctx, req, mut rep)
         0xD4u64 => t4s_compose_window(ctx, req, mut rep)
 
         0x20u64 => t4s_dwm_begin_frame(ctx, req, mut rep)
@@ -77,6 +63,7 @@ priv fn t4s_dispatch_b(
         }
         0x23u64 => {
             let kind = t4s_lo32_i(req.a0)
+            if kind < 0i32 || kind > 2i32 { return t4_ok(mut rep, 0u64) }
             let fid = t4s_with_state(ctx) { mut st =>
                 match kind {
                     1i32 => st.latest_confirmed_fid
@@ -84,7 +71,7 @@ priv fn t4s_dispatch_b(
                     _ => if st.next_frame_id > 1u64 { st.next_frame_id - 1u64 } else { 0u64 }
                 }
             } ?? 0u64
-            if fid != 0u64 { t4_ok2(mut rep, 1u64, fid) } else { t4_ok(mut rep, 0u64) }
+            t4_ok2(mut rep, 1u64, fid)
         }
         0x24u64 => t4s_dwm_kernel_stats(ctx, req, mut rep)
         0x25u64 => t4s_dwm_query_frame_stats(ctx, req, mut rep)
@@ -138,10 +125,27 @@ priv fn t4s_dispatch_b(
             t4_ok(mut rep, if ok { 0u64 } else { 2u64 })
         }
         0x35u64 => {
+            if (req.flags & 1u16) != 0u16 {
+                let raw = t4s_with_state<Vec<u8>>(ctx) { mut st =>
+                    let items = std.mem.take(mut st.pending_tab_targets)
+                    let b = std.bytes.Bytes.with_capacity(items.len() * 12u64)
+                    for i in 0u64..items.len() {
+                        b.push_u64_le(items[i].0)
+                        b.push_u32_le(items[i].1)
+                    }
+                    std.bytes.Bytes.into_vec(move b)
+                } ?? []
+                return t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
+            }
             if req.a0 == 0u64 { return t4_ok(mut rep, 1400u64) }
-            let _ = t4s_with_win(ctx, req.a0) { mut w =>
-                w.tab_target = t4s_lo32_u(req.a1)
-                1u64
+            let tgt = t4s_lo32_u(req.a1)
+            let _ = t4s_with_state(ctx) { mut st =>
+                let w = st.win_extra.remove(req.a0) ?? T4sWinExtra {}
+                w.tab_target = tgt
+                st.win_extra.insert(req.a0, move w)
+                if st.pending_tab_targets.len() < 1024u64 {
+                    st.pending_tab_targets.push((req.a0, tgt))
+                }
             }
             t4_ok(mut rep, 0u64)
         }
@@ -608,65 +612,225 @@ priv fn t4s_compose_window(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut
     t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
 }
 
-priv fn t4s_dwm_begin_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+priv fn t4s_dwm_confirm_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let fid = req.a0
+    let is_record = (req.flags & 1u16) != 0u16
+    let freq_raw = port_guest_mem.cntfrq()
+    let freq: u64 = if freq_raw > 0u64 { freq_raw } else { 10_000_000u64 }
+    let nom_period: u64 = if freq / 60u64 > 0u64 { freq / 60u64 } else { 1u64 }
+    let now_qpc = port_guest_mem.cntvct_ordered()
+    let rec_start: u64 = now_qpc
+    let rec_period: u64 = nom_period
+    let rec_luid: u64 = 0u64
+    let rec_hwnds: Vec<u64> = []
+    if is_record {
+        if t4_read_in(req, 24u64 + 256u64 * 8u64) is .Some(raw) && raw.len() >= 24u64 {
+            let bv = raw.view_of()
+            let s = wave_rd_u64_le(bv, 0u64) ?? now_qpc
+            let p = wave_rd_u64_le(bv, 8u64) ?? nom_period
+            rec_start = if s > 0u64 { s } else { now_qpc }
+            rec_period = if p > 0u64 { p } else { nom_period }
+            rec_luid = wave_rd_u64_le(bv, 16u64) ?? 0u64
+            let n = (raw.len() - 24u64) / 8u64
+            for i in 0u64..n {
+                if wave_rd_u64_le(bv, 24u64 + i * 8u64) is .Some(hw) {
+                    rec_hwnds.push(hw)
+                }
+            }
+        }
+    }
+    let _ = t4s_with_state(ctx) { mut st =>
+        let fr = st.frames.remove(fid) ?? T4sFrameRec { fid }
+        if is_record || fr.start_time == 0u64 {
+            fr.start_time = rec_start
+            fr.frame_period = rec_period
+            fr.target_time = std.u64.saturating_add(rec_start, rec_period)
+            if rec_luid != 0u64 { fr.luid = rec_luid }
+        }
+        fr.caps0 = 0xB000u32
+        fr.caps1 = 0xC000u32
+        fr.caps2 = 0u32
+        fr.caps3 = 1u32
+        fr.caps4 = 0u32
+        fr.confirmed = true
+        st.frames.insert(fid, fr)
+        if is_record {
+            let tlist: Vec<(u64, u32)> = []
+            for i in 0u64..rec_hwnds.len() {
+                let hw = rec_hwnds[i]
+                if hw == 0u64 { continue }
+                let uid_lo = hw & 0xFFFF_FFFFu64
+                let uid = if uid_lo == 0u64 { 1u64 } else { uid_lo }
+                let dup = false
+                for j in 0u64..tlist.len() {
+                    if tlist[j].0 == uid {
+                        dup = true
+                        break
+                    }
+                }
+                if dup { continue }
+                let prev = st.target_presents.lookup(uid) ?? 0u32
+                let pc = if prev < std.u32.MAX { prev + 1u32 } else { std.u32.MAX }
+                st.target_presents.insert(uid, pc)
+                tlist.push((uid, pc))
+            }
+            st.frame_targets.insert(fid, move tlist)
+            st.clock_valid = true
+            st.clock_last = fr.start_time.cast_signed()
+            st.clock_period = if fr.frame_period > 0u64 { fr.frame_period.cast_signed() } else { 1i64 }
+            st.clock_c0 = 0xB000u32
+            st.clock_c1 = 0xC000u32
+            st.clock_c2 = 0u32
+            st.clock_c3 = 1u32
+            st.clock_c4 = 0u32
+        } else {
+            if fid >= st.next_frame_id { st.next_frame_id = std.u64.saturating_add(fid, 1u64) }
+            if fid > st.confirmed_batch_frame { st.confirmed_batch_frame = fid }
+            if fid > st.latest_confirmed_fid { st.latest_confirmed_fid = fid }
+            if fid > st.latest_presented_fid { st.latest_presented_fid = fid }
+            st.channel_pending = Map.new()
+        }
+    }
+    if !is_record {
+        t4_wake_notify_all(ctx.h, T4S_WAKE_CHANNEL_TAG)
+    }
+    t4_ok(mut rep, 1u64)
+}
+
+priv fn t4s_dwm_begin_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
     let caps = t4_read_in(req, 20u64) ?? []
     let c0 = wave_rd_u32_le(caps.view_of(), 0u64) ?? 0u32
     let c1 = wave_rd_u32_le(caps.view_of(), 4u64) ?? 0u32
     let c2 = wave_rd_u32_le(caps.view_of(), 8u64) ?? 0u32
     let c3 = wave_rd_u32_le(caps.view_of(), 12u64) ?? 0u32
     let c4 = wave_rd_u32_le(caps.view_of(), 16u64) ?? 0u32
-    let now = t4_mono_ns()
+    let now = port_guest_mem.cntvct_ordered()
+    let target_i = req.a0.cast_signed()
+    let period_raw = req.a1.cast_signed()
+    let period_i = if period_raw > 0i64 { period_raw } else { 1i64 }
     let fid = t4s_with_state(ctx) { mut st =>
         let id = st.next_frame_id
         st.next_frame_id = std.u64.saturating_add(id, 1u64)
         st.frames.insert(id, T4sFrameRec {
             fid: id, start_time: now, target_time: req.a0, frame_period: req.a1,
-            confirmed: false, caps0: c0, caps1: c1, caps2: c2, caps3: c3, caps4: c4,
+            confirmed: false, luid: 0u64, caps0: c0, caps1: c1, caps2: c2, caps3: c3, caps4: c4,
         })
+        st.clock_valid = true
+        st.clock_last = target_i
+        st.clock_period = period_i
+        st.clock_c0 = c0
+        st.clock_c1 = c1
+        st.clock_c2 = c2
+        st.clock_c3 = c3
+        st.clock_c4 = c4
         id
     } ?? 0u64
     t4_ok(mut rep, fid)
 }
 
 priv fn t4s_dwm_kernel_stats(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let freq_u = port_guest_mem.cntfrq()
+    let freq: i64 = if freq_u > 0u64 { freq_u.cast_signed() } else { 10_000_000i64 }
+    let nominal: i64 = if freq / 60i64 > 0i64 { freq / 60i64 } else { 1i64 }
+    let now = port_guest_mem.cntvct_ordered().cast_signed()
     let raw = t4s_with_state(ctx) { mut st =>
+        let (last, period, c0, c1, c2, c3, c4) = if st.clock_valid {
+            let p = if st.clock_period > 0i64 { st.clock_period } else { nominal }
+            (st.clock_last, p, st.clock_c0, st.clock_c1, st.clock_c2, st.clock_c3, st.clock_c4)
+        } else {
+            (0i64, nominal, 0x9100u32, 0x9100u32, 1u32, 0u32, 0u32)
+        }
+        let periods: i64 = if now < last {
+            1i64
+        } else {
+            std.i64.saturating_add((now - last) / period, 2i64)
+        }
+        let next_est = std.i64.saturating_add(last, std.i64.saturating_mul(periods, period))
         let b = std.bytes.Bytes.with_capacity(60u64)
-        let fid = if st.latest_confirmed_fid != 0u64 { st.latest_confirmed_fid } else if st.next_frame_id > 1u64 { st.next_frame_id - 1u64 } else { 0u64 }
-        let fr = st.frames.lookup(fid) ?? T4sFrameRec { fid }
-        b.push_u64_le(fr.fid)
-        b.push_u64_le(fr.start_time)
-        b.push_u64_le(fr.target_time)
-        b.push_u64_le(fr.frame_period)
-        b.push_u64_le(st.composed_frame_gen)
-        b.push_u32_le(fr.caps0)
-        b.push_u32_le(fr.caps1)
-        b.push_u32_le(fr.caps2)
-        b.push_u32_le(fr.caps3)
-        b.push_u32_le(fr.caps4)
+        b.push_u64_le(last.cast_unsigned())
+        b.push_u32_le(t4s_lo32_u(freq.cast_unsigned()))
+        b.push_u32_le(t4s_lo32_u(period.cast_unsigned()))
+        b.push_u64_le(now.cast_unsigned())
+        b.push_u64_le(freq.cast_unsigned())
+        b.push_u64_le(next_est.cast_unsigned())
+        b.push_u32_le(c0)
+        b.push_u32_le(c1)
+        b.push_u32_le(c2)
+        b.push_u32_le(c3)
+        b.push_u32_le(c4)
         std.bytes.Bytes.into_vec(move b)
     } ?? Vec.zeroed_u8(60u64)
     t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
 }
 
 priv fn t4s_dwm_query_frame_stats(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let hit = t4s_with_state(ctx) { mut st => st.frames.lookup(req.a0) } ?? .None
-    let .Some(fr) = hit else { return t4_ok(mut rep, 0u64) }
-    let b = std.bytes.Bytes.with_capacity(24u64)
-    b.push_u64_le(fr.start_time)
-    b.push_u64_le(fr.target_time)
-    b.push_u64_le(fr.frame_period)
-    t4s_ok_bytes(req, mut rep, 1u64, b.view_of())
+    if req.a0 == 0u64 { return t4_ok(mut rep, 0u64) }
+    let raw_opt = t4s_with_state<Option<Vec<u8>>>(ctx) { mut st =>
+        let .Some(fr) = st.frames.lookup(req.a0) else { return .None }
+        let luid = if fr.luid != 0u64 { fr.luid } else { 0x063Au64 }
+        let luid_lo = t4s_lo32_u(luid)
+        let luid_hi = t4s_hi32_u(luid)
+        let b = std.bytes.Bytes.with_capacity(24u64 + 28u64)
+        b.push_u64_le(fr.start_time)
+        b.push_u64_le(fr.target_time)
+        b.push_u64_le(fr.frame_period)
+        if st.frame_targets.get_view(req.a0) is .Some(tlist) {
+            for i in 0u64..tlist.len() {
+                b.push_u32_le(luid_lo)
+                b.push_u32_le(luid_hi)
+                b.push_u32_le(luid_lo)
+                b.push_u32_le(luid_hi)
+                b.push_u32_le(0u32)
+                b.push_u32_le(0u32)
+                b.push_u32_le(t4s_lo32_u(tlist[i].0))
+            }
+        }
+        .Some(std.bytes.Bytes.into_vec(move b))
+    } ?? .None
+    let .Some(raw) = raw_opt else { return t4_ok(mut rep, 0u64) }
+    t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
 }
 
 priv fn t4s_dwm_query_target_stats(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let hit = t4s_with_state(ctx) { mut st => st.frames.lookup(req.a0) } ?? .None
-    let .Some(fr) = hit else { return t4_ok(mut rep, 0u64) }
+    if req.a0 == 0u64 { return t4_ok(mut rep, 0u64) }
+    let .Some(tb) = t4_read_in(req, 64u64) else { return t4_ok(mut rep, 0u64) }
+    if tb.len() < 28u64 { return t4_ok(mut rep, 0u64) }
+    let tv = tb.view_of()
+    let dl = wave_rd_u64_le(tv, 0u64) ?? 0u64
+    let rl = wave_rd_u64_le(tv, 8u64) ?? 0u64
+    let vsrc = wave_rd_u32_le(tv, 16u64) ?? 0u32
+    let vtgt = wave_rd_u32_le(tv, 20u64) ?? 0u32
+    let want_uid = (wave_rd_u32_le(tv, 24u64) ?? 0u32).to_u64()
+    if vsrc != 0u32 || vtgt != 0u32 || want_uid == 0u64 { return t4_ok(mut rep, 0u64) }
+    let hit = t4s_with_state<Option<(T4sFrameRec, u32)>>(ctx) { mut st =>
+        let .Some(fr) = st.frames.lookup(req.a0) else { return .None }
+        let luid = if fr.luid != 0u64 { fr.luid } else { 0x063Au64 }
+        if dl != luid || rl != luid { return .None }
+        let .Some(tlist) = st.frame_targets.get_view(req.a0) else { return .None }
+        for i in 0u64..tlist.len() {
+            if tlist[i].0 == want_uid {
+                return .Some((fr, tlist[i].1))
+            }
+        }
+        .None
+    } ?? .None
+    let .Some((fr, pc)) = hit else { return t4_ok(mut rep, 0u64) }
+    let rc: u32 = if fr.frame_period > 0u64 { t4s_lo32_u(fr.start_time / fr.frame_period) } else { 0u32 }
     let b = std.bytes.Bytes.with_capacity(72u64)
-    b.push_u64_le(if fr.confirmed { 1u64 } else { 0u64 })
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
     b.push_u64_le(fr.start_time)
-    b.push_u64_le(fr.target_time)
     b.push_u64_le(fr.frame_period)
-    for _ in 0u64..40u64 { b.push_byte(0u8) }
+    b.push_u32_le(pc)
+    b.push_u32_le(rc)
+    b.push_u32_le(rc)
+    b.push_u32_le(0u32)
+    b.push_u64_le(fr.start_time)
+    b.push_u32_le(pc)
+    b.push_u32_le(rc)
+    b.push_u32_le(rc)
+    b.push_u32_le(0u32)
+    b.push_u64_le(fr.start_time)
     t4s_ok_bytes(req, mut rep, 1u64, b.view_of())
 }
 

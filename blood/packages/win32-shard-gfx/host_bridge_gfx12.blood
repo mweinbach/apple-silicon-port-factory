@@ -228,7 +228,7 @@ priv layer WaveGfx1Host: win32_t3_gfx_1.Gfx1Host needs {
     }
 
     fn dwm_has_composition_clock() -> bool {
-        wh_shared_lookup(WH_SHK_COMP_CLOCK_ACTIVE, 0u64).is_some()
+        gfx1_dwm_has_composition_clock()
     }
 
     fn nt_dcomp_create_shared_resource_handle(resource_type: u32, out_handle_va: u64) -> i32 {
@@ -239,8 +239,11 @@ priv layer WaveGfx1Host: win32_t3_gfx_1.Gfx1Host needs {
         )
     }
 
+    fn win32u_record_commit_frame(frame_id: u64, start_qpc: u64, frame_period: u64, luid: u64, hwnds: [u64]) {
+        gfx1_record_commit_frame(frame_id, start_qpc, frame_period, luid, hwnds)
+    }
     fn win32u_confirm_channel_batches(frame_id: u64) {
-        let _ = w25_comp_call(W25_COMP_WIN32U_CONFIRM_BATCHES, frame_id, 0u64)
+        gfx1_confirm_win32u_batches(frame_id)
     }
     fn win32u_composition_surface_id(handle: u64) -> Option<u64> {
         let oid = gfx1_event_oid(handle)?
@@ -276,6 +279,9 @@ priv layer WaveGfx1Host: win32_t3_gfx_1.Gfx1Host needs {
         if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK {
             wh_close_handle(ev_h)
             return .None
+        }
+        if kind.to_u64() == W5F_DCOMP_HANDLE_KIND_ANIM_TRIGGER {
+            let _ = wh_shared_reg(WH_SHK_SHARED_TRIGGER_ID, oid, obj_id, 0u64)
         }
         .Some(ev_h)
     }

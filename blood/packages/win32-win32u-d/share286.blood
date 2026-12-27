@@ -98,6 +98,10 @@ pub fn shared_resolve_with_access(
     required: u32,
 ) -> Result<(u64, u32), i32> needs { Win32uDHost } {
     if state.shared_handles.lookup(handle) is .Some(grant) {
+        if !Win32uDHost.shared_handle_live(handle) {
+            let _ = state.shared_handles.remove(handle)
+            return .Err(STATUS_INVALID_HANDLE)
+        }
         if !state.shared_objs.contains(grant.obj_id) {
             return .Err(STATUS_INVALID_HANDLE)
         }
@@ -109,6 +113,15 @@ pub fn shared_resolve_with_access(
     match Win32uDHost.resolve_external_shared_handle(handle) {
         .InvalidHandle => .Err(STATUS_INVALID_HANDLE)
         .WrongType => .Err(STATUS_OBJECT_TYPE_MISMATCH)
+        .Shared(obj_id, access) => {
+            if !state.shared_objs.contains(obj_id) {
+                return .Err(STATUS_INVALID_HANDLE)
+            }
+            if (access & required) != required {
+                return .Err(STATUS_ACCESS_DENIED)
+            }
+            .Ok((obj_id, access))
+        }
         .Trigger(trig_id) => {
             if state.trigger_bridges.lookup(trig_id) is .Some(existing) {
                 if state.shared_objs.contains(existing) {

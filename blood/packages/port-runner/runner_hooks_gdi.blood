@@ -480,12 +480,17 @@ priv fn w25_drain_dde_for_current_thread(
     let saved_valid = false
     let saved: u32 = 0u32
     for _ in 0u32..64u32 {
-        let (dispatches, notifies): (Vec<u32>, Vec<(u32, u32, u64, u64)>) = w25_with_t4s({ mut st =>
+        let (dispatches, notifies, work): (Vec<u32>, Vec<(u32, u32, u64, u64)>, Vec<u64>) = w25_with_t4s({ mut st =>
+            if st.glass_active {
+                st.glass_active = false
+                st.glass_deadline_ms = 0u64
+            }
             let d = st.dde_dispatches.remove(tid) ?? []
             let n = st.dde_notifies.remove(tid) ?? []
-            (move d, move n)
-        }) ?? ([], [])
-        if dispatches.is_empty() && notifies.is_empty() { break }
+            let w = st.thread_work.remove(tid) ?? []
+            (move d, move n, move w)
+        }) ?? ([], [], [])
+        if dispatches.is_empty() && notifies.is_empty() && work.is_empty() { break }
         if !saved_valid {
             saved = win32_rt_base.tls_get_last_error()
             saved_valid = true
@@ -496,6 +501,9 @@ priv fn w25_drain_dde_for_current_thread(
         for i in 0u64..notifies.len() {
             let it = notifies[i]
             let _ = w25_call_u32(10u64, it.0.to_u64(), it.1.to_u64(), it.2, it.3, 0u64)
+        }
+        for i in 0u64..work.len() {
+            let _ = w2d_call_gdi_a(0xFFFF_4000_5502_0010u64, work[i], 0u64, 0u64, 0u64, 0u64)
         }
     }
     let _ = h
@@ -1273,6 +1281,7 @@ priv fn uga_gdi_post_dispatch(
             let _ = w2d_shared_take(W25_SHK_HIDDEN_BY_OWNER, rcx)
             let _ = w2d_shared_take(W25_SHK_WIN_NORM_RECT, rcx)
             let _ = w25_call_u32(16u64, rcx, 0u64, 0u64, 0u64, 0u64)
+            let _ = w2d_call_gdi_a(0xFFFF_4000_5502_0030u64, rcx, 0u64, 0u64, 0u64, 0u64)
             let _ = w25_with_t4s<u64>({ mut st =>
                 let drop_k: Vec<str> = []
                 for k in st.dde_clients.keys_view() {
