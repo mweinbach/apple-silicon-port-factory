@@ -35,7 +35,7 @@ priv const IDX_HR_WRONG_STATE: i32 = -1072875833i32        // 0xC00D36C7 -> MF_E
 priv const IDX_HR_NOT_ACCEPTING: i32 = -1072875849i32      // 0xC00D36B7
 priv const IDX_HR_INVALID_POS: i32 = -1072875840i32        // 0xC00D36C0
 priv const IDX_HR_BAD_TIME_FMT: i32 = -1072873815i32       // 0xC00D3EA9
-priv const IDX_HR_BAD_STATE_TRANS: i32 = -1072875837i32    // 0xC00D36C3
+priv const IDX_HR_BAD_STATE_TRANS: i32 = MF_E_INVALID_STATE_TRANSITION
 priv const IDX_HR_NOT_SEEKABLE: i32 = -1072875803i32       // 0xC00D36E5
 priv const IDX_HR_UNSUP_BS: i32 = -1072875804i32           // 0xC00D36E4
 priv const IDX_HR_NO_EVENTS: i32 = -1072873856i32          // 0xC00D3E80
@@ -643,12 +643,19 @@ priv fn idx_dispatch_u(is_stream: bool, s: u64, a: Win64Args) -> MfDUnlockedResu
                 o.phase = 3u8
                 let eqs: Vec<u64> = [o.events_va]
                 for i in 0u64..o.streams.len() { eqs.push(o.streams[i].events_va) }
-                let bs = o.bs_va
+                let bs_close = o.bs_va
+                let bs_rel = if !o.reading {
+                    o.bs_va = 0u64
+                    bs_close
+                } else {
+                    0u64
+                }
                 st2.idx_sources.insert(src_va, move o)
                 MfDStateLease.put(move st2)
                 let empty: [u64; 0] = []
                 for i in 0u64..eqs.len() { let _ = mfd_com_call_u(eqs[i], 9u64, empty) }
-                let _ = mfd_com_call_u(bs, 17u64, empty)
+                if bs_close != 0u64 { let _ = mfd_com_call_u(bs_close, 17u64, empty) }
+                if bs_rel != 0u64 { com_call_release_unlocked(bs_rel) }
                 .Handled(hr_rax(S_OK))
             }
             _ => .Handled(hr_rax(E_NOTIMPL))

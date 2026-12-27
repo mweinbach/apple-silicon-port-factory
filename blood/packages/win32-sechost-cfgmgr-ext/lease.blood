@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/sechost.rs (Wine 12.0-rc2
+// dlls/sechost/service.c). Copyright (C) The Wine project authors.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_sechost_cfgmgr_ext` (slot `0x6A`), releasing `SechostCfgmgrState`
+/// across guest SCM broadcast callbacks so `I_ScRegisterPreshutdownRestart`
+/// observes `preshutdown_in_progress` without hitting `BUSY`.
+namespace win32_sechost_cfgmgr_ext
+
+/// Ownership-transfer lease over `SechostCfgmgrState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` `SlotLease_sechost_cfgmgr_ext`).
+pub service SechostCfgmgrStateLease {
+    fn take() -> Option<SechostCfgmgrState>
+    fn put(move st: SechostCfgmgrState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum SechostCfgmgrUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn svc_deliver_broadcast_u(
+    scm: u64,
+    name: str,
+    control: u32,
+    event_type: u32,
+    has_payload: bool,
+    payload: [u8],
+) needs { port_guest_mem.GuestMemSys, SechostCfgmgrHost, SechostCfgmgrStateLease } {
+    let .Ok(svc) = (try SechostCfgmgrHost.scm_open_service(scm, name, SERVICE_ALL_ACCESS)) else { return }
+    if svc_check_acl(svc, SERVICE_QUERY_STATUS | SERVICE_INTERROGATE) != ERROR_SUCCESS {
+        SechostCfgmgrHost.scm_close(svc)
+        return
+    }
+    let req = if control == SERVICE_CTRL_SESSIONCHANGE {
+        ACCEPT_SESSIONCHANGE
+    } else if control == SERVICE_CTRL_PRESHUTDOWN {
+        ACCEPT_PRESHUTDOWN
+    } else {
+        ACCEPT_USER_LOGOFF
+    }
+    if SechostCfgmgrHost.scm_service_handler(svc, req) is .Some((proc_va, ctx_va)) {
+        if SechostCfgmgrHost.is_valid_callback(proc_va) {
+            let data_ptr: u64 = 0u64
+            if has_payload && !payload.is_empty() {
+                if SechostCfgmgrStateLease.take() is .Some(st) {
+                    if state_vm_alloc(mut st, payload.len()) is .Some(buf) {
+                        let _ = guest_write_exact(buf, payload)
+                        data_ptr = buf
+                    }
+                    SechostCfgmgrStateLease.put(move st)
+                }
+            }
+            match (try SechostCfgmgrHost.call_guest8(
+                proc_va, control.to_u64(), event_type.to_u64(), data_ptr, ctx_va, 0u64, 0u64, 0u64, 0u64,
+            )) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            if data_ptr != 0u64 {
+                if SechostCfgmgrStateLease.take() is .Some(st2) {
+                    let _ = st2.try_free_alloc(data_ptr)
+                    SechostCfgmgrStateLease.put(move st2)
+                }
+            }
+        }
+        SechostCfgmgrHost.scm_close(svc)
+        return
+    }
+    if control == SERVICE_CTRL_PRESHUTDOWN || (event_type == 0u32 && payload.is_empty()) {
+        let _ = SechostCfgmgrHost.scm_control_service(svc, control)
+    }
+    SechostCfgmgrHost.scm_close(svc)
+}
+
+priv fn op_broadcast_unlocked(
+    control: u32,
+    event_type: u32,
+    cb_data: u32,
+    data_va: u64,
+) -> SechostCfgmgrUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    SechostCfgmgrHost,
+    SechostCfgmgrStateLease,
+} {
+    let cb = cb_data.to_u64()
+    let req_acc: u32 = 0u32
+    let has_payload = false
+    let payload: Vec<u8> = Vec.new()
+    if control == SERVICE_CTRL_SESSIONCHANGE {
+        if cb < 8u64 || data_va == 0u64 || cb > SCM_MAX_EVENT_DATA {
+            return .Handled(u32_to_rax(ERROR_INVALID_PARAMETER))
+        }
+        let .Some(b) = guest_io_read_bytes(data_va, cb) else {
+            return .Handled(u32_to_rax(ERROR_NOACCESS))
+        }
+        req_acc = ACCEPT_SESSIONCHANGE
+        has_payload = true
+        payload = move b
+    } else if control == SERVICE_CTRL_PRESHUTDOWN {
+        req_acc = ACCEPT_PRESHUTDOWN
+        if cb != 0u64 {
+            if data_va == 0u64 || cb > SCM_MAX_EVENT_DATA {
+                return .Handled(u32_to_rax(ERROR_INVALID_PARAMETER))
+            }
+            let .Some(b) = guest_io_read_bytes(data_va, cb) else {
+                return .Handled(u32_to_rax(ERROR_NOACCESS))
+            }
+            has_payload = true
+            payload = move b
+        }
+    } else if control == SERVICE_CTRL_USERMODEREBOOT {
+        if cb < 16u64 || data_va == 0u64 || cb > SCM_MAX_EVENT_DATA {
+            return .Handled(u32_to_rax(ERROR_INVALID_PARAMETER))
+        }
+        let .Some(b) = guest_io_read_bytes(data_va, cb) else {
+            return .Handled(u32_to_rax(ERROR_NOACCESS))
+        }
+        req_acc = ACCEPT_USER_LOGOFF
+        has_payload = true
+        payload = move b
+    } else {
+        return .Handled(u32_to_rax(ERROR_INVALID_PARAMETER))
+    }
+    let tok = match (try SechostCfgmgrHost.open_effective_impersonation_token()) {
+        .Ok(t) => t
+        .Err(e) => {
+            let code = if e.code == 1347u32 { ERROR_ACCESS_DENIED } else { e.code }
+            return .Handled(u32_to_rax(code))
+        }
+    }
+    SechostCfgmgrHost.nt_close(tok)
+    if control == SERVICE_CTRL_SESSIONCHANGE && (event_type == 0xFFFF_FFFFu32 || event_type == 0xFFFF_FFFEu32) {
+        return .Handled(u32_to_rax(ERROR_SUCCESS))
+    }
+    let scm = match (try SechostCfgmgrHost.scm_open_manager(SC_MANAGER_ALL_ACCESS)) {
+        .Ok(h) => h
+        .Err(e) => return .Handled(u32_to_rax(e.code))
+    }
+    let active = match (try SechostCfgmgrHost.scm_enum_active_win32(scm)) {
+        .Ok(list) => move list
+        .Err(e) => {
+            SechostCfgmgrHost.scm_close(scm)
+            return .Handled(u32_to_rax(e.code))
+        }
+    }
+    if control == SERVICE_CTRL_PRESHUTDOWN {
+        let .Some(st) = SechostCfgmgrStateLease.take() else {
+            SechostCfgmgrHost.scm_close(scm)
+            return .StateUnavailable
+        }
+        if st.preshutdown_in_progress {
+            SechostCfgmgrStateLease.put(move st)
+            SechostCfgmgrHost.scm_close(scm)
+            return .Handled(u32_to_rax(ERROR_SHUTDOWN_IN_PROGRESS))
+        }
+        st.preshutdown_in_progress = true
+        let registered = std.mem.replace(mut st.preshutdown_restart, Set.new())
+        SechostCfgmgrStateLease.put(move st)
+        let delivered: Set<str> = Set.new()
+        for i in 0u64..active.len() {
+            let item = active[i]
+            if (item.controls_accepted & req_acc) == 0u32 { continue }
+            let low = ascii_to_lower(item.name)
+            if registered.contains(low) && delivered.insert(move low) {
+                svc_deliver_broadcast_u(scm, item.name, control, event_type, has_payload, payload.view_of())
+            }
+        }
+        for i in 0u64..active.len() {
+            let item = active[i]
+            if (item.controls_accepted & req_acc) == 0u32 { continue }
+            let low = ascii_to_lower(item.name)
+            if delivered.insert(move low) {
+                svc_deliver_broadcast_u(scm, item.name, control, event_type, has_payload, payload.view_of())
+            }
+        }
+        if SechostCfgmgrStateLease.take() is .Some(st2) {
+            st2.preshutdown_in_progress = false
+            SechostCfgmgrStateLease.put(move st2)
+        }
+        SechostCfgmgrHost.scm_close(scm)
+        return .Handled(u32_to_rax(ERROR_SUCCESS))
+    }
+    for i in 0u64..active.len() {
+        let item = active[i]
+        if (item.controls_accepted & req_acc) != 0u32 {
+            svc_deliver_broadcast_u(scm, item.name, control, event_type, has_payload, payload.view_of())
+        }
+    }
+    SechostCfgmgrHost.scm_close(scm)
+    .Handled(u32_to_rax(ERROR_SUCCESS))
+}
+
+/// Dispatch `I_ScBroadcastServiceControlMessage` (47) and `I_ScSendTSMessage`
+/// (56) without holding `SechostCfgmgrState` across outbound service callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> SechostCfgmgrUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    SechostCfgmgrHost,
+    SechostCfgmgrStateLease,
+} {
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    match id {
+        47u32 | 56u32 => op_broadcast_unlocked(a.u32(0u64), a.u32(1u64), a.u32(2u64), a.r9)
+        _ => .Fallback
+    }
+}

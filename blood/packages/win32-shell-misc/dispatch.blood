@@ -46,6 +46,38 @@ pub const INTERNAL_MIRROR_ICON_VA: u64 = DISPATCH_COM_BASE + (COM_METHOD_COUNT *
 /// Exclusive upper bound of internal COM vtable dispatch tokens and reserved internal host-dispatch slots.
 pub const DISPATCH_COM_END: u64 = DISPATCH_COM_BASE + ((COM_METHOD_COUNT + INTERNAL_SLOT_COUNT) * DISPATCH_STRIDE)
 
+priv const DWMP_GET_COLORIZATION_PARAMS_VA: u64 = 0xFFFF_4000_9000_0180u64
+
+priv fn dwm_get_colorization_color_with_hook(
+    state: ShellMiscState,
+    pcr_va: u64,
+    pf_opaque_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, GuestCallHook } {
+    if pcr_va == 0u64 || pf_opaque_va == 0u64 { return E_INVALIDARG }
+    let saved_le = get_last_error()
+    defer set_last_error(saved_le)
+    let ps = port_guest_mem.GuestMemSys.page_size()
+    let sz = if ps >= 4096u64 { ps } else { 4096u64 }
+    if (try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false)) is .Ok(buf) {
+        defer { let _ = port_guest_mem.GuestMemSys.vm_free(buf, sz) }
+        port_guest_mem.GuestMemSys.zero(buf, 32u64)
+        if GuestCallHook.call4(DWMP_GET_COLORIZATION_PARAMS_VA, buf, 0u64, 0u64, 0u64) is .Some(hr_u) {
+            if low_u32(hr_u).cast_signed() == S_OK {
+                if guest_read_u32(buf) is .Some(argb) {
+                    if guest_read_u32(buf + 24u64) is .Some(op_raw) {
+                        let opaque: u32 = if op_raw != 0u32 { 1u32 } else { 0u32 }
+                        if !guest_write_u32(pcr_va, argb) || !guest_write_u32(pf_opaque_va, opaque) {
+                            return E_INVALIDARG
+                        }
+                        return S_OK
+                    }
+                }
+            }
+        }
+    }
+    dwm_get_colorization_color(state, pcr_va, pf_opaque_va)
+}
+
 // Notable Windows PE ordinals.
 pub const ORD_INIT_COMMON_CONTROLS: u16 = 17
 pub const ORD_DPA_CREATE: u16 = 328
@@ -773,7 +805,7 @@ pub fn dispatch_shell_misc_id(
         }
         EXP_DWM_ENABLE_COMPOSITION => .Some(i32_to_rax(dwm_enable_composition(low_u32(a.rcx))))
         EXP_DWM_GET_COLORIZATION_COLOR => {
-            .Some(i32_to_rax(dwm_get_colorization_color(state, a.rcx, a.rdx)))
+            .Some(i32_to_rax(dwm_get_colorization_color_with_hook(state, a.rcx, a.rdx)))
         }
         EXP_DWM_GET_COMPOSITION_TIMING_INFO => {
             .Some(i32_to_rax(dwm_get_composition_timing_info(state, a.rcx, a.rdx)))

@@ -677,6 +677,31 @@ priv fn nb_event_is_valid(h: u64) -> bool needs {
     nb_handle_kind(h) == .Some(NB_HANDLE_EVENT)
 }
 
+priv fn nb_event_validate_modify(h: u64) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !nb_event_is_valid(h) { return NB_ERR_INVALID_HANDLE }
+    let out_va = nb_scratch_alloc(8u64)
+    if out_va == 0u64 { return NB_ERR_NOT_ENOUGH_MEMORY }
+    defer nb_scratch_free(out_va)
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let saved_le = win32_rt_base.tls_get_last_error()
+    win32_rt_base.tls_set_last_error(0u32)
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 7] = [std.u64.MAX, h, std.u64.MAX, out_va, 0x0002u64, 0u64, 0u64]
+    let rc = nb_peer_call_rep(0x64u64, "kernel32.dll", "DuplicateHandle", args, false, mut rep)
+    let call_le = win32_rt_base.tls_get_last_error()
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        let dup = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        if dup != 0u64 { let _ = nb_close_handle(dup) }
+        return NB_ERR_SUCCESS
+    }
+    let err = if rep.win32_err != 0u32 { rep.win32_err } else { call_le }
+    if err == 5u32 { 5u32 } else { NB_ERR_INVALID_HANDLE }
+}
+
 priv fn nb_event_set(h: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,

@@ -146,9 +146,34 @@ priv fn shorten_path_units(raw: [u16], b_short: i32) -> Option<Vec<u16>> needs {
 priv fn search_path_single(name: [u16]) -> Option<Vec<u16>> needs { Shell32BHost } {
     if name.len() == 0u64 || name.len() >= MAX_PATH_CHARS { return .None }
     let s = utf16_units_to_str_lossy(name)
-    let .Some(found) = Shell32BHost.search_path_w(s) else { return .None }
-    let u = str_to_u16s(found)
-    if u.is_empty() || u.len() >= MAX_PATH_CHARS { .None } else { .Some(move u) }
+    if Shell32BHost.search_path_w(s) is .Some(found) {
+        let u = str_to_u16s(found)
+        if !u.is_empty() && u.len() < MAX_PATH_CHARS { return .Some(move u) }
+    }
+    let cwd = match Shell32BHost.get_current_directory_w() {
+        .Some(c) if !c.is_empty() => move c
+        _ => Shell32BHost.get_cwd()
+    }
+    if cwd.is_empty() { return .None }
+    let cand = if cwd.ends_with("\\") || cwd.ends_with("/") {
+        "$cwd$s"
+    } else {
+        "$cwd\\$s"
+    }
+    if Shell32BHost.find_first_file_w(cand) is .Found { handle, data } {
+        Shell32BHost.find_close(handle)
+        if data.len() >= 4u64 {
+            let attrs = data[0u64].to_u32()
+                | (data[1u64].to_u32() << 8u32)
+                | (data[2u64].to_u32() << 16u32)
+                | (data[3u64].to_u32() << 24u32)
+            if (attrs & 0x0000_0010u32) == 0u32 {
+                let u = str_to_u16s(cand)
+                if !u.is_empty() && u.len() < MAX_PATH_CHARS { return .Some(move u) }
+            }
+        }
+    }
+    .None
 }
 
 priv fn search_path_programs(base: [u16]) -> Option<Vec<u16>> needs { Shell32BHost } {

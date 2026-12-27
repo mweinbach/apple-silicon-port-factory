@@ -422,7 +422,7 @@ priv fn svc_read_valid_name(va: u64) -> str needs { port_guest_mem.GuestMemSys, 
 priv fn svc_check_acl(svc: u64, desired: u32) -> u32 needs { SechostCfgmgrHost } {
     let tok = match (try SechostCfgmgrHost.open_effective_impersonation_token()) {
         .Ok(t) => t
-        .Err(e) => return e.code
+        .Err(e) => return if e.code == 1347u32 { ERROR_ACCESS_DENIED } else { e.code }
     }
     let sd = match (try SechostCfgmgrHost.scm_query_security(svc, 0x7u32)) {
         .Ok(b) => move b
@@ -828,7 +828,7 @@ pub fn op_i_sc_broadcast_service_control_message(
     }
     let tok = match (try SechostCfgmgrHost.open_effective_impersonation_token()) {
         .Ok(t) => t
-        .Err(e) => return e.code
+        .Err(e) => return if e.code == 1347u32 { ERROR_ACCESS_DENIED } else { e.code }
     }
     SechostCfgmgrHost.nt_close(tok)
     if control == SERVICE_CTRL_SESSIONCHANGE && (event_type == 0xFFFF_FFFFu32 || event_type == 0xFFFF_FFFEu32) {

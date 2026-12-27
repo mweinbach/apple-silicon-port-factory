@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Copyright (c) Port Factory contributors.
+// Interface contracts follow Windows SDK mfobjects.h (IMFByteStream) and
+// win32_mf_core (Wave W3 slot 0x33).
+// Lazy read-only multi-span `IMFByteStream` view over a retained parent
+// `IMFByteStream`, dispatched unlocked via `MfCoreStateLease` so outbound
+// reads observe live parent state (and return `E_POINTER` on invalidated
+// guest vtables) without eagerly copying spans or holding `MfCoreState`.
+namespace win32_mf_core
+
+/// Internal unexported VA (`parent_va, spans_va, span_count, out_va -> HRESULT`).
+pub const INTERNAL_CREATE_SPAN_STREAM_VA: u64 = 0xFFFF_4000_33F0_0000u64
+
+priv const SPAN_STREAM_MAX_SPANS: u64 = 65_536u64
+
+@derive(Copy, Default, Eq, Show)
+pub struct SpanRange {
+    pub off: u64 = 0u64
+    pub len: u64 = 0u64
+}
+
+pub struct SpanStreamObj {
+    pub base_va: u64
+    pub refs: u32
+    pub parent_va: u64
+    pub spans: Vec<SpanRange>
+    pub total_len: u64
+    pub pos: u64
+    pub closed: bool
+}
+
+priv fn read_span_table(spans_va: u64, span_count: u64) -> Result<(Vec<SpanRange>, u64), i32> needs {
+    port_guest_mem.GuestMemSys,
+    MfCoreHost,
+} {
+    if span_count > SPAN_STREAM_MAX_SPANS { return .Err(E_OUTOFMEMORY) }
+    if span_count == 0u64 { return .Ok(([], 0u64)) }
+    let .Some(bytes) = checked_mul64(span_count, 16u64) else { return .Err(E_OUTOFMEMORY) }
+    if spans_va == 0u64 || !readable(spans_va, bytes) { return .Err(E_POINTER) }
+    let out: Vec<SpanRange> = Vec.with_capacity(span_count)
+    let total: u64 = 0u64
+    for i in 0u64..span_count {
+        let base = spans_va + i * 16u64
+        let .Some(off) = guest_rd_u64(base) else { return .Err(E_POINTER) }
+        let .Some(len) = guest_rd_u64(base + 8u64) else { return .Err(E_POINTER) }
+        if checked_add64(off, len).is_none() { return .Err(E_INVALIDARG) }
+        let .Some(nt) = checked_add64(total, len) else { return .Err(E_OUTOFMEMORY) }
+        total = nt
+        if len > 0u64 {
+            out.push(SpanRange { off, len })
+        }
+    }
+    .Ok((move out, total))
+}
+
+priv fn span_stream_insert(
+    mut st: MfCoreState,
+    parent_va: u64,
+    move spans: Vec<SpanRange>,
+    total_len: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if st.destroyed { return .None }
+    let .Some(id) = alloc_obj_id(mut st) else { return .None }
+    let .Some(base_va) = alloc_com_header(mut st, KIND_SPAN_STREAM, id, [VT_INDEX_BYTE_STREAM]) else {
+        return .None
+    }
+    st.span_streams.insert(id, SpanStreamObj {
+        base_va
+        refs: 1u32
+        parent_va
+        spans: move spans
+        total_len
+        pos: 0u64
+        closed: false
+    })
+    .Some(base_va)
+}
+
+priv fn create_span_stream_sync(
+    mut st: MfCoreState,
+    parent_va: u64,
+    spans_va: u64,
+    span_count: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCoreHost } {
+    if out_va == 0u64 || !writable_guest(st, out_va, 8u64) { return E_POINTER }
+    write_null_out(out_va)
+    if parent_va == 0u64 { return E_POINTER }
+    if validated_com_method(parent_va, 1u32) is .Err(hr) { return hr }
+    let (spans, total_len) = match read_span_table(spans_va, span_count) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    let _ = com_call_hr(mut st, parent_va, 1u32, [])
+    let .Some(base_va) = span_stream_insert(mut st, parent_va, move spans, total_len) else {
+        com_release(mut st, parent_va)
+        return E_OUTOFMEMORY
+    }
+    let _ = guest_wr_u64(out_va, base_va)
+    S_OK
+}
+
+priv fn create_span_stream_u(a: Win64Args) -> MfCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    MfCoreHost,
+    MfCoreStateLease,
+} {
+    let parent_va = a.rcx
+    let spans_va = a.rdx
+    let span_count = a.r8
+    let out_va = a.r9
+    if out_va == 0u64 { return .Handled(hr_to_rax(E_POINTER)) }
+    if !guest_wr_u64(out_va, 0u64) { return .Handled(hr_to_rax(E_POINTER)) }
+    if parent_va == 0u64 { return .Handled(hr_to_rax(E_POINTER)) }
+    if validated_com_method(parent_va, 1u32) is .Err(hr) { return .Handled(hr_to_rax(hr)) }
+    let (spans, total_len) = match read_span_table(spans_va, span_count) {
+        .Ok(v) => v
+        .Err(hr) => return .Handled(hr_to_rax(hr))
+    }
+    mfc_com_add_ref_u(parent_va)
+    let .Some(st) = MfCoreStateLease.take() else {
+        mfc_com_release_u(parent_va)
+        return .StateUnavailable
+    }
+    let base_opt = span_stream_insert(mut st, parent_va, move spans, total_len)
+    MfCoreStateLease.put(move st)
+    let .Some(base_va) = base_opt else {
+        mfc_com_release_u(parent_va)
+        return .Handled(hr_to_rax(E_OUTOFMEMORY))
+    }
+    let _ = guest_wr_u64(out_va, base_va)
+    .Handled(hr_to_rax(S_OK))
+}
+
+priv fn plan_span_chunks(spans: [SpanRange], start: u64, want: u64) -> Vec<SpanRange> {
+    let plan: Vec<SpanRange> = []
+    if want == 0u64 { return move plan }
+    let rem = want
+    let cursor: u64 = 0u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        let sp_end = cursor + sp.len
+        if sp_end > start && rem > 0u64 {
+            let skip = if start > cursor { start - cursor } else { 0u64 }
+            let avail = sp.len - skip
+            let take = if avail < rem { avail } else { rem }
+            plan.push(SpanRange { off: sp.off + skip, len: take })
+            rem -= take
+        }
+        cursor = sp_end
+        if rem == 0u64 { break }
+    }
+    move plan
+}
+
+priv fn span_stream_slot_u(slot: u32, a: Win64Args) -> MfCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    MfCoreHost,
+    MfCoreStateLease,
+} {
+    let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
+    let .Some(entry) = lookup_com(st, a.rcx, KIND_SPAN_STREAM) else {
+        MfCoreStateLease.put(move st)
+        return .Fallback
+    }
+    if slot == 0u32 {
+        if a.r8 == 0u64 || !writable_guest(st, a.r8, 8u64) {
+            MfCoreStateLease.put(move st)
+            return .Handled(hr_to_rax(E_POINTER))
+        }
+        write_null_out(a.r8)
+        let .Some(iid) = read_guest_guid(a.rdx) else {
+            MfCoreStateLease.put(move st)
+            return .Handled(hr_to_rax(E_POINTER))
+        }
+        if iid != IID_IUNKNOWN && iid != IID_IMFBYTESTREAM {
+            MfCoreStateLease.put(move st)
+            return .Handled(hr_to_rax(E_NOINTERFACE))
+        }
+        if st.span_streams.remove(entry.id) is .Some(obj) {
+            obj.refs += 1u32
+            st.span_streams.insert(entry.id, move obj)
+        }
+        let _ = guest_wr_u64(a.r8, entry.base)
+        MfCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(S_OK))
+    }
+    if slot == 1u32 {
+        let r: u64 = if st.span_streams.remove(entry.id) is .Some(obj) {
+            obj.refs += 1u32
+            let nr = obj.refs.to_u64()
+            st.span_streams.insert(entry.id, move obj)
+            nr
+        } else {
+            0u64
+        }
+        MfCoreStateLease.put(move st)
+        return .Handled(r)
+    }
+    if slot == 2u32 {
+        let .Some(obj) = st.span_streams.remove(entry.id) else {
+            MfCoreStateLease.put(move st)
+            return .Handled(0u64)
+        }
+        if obj.refs > 1u32 {
+            obj.refs -= 1u32
+            let nr = obj.refs.to_u64()
+            st.span_streams.insert(entry.id, move obj)
+            MfCoreStateLease.put(move st)
+            return .Handled(nr)
+        }
+        let base_va = obj.base_va
+        let parent_va = obj.parent_va
+        free_com_header(mut st, base_va, 1u32)
+        MfCoreStateLease.put(move st)
+        mfc_com_release_u(parent_va)
+        return .Handled(0u64)
+    }
+    let .Some(obj) = st.span_streams.remove(entry.id) else {
+        MfCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    if slot == 17u32 {
+        obj.closed = true
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(S_OK))
+    }
+    if obj.closed {
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(MF_E_SHUTDOWN))
+    }
+    let parent = obj.parent_va
+    let total_len = obj.total_len
+    let cur_pos = obj.pos
+    if slot == 3u32 {
+        let ok = a.rdx != 0u64 && writable_guest(st, a.rdx, 4u64)
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        if !ok { return .Handled(hr_to_rax(E_POINTER)) }
+        let _ = guest_wr_u32(a.rdx, MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE)
+        return .Handled(hr_to_rax(S_OK))
+    }
+    if slot == 4u32 || slot == 6u32 {
+        let ok = a.rdx != 0u64 && writable_guest(st, a.rdx, 8u64)
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        if !ok { return .Handled(hr_to_rax(E_POINTER)) }
+        let _ = guest_wr_u64(a.rdx, if slot == 4u32 { total_len } else { cur_pos })
+        return .Handled(hr_to_rax(S_OK))
+    }
+    if slot == 7u32 {
+        let new_pos = a.rdx
+        let hr = if new_pos > total_len {
+            E_INVALIDARG
+        } else {
+            obj.pos = new_pos
+            S_OK
+        }
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(hr))
+    }
+    if slot == 8u32 {
+        let ok = a.rdx != 0u64 && writable_guest(st, a.rdx, 4u64)
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        if !ok { return .Handled(hr_to_rax(E_POINTER)) }
+        let _ = guest_wr_u32(a.rdx, if cur_pos >= total_len { 1u32 } else { 0u32 })
+        return .Handled(hr_to_rax(S_OK))
+    }
+    if slot == 15u32 {
+        let origin = a.u32(1u64)
+        let delta = a.r8.cast_signed()
+        let out_pos = a.arg(4u64)
+        let base_opt: Option<i64> = if origin == 0u32 {
+            .Some(0i64)
+        } else if origin == 1u32 {
+            .Some(cur_pos.cast_signed())
+        } else if origin == 2u32 {
+            .Some(total_len.cast_signed())
+        } else {
+            .None
+        }
+        let hr: i32 = match base_opt {
+            .None => E_INVALIDARG
+            .Some(b) => match (try std.i64.checked_add(b, delta)) {
+                .Ok(np) if np >= 0i64 && np.cast_unsigned() <= total_len => {
+                    let up = np.cast_unsigned()
+                    if out_pos != 0u64 && !writable_guest(st, out_pos, 8u64) {
+                        E_POINTER
+                    } else {
+                        obj.pos = up
+                        if out_pos != 0u64 { let _ = guest_wr_u64(out_pos, up) }
+                        S_OK
+                    }
+                }
+                _ => E_INVALIDARG
+            }
+        }
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(hr))
+    }
+    if slot != 9u32 {
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        let hr = if slot == 16u32 { S_OK } else { E_NOTIMPL }
+        return .Handled(hr_to_rax(hr))
+    }
+    let pb = a.rdx
+    let cb = a.u32(2u64).to_u64()
+    let pcb = a.r9
+    if pcb == 0u64 || !writable_guest(st, pcb, 4u64) || (cb != 0u64 && (pb == 0u64 || !writable_guest(st, pb, cb))) {
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(E_POINTER))
+    }
+    let _ = guest_wr_u32(pcb, 0u32)
+    if cb == 0u64 || cur_pos >= total_len {
+        st.span_streams.insert(entry.id, move obj)
+        MfCoreStateLease.put(move st)
+        return .Handled(hr_to_rax(S_OK))
+    }
+    let avail = total_len - cur_pos
+    let want = if cb < avail { cb } else { avail }
+    let plan = plan_span_chunks(obj.spans.view_of(), cur_pos, want)
+    st.span_streams.insert(entry.id, move obj)
+    MfCoreStateLease.put(move st)
+
+    let saved_pos = match mfc_com_get_u64_u(parent, 6u32) {
+        .Ok(p) => p
+        .Err(hr) => return .Handled(hr_to_rax(hr))
+    }
+    let .Some(sc) = mfc_scratch_alloc_u(8u64) else {
+        return .Handled(hr_to_rax(E_OUTOFMEMORY))
+    }
+    let total_read: u64 = 0u64
+    let err_hr: i32 = S_OK
+    for i in 0u64..plan.len() {
+        let ch = plan[i]
+        let shr = mfc_com_call_hr_u(parent, 7u32, [ch.off])
+        if shr < 0 {
+            err_hr = shr
+            break
+        }
+        let _ = guest_wr_u32(sc, 0u32)
+        let rhr = mfc_com_call_hr_u(parent, 9u32, [pb + total_read, ch.len, sc])
+        if rhr < 0 {
+            err_hr = rhr
+            break
+        }
+        let got = (guest_rd_u32(sc) ?? 0u32).to_u64()
+        if got > ch.len {
+            err_hr = E_FAIL
+            break
+        }
+        total_read += got
+        if got < ch.len { break }
+    }
+    mfc_scratch_free_u(sc)
+    let restore_hr = mfc_com_call_hr_u(parent, 7u32, [saved_pos])
+    if total_read > 0u64 {
+        if MfCoreStateLease.take() is .Some(st2) {
+            if st2.span_streams.remove(entry.id) is .Some(o2) {
+                o2.pos += total_read
+                st2.span_streams.insert(entry.id, move o2)
+            }
+            MfCoreStateLease.put(move st2)
+        }
+    }
+    if err_hr < 0 { return .Handled(hr_to_rax(err_hr)) }
+    if restore_hr < 0 { return .Handled(hr_to_rax(restore_hr)) }
+    let _ = guest_wr_u32(pcb, total_read.to_u32())
+    .Handled(hr_to_rax(S_OK))
+}

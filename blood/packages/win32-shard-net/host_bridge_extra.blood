@@ -69,15 +69,20 @@ priv fn nb_open_thread_token(access: u32, open_as_self: bool) -> Result<u64, u32
     defer nb_scratch_free(out_va)
     port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
     let cur_thr = 0xFFFF_FFFF_FFFF_FFFEu64
+    let saved_le = win32_rt_base.tls_get_last_error()
+    win32_rt_base.tls_set_last_error(0u32)
+    defer win32_rt_base.tls_set_last_error(saved_le)
     let rep = port_wave_abi.WaveHostRep.zero()
     let args: [u64; 4] = [cur_thr, access.to_u64(), if open_as_self { 1u64 } else { 0u64 }, out_va]
-    let rc = nb_peer_call_rep(0x5Bu64, "advapi32.dll", "OpenThreadToken", args, true, mut rep)
+    let rc = nb_peer_call_rep(0x5Bu64, "advapi32.dll", "OpenThreadToken", args, false, mut rep)
+    let call_le = win32_rt_base.tls_get_last_error()
     if rc != port_wave_abi.WAVE_HOST_OK { return .Err(NB_ERR_NOT_SUPPORTED) }
     if rep.r0 != 0u64 {
         let tok = port_guest_mem.GuestMemSys.rd_u64(out_va)
         if tok != 0u64 { return .Ok(tok) }
     }
-    .Err(if rep.win32_err != 0u32 { rep.win32_err } else { NB_ERR_NOT_SUPPORTED })
+    let err = if rep.win32_err != 0u32 { rep.win32_err } else if call_le != 0u32 { call_le } else { NB_ERR_NOT_SUPPORTED }
+    .Err(err)
 }
 
 priv fn nb_access_check_thread_token(
@@ -241,13 +246,15 @@ priv fn nb_release_thread_privileges(frame_id: u64, installed_self: bool) needs 
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
     let prev = Vec.zeroed_u8(1024u64)
-    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE)
+    // WAVE_OP_SHARED_HANDLE_REMOVE drops extra payload; lookup first to recover previous TOKEN_PRIVILEGES.
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
     req.a0 = NB_KIND_PRIV_FRAME
     req.a1 = frame_id
     let rep = port_wave_abi.WaveHostRep.zero()
     let empty: [u8; 0] = []
     let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut prev.view_of_mut())
     if rc == port_wave_abi.WAVE_HOST_OK {
+        let _ = nb_fwd(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, [NB_KIND_PRIV_FRAME, frame_id])
         let tok = rep.r0
         let n = std.num.min(rep.out_len.to_u64(), 1024u64)
         if !installed_self && tok != 0u64 && n >= 4u64 {

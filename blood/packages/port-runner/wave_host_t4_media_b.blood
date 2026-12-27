@@ -465,17 +465,26 @@ priv fn wave_media_op_payload_bs(
             total = nt
             i += 16u64
         }
-        i = 0u64
-        while i + 16u64 <= raw.len() {
-            let off = wave_rd_u64_le(raw.view_of(), i) ?? 0u64
-            let slen = wave_rd_u64_le(raw.view_of(), i + 8u64) ?? 0u64
-            let rhr = wave_media_bs_read_into(ctx, parent_va, off, slen, mut payload)
-            if rhr != WM_HR_S_OK {
-                rep.r0 = rhr
-                return port_wave_abi.WAVE_HOST_OK
-            }
-            i += 16u64
+        let .Some(sc) = wave_media_scratch_alloc(16u64 + raw.len()) else {
+            rep.r0 = WM_HR_E_OUTOFMEMORY
+            return port_wave_abi.WAVE_HOST_OK
         }
+        defer wave_media_scratch_free(sc)
+        let out_va = sc.0
+        let spans_va = if raw.is_empty() { 0u64 } else { sc.0 + 16u64 }
+        port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+        if !raw.is_empty() {
+            let _ = (try port_guest_mem.write_from(spans_va, raw.view_of())).is_ok()
+        }
+        let ca: [u64; 4] = [parent_va, spans_va, raw.len() / 16u64, out_va]
+        let (crc, cr) = wave_media_call_va(ctx, WM_PEER_MFC_CREATE_SPAN_BS, ca)
+        if crc != port_wave_abi.WAVE_HOST_OK {
+            rep.r0 = WM_HR_E_NOTIMPL
+            return port_wave_abi.WAVE_HOST_OK
+        }
+        rep.r0 = u32_lo(cr.r0).to_u64()
+        rep.r1 = port_guest_mem.GuestMemSys.rd_u64(out_va)
+        return port_wave_abi.WAVE_HOST_OK
     } else {
         rep.r0 = WM_HR_E_INVALIDARG
         return port_wave_abi.WAVE_HOST_OK

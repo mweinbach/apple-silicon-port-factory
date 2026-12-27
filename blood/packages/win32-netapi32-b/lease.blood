@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32/netbios_helpers.rs.
+// Copyright (c) Port Factory contributors.
+
+/// Ownership-transfer lease service and unlocked cross-thread wait dispatchers
+/// for `win32_netapi32_b` (slot `0x5C`), releasing `NetApi32BState` across
+/// blocking `NCBLISTEN`, `NCBRECV`, and `NetpNetBiosReceive` waits and retrying
+/// short slot contention on concurrent NetBIOS calls.
+namespace win32_netapi32_b
+
+/// Ownership-transfer lease over `NetApi32BState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_netapi32_b` contract).
+pub service NetApi32BStateLease {
+    fn take() -> Option<NetApi32BState>
+    fn put(move st: NetApi32BState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum NetApi32BUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv const NB_LEASE_MAX_RETRIES: u32 = 500u32
+priv const NB_DEFAULT_WAIT_MS: u64 = 10_000u64
+priv const NB_MAX_WAIT_MS: u64 = 15_000u64
+priv const NB_MAX_POLL_ITERS: u64 = 10_000u64
+
+priv fn nb_now_ms() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let freq = port_guest_mem.cntfrq()
+    if freq == 0u64 { return 0u64 }
+    let cnt = port_guest_mem.cntvct()
+    (cnt / freq) * 1000u64 + ((cnt % freq) * 1000u64) / freq
+}
+
+@overflow(wrap)
+priv fn nb_elapsed_ms(start_ms: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    nb_now_ms() - start_ms
+}
+
+priv fn nb_rto_budget_ms(rto_ticks: u8) -> u64 {
+    if rto_ticks == 0u8 { return NB_DEFAULT_WAIT_MS }
+    let ms = rto_ticks.to_u64() * 500u64
+    if ms > NB_MAX_WAIT_MS { NB_MAX_WAIT_MS } else { ms }
+}
+
+priv fn nb_take_lease() -> Option<NetApi32BState> needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+    NetApi32BStateLease,
+} {
+    for _ in 0u32..NB_LEASE_MAX_RETRIES {
+        if NetApi32BStateLease.take() is .Some(st) { return .Some(move st) }
+        NetApi32BHost.sleep_ms(1u32)
+    }
+    .None
+}
+
+priv fn nb_listen_unlocked(
+    pncb: u64,
+    lana: u8,
+    name: [u8; 16],
+    callname: [u8; 16],
+    rto: u8,
+) -> NetApi32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+    NetApi32BStateLease,
+} {
+    if nb_validate_ncb_name(name, false) is .Err(e) {
+        return .Handled(nb_wr_status(pncb, e).to_u64())
+    }
+    if nb_validate_ncb_name(callname, true) is .Err(e) {
+        return .Handled(nb_wr_status(pncb, e).to_u64())
+    }
+    let flt: Option<[u8; 16]> = if callname[0u64] == 42u8 { .None } else { .Some(callname) }
+    let .Some(st0) = nb_take_lease() else { return .StateUnavailable }
+    if st0.destroyed {
+        NetApi32BStateLease.put(move st0)
+        return .Handled(NRC_INVADDRESS.to_u64())
+    }
+    if !st0.nb_adapters.contains(lana) {
+        NetApi32BStateLease.put(move st0)
+        return .Handled(nb_wr_status(pncb, NRC_BRIDGE).to_u64())
+    }
+    let _ = nb_wr_status(pncb, NRC_PENDING)
+    let (epoch, lid) = match netbios_listen_begin(mut st0, lana, name, flt, rto) {
+        .Ok(pair) => pair
+        .Err(e) => {
+            NetApi32BStateLease.put(move st0)
+            return .Handled(nb_wr_status(pncb, e).to_u64())
+        }
+    }
+    NetApi32BStateLease.put(move st0)
+
+    let start_ms = nb_now_ms()
+    let budget_ms = nb_rto_budget_ms(rto)
+    let iters: u64 = 0u64
+    loop {
+        let .Some(st) = nb_take_lease() else { return .StateUnavailable }
+        match netbios_listen_poll(mut st, lana, epoch, lid) {
+            .Matched { lsn: mlsn, caller_name } => {
+                NetApi32BStateLease.put(move st)
+                let _ = guest_wr_u8(pncb + NCB_OFF_LSN, mlsn)
+                let _ = guest_wr_bytes(pncb + NCB_OFF_CALLNAME, caller_name)
+                return .Handled(nb_wr_status(pncb, NRC_GOODRET).to_u64())
+            }
+            .Cancelled => {
+                NetApi32BStateLease.put(move st)
+                return .Handled(nb_wr_status(pncb, NRC_CMDCAN).to_u64())
+            }
+            .Waiting => {
+                if iters >= NB_MAX_POLL_ITERS || nb_elapsed_ms(start_ms) >= budget_ms {
+                    netbios_listen_cancel(mut st, lana, lid)
+                    NetApi32BStateLease.put(move st)
+                    return .Handled(nb_wr_status(pncb, NRC_CMDTMO).to_u64())
+                }
+                NetApi32BStateLease.put(move st)
+            }
+        }
+        NetApi32BHost.sleep_ms(if iters < 16u64 { 1u32 } else { 2u32 })
+        iters += 1u64
+    }
+}
+
+priv fn nb_recv_unlocked(
+    pncb: u64,
+    lana: u8,
+    lsn: u8,
+    buf_va: u64,
+    max_len: u64,
+) -> NetApi32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+    NetApi32BStateLease,
+} {
+    if buf_va == 0u64 || (max_len > 0u64 && !writable(buf_va, max_len, 1u64)) {
+        return .Handled(nb_wr_status(pncb, NRC_BADDR).to_u64())
+    }
+    let .Some(st0) = nb_take_lease() else { return .StateUnavailable }
+    if st0.destroyed {
+        NetApi32BStateLease.put(move st0)
+        return .Handled(NRC_INVADDRESS.to_u64())
+    }
+    if !st0.nb_adapters.contains(lana) {
+        NetApi32BStateLease.put(move st0)
+        return .Handled(nb_wr_status(pncb, NRC_BRIDGE).to_u64())
+    }
+    let _ = nb_wr_status(pncb, NRC_PENDING)
+    let first = netbios_recv_begin(mut st0, lana, lsn, max_len)
+    NetApi32BStateLease.put(move st0)
+    let (epoch, sid, rto_ticks) = match first {
+        .Data { chunk, incomplete } => {
+            if !chunk.is_empty() { let _ = guest_wr_bytes(buf_va, chunk.view_of()) }
+            let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, chunk.len().to_u16())
+            let rc = if incomplete { NRC_INCOMP } else { NRC_GOODRET }
+            return .Handled(nb_wr_status(pncb, rc).to_u64())
+        }
+        .Closed { nrc, .. } => {
+            let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, 0u16)
+            return .Handled(nb_wr_status(pncb, nrc).to_u64())
+        }
+        .Waiting { epoch, session_id, rto_ticks } => (epoch, session_id, rto_ticks)
+    }
+
+    let start_ms = nb_now_ms()
+    let budget_ms = nb_rto_budget_ms(rto_ticks)
+    let iters: u64 = 0u64
+    loop {
+        if iters >= NB_MAX_POLL_ITERS || nb_elapsed_ms(start_ms) >= budget_ms {
+            let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, 0u16)
+            return .Handled(nb_wr_status(pncb, NRC_CMDTMO).to_u64())
+        }
+        NetApi32BHost.sleep_ms(if iters < 16u64 { 1u32 } else { 2u32 })
+        iters += 1u64
+        let .Some(st) = nb_take_lease() else { return .StateUnavailable }
+        let poll = netbios_recv_poll(mut st, lana, epoch, sid, lsn, max_len)
+        NetApi32BStateLease.put(move st)
+        match poll {
+            .Data { chunk, incomplete } => {
+                if !chunk.is_empty() { let _ = guest_wr_bytes(buf_va, chunk.view_of()) }
+                let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, chunk.len().to_u16())
+                let rc = if incomplete { NRC_INCOMP } else { NRC_GOODRET }
+                return .Handled(nb_wr_status(pncb, rc).to_u64())
+            }
+            .Closed { nrc, .. } => {
+                let _ = guest_wr_u16(pncb + NCB_OFF_LENGTH, 0u16)
+                return .Handled(nb_wr_status(pncb, nrc).to_u64())
+            }
+            .Waiting { .. } => {}
+        }
+    }
+}
+
+priv fn netp_recv_unlocked(
+    lana: u8,
+    lsn: u8,
+    buf_va: u64,
+    buf_size: u16,
+    event_handle: u64,
+    bytes_out_va: u64,
+) -> NetApi32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+    NetApi32BStateLease,
+} {
+    if !writable(bytes_out_va, 1u64, 2u64) { return .Handled(ERROR_INVALID_PARAMETER.to_u64()) }
+    let _ = guest_wr_u16(bytes_out_va, 0u16)
+    if buf_va == 0u64 { return .Handled(ERROR_INVALID_PARAMETER.to_u64()) }
+    let max_len = buf_size.to_u64()
+    if max_len > 0u64 && !writable(buf_va, max_len, 1u64) {
+        return .Handled(ERROR_INVALID_PARAMETER.to_u64())
+    }
+    if event_handle != 0u64 && !NetApi32BHost.event_is_valid(event_handle) {
+        return .Handled(ERROR_INVALID_HANDLE.to_u64())
+    }
+    let .Some(st0) = nb_take_lease() else { return .StateUnavailable }
+    let first = netbios_recv_begin(mut st0, lana, lsn, max_len)
+    NetApi32BStateLease.put(move st0)
+    let (epoch, sid, rto_ticks) = match first {
+        .Data { chunk, incomplete } => {
+            if !chunk.is_empty() { let _ = guest_wr_bytes(buf_va, chunk.view_of()) }
+            let _ = guest_wr_u16(bytes_out_va, chunk.len().to_u16())
+            if event_handle != 0u64 { NetApi32BHost.event_set(event_handle) }
+            let rc = if incomplete { nrc_to_api(NRC_INCOMP) } else { NERR_SUCCESS }
+            return .Handled(rc.to_u64())
+        }
+        .Closed { nrc, signal_event } => {
+            if signal_event && event_handle != 0u64 { NetApi32BHost.event_set(event_handle) }
+            return .Handled(nrc_to_api(nrc).to_u64())
+        }
+        .Waiting { epoch, session_id, rto_ticks } => {
+            if event_handle != 0u64 { NetApi32BHost.event_reset(event_handle) }
+            (epoch, session_id, rto_ticks)
+        }
+    }
+
+    let start_ms = nb_now_ms()
+    let budget_ms = nb_rto_budget_ms(rto_ticks)
+    let iters: u64 = 0u64
+    loop {
+        if iters >= NB_MAX_POLL_ITERS || nb_elapsed_ms(start_ms) >= budget_ms {
+            if event_handle != 0u64 { NetApi32BHost.event_set(event_handle) }
+            return .Handled(nrc_to_api(NRC_CMDTMO).to_u64())
+        }
+        NetApi32BHost.sleep_ms(if iters < 16u64 { 1u32 } else { 2u32 })
+        iters += 1u64
+        let .Some(st) = nb_take_lease() else { return .StateUnavailable }
+        let poll = netbios_recv_poll(mut st, lana, epoch, sid, lsn, max_len)
+        NetApi32BStateLease.put(move st)
+        match poll {
+            .Data { chunk, incomplete } => {
+                if !chunk.is_empty() { let _ = guest_wr_bytes(buf_va, chunk.view_of()) }
+                let _ = guest_wr_u16(bytes_out_va, chunk.len().to_u16())
+                if event_handle != 0u64 { NetApi32BHost.event_set(event_handle) }
+                let rc = if incomplete { nrc_to_api(NRC_INCOMP) } else { NERR_SUCCESS }
+                return .Handled(rc.to_u64())
+            }
+            .Closed { nrc, signal_event } => {
+                if signal_event && event_handle != 0u64 { NetApi32BHost.event_set(event_handle) }
+                return .Handled(nrc_to_api(nrc).to_u64())
+            }
+            .Waiting { .. } => {}
+        }
+    }
+}
+
+priv fn netbios_unlocked(pncb: u64) -> NetApi32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+    NetApi32BStateLease,
+} {
+    if pncb == 0u64 || !writable(pncb, NCB_SIZE, 1u64) {
+        return .Handled(NRC_INVADDRESS.to_u64())
+    }
+    let cmd = guest_rd_u8(pncb) ?? 0u8
+    if cmd == NCBLISTEN {
+        let callname = nb_rd_name16(pncb + NCB_OFF_CALLNAME)
+        let name = nb_rd_name16(pncb + NCB_OFF_NAME)
+        let rto = guest_rd_u8(pncb + NCB_OFF_RTO) ?? 0u8
+        let lana = guest_rd_u8(pncb + NCB_OFF_LANA_NUM) ?? 0u8
+        return nb_listen_unlocked(pncb, lana, name, callname, rto)
+    }
+    if cmd == NCBRECV {
+        let lsn = guest_rd_u8(pncb + NCB_OFF_LSN) ?? 0u8
+        let buf_va = guest_rd_u64(pncb + NCB_OFF_BUFFER) ?? 0u64
+        let length = guest_rd_u16(pncb + NCB_OFF_LENGTH) ?? 0u16
+        let lana = guest_rd_u8(pncb + NCB_OFF_LANA_NUM) ?? 0u8
+        return nb_recv_unlocked(pncb, lana, lsn, buf_va, length.to_u64())
+    }
+    let .Some(st) = nb_take_lease() else { return .StateUnavailable }
+    let rc = netbios(mut st, pncb)
+    NetApi32BStateLease.put(move st)
+    .Handled(rc.to_u64())
+}
+
+/// Dispatch `INTERNAL_NETBIOS_VA` and `NetpNetBios*` exports (`82..=89`) with
+/// contention retries and unlocked cross-thread waits for `NCBLISTEN`,
+/// `NCBRECV`, and `NetpNetBiosReceive`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NetApi32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+    NetApi32BStateLease,
+} {
+    if va == INTERNAL_NETBIOS_VA {
+        return netbios_unlocked(a.rcx)
+    }
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
+    if id == 87u64 {
+        return netp_recv_unlocked(
+            low_u8(a.rcx), low_u8(a.rdx), a.r8, low_u16(a.r9), win64_arg(a, 4u64), win64_arg(a, 5u64),
+        )
+    }
+    if id >= 82u64 && id <= 89u64 {
+        let .Some(st) = nb_take_lease() else { return .StateUnavailable }
+        let out = dispatch_by_id_with_host(mut st, id, a)
+        NetApi32BStateLease.put(move st)
+        return match out {
+            .Some(v) => .Handled(v)
+            .None => .Fallback
+        }
+    }
+    .Fallback
+}

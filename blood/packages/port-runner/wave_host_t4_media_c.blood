@@ -17,6 +17,7 @@ priv const WM_WAIT_INFINITE_U32: u32 = 0xFFFF_FFFFu32
 priv const WM_WAIT_MAX_TIMER_U64: u64 = 0xFFFF_FFFEu64
 
 priv const WM_PEER_MF_B_SAR_ACT: u64 = 0xFFFF_4000_34F0_0000u64
+priv const WM_PEER_MFC_CREATE_SPAN_BS: u64 = 0xFFFF_4000_33F0_0000u64
 priv const WM_PEER_MF_B_SESSION: u64 = 0xFFFF_4000_34F0_0010u64
 priv const WM_PEER_MF_D_OPEN_INDEXED: u64 = 0xFFFF_4000_36F0_0000u64
 priv const WM_PEER_MF_D_RESOLVER: u64 = 0xFFFF_4000_36F0_0010u64
@@ -30,6 +31,7 @@ priv const WM_PEER_MFPLATB_MFT_REG_LOCAL: u64 = 0xFFFF_4000_38F0_0020u64
 priv const WM_PEER_MFPLATB_MFT_ENUM_EX: u64 = 0xFFFF_4000_38F0_0030u64
 priv const WM_PEER_MFPLATB_DXGI_BUF: u64 = 0xFFFF_4000_38F0_0040u64
 priv const WM_PEER_MFPLATB_SET_QTID: u64 = 0xFFFF_4000_38F0_0050u64
+priv const WM_PEER_MFPLATB_REFRESH_PLAT: u64 = 0xFFFF_4000_38F0_0060u64
 priv const WM_PEER_MFRW_SINK_URL: u64 = 0xFFFF_4000_39F0_0000u64
 priv const WM_PEER_RTWQ_STARTUP_EX: u64 = 0xFFFF_4000_96F0_0000u64
 
@@ -421,7 +423,8 @@ priv fn wm_probe_async_result(
         let .Some(ci) = wave_media_probe_u64(ctx.h, cvt + 32u64) else {
             return .Err((port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG))
         }
-        if ci == 0u64 { return .Err((port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)) }
+        if ci == 0u64 || !wm_is_exec_va(ctx.h, ci) { return .Err((port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)) }
+        if ca != 0u64 && !wm_is_exec_va(ctx.h, ca) { return .Err((port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)) }
         cb_add = ca
         cb_rel = cr
         cb_inv = ci
@@ -918,24 +921,36 @@ priv fn wave_media_op_thread_state(
     } else if req.a0 == 5u64 {
         rep.r0 = wave_media_kv_get(ctx, "held:$tk") ?? 0u64
     } else if req.a0 == 6u64 {
-        if wave_gen_query_mbi(ctx.h, req.a1) is .Some((ab, rsz, ap, st, prot, mtype)) {
+        if wave_gen_query_mbi_gen(ctx.h, req.a1, 1u64) is .Some((ab, rsz, ap, st, prot, mtype, vgen, hgen)) {
             if st == WAVE_MEM_COMMIT && mtype == WAVE_MEM_IMAGE && win32_ntdll.is_exec_protect(prot) {
+                let cgen = win32_ntdll.code_gen()
                 let pm = ap.to_u64() | (mtype.to_u64() << 32u32)
                 rep.r0 = 1u64
-                rep.r1 = wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(9u64, ab), rsz), pm), prot.to_u64()))
+                rep.r1 = wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(9u64, ab), rsz), pm), prot.to_u64()), cgen), vgen), hgen))
             }
         }
     } else if req.a0 == 7u64 {
         if req.a2 > 0u64 {
             if (try std.u64.checked_add(req.a1, req.a2 - 1u64)) is .Ok(last) {
-                if wave_gen_query_mbi(ctx.h, req.a1) is .Some((ab1, rsz1, ap1, st1, p1, mt1)) {
+                let heap_gen: Option<u64> = if std.sync.Shared.with(ctx.h.inner, { ri_h => take_slot_mt(ctx.h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                    let hg = nt.heaps.block_gen_for_range(req.a1, req.a2)
+                    put_slot_with(ctx.h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                    hg
+                } else {
+                    .None
+                }
+                if heap_gen is .Some(hg) {
+                    rep.r0 = 1u64
+                    rep.r1 = wave_gen_nz(wave_gen_mix(11u64, hg))
+                } else if wave_gen_query_mbi_gen(ctx.h, req.a1, req.a2) is .Some((ab1, rsz1, ap1, st1, p1, mt1, vg1, hg1)) {
                     if ab1 != 0u64 && st1 != WAVE_MEM_FREE && mt1 == WAVE_MEM_IMAGE {
-                        if wave_gen_query_mbi(ctx.h, last) is .Some((ab2, _, _, st2, p2, mt2)) {
-                            if ab1 == ab2 && st2 != WAVE_MEM_FREE && mt2 == WAVE_MEM_IMAGE {
+                        if wave_gen_query_mbi_gen(ctx.h, last, 0u64) is .Some((ab2, _, _, st2, p2, mt2, vg2, _)) {
+                            if ab1 == ab2 && vg1 == vg2 && st2 != WAVE_MEM_FREE && mt2 == WAVE_MEM_IMAGE {
+                                let cgen = win32_ntdll.code_gen()
                                 let pm = ap1.to_u64() | (mt1.to_u64() << 32u32)
                                 let pp = p1.to_u64() | (p2.to_u64() << 32u32)
                                 rep.r0 = 1u64
-                                rep.r1 = wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(10u64, ab1), rsz1), pm), pp))
+                                rep.r1 = wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(10u64, ab1), rsz1), pm), pp), cgen), vg1), hg1))
                             }
                         }
                     }
@@ -1068,6 +1083,20 @@ priv fn wm_forward_peer(
     finish_opt_u64(h, target, .Some(out))
 }
 
+priv fn wm_is_exec_va(h: RunnerHandle, va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return false }
+    if resolve_dispatch_va(va).is_some() { return true }
+    if with_meta(h, { mut m => m.thunk_map.get_cloned(va) }).is_some() { return true }
+    let in_pe = with_mapper(h) { mut slot =>
+        if slot is .Some(m) { m.is_guest_pe_code(va) } else { false }
+    }
+    if in_pe { return true }
+    if wave_gen_query_mbi(h, va) is .Some((_, _, _, st, prot, _)) {
+        return st == WAVE_MEM_COMMIT && win32_ntdll.is_exec_protect(prot)
+    }
+    false
+}
+
 priv fn dispatch_ext_mf(
     h: RunnerHandle,
     ext: ExtHandle,
@@ -1139,10 +1168,26 @@ priv fn dispatch_ext_mf(
         let a: [u64; 1] = [rcx]
         return wm_forward_peer(h, target, WM_PEER_MF_B_SAR_ACT, a)
     }
+    if exp_opt == .Some(9u32) && rdx != 0u64 && r9 != 0u64 {
+        let cb_ok = if wave_media_probe_u64(h, rdx) is .Some(cvt) {
+            if wave_media_probe_u64(h, cvt + 8u64) is .Some(cadd) {
+                wm_is_exec_va(h, cadd)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !cb_ok {
+            let _ = (try port_guest_mem.wr_u64(r9, 0u64)).is_ok()
+            return finish_opt_u64(h, target, .Some(WM_HR_E_INVALIDARG))
+        }
+    }
     let attr_slot_opt = wm_mf_attr_slot(va)
     let is_event_get_value = va == win32_mf.VTBL_MEDIA_EVENT_BASE + 36u64 * win32_mf.DISPATCH_STRIDE
     let is_eq_queue_unk = va == win32_mf.VTBL_EVENT_QUEUE_BASE + 8u64 * win32_mf.DISPATCH_STRIDE
     let is_ar_get_state = va == win32_mf.VTBL_ASYNC_RESULT_BASE + 3u64 * win32_mf.DISPATCH_STRIDE
+    let is_ar_release = va == win32_mf.VTBL_ASYNC_RESULT_BASE + 2u64 * win32_mf.DISPATCH_STRIDE
 
     let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.mf) }) {
         .Ready(s) => move s
@@ -1250,12 +1295,54 @@ priv fn dispatch_ext_mf(
     } else {
         0u32
     }
+    let ar_created_va: u64 = if exp_opt == .Some(9u32) && res == .Some(WM_HR_S_OK) && rdx != 0u64 && r9 != 0u64 {
+        if !win32_mf.is_own_com_va(st, rdx) {
+            (try port_guest_mem.rd_u64(r9)).ok() ?? 0u64
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
     let per_ctx_own = per_key != 0u32 && rdx != 0u64 && win32_mf.com_try_add_ref_own(mut st, rdx)
     let cancel_active = exp_opt == .Some(38u32) && st.is_platform_active()
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.mf, sg_h) }
 
     if wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) is .Some(ctx) {
         defer close_wave_host_ctx(move ctx)
+        if ar_created_va != 0u64 {
+            let tk = wm_caller_teb_key()
+            let held_mask = wave_media_kv_get(ctx, "held:$tk") ?? 0u64
+            if held_mask == 0u64 {
+                if wave_media_probe_u64(ctx.h, rdx) is .Some(cvt) {
+                    if wave_media_probe_u64(ctx.h, cvt + 8u64) is .Some(cadd) {
+                        if cadd < WM_SYNTH_MIN {
+                            let crel = wave_media_probe_u64(ctx.h, cvt + 16u64) ?? 0u64
+                            let ca: [u64; 1] = [rdx]
+                            let _ = wave_media_call_va(ctx, cadd, ca)
+                            wave_media_kv_set(ctx, "ar_cb:$ar_created_va", rdx, 1u64)
+                            if wm_is_exec_va(ctx.h, crel) {
+                                wave_media_kv_set(ctx, "ar_rel:$ar_created_va", crel, 1u64)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if is_ar_release && res == .Some(0u64) && rcx != 0u64 {
+            let cb_opt = wave_media_kv_get(ctx, "ar_cb:$rcx")
+            let rel_opt = wave_media_kv_get(ctx, "ar_rel:$rcx")
+            if cb_opt.is_some() { wave_media_kv_remove(ctx, "ar_cb:$rcx") }
+            if rel_opt.is_some() { wave_media_kv_remove(ctx, "ar_rel:$rcx") }
+            if cb_opt is .Some(cb_va) {
+                if rel_opt is .Some(crel) {
+                    if cb_va != 0u64 && crel != 0u64 && wm_is_exec_va(ctx.h, crel) {
+                        let cr: [u64; 1] = [cb_va]
+                        let _ = wave_media_call_va(ctx, crel, cr)
+                    }
+                }
+            }
+        }
         if pv_foreign_unk != 0u64 && !wm_obj_held_by_caller(ctx, pv_foreign_unk) {
             let empty: [u64; 0] = []
             let _ = wave_media_call_com(ctx, pv_foreign_unk, 1u64, empty)
@@ -1292,10 +1379,13 @@ priv fn dispatch_ext_mf(
             let enable_sock: u64 = if (u32_lo(rdx) & 1u32) == 0u32 { 1u64 } else { 0u64 }
             let sa: [u64; 1] = [enable_sock]
             let _ = wave_media_call_va(ctx, WM_PEER_RTWQ_STARTUP_EX, sa)
+            let empty_p: [u64; 0] = []
+            let _ = wave_media_call_va(ctx, WM_PEER_MFPLATB_REFRESH_PLAT, empty_p)
         }
         if exp_opt == .Some(1u32) && res == .Some(WM_HR_S_OK) {
             let empty: [u64; 0] = []
             let _ = wave_media_call_export(ctx, "rtworkq.dll", "RtwqShutdown", empty)
+            let _ = wave_media_call_va(ctx, WM_PEER_MFPLATB_REFRESH_PLAT, empty)
         }
         if exp_opt == .Some(38u32) && cancel_active && res == .Some(WM_HR_MF_E_NOT_FOUND) {
             let chr = wave_media_cancel_wait(ctx, rcx)

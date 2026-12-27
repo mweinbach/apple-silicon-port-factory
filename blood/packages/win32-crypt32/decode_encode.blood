@@ -646,9 +646,134 @@ pub fn crypt_encode_object_ex(
 // `PFXImportCertStore` & chain engine handles
 // ---------------------------------------------------------------------------
 
+priv const OID_PKCS12_KEY_BAG: str = "1.2.840.113549.1.12.10.1.1"
+priv const OID_PKCS12_CERT_BAG: str = "1.2.840.113549.1.12.10.1.3"
+priv const OID_PKCS9_X509_CERT: str = "1.2.840.113549.1.9.22.1"
+priv const C32_PFX_PROP_ID: u32 = 0x0000_8050u32
+priv const C32_PFX_PASS_PROP_ID: u32 = 0x0000_8051u32
+priv const TAG_CTX_CONSTRUCTED_0: u8 = 0xA0u8
+
+priv fn der_unwrap_pkcs7_data(data: [u8], pos: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let ci = der_read_tlv(data, pos, end)?
+    if ci.tag != TAG_SEQUENCE { return .None }
+    let oid_tlv = der_read_tlv(data, ci.val_start, ci.val_end)?
+    if oid_tlv.tag != TAG_OID { return .None }
+    if der_decode_oid(data[oid_tlv.val_start..oid_tlv.val_end]) != .Some(OID_PKCS7_DATA) {
+        return .None
+    }
+    let ctx0 = der_read_tlv(data, oid_tlv.val_end, ci.val_end)?
+    if ctx0.tag != TAG_CTX_CONSTRUCTED_0 || ctx0.val_end != ci.val_end { return .None }
+    let oct = der_read_tlv(data, ctx0.val_start, ctx0.val_end)?
+    if oct.tag != TAG_OCTET_STRING || oct.val_end != ctx0.val_end { return .None }
+    .Some((oct.val_start, oct.val_end, ci.val_end))
+}
+
+priv fn parse_unencrypted_macless_pfx_v3(pfx: [u8]) -> Option<(Vec<Vec<u8>>, bool)> {
+    let outer = der_read_tlv(pfx, 0u64, pfx.len())?
+    if outer.tag != TAG_SEQUENCE || outer.val_end != pfx.len() { return .None }
+    let ver = der_read_tlv(pfx, outer.val_start, outer.val_end)?
+    if ver.tag != TAG_INTEGER || ver.val_end - ver.val_start != 1u64 || pfx[ver.val_start] != 3u8 {
+        return .None
+    }
+    let (as_start, as_end, next_pos) = der_unwrap_pkcs7_data(pfx, ver.val_end, outer.val_end)?
+    // Reject any trailing macData: MAC-protected PFX must be verified by Security.framework.
+    if next_pos != outer.val_end { return .None }
+    let auth_seq = der_read_tlv(pfx, as_start, as_end)?
+    if auth_seq.tag != TAG_SEQUENCE || auth_seq.val_end != as_end { return .None }
+    let certs: Vec<Vec<u8>> = Vec.new()
+    let has_key_bag = false
+    let sp = auth_seq.val_start
+    while sp < auth_seq.val_end {
+        let (sb_start, sb_end, sp_next) = der_unwrap_pkcs7_data(pfx, sp, auth_seq.val_end)?
+        let bags_seq = der_read_tlv(pfx, sb_start, sb_end)?
+        if bags_seq.tag != TAG_SEQUENCE || bags_seq.val_end != sb_end { return .None }
+        let bp = bags_seq.val_start
+        while bp < bags_seq.val_end {
+            let bag = der_read_tlv(pfx, bp, bags_seq.val_end)?
+            if bag.tag != TAG_SEQUENCE { return .None }
+            let bag_oid_tlv = der_read_tlv(pfx, bag.val_start, bag.val_end)?
+            if bag_oid_tlv.tag != TAG_OID { return .None }
+            let bag_oid = der_decode_oid(pfx[bag_oid_tlv.val_start..bag_oid_tlv.val_end])?
+            let bag_val = der_read_tlv(pfx, bag_oid_tlv.val_end, bag.val_end)?
+            if bag_val.tag != TAG_CTX_CONSTRUCTED_0 { return .None }
+            if bag_val.val_end < bag.val_end {
+                let attrs = der_read_tlv(pfx, bag_val.val_end, bag.val_end)?
+                if attrs.tag != TAG_SET || attrs.val_end != bag.val_end { return .None }
+            }
+            if bag_oid == OID_PKCS12_CERT_BAG {
+                if certs.len() >= C32_MAX_ANCHORS { return .None }
+                let cb = der_read_tlv(pfx, bag_val.val_start, bag_val.val_end)?
+                if cb.tag != TAG_SEQUENCE || cb.val_end != bag_val.val_end { return .None }
+                let cid_tlv = der_read_tlv(pfx, cb.val_start, cb.val_end)?
+                if cid_tlv.tag != TAG_OID { return .None }
+                if der_decode_oid(pfx[cid_tlv.val_start..cid_tlv.val_end]) != .Some(OID_PKCS9_X509_CERT) {
+                    return .None
+                }
+                let cv = der_read_tlv(pfx, cid_tlv.val_end, cb.val_end)?
+                if cv.tag != TAG_CTX_CONSTRUCTED_0 || cv.val_end != cb.val_end { return .None }
+                let coct = der_read_tlv(pfx, cv.val_start, cv.val_end)?
+                if coct.tag != TAG_OCTET_STRING || coct.val_end != cv.val_end { return .None }
+                if coct.val_end <= coct.val_start { return .None }
+                certs.push(der_copy_slice(pfx, coct.val_start, coct.val_end))
+            } else if bag_oid == OID_PKCS12_KEY_BAG {
+                let pk8 = der_read_tlv(pfx, bag_val.val_start, bag_val.val_end)?
+                if pk8.tag != TAG_SEQUENCE || pk8.val_end != bag_val.val_end { return .None }
+                has_key_bag = true
+            } else {
+                return .None
+            }
+            bp = bag.val_end
+        }
+        sp = sp_next
+    }
+    if certs.is_empty() { return .None }
+    .Some((move certs, has_key_bag))
+}
+
+priv fn open_store_with_validated_pfx_ders(
+    mut state: Crypt32State,
+    ders: [Vec<u8>],
+    pfx_opt: Option<[u8]>,
+    pass_utf8: [u8],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Crypt32AppleFfi } {
+    let infos: Vec<CertInfo> = Vec.with_capacity(ders.len())
+    for d in ders {
+        let info = (try validate_cert_der(d.view_of())).ok()?
+        infos.push(move info)
+    }
+    let h_store = cert_open_store(mut state, CERT_STORE_PROV_MEMORY, 0u32, 0, 0u32, 0)
+    if h_store == 0u64 { return .None }
+    for i in 0u64..ders.len() {
+        let der = ders[i].view_of()
+        let info = infos[i]
+        let digests = compute_cert_digests(der)
+        let props: Map<u32, Vec<u8>> = Map.new()
+        if pfx_opt is .Some(pfx) {
+            props.insert(C32_PFX_PROP_ID, der_copy_slice(pfx, 0u64, pfx.len()))
+            props.insert(C32_PFX_PASS_PROP_ID, der_copy_slice(pass_utf8, 0u64, pass_utf8.len()))
+        }
+        let _ = add_validated_cert_to_store(
+            mut state,
+            h_store,
+            X509_ASN_ENCODING,
+            der,
+            info.subject.clone(),
+            info.serial.view_of(),
+            digests,
+            props,
+            CERT_STORE_ADD_ALWAYS,
+            0u64,
+        )
+    }
+    .Some(h_store)
+}
+
 /// Win32 `PFXImportCertStore`. Extracts certificates strictly in memory using
 /// `SecPKCS12Import` with `kSecImportToMemoryOnly` (macOS 15+ / iOS 18+; never
-/// touches the host Keychain). Private keys are not persisted.
+/// touches the host Keychain). Falls back to strict RFC 7292 unencrypted
+/// MAC-less PFX v3 DER framing (with every cert validated via
+/// `SecCertificateCreateWithData`) only when `SecPKCS12Import` reports
+/// `InvalidData` and the password is empty or `None`.
 pub fn pfx_import_cert_store(
     mut state: Crypt32State,
     p_pfx: u64,
@@ -678,14 +803,32 @@ pub fn pfx_import_cert_store(
     } else {
         .None
     }
-    let certs = match (try extract_pfx_certs_der(pfx.view_of(), pass)) {
-        .Ok(c) => move c
+    let empty_pass = match pass {
+        .None => true
+        .Some(p) => p.is_empty()
+    }
+    match (try extract_pfx_certs_der(pfx.view_of(), pass)) {
+        .Ok(certs) => open_store_with_ders(mut state, certs.view_of()) ?? 0
+        .Err(.InvalidData) if empty_pass => {
+            let .Some((certs, has_key)) = parse_unencrypted_macless_pfx_v3(pfx.view_of()) else {
+                set_last_error(AppleCertError.InvalidData.win32_code())
+                return 0
+            }
+            let empty_bytes: [u8; 0] = []
+            let pfx_attach: Option<[u8]> = if has_key { .Some(pfx.view_of()) } else { .None }
+            match open_store_with_validated_pfx_ders(mut state, certs.view_of(), pfx_attach, empty_bytes) {
+                .Some(h) => h
+                .None => {
+                    set_last_error(AppleCertError.InvalidData.win32_code())
+                    0
+                }
+            }
+        }
         .Err(e) => {
             set_last_error(e.win32_code())
-            return 0
+            0
         }
     }
-    open_store_with_ders(mut state, certs.view_of()) ?? 0
 }
 
 /// Win32 `CertCreateCertificateChainEngine`. Supports `hRestrictedRoot` in

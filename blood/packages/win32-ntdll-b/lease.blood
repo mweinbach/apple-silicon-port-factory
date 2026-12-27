@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/ntdll/resource.rs (Wine 12.0-rc2
+// dlls/ntdll/sync.c). Copyright (C) The Wine project authors.
+
+/// Ownership-transfer lease service and unlocked dispatchers for
+/// `win32_ntdll_b` (slot `0x1D`), releasing `NtdllBState` before acquiring
+/// `RTL_RWLOCK` critical sections or waiting on resource semaphores so
+/// concurrent readers/writers never stall or hit `BUSY`.
+namespace win32_ntdll_b
+
+/// Ownership-transfer lease over `NtdllBState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_ntdll_b` contract).
+pub service NtdllBStateLease {
+    fn take() -> Option<NtdllBState>
+    fn put(move st: NtdllBState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum NtdllBUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv const NTB_LEASE_MAX_RETRIES: u32 = 500u32
+priv const NTB_SEM_WAIT_SLICE_MS: u32 = 10u32
+
+// Lock/unlock the embedded `RTL_CRITICAL_SECTION` directly via `win32_rt_base`
+// without routing through `ntdll!RtlEnterCriticalSection` (which claims
+// `SLOT_NT` and would AB-BA deadlock against concurrent threads calling
+// `NtReleaseSemaphore` / `WaitForSingleObject` while holding the CS).
+priv fn res_cs_lock_u(p: u64) needs { port_guest_mem.GuestMemSys } {
+    if (try win32_rt_base.CritSec.from_addr(p)) is .Ok(cs) {
+        let _ = (try cs.enter()).is_ok()
+    }
+}
+
+priv fn res_cs_unlock_u(p: u64) needs { port_guest_mem.GuestMemSys } {
+    if (try win32_rt_base.CritSec.from_addr(p)) is .Ok(cs) {
+        let _ = (try cs.leave()).is_ok()
+    }
+}
+
+priv fn ntb_take_lease() -> Option<NtdllBState> needs {
+    port_guest_mem.GuestMemSys,
+    NtdllBHost,
+    NtdllBStateLease,
+} {
+    if NtdllBStateLease.take() is .Some(st) { return .Some(move st) }
+    let ps = port_guest_mem.GuestMemSys.page_size()
+    let sz = if ps >= 4096u64 { ps } else { 4096u64 }
+    let .Ok(zva) = (try port_guest_mem.vm_alloc(0u64, sz, port_guest_mem.PROT_RW, false)) else {
+        return .None
+    }
+    defer { let _ = port_guest_mem.GuestMemSys.vm_free(zva, sz) }
+    port_guest_mem.GuestMemSys.wr_u64(zva, 0u64)
+    for _ in 0u32..NTB_LEASE_MAX_RETRIES {
+        if NtdllBHost.cs_wait_signal(zva, 1u32).is_none() { return .None }
+        if NtdllBStateLease.take() is .Some(st) { return .Some(move st) }
+    }
+    .None
+}
+
+priv fn ntb_lookup_resource(p: u64) -> Result<Option<ResourceOwned>, ()> needs {
+    port_guest_mem.GuestMemSys,
+    NtdllBHost,
+    NtdllBStateLease,
+} {
+    let .Some(st) = ntb_take_lease() else { return .Err(()) }
+    let owned = st.resources.lookup(p)
+    NtdllBStateLease.put(move st)
+    .Ok(owned)
+}
+
+priv fn ntb_sem_wait_infinite(sem_h: u64) -> bool needs { NtdllBHost } {
+    loop {
+        let wst = NtdllBHost.sem_wait(sem_h, NTB_SEM_WAIT_SLICE_MS)
+        if wst == STATUS_SUCCESS { return true }
+        if wst != STATUS_TIMEOUT { return false }
+    }
+}
+
+priv fn res_acquire_unlocked(p: u64, access: u32, wait: u8) -> NtdllBUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NtdllBHost,
+    NtdllBStateLease,
+} {
+    let owned = match ntb_lookup_resource(p) {
+        .Ok(.Some(o)) => o
+        .Ok(.None) => return .Handled(0u64)
+        .Err(_) => return .StateUnavailable
+    }
+    let tid = NtdllBHost.current_tid().to_u64()
+    let exclusive = access != 0u32
+    let upgrading = access == 2u32
+    let admitted_reader = false
+    while true {
+        res_cs_lock_u(p)
+        let before = res_read_counts(p)
+        let c = before
+        let decided: Option<u8> = .None
+        if upgrading {
+            if c.active <= 0i32 || (c.active > 1i32 && c.writers >= RES_MAX_WAITERS) {
+                decided = .Some(0u8)
+            } else {
+                c.active -= 1i32
+                upgrading = false
+            }
+        }
+        if decided.is_none() {
+            if c.active < 0i32 && c.owner == tid {
+                if c.active == -0x7FFF_FFFFi32 - 1i32 {
+                    decided = .Some(0u8)
+                } else {
+                    c.active -= 1i32
+                    decided = .Some(1u8)
+                }
+            } else if exclusive && c.active == 0i32 {
+                c.active = -1i32
+                c.owner = tid
+                decided = .Some(1u8)
+            } else if !exclusive && c.active >= 0i32 {
+                if !admitted_reader {
+                    if c.active == 0x7FFF_FFFFi32 {
+                        decided = .Some(0u8)
+                    } else {
+                        c.active += 1i32
+                        decided = .Some(1u8)
+                    }
+                } else {
+                    decided = .Some(1u8)
+                }
+            } else if exclusive {
+                if wait == 0u8 || c.writers >= RES_MAX_WAITERS {
+                    decided = .Some(0u8)
+                } else {
+                    c.writers += 1u32
+                }
+            } else {
+                if wait == 0u8 || c.readers >= RES_MAX_WAITERS {
+                    decided = .Some(0u8)
+                } else {
+                    c.readers += 1u32
+                }
+            }
+        }
+        if c != before {
+            res_write_counts(p, c)
+        }
+        res_cs_unlock_u(p)
+        if decided is .Some(r) { return .Handled(ret_u8(r)) }
+
+        let sem_local = if exclusive { owned.exclusive_local } else { owned.shared_local }
+        let sem_h = if exclusive { owned.exclusive_handle } else { owned.shared_handle }
+        let ok = if sem_local { false } else { ntb_sem_wait_infinite(sem_h) }
+        if !ok {
+            res_cs_lock_u(p)
+            let cb = res_read_counts(p)
+            let cc = cb
+            res_cancel_wait(mut cc, owned, exclusive)
+            if cc != cb { res_write_counts(p, cc) }
+            res_cs_unlock_u(p)
+            return .Handled(0u64)
+        }
+        admitted_reader = !exclusive
+    }
+    .Handled(0u64)
+}
+
+priv fn res_convert_excl_to_shared_unlocked(resource: u64) -> NtdllBUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NtdllBHost,
+    NtdllBStateLease,
+} {
+    let owned = match ntb_lookup_resource(resource) {
+        .Ok(.Some(o)) => o
+        .Ok(.None) => return .Handled(0u64)
+        .Err(_) => return .StateUnavailable
+    }
+    let tid = NtdllBHost.current_tid().to_u64()
+    res_cs_lock_u(resource)
+    let before = res_read_counts(resource)
+    let c = before
+    if c.active == -1i32 && c.owner == tid {
+        c.active = 1i32
+        c.owner = 0u64
+        let _ = res_admit_readers(mut c, owned)
+    }
+    if c != before { res_write_counts(resource, c) }
+    res_cs_unlock_u(resource)
+    .Handled(0u64)
+}
+
+priv fn res_release_unlocked(resource: u64) -> NtdllBUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NtdllBHost,
+    NtdllBStateLease,
+} {
+    let owned = match ntb_lookup_resource(resource) {
+        .Ok(.Some(o)) => o
+        .Ok(.None) => return .Handled(0u64)
+        .Err(_) => return .StateUnavailable
+    }
+    let tid = NtdllBHost.current_tid().to_u64()
+    res_cs_lock_u(resource)
+    let before = res_read_counts(resource)
+    let c = before
+    let writer = c.active < 0i32
+    let changed = false
+    if writer && c.owner == tid {
+        c.active += 1i32
+        changed = true
+    } else if c.active > 0i32 {
+        c.active -= 1i32
+        changed = true
+    }
+    if changed {
+        if c.active == 0i32 { c.owner = 0u64 }
+        let _ = res_grant_waiters(mut c, owned, writer)
+    }
+    if c != before { res_write_counts(resource, c) }
+    res_cs_unlock_u(resource)
+    .Handled(0u64)
+}
+
+/// Dispatch `RTL_RWLOCK` (`Rtl{Initialize,Delete,Acquire,Convert,Release}Resource*`)
+/// exports without holding `NtdllBState` across critical-section or semaphore waits.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NtdllBUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NtdllBHost,
+    NtdllBStateLease,
+} {
+    let .Some(id) = export_id_from_va(va) else { return .Fallback }
+    match id {
+        38u64 => res_acquire_unlocked(a.rcx, 1u32, a.u8(1u64))
+        39u64 => res_acquire_unlocked(a.rcx, 0u32, a.u8(1u64))
+        55u64 => res_convert_excl_to_shared_unlocked(a.rcx)
+        56u64 => match res_acquire_unlocked(a.rcx, 2u32, 1u8) {
+            .Handled(_) => .Handled(0u64)
+            .StateUnavailable => .StateUnavailable
+            .Fallback => .Fallback
+        }
+        77u64 => {
+            let .Some(st) = ntb_take_lease() else { return .StateUnavailable }
+            rtl_delete_resource(mut st, a.rcx)
+            NtdllBStateLease.put(move st)
+            .Handled(0u64)
+        }
+        145u64 => {
+            let .Some(st) = ntb_take_lease() else { return .StateUnavailable }
+            rtl_initialize_resource(mut st, a.rcx)
+            NtdllBStateLease.put(move st)
+            .Handled(0u64)
+        }
+        189u64 => res_release_unlocked(a.rcx)
+        _ => .Fallback
+    }
+}
