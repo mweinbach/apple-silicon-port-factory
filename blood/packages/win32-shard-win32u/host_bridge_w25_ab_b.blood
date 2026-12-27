@@ -171,33 +171,9 @@ priv fn wb3c_dev_mode_probe_key(subkey: str) -> i32 needs {
     port_wave_abi.WaveHostSys,
 } {
     // Returns: -1 = definitive false, 1 = definitive true, 0 = continue to next key.
-    let sk = wb_stage_wstr(subkey)
-    let vn = wb_stage_wstr("AllowDevelopmentWithoutDevLicense")
-    let out = wb_alloc(40u64)
-    if sk.0 == 0u64 || vn.0 == 0u64 || out == 0u64 {
-        wb_free(sk.0, sk.1); wb_free(vn.0, vn.1); wb_free(out, 40u64)
-        return 0i32
-    }
-    defer { wb_free(vn.0, vn.1); wb_free(out, 40u64) }
-    port_guest_mem.GuestMemSys.zero(out, 40u64)
-    let st_o = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_REG_OPEN_KEY, 0u64, [WB_HKEY_LM, sk.0, 0u64, WB_KEY_READ, out]) ?? 1u64)
-    wb_free(sk.0, sk.1)
-    if st_o != 0u32 { return 0i32 }
-    let hk = port_guest_mem.GuestMemSys.rd_u64(out)
-    port_guest_mem.GuestMemSys.wr_u32(out + 16u64, 12u32)
-    let st_q = wb_u32(wb_fwd(port_wave_abi.WAVE_OP_REG_QUERY_VALUE, 0u64, [hk, vn.0, 0u64, out + 8u64, out + 24u64, out + 16u64]) ?? 1u64)
-    let _ = wb_fwd(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, [hk])
-    if st_q == WB3C_ERR_MORE_DATA { return -1i32 }
-    if st_q != 0u32 { return 0i32 }
-    let ty = port_guest_mem.GuestMemSys.rd_u32(out + 8u64)
-    let cb = port_guest_mem.GuestMemSys.rd_u32(out + 16u64)
-    if cb > 12u32 { return -1i32 }
-    if ty == 4u32 && cb >= 4u32 {
-        let val = port_guest_mem.GuestMemSys.rd_u32(out + 24u64)
-        if val == 0u32 { return -1i32 }
-        if val == 1u32 { return 1i32 }
-    }
-    0i32
+    // Open via `NtOpenKey(\Registry\Machine\...)` so `RegOverridePredefKey` on
+    // `HKEY_LOCAL_MACHINE` cannot spoof developer-mode elevation.
+    wb6_dev_mode_probe_key(subkey)
 }
 
 priv fn wb3c_advapi_guest_developer_mode() -> bool needs {
@@ -316,13 +292,6 @@ priv fn wb3c_focus301_video_overlay_active(hwnd: u64) -> bool needs {
     port_wave_abi.WaveHostSys,
 } {
     wbw3b_video_overlay_active(hwnd)
-}
-
-priv fn wb3c_dispatch_promoted_dial_rotation(mode: u32, delta: i32) needs {
-    port_guest_mem.GuestMemSys,
-    port_wave_abi.WaveHostSys,
-} {
-    let _ = wb3e_comp_u64(0xEFu64, 0u16, [mode.to_u64(), wb_i32_u64(delta)])
 }
 
 priv fn wb3c_dial_is_ext_device_live(eh: u64, lid: u64) -> bool needs {
@@ -747,7 +716,17 @@ priv fn wb3c_input_inject_gesture(hwnd: u64, tid: u32, info: [u8], extra: [u8]) 
         return .Err(WB_ERR_NOT_SUPPORTED)
     }
     let err = wb_u32(rep.r0)
-    if err == 0u32 { .Ok(()) } else { .Err(err) }
+    if err == 0u32 {
+        if rep.r1 != 0u64 && info.len() >= 12u64 {
+            let saved = win32_rt_base.tls_get_last_error()
+            let dw_id = (wb_w2f_rd_u32_le(info, 8u64) ?? 0u32).to_u64()
+            let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, [hwnd, 0x0119u64, dw_id, rep.r1])
+            win32_rt_base.tls_set_last_error(saved)
+        }
+        .Ok(())
+    } else {
+        .Err(err)
+    }
 }
 
 priv fn wb3c_imm_is_cicero_enabled(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> bool needs {

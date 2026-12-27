@@ -1331,19 +1331,32 @@ priv layer WaveGdiplusCHost(
                 let _ = gd_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 3u64, dda)
             }
         }
-        let cap = if want_bytes { std.num.min(size.to_u64(), GD_MAX_SCRATCH) } else { 0u64 }
-        let osc_opt: Option<GdScratch> = if cap > 0u64 { gd_scratch_alloc(cap) } else { .None }
-        let out_va = match osc_opt { .Some(osc) => osc.addr, .None => 0u64 }
-        let a: [u64; 6] = [hemf, cap, out_va, dc, gd_i32_u64(mode), gd_i32_u64(flags)]
-        let cnt = gd_lo32(gd_call_dll("gdi32.dll", "GetWinMetaFileBits", a) ?? 0u64)
-        let bytes: Vec<u8> = if osc_opt is .Some(osc) {
-            let got = std.num.min(cnt.to_u64(), cap)
-            let v = Vec.zeroed_u8(got)
-            if got > 0u64 { let _ = gd_read_guest(osc.addr, mut v.view_of_mut()) }
-            gd_scratch_free(osc)
-            move v
-        } else {
-            []
+        // `GetWinMetaFileBits(hemf, cbData16, pData16, iMapMode, hdcRef)` takes 5 args
+        // (`iMapMode` before `hdcRef`) and always embeds the `WMFC` EMF record.
+        // Query the exact length first so undersized buffers return `0` untouched
+        // (matching `GdipEmfToWmfBits` semantics rather than truncating).
+        let _ = flags
+        let qa: [u64; 5] = [hemf, 0u64, 0u64, gd_i32_u64(mode), dc]
+        let need = gd_lo32(gd_call_dll("gdi32.dll", "GetWinMetaFileBits", qa) ?? 0u64)
+        if need == 0u32 || !want_bytes {
+            return win32_gdiplus_c.EmfToWmfResult { count: need, bytes: [] }
+        }
+        let need_u64 = need.to_u64()
+        if size < need || need_u64 > GD_MAX_SCRATCH {
+            return win32_gdiplus_c.EmfToWmfResult { count: 0u32, bytes: [] }
+        }
+        let .Some(osc) = gd_scratch_alloc(need_u64) else {
+            return win32_gdiplus_c.EmfToWmfResult { count: 0u32, bytes: [] }
+        }
+        defer gd_scratch_free(osc)
+        let fa: [u64; 5] = [hemf, need_u64, osc.addr, gd_i32_u64(mode), dc]
+        let cnt = gd_lo32(gd_call_dll("gdi32.dll", "GetWinMetaFileBits", fa) ?? 0u64)
+        if cnt != need {
+            return win32_gdiplus_c.EmfToWmfResult { count: 0u32, bytes: [] }
+        }
+        let bytes = Vec.zeroed_u8(need_u64)
+        if !gd_read_guest(osc.addr, mut bytes.view_of_mut()) {
+            return win32_gdiplus_c.EmfToWmfResult { count: 0u32, bytes: [] }
         }
         win32_gdiplus_c.EmfToWmfResult { count: cnt, bytes: move bytes }
     }

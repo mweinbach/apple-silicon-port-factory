@@ -1,0 +1,968 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 W6-A / W6-B host-bridge helpers for `win32_shard_win32u`.
+///
+/// Reserved `wwin32u` shared-handle `kind` IDs lie strictly inside
+/// `0x2504_00E8..=0x2504_00FF`. `WB6_SHK_U32_TSF_AWARE` (`0x5755_0002`) is the
+/// existing coordinated cross-shard key paired with `win32_shard_user32`.
+/// Zero `layer` declarations; zero `provide` inside `sh.with`; zero bit-63 tags.
+namespace win32_shard_win32u
+
+// Reserved `wwin32u` W6 shared-handle kind ID (`0x2504_00E8..=0x2504_00FF`).
+priv const WB6_SHK_DXVA2_VCP: u64 = 0x2504_00E8u64
+
+// Coordinated cross-shard key paired with `win32_shard_user32` (`host_bridge_v2.blood`).
+priv const WB6_SHK_U32_TSF_AWARE: u64 = 0x5755_0002u64
+
+// Internal composition-input-sink ref tag for `win32-win32u-b` objects (bit 50, not bit 63).
+priv const WB6_SINK_B_BIT: u64 = 0x0004_0000_0000_0000u64
+
+priv const WB6_GDIPLUS_HANDLE_TAG_BYTE: u64 = 0x36u64
+priv const WB6_MC_SET_PARAMETER: u32 = 1u32
+priv const WB6_OBJ_CASE_INSENSITIVE: u32 = 0x40u32
+priv const WB6_SYNCHRONIZE: u64 = 0x0010_0000u64
+priv const WB6_HID_PAGE_GENERIC_DESKTOP: u16 = 0x01u16
+priv const WB6_HID_USAGE_INTERACTIVE_CONTROL: u16 = 0x0Eu16
+priv const WB6_HID_PAGE_DIGITIZER: u16 = 0x0Du16
+priv const WB6_HID_USAGE_TOUCH_PAD: u16 = 0x05u16
+priv const WB6_PTR_DEV_INFO_SIZE: u64 = 1080u64
+
+priv const WB6_DXVA2_CAPS: str =
+    "(prot(monitor)type(LCD)model(AppleDisplay)cmds(01 02 03 07 0C E3 F3)vcp(10 12 14(04 05 06 08) 16 18 1A 20 22 30 32 60 62 6C 6E 70 DF)mswhql(1)mccs_ver(2.1))"
+
+priv fn wb6_set_tsf_event_state(tid: u32, flags: u32) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u32 { return }
+    if flags == 0u32 {
+        wb_shared_remove_le(WB6_SHK_U32_TSF_AWARE, tid.to_u64())
+    } else {
+        wb_w2f_set_extra_u64(WB6_SHK_U32_TSF_AWARE, tid.to_u64(), flags.to_u64())
+    }
+}
+
+priv fn wb6_dev_mode_probe_key(subkey: str) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let full = "\\Registry\\Machine\\$subkey"
+    let enc = win32_rt_base.utf8_to_utf16le_z(full)
+    if enc.len() < 2u64 || enc.len() > 0xFFFEu64 { return 0i32 }
+    let sk = wb_stage_bytes(enc.view_of())
+    let vn = wb_stage_wstr("AllowDevelopmentWithoutDevLicense")
+    let out = wb_alloc(104u64)
+    if sk.0 == 0u64 || vn.0 == 0u64 || out == 0u64 {
+        wb_free(sk.0, sk.1)
+        wb_free(vn.0, vn.1)
+        wb_free(out, 104u64)
+        return 0i32
+    }
+    defer {
+        wb_free(sk.0, sk.1)
+        wb_free(vn.0, vn.1)
+        wb_free(out, 104u64)
+    }
+    port_guest_mem.GuestMemSys.zero(out, 104u64)
+    let us_va = out + 40u64
+    let oa_va = out + 56u64
+    let str_bytes = (enc.len() - 2u64).to_u16()
+    port_guest_mem.GuestMemSys.wr_u16(us_va, str_bytes)
+    port_guest_mem.GuestMemSys.wr_u16(us_va + 2u64, enc.len().to_u16())
+    port_guest_mem.GuestMemSys.wr_u64(us_va + 8u64, sk.0)
+    port_guest_mem.GuestMemSys.wr_u32(oa_va, 48u32)
+    port_guest_mem.GuestMemSys.wr_u64(oa_va + 16u64, us_va)
+    port_guest_mem.GuestMemSys.wr_u32(oa_va + 24u64, WB6_OBJ_CASE_INSENSITIVE)
+    let st_o = wb_i32(wb_call("ntdll.dll", "NtOpenKey", [out, WB_KEY_READ, oa_va]) ?? 0xC000_0001u64)
+    if st_o != 0i32 { return 0i32 }
+    let hk = port_guest_mem.GuestMemSys.rd_u64(out)
+    port_guest_mem.GuestMemSys.wr_u32(out + 16u64, 12u32)
+    let st_q = wb_u32(wb_fwd(
+        port_wave_abi.WAVE_OP_REG_QUERY_VALUE,
+        0u64,
+        [hk, vn.0, 0u64, out + 8u64, out + 24u64, out + 16u64],
+    ) ?? 1u64)
+    let closed = wb_i32(wb_call("ntdll.dll", "NtClose", [hk]) ?? 0xC000_0001u64) == 0i32
+    if !closed {
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, [hk])
+    }
+    if st_q == WB3C_ERR_MORE_DATA { return -1i32 }
+    if st_q != 0u32 { return 0i32 }
+    let ty = port_guest_mem.GuestMemSys.rd_u32(out + 8u64)
+    let cb = port_guest_mem.GuestMemSys.rd_u32(out + 16u64)
+    if cb > 12u32 { return -1i32 }
+    if ty == 4u32 && cb >= 4u32 {
+        let val = port_guest_mem.GuestMemSys.rd_u32(out + 24u64)
+        if val == 0u32 { return -1i32 }
+        if val == 1u32 { return 1i32 }
+    }
+    0i32
+}
+
+priv fn wb6_is_builtin_system_class(name: str) -> bool {
+    wb_ascii_eq_ci(name, "#32768")
+        || wb_ascii_eq_ci(name, "#32770")
+        || wb_ascii_eq_ci(name, "#32771")
+        || wb_ascii_eq_ci(name, "Button")
+        || wb_ascii_eq_ci(name, "Edit")
+        || wb_ascii_eq_ci(name, "Static")
+        || wb_ascii_eq_ci(name, "ListBox")
+        || wb_ascii_eq_ci(name, "ComboBox")
+        || wb_ascii_eq_ci(name, "ScrollBar")
+        || wb_ascii_eq_ci(name, "ComboLBox")
+        || wb_ascii_eq_ci(name, "MDIClient")
+        || wb_ascii_eq_ci(name, "Message")
+        || wb_ascii_eq_ci(name, "IME")
+}
+
+priv fn wb6_sib_d_run_pending_migration(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    migration_id: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    provide { WaveWin32uDHost(sh.share()) } {
+        let ran = false
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        win32_win32u_d.run_pending_migration(mut value[0u64], migration_id)
+                        ran = true
+                    }
+                    tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+        ran
+    }
+}
+
+priv fn wb6_ccd_adapter_device_path(luid: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if luid == 0u64 { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let va = wb_alloc(276u64)
+    if va == 0u64 { return .None }
+    defer wb_free(va, 276u64)
+    port_guest_mem.GuestMemSys.zero(va, 276u64)
+    port_guest_mem.GuestMemSys.wr_u32(va, 4u32) // DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, 276u32)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, luid)
+    let rc = wb_u32(wb_call("user32.dll", "DisplayConfigGetDeviceInfo", [va]) ?? 1u64)
+    if rc != 0u32 { return .None }
+    let .Some(s) = wb_read_wstr_lossy(va + 20u64, 128u64) else { return .None }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn wb6_dxva2_is_gdp_live(hpm: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if (hpm >> 56u32) != WB6_GDIPLUS_HANDLE_TAG_BYTE { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return false }
+    defer wb_free(va, 8u64)
+    (wb_call("dxva2.dll", "GetMonitorTechnologyType", [hpm, va]) ?? 0u64) != 0u64
+}
+
+priv fn wb6_dxva2_forget(hpm: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if (hpm >> 56u32) == WB6_GDIPLUS_HANDLE_TAG_BYTE {
+        wb_shared_remove_le(WB6_SHK_DXVA2_VCP, hpm)
+    }
+}
+
+priv fn wb6_dxva2_caps_len(hpm: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb6_dxva2_is_gdp_live(hpm) { return .None }
+    .Some((WB6_DXVA2_CAPS.len() + 1u64).to_u32())
+}
+
+priv fn wb6_dxva2_caps_string(hpm: u64, buf_va: u64, len: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb6_dxva2_is_gdp_live(hpm) { return false }
+    let needed = WB6_DXVA2_CAPS.len() + 1u64
+    if buf_va == 0u64 || len.to_u64() < needed || !wb_probe(buf_va, needed, true) { return false }
+    for i in 0u64..WB6_DXVA2_CAPS.len() {
+        port_guest_mem.GuestMemSys.wr_u8(buf_va + i, WB6_DXVA2_CAPS.byte(i))
+    }
+    port_guest_mem.GuestMemSys.wr_u8(buf_va + WB6_DXVA2_CAPS.len(), 0u8)
+    true
+}
+
+priv fn wb6_dxva2_timing(hpm: u64) -> Option<(u32, u32, u8)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb6_dxva2_is_gdp_live(hpm) { return .None }
+    let mons = wb_kmt_monitors()
+    let v_hz: u32 = 60u32
+    let height: u32 = 1080u32
+    if !mons.is_empty() {
+        let m = mons[0u64]
+        if m.rhz >= 1u32 { v_hz = m.rhz }
+        let mh = m.frame.b - m.frame.t
+        if mh > 0i32 { height = mh.cast_unsigned() }
+    }
+    let h_hz = std.u32.saturating_mul(std.u32.saturating_mul(v_hz, height), 105u32) / 100u32
+    .Some((h_hz, v_hz, 0x03u8))
+}
+
+priv fn wb6_dxva2_default_vcp(code: u8) -> Option<(u32, u32)> {
+    match code {
+        0x10u8 => .Some((75u32, 100u32))
+        0x12u8 => .Some((50u32, 100u32))
+        0x14u8 => .Some((0x05u32, 0x0Bu32))
+        0x16u8 | 0x18u8 | 0x1Au8 | 0x20u8 | 0x22u8 | 0x30u8 | 0x32u8 | 0x62u8 | 0x6Cu8 | 0x6Eu8 | 0x70u8 => {
+            .Some((50u32, 100u32))
+        }
+        0x60u8 => .Some((0x0Fu32, 0x12u32))
+        0xDFu8 => .Some((0x0201u32, 0xFFFFu32))
+        _ => .None
+    }
+}
+
+priv fn wb6_dxva2_get_vcp(hpm: u64, code: u8) -> Option<(u32, u32, u32)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb6_dxva2_is_gdp_live(hpm) { return .None }
+    if wb_shared_lookup_extra_le(WB6_SHK_DXVA2_VCP, hpm) is .Some((_, _, raw)) {
+        let rb = raw.view_of()
+        let off: u64 = 0u64
+        while off + 9u64 <= rb.len() {
+            if rb[off] == code {
+                let cur = wb_w2f_rd_u32_le(rb, off + 1u64)?
+                let mx = wb_w2f_rd_u32_le(rb, off + 5u64)?
+                return .Some((WB6_MC_SET_PARAMETER, cur, mx))
+            }
+            off += 9u64
+        }
+    }
+    let (cur, mx) = wb6_dxva2_default_vcp(code)?
+    .Some((WB6_MC_SET_PARAMETER, cur, mx))
+}
+
+priv fn wb6_dxva2_set_vcp(hpm: u64, code: u8, val: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb6_dxva2_is_gdp_live(hpm) { return false }
+    let mx: u32 = match code {
+        0x10u8 | 0x12u8 | 0x16u8 | 0x18u8 | 0x1Au8 | 0x20u8 | 0x22u8 | 0x30u8 | 0x32u8 | 0x6Cu8 | 0x6Eu8 | 0x70u8 => {
+            if val > 100u32 { return false }
+            100u32
+        }
+        0x14u8 => {
+            if val != 0x04u32 && val != 0x05u32 && val != 0x06u32 && val != 0x08u32 { return false }
+            0x0Bu32
+        }
+        0x60u8 => 0x12u32
+        0x62u8 => 100u32
+        0xDFu8 => 0xFFFFu32
+        _ => if val > 100u32 { val } else { 100u32 }
+    }
+    let out = std.bytes.Bytes.new()
+    let replaced = false
+    if wb_shared_lookup_extra_le(WB6_SHK_DXVA2_VCP, hpm) is .Some((_, _, raw)) {
+        let rb = raw.view_of()
+        let off: u64 = 0u64
+        while off + 9u64 <= rb.len() {
+            let c = rb[off]
+            if c == code {
+                out.push_byte(c)
+                out.push_u32_le(val)
+                out.push_u32_le(mx)
+                replaced = true
+            } else {
+                out.push_bytes(rb[off..(off + 9u64)])
+            }
+            off += 9u64
+        }
+    }
+    if !replaced {
+        if out.len() + 9u64 > 2304u64 { return false }
+        out.push_byte(code)
+        out.push_u32_le(val)
+        out.push_u32_le(mx)
+    }
+    let vec = std.bytes.Bytes.into_vec(move out)
+    wb_shared_reg_extra_le(WB6_SHK_DXVA2_VCP, hpm, 1u64, 0u64, vec.view_of())
+}
+
+priv fn wb6_sib_gdi_a_is_info_dc(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if hdc == 0u64 { return false }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let info = if !value.is_empty() && !value[0u64].destroyed {
+                    if value[0u64].dcs.get_view(hdc) is .Some(dc) { dc.info_dc } else { false }
+                } else {
+                    false
+                }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                info
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn wb6_gdi_create_dx_bitmap(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+    w: u32,
+    h: u32,
+    bid: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hdc == 0u64 || wb6_sib_gdi_a_is_info_dc(sh, hdc) { return 0u64 }
+    wb3c_gdi_create_dx_bitmap(hdc, w, h, bid)
+}
+
+priv fn wb6_sib_b_shared_nt_live(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    obj_id: u64,
+) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    provide { WaveWin32uBHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let live = if !value.is_empty() {
+                        win32_win32u_b.kmt_shared_nt_live(value[0u64], obj_id)
+                    } else {
+                        false
+                    }
+                    tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                    live
+                }
+                .Invalid | .Reentrant | .Contended => false
+            }
+        }
+    }
+}
+
+priv fn wb6_sib_b_sink_live(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    obj_id: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let live = if !value.is_empty() {
+                    win32_win32u_b.sink_is_live(value[0u64], obj_id)
+                } else {
+                    false
+                }
+                tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lease, move value)
+                live
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+}
+
+priv fn wb6_named_event_exists(name: str) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if name.is_empty() { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let prefix = "\\BaseNamedObjects\\"
+    let short_name = if name.len() > prefix.len()
+        && wb_ascii_eq_ci(name[0u64..prefix.len()], prefix)
+    {
+        name[prefix.len()..name.len()]
+    } else {
+        name
+    }
+    let ns = wb_stage_wstr(short_name)
+    if ns.0 != 0u64 {
+        let h = wb_call("kernel32.dll", "OpenEventW", [WB6_SYNCHRONIZE, 0u64, ns.0]) ?? 0u64
+        wb_free(ns.0, ns.1)
+        if h != 0u64 {
+            let _ = wb_close_handle(h)
+            return true
+        }
+    }
+    let enc = win32_rt_base.utf8_to_utf16le_z(name)
+    if enc.len() < 2u64 || enc.len() > 0xFFFEu64 { return false }
+    let fs = wb_stage_bytes(enc.view_of())
+    let sc = wb_alloc(72u64)
+    if fs.0 == 0u64 || sc == 0u64 {
+        wb_free(fs.0, fs.1)
+        wb_free(sc, 72u64)
+        return false
+    }
+    defer {
+        wb_free(fs.0, fs.1)
+        wb_free(sc, 72u64)
+    }
+    port_guest_mem.GuestMemSys.zero(sc, 72u64)
+    let us_va = sc + 8u64
+    let oa_va = sc + 24u64
+    port_guest_mem.GuestMemSys.wr_u16(us_va, (enc.len() - 2u64).to_u16())
+    port_guest_mem.GuestMemSys.wr_u16(us_va + 2u64, enc.len().to_u16())
+    port_guest_mem.GuestMemSys.wr_u64(us_va + 8u64, fs.0)
+    port_guest_mem.GuestMemSys.wr_u32(oa_va, 48u32)
+    port_guest_mem.GuestMemSys.wr_u64(oa_va + 16u64, us_va)
+    port_guest_mem.GuestMemSys.wr_u32(oa_va + 24u64, WB6_OBJ_CASE_INSENSITIVE)
+    let st = wb_i32(wb_call("ntdll.dll", "NtOpenEvent", [sc, WB6_SYNCHRONIZE, oa_va]) ?? 0xC000_0001u64)
+    if st == 0i32 {
+        let h = port_guest_mem.GuestMemSys.rd_u64(sc)
+        if h != 0u64 { let _ = wb_close_handle(h) }
+        return true
+    }
+    false
+}
+
+priv fn wb6_pointer_info_list(
+    id: u32,
+    kind: u32,
+    first: u64,
+    second: u64,
+    size: u64,
+    entries: u64,
+    pointers: u64,
+    out: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if first != 0u64 || second != 0u64 {
+        win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+        return 0u64
+    }
+    let single = id != 1u32
+        && entries != 0u64
+        && entries == pointers
+        && wb_probe(entries, 4u64, false)
+        && (try port_guest_mem.rd_u32(entries)).ok() == .Some(1u32)
+    if kind == 1u32 && size == 96u64 {
+        return if single {
+            wb_call("user32.dll", "GetPointerInfo", [id.to_u64(), out]) ?? 0u64
+        } else {
+            wb_call("user32.dll", "GetPointerFrameInfoHistory", [id.to_u64(), entries, pointers, out]) ?? 0u64
+        }
+    }
+    if (kind == 2u32 || kind == 5u32) && size == 144u64 && id != 1u32 {
+        return if single {
+            wb_call("user32.dll", "GetPointerTouchInfo", [id.to_u64(), out]) ?? 0u64
+        } else {
+            wb_call("user32.dll", "GetPointerFrameTouchInfoHistory", [id.to_u64(), entries, pointers, out]) ?? 0u64
+        }
+    }
+    if kind == 3u32 && size == 120u64 && id != 1u32 {
+        return if single {
+            wb_call("user32.dll", "GetPointerPenInfo", [id.to_u64(), out]) ?? 0u64
+        } else {
+            wb_call("user32.dll", "GetPointerFramePenInfoHistory", [id.to_u64(), entries, pointers, out]) ?? 0u64
+        }
+    }
+    win32_rt_base.tls_set_last_error(WB_ERR_INVALID_PARAMETER)
+    0u64
+}
+
+priv fn wb6_user32_pointer_device_type(dev: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if dev == 0u64 { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let cnt_va = wb_alloc(8u64)
+    if cnt_va == 0u64 { return .None }
+    defer wb_free(cnt_va, 8u64)
+    port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0u32)
+    let ok0 = (wb_call("user32.dll", "GetPointerDevices", [cnt_va, 0u64]) ?? 0u64) != 0u64
+    let cnt = port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64()
+    if !ok0 || cnt == 0u64 || cnt > 128u64 { return .None }
+    let bytes = cnt * WB6_PTR_DEV_INFO_SIZE
+    let buf = wb_alloc(bytes)
+    if buf == 0u64 { return .None }
+    defer wb_free(buf, bytes)
+    let ok1 = (wb_call("user32.dll", "GetPointerDevices", [cnt_va, buf]) ?? 0u64) != 0u64
+    if !ok1 { return .None }
+    let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64(), cnt)
+    for i in 0u64..got {
+        let base = buf + i * WB6_PTR_DEV_INFO_SIZE
+        let h = port_guest_mem.GuestMemSys.rd_u64(base + 8u64)
+        if h == dev {
+            return .Some(port_guest_mem.GuestMemSys.rd_u32(base + 16u64))
+        }
+    }
+    .None
+}
+
+priv fn wb6_is_touch_or_pen_ptr_dev(dev: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wb6_user32_pointer_device_type(dev) is .Some(ty) {
+        ty >= 1u32 && ty <= 4u32
+    } else {
+        false
+    }
+}
+
+priv fn wb6_sink_resolve_handle(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    h: u64,
+) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb3e_sink_resolve_handle(h) {
+        .Ok(rid) => .Ok(rid)
+        .Err(err) => {
+            if wb_nt_lookup_obj(h) is .Some(r) {
+                if r.kind is .CompositionInputSink {
+                    if wb6_sib_b_sink_live(sh, r.obj_id) {
+                        return .Ok(r.obj_id | WB6_SINK_B_BIT)
+                    }
+                } else {
+                    return .Err(WB_ST_OBJECT_TYPE_MISMATCH.cast_unsigned())
+                }
+            }
+            .Err(err)
+        }
+    }
+}
+
+priv fn wb6_sink_release_ref(rid: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if rid == 0u64 || (rid & WB6_SINK_B_BIT) != 0u64 { return }
+    let _ = wb3e_comp_u64(0x47u64, 0u16, [rid])
+}
+
+priv fn wb6_static_cursor_frame_info(hcur: u64, rate_va: u64, steps_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hcur == 0u64 || !wbw3b_cursor_is_valid(hcur) { return 0u64 }
+    if rate_va != 0u64 && !wb_probe(rate_va, 4u64, true) {
+        win32_rt_base.tls_set_last_error(WB_ERR_NOACCESS)
+        return 0u64
+    }
+    if steps_va != 0u64 && !wb_probe(steps_va, 4u64, true) {
+        win32_rt_base.tls_set_last_error(WB_ERR_NOACCESS)
+        return 0u64
+    }
+    if rate_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(rate_va, 0u32) }
+    if steps_va != 0u64 { port_guest_mem.GuestMemSys.wr_u32(steps_va, 1u32) }
+    hcur
+}
+
+priv fn wb6_parse_ptp_usages(ub: [u8], c_usages: u32) -> Vec<win32_win32u_e.UsageProperties> {
+    let n = std.num.min(c_usages.to_u64(), 256u64)
+    let out: Vec<win32_win32u_e.UsageProperties> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let o = i * 32u64
+        if o + 32u64 > ub.len() { break }
+        out.push(win32_win32u_e.UsageProperties {
+            level: wb3d_rd_u16_le(ub, o) ?? 0u16
+            page: wb3d_rd_u16_le(ub, o + 2u64) ?? 0u16
+            usage: wb3d_rd_u16_le(ub, o + 4u64) ?? 0u16
+            logical_minimum: wb3d_rd_i32_le(ub, o + 8u64) ?? 0i32
+            logical_maximum: wb3d_rd_i32_le(ub, o + 12u64) ?? 0i32
+            unit: wb3d_rd_u16_le(ub, o + 16u64) ?? 0u16
+            exponent: wb3d_rd_u16_le(ub, o + 18u64) ?? 0u16
+            count: ub[o + 20u64]
+            physical_minimum: wb3d_rd_i32_le(ub, o + 24u64) ?? 0i32
+            physical_maximum: wb3d_rd_i32_le(ub, o + 28u64) ?? 0i32
+        })
+    }
+    move out
+}
+
+priv fn wb6_parse_dial_usages(ub: [u8], c_usages: u32) -> Vec<win32_win32u_core.UsageProperties> {
+    let n = std.num.min(c_usages.to_u64(), 256u64)
+    let out: Vec<win32_win32u_core.UsageProperties> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let o = i * 32u64
+        if o + 32u64 > ub.len() { break }
+        out.push(win32_win32u_core.UsageProperties {
+            level: wb3d_rd_u16_le(ub, o) ?? 0u16
+            page: wb3d_rd_u16_le(ub, o + 2u64) ?? 0u16
+            usage: wb3d_rd_u16_le(ub, o + 4u64) ?? 0u16
+            logical_minimum: wb3d_rd_i32_le(ub, o + 8u64) ?? 0i32
+            logical_maximum: wb3d_rd_i32_le(ub, o + 12u64) ?? 0i32
+            unit: (wb3d_rd_u16_le(ub, o + 16u64) ?? 0u16).to_u32()
+            exponent: (wb3d_rd_u16_le(ub, o + 18u64) ?? 0u16).to_u32()
+            physical_minimum: wb3d_rd_i32_le(ub, o + 24u64) ?? 0i32
+            physical_maximum: wb3d_rd_i32_le(ub, o + 28u64) ?? 0i32
+        })
+    }
+    move out
+}
+
+priv fn wb6_input_init_flags(page: u16, ca_usage: u16, ub: [u8], c_usages: u32) -> u16 {
+    if page == WB6_HID_PAGE_DIGITIZER && ca_usage == WB6_HID_USAGE_TOUCH_PAD {
+        let usages = wb6_parse_ptp_usages(ub, c_usages)
+        if !win32_win32u_e.has_required_ptp_usages(usages.view_of()) { return 1u16 }
+    }
+    0u16
+}
+
+priv fn wb6_on_input_device_added(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    dh: u64,
+    live_id: u64,
+    page: u16,
+    ca_usage: u16,
+    ub: [u8],
+    c_usages: u32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if dh == 0u64 || live_id == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if page == WB6_HID_PAGE_GENERIC_DESKTOP && ca_usage == WB6_HID_USAGE_INTERACTIVE_CONTROL {
+        let usages = wb6_parse_dial_usages(ub, c_usages)
+        provide { WaveWin32uCoreHost(sh.share()) } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_win32u_core.Win32uCoreState.new()) }
+                        win32_win32u_core.dial_on_input_device_added(
+                            mut value[0u64], dh, live_id, page, ca_usage, usages.view_of(),
+                        )
+                        tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+                    }
+                    .Invalid | .Reentrant | .Contended => {}
+                }
+            }
+        }
+        return
+    }
+    if page == WB6_HID_PAGE_DIGITIZER && ca_usage == WB6_HID_USAGE_TOUCH_PAD {
+        let usages = wb6_parse_ptp_usages(ub, c_usages)
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_win32u_e.Win32uEState.new()) }
+                    win32_win32u_e.ptp_on_input_device_added(
+                        mut value[0u64], dh, page, ca_usage, usages.view_of(), live_id,
+                    )
+                    tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+    }
+}
+
+priv fn wb6_on_input_device_report(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    device: u64,
+    live_id: u64,
+    page: u16,
+    usage: u16,
+    values_va: u64,
+    count: u32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let is_dial = page == WB6_HID_PAGE_GENERIC_DESKTOP && usage == WB6_HID_USAGE_INTERACTIVE_CONTROL
+    let is_ptp = page == WB6_HID_PAGE_DIGITIZER && usage == WB6_HID_USAGE_TOUCH_PAD
+    if (!is_dial && !is_ptp) || device == 0u64 || live_id == 0u64 || count == 0u32 { return }
+    let n = std.num.min(count.to_u64(), 256u64)
+    let .Some(raw) = wb_read_bytes(values_va, n * 12u64) else { return }
+    let rb = raw.view_of()
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if is_dial {
+        let vals: Vec<win32_win32u_core.InputInjectionValue> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let o = i * 12u64
+            vals.push(win32_win32u_core.InputInjectionValue {
+                page: wb3d_rd_u16_le(rb, o) ?? 0u16
+                usage: wb3d_rd_u16_le(rb, o + 2u64) ?? 0u16
+                value: wb3d_rd_i32_le(rb, o + 4u64) ?? 0i32
+            })
+        }
+        provide { WaveWin32uCoreHost(sh.share()) } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+                    .Claimed { lease, value } => {
+                        if !value.is_empty() {
+                            win32_win32u_core.dial_on_input_device_report(
+                                mut value[0u64], device, live_id, page, usage, vals.view_of(),
+                            )
+                        }
+                        tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+                    }
+                    .Invalid | .Reentrant | .Contended => {}
+                }
+            }
+        }
+        return
+    }
+    let vals: Vec<win32_win32u_e.InputInjectionValue> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let o = i * 12u64
+        vals.push(win32_win32u_e.InputInjectionValue {
+            page: wb3d_rd_u16_le(rb, o) ?? 0u16
+            usage: wb3d_rd_u16_le(rb, o + 2u64) ?? 0u16
+            value: wb3d_rd_i32_le(rb, o + 4u64) ?? 0i32
+            index: wb3d_rd_u16_le(rb, o + 8u64) ?? 0u16
+        })
+    }
+    provide { WaveWin32uEHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        let _ = win32_win32u_e.ptp_on_input_device_report(
+                            mut value[0u64], device, live_id, page, usage, vals.view_of(),
+                        )
+                    }
+                    tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+    }
+}
+
+priv fn wb6_destroy_synth_device(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    device: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    if device != 0u64 && wb3e_comp_bool(0xF6u64, 0u16, [device]) {
+        provide { WaveWin32uCoreHost(sh.share()) } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+                    .Claimed { lease, value } => {
+                        if !value.is_empty() {
+                            win32_win32u_core.dial_on_input_device_removed(mut value[0u64], device)
+                        }
+                        tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+                    }
+                    .Invalid | .Reentrant | .Contended => {}
+                }
+            }
+        }
+        provide { WaveWin32uEHost(sh.share()) } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, WB_SIB_TIMEOUT_NS) {
+                    .Claimed { lease, value } => {
+                        if !value.is_empty() {
+                            win32_win32u_e.ptp_on_input_device_removed(mut value[0u64], device)
+                        }
+                        tbl.release<Vec<win32_win32u_e.Win32uEState>>(SLOT_WIN32U_E, move lease, move value)
+                    }
+                    .Invalid | .Reentrant | .Contended => {}
+                }
+            }
+        }
+        win32_rt_base.tls_set_last_error(saved)
+        return 1u64
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    wb_call("user32.dll", "DestroySyntheticPointerDevice", [device]) ?? 0u64
+}
+
+priv fn wb6_note_touch_or_pen_inject(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    pti_va: u64,
+    count: u32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if count == 0u32 || pti_va == 0u64 || !wb_probe(pti_va, 4u64, false) { return }
+    let ty = (try port_guest_mem.rd_u32(pti_va)).ok() ?? 0u32
+    if ty != 2u32 && ty != 3u32 { return }
+    let changed: Option<bool> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let res: Option<bool> = {
+                    if value.is_empty() { value.push(win32_win32u_d.Win32uDState.new()) }
+                    let before = value[0u64].cursor_suppression_state
+                    win32_win32u_d.on_guest_pointer_input(mut value[0u64], ty)
+                    let after = value[0u64].cursor_suppression_state
+                    if after != before {
+                        .Some(after == 1u8 || after == 2u8 || after == 3u8)
+                    } else {
+                        .None
+                    }
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                res
+            }
+            .Invalid | .Reentrant | .Contended => .None
+        }
+    }
+    if changed is .Some(sup) {
+        wb_w2f_set_suppress_bit(1u64, sup)
+    }
+}
+
+priv fn wb6_dispatch_promoted_dial_rotation(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mode: u32,
+    delta: i32,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    provide { WaveWin32uFHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if value.is_empty() { value.push(win32_win32u_f.Win32uFState.new()) }
+                    win32_win32u_f.dispatch_promoted_dial_rotation(value[0u64], mode, delta)
+                    tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+    }
+}
+
+priv fn wb6_ccd_target_device_path(target_id: u64) -> Option<str> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let luid = wb_kmt_ccd_luid()
+    if luid == 0u64 { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let va = wb_alloc(420u64)
+    if va == 0u64 { return .None }
+    defer wb_free(va, 420u64)
+    port_guest_mem.GuestMemSys.zero(va, 420u64)
+    port_guest_mem.GuestMemSys.wr_u32(va, 2u32) // DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, 420u32)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, luid)
+    port_guest_mem.GuestMemSys.wr_u32(va + 16u64, wb_u32(target_id))
+    let rc = wb_u32(wb_call("user32.dll", "DisplayConfigGetDeviceInfo", [va]) ?? 1u64)
+    if rc != 0u32 { return .None }
+    let .Some(s) = wb_read_wstr_lossy(va + 164u64, 128u64) else { return .None }
+    if s.is_empty() { .None } else { .Some(move s) }
+}
+
+priv fn wb6_gdi_dc_layout_width(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> Option<i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hdc == 0u64 { return .None }
+    let sib_w = sib_gdi_a_dc_layout_w(sh, hdc)
+    if sib_w is .Some(w) && w > 1i32 { return .Some(w) }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let hbm = wb_call("gdi32.dll", "GetCurrentObject", [hdc, 7u64]) ?? 0u64
+    if hbm != 0u64 {
+        if sib_gdi_a_bmp_meta(sh, hbm) is .Some(m) {
+            if m.0 > 0i32 { return .Some(m.0) }
+        }
+        if wb_uga_bitmap_info(hbm) is .Some(bi) {
+            if bi.width > 0u64 { return .Some(bi.width.to_i32()) }
+        }
+    }
+    if sib_w is .Some(w) && w > 0i32 { return .Some(w) }
+    let ty = wb_u32(wb_call("gdi32.dll", "GetObjectType", [hdc]) ?? 0u64)
+    if ty != 3u32 && ty != 10u32 { return .None }
+    let hr = wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, 8u64]) ?? 0u64)
+    if hr > 0i32 { .Some(hr) } else if ty == 10u32 { .Some(1i32) } else { .None }
+}
+
+priv fn wb6_com_vtable_fn(obj_va: u64, slot: u64) -> Result<u64, u32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if obj_va < 0x10000u64 { return .Err(WB_E_POINTER) }
+    let .Ok(vtbl) = try port_guest_mem.probe_ld64(obj_va) else { return .Err(WB_E_POINTER) }
+    if vtbl < 0x10000u64 { return .Err(WB_E_POINTER) }
+    let .Ok(off) = try std.u64.checked_mul(slot, 8u64) else { return .Err(WB_E_FAIL) }
+    let .Ok(slot_va) = try std.u64.checked_add(vtbl, off) else { return .Err(WB_E_POINTER) }
+    let .Ok(fn_va) = try port_guest_mem.probe_ld64(slot_va) else { return .Err(WB_E_POINTER) }
+    if fn_va == 0u64 { return .Err(0x8000_4001u32) } // E_NOTIMPL
+    if fn_va < 0x10000u64 { return .Err(WB_E_POINTER) }
+    if fn_va < 0xFFFF_0000_0000_0000u64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let mbi = wb_alloc(48u64)
+        if mbi == 0u64 { return .Err(WB_E_FAIL) }
+        defer wb_free(mbi, 48u64)
+        port_guest_mem.GuestMemSys.zero(mbi, 48u64)
+        let got = wb_call("kernel32.dll", "VirtualQuery", [fn_va, mbi, 48u64]) ?? 0u64
+        if got < 48u64 { return .Err(WB_E_POINTER) }
+        let state = port_guest_mem.GuestMemSys.rd_u32(mbi + 32u64)
+        let protect = port_guest_mem.GuestMemSys.rd_u32(mbi + 36u64)
+        let is_exec = (protect & 0xF0u32) != 0u32 && (protect & 0x101u32) == 0u32
+        if state != 0x1000u32 || !is_exec { return .Err(WB_E_POINTER) }
+    }
+    .Ok(fn_va)
+}
+
+/// Enumerates all non-message-only top-level windows (both unowned roots and
+/// owned non-`WS_CHILD` popups whose owner is stored in `uga`'s `parent` link).
+priv fn wb6_top_level_windows() -> Vec<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let out: Vec<u64> = []
+    let queue: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let roots = wb_window_children(0u64)
+    for i in 0u64..roots.len() {
+        let h = roots[i]
+        if h != 0u64 && seen.insert(h) { queue.push(h) }
+    }
+    let head = 0u64
+    let seen_cap = WB_MAX_ENUM_WINDOWS * 4u64
+    while head < queue.len() && out.len() < WB_MAX_ENUM_WINDOWS {
+        let cur = queue[head]
+        head += 1u64
+        let style = wb_u32(wb_fwd(
+            port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, [cur, wb_i32_u64(-16i32)],
+        ) ?? 0u64)
+        if (style & 0x4000_0000u32) == 0u32 { out.push(cur) }
+        let kids = wb_window_children(cur)
+        for j in 0u64..kids.len() {
+            let k = kids[j]
+            if k != 0u64 && seen.len() < seen_cap && seen.insert(k) { queue.push(k) }
+        }
+    }
+    move out
+}

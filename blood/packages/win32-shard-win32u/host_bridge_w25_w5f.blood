@@ -14,8 +14,9 @@ namespace win32_shard_win32u
 // Reserved `wwin32u` shared-handle kinds (`0x2504_00E0..=0x2504_00FF`).
 priv const WB5F_SHK_SHARED_OBJ_OID: u64 = 0x2504_00E0u64
 priv const WB5F_SHK_KMT_RES_LUID: u64 = 0x2504_00E1u64
-// Internal `t4_state.thread_work` selector bit (not a guest handle tag; bit 48).
+// Internal `t4_state.thread_work` selector bits (not guest handle tags; bits 48..49).
 priv const WB5F_ARRANGE_WORK_BIT: u64 = 0x0001_0000_0000_0000u64
+priv const WB5F_MIGRATE_WORK_BIT: u64 = 0x0002_0000_0000_0000u64
 
 priv const WB5F_GFX3_FLICK_COMPOSE_VA: u64 = 0xFFFF_4000_9002_0000u64
 priv const WB5F_GFX3_PREFLIGHT_THUMB_VA: u64 = 0xFFFF_4000_9002_0010u64
@@ -66,6 +67,8 @@ priv fn wb5f_win32u_f_try_internal(
             1u64 => {
                 if (req.rcx & WB5F_ARRANGE_WORK_BIT) != 0u64 {
                     if wb5f_sib_c_arrange_run_queued(sh, req.rcx ^ WB5F_ARRANGE_WORK_BIT) { 1u64 } else { 0u64 }
+                } else if (req.rcx & WB5F_MIGRATE_WORK_BIT) != 0u64 {
+                    if wb6_sib_d_run_pending_migration(sh, req.rcx ^ WB5F_MIGRATE_WORK_BIT) { 1u64 } else { 0u64 }
                 } else if win32_win32u_f.run_queued_work(mut st, req.rcx) {
                     1u64
                 } else {

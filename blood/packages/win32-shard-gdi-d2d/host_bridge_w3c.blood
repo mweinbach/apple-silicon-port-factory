@@ -14,13 +14,13 @@ priv const GD_W3C_POST_BASE: u64 = 0xFFFF_4000_3102_0000u64
 priv const GD_W3C_USP_BASE: u64 = 0xFFFF_4000_3103_0000u64
 priv const GD_W3C_PASSTHROUGH: u64 = 0x1_0000_0000u64
 
-// Internal non-exported bridge slots in `win32-gdiplus` (index 314..319).
-priv const GD_W3C_GP_VA_SET_PALETTE: u64 = 0xFFFF_4744_5000_13A0u64
-priv const GD_W3C_GP_VA_SET_FMT: u64 = 0xFFFF_4744_5000_13B0u64
-priv const GD_W3C_GP_VA_CREATE_REC_GFX: u64 = 0xFFFF_4744_5000_13C0u64
-priv const GD_W3C_GP_VA_SET_PATH: u64 = 0xFFFF_4744_5000_13D0u64
-priv const GD_W3C_GP_VA_GET_PATH: u64 = 0xFFFF_4744_5000_13E0u64
-priv const GD_W3C_GP_VA_ENC_TIFF: u64 = 0xFFFF_4744_5000_13F0u64
+// Internal non-exported bridge slots in `win32-gdiplus` (index 317..322).
+priv const GD_W3C_GP_VA_SET_PALETTE: u64 = 0xFFFF_4744_5000_13D0u64
+priv const GD_W3C_GP_VA_SET_FMT: u64 = 0xFFFF_4744_5000_13E0u64
+priv const GD_W3C_GP_VA_CREATE_REC_GFX: u64 = 0xFFFF_4744_5000_13F0u64
+priv const GD_W3C_GP_VA_SET_PATH: u64 = 0xFFFF_4744_5000_1400u64
+priv const GD_W3C_GP_VA_GET_PATH: u64 = 0xFFFF_4744_5000_1410u64
+priv const GD_W3C_GP_VA_ENC_TIFF: u64 = 0xFFFF_4744_5000_1420u64
 
 // Reserved shared-handle kind IDs inside `0x2505_0080..=0x2505_00BF`.
 priv const GD_W3C_SHK_BYPASS: u64 = 0x2505_0080u64
@@ -351,6 +351,28 @@ priv fn gd_w3c_dispose_image_pre(
             gd_w25_enc_src_rem(h)
         }
         return res
+    }
+    // Detached metafiles (after `GdipGetHemfFromMetafile`) are no longer
+    // `metafile_is_active`, so still allow `metafile_dispose` to release them.
+    let sh_cd = sh.share()
+    let det_res = provide { WaveGdiplusCHost(move sh_cd) } {
+        sh.with { tbl =>
+            match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
+                .Claimed { lease, value } => {
+                    let r: Option<u32> = if !value.is_empty() { win32_gdiplus_c.metafile_dispose(mut value[0u64], h) } else { Option.None }
+                    tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => Option.None
+            }
+        }
+    }
+    if det_res is .Some(st_d) {
+        if st_d == 0u32 {
+            gd_w25_mf_cache_rem(h)
+            gd_w25_enc_src_rem(h)
+        }
+        return .Some(st_d)
     }
     // Check abort-busy in `SLOT_GDIPLUS_B`.
     let busy = sh.with { tbl =>

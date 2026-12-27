@@ -172,7 +172,17 @@ priv fn fn_nt_user_query_input_context(
 
 priv fn fn_nt_user_associate_input_context(
     hwnd: u64, handle: u64, flags: u32,
-) -> u32 needs { Win32uBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+    if flags != 0u32 && flags != 0x0010u32 && flags != 0x0020u32 {
+        return 2u32 // AICR_FAILED
+    }
+    if Win32uBHost.window_snap(hwnd).is_none() {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return 2u32 // AICR_FAILED
+    }
+    if !require_imm() {
+        return 2u32 // AICR_FAILED
+    }
     let .Some((old_h, new_h)) = Win32uBHost.imm_associate_context(hwnd, handle, flags) else {
         return 2u32 // AICR_FAILED
     }

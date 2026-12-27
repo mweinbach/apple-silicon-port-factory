@@ -84,6 +84,17 @@ priv fn wb_call_ext(
                     "user32.dll", 2705u16, [wb_arg(args, 0u64)],
                 )
                 "init_ansi_oem" => .Some(wb3e_comp_u64(0x6Fu64, 1u16, [wb_arg(args, 0u64), wb_arg(args, 1u64)]))
+                "NtUserInitializeGenericHidInjection" => wb_call("user32.dll", "InitializeGenericHidInjection", [
+                    wb_arg(args, 0u64), wb_arg(args, 1u64),
+                ])
+                "NtUserInjectGenericHidInput" => wb_call("user32.dll", "InjectGenericHidInput", [
+                    wb_arg(args, 0u64), wb_arg(args, 1u64), wb_arg(args, 2u64),
+                ])
+                "pointer_info_list" => .Some(wb6_pointer_info_list(
+                    wb_u32(wb_arg(args, 0u64)), wb_u32(wb_arg(args, 1u64)),
+                    wb_arg(args, 2u64), wb_arg(args, 3u64), wb_arg(args, 4u64),
+                    wb_arg(args, 5u64), wb_arg(args, 6u64), wb_arg(args, 7u64),
+                ))
                 _ => .None
             }
         }
@@ -152,12 +163,12 @@ priv layer WaveWin32uCoreHost(
     fn nt_lookup_object(handle: u64) -> win32_win32u_core.NtObjectKind {
         sib_core_lookup_nt_obj(sh, handle)
     } // live
-    fn nt_insert_handle(kind: win32_win32u_core.NtObjectKind, _flags: u32) -> Option<u64> {
-        sib_core_insert_nt_handle(sh, kind)
+    fn nt_insert_handle(kind: win32_win32u_core.NtObjectKind, flags: u32) -> Option<u64> {
+        sib_core_insert_nt_handle(sh, kind, flags)
     } // live
     fn nt_close_handle(handle: u64) { let _ = wb_close_handle(handle) } // live
     fn nt_lookup_named_object(name: str) -> win32_win32u_core.NtObjectKind {
-        wb_core_lookup_named(name)
+        wb_core_lookup_named(sh, name)
     } // live
     fn nt_insert_named_object(name: str, kind: win32_win32u_core.NtObjectKind) -> Result<(), i32> {
         wb_core_insert_named(name, kind)
@@ -240,7 +251,9 @@ priv layer WaveWin32uCoreHost(
     } // live
     fn keyboard_layout_list() -> Vec<u64> { wb_kbd_layout_list() } // live
     fn is_touch_or_pen_source(device: u64) -> bool {
-        sib_e_ptp_live(sh, device) || wb_raw_input_device_type(device) == .Some(2u32)
+        sib_e_ptp_live(sh, device)
+            || wb_raw_input_device_type(device) == .Some(2u32)
+            || wb6_is_touch_or_pen_ptr_dev(device)
     } // live
     fn virtual_screen() -> win32_win32u_core.Rect {
         let r = wb_virtual_screen()
@@ -308,7 +321,7 @@ priv layer WaveWin32uCoreHost(
     fn focus301_video_overlay_active(hwnd: u64) -> bool { wb3c_focus301_video_overlay_active(hwnd) } // live
     fn delegate316_is_window_delegated(hwnd: u64) -> bool { sib_d_delegate_active(sh, hwnd) } // live
     fn ptp298_is_live_device(device: u64) -> bool { sib_e_ptp_live(sh, device) } // live
-    fn interaction333_dispatch_promoted_dial_rotation(mode: u32, delta: i32) { wb3c_dispatch_promoted_dial_rotation(mode, delta) } // live
+    fn interaction333_dispatch_promoted_dial_rotation(mode: u32, delta: i32) { wb6_dispatch_promoted_dial_rotation(sh, mode, delta) } // live
     fn dial_is_ext_device_live(eh: u64, lid: u64) -> bool { wb3c_dial_is_ext_device_live(eh, lid) } // live
 
     fn kmt_dupl_can_close_adapter(is_last: bool, luid: u64) -> i32 {
@@ -380,6 +393,7 @@ priv fn wb_call_gdi(
 }
 
 priv fn wb_call_user(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     op: win32_win32u_b.UserOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     match op {
@@ -415,8 +429,12 @@ priv fn wb_call_user(
         .DeleteMenu => wb_call("user32.dll", "DeleteMenu", [a0, a1, a2]) ?? 0u64
         .GetAncestor => wb_uga_get_ancestor(a0, wb_u32(a1))
         .SendInput => wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, [a0, a1, a2]) ?? 0u64
-        .InjectSyntheticPointerInput => wb_call("user32.dll", "InjectSyntheticPointerInput", [a0, a1, a2]) ?? 0u64
-        .DestroySyntheticPointerDevice => wb_call("user32.dll", "DestroySyntheticPointerDevice", [a0]) ?? 0u64
+        .InjectSyntheticPointerInput => {
+            let r = wb_call("user32.dll", "InjectSyntheticPointerInput", [a0, a1, a2]) ?? 0u64
+            if r != 0u64 { wb6_note_touch_or_pen_inject(sh, a1, wb_u32(a2)) }
+            r
+        }
+        .DestroySyntheticPointerDevice => wb6_destroy_synth_device(sh, a0)
         .RegisterTouchWindow => wb_call("user32.dll", "RegisterTouchWindow", [a0, a1]) ?? 0u64
         .UnregisterTouchWindow => wb_call("user32.dll", "UnregisterTouchWindow", [a0]) ?? 0u64
         .GetSystemMetrics => wb_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, [a0]) ?? 0u64
@@ -575,7 +593,9 @@ priv layer WaveWin32uBHost(
     fn kmt_wait_sync_cpu(w: u64) -> i32 { wb3c_kmt_wait_sync_cpu(w) } // live
     fn kmt_notify_sync_cpu(w: u64, st: i32) { wb3c_kmt_notify_sync_cpu(w, st) } // live
     fn dxva2_destroy_physical_monitor(hmon: u64) -> i32 {
-        wb_i32(wb_call("dxva2.dll", "DestroyPhysicalMonitor", [hmon]) ?? 0u64)
+        let r = wb_i32(wb_call("dxva2.dll", "DestroyPhysicalMonitor", [hmon]) ?? 0u64)
+        wb6_dxva2_forget(hmon)
+        r
     } // live
     fn dxva2_save_current_monitor_settings(hmon: u64) -> i32 {
         wb_i32(wb_call("dxva2.dll", "SaveCurrentSettings", [hmon]) ?? 0u64)
@@ -629,10 +649,10 @@ priv layer WaveWin32uBHost(
     } // live
     fn gdi_get_transform(hdc: u64, mode: u32) -> Option<win32_win32u_b.XForm> { sib_gdi_a_get_xform(sh, hdc, mode) } // live
     fn gdi_display_dc_source(hdc: u64) -> Option<u32> { sib_gdi_a_dc_source(sh, hdc) } // live
-    fn gdi_create_dx_bitmap(hdc: u64, w: u32, h: u32, bid: u64) -> u64 { wb3c_gdi_create_dx_bitmap(hdc, w, h, bid) } // live
+    fn gdi_create_dx_bitmap(hdc: u64, w: u32, h: u32, bid: u64) -> u64 { wb6_gdi_create_dx_bitmap(sh, hdc, w, h, bid) } // live
 
     fn call_user(op: win32_win32u_b.UserOp, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
-        wb_call_user(op, a0, a1, a2, a3, a4, a5)
+        wb_call_user(sh, op, a0, a1, a2, a3, a4, a5)
     } // live
     fn user_set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 {
         wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, [hwnd, after, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(cx), wb_i32_u64(cy), flags.to_u64()]) ?? 0u64)
@@ -680,6 +700,7 @@ priv layer WaveWin32uBHost(
     fn monitor_primary_dpi() -> u32 { wb_display_dpi() } // live
     fn monitor_hmonitor_for_id(id: u32) -> u64 { wb_kmt_hmon_for_id(id.to_u64()) } // live
     fn monitor_interface_name(target_id: u64) -> str {
+        if wb6_ccd_target_device_path(target_id) is .Some(p) { return p }
         let mons = wb_kmt_monitors()
         for i in 0u64..mons.len() {
             if mons[i].id.to_u64() == target_id { return mons[i].name.clone() }
@@ -712,5 +733,6 @@ priv layer WaveWin32uBHost(
     fn imm_associate_context(hwnd: u64, h: u64, f: u32) -> Option<(u64, u64)> { wb3c_imm_associate_context(hwnd, h, f) } // live
     fn imm_init_window_context() { wb3c_imm_init_window_context() } // live
     fn imm_context_handles(tid: u32) -> Vec<u64> { wb3c_imm_context_handles(tid) } // live
+    fn set_tsf_event_state(tid: u32, flags: u32) { wb6_set_tsf_event_state(tid, flags) } // live
     fn msctf_apply_focus_event(hwnd: u64, received: bool) { wb3c_msctf_apply_focus_event(hwnd, received) } // live
 }

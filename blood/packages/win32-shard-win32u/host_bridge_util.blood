@@ -447,19 +447,6 @@ priv fn wb_call_guest(fn_va: u64, args: [u64]) -> Option<u64> needs {
     if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
 }
 
-priv fn wb_com_vtable_fn(obj_va: u64, slot: u64) -> Result<u64, u32> needs {
-    port_guest_mem.GuestMemSys,
-} {
-    if obj_va < 0x10000u64 { return .Err(WB_E_POINTER) }
-    let .Ok(vtbl) = try port_guest_mem.probe_ld64(obj_va) else { return .Err(WB_E_POINTER) }
-    if vtbl < 0x10000u64 { return .Err(WB_E_POINTER) }
-    let .Ok(off) = try std.u64.checked_mul(slot, 8u64) else { return .Err(WB_E_FAIL) }
-    let .Ok(slot_va) = try std.u64.checked_add(vtbl, off) else { return .Err(WB_E_POINTER) }
-    let .Ok(fn_va) = try port_guest_mem.probe_ld64(slot_va) else { return .Err(WB_E_POINTER) }
-    if fn_va == 0u64 { return .Err(WB_E_POINTER) }
-    .Ok(fn_va)
-}
-
 priv fn wb_buf_bytes(op: u32, subop: u64, a0: u64, in_data: [u8]) -> Option<Vec<u8>> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,

@@ -266,7 +266,6 @@ priv fn wb_kmt_adapter_luid() -> u64 needs { port_guest_mem.GuestMemSys, port_wa
 }
 
 priv fn wb_kmt_ccd_luid() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    wb_kmt_sync_ccd_luid(wb_kmt_adapter_luid())
     let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GPU_KMT_OP)
     req.subop = 2u64
     let rep = port_wave_abi.WaveHostRep.zero()
@@ -439,7 +438,8 @@ priv fn wb_kmt_primary_adapter_desc() -> Option<win32_win32u_core.DisplayAdapter
     if v.len() - o2 < 4u64 { return .None }
     let ilen = wb_le_u32(v, o2).to_u64()
     if ilen > v.len() - (o2 + 4u64) { return .None }
-    let iface = wb_utf8_slice_or(v, o2 + 4u64, ilen, "")
+    let raw_iface = wb_utf8_slice_or(v, o2 + 4u64, ilen, "")
+    let iface = wb6_ccd_adapter_device_path(wb_kmt_adapter_luid()) ?? raw_iface
     .Some(win32_win32u_core.DisplayAdapterDesc { name, interface_path: iface })
 }
 
@@ -454,7 +454,13 @@ priv fn wb_kmt_primary_adapter_info() -> win32_win32u_b.AdapterInfo needs {
     if !ok {
         return win32_win32u_b.AdapterInfo { vendor_id: 0u32, device_id: 0u32, subsys_id: 0u32, interface_path: "" }
     }
-    let iface = if wb_kmt_primary_adapter_desc() is .Some(d) { d.interface_path } else { "" }
+    let iface = if wb6_ccd_adapter_device_path(rep.r0) is .Some(p) {
+        p
+    } else if wb_kmt_primary_adapter_desc() is .Some(d) {
+        d.interface_path
+    } else {
+        ""
+    }
     win32_win32u_b.AdapterInfo {
         vendor_id: wb_u32(rep.r2)
         device_id: wb_u32(rep.r2 >> 32u32)
@@ -473,13 +479,18 @@ priv fn wb_kmt_core_monitors() -> Vec<win32_win32u_core.MonitorInfo> needs {
         let m = raw[i]
         let w = std.num.max(m.frame.r - m.frame.l, 1i32).cast_unsigned()
         let h = std.num.max(m.frame.b - m.frame.t, 1i32).cast_unsigned()
+        let (rn, rd) = if m.rden == 1000u32 && m.rnum == m.rhz * 1000u32 {
+            (m.rhz, 1u32)
+        } else {
+            (m.rnum, m.rden)
+        }
         out.push(win32_win32u_core.MonitorInfo {
             id: m.id, primary: m.primary,
             rect: win32_win32u_core.Rect { left: m.frame.l, top: m.frame.t, right: m.frame.r, bottom: m.frame.b },
-            refresh_num: m.rnum, refresh_den: m.rden, refresh_hz: m.rhz,
+            refresh_num: rn, refresh_den: rd, refresh_hz: m.rhz,
             boot_persistent: m.boot_persistent,
             modes: [win32_win32u_core.DisplayMode {
-                width: w, height: h, refresh_num: m.rnum, refresh_den: m.rden, refresh_hz_rounded: m.rhz,
+                width: w, height: h, refresh_num: rn, refresh_den: rd, refresh_hz_rounded: m.rhz,
             }],
         })
     }
@@ -1031,7 +1042,7 @@ priv fn wb_top_level_windows() -> Vec<u64> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    wb_window_children(0u64)
+    wb6_top_level_windows()
 }
 
 priv fn wb_windows_of_thread(tid: u32) -> Vec<u64> needs {
@@ -1093,14 +1104,15 @@ priv fn wb_find_class(name: str) -> Option<win32_win32u_f.ClassSnap> needs {
     if (try port_guest_mem.wr_u32(wc, 80u32)).is_err() { return .None }
     let atom_u = wb_call("user32.dll", "GetClassInfoExW", [0u64, ns.0, wc]) ?? 0u64
     if atom_u == 0u64 { return .None }
+    let inst = (try port_guest_mem.rd_u64(wc + 24u64)).ok() ?? 0u64
     .Some(win32_win32u_f.ClassSnap {
         atom: (atom_u & 0xFFFFu64).to_u16()
         name: name.clone()
-        system: false
+        system: inst == 0u64 && wb6_is_builtin_system_class(name)
         unicode: true
         style: (try port_guest_mem.rd_u32(wc + 4u64)).ok() ?? 0u32
         wndproc: (try port_guest_mem.rd_u64(wc + 8u64)).ok() ?? 0u64
-        instance: (try port_guest_mem.rd_u64(wc + 24u64)).ok() ?? 0u64
+        instance: inst
         menu_name: (try port_guest_mem.rd_u64(wc + 56u64)).ok() ?? 0u64
     })
 }
@@ -1414,18 +1426,6 @@ priv fn wb_nt_display_config_get_info(pkt_va: u64) -> Option<u64> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    wb_kmt_sync_ccd_luid(wb_kmt_adapter_luid())
     let .Some(r) = wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 9u64, [pkt_va]) else { return .None }
-    let code = wb_u32(r)
-    if code == 0u32 && (try port_guest_mem.rd_u32(pkt_va)).ok() == .Some(4u32) {
-        if wb_kmt_primary_adapter_desc() is .Some(d) {
-            let enc = win32_rt_base.utf8_to_utf16le_z(d.interface_path)
-            if enc.len() <= 256u64 {
-                if (try port_guest_mem.write_from(pkt_va + 20u64, enc.view_of())).is_err() {
-                    return .Some(wb_win32_to_ntstatus(WB_ERR_NOACCESS).cast_unsigned().to_u64())
-                }
-            }
-        }
-    }
-    .Some(wb_win32_to_ntstatus(code).cast_unsigned().to_u64())
+    .Some(wb_win32_to_ntstatus(wb_u32(r)).cast_unsigned().to_u64())
 }

@@ -88,10 +88,10 @@ priv fn t4s_dispatch_c(
             let disp_dpi = (t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_display_info(u).2 }) ?? 96u32
             let now_ms = t4_mono_ns() / 1_000_000u64
             let eff = t4s_with_state(ctx) { mut st =>
+                let base = st.dpi_cursors.lookup("$raw:$disp_dpi") ?? raw
                 if !vis || st.cursor_hidden_no_cap {
-                    0u64
+                    base
                 } else {
-                    let base = st.dpi_cursors.lookup("$raw:$disp_dpi") ?? raw
                     if st.glass_active {
                         if now_ms < st.glass_deadline_ms {
                             let is_elig = base == 0x0006_7F00u64
@@ -136,19 +136,23 @@ priv fn t4s_dispatch_c(
         }
         0x0Fu64 => {
             let (has, cur, vis) = t4s_with_state(ctx) { mut st =>
-                (if st.cur_cursor_has { 1u64 } else { 0u64 }, st.cur_cursor, if st.cur_cursor_vis { 1u64 } else { 0u64 })
+                let show = st.cur_cursor_vis && st.cur_cursor != 0u64 && !st.cursor_hidden_no_cap
+                (if st.cur_cursor_has { 1u64 } else { 0u64 }, st.cur_cursor, if show { 1u64 } else { 0u64 })
             } ?? (0u64, 0u64, 0u64)
             t4s_ok3(mut rep, has, cur, vis)
         }
         0x10u64 => {
-            let prev = t4s_with_state(ctx) { mut st =>
-                let p = if st.cursor_hidden_no_cap { 0u64 } else { st.cur_cursor }
+            let has_cap = t4s_with_uga(ctx.h) { mut u =>
+                u.ext.capture_hwnd != 0u64 && u.user32.is_live_window(u.ext.capture_hwnd)
+            } ?? false
+            if has_cap {
+                return t4_ok(mut rep, 0u64)
+            }
+            let _ = t4s_with_state(ctx) { mut st =>
                 st.cursor_hidden_no_cap = true
-                st.cur_cursor_vis = false
                 st.cursor_gen = std.u64.saturating_add(st.cursor_gen, 1u64)
-                p
-            } ?? 0u64
-            t4_ok(mut rep, prev)
+            }
+            t4_ok(mut rep, 1u64)
         }
         0x11u64 => t4s_cursor_anim_frame(ctx, req, mut rep)
         0x12u64 => {

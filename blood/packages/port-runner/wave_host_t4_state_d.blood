@@ -439,21 +439,29 @@ priv fn t4s_dispatch_d2(
         }
         0xE9u64 => {
             if req.a6 == 0u64 || !t4s_va_ok(req.a6, 8u64) { return t4_ok(mut rep, 0u64) }
-            let dh = t4s_with_state(ctx) { mut st =>
+            let hidden = (req.flags & 1u16) != 0u16
+            let (dh, live_id) = t4s_with_state(ctx) { mut st =>
                 let n = t4s_next(mut st)
                 let h = 0x4849_0000u64 | n
                 let page = (req.a0 & 0xFFFFu64).to_u16()
                 let usage = (req.a1 & 0xFFFFu64).to_u16()
                 let kind: u32 = if page == 0x0Du16 && usage == 0x05u16 { 5u32 } else { 1u32 }
-                st.ptr_devices.insert(h, T4sPtrDev { handle: h, page, usage, kind, max_contacts: 5u32, live_id: n })
-                h
-            } ?? 0u64
+                st.ptr_devices.insert(h, T4sPtrDev { handle: h, page, usage, kind, max_contacts: 5u32, live_id: n, hidden })
+                (h, n)
+            } ?? (0u64, 0u64)
             let ok = dh != 0u64 && t4s_wr_u64(req.a6, dh)
-            t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+            if ok { t4_ok2(mut rep, 1u64, live_id) } else { t4_ok(mut rep, 0u64) }
         }
         0xEAu64 => {
-            let exists = t4s_with_state(ctx) { mut st => st.ptr_devices.contains(req.a0) } ?? false
-            t4_ok(mut rep, if exists { 1u64 } else { 0u64 })
+            let hit = t4s_with_state<Option<(u64, u64)>>(ctx) { mut st =>
+                if st.ptr_devices.lookup(req.a0) is .Some(d) {
+                    .Some((d.page.to_u64() | (d.usage.to_u64() << 16u32), d.live_id))
+                } else { .None }
+            } ?? .None
+            match hit {
+                .Some((tlc, lid)) => t4s_ok4(mut rep, 1u64, tlc, lid, 0u64)
+                .None => t4_ok(mut rep, 0u64)
+            }
         }
         0xEBu64 => {
             let r = t4s_with_win(ctx, req.a0) { mut w =>
@@ -633,17 +641,21 @@ priv fn t4s_input_inject_gesture(ctx: WaveHostCtx, req: port_wave_abi.WaveHostRe
 
 priv fn t4s_input_ptr_devices(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
     let raw = t4s_with_state(ctx) { mut st =>
-        let b = std.bytes.Bytes.new()
-        b.push_u32_le(st.ptr_devices.len().to_u32())
-        let empty: [u8; 0] = []
+        let list: Vec<T4sPtrDev> = []
         for k in st.ptr_devices.keys_view() {
             if st.ptr_devices.lookup(k) is .Some(d) {
-                b.push_u64_le(d.handle)
-                b.push_u32_le(d.orientation)
-                b.push_u32_le(d.kind)
-                b.push_u32_le(0u32)
-                wave_push_lp(mut b, empty)
+                if !d.hidden { list.push(d) }
             }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(list.len().to_u32())
+        let empty: [u8; 0] = []
+        for d in list.view_of() {
+            b.push_u64_le(d.handle)
+            b.push_u32_le(d.orientation)
+            b.push_u32_le(d.kind)
+            b.push_u32_le(0u32)
+            wave_push_lp(mut b, empty)
         }
         std.bytes.Bytes.into_vec(move b)
     } ?? [0u8, 0u8, 0u8, 0u8]
@@ -656,7 +668,7 @@ priv fn t4s_input_ptp_devices(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, 
         let list: Vec<T4sPtrDev> = []
         for k in st.ptr_devices.keys_view() {
             if st.ptr_devices.lookup(k) is .Some(d) {
-                if d.kind == 5u32 && (target == 0u64 || d.handle == target) {
+                if !d.hidden && d.kind == 5u32 && (target == 0u64 || d.handle == target) {
                     list.push(d)
                 }
             }

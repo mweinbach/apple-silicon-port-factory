@@ -554,7 +554,9 @@ priv fn wb3d_cursor_get_frame_info(hcur: u64, step: u32, rate_va: u64, steps_va:
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    wb3d_comp_u64(0x09u64, [hcur, step.to_u64(), rate_va, steps_va]) ?? 0u64
+    let fh = wb3d_comp_u64(0x09u64, [hcur, step.to_u64(), rate_va, steps_va]) ?? 0u64
+    if fh != 0u64 { return fh }
+    wb6_static_cursor_frame_info(hcur, rate_va, steps_va)
 }
 
 priv fn wb3d_cursor_reserve_image() -> u64 needs {
@@ -688,6 +690,7 @@ priv fn wb3d_input_current_pointer_frame_times(pointer_id: u32) -> Option<win32_
 }
 
 priv fn wb3d_input_init_device_injection(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     page: u16,
     ca_usage: u16,
     usages_va: u64,
@@ -745,14 +748,24 @@ priv fn wb3d_input_init_device_injection(
         visual_mode.to_u64(),
         device_va,
     ]
-    if (wb3d_comp_u64(0xE9u64, args) ?? 0u64) != 0u64 {
+    let init_flags = wb6_input_init_flags(page, ca_usage, ub, c_usages)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0xE9u64, init_flags, args, ei, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        let dh = (try port_guest_mem.rd_u64(device_va)).ok() ?? 0u64
+        wb6_on_input_device_added(sh, dh, rep.r1, page, ca_usage, ub, c_usages)
         1i32
     } else {
         wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER)
     }
 }
 
-priv fn wb3d_input_inject_device_input(device: u64, values_va: u64, count: u32) -> i32 needs {
+priv fn wb3d_input_inject_device_input(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    device: u64,
+    values_va: u64,
+    count: u32,
+) -> i32 needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -763,7 +776,14 @@ priv fn wb3d_input_inject_device_input(device: u64, values_va: u64, count: u32) 
     }
     let span = count.to_u64() * 12u64
     if !wb_probe(values_va, span, false) { return wb3d_fail_le_i32(WB_ERR_NOACCESS) }
-    if (wb3d_comp_u64(0xEAu64, [device, values_va, count.to_u64()]) ?? 0u64) != 0u64 {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    if wb3d_comp_call(0xEAu64, 0u16, [device, values_va, count.to_u64()], ei, mut rep)
+        == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+    {
+        let page = (rep.r1 & 0xFFFFu64).to_u16()
+        let usage = ((rep.r1 >> 16u32) & 0xFFFFu64).to_u16()
+        wb6_on_input_device_report(sh, device, rep.r2, page, usage, values_va, count)
         1i32
     } else {
         wb3d_fail_le_i32(WB_ERR_INVALID_HANDLE)
@@ -917,7 +937,7 @@ priv fn wb3d_queue_thread_call(tid: u32, migration_id: u64) -> bool needs {
     port_wave_abi.WaveHostSys,
 } {
     if tid == 0u32 { return false }
-    (wb3d_comp_u64(0xBFu64, [tid.to_u64(), migration_id]) ?? 0u64) != 0u64
+    wb3e_comp_bool(0xB2u64, 0u16, [tid.to_u64(), migration_id | WB5F_MIGRATE_WORK_BIT])
 }
 
 priv fn wb3d_wake_delegated_input(tid: u32) needs {

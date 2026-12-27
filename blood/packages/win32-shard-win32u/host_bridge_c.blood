@@ -208,13 +208,15 @@ priv layer WaveWin32uCHost(
             win32_win32u_c.Rect { left: b.l, top: b.t, right: b.r, bottom: b.b },
         ))
     } // live
-    fn input_is_live_pointer_device(device: u64) -> bool { sib_e_ptp_live(sh, device) } // live
+    fn input_is_live_pointer_device(device: u64) -> bool {
+        sib_e_ptp_live(sh, device) || wb6_user32_pointer_device_type(device).is_some()
+    } // live
     fn input_is_mouse_raw_device(device: u64) -> bool {
         wb_raw_input_device_type(device) == .Some(0u32)
     } // live
     fn input_current_pointer_frame_times(pid: u32) -> Option<win32_win32u_c.PointerFrameTimes> { wb3d_input_current_pointer_frame_times(pid) } // live
-    fn input_init_device_injection(p: u16, ca: u16, uv: u64, cu: u32, m: u64, vm: u32, dv: u64) -> i32 { wb3d_input_init_device_injection(p, ca, uv, cu, m, vm, dv) } // live
-    fn input_inject_device_input(d: u64, vv: u64, c: u32) -> i32 { wb3d_input_inject_device_input(d, vv, c) } // live
+    fn input_init_device_injection(p: u16, ca: u16, uv: u64, cu: u32, m: u64, vm: u32, dv: u64) -> i32 { wb3d_input_init_device_injection(sh, p, ca, uv, cu, m, vm, dv) } // live
+    fn input_inject_device_input(d: u64, vv: u64, c: u32) -> i32 { wb3d_input_inject_device_input(sh, d, vv, c) } // live
     fn input_mark_window_for_raw_mouse(hwnd: u64) -> i32 { wb3d_input_mark_window_for_raw_mouse(hwnd) } // live
     fn input_shell_register_hotkey(h: u64, i: i32, m: i32, vk: u32, th: u64) -> i32 { wb3d_input_shell_register_hotkey(h, i, m, vk, th) } // live
     fn input_enable_modern_kbd_intercept(h: u64, e: i32) -> i32 { wb3d_input_enable_modern_kbd_intercept(h, e) } // live
@@ -274,11 +276,16 @@ priv layer WaveWin32uCHost(
     } // live
     fn dxva2_destroy_physical_monitor(hmon: u64) {
         let _ = wb_call("dxva2.dll", "DestroyPhysicalMonitor", [hmon])
+        wb6_dxva2_forget(hmon)
     } // live
     fn dxva2_is_valid_physical_monitor(hmon: u64) -> bool { wb_dxva2_caps_len(hmon).is_some() } // live
     fn dxva2_get_caps_length(hmon: u64) -> Option<u32> { wb_dxva2_caps_len(hmon) } // live
     fn dxva2_get_caps_string(hmon: u64, buf_va: u64, len: u32) -> bool {
-        (wb_call("dxva2.dll", "CapabilitiesRequestAndCapabilitiesReply", [hmon, buf_va, len.to_u64()]) ?? 0u64) != 0u64
+        if (wb_call("dxva2.dll", "CapabilitiesRequestAndCapabilitiesReply", [hmon, buf_va, len.to_u64()]) ?? 0u64) != 0u64 {
+            true
+        } else {
+            wb6_dxva2_caps_string(hmon, buf_va, len)
+        }
     } // live
     fn dxva2_get_timing_report(hmon: u64) -> Option<win32_win32u_c.TimingReport> {
         let .Some((hf, vf, sb)) = wb_dxva2_timing(hmon) else { return .None }
@@ -286,7 +293,11 @@ priv layer WaveWin32uCHost(
     } // live
     fn dxva2_get_vcp_feature(hmon: u64, code: u8) -> Option<(u32, u32, u32)> { wb_dxva2_get_vcp(hmon, code) } // live
     fn dxva2_set_vcp_feature(hmon: u64, code: u8, val: u32) -> bool {
-        (wb_call("dxva2.dll", "SetVCPFeature", [hmon, code.to_u64(), val.to_u64()]) ?? 0u64) != 0u64
+        if (wb_call("dxva2.dll", "SetVCPFeature", [hmon, code.to_u64(), val.to_u64()]) ?? 0u64) != 0u64 {
+            true
+        } else {
+            wb6_dxva2_set_vcp(hmon, code, val)
+        }
     } // live
 
     fn gdi_init() -> i32 {
@@ -302,7 +313,7 @@ priv layer WaveWin32uCHost(
     fn gdi_get_device_caps(hdc: u64, idx: i32) -> i32 {
         wb_i32(wb_fwd(port_wave_abi.WAVE_OP_GDI32_DC_OP, 4u64, [hdc, wb_i32_u64(idx)]) ?? 0u64)
     } // live
-    fn gdi_dc_layout_width(hdc: u64) -> Option<i32> { sib_gdi_a_dc_layout_w(sh, hdc) } // live
+    fn gdi_dc_layout_width(hdc: u64) -> Option<i32> { wb6_gdi_dc_layout_width(sh, hdc) } // live
     fn gdi_get_bitmap_planes_bpp(hbm: u64) -> Option<(u16, u16)> {
         if sib_gdi_a_bmp_meta(sh, hbm) is .Some(m) { return .Some((m.2, m.3)) }
         let .Some(i) = wb_uga_bitmap_info(hbm) else { return .None }
@@ -516,7 +527,7 @@ priv layer WaveWin32uDHost(
         .Some(win32_win32u_d.Rect { left: r.l, top: r.t, right: r.r, bottom: r.b })
     } // live
     fn window_set_pos(hwnd: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 {
-        wb_i32(wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, [hwnd, 0u64, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(cx), wb_i32_u64(cy), flags.to_u64()]) ?? 0u64)
+        wb_i32(wb_call("user32.dll", "SetWindowPos", [hwnd, 0u64, wb_i32_u64(x), wb_i32_u64(y), wb_i32_u64(cx), wb_i32_u64(cy), flags.to_u64()]) ?? 0u64)
     } // live
     fn window_maximize_bounds(hwnd: u64) -> Option<win32_win32u_d.Rect> {
         let r = wb_work_area_for_win(hwnd)
