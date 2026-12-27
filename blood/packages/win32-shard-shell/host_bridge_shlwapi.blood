@@ -352,6 +352,112 @@ priv layer WaveShlwapiAHost: win32_shlwapi_a.ShlwapiAHost needs {
 // 2. `WaveShlwapiBHost` (`win32-shlwapi-b`, slot `0x09`, 48 methods)
 // ---------------------------------------------------------------------------
 
+priv struct WbIconBits {
+    w: u32
+    h: u32
+    has_color: bool
+    mask_h: u32
+    color: Vec<u8>
+    mask: Vec<u8>
+}
+
+priv fn wb_shlb_read_icon_bits(hicon: u64) -> Option<WbIconBits> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hicon == 0u64 { return .None }
+    let .Some(sc) = wb_scratch_alloc(32u64) else { return .None }
+    defer wb_scratch_free(sc)
+    if wb_u32(wb_exp2("user32.dll", "GetIconInfo", hicon, sc.va, 0u64)) == 0u32 { return .None }
+    let is_icon = port_guest_mem.GuestMemSys.rd_u32(sc.va) != 0u32
+    let hmask = port_guest_mem.GuestMemSys.rd_u64(sc.va + 16u64)
+    let hcol = port_guest_mem.GuestMemSys.rd_u64(sc.va + 24u64)
+    defer {
+        if hmask != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, hmask, 0u64) }
+        if hcol != 0u64 { let _ = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 1u64, hcol, 0u64) }
+    }
+    if !is_icon { return .None }
+    let (w, h, has_color, mask_h) = if hcol != 0u64 {
+        let (cw, ch) = wbc_bm_dims(hcol)?
+        if hmask != 0u64 {
+            let (mw, mh) = wbc_bm_dims(hmask)?
+            if mw != cw || mh != ch { return .None }
+        }
+        (cw, ch, true, ch)
+    } else if hmask != 0u64 {
+        let (mw, mh) = wbc_bm_dims(hmask)?
+        if mh < 2u32 || (mh & 1u32) != 0u32 { return .None }
+        (mw, mh / 2u32, false, mh)
+    } else {
+        return .None
+    }
+    if w == 0u32 || h == 0u32 || w > 1024u32 || h > 1024u32 { return .None }
+    let hdc = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, 0u64, 0u64)
+    if hdc == 0u64 { return .None }
+    defer { let _ = wb_fwd2(port_wave_abi.WAVE_OP_GDI32_DC_OP, 1u64, 0u64, hdc, 0u64) }
+    let color: Vec<u8> = if has_color {
+        let cbytes = w.to_u64() * h.to_u64() * 4u64
+        let .Some(csc) = wb_scratch_alloc(40u64 + cbytes) else { return .None }
+        defer wb_scratch_free(csc)
+        wbc_wr_bih(csc.va, w, 0i32 - h.cast_signed(), 32u16, cbytes.to_u32())
+        let a: [u64; 7] = [hdc, hcol, 0u64, h.to_u64(), csc.va + 40u64, csc.va, 0u64]
+        if wb_i32(wb_exp_r0("gdi32.dll", "GetDIBits", a, 0u64)) == 0i32 { return .None }
+        wb_read_bytes(csc.va + 40u64, cbytes)
+    } else {
+        []
+    }
+    let mask: Vec<u8> = if hmask != 0u64 {
+        let ms = ((w.to_u64() + 31u64) / 32u64) * 4u64
+        let mbytes = ms * mask_h.to_u64()
+        let .Some(msc) = wb_scratch_alloc(48u64 + mbytes) else { return .None }
+        defer wb_scratch_free(msc)
+        wbc_wr_bih(msc.va, w, 0i32 - mask_h.cast_signed(), 1u16, mbytes.to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(msc.va + 40u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(msc.va + 44u64, 0x00FF_FFFFu32)
+        let a: [u64; 7] = [hdc, hmask, 0u64, mask_h.to_u64(), msc.va + 48u64, msc.va, 0u64]
+        if wb_i32(wb_exp_r0("gdi32.dll", "GetDIBits", a, 0u64)) == 0i32 { return .None }
+        wb_read_bytes(msc.va + 48u64, mbytes)
+    } else {
+        []
+    }
+    .Some(WbIconBits { w, h, has_color, mask_h, color: move color, mask: move mask })
+}
+
+priv fn wb_shlb_same_icon_data(h1: u64, h2: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h1 == 0u64 || h2 == 0u64 { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(la) = wb_shlb_read_icon_bits(h1) else { return false }
+    if h1 == h2 { return true }
+    let .Some(lb) = wb_shlb_read_icon_bits(h2) else { return false }
+    if la.w != lb.w || la.h != lb.h || la.has_color != lb.has_color || la.mask_h != lb.mask_h {
+        return false
+    }
+    if la.color.len() != lb.color.len() || la.mask.len() != lb.mask.len() { return false }
+    for i in 0u64..la.color.len() {
+        if la.color[i] != lb.color[i] { return false }
+    }
+    if !la.mask.is_empty() {
+        let ms = ((la.w.to_u64() + 31u64) / 32u64) * 4u64
+        let full = la.w.to_u64() >> 3u64
+        let rem = la.w.to_u64() & 7u64
+        let shift = (8u64 - rem).to_u8()
+        for y in 0u64..la.mask_h.to_u64() {
+            let row = y * ms
+            for x in 0u64..full {
+                if la.mask[row + x] != lb.mask[row + x] { return false }
+            }
+            if rem != 0u64 && ((la.mask[row + full] ^ lb.mask[row + full]) >> shift) != 0u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
 priv fn wb_shlb_user_sym(op: win32_shlwapi_b.UserOp) -> Option<(str, u64)> {
     match op {
         .IsChild => .Some(("IsChild", 2u64))
@@ -542,7 +648,8 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
             .DialogBoxParamW => wb_dlg_param_w(a0, a1, a2, a3, a4).cast_unsigned()
             .HasModalDriver => wb_bool_u64(wb3a_has_modal_driver())
             .IsNativeControl => wb_bool_u64(wb3a_is_native_control(a0))
-            .MarkMsgbox | .SameIconData => 0u64
+            .MarkMsgbox => 0u64
+            .SameIconData => wb_bool_u64(wb_shlb_same_icon_data(a0, a1))
             _ => {
                 let fb: u64 = match op {
                     .GetMenuItemCount | .GetMenuDefaultItem | .EnableMenuItem | .CheckMenuItem

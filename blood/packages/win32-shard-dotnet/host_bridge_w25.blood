@@ -11,6 +11,7 @@ namespace win32_shard_dotnet
 
 priv const WDN_KIND_W25_SENTINEL: u64 = 0x2510_0001u64
 priv const WDN_KIND_W25_SENTINEL_SEQ: u64 = 0x2510_0002u64
+priv const WDN_KIND_W25_MOD_ID: u64 = 0x2510_0003u64
 priv const WDN_ICU_OP_UBRK_CLONE: u64 = 212u64
 priv const WDN_GMH_FROM_ADDRESS: u64 = 4u64
 priv const WDN_ERR_FILE_NOT_FOUND: u32 = 2u32
@@ -258,6 +259,26 @@ priv fn w25n_path_file_identity(win_path: str) -> Option<(u64, u64)> needs {
     .Some((dev, ino))
 }
 
+priv fn w25n_mod_stamp(image_size: u64, gen: u64, win_path: str) -> Vec<u8> {
+    let pb = std.bytes.of_str(win_path)
+    let out = std.bytes.Bytes.with_capacity(16u64 + pb.len())
+    out.push_u64_le(image_size)
+    out.push_u64_le(gen)
+    for i in 0u64..pb.len() {
+        let b = pb[i]
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn w25n_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
 priv fn w25n_acquire_verified_module(hmod: u64) -> win32_mscoree_core.HostModuleResult needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -303,7 +324,7 @@ priv fn w25n_acquire_verified_module(hmod: u64) -> win32_mscoree_core.HostModule
     }
     let .Some((exp_dev, exp_ino)) = w25n_path_file_identity(win_path) else {
         wdn_free_library(hmod)
-        return .Err(win32_mscoree_core.COR_E_BADIMAGEFORMAT)
+        return .Err(win32_mscoree_core.COR_E_FILELOAD)
     }
     let pinned = match wdn_pin_and_read_file(win_path, win32_mscoree_core.MAX_IMAGE_BYTES) {
         .Ok(p) => move p
@@ -323,6 +344,20 @@ priv fn w25n_acquire_verified_module(hmod: u64) -> win32_mscoree_core.HostModule
     if pinned.bytes.is_empty() || pinned.bytes.len() > win32_mscoree_core.MAX_IMAGE_BYTES {
         wdn_free_library(hmod)
         return .Err(win32_mscoree_core.COR_E_BADIMAGEFORMAT)
+    }
+    let stamp = w25n_mod_stamp(image_size, wdn_alloc_gen(hmod) ?? 0u64, win_path)
+    if wdn_shared_get_extra(WDN_KIND_W25_MOD_ID, hmod) is .Some((rec_dev, rec_ino, rec_stamp)) {
+        if w25n_bytes_eq(rec_stamp.view_of(), stamp.view_of()) {
+            if pinned.dev != rec_dev || pinned.ino != rec_ino {
+                wdn_free_library(hmod)
+                return .Err(win32_mscoree_core.COR_E_FILELOAD)
+            }
+        } else {
+            let _ = wdn_shared_remove(WDN_KIND_W25_MOD_ID, hmod)
+            let _ = wdn_shared_reg_extra(WDN_KIND_W25_MOD_ID, hmod, pinned.dev, pinned.ino, stamp.view_of())
+        }
+    } else {
+        let _ = wdn_shared_reg_extra(WDN_KIND_W25_MOD_ID, hmod, pinned.dev, pinned.ino, stamp.view_of())
     }
     .Ok(win32_mscoree_core.HostVerifiedModule {
         file_dev: pinned.dev

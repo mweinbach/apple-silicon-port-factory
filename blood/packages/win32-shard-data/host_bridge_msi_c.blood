@@ -60,16 +60,23 @@ priv layer WaveMsiCHost(
                 match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
                     .Claimed { lease, value } => {
                         let rc: u32 = if value.is_empty() { WB_ERR_INVALID_HANDLE } else {
-                            match value[0].databases.values.lookup(handle) {
-                                .Some(db_id) => {
-                                    let prev_ref = match value[0].db_pool.get_view(db_id) {
-                                        .Some(old) => old.refcount
-                                        .None => 1u32
+                            let pool_id: Option<u32> = match value[0].databases.values.lookup(handle) {
+                                .Some(id) => .Some(id)
+                                .None => if (handle & 0xFFFF_0000u32) == MSI_C_INTERNAL_DB_POOL_PREFIX {
+                                    .Some(handle & 0xFFFFu32)
+                                } else {
+                                    .None
+                                }
+                            }
+                            match pool_id {
+                                .Some(db_id) => match value[0].db_pool.get_view(db_id) {
+                                    .Some(old) => {
+                                        let next_db = msi_c_db_to_core(db, old.refcount)
+                                        let commit_copy = msi_clone_core_db(next_db)
+                                        value[0].db_pool.insert(db_id, move next_db)
+                                        win32_msi_core.storage_commit(commit_copy)
                                     }
-                                    let next_db = msi_c_db_to_core(db, prev_ref)
-                                    let commit_copy = msi_clone_core_db(next_db)
-                                    value[0].db_pool.insert(db_id, move next_db)
-                                    win32_msi_core.storage_commit(commit_copy)
+                                    .None => WB_ERR_INVALID_HANDLE
                                 }
                                 .None => WB_ERR_INVALID_HANDLE
                             }

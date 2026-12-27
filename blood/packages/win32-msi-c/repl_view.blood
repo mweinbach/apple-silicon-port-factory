@@ -130,6 +130,55 @@ pub fn close_all_view_handles(mut s: MsiCState) -> u32 {
     closed
 }
 
+/// Return the backing `db_pool` index for view `h` when it fits in 16 bits.
+pub fn MsiCState.view_db_id(s: MsiCState, h: u32) -> Option<u32> {
+    if s.destroyed { return .None }
+    if s.views.get_view(h) is .Some(v) && v.db_id <= 0xFFFFu64 {
+        .Some(v.db_id.to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Replace the `db_handle` stored on live view `h` (used to attach a retained
+/// internal `db_pool` token so views outlive closing the caller's DB handle).
+pub fn MsiCState.set_view_db_handle(mut s: MsiCState, h: u32, db_h: u32) {
+    if s.destroyed { return }
+    if s.views.remove(h) is .Some(v) {
+        v.db_handle = db_h
+        s.views.insert(h, move v)
+    }
+}
+
+/// Return the retained `db_pool` index for view `h` when its `db_handle` bears `prefix`.
+pub fn MsiCState.view_retained_db_id(s: MsiCState, h: u32, prefix: u32) -> Option<u32> {
+    if s.destroyed { return .None }
+    if s.views.get_view(h) is .Some(v) && (v.db_handle & 0xFFFF_0000u32) == prefix {
+        .Some(v.db_handle & 0xFFFFu32)
+    } else {
+        .None
+    }
+}
+
+/// Close all live views and return `(closed_count, retained_db_ids)` for `prefix`.
+pub fn close_all_view_handles_retained(mut s: MsiCState, prefix: u32) -> (u32, Vec<u32>) {
+    if s.destroyed { return (0u32, []) }
+    let keys: Vec<u32> = []
+    let retained: Vec<u32> = []
+    for k in s.views.keys_view() {
+        keys.push(k)
+        if s.views.get_view(k) is .Some(v) && (v.db_handle & 0xFFFF_0000u32) == prefix {
+            retained.push(v.db_handle & 0xFFFFu32)
+        }
+    }
+    let closed: u32 = 0u32
+    for k in keys {
+        s.on_handle_closed(k)
+        closed += 1u32
+    }
+    (closed, move retained)
+}
+
 // ---------------------------------------------------------------------------
 // Exported Win64 view APIs
 // ---------------------------------------------------------------------------

@@ -804,7 +804,12 @@ priv fn com_get_class_object_entry(
         .Err(_) => return reentrant_busy_action(h, "com-shell")
     }
     if reg_opt is .Some(entry) {
-        return match call_guest_com_method(h, entry.unk_va, 0u64, riid, ppv, 0u64) {
+        if call_guest_com_method(h, entry.unk_va, 1u64, 0u64, 0u64, 0u64).is_err() {
+            return hr_ret(win32_abi_core.E_FAIL)
+        }
+        let res = call_guest_com_method(h, entry.unk_va, 0u64, riid, ppv, 0u64)
+        let _ = call_guest_com_method(h, entry.unk_va, 2u64, 0u64, 0u64, 0u64).is_ok()
+        return match res {
             .Ok(hr_raw) => .Continue { rax: hr_raw & 0xFFFF_FFFFu64 }
             .Err(_) => hr_ret(win32_abi_core.E_FAIL)
         }

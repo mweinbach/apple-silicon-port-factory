@@ -500,20 +500,30 @@ priv layer WaveMsiBHost(
             }
             return rc
         }
-        sh.with { tbl =>
+        let (rc, ret_db) = sh.with { tbl =>
             match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
                 .Claimed { lease, value } => {
-                    let rc = if value.is_empty() {
-                        WB_ERR_INVALID_HANDLE
+                    let out = if value.is_empty() {
+                        (WB_ERR_INVALID_HANDLE, Option<u32>.None)
                     } else {
-                        win32_msi_c.close_view_handle(mut value[0], h)
+                        let rdb = value[0].view_retained_db_id(h, MSI_C_INTERNAL_DB_POOL_PREFIX)
+                        (win32_msi_c.close_view_handle(mut value[0], h), rdb)
                     }
                     tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
-                    rc
+                    out
                 }
-                .Reentrant | .Contended | .Invalid => WB_ERR_INVALID_HANDLE
+                .Reentrant | .Contended | .Invalid => (WB_ERR_INVALID_HANDLE, Option<u32>.None)
             }
         }
+        if rc == 0u32 && ret_db is .Some(db_id) {
+            sh.with { tbl =>
+                if tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) is .Claimed { lease, value } {
+                    if !value.is_empty() { win32_msi_core.release_db(mut value[0], db_id) }
+                    tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                }
+            }
+        }
+        rc
     }
 
     fn msi_alloc_transaction_handle() -> u32 {

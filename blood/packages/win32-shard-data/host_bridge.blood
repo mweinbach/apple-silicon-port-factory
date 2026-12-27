@@ -21,12 +21,38 @@ priv fn bridge_msi_core(
             st.ui_owner = owner
         }
     }
+    let closing_view_db: Option<u32> = if rid == .Some(win32_msi_core.REPL_ID_CLOSE_HANDLE) {
+        let ch = wb_u32(req.rcx)
+        if ch != 0u32 && !st.owns_handle(ch) {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
+                    .Claimed { lease, value } => {
+                        let rdb = if value.is_empty() {
+                            Option<u32>.None
+                        } else {
+                            value[0].view_retained_db_id(ch, MSI_C_INTERNAL_DB_POOL_PREFIX)
+                        }
+                        tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
+                        rdb
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
     let reply = provide { WaveMsiCoreHost(sh) } {
         dispatch_body_msi_core(mut st, req)
     }
     if rid == .Some(win32_msi_core.REPL_ID_SET_INTERNAL_UI) {
         wb_msi_ui_set(st.ui_level, st.ui_owner)
     } else if rid == .Some(win32_msi_core.REPL_ID_CLOSE_HANDLE) && reply.rax == 0u64 {
+        if closing_view_db is .Some(db_id) {
+            win32_msi_core.release_db(mut st, db_id)
+        }
         let h = wb_u32(req.rcx)
         if h != 0u32 {
             sh.with { tbl =>
@@ -45,15 +71,22 @@ priv fn bridge_msi_core(
             }
         }
     } else if rid == .Some(win32_msi_core.REPL_ID_CLOSE_ALL_HANDLES) {
-        let extra = sh.with { tbl =>
+        let (extra, retained_dbs) = sh.with { tbl =>
             match tbl.try_claim<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C) {
                 .Claimed { lease, value } => {
-                    let n = if value.is_empty() { 0u32 } else { win32_msi_c.close_all_view_handles(mut value[0]) }
+                    let out = if value.is_empty() {
+                        (0u32, Vec.new<u32>())
+                    } else {
+                        win32_msi_c.close_all_view_handles_retained(mut value[0], MSI_C_INTERNAL_DB_POOL_PREFIX)
+                    }
                     tbl.release<Vec<win32_msi_c.MsiCState>>(SLOT_MSI_C, move lease, move value)
-                    n
+                    move out
                 }
-                .Reentrant | .Contended | .Invalid => 0u32
+                .Reentrant | .Contended | .Invalid => (0u32, Vec.new<u32>())
             }
+        }
+        for i in 0u64..retained_dbs.len() {
+            win32_msi_core.release_db(mut st, retained_dbs[i])
         }
         reply.rax += extra.to_u64()
         provide { WaveMsiBHost(sh) } {
@@ -91,9 +124,35 @@ priv fn bridge_msi_c(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveMsiCHost(sh) } {
+    let reply = provide { WaveMsiCHost(sh) } {
         dispatch_body_msi_c(mut st, req)
     }
+    if reply.rax == 0u64 && win32_msi_c.repl_id_from_va(req.va) is .Some(rid) && (rid == 0u64 || rid == 1u64) {
+        if req.r8 != 0u64 && wb_probe(req.r8, 4u64, false) {
+            let vh = port_guest_mem.GuestMemSys.rd_u32(req.r8)
+            if vh != 0u32 && st.view_db_id(vh) is .Some(db_id) {
+                let retained = sh.with { tbl =>
+                    match tbl.try_claim<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE) {
+                        .Claimed { lease, value } => {
+                            let ok = if !value.is_empty() && value[0].db_pool.get_view(db_id).is_some() {
+                                win32_msi_core.retain_db(mut value[0], db_id)
+                                true
+                            } else {
+                                false
+                            }
+                            tbl.release<Vec<win32_msi_core.MsiCoreState>>(SLOT_MSI_CORE, move lease, move value)
+                            ok
+                        }
+                        .Reentrant | .Contended | .Invalid => false
+                    }
+                }
+                if retained {
+                    st.set_view_db_handle(vh, MSI_C_INTERNAL_DB_POOL_PREFIX | db_id)
+                }
+            }
+        }
+    }
+    move reply
 }
 
 priv fn bridge_winsqlite3_ext(

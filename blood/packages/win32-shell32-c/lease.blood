@@ -83,6 +83,8 @@ priv fn s32c_invoke_fn7_u(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
     if is_com_vtable_va(fn_va) {
         let slot = (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if slot == 72u64 { return .Some(i32_to_u64(s32c_slps_load_u(a0, a1))) }
+        if slot == 73u64 { return .Some(i32_to_u64(s32c_slps_save_u(a0, a1, low_u32(a2).cast_signed()))) }
         if slot == 124u64 { return .Some(s32c_task_release_u(a0).to_u64()) }
         if slot == 125u64 { return .Some(i32_to_u64(s32c_task_execute_u(a0, false))) }
         if slot == 128u64 { return .Some(i32_to_u64(s32c_task_execute_u(a0, true))) }
@@ -694,6 +696,374 @@ priv fn s32c_sh_update_image_u(name_va: u64, wide: bool, source: i32, flags: u32
     }
 }
 
+priv fn s32c_com_retain_hr_u(obj_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if s32c_com_read_method_u(obj_va, 2u64).is_none() { return E_POINTER }
+    let .Some(fn_va) = s32c_com_read_method_u(obj_va, 1u64) else { return E_POINTER }
+    if s32c_invoke_fn7_u(fn_va, obj_va, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some() { S_OK } else { E_FAIL }
+}
+
+priv fn s32c_stream_read_exact_u(
+    stream_va: u64,
+    buf_va: u64,
+    got_va: u64,
+    mut total_read: u64,
+    want: u64,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+    let .Some(end_tot) = checked_add64(total_read, want) else { return .Err(STG_E_READFAULT) }
+    if end_tot > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+    let out: Vec<u8> = Vec.with_capacity(want)
+    while out.len() < want {
+        let req = min64(want - out.len(), 0x4000u64)
+        let _ = wr_u32(got_va, 0u32)
+        let .Some(ret) = s32c_com_call_slot_u(stream_va, 3u64, buf_va, req, got_va) else {
+            return .Err(E_FAIL)
+        }
+        let hr = low_u32(ret).cast_signed()
+        if hr < 0i32 { return .Err(hr) }
+        let n = (rd_u32(got_va) ?? 0u32).to_u64()
+        if n == 0u64 || n > req { return .Err(STG_E_READFAULT) }
+        total_read += n
+        if total_read > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+        for i in 0u64..n {
+            let .Some(b) = rd_u8(buf_va + i) else { return .Err(STG_E_READFAULT) }
+            out.push(b)
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn s32c_stream_try_read_u32_u(
+    stream_va: u64,
+    buf_va: u64,
+    got_va: u64,
+    mut total_read: u64,
+) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+    let raw: [u8; 4] = [0u8; 4]
+    let filled: u64 = 0u64
+    while filled < 4u64 {
+        let req = 4u64 - filled
+        let _ = wr_u32(got_va, 0u32)
+        let .Some(ret) = s32c_com_call_slot_u(stream_va, 3u64, buf_va, req, got_va) else {
+            return .Err(E_FAIL)
+        }
+        let hr = low_u32(ret).cast_signed()
+        if hr < 0i32 { return .Err(hr) }
+        let n = (rd_u32(got_va) ?? 0u32).to_u64()
+        if n > req { return .Err(STG_E_READFAULT) }
+        if n == 0u64 {
+            return if filled == 0u64 { .Ok(.None) } else { .Err(STG_E_READFAULT) }
+        }
+        let .Some(nt) = checked_add64(total_read, n) else { return .Err(STG_E_READFAULT) }
+        if nt > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+        total_read = nt
+        for i in 0u64..n {
+            let .Some(b) = rd_u8(buf_va + i) else { return .Err(STG_E_READFAULT) }
+            raw[filled + i] = b
+        }
+        filled += n
+    }
+    let v = raw[0u64].to_u32()
+        | (raw[1u64].to_u32() << 8u32)
+        | (raw[2u64].to_u32() << 16u32)
+        | (raw[3u64].to_u32() << 24u32)
+    .Ok(.Some(v))
+}
+
+priv fn s32c_read_shllink_stream_u(stream_va: u64) -> Result<ShellLinkData, i32> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let buf_va = s32c_alloc_u(0x4000u64)
+    let got_va = s32c_alloc_u(4u64)
+    if buf_va == 0u64 || got_va == 0u64 {
+        s32c_free_u(buf_va)
+        s32c_free_u(got_va)
+        return .Err(E_OUTOFMEMORY)
+    }
+    defer {
+        s32c_free_u(buf_va)
+        s32c_free_u(got_va)
+    }
+    let total: u64 = 0u64
+    let hdr = match s32c_stream_read_exact_u(stream_va, buf_va, got_va, mut total, SL_HEADER_SIZE) {
+        .Ok(b) => move b
+        .Err(hr) => return .Err(hr)
+    }
+    if slice_u32_le(hdr, 0u64) != .Some(SL_HEADER_SIZE.to_u32()) { return .Err(E_FAIL) }
+    for i in 0u64..16u64 {
+        if hdr[4u64 + i] != CLSID_SHELL_LINK[i] { return .Err(E_FAIL) }
+    }
+    let flags = slice_u32_le(hdr, 20u64) ?? 0u32
+    let raw: Vec<u8> = move hdr
+    if (flags & SLDF_HAS_ID_LIST) != 0u32 {
+        let lb = match s32c_stream_read_exact_u(stream_va, buf_va, got_va, mut total, 2u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let len = (slice_u16_le(lb, 0u64) ?? 0u16).to_u64()
+        if len < 2u64 { return .Err(E_FAIL) }
+        let idlist = match s32c_stream_read_exact_u(stream_va, buf_va, got_va, mut total, len) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        if !validate_idlist_bytes(idlist) { return .Err(E_FAIL) }
+        push_bytes(mut raw, lb)
+        push_bytes(mut raw, idlist)
+    }
+    if (flags & SLDF_HAS_LINK_INFO) != 0u32 {
+        let lb = match s32c_stream_read_exact_u(stream_va, buf_va, got_va, mut total, 4u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let len = (slice_u32_le(lb, 0u64) ?? 0u32).to_u64()
+        if len < 0x1Cu64 { return .Err(E_FAIL) }
+        if len > SL_MAX_LINK_BYTES { return .Err(STG_E_READFAULT) }
+        let rest = match s32c_stream_read_exact_u(stream_va, buf_va, got_va, mut total, len - 4u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let hdr_sz = (slice_u32_le(rest, 0u64) ?? 0u32).to_u64()
+        if hdr_sz > len || (hdr_sz != 0x1Cu64 && hdr_sz < 0x24u64) { return .Err(E_FAIL) }
+        push_bytes(mut raw, lb)
+        push_bytes(mut raw, rest)
+    }
+    let wide = (flags & SLDF_UNICODE) != 0u32
+    let bits: [u32; 5] = [SLDF_HAS_NAME, SLDF_HAS_RELPATH, SLDF_HAS_WORKINGDIR, SLDF_HAS_ARGS, SLDF_HAS_ICONLOCATION]
+    for bi in 0u64..5u64 {
+        if (flags & bits[bi]) == 0u32 { continue }
+        let cb = match s32c_stream_read_exact_u(stream_va, buf_va, got_va, mut total, 2u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        let cnt = (slice_u16_le(cb, 0u64) ?? 0u16).to_u64()
+        if cnt > SL_MAX_TEXT_CHARS { return .Err(E_FAIL) }
+        let blen = if wide { cnt * 2u64 } else { cnt }
+        let sraw = match s32c_stream_read_exact_u(stream_va, buf_va, got_va, mut total, blen) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        push_bytes(mut raw, cb)
+        push_bytes(mut raw, sraw)
+    }
+    let extra_cnt: u64 = 0u64
+    while true {
+        let maybe_sz = match s32c_stream_try_read_u32_u(stream_va, buf_va, got_va, mut total) {
+            .Ok(v) => v
+            .Err(hr) => return .Err(hr)
+        }
+        let .Some(bsz_u32) = maybe_sz else { break }
+        let bsz = bsz_u32.to_u64()
+        if bsz < 4u64 {
+            push_u32_le(mut raw, bsz_u32)
+            break
+        }
+        if bsz < SL_DATABLOCK_HDR_SIZE { return .Err(E_FAIL) }
+        if bsz > SL_MAX_LINK_BYTES || extra_cnt >= SL_MAX_EXTRA_BLOCKS { return .Err(STG_E_READFAULT) }
+        let rest = match s32c_stream_read_exact_u(stream_va, buf_va, got_va, mut total, bsz - 4u64) {
+            .Ok(b) => move b
+            .Err(hr) => return .Err(hr)
+        }
+        if slice_u32_le(rest, 0u64) == .Some(SL_CONTAINER_SIG) { return .Err(E_FAIL) }
+        push_u32_le(mut raw, bsz_u32)
+        push_bytes(mut raw, rest)
+        extra_cnt += 1u64
+    }
+    read_ms_shllink_slice(raw.view_of())
+}
+
+priv fn s32c_write_all_stream_u(stream_va: u64, data: [u8]) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if data.is_empty() { return S_OK }
+    let buf_va = s32c_alloc_u(min64(data.len(), 0x4000u64))
+    let wr_va = s32c_alloc_u(4u64)
+    if buf_va == 0u64 || wr_va == 0u64 {
+        s32c_free_u(buf_va)
+        s32c_free_u(wr_va)
+        return E_OUTOFMEMORY
+    }
+    defer {
+        s32c_free_u(buf_va)
+        s32c_free_u(wr_va)
+    }
+    let off: u64 = 0u64
+    while off < data.len() {
+        let chunk = min64(data.len() - off, 0x4000u64)
+        for i in 0u64..chunk { let _ = wr_u8(buf_va + i, data[off + i]) }
+        let _ = wr_u32(wr_va, 0u32)
+        let .Some(ret) = s32c_com_call_slot_u(stream_va, 4u64, buf_va, chunk, wr_va) else {
+            return E_FAIL
+        }
+        let hr = low_u32(ret).cast_signed()
+        if hr < 0i32 { return hr }
+        let n = (rd_u32(wr_va) ?? 0u32).to_u64()
+        if n == 0u64 || n > chunk { return STG_E_WRITEFAULT }
+        off += n
+    }
+    S_OK
+}
+
+priv fn s32c_sl_unpin_u(base: u64) needs { port_guest_mem.GuestMemSys, Shell32CStateLease } {
+    if Shell32CStateLease.take() is .Some(st) {
+        sl_unpin(mut st, base)
+        Shell32CStateLease.put(move st)
+    }
+}
+
+priv fn s32c_slps_load_u(this: u64, pstm: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(st0) = Shell32CStateLease.take() else { return E_FAIL }
+    let base_opt = sl_pin(mut st0, this, SL_FACE_PSTREAM)
+    let start_rev: u64 = if base_opt is .Some(b) {
+        let r: u64 = 0u64
+        if sl_take_obj(mut st0, b) is .Some((il, obj)) {
+            r = obj.data.revision
+            sl_put_obj(mut st0, b, il, move obj)
+        }
+        r
+    } else {
+        0u64
+    }
+    Shell32CStateLease.put(move st0)
+    let .Some(base) = base_opt else { return E_INVALIDARG }
+    defer s32c_sl_unpin_u(base)
+    if pstm == 0u64 { return E_INVALIDARG }
+    let rhr = s32c_com_retain_hr_u(pstm)
+    if rhr < 0i32 { return rhr }
+    if s32c_com_read_method_u(pstm, 3u64).is_none() {
+        s32c_com_release_u(pstm)
+        return E_POINTER
+    }
+    let parsed_res = s32c_read_shllink_stream_u(pstm)
+    s32c_com_release_u(pstm)
+    let parsed = match parsed_res {
+        .Ok(d) => move d
+        .Err(hr) => return hr
+    }
+    let hr = E_UNEXPECTED
+    if Shell32CStateLease.take() is .Some(st1) {
+        if sl_take_obj(mut st1, base) is .Some((il, obj)) {
+            if obj.live && obj.data.revision == start_rev {
+                let next_rev = wrap_add64(start_rev, 1u64)
+                parsed.revision = if next_rev == 0u64 { 1u64 } else { next_rev }
+                obj.data = move parsed
+                hr = S_OK
+            }
+            sl_put_obj(mut st1, base, il, move obj)
+        }
+        Shell32CStateLease.put(move st1)
+    }
+    hr
+}
+
+priv fn s32c_slps_save_u(this: u64, pstm: u64, clear_dirty: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(st0) = Shell32CStateLease.take() else { return E_FAIL }
+    let base_opt = sl_pin(mut st0, this, SL_FACE_PSTREAM)
+    let enc_res: Result<Vec<u8>, i32> = .Err(E_INVALIDARG)
+    let saved_rev: u64 = 0u64
+    if base_opt is .Some(b) {
+        if sl_take_obj(mut st0, b) is .Some((il, obj)) {
+            saved_rev = obj.data.revision
+            enc_res = encode_ms_shllink(obj.data)
+            sl_put_obj(mut st0, b, il, move obj)
+        }
+    }
+    Shell32CStateLease.put(move st0)
+    let .Some(base) = base_opt else { return E_INVALIDARG }
+    defer s32c_sl_unpin_u(base)
+    if pstm == 0u64 { return E_INVALIDARG }
+    let rhr = s32c_com_retain_hr_u(pstm)
+    if rhr < 0i32 { return rhr }
+    if s32c_com_read_method_u(pstm, 4u64).is_none() {
+        s32c_com_release_u(pstm)
+        return E_POINTER
+    }
+    let encoded = match enc_res {
+        .Ok(b) => move b
+        .Err(hr) => {
+            s32c_com_release_u(pstm)
+            return hr
+        }
+    }
+    let hr = s32c_write_all_stream_u(pstm, encoded.view_of())
+    s32c_com_release_u(pstm)
+    if hr < 0i32 { return hr }
+    if clear_dirty != 0i32 && Shell32CStateLease.take() is .Some(st1) {
+        if sl_take_obj(mut st1, base) is .Some((il, obj)) {
+            if obj.live && obj.data.revision == saved_rev { obj.data.dirty = false }
+            sl_put_obj(mut st1, base, il, move obj)
+        }
+        Shell32CStateLease.put(move st1)
+    }
+    S_OK
+}
+
+priv fn s32c_query_data_list_u(psl: u64, required_slot: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    if psl == 0u64 { return .None }
+    let .Ok(dl) = s32c_com_qi_u(psl, IID_ISHELL_LINK_DATA_LIST) else { return .None }
+    if s32c_com_read_method_u(dl, required_slot).is_none() {
+        s32c_com_release_u(dl)
+        return .None
+    }
+    .Some(dl)
+}
+
+priv fn s32c_link_add_u(psl: u64, data_va: u64) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Ok(blk) = sl_snapshot_data_block(data_va) else { return WIN32_FALSE }
+    let .Some(dl) = s32c_query_data_list_u(psl, 3u64) else { return WIN32_FALSE }
+    let blk_va = s32c_alloc_bytes_u(blk.view_of())
+    if blk_va == 0u64 {
+        s32c_com_release_u(dl)
+        return WIN32_FALSE
+    }
+    let res = s32c_com_call_slot_u(dl, 3u64, blk_va, 0u64, 0u64)
+    s32c_free_u(blk_va)
+    s32c_com_release_u(dl)
+    match res {
+        .Some(v) => if low_u32(v).cast_signed() >= 0i32 { WIN32_TRUE } else { WIN32_FALSE }
+        .None => WIN32_FALSE
+    }
+}
+
+priv fn s32c_link_read_u(psl: u64, sig: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(dl) = s32c_query_data_list_u(psl, 4u64) else { return 0u64 }
+    let out_va = s32c_alloc_u(8u64)
+    if out_va == 0u64 {
+        s32c_com_release_u(dl)
+        return 0u64
+    }
+    let res = s32c_com_call_slot_u(dl, 4u64, sig.to_u64(), out_va, 0u64)
+    let ptr = rd_u64(out_va) ?? 0u64
+    s32c_free_u(out_va)
+    s32c_com_release_u(dl)
+    match res {
+        .Some(v) => if low_u32(v).cast_signed() >= 0i32 { ptr } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+priv fn s32c_link_remove_u(psl: u64, sig: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let .Some(dl) = s32c_query_data_list_u(psl, 5u64) else { return WIN32_FALSE }
+    let res = s32c_com_call_slot_u(dl, 5u64, sig.to_u64(), 0u64, 0u64)
+    s32c_com_release_u(dl)
+    match res {
+        .Some(v) => if low_u32(v).cast_signed() == S_OK { WIN32_TRUE } else { WIN32_FALSE }
+        .None => WIN32_FALSE
+    }
+}
+
 /// Dispatch callback-invoking `win32_shell32_c` tokens under `Shell32CStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -703,11 +1073,13 @@ pub fn try_dispatch_unlocked(
 } {
     if is_com_vtable_va(va) {
         let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
-        if slot == 124u64 || slot == 125u64 || slot == 128u64 || slot == CB_PROPSHEET_RELAY {
+        if slot == 72u64 || slot == 73u64 || slot == 124u64 || slot == 125u64 || slot == 128u64 || slot == CB_PROPSHEET_RELAY {
             let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
             let dead = probe.destroyed
             Shell32CStateLease.put(move probe)
             if dead { return .Handled(0u64) }
+            if slot == 72u64 { return .Handled(i32_to_u64(s32c_slps_load_u(a.rcx, a.rdx))) }
+            if slot == 73u64 { return .Handled(i32_to_u64(s32c_slps_save_u(a.rcx, a.rdx, low_u32(a.r8).cast_signed()))) }
             if slot == 124u64 { return .Handled(s32c_task_release_u(a.rcx).to_u64()) }
             if slot == 125u64 { return .Handled(i32_to_u64(s32c_task_execute_u(a.rcx, false))) }
             if slot == 128u64 { return .Handled(i32_to_u64(s32c_task_execute_u(a.rcx, true))) }
@@ -717,7 +1089,7 @@ pub fn try_dispatch_unlocked(
     }
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
     match id {
-        35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 57u32 | 62u32 | 67u32 | 69u32 | 70u32 | 89u32 | 92u32 | 93u32 => {
+        19u32 | 20u32 | 21u32 | 35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 57u32 | 62u32 | 67u32 | 69u32 | 70u32 | 89u32 | 92u32 | 93u32 => {
             let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
             let dead = probe.destroyed
             Shell32CStateLease.put(move probe)
@@ -726,6 +1098,9 @@ pub fn try_dispatch_unlocked(
         _ => return .Fallback
     }
     match id {
+        19u32 => .Handled(i32_to_u64(s32c_link_add_u(a.rcx, a.rdx)))
+        20u32 => .Handled(s32c_link_read_u(a.rcx, low_u32(a.rdx)))
+        21u32 => .Handled(i32_to_u64(s32c_link_remove_u(a.rcx, low_u32(a.rdx))))
         35u32 => { s32c_printers_add_pages_u(a.rcx, a.rdx); .Handled(0u64) }
         37u32 => .Handled(s32c_psxa_collect_u(a.rcx, .None, a.rdx, a.r8).to_u64())
         41u32 => .Handled(s32c_psxa_create_ex_u(a.rcx, a.rdx, low_u32(a.r8), 0u64))

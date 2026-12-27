@@ -789,13 +789,30 @@ priv fn wole_bstr_is_tracked(
     let .Some(s4) = wole_dispatch_va(sh, get_sz, [obj, bstr - WOLE_BSTR_LEN_PREFIX]) else {
         return .Unavailable
     }
-    if s4 == std.u64.MAX || s4 < WOLE_BSTR_MIN_EXTENT || s4 > std.u64.MAX - WOLE_BSTR_PREFIX_OFF {
-        return .Handled(false)
+    if s4 != std.u64.MAX && s4 >= WOLE_BSTR_MIN_EXTENT && s4 <= std.u64.MAX - WOLE_BSTR_PREFIX_OFF {
+        let .Some(s16) = wole_dispatch_va(sh, get_sz, [obj, bstr - WOLE_BSTR_HEADER_SIZE]) else {
+            return .Unavailable
+        }
+        if s16 != std.u64.MAX && s16 == s4 + WOLE_BSTR_PREFIX_OFF {
+            return .Handled(true)
+        }
     }
-    let .Some(s16) = wole_dispatch_va(sh, get_sz, [obj, bstr - WOLE_BSTR_HEADER_SIZE]) else {
-        return .Unavailable
+    // `runner_hooks_com.com_bstr_alloc_proc_heap` allocates `SysAllocString*`
+    // on the process heap as `[u32 byte_len][payload][pad?][u16 0]` (`6 + padded`).
+    let base = bstr - WOLE_BSTR_LEN_PREFIX
+    if wole_heap_size(base) is .Some(hsz) && hsz >= WOLE_BSTR_MIN_EXTENT {
+        if wole_probe_or_direct(base, WOLE_BSTR_LEN_PREFIX, false) {
+            let blen = port_guest_mem.GuestMemSys.rd_u32(base).to_u64()
+            let padded = blen + (blen & 1u64)
+            if padded == hsz - WOLE_BSTR_MIN_EXTENT
+                && wole_probe_or_direct(bstr + padded, 2u64, false)
+                && port_guest_mem.GuestMemSys.rd_u16(bstr + padded) == 0u16
+            {
+                return .Handled(true)
+            }
+        }
     }
-    .Handled(s16 != std.u64.MAX && s16 == s4 + WOLE_BSTR_PREFIX_OFF)
+    .Handled(false)
 }
 
 priv fn wole_peer_call_keep_le(
