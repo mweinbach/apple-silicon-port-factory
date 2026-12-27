@@ -316,9 +316,17 @@ pub fn export_va_by_id(id: u32) -> Option<u64> {
     .Some(DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE)
 }
 
+priv fn is_internal_w25_va(va: u64) -> bool {
+    if va < INTERNAL_W25_BASE { return false }
+    let off = va - INTERNAL_W25_BASE
+    (off % DISPATCH_STRIDE) == 0u64 && (off / DISPATCH_STRIDE) < INTERNAL_W25_COUNT
+}
+
 /// True iff `va` is a 16-byte-aligned export token or internal COM vtable/callback token.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || is_com_vtable_va(va)
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || is_com_vtable_va(va)
+        || is_internal_w25_va(va)
 }
 
 /// True iff slot `id` is an ordinal-only export (`77..122`).

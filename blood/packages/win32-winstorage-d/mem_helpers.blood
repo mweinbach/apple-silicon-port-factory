@@ -281,6 +281,38 @@ priv fn priv_alloc_wide_z(mut state: WinstorageDState, text: str) -> u64 needs {
     p
 }
 
+priv fn view_alloc_zero(mut state: WinstorageDState, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    if WinstorageDHost.process_view_alloc(req) is .Handled(p) { return p }
+    let p = priv_alloc_zero(mut state, req)
+    if p != 0u64 { let _ = state.view_fallback_ptrs.insert(p) }
+    p
+}
+
+priv fn view_alloc_wide_z(mut state: WinstorageDState, text: str) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let bytes = win32_rt_base.utf8_to_utf16le_z(text)
+    let p = view_alloc_zero(mut state, bytes.len())
+    if p != 0u64 {
+        guest_write_bytes_raw(p, bytes.view_of())
+    }
+    p
+}
+
+priv fn view_free(mut state: WinstorageDState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    if ptr == 0u64 { return }
+    if state.view_fallback_ptrs.remove(ptr) {
+        priv_free(mut state, ptr)
+        return
+    }
+    WinstorageDHost.process_view_free(ptr)
+}
+
 priv fn task_alloc(mut state: WinstorageDState, bytes: u64) -> u64 needs {
     port_guest_mem.GuestMemSys, WinstorageDHost
 } {

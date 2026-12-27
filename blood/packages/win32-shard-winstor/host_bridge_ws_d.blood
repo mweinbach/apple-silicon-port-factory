@@ -91,7 +91,7 @@ priv layer WaveWinstorageDHost(
 
     fn is_unborrowed_process_heap_exact(base: u64, size: u64) -> bool {
         match ws_heap_size(base) {
-            .Some(sz) => sz == size && ws_probe(base, size, true)
+            .Some(sz) => sz == size && !ws_is_borrowed_view(base) && ws_probe(base, size, true)
             .None => false
         }
     }
@@ -107,6 +107,15 @@ priv layer WaveWinstorageDHost(
     }
 
     fn co_task_mem_free(ptr: u64) -> bool { ws_cotask_free(ptr) }
+
+    fn process_view_alloc(bytes: u64) -> win32_winstorage_d.HostPtrResult {
+        match ws_pv_alloc(bytes) {
+            .Some(p) => .Handled(p)
+            .None => .Unavailable
+        }
+    }
+
+    fn process_view_free(ptr: u64) { ws_pv_free(ptr) }
 
     fn prop_variant_clear(pv_va: u64) -> Option<i32> {
         let a: [u64; 1] = [pv_va]

@@ -139,13 +139,13 @@ priv fn assoc_guarded_qi(
     out_slots: [u64],
 ) -> Result<Option<MethodWatch>, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
     let qi = method_watch_target(state, obj_watch, 0u64)?
-    let stage = priv_alloc_zero(mut state, 24u64)
+    let stage = view_alloc_zero(mut state, 24u64)
     if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
     guest_write_guid_raw(stage, iid)
     let args: [u64; 3] = [obj_watch.ptr, stage, stage + 16u64]
     let ret_opt = invoke_fn(mut state, qi, args)
     let iface = port_guest_mem.GuestMemSys.rd_u64(stage + 16u64)
-    priv_free(mut state, stage)
+    view_free(mut state, stage)
     let .Some(ret) = ret_opt else { return .Err(E_FAIL) }
     let hr = (ret & 0xFFFF_FFFFu64).to_u32().cast_signed()
     if hr < 0i32 || iface == 0u64 { return .Ok(.None) }
@@ -378,7 +378,7 @@ priv fn should_invoke_smart_screen(
     if site_watch is .Some(sw) {
         let s23: [u64; 2] = [2u64, 3u64]
         if assoc_guarded_qi(mut state, sw, IID_ISERVICE_PROVIDER, s23)? is .Some(provider) {
-            let stage = priv_alloc_zero(mut state, 40u64)
+            let stage = view_alloc_zero(mut state, 40u64)
             if stage == 0u64 {
                 safe_release_watched(mut state, provider)
                 return .Err(E_OUTOFMEMORY)
@@ -388,7 +388,7 @@ priv fn should_invoke_smart_screen(
             let a: [u64; 3] = [stage, stage + 16u64, stage + 32u64]
             let hr_res = invoke_watch_hr(mut state, provider, 3u64, a)
             let svc = port_guest_mem.GuestMemSys.rd_u64(stage + 32u64)
-            priv_free(mut state, stage)
+            view_free(mut state, stage)
             safe_release_watched(mut state, provider)
             let hr = hr_res?
             if hr >= 0i32 && svc != 0u64 {
@@ -406,11 +406,11 @@ priv fn should_invoke_smart_screen(
 
     if pae_watch is .Some(pw) {
         let qe = method_watch_target(state, pw, 6u64)?
-        let stage = priv_alloc_wide_z(mut state, "NoSmartScreen")
+        let stage = view_alloc_wide_z(mut state, "NoSmartScreen")
         if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
         let args: [u64; 3] = [pae, AQ_DIRECT.to_u64(), stage]
         let ret_opt = invoke_fn(mut state, qe, args)
-        priv_free(mut state, stage)
+        view_free(mut state, stage)
         if ret_opt is .Some(ret) {
             if (ret & 0xFFFF_FFFFu64).to_u32().cast_signed() >= 0i32 { return .Ok(false) }
         }
@@ -425,7 +425,7 @@ priv fn assoc_get_parent_window(
 ) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageDHost } {
     if punk_site == 0u64 { return .Ok(0u64) }
     let .Some(root_w) = site_watch else { return .Err(E_POINTER) }
-    let stage = priv_alloc_zero(mut state, 32u64)
+    let stage = view_alloc_zero(mut state, 32u64)
     if stage == 0u64 { return .Err(E_OUTOFMEMORY) }
 
     let owned_cur: Option<MethodWatch> = .None
@@ -450,7 +450,7 @@ priv fn assoc_get_parent_window(
                 .Ok(v) => v
                 .Err(e) => {
                     if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
-                    priv_free(mut state, stage)
+                    view_free(mut state, stage)
                     return .Err(e)
                 }
             }
@@ -464,13 +464,13 @@ priv fn assoc_get_parent_window(
                     .Ok(v) => v
                     .Err(e) => {
                         if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
-                        priv_free(mut state, stage)
+                        view_free(mut state, stage)
                         return .Err(e)
                     }
                 }
                 if hr >= 0i32 {
                     if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
-                    priv_free(mut state, stage)
+                    view_free(mut state, stage)
                     return .Ok(hwnd)
                 }
             }
@@ -485,7 +485,7 @@ priv fn assoc_get_parent_window(
             .Ok(v) => v
             .Err(e) => {
                 if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
-                priv_free(mut state, stage)
+                view_free(mut state, stage)
                 return .Err(e)
             }
         }
@@ -500,7 +500,7 @@ priv fn assoc_get_parent_window(
             .Ok(v) => v
             .Err(e) => {
                 if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
-                priv_free(mut state, stage)
+                view_free(mut state, stage)
                 return .Err(e)
             }
         }
@@ -510,7 +510,7 @@ priv fn assoc_get_parent_window(
             .Ok(w) => w
             .Err(e) => {
                 if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
-                priv_free(mut state, stage)
+                view_free(mut state, stage)
                 return .Err(e)
             }
         }
@@ -518,7 +518,7 @@ priv fn assoc_get_parent_window(
         owned_cur = .Some(move next_w)
     }
     if owned_cur is .Some(g) { safe_release_watched(mut state, g) }
-    priv_free(mut state, stage)
+    view_free(mut state, stage)
     .Ok(0u64)
 }
 
@@ -543,7 +543,7 @@ priv fn deliver_origin_claim(
         }
         claim_flags = claim_flags | ORIGIN_CLAIM_FLAG_CHECKED
     }
-    let claim_va = priv_alloc_zero(mut state, ORIGIN_CLAIM_BYTES)
+    let claim_va = view_alloc_zero(mut state, ORIGIN_CLAIM_BYTES)
     if claim_va == 0u64 {
         safe_release_watched(mut state, p_attr)
         return .Err(E_OUTOFMEMORY)
@@ -560,7 +560,7 @@ priv fn deliver_origin_claim(
     }
     let au: [u64; 3] = [PROC_THREAD_ATTR_SAFE_OPEN_ORIGIN_CLAIM, claim_va, ORIGIN_CLAIM_BYTES]
     let _ = invoke_watch_hr(mut state, p_attr, 10u64, au)
-    priv_free(mut state, claim_va)
+    view_free(mut state, claim_va)
     safe_release_watched(mut state, p_attr)
     .Ok(())
 }
@@ -660,12 +660,12 @@ priv fn check_smart_screen_inner(
     }
 
     let .Some(pw) = psi_watch else { return E_POINTER }
-    let stage = priv_alloc_zero(mut state, 16u64)
+    let stage = view_alloc_zero(mut state, 16u64)
     if stage == 0u64 { return E_OUTOFMEMORY }
     let get_attrs = match method_watch_target(state, pw, 6u64) {
         .Ok(t) => t
         .Err(hr) => {
-            priv_free(mut state, stage)
+            view_free(mut state, stage)
             return hr
         }
     }
@@ -679,14 +679,14 @@ priv fn check_smart_screen_inner(
     if attrs_hr < 0i32 || (attrs & SFGAO_FILESYSTEM) == 0u32
         || ((attrs & SFGAO_FOLDER) != 0u32 && (attrs & SFGAO_STREAM) == 0u32)
     {
-        priv_free(mut state, stage)
+        view_free(mut state, stage)
         return S_OK
     }
 
     let get_name = match method_watch_target(state, pw, 5u64) {
         .Ok(t) => t
         .Err(hr) => {
-            priv_free(mut state, stage)
+            view_free(mut state, stage)
             return hr
         }
     }
@@ -694,7 +694,7 @@ priv fn check_smart_screen_inner(
     let an: [u64; 3] = [psi, SIGDN_FILESYSPATH, stage + 8u64]
     let name_ret = invoke_fn(mut state, get_name, an)
     let raw_file = port_guest_mem.GuestMemSys.rd_u64(stage + 8u64)
-    priv_free(mut state, stage)
+    view_free(mut state, stage)
     let name_hr: i32 = match name_ret {
         .Some(r) => (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
         .None => E_FAIL

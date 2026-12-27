@@ -1244,3 +1244,33 @@ priv fn wb4c_query_file_sfgao(path: str, attrs_in: u32, flags: u32) -> Option<u3
     if (attrs & 0x0002u32) != 0u32 { sfgao = sfgao | 0x0008_0000u32 }
     .Some(sfgao)
 }
+
+priv fn wb_w25_pv_alloc(size: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let want = if size == 0u64 { 1u64 } else { size }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_ALLOC)
+    req.subop = 1u64
+    req.a2 = want
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
+
+priv fn wb_w25_pv_free(va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if va == 0u64 { return }
+    let saved = wb_last_err()
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_FREE)
+    req.subop = 1u64
+    req.a2 = va
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+    wb_set_last_err(saved)
+}

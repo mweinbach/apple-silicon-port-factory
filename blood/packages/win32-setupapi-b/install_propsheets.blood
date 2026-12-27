@@ -237,6 +237,35 @@ pub fn op_setup_di_get_device_install_params(
     }
 }
 
+/// Merge read-only driver-list flags (`DI_DID*`/`DI_MULTMFGS` `0x430` and
+/// `DI_FLAGSEX_DID*` `0x30`) into an existing list or device `InstallParams`
+/// without altering `LastError` or exposing `dev_sets`.
+pub fn SetupApiBState.set_driver_ro_flags(
+    mut st: SetupApiBState,
+    set_h: u64,
+    data: u64,
+    ro_flags: u32,
+    ro_flags_ex: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+    let .Some(list) = st.dev_sets.remove(set_h) else { return 0i32 }
+    let ok = if data == 0u64 {
+        list.install.flags = (list.install.flags & not32(0x430u32)) | (ro_flags & 0x430u32)
+        list.install.flags_ex = (list.install.flags_ex & not32(0x30u32)) | (ro_flags_ex & 0x30u32)
+        true
+    } else {
+        match dev_set_index(st, list, data, false) {
+            .Ok(idx) => {
+                list.devices[idx].install.flags = (list.devices[idx].install.flags & not32(0x430u32)) | (ro_flags & 0x430u32)
+                list.devices[idx].install.flags_ex = (list.devices[idx].install.flags_ex & not32(0x30u32)) | (ro_flags_ex & 0x30u32)
+                true
+            }
+            .Err(_) => false
+        }
+    }
+    st.dev_sets.insert(set_h, move list)
+    if ok { 1i32 } else { 0i32 }
+}
+
 pub fn op_setup_di_set_device_install_params(
     mut st: SetupApiBState,
     set_h: u64,

@@ -59,6 +59,44 @@ priv fn wb_sdvc_reg_val(st: u32, reg_type: u32, move data: Vec<u8>) -> win32_shd
     win32_shdocvw_core.HostRegValue { status: st, reg_type, data: move data }
 }
 
+priv fn wb_sdvc_reg_query_a(hkey: u64, name: Option<str>) -> (u32, u32, Vec<u8>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let n_raw: Vec<u8> = match name {
+        .Some(s) => std.bytes.of_str(s)
+        .None => []
+    }
+    let init_cap: u64 = 512u64
+    let hdr = wb_align8(16u64 + n_raw.len() + 1u64)
+    let .Some(sc) = wb_scratch_alloc(hdr + init_cap) else { return (WB_ERR_NOT_ENOUGH_MEMORY, 0u32, []) }
+    defer wb_scratch_free(sc)
+    let n_va = if name.is_none() { 0u64 } else { sc.va + 16u64 }
+    if n_va != 0u64 && !wb_stage_bytes_z(n_va, n_raw.view_of()) { return (WB_ERR_INVALID_PARAMETER, 0u32, []) }
+    port_guest_mem.GuestMemSys.wr_u32(sc.va + 4u64, init_cap.to_u32())
+    let a: [u64; 6] = [hkey, n_va, 0u64, sc.va, sc.va + hdr, sc.va + 4u64]
+    let st = wb_u32(wb_fwd_r0(port_wave_abi.WAVE_OP_REG_QUERY_VALUE, 1u64, a, WB_ERR_NOT_SUPPORTED.to_u64()))
+    let vt = port_guest_mem.GuestMemSys.rd_u32(sc.va)
+    let cb = port_guest_mem.GuestMemSys.rd_u32(sc.va + 4u64).to_u64()
+    if st == 0u32 {
+        return (0u32, vt, wb_read_bytes(sc.va + hdr, std.num.min(cb, init_cap)))
+    }
+    if st == WB_ERR_MORE_DATA && cb > init_cap && cb <= WB_MAX_REG_BUF {
+        let .Some(sc2) = wb_scratch_alloc(cb) else { return (WB_ERR_NOT_ENOUGH_MEMORY, 0u32, []) }
+        defer wb_scratch_free(sc2)
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 4u64, cb.to_u32())
+        let a2: [u64; 6] = [hkey, n_va, 0u64, sc.va, sc2.va, sc.va + 4u64]
+        let st2 = wb_u32(wb_fwd_r0(port_wave_abi.WAVE_OP_REG_QUERY_VALUE, 1u64, a2, WB_ERR_NOT_SUPPORTED.to_u64()))
+        if st2 == 0u32 {
+            let vt2 = port_guest_mem.GuestMemSys.rd_u32(sc.va)
+            let cb2 = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.va + 4u64).to_u64(), cb)
+            return (0u32, vt2, wb_read_bytes(sc2.va, cb2))
+        }
+        return (st2, 0u32, [])
+    }
+    (st, vt, [])
+}
+
 priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -166,8 +204,12 @@ priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
         win32_shdocvw_core.HostHandleResult { status, handle }
     }
     fn reg_close_key(hkey: u64) { let _ = wb_reg_close(hkey) }
-    fn reg_query_value(hkey: u64, value: Option<str>, _wide: bool) -> win32_shdocvw_core.HostRegValue {
-        let (st, ty, data) = wb_reg_query_w(hkey, value, 0u64)
+    fn reg_query_value(hkey: u64, value: Option<str>, wide: bool) -> win32_shdocvw_core.HostRegValue {
+        let (st, ty, data) = if wide {
+            wb_reg_query_w(hkey, value, 0u64)
+        } else {
+            wb_sdvc_reg_query_a(hkey, value)
+        }
         wb_sdvc_reg_val(st, ty, move data)
     }
     fn reg_get_value(root: u64, subkey: str, value: Option<str>, flags: u32) -> win32_shdocvw_core.HostRegValue {
@@ -551,9 +593,11 @@ priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
         let _ = wb_exp4("shell32.dll", "SHChangeNotify", wb_i32_u64(event_id), flags.to_u64(), 0u64, 0u64, 0u64)
     }
     fn sh_send_message_broadcast_w(msg: u32, wp: u64, text: str) {
-        let .Some(sc) = wb_alloc_wstr_z(text) else { return }
-        defer wb_scratch_free(sc)
-        let _ = wb_exp3("shlwapi.dll", "SHSendMessageBroadcastW", msg.to_u64(), wp, sc.va, 0u64)
+        let raw = wb_wbytes_z(text)
+        let .Some(va) = wb_w25_pv_alloc(raw.len()) else { return }
+        defer wb_w25_pv_free(va)
+        if !wb_stage_bytes(va, raw.view_of()) { return }
+        let _ = wb_exp3("shlwapi.dll", "SHSendMessageBroadcastW", msg.to_u64(), wp, va, 0u64)
     }
     fn shell_execute_open_w(url: str, n_show: i32) -> bool {
         let ro = wb_wbytes_z("open")
@@ -765,7 +809,25 @@ priv layer WaveShdocvwCoreHost: win32_shdocvw_core.ShdocvwCoreHost needs {
         let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 4u64, sc.va, 0u64)
         let _ = wb_fwd1(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 5u64, sc.va, 0u64)
     }
-    fn wait_message() -> bool { wb_exp0("user32.dll", "WaitMessage", 0u64) != 0u64 }
+    fn wait_message() -> bool {
+        let saved = wb_last_err()
+        let empty: [u64; 0] = []
+        for i in 0u32..1040u32 {
+            match wb_exp("user32.dll", "WaitMessage", empty) {
+                .Some(rep) => {
+                    if rep.r0 != 0u64 {
+                        wb_set_last_err(saved)
+                        return true
+                    }
+                    if wb_last_err() != 50u32 { return false }
+                }
+                .None => {}
+            }
+            let ms = if i < 50u32 { 1u64 } else { 5u64 }
+            let _ = wb_fwd1(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, ms, 0u64)
+        }
+        false
+    }
 
     fn ext_retail_is_ie_default_browser() -> bool {
         let empty: [u64; 0] = []

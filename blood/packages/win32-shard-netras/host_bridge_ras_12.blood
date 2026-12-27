@@ -885,11 +885,7 @@ priv fn wb_mpr_run_reconn_dlg(
 ) -> win32_t3_net_ras_2.ReconnectDialogResult needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
-    // Keep headless modal-driver gating disabled until SendMessageTimeoutW
-    // (win32-user32-core/lease.blood:1065-1088 id 118, host_bridge_a.blood:618-625)
-    // is unlocked and honors timeout_ms (otherwise cross-thread UI sync deadlocks
-    // slot 0x26); once landed, gate on !wb_is_interactive() && !wb_w25_has_modal_driver().
-    if !wb_is_interactive() { return .Error(1459u32) }
+    if !wb_is_interactive() && !wb_w25_has_modal_driver() { return .Error(1459u32) }
     if tmpl.is_empty() { return .Error(WB_ERR_INVALID_PARAMETER) }
     let .Some(sc) = wb_scratch_alloc(tmpl.len()) else { return .Error(WB_ERR_NOT_ENOUGH_MEMORY) }
     defer wb_scratch_free(sc)
@@ -939,23 +935,53 @@ priv fn wb_mpr_end_reconn_dlg(hwnd: u64, result: i64) -> bool needs {
     (wb_call_export("user32.dll", "EndDialog", a) ?? 0u64) != 0u64
 }
 
+priv fn wb_mpr_read_wide_len(va: u64, limit: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if va == 0u64 { return .None }
+    for i in 0u64..limit {
+        let p = va + i * 2u64
+        if p < va || !wb_probe(p, 2u64, false) { return .None }
+        if port_guest_mem.GuestMemSys.rd_u16(p) == 0u16 {
+            return .Some((i + 1u64) * 2u64)
+        }
+    }
+    .None
+}
+
 priv fn wb_mpr_post_reconn_update(hwnd: u64, msg: u32, text_va: u64) -> bool needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
     let (rc, key, _) = w25_sh_lookup_retry(WB_KIND_W25_MPR_RECONN_HWND, hwnd)
     if rc == port_wave_abi.WAVE_HOST_OK {
-        if wb_mpr_read_wide_safe(text_va, 0x30Cu64).is_none() {
+        if !wb_probe(text_va, 2u64, false) {
             win32_rt_base.tls_set_last_error(998u32)
             return false
+        }
+        let anchor = wb_span_gen(text_va, 2u64)
+        let .Some(span_bytes) = wb_mpr_read_wide_len(text_va, 0x30Cu64) else {
+            win32_rt_base.tls_set_last_error(998u32)
+            return false
+        }
+        let gen_opt = wb_span_gen(text_va, span_bytes)
+        if wb_span_gen(text_va, 2u64) != anchor {
+            win32_rt_base.tls_set_last_error(998u32)
+            return false
+        }
+        let (has_gen, gen): (u64, u64) = match gen_opt {
+            .Some(g) => (1u64, g)
+            .None => (0u64, 0u64)
         }
         if wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN_PEND, key) is .Some((cnt, _, ex)) {
             if cnt >= 64u64 {
                 win32_rt_base.tls_set_last_error(1159u32)
                 return false
             }
-            let b = std.bytes.Bytes.with_capacity(ex.len() + 8u64)
+            let b = std.bytes.Bytes.with_capacity(ex.len() + 24u64)
             b.push_bytes(ex.view_of())
             b.push_u64_le(text_va)
+            b.push_u64_le((span_bytes << 1u32) | has_gen)
+            b.push_u64_le(gen)
             let nv = std.bytes.Bytes.into_vec(move b)
             let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN_PEND, key, cnt + 1u64, 0u64, nv.view_of())
         }
@@ -1012,21 +1038,44 @@ priv fn wb_mpr_reconn_proc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> u64 needs {
         if (meta & 1u64) != 0u64 || !wb_probe(key, 8u64, false) || port_guest_mem.GuestMemSys.rd_u64(key) != hwnd {
             return 1u64
         }
+        let watched: Option<(u64, Option<u64>)> = .None
         if wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN_PEND, key) is .Some((cnt, _, ex)) {
             let found_idx: Option<u64> = .None
             for i in 0u64..cnt {
-                if w25_rd_u64(ex.view_of(), i * 8u64) == .Some(wp) { found_idx = .Some(i); break }
+                if w25_rd_u64(ex.view_of(), i * 24u64) == .Some(wp) { found_idx = .Some(i); break }
             }
             if found_idx is .Some(fi) {
-                let b = std.bytes.Bytes.with_capacity(if ex.len() >= 8u64 { ex.len() - 8u64 } else { 0u64 })
+                let packed = w25_rd_u64(ex.view_of(), fi * 24u64 + 8u64) ?? 0u64
+                let saved_gen = w25_rd_u64(ex.view_of(), fi * 24u64 + 16u64) ?? 0u64
+                let exp_gen: Option<u64> = if (packed & 1u64) != 0u64 { .Some(saved_gen) } else { .None }
+                watched = .Some((packed >> 1u32, exp_gen))
+                let b = std.bytes.Bytes.with_capacity(if ex.len() >= 24u64 { ex.len() - 24u64 } else { 0u64 })
                 for i in 0u64..cnt {
-                    if i != fi { b.push_u64_le(w25_rd_u64(ex.view_of(), i * 8u64) ?? 0u64) }
+                    if i != fi {
+                        b.push_u64_le(w25_rd_u64(ex.view_of(), i * 24u64) ?? 0u64)
+                        b.push_u64_le(w25_rd_u64(ex.view_of(), i * 24u64 + 8u64) ?? 0u64)
+                        b.push_u64_le(w25_rd_u64(ex.view_of(), i * 24u64 + 16u64) ?? 0u64)
+                    }
                 }
                 let nv = std.bytes.Bytes.into_vec(move b)
                 let _ = wb_mpr_sh_reg_buf(WB_KIND_W25_MPR_RECONN_PEND, key, cnt - 1u64, 0u64, nv.view_of())
             }
         }
-        if wb_mpr_read_wide_safe(wp, 0x30Cu64) is .Some(raw_txt) {
+        let max_units: u64 = 0x30Cu64
+        if watched is .Some((span_bytes, exp_gen)) {
+            if span_bytes < 2u64 || !wb_probe(wp, span_bytes, false) || wb_span_gen(wp, span_bytes) != exp_gen {
+                return 1u64
+            }
+            max_units = span_bytes / 2u64
+        }
+        if wb_mpr_read_wide_safe(wp, max_units) is .Some(raw_txt) {
+            if watched is .Some((span_bytes, exp_gen)) {
+                if !wb_probe(wp, span_bytes, false) || wb_span_gen(wp, span_bytes) != exp_gen {
+                    return 1u64
+                }
+                let .Some((meta2, _, _)) = wb_mpr_sh_lookup_buf(WB_KIND_W25_MPR_RECONN, key) else { return 1u64 }
+                if (meta2 & 1u64) != 0u64 { return 1u64 }
+            }
             let clean = win32_t3_net_ras_2.mpr_sanitize_dialog_text(raw_txt, 0x30Cu64)
             if wb_scratch_alloc(clean.len() * 2u64 + 16u64) is .Some(sc) {
                 if wb_stage_wstr(sc.0, sc.1, clean).is_some() {

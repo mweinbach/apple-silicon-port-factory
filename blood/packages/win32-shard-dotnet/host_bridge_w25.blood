@@ -12,6 +12,9 @@ namespace win32_shard_dotnet
 priv const WDN_KIND_W25_SENTINEL: u64 = 0x2510_0001u64
 priv const WDN_KIND_W25_SENTINEL_SEQ: u64 = 0x2510_0002u64
 priv const WDN_KIND_W25_MOD_ID: u64 = 0x2510_0003u64
+priv const WDN_KIND_W25_PERF_CONTEXTS: u64 = 0x2510_0011u64
+priv const WDN_PERF_CONTEXTS_SIZE: u64 = 24u64
+priv const WDN_PERF_CONTEXTS_COUNT_OFF: u64 = 20u64
 priv const WDN_ICU_OP_UBRK_CLONE: u64 = 212u64
 priv const WDN_GMH_FROM_ADDRESS: u64 = 4u64
 priv const WDN_ERR_FILE_NOT_FOUND: u32 = 2u32
@@ -519,4 +522,76 @@ priv fn w25n_verify_and_unlock_sentinel(token: u64) -> win32_mscorwks_core.HostU
         return .Handled(WDN_ERR_FILE_NOT_FOUND)
     }
     .Handled(0u32)
+}
+
+priv fn w25n_pv_alloc(size: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_ALLOC)
+    req.subop = 1u64
+    req.a2 = size
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+}
+
+priv fn w25n_pv_free(va: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if va == 0u64 { return }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_FREE)
+    req.subop = 1u64
+    req.a2 = va
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn w25n_seed_perf_contexts(mut st: win32_mscoree_clr.MscoreeClrState) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if st.destroyed { return 0u64 }
+    if st.perf_page_va != 0u64 { return st.perf_page_va }
+    let va = w25n_pv_alloc(WDN_PERF_CONTEXTS_SIZE)
+    if va == 0u64 { return 0u64 }
+    if (va % 4u64) != 0u64 {
+        w25n_pv_free(va)
+        return 0u64
+    }
+    let pending = st.perf_pending_contexts
+    st.perf_pending_contexts = 0i32
+    if pending != 0i32 {
+        port_guest_mem.GuestMemSys.atomic_store_u32(
+            va + WDN_PERF_CONTEXTS_COUNT_OFF,
+            pending.cast_unsigned(),
+            port_guest_mem.Ordering.Release.to_u32(),
+        )
+    }
+    st.perf_page_va = va
+    st.perf_page_len = 0u64
+    let _ = wdn_shared_reg(WDN_KIND_W25_PERF_CONTEXTS, 0u64, va, 0u64)
+    va
+}
+
+priv fn w25n_ensure_perf_contexts(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if wdn_shared_lookup(WDN_KIND_W25_PERF_CONTEXTS, 0u64) is .Some((va, _)) && va != 0u64 {
+        return .Some(va)
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, 0u64) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_mscoree_clr.MscoreeClrState.new()) }
+                let va = w25n_seed_perf_contexts(mut value[0])
+                tbl.release<Vec<win32_mscoree_clr.MscoreeClrState>>(SLOT_MSCOREE_CLR, move lease, move value)
+                if va != 0u64 { .Some(va) } else { .None }
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
 }

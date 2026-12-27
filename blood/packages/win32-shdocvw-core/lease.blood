@@ -482,23 +482,21 @@ priv fn shd_desktop_wnd_proc_unlocked(
         }
         0x0016u32 => {
             if wp != 0u64 {
-                let tp_opt: Option<u64> = if ShdocvwCoreStateLease.take() is .Some(st) {
-                    let out: Option<u64> = if desktop_handle_for_hwnd(st, hwnd) is .Some(tok) {
-                        match st.desktops.remove(tok) {
-                            .Some(d0) => {
-                                let d = d0
-                                let go = !d.end_session_ran && !d.ncdestroy_ran && (d.phase is .Active | .RunningLoop) && d.hwnd == hwnd
-                                if go { d.end_session_ran = true }
-                                let tp = d.tray_ptr
-                                st.desktops.insert(tok, move d)
-                                if go { .Some(tp) } else { .None }
-                            }
-                            .None => .None
+                let .Some(st) = ShdocvwCoreStateLease.take() else { return .StateUnavailable }
+                let tp_opt: Option<u64> = if desktop_handle_for_hwnd(st, hwnd) is .Some(tok) {
+                    match st.desktops.remove(tok) {
+                        .Some(d0) => {
+                            let d = d0
+                            let go = !d.end_session_ran && !d.ncdestroy_ran && (d.phase is .Active | .RunningLoop) && d.hwnd == hwnd
+                            if go { d.end_session_ran = true }
+                            let tp = d.tray_ptr
+                            st.desktops.insert(tok, move d)
+                            if go { .Some(tp) } else { .None }
                         }
-                    } else { .None }
-                    ShdocvwCoreStateLease.put(move st)
-                    out
+                        .None => .None
+                    }
                 } else { .None }
+                ShdocvwCoreStateLease.put(move st)
                 if tp_opt is .Some(tp) {
                     let _ = shd_com_call_slot_unlocked(tp, 6u64, 0u64, 0u64)
                     if ShdocvwCoreHost.inspect_window(hwnd).exists {
@@ -590,16 +588,14 @@ priv fn shd_create_desktop_unlocked(pdt: u64) -> ShdocvwCoreUnlockedResult needs
     .Handled(handle)
 }
 
-priv fn shd_desktop_is_live_unlocked(handle: u64) -> bool needs { ShdocvwCoreHost, ShdocvwCoreStateLease } {
-    let hwnd: u64 = if ShdocvwCoreStateLease.take() is .Some(st) {
-        let h = match st.desktops.get_view(handle) {
-            .Some(d) => if !(d.phase is .Closed) { d.hwnd } else { 0u64 }
-            .None => 0u64
-        }
-        ShdocvwCoreStateLease.put(move st)
-        h
-    } else { 0u64 }
-    hwnd != 0u64 && ShdocvwCoreHost.inspect_window(hwnd).exists
+priv fn shd_desktop_is_live_unlocked(handle: u64) -> Option<bool> needs { ShdocvwCoreHost, ShdocvwCoreStateLease } {
+    let .Some(st) = ShdocvwCoreStateLease.take() else { return .None }
+    let hwnd = match st.desktops.get_view(handle) {
+        .Some(d) => if !(d.phase is .Closed) { d.hwnd } else { 0u64 }
+        .None => 0u64
+    }
+    ShdocvwCoreStateLease.put(move st)
+    .Some(hwnd != 0u64 && ShdocvwCoreHost.inspect_window(hwnd).exists)
 }
 
 priv fn shd_desktop_message_loop_unlocked(h_desktop: u64) -> ShdocvwCoreUnlockedResult needs {
@@ -629,10 +625,18 @@ priv fn shd_desktop_message_loop_unlocked(h_desktop: u64) -> ShdocvwCoreUnlocked
     ShdocvwCoreStateLease.put(move st)
     if err != 0u32 { set_last_error(err); return .Handled(ret_i32(WIN_FALSE)) }
     if hwnd != 0u64 { friendly_set_foreground_window(hwnd) }
+    let busy_retries: u32 = 0u32
     loop {
         let m = ShdocvwCoreHost.peek_message_remove()
         if !m.has_msg {
-            if !shd_desktop_is_live_unlocked(h_desktop) { break }
+            match shd_desktop_is_live_unlocked(h_desktop) {
+                .Some(false) => break
+                .Some(true) => { busy_retries = 0u32 }
+                .None => {
+                    busy_retries += 1u32
+                    if busy_retries >= 64u32 { break }
+                }
+            }
             if !ShdocvwCoreHost.wait_message() { break }
             continue
         }

@@ -11,8 +11,8 @@ namespace win32_setupapi_b
 /// Base VA for private internal `win32_setupapi_b` bridge tokens (disjoint from
 /// exported tokens `0..396` and `PROP_PAGE_CB_VA = DISPATCH_BASE + 0x10000`).
 pub const INTERNAL_W25_BASE: u64 = 0xFFFF_4000_1002_0000u64
-/// Number of private internal bridge tokens (`0..27`).
-pub const INTERNAL_W25_COUNT: u64 = 27u64
+/// Number of private internal bridge tokens (`0..28`).
+pub const INTERNAL_W25_COUNT: u64 = 28u64
 
 priv fn is_internal_w25_va(va: u64) -> bool {
     if va < INTERNAL_W25_BASE { return false }
@@ -149,7 +149,16 @@ priv fn w25_get_device_prop_w(
     }
     let .Some(k) = guest_rd_devpropkey(key_va) else { return cm_setup_error(ERROR_INVALID_PARAMETER) }
     let val = cm_get_prop_value(st, e, k, false)
-    if val.is_none() { return cm_setup_error(ERROR_NOT_FOUND) }
+    if val.is_none() {
+        if (ty_va != 0u64 && !accessible(ty_va, 4u64, true))
+            || (req_va != 0u64 && !accessible(req_va, 4u64, true))
+        {
+            return cm_setup_error(ERROR_INVALID_USER_BUFFER)
+        }
+        if ty_va != 0u64 { let _ = guest_wr_u32(ty_va, DEVPROP_TYPE_EMPTY) }
+        if req_va != 0u64 { let _ = guest_wr_u32(req_va, 0u32) }
+        return cm_setup_error(ERROR_NOT_FOUND)
+    }
     w25_write_prop_setup(ty_va, out_va, cap, req_va, val)
 }
 
@@ -331,6 +340,7 @@ priv fn dispatch_internal_w25(
         24u64 => .Some(op_dev_async_step(mut st, a.rcx, a.rdx))
         25u64 => .Some(op_setup_di_get_class_devs_ex(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), 0u64, 0u64, 0u64, false))
         26u64 => .Some(op_setup_di_get_class_devs_ex(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), 0u64, 0u64, 0u64, true))
+        27u64 => .Some(bool_rax(st.set_driver_ro_flags(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9))))
         _ => .None
     }
 }

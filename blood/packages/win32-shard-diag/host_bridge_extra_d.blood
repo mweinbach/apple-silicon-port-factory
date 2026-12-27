@@ -16,6 +16,7 @@ priv const WD_KIND_SETUP_DEVINFO: u64 = 0x0F10u64
 priv const WD_KIND_SETUP_DRV_FLAGS: u64 = 0x0F11u64
 priv const WD_KIND_PDH_TIMER: u64 = 0x0F12u64
 priv const WD_KIND_PDH_THUNK: u64 = 0x0F13u64
+priv const WD_SETUPB_SET_DRV_RO_FLAGS_SLOT: u64 = 27u64
 
 priv const WD_DEVINSTALL_PARAMS_W_SIZE: u32 = 584u32
 priv const WD_DRV_FLAGS_RO_MASK: u32 = 0x0000_0430u32
@@ -374,9 +375,21 @@ priv fn wd_setup_update_driver_scope_params(
     let hdr = std.bytes.Bytes.with_capacity(16u64)
     hdr.push_u64_le(set)
     hdr.push_u64_le(device_key)
-    let packed = (flags & WD_DRV_FLAGS_RO_MASK).to_u64()
-        | ((flags_ex & WD_DRV_FLAGSEX_RO_MASK).to_u64() << 32u32)
+    let ro_flags = flags & WD_DRV_FLAGS_RO_MASK
+    let ro_flags_ex = flags_ex & WD_DRV_FLAGSEX_RO_MASK
+    let packed = ro_flags.to_u64() | (ro_flags_ex.to_u64() << 32u32)
     let _ = wd_sh_reg(WD_KIND_SETUP_DRV_FLAGS, wd_mix_scope_key(set, device_key), packed, 1u64, hdr.view_of())
+    let saved_le = win32_rt_base.tls_get_last_error()
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT)
+    req.a0 = win32_setupapi_b.INTERNAL_W25_BASE + WD_SETUPB_SET_DRV_RO_FLAGS_SLOT * win32_setupapi_b.DISPATCH_STRIDE
+    req.a1 = set
+    req.a2 = data_arg
+    req.a3 = ro_flags.to_u64()
+    req.a4 = ro_flags_ex.to_u64()
+    req.nargs = 4u32
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+    win32_rt_base.tls_set_last_error(saved_le)
 }
 
 priv fn wd_setup_device_ids(

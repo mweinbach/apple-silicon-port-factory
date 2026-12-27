@@ -1362,6 +1362,7 @@ pub fn try_dispatch_unlocked(
             34u32 => return s32b_sh_co_create_instance_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
             39u32 => return s32b_sh_do_drag_drop_unlocked(a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))
             45u32 => return s32b_sh_get_real_idl_unlocked(a.rcx, a.rdx, a.r8)
+            52u32 => return s32b_sh_net_connection_dialog_unlocked(a.rcx, a.rdx, low_u32(a.r8))
             88u32 => {
                 let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
                 let dead = probe.destroyed
@@ -1424,6 +1425,26 @@ pub fn try_dispatch_unlocked(
         }
     }
     .Fallback
+}
+
+priv fn s32b_sh_net_connection_dialog_unlocked(
+    owner: u64, remote_va: u64, kind: u32,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = st.destroyed
+    let buf = if dead { 0u64 } else { heap_alloc_raw(mut st, 80u64, true) }
+    Shell32BStateLease.put(move st)
+    if dead { return .Fallback }
+    if buf == 0u64 { return .Handled(ERR_NOT_ENOUGH_MEMORY.to_u64()) }
+    let _ = wr_u32(buf + 36u64, kind)
+    let _ = wr_u64(buf + 56u64, remote_va)
+    let _ = wr_u32(buf, 32u32)
+    let _ = wr_u64(buf + 8u64, owner)
+    let _ = wr_u64(buf + 16u64, buf + 32u64)
+    let _ = wr_u32(buf + 24u64, if remote_va == 0u64 { 4u32 } else { 1u32 })
+    let status = Shell32BHost.wnet_connection_dialog_1w(buf)
+    s32b_free_unlocked(buf)
+    .Handled(status.to_u64())
 }
 
 priv fn s32b_fm_track_popup_unlocked(
