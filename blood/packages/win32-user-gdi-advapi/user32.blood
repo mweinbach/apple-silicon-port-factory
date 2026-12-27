@@ -1242,19 +1242,19 @@ pub fn peek_message_w_for_tid(
         return uga_timer_peek_into(mut state, eff_tid, out_msg_va, hwnd, msg_filter_min, msg_filter_max, remove_msg)
     }
     let found_idx: Option<u64> = .None
-    let matched = Msg {}
     for i in 0..queue.len() {
         let candidate = queue[i]
         if msg_matches_filter(candidate, hwnd, msg_filter_min, msg_filter_max) && msg_matches_remove_qs(candidate.message, remove_msg) {
             found_idx = .Some(i)
-            matched = candidate
             break
         }
     }
-    let .Some(idx) = found_idx else {
+    let eff_idx = if found_idx.is_some() { found_idx } else { find_queued_quit(queue.view_of(), msg_filter_min, msg_filter_max, remove_msg) }
+    let .Some(idx) = eff_idx else {
         state.queues.insert(eff_tid, move queue)
         return uga_timer_peek_into(mut state, eff_tid, out_msg_va, hwnd, msg_filter_min, msg_filter_max, remove_msg)
     }
+    let matched = queue[idx]
     let encoded: [u8; 48] = [0u8; 48]
     if (try matched.write_le(mut encoded, 0)) is .Err(_) {
         state.queues.insert(eff_tid, move queue)

@@ -451,3 +451,36 @@ priv fn draw_focus_rect_gdi(
     }
     WIN32_TRUE
 }
+
+/// Copy `min(cb, bmp.bits.len())` raw bytes from `src_va` directly into a
+/// non-DIB `BitmapObj`'s backing buffer without calling `SelectObject` on a
+/// scratch DC (which fails while `hbm` is already selected in another DC).
+pub fn set_bitmap_bits_raw(
+    mut state: Gdi32State,
+    hbm: u64,
+    cb: u64,
+    src_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if src_va == 0u64 { return false }
+    let .Some(raw) = untag_handle(hbm, HBITMAP_HANDLE_TAG) else { return false }
+    if state.dib_mappings.contains(hbm) { return false }
+    let .Some(total) = (match state.bitmaps.get(raw) {
+        .Some(bmp) => .Some(bmp.bits.len())
+        .None => .None
+    }) else { return false }
+    let n = std.num.min(total, cb)
+    if !checked_va_span(src_va, n) { return false }
+    let tmp: Vec<u8> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        tmp.push(port_guest_mem.GuestMemSys.rd_u8(src_va + i))
+    }
+    let res: Option<bool> = state.bitmaps.get_mut(raw) { (mut bmp: BitmapObj) -> bool =>
+        if bmp.bits.len() < n {
+            false
+        } else {
+            for i in 0u64..n { bmp.bits[i] = tmp[i] }
+            true
+        }
+    }
+    res ?? false
+}

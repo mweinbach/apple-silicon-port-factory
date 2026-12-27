@@ -1272,6 +1272,7 @@ priv fn uga_gdi_post_dispatch(
                 let _ = w25_call_u32(26u64, rcx, pg.0, 0u64, 0u64, 0u64)
                 release_burst_page(h, pg)
             }
+            if rcx != 0u64 { w25b_send_swp_poschanged(h, rcx, lo, hi, (fl & 0xFFFF_FFFFu64).to_u32()) }
         }
     }
     if id == W25_ID_SHOW_WINDOW && rcx != 0u64 {
@@ -1286,7 +1287,10 @@ priv fn uga_gdi_post_dispatch(
                 let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0018u64, if nv { 1u64 } else { 0u64 }, 0u64], mut rep)
                 w25b_send_show_poschanged(h, rcx, nv)
             }
-            if nv && nfg == rcx && ofg != rcx { let _ = w25_call_u32(31u64, 7u64, 4u64, rcx, 0u64, 0u64) }
+            if nv && nfg == rcx && ofg != rcx {
+                let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0086u64, 1u64, 0u64], mut rep)
+                let _ = w25_call_u32(31u64, 7u64, 4u64, rcx, 0u64, 0u64)
+            }
             if (cmd == 2u32 || cmd == 6u32 || cmd == 7u32 || cmd == 11u32) && ofg == rcx && nfg != rcx {
                 let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0006u64, 0u64, nfg], mut rep)
                 if nfg != 0u64 { let _ = wave_call_export(h, "user32.dll", "SendMessageW", [nfg, 0x0006u64, 1u64, rcx], mut rep) }

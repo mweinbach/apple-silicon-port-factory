@@ -423,7 +423,10 @@ priv fn find_named_locale_node(mut st: KernelbaseExtState, name_va: u64) -> Opti
     let parent = parent_c + 2u64
     let ps = port_guest_mem.page_size()
     let map_size = if ps == 0u64 { 4096u64 } else { ps }
-    let base = (try port_guest_mem.vm_alloc(0u64, map_size, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+    let (base, via_host): (u64, bool) = match KernelbaseExtHost.virtual_alloc(map_size, 0x04u32) {
+        .Some(p) => (p, true)
+        .None => ((try port_guest_mem.vm_alloc(0u64, map_size, port_guest_mem.PROT_RW, false)).ok() ?? 0u64, false)
+    }
     if base == 0u64 { return .None }
     let words: [u64; 14] = [
         id.to_u64(), canonical, canonical, parent, canonical,
@@ -432,15 +435,28 @@ priv fn find_named_locale_node(mut st: KernelbaseExtState, name_va: u64) -> Opti
     ]
     let mirror: Vec<u8> = Vec.with_capacity(NAMED_NODE_SIZE)
     for i in 0u64..14u64 { push_u64_le_vec(mut mirror, words[i]) }
-    if (try port_guest_mem.write_from(base, mirror.view_of())).is_err()
-        || (try port_guest_mem.vm_protect(base, map_size, port_guest_mem.PROT_READ)).is_err()
-    {
-        let _ = port_guest_mem.GuestMemSys.vm_free(base, map_size)
+    let wrote_ok = (try port_guest_mem.write_from(base, mirror.view_of())).is_ok()
+    let prot_ok = if wrote_ok {
+        if via_host {
+            KernelbaseExtHost.virtual_protect(base, map_size, 0x02u32) ?? false
+        } else {
+            (try port_guest_mem.vm_protect(base, map_size, port_guest_mem.PROT_READ)).is_ok()
+        }
+    } else {
+        false
+    }
+    if !wrote_ok || !prot_ok {
+        if via_host {
+            KernelbaseExtHost.virtual_free(base, map_size)
+        } else {
+            let _ = port_guest_mem.GuestMemSys.vm_free(base, map_size)
+        }
         return .None
     }
     st.named_nodes.push(NamedLocaleNode {
         va: base
         map_size
+        via_host
         generation: tbl.generation
         table_va: tbl.base_va
         table_len: tbl.byte_len

@@ -858,8 +858,21 @@ priv fn wb_uga_bitmap_write(hbm: u64, bits: [u8]) -> bool needs {
     port_wave_abi.WaveHostSys,
 } {
     let .Some(info) = wb_uga_bitmap_info(hbm) else { return false }
-    if info.guest_bits_va == 0u64 { return wb_uga_bitmap_write_compat(hbm, info, bits) }
     if bits.len() > info.byte_len { return false }
+    if info.guest_bits_va == 0u64 {
+        if bits.is_empty() { return true }
+        let va = wb_alloc(bits.len())
+        if va != 0u64 {
+            let staged = (try port_guest_mem.write_from(va, bits)).is_ok()
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let rc = if staged {
+                wb_fwd_rep(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP, 4u64, [hbm, bits.len(), va], mut rep)
+            } else { port_wave_abi.WAVE_HOST_INVALID_ARG }
+            wb_free(va, bits.len())
+            if staged && rc == port_wave_abi.WAVE_HOST_OK { return rep.r0 != 0u64 }
+        }
+        return wb_uga_bitmap_write_compat(hbm, info, bits)
+    }
     (try port_guest_mem.write_from(info.guest_bits_va, bits)).is_ok()
 }
 

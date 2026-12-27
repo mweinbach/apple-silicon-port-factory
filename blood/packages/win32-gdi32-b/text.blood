@@ -63,18 +63,33 @@ pub struct SelectedLayout {
 }
 
 pub fn resolve_dc_font(s: Gdi32BState, hdc: u64, dc: DcSnapshot) -> Option<FontData> needs { Gdi32BHost } {
-    if s.meta_dcs.contains(hdc) {
+    let f_opt: Option<FontData> = if s.meta_dcs.contains(hdc) {
         if dc.font_handle == 0u64 {
-            return stock_font_data(SYSTEM_FONT)
+            stock_font_data(SYSTEM_FONT)
+        } else {
+            let by_h = Gdi32BHost.font_data_by_handle(dc.font_handle)
+            if by_h.is_some() {
+                move by_h
+            } else if Gdi32BHost.stock_index(dc.font_handle) is .Some(idx) {
+                stock_font_data(idx)
+            } else {
+                stock_font_data(SYSTEM_FONT)
+            }
         }
-        let f_opt = Gdi32BHost.font_data_by_handle(dc.font_handle)
-        if f_opt.is_some() { return move f_opt }
-        if Gdi32BHost.stock_index(dc.font_handle) is .Some(idx) {
-            return stock_font_data(idx)
-        }
-        return stock_font_data(SYSTEM_FONT)
+    } else {
+        Gdi32BHost.dc_resolve_font(hdc)
     }
-    Gdi32BHost.dc_resolve_font(hdc)
+    let .Some(f) = f_opt else { return .None }
+    if f.private_res_token == 0u64 && dc.font_handle != 0u64 {
+        if s.font_bindings.lookup(dc.font_handle) is .Some((tok, fidx)) {
+            if s.font_resources.get_view(tok) is .Some(res) {
+                f.private_res_token = tok
+                f.private_face_index = fidx
+                f.private_host_token = res.host_token
+            }
+        }
+    }
+    .Some(move f)
 }
 
 pub fn selected_layout(s: Gdi32BState, hdc: u64) -> Option<SelectedLayout> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {

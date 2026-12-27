@@ -687,7 +687,13 @@ priv layer WaveMsiCHost(
     }
 
     fn fs_validate_confined_dir(normalized: str) -> u32 {
-        if wb_vfs_resolve(normalized).is_none() { return WB_ERR_INVALID_PARAM }
+        let .Some(hp) = wb_vfs_resolve(normalized) else { return WB_ERR_INVALID_PARAM }
+        if hp == "/" { return WB_ERR_INVALID_PARAM }
+        if normalized.len() >= 2u64 && normalized.byte(0u64) < 128u8 && normalized.byte(1u64) == 58u8 {
+            if wb_vfs_resolve("${normalized[0u64..2u64]}\\") is .Some(rp) && rp == "/" {
+                return WB_ERR_INVALID_PARAM
+            }
+        }
         let at = wb_get_file_attrs_w(normalized)
         if at == WB_INVALID_ATTRS || (at & WB_ATTR_DIR) == 0u32 || (at & 0x0400u32) != 0u32 {
             return WB_ERR_INVALID_PARAM

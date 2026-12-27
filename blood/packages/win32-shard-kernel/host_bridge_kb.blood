@@ -92,6 +92,9 @@ priv layer WaveKernelbaseExtHost(
     fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool> { .Some(wb_probe_subpage(addr, len, write)) }
     fn local_alloc(size: u64) -> u64 { wb_local_alloc(0u32, size) }
     fn local_free(ptr: u64) { let _ = wb_local_free(ptr) }
+    fn virtual_alloc(size: u64, protect: u32) -> Option<u64> { .Some(wb_vm_alloc(0u64, size, 0x3000u32, protect)) }
+    fn virtual_protect(addr: u64, size: u64, protect: u32) -> Option<bool> { .Some(wb_vm_protect(addr, size, protect)) }
+    fn virtual_free(addr: u64, _size: u64) { let _ = wb_vm_free(addr, 0u64, 0x8000u32) }
     fn sha256(data: [u8]) -> Option<Vec<u8>> { wb_sha256(data) }
     fn valid_callback(addr: u64) -> Option<bool> { .Some(wb_is_valid_callback(addr)) }
 
@@ -475,7 +478,9 @@ priv layer WaveKernelbaseExtHost(
 
     fn generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTableView> { wb_w3f_generated_locale_table() }
     fn is_allocation_generation_live(base_va: u64, gen: u64) -> bool {
-        wb_sh_get(WB_SHK_ALLOC_GEN, base_va) is .Some((g, _)) && g == gen && wb_probe_subpage(base_va, 1u64, false)
+        if gen == 0u64 || !wb_probe_subpage(base_va, 1u64, false) { return false }
+        if wb_w3f_vm_gen(base_va) is .Some(cur) { return cur == gen }
+        wb_sh_get(WB_SHK_ALLOC_GEN, base_va) is .Some((g, _)) && g == gen
     }
     fn get_nls_codepage_section(cp: u32) -> Result<(u64, u64), i32> { wb_v2_get_nls_section(WB_GSLOT_KERNELBASE_EXT, 11u32, cp) }
 

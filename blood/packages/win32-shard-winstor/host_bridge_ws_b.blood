@@ -302,7 +302,7 @@ priv layer WaveWinstorageBHost(
     }
 
     fn is_window(hwnd: u64) -> bool {
-        (ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, [hwnd]) ?? 0u64) != 0u64
+        ws_is_window_live(ws_resolve_hwnd(hwnd))
     }
 
     fn get_window_thread_process_id(hwnd: u64) -> (u32, u32) {
@@ -310,12 +310,12 @@ priv layer WaveWinstorageBHost(
         if pva == 0u64 { return (0u32, 0u32) }
         defer ws_scratch_free(pva)
         ws_wr_u32(pva, 0u32)
-        let tid = ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [hwnd, pva]) ?? 0u64)
+        let tid = ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 2u64, [ws_resolve_hwnd(hwnd), pva]) ?? 0u64)
         (tid, ws_rd_u32(pva))
     }
 
     fn post_message_w(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> bool {
-        ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, [hwnd, msg.to_u64(), wparam, lparam]) ?? 0u64) != 0u32
+        ws_u32(ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, [ws_resolve_hwnd(hwnd), msg.to_u64(), wparam, lparam]) ?? 0u64) != 0u32
     }
 
     fn post_quit_message(exit_code: i32) {
@@ -343,7 +343,7 @@ priv layer WaveWinstorageBHost(
         if rva == 0u64 { return .None }
         defer ws_scratch_free(rva)
         ws_wr_u64(rva, 0u64)
-        let ok = ws_call_export("user32.dll", "SendMessageTimeoutW", [hwnd, msg.to_u64(), wparam, lparam, flags.to_u64(), timeout_ms.to_u64(), rva]) ?? 0u64
+        let ok = ws_call_export("user32.dll", "SendMessageTimeoutW", [ws_resolve_hwnd(hwnd), msg.to_u64(), wparam, lparam, flags.to_u64(), timeout_ms.to_u64(), rva]) ?? 0u64
         if ok == 0u64 { .None } else { .Some(ws_rd_u64(rva)) }
     }
 
@@ -352,7 +352,7 @@ priv layer WaveWinstorageBHost(
         ws_w25_scn_snapshot_shared_packet(handle, pid, consume, max_bytes)
     }
     fn scn_register_subscription(client_hwnd: u64, sources: i32, events: i32, msg: u32, pidl: Option<Vec<u8>>, recursive: bool) -> Option<u64> {
-        ws_w25_scn_register(client_hwnd, sources, events, msg, pidl, recursive)
+        ws_w25_scn_register(ws_resolve_hwnd(client_hwnd), sources, events, msg, pidl, recursive)
     }
     fn scn_subscription_live(sub_id: u64) -> bool { ws_w25_scn_live(sub_id) }
     fn scn_subscription_remove(sub_id: u64) -> bool { ws_w25_scn_remove(sub_id) }
@@ -362,4 +362,25 @@ priv layer WaveWinstorageBHost(
     fn scn_notify_suspend_resume(suspend: bool, pidl: [u8], recursive: bool) -> bool {
         ws_w25_scn_suspend_resume(suspend, pidl, recursive)
     }
+}
+
+priv const WS_HWND_TAG: u64 = 0x57u64 << 56u32
+
+priv fn ws_is_window_live(hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    hwnd != 0u64 && (ws_fwd_u64(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, [hwnd]) ?? 0u64) != 0u64
+}
+
+priv fn ws_resolve_hwnd(hwnd: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || ws_is_window_live(hwnd) { return hwnd }
+    if hwnd <= 0xFFFF_FFFFu64 {
+        let tagged = hwnd | WS_HWND_TAG
+        if ws_is_window_live(tagged) { return tagged }
+    }
+    hwnd
 }

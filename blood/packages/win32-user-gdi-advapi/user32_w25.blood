@@ -754,3 +754,15 @@ priv fn msg_matches_remove_qs(message: u32, remove_msg: u32) -> bool {
     }
     (qs & bit) != 0u32
 }
+
+/// Return the first queued `WM_QUIT` index when the filtered posted-message
+/// scan missed and `PM_QS_*` permits `QS_POSTMESSAGE` (matching Win32 synthetic
+/// `WM_QUIT` delivery in `win32-rt/src/user32/message.rs::scan_synthetic`).
+priv fn find_queued_quit(queue: [Msg], min_m: u32, max_m: u32, remove_msg: u32) -> Option<u64> {
+    if (min_m != 0u32 || max_m != 0u32) && min_m > max_m { return .None }
+    if !msg_matches_remove_qs(WM_QUIT, remove_msg) { return .None }
+    for i in 0u64..queue.len() {
+        if queue[i].message == WM_QUIT { return .Some(i) }
+    }
+    .None
+}

@@ -465,10 +465,11 @@ pub fn display_config_get_device_info(
             ERROR_SUCCESS
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE => {
-            let cur = state.ext.ccd_dpi_rel.lookup(id) ?? 0i32
-            let _ = guest_write_u32(pkt_va + 20u64, (-2i32).cast_unsigned())
-            let _ = guest_write_u32(pkt_va + 24u64, cur.cast_unsigned())
-            let _ = guest_write_u32(pkt_va + 28u64, 5u32)
+            // Matches `spi_advapi_ext.blood` `[0, 0]` and fixed 96 DPI until dynamic
+            // DPI scaling is wired end-to-end across user32/shcore/WM_SETTINGCHANGE.
+            let _ = guest_write_u32(pkt_va + 20u64, 0u32)
+            let _ = guest_write_u32(pkt_va + 24u64, 0u32)
+            let _ = guest_write_u32(pkt_va + 28u64, 0u32)
             ERROR_SUCCESS
         }
         _ => ERROR_INVALID_PARAMETER
@@ -544,8 +545,8 @@ pub fn display_config_set_device_info_with_state(
         }
         DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE => {
             let step = val.cast_signed()
-            if step < -2i32 || step > 5i32 { return ERROR_INVALID_PARAMETER }
-            state.ext.ccd_dpi_rel.insert(id, step)
+            if step != 0i32 { return ERROR_INVALID_PARAMETER }
+            state.ext.ccd_dpi_rel.insert(id, 0i32)
             ERROR_SUCCESS
         }
         DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE

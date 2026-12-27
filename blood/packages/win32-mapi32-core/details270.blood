@@ -390,3 +390,124 @@ priv fn bmapi_details_inner(
     }
     MAPI_E_FAILURE
 }
+
+/// Lease-unlocked `BMAPIDetails` (ordinal 227) releasing `Mapi32CoreStateLease`
+/// across `present_modal_dialog` so modal hook re-entry cannot hit `BUSY`.
+pub fn bmapi_details_unlocked(
+    session: u64,
+    ui_param: u32,
+    vb_recip: u64,
+    flags: u32,
+    reserved: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys, Mapi32CoreHost, Mapi32CoreStateLease } {
+    if reserved != 0u32 { return MAPI_E_FAILURE }
+    if (flags & (0xFFFF_FFFFu32 ^ DET_SUPPORTED_FLAGS)) != 0u32 { return MAPI_E_NOT_SUPPORTED }
+    if vb_recip == 0u64 || !det_span_readable(vb_recip, VB_RECIP_SIZE) { return MAPI_E_FAILURE }
+    let ul_res = guest_rd_u32(vb_recip)
+    let rclass = guest_rd_u32(vb_recip + 4u64)
+    let name_bstr = guest_rd_u64(vb_recip + 8u64) ?? 0u64
+    let addr_bstr = guest_rd_u64(vb_recip + 16u64) ?? 0u64
+    let eid_size = guest_rd_u32(vb_recip + 24u64)
+    let eid_bstr = guest_rd_u64(vb_recip + 32u64) ?? 0u64
+    if ul_res != 0u32 || rclass > 3u32 { return MAPI_E_INVALID_RECIPS }
+    let used: u64 = 0u64
+    let in_name_vec: Vec<u8> = match det_read_bstr_ansi(name_bstr, used) {
+        .Ok(p) => { used = p.1; p.0 ?? [] }
+        .Err(e) => return e
+    }
+    let in_addr_vec: Vec<u8> = match det_read_bstr_ansi(addr_bstr, used) {
+        .Ok(p) => { used = p.1; p.0 ?? [] }
+        .Err(e) => return e
+    }
+    let in_eid: Vec<u8> = if eid_size > 0u32 {
+        if eid_bstr == 0u64 { return MAPI_E_INVALID_RECIPS }
+        let enc_vec: Vec<u8> = match det_read_bstr_ansi(eid_bstr, used) {
+            .Ok(p) => {
+                used = p.1
+                let .Some(v) = p.0 else { return MAPI_E_INVALID_RECIPS }
+                move v
+            }
+            .Err(e) => return e
+        }
+        let enc_text = det_cstr_part(enc_vec)
+        if enc_text.is_empty() { return MAPI_E_INVALID_RECIPS }
+        let .Some(cap) = checked_mul64((enc_text.len() / 4u64) + 1u64, 3u64) else {
+            return MAPI_E_INVALID_RECIPS
+        }
+        if cap > DET_MAX_EID_BYTES { return MAPI_E_INVALID_RECIPS }
+        let alloc_cap = if cap < 4u64 { 4u64 } else { cap }
+        let .Some(chk) = checked_add64(used, alloc_cap) else { return MAPI_E_INSUFFICIENT_MEMORY }
+        if chk > DET_MAX_BSTR_BYTES { return MAPI_E_INSUFFICIENT_MEMORY }
+        let .Some(dec) = Mapi32CoreHost.fdecode_id(enc_text) else { return MAPI_E_INVALID_RECIPS }
+        if dec.is_empty() || dec.len() > alloc_cap { return MAPI_E_INVALID_RECIPS }
+        move dec
+    } else {
+        []
+    }
+    let owner = ui_param.to_u64()
+    if owner != 0u64 {
+        if Mapi32CoreHost.validate_owner_window(owner) is .Err(code) {
+            win32_rt_base.tls_set_last_error(code)
+            return MAPI_E_FAILURE
+        }
+    }
+    let tid = Mapi32CoreHost.current_thread_id()
+    let .Some(st0) = Mapi32CoreStateLease.take() else { return MAPI_E_FAILURE }
+    if st0.destroyed || st0.in_details_tids.contains(tid) {
+        Mapi32CoreStateLease.put(move st0)
+        return MAPI_E_FAILURE
+    }
+    let resolved = match det_resolve_recipient(
+        st0, session, rclass, det_cstr_part(in_name_vec), det_cstr_part(in_addr_vec), in_eid,
+    ) {
+        .Ok(r) => move r
+        .Err(e) => {
+            Mapi32CoreStateLease.put(move st0)
+            return e
+        }
+    }
+    let _ = st0.in_details_tids.insert(tid)
+    let d_name = det_ansi_display(mut st0, resolved.name)
+    let d_addr = det_ansi_display(mut st0, resolved.address)
+    Mapi32CoreStateLease.put(move st0)
+
+    let read_only = (flags & DET_MAPI_AB_NOMODIFY) != 0u32
+    let caption = if read_only { "Recipient Details (Read-Only)" } else { "Recipient Details" }
+    let access = if read_only { "Read-only" } else { "Standard" }
+    let clabel = match resolved.recip_class {
+        0u32 => "Originator"
+        1u32 => "To"
+        2u32 => "Cc"
+        3u32 => "Bcc"
+        _ => "Unknown"
+    }
+    let d_eid = det_format_eid(resolved.entry_id)
+    let body = "Name: ${d_name}\nAddress: ${d_addr}\nClass: ${clabel}\nEntry ID: ${d_eid}\nAccess: ${access}"
+
+    win32_rt_base.tls_set_last_error(0u32)
+    let choice = Mapi32CoreHost.present_modal_dialog(owner, caption, body, DET_MB_OKCANCEL_INFO)
+    let le = win32_rt_base.tls_get_last_error()
+    let session_ok = true
+    if Mapi32CoreStateLease.take() is .Some(st1) {
+        if choice == DET_IDOK && session != 0u64 && !st1.session_exists(session) {
+            session_ok = false
+        }
+        let _ = st1.in_details_tids.remove(tid)
+        Mapi32CoreStateLease.put(move st1)
+    } else if choice == DET_IDOK && session != 0u64 {
+        session_ok = false
+    }
+    win32_rt_base.tls_set_last_error(le)
+    if choice == DET_IDOK {
+        return if session_ok { SUCCESS_SUCCESS } else { MAPI_E_INVALID_SESSION }
+    }
+    if choice == DET_IDCANCEL { return MAPI_USER_ABORT }
+    if choice == -1i32 {
+        win32_rt_base.tls_set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+        return MAPI_E_NOT_SUPPORTED
+    }
+    if choice == 0i32 && (le == ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION || le == ERROR_NOT_SUPPORTED) {
+        return MAPI_E_NOT_SUPPORTED
+    }
+    MAPI_E_FAILURE
+}

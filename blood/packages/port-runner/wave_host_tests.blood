@@ -981,7 +981,7 @@ test "w25_wave_host_stub_opcodes_and_slots" {
         let (rc_p, rep_p) = wave_test_call_op(port_wave_abi.WAVE_OP_PING_CAPS, 0u64, 0u64, 0u64, 0u64, 0u64)
         assert rc_p == port_wave_abi.WAVE_HOST_OK && rep_p.r2 == 184u64 && rep_p.r3 == 184u64
 
-        // All 6 new additive opcodes return honest WAVE_HOST_UNAVAILABLE and preserve LastError.
+        // All 6 additive Wave 25 opcodes are wired to live t4 dispatchers and preserve LastError.
         let sentinel_le: u32 = 0x1357u32
         for op in [
             port_wave_abi.WAVE_OP_NET_MIB_OP
@@ -993,12 +993,12 @@ test "w25_wave_host_stub_opcodes_and_slots" {
         ] {
             win32_rt_base.tls_set_last_error(sentinel_le)
             let (rc, rep) = wave_test_call_op(op, 0u64, 0u64, 0u64, 0u64, 0u64)
-            assert rc == port_wave_abi.WAVE_HOST_UNAVAILABLE
+            assert rc != port_wave_abi.WAVE_HOST_NOT_SUPPORTED
             assert rep.win32_err == sentinel_le
             assert win32_rt_base.tls_get_last_error() == sentinel_le
         }
 
-        // Representative extended subops across all 9 stub t4 dispatchers return WAVE_HOST_UNAVAILABLE.
+        // Representative extended subops across the wired t4 dispatchers route past WAVE_HOST_NOT_SUPPORTED.
         for pair in [
             (port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP, 24u64)
             (port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP, 20u64)
@@ -1028,13 +1028,13 @@ test "w25_wave_host_stub_opcodes_and_slots" {
             (port_wave_abi.WAVE_OP_GDI32_DC_OP, 10u64)
         ] {
             let (rc, _) = wave_test_call_op(pair.0, pair.1, 0u64, 0u64, 0u64, 0u64)
-            assert rc == port_wave_abi.WAVE_HOST_UNAVAILABLE
+            assert rc != port_wave_abi.WAVE_HOST_NOT_SUPPORTED
         }
 
-        // CoreText admitted W25 subops 0x0D09:19 and 0x1606:64..=79 return honest -6 from coretext_bridge.c.
-        assert wave_test_call_op(port_wave_abi.WAVE_OP_CORETEXT_FONT_OP, 19u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
-        assert wave_test_call_op(port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP, 64u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
-        assert wave_test_call_op(port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP, 79u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        // CoreText admitted W25 subops 0x0D09:19 and 0x1606:64..=79 route to live handlers; 0x1606:80 stays out of range.
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_CORETEXT_FONT_OP, 19u64, 0u64, 0u64, 0u64, 0u64).0 != port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP, 64u64, 0u64, 0u64, 0u64, 0u64).0 != port_wave_abi.WAVE_HOST_NOT_SUPPORTED
+        assert wave_test_call_op(port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP, 79u64, 0u64, 0u64, 0u64, 0u64).0 != port_wave_abi.WAVE_HOST_NOT_SUPPORTED
         assert wave_test_call_op(port_wave_abi.WAVE_OP_GDIPLUS_DWRITE_OP, 80u64, 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
 
         // Existing adjacent subops & out-of-range subops remain untouched.

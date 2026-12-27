@@ -1264,6 +1264,25 @@ priv fn t4_heap_is_valid(h: RunnerHandle, heap_h: u64) -> bool needs { port_gues
 
 priv const T4_KTM_CLOSE_VA: u64 = 0xFFFF_4000_B402_0060u64
 priv const T4_KTM_CANCEL_IO_VA: u64 = 0xFFFF_4000_B402_0070u64
+priv const T4_KTM_IS_SIGNALED_VA: u64 = 0xFFFF_4000_B402_0080u64
+
+priv fn t4_ktm_query_signaled(ktm_h: u64) -> Option<bool> needs { RunnerHostServices, RunnerBaseLayers } {
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    if host_ctx == 0u64 || !W2Dispatch.call_w2_shard_contains(WSHARD_SYSADMIN, T4_KTM_IS_SIGNALED_VA) {
+        return .None
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    match W2Dispatch.call_w2_shard(
+        WSHARD_SYSADMIN, host_ctx, T4_KTM_IS_SIGNALED_VA,
+        ktm_h, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) {
+        .Continue(2u64) => .Some(true)
+        .Continue(1u64) => .Some(false)
+        _ => .None
+    }
+}
 priv const T4_WIN32U_SHK_NT_OBJ: u64 = 0x5732_100Cu64
 priv const T4_WIN32U_SHK_NT_HANDLES: u64 = 0x5732_200Cu64
 

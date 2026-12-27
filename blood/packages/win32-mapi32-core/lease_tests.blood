@@ -38,7 +38,8 @@ test "mapi32_core_lease_fallback_unavailable_and_handled" {
         let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
         let target_va = DISPATCH_BASE + 71u64 * DISPATCH_STRIDE
         provide { TestMapiLease(slot.share()) } {
-            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE + DISPATCH_STRIDE, z) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .StateUnavailable
             assert try_dispatch_unlocked(target_va, z) is .StateUnavailable
         }
         let .Ok(st) = (try Mapi32CoreState.new()) else {
@@ -52,6 +53,7 @@ test "mapi32_core_lease_fallback_unavailable_and_handled" {
         assert st.alloc_chain_ptrs(0x1000u64).is_none()
         provide { TestMapiLease(slot.share()) } {
             Mapi32CoreStateLease.put(move st)
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Handled(_)
             assert try_dispatch_unlocked(target_va, z) is .Handled(_)
             assert try_dispatch_unlocked(DISPATCH_BASE + 35u64 * DISPATCH_STRIDE, z) is .Handled(_)
             assert try_dispatch_unlocked(DISPATCH_BASE + 69u64 * DISPATCH_STRIDE, z) is .Handled(_)

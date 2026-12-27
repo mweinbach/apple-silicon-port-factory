@@ -133,6 +133,9 @@ pub service KernelbaseExtHost default KernelbaseExtHost.Unavailable {
     fn check_memory(addr: u64, len: u64, write: bool) -> Option<bool>
     fn local_alloc(size: u64) -> u64
     fn local_free(ptr: u64)
+    fn virtual_alloc(size: u64, protect: u32) -> Option<u64>
+    fn virtual_protect(addr: u64, size: u64, protect: u32) -> Option<bool>
+    fn virtual_free(addr: u64, size: u64)
     fn sha256(data: [u8]) -> Option<Vec<u8>>
 
     // Guest callback validation & invocation
@@ -270,6 +273,9 @@ pub layer KernelbaseExtHost.Unavailable: KernelbaseExtHost {
     }
     fn local_alloc(_size: u64) -> u64 { 0u64 }
     fn local_free(_ptr: u64) {}
+    fn virtual_alloc(_size: u64, _protect: u32) -> Option<u64> { .None }
+    fn virtual_protect(_addr: u64, _size: u64, _protect: u32) -> Option<bool> { .None }
+    fn virtual_free(_addr: u64, _size: u64) {}
     fn sha256(_data: [u8]) -> Option<Vec<u8>> { .None }
     fn valid_callback(_addr: u64) -> Option<bool> { .None }
     fn valid_module_callback(_hmodule: u64, _addr: u64) -> Option<bool> { .None }
@@ -457,6 +463,7 @@ priv struct WineLocaleRecord {
 priv struct NamedLocaleNode {
     va: u64
     map_size: u64
+    via_host: bool
     generation: u64
     table_va: u64
     table_len: u64
@@ -559,7 +566,7 @@ pub fn KernelbaseExtState.destroy(mut st: KernelbaseExtState) needs { port_guest
     st.destroyed = true
     for i in 0u64..st.named_nodes.len() {
         let n = st.named_nodes[i]
-        if n.va != 0u64 && n.map_size != 0u64 {
+        if n.va != 0u64 && n.map_size != 0u64 && !n.via_host {
             let _ = port_guest_mem.GuestMemSys.vm_free(n.va, n.map_size)
         }
     }

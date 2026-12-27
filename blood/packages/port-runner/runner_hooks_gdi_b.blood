@@ -693,6 +693,43 @@ priv fn w25b_send_move_poschanged(
     win32_rt_base.tls_set_last_error(sl)
 }
 
+priv fn w25b_send_swp_poschanged(
+    h: RunnerHandle,
+    hwnd: u64,
+    old_lo: u64,
+    old_hi: u64,
+    swp_flags: u32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let ol = (old_lo & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let ot = (old_lo >> 32u32).to_u32().cast_signed()
+    let or_ = (old_hi & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let ob = (old_hi >> 32u32).to_u32().cast_signed()
+    let nr_opt = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_window_rect(slot[0], hwnd) } else { Option.None }
+    }
+    let .Some(nr) = nr_opt else { return }
+    let moved = nr.left != ol || nr.top != ot
+    let sized = (nr.right - nr.left) != (or_ - ol) || (nr.bottom - nr.top) != (ob - ot)
+    if !moved && !sized { return }
+    let .Some(pg) = acquire_burst_page(h) else { return }
+    defer release_burst_page(h, pg)
+    let sl = win32_rt_base.tls_get_last_error()
+    let w = if nr.right > nr.left { nr.right - nr.left } else { 0i32 }
+    let ht = if nr.bottom > nr.top { nr.bottom - nr.top } else { 0i32 }
+    let pf: u32 = (swp_flags & ~0x0003u32) | (if moved { 0u32 } else { 0x0002u32 }) | (if sized { 0u32 } else { 0x0001u32 })
+    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 0u64, hwnd)
+    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 16u64, nr.left.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 20u64, nr.top.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 24u64, w.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 28u64, ht.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 32u64, pf)
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 36u64, 0u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnd, 0x0047u64, 0u64, pg.0], mut rep)
+    win32_rt_base.tls_set_last_error(sl)
+}
+
 priv fn w25b_get_window_placement_post(
     h: RunnerHandle,
     hwnd: u64,

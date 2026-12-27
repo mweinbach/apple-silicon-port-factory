@@ -688,16 +688,24 @@ priv fn wb_v3_a_remove_mem_resource(
             .Claimed { lease, value } => {
                 let res: (bool, u64) = if !value.is_empty() {
                     let is_mem = if value[0u64].font_resources.get_view(handle) is .Some(fr) {
-                        fr.path.is_empty() && (fr.flags & win32_gdi32_b.FR_PRIVATE) != 0u32
+                        !fr.unregistered && fr.path.is_empty() && (fr.flags & win32_gdi32_b.FR_PRIVATE) != 0u32
                     } else { false }
                     if is_mem {
-                        let ht = if value[0u64].font_resources.remove(handle) is .Some(fr) { fr.host_token } else { 0u64 }
                         let next: Vec<u64> = Vec.with_capacity(value[0u64].font_res_order.len())
                         for i in 0u64..value[0u64].font_res_order.len() {
                             if value[0u64].font_res_order[i] != handle { next.push(value[0u64].font_res_order[i]) }
                         }
                         value[0u64].font_res_order = move next
                         value[0u64].font_table_cookie = std.u64.wrapping_add(value[0u64].font_table_cookie, 1u64)
+                        let ht = if value[0u64].font_resource_is_bound(handle) {
+                            if value[0u64].font_resources.remove(handle) is .Some(fr) {
+                                fr.unregistered = true
+                                value[0u64].font_resources.insert(handle, move fr)
+                            }
+                            0u64
+                        } else if value[0u64].font_resources.remove(handle) is .Some(fr) {
+                            fr.host_token
+                        } else { 0u64 }
                         (true, ht)
                     } else { (false, 0u64) }
                 } else { (false, 0u64) }

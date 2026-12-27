@@ -289,6 +289,15 @@ priv fn wb_w3f_maybe_seed_time_zones(
     }
 }
 
+priv fn wb_w3f_vm_gen(addr: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if addr == 0u64 { return .None }
+    let (rc, rep) = wb_w25_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 3u64, addr, 0u64, 0u64, 0u64, 0u64)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 && rep.r1 != 0u64 { .Some(rep.r1) } else { .None }
+}
+
 priv fn wb_w3f_generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTableView> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -325,14 +334,7 @@ priv fn wb_w3f_generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTab
     if tbl_start > tbl_end || tbl_end > view_len { return .None }
     let table_va = base_va + tbl_start
     let byte_len = tbl_end - tbl_start
-    let gen = match wb_sh_get(WB_SHK_ALLOC_GEN, table_va) {
-        .Some((g, _)) => g
-        .None => {
-            let empty: [u8; 0] = []
-            let _ = wb_sh_set(WB_SHK_ALLOC_GEN, table_va, 1u64, 0u64, empty)
-            1u64
-        }
-    }
+    let .Some(gen) = wb_w3f_vm_gen(table_va) else { return .None }
     .Some(win32_kernelbase_ext.LocaleTableView { base_va: table_va, byte_len, generation: gen })
 }
 

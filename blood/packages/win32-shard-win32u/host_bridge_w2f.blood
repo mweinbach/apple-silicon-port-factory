@@ -109,19 +109,34 @@ priv fn sib_d_mouse_input_enabled(
 priv fn sib_gdi_b_on_font_deleted(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     hfont: u64,
-) needs { port_guest_mem.GuestMemSys } {
-    if hfont == 0u64 || hfont > 0xFFFF_FFFFu64 { return }
-    sh.with { tbl =>
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hfont == 0u64 { return }
+    let release_htok = sh.with { tbl =>
         match tbl.claim<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
+                let ht: u64 = 0u64
                 if !value.is_empty() {
-                    let _ = value[0u64].font_realizations.remove(hfont.to_u32())
+                    if hfont <= 0xFFFF_FFFFu64 {
+                        let _ = value[0u64].font_realizations.remove(hfont.to_u32())
+                    }
+                    if value[0u64].font_bindings.remove(hfont) is .Some((tok, _)) {
+                        if !value[0u64].font_resource_is_bound(tok) {
+                            let is_unreg = if value[0u64].font_resources.get_view(tok) is .Some(fr) {
+                                fr.unregistered
+                            } else { false }
+                            if is_unreg {
+                                if value[0u64].font_resources.remove(tok) is .Some(fr) { ht = fr.host_token }
+                            }
+                        }
+                    }
                 }
                 tbl.release<Vec<win32_gdi32_b.Gdi32BState>>(SLOT_GDI32_B, move lease, move value)
+                ht
             }
-            .Invalid | .Reentrant | .Contended => {}
+            .Invalid | .Reentrant | .Contended => 0u64
         }
     }
+    if release_htok != 0u64 { wb_v3_font_release_resource(release_htok) }
 }
 
 priv fn wb_w2f_alloc_host_font() -> u64 needs {

@@ -182,7 +182,23 @@ pub fn gdi_get_rasterizer_caps(status: u64, size: u32) -> i32 needs { port_guest
     1i32
 }
 
-priv fn create_font_ex_impl(mut _s: Gdi32BState, input: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn bind_created_font_from_lf92(mut s: Gdi32BState, handle: u64, lf92: [u8]) {
+    if handle == 0u64 || lf92.len() < 92u64 { return }
+    let weight = sl_i32_le(lf92, 16u64) ?? 0i32
+    let italic = lf92[20u64] != 0u8
+    let end_u: u64 = 0u64
+    while end_u < 32u64 {
+        if (sl_u16_le(lf92, 28u64 + end_u * 2u64) ?? 0u16) == 0u16 { break }
+        end_u += 1u64
+    }
+    if end_u == 0u64 { return }
+    let .Ok(face) = try win32_rt_base.utf16le_to_utf8_lossy(lf92[28u64..28u64 + end_u * 2u64]) else { return }
+    if s.bind_font_resource(face, weight, italic) is .Some((tok, fidx, _)) {
+        s.font_bindings.insert(handle, (tok, fidx))
+    }
+}
+
+priv fn create_font_ex_impl(mut s: Gdi32BState, input: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
     let vector: u64 = if wide { 348u64 } else { 188u64 }
     if !span_ok(input, vector + 72u64) {
         let _ = font_bad_param()
@@ -231,7 +247,9 @@ priv fn create_font_ex_impl(mut _s: Gdi32BState, input: u64, wide: bool) -> u64 
         move lf
     }
     let handle = Gdi32BHost.create_font_indirect_w(lf92.view_of())
-    if handle == 0u64 || axes == 0u32 {
+    if handle == 0u64 { return 0u64 }
+    if axes == 0u32 {
+        bind_created_font_from_lf92(mut s, handle, lf92.view_of())
         return handle
     }
     let .Some(selected) = Gdi32BHost.font_data_by_handle(handle) else {
@@ -251,6 +269,7 @@ priv fn create_font_ex_impl(mut _s: Gdi32BState, input: u64, wide: bool) -> u64 
         let ok_axes = font_validate_design_axes(face, design.view_of())
         Gdi32BHost.font_close_face(face)
         if ok_axes && Gdi32BHost.font_set_design(handle, design.view_of()) {
+            bind_created_font_from_lf92(mut s, handle, lf92.view_of())
             return handle
         }
     }
