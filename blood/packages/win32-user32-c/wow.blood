@@ -53,6 +53,7 @@ pub fn u32_user_register_wow_handlers(mut s: User32CState, new_ptr: u64, old_ptr
     }
     s.wow_hooks = input
     s.wow_active = any_active
+    User32CHost.on_wow_active_changed(any_active)
 }
 
 priv fn wow_target(s: User32CState, idx: u64) -> Option<u64> needs { User32CHost } {
@@ -96,6 +97,46 @@ pub fn wow_control_hook(s: User32CState, proc: u64, hwnd: u64, msg: u32, wp: u64
     .Some(r.cast_signed())
 }
 
+pub fn wow_resolve_create_hook(s: User32CState) -> Option<u64> needs { User32CHost } {
+    if !s.wow_active { return .None }
+    wow_target(s, 7u64)
+}
+
+pub fn wow_resolve_control_hook(s: User32CState, proc: u64, class_name: str) -> Option<u64> needs { User32CHost } {
+    if !s.wow_active { return .None }
+    let idx: Option<u64> = if proc == WNDPROC_HANDLE_BUTTON || proc == 0xFFFF_4000_2801_0000u64 {
+        .Some(0u64)
+    } else if proc == 0xFFFF_4000_2801_0040u64 {
+        .Some(1u64)
+    } else if proc == WNDPROC_HANDLE_EDIT || proc == 0xFFFF_4000_2801_0010u64 {
+        .Some(2u64)
+    } else if proc == 0xFFFF_4000_2801_0050u64 {
+        .Some(3u64)
+    } else if proc == 0xFFFF_4000_2801_0060u64 {
+        .Some(4u64)
+    } else if proc == 0xFFFF_4000_2801_0070u64 {
+        .Some(5u64)
+    } else if proc == WNDPROC_HANDLE_STATIC || proc == 0xFFFF_4000_2801_0020u64 {
+        .Some(6u64)
+    } else if proc == WNDPROC_HANDLE_DEFAULT_CTRL {
+        if class_name == "ComboBox" {
+            .Some(1u64)
+        } else if class_name == "ListBox" {
+            .Some(3u64)
+        } else if class_name == "MDIClient" {
+            .Some(4u64)
+        } else if class_name == "ScrollBar" {
+            .Some(5u64)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(i) = idx else { return .None }
+    wow_target(s, i)
+}
+
 pub fn wow_create_hook(s: User32CState, cs_va: u64, cls_va: u64, module: u64, unicode: bool) -> Option<u64> needs { User32CHost } {
     if !s.wow_active { return .None }
     let .Some(p) = wow_target(s, 7u64) else { return .None }
@@ -123,10 +164,12 @@ priv fn wow_default_create(mut s: User32CState, raw: u64, class_ptr: u64, unicod
         }
         name_ptr = alloc_name
     }
+    User32CHost.set_wow_creating(true)
     let hwnd = User32CHost.create_window_ex_w(
         cs.exstyle, class_ptr, name_ptr, cs.style.cast_unsigned(),
         cs.x, cs.y, cs.cx, cs.cy, cs.parent, cs.menu, cs.instance, cs.create_params,
     )
+    User32CHost.set_wow_creating(false)
     if alloc_name != 0u64 {
         guest_vm_free(mut s, alloc_name)
     }

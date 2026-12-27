@@ -393,7 +393,12 @@ pub fn api_get_gesture_info(
     let pkt = LegacyPacket { hwnd: 0u64, tid: 0u32, is_touch: false, touches: [], gesture: GestureInfoRec {}, extra: [] }
     match read_packet(state, handle) {
         .Ok(p) => pkt = move p
-        .Err(code) => return fail_bool(code)
+        .Err(code) => {
+            if code == ERR_INVALID_HANDLE {
+                return w26_get_host_gesture_info(handle, output_va)
+            }
+            return fail_bool(code)
+        }
     }
     if pkt.is_touch { return fail_bool(ERR_INVALID_HANDLE) }
     wr_gesture_info_rec(output_va, pkt.gesture)
@@ -409,7 +414,12 @@ pub fn api_get_gesture_extra_args(
     let pkt = LegacyPacket { hwnd: 0u64, tid: 0u32, is_touch: false, touches: [], gesture: GestureInfoRec {}, extra: [] }
     match read_packet(state, handle) {
         .Ok(p) => pkt = move p
-        .Err(code) => return fail_bool(code)
+        .Err(code) => {
+            if code == ERR_INVALID_HANDLE {
+                return w26_get_host_gesture_extra_args(handle, count, args_va)
+            }
+            return fail_bool(code)
+        }
     }
     if pkt.is_touch { return fail_bool(ERR_INVALID_HANDLE) }
     if pkt.extra.is_empty() && pkt.gesture.extra == 0u32 {
@@ -429,7 +439,12 @@ pub fn api_close_gesture_info_handle(
 ) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
     match close_packet(mut state, handle, WM_GESTURE) {
         .Ok(_) => WIN32_TRUE
-        .Err(code) => fail_bool(code)
+        .Err(code) => {
+            if code == ERR_INVALID_HANDLE {
+                return w26_close_host_gesture(handle)
+            }
+            fail_bool(code)
+        }
     }
 }
 
@@ -1198,11 +1213,10 @@ priv fn inject_frame_with_feedback(
             retrieve_qpc: 0u64
         })
         if User32DHost.post_pointer_frame(th, ttid, updated_msgs.view_of(), fh) {
-            if ttid == current_tid() {
-                touch_accept_frame(mut state, fh)
-            } else {
-                state.pointer.current_frame.insert(ttid, fh)
+            for ci in 0u64..batches[bi].contacts.len() {
+                User32DHost.record_pointer_frame_times(batches[bi].contacts[ci].info().id, start_qpc, gen_qpc, 0u64, ttid, false)
             }
+            state.pointer.current_frame.insert(ttid, fh)
             let pkind = if !batches[bi].contacts.is_empty() { batches[bi].contacts[0u64].info().kind } else { PT_TOUCH }
             User32DHost.set_pointer_input_source(ttid, pkind, true)
             if dev.feedback_mode != 3u32 {

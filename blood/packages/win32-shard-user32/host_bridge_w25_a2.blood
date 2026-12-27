@@ -753,7 +753,14 @@ priv fn wbw25a2_acquire_window_dc(
     clip: u64,
     flags: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let hdc = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, hwnd) ?? 0u64
+    let hdc = if hwnd != 0u64 && (flags & WBW25A2_DCX_WINDOW) != 0u32 {
+        wbw26_acquire_outer_dc(hwnd)
+    } else {
+        0u64
+    }
+    if hdc == 0u64 {
+        hdc = wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, hwnd) ?? 0u64
+    }
     if hdc == 0u64 { return 0u64 }
     if hwnd != 0u64 {
         let saved = win32_rt_base.tls_get_last_error()
@@ -1123,12 +1130,7 @@ priv fn wbw25a2_dispatch_int_bridge(
                 wbw25a2_note_queue_wake(sh, req.rdx, wb_lo32(req.r8), req.r9 != 0u64)
                 .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
             } else {
-                let sl = win32_rt_base.tls_get_last_error()
-                if req.r8 != 0u64 && wb_probe(req.r8, 28u64, true, false) {
-                    let _ = wb_call3(sh, "user32.dll", "GetUpdateRect", req.rdx, req.r8 + 12u64, 0u64)
-                }
-                let _ = wb_call2(sh, "user32.dll", "ValidateRect", req.rdx, 0u64)
-                win32_rt_base.tls_set_last_error(sl)
+                wbw26_begin_paint_u(sh, req.rdx, req.r8)
                 .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
             }
         }
@@ -1147,6 +1149,13 @@ priv fn wbw25a2_dispatch_int_bridge(
             }
             .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw25a2_dlg_proc_slot(sh, req.rcx, req.rdx, req.r8, req.r9, a.arg(4u64))))
         }
+        32u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot32_enable_mip_thread(sh)))
+        33u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot33_mn_drag_hit(sh, req.rcx, req.rdx, req.r8)))
+        34u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot34_mn_drag_leave(sh)))
+        35u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot35_publish_tp(sh, req.rcx, req.rdx, req.r8)))
+        36u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot36_wow_create(sh, req.rcx, req.rdx, req.r8)))
+        37u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot37_wow_control(sh, req.rcx, req.rdx, req.r8, req.r9, a.arg(4u64))))
+        38u64 => .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw26_slot38_queue_status_ro(sh, req.rcx)))
         _ => .Fallback
     }
 }
@@ -1183,17 +1192,13 @@ priv fn wbw25a2_dispatch_converted_proc(
     to_ansi: bool,
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if proc_va == 0u64 { return 0u64 }
+    if from_ansi != to_ansi && msg == 0x000Eu32 {
+        return wbw26_convert_gettextlength(sh, proc_va, hwnd, from_ansi, to_ansi)
+    }
     if from_ansi != to_ansi && msg == 0x000Cu32 && lp != 0u64 {
         let cap: u64 = 65536u64
         if from_ansi {
-            let units: Vec<u16> = []
-            let i: u64 = 0u64
-            while i < cap - 1u64 && wb_probe(lp + i, 1u64, false, false) {
-                let b = port_guest_mem.GuestMemSys.rd_u8(lp + i)
-                if b == 0u8 { break }
-                units.push(b.to_u16())
-                i += 1u64
-            }
+            let units = wbw26_read_ansi_utf16_units(lp, cap)
             let bytes_n = (units.len() + 1u64) * 2u64
             if wb_scratch_alloc(bytes_n) is .Some(sc) {
                 defer wb_scratch_free(sc)
@@ -1205,14 +1210,12 @@ priv fn wbw25a2_dispatch_converted_proc(
                 return wb_call_guest(sh, proc_va, a) ?? 0u64
             }
         } else {
-            let bytes: Vec<u8> = []
-            let i: u64 = 0u64
-            while i < cap - 1u64 && wb_probe(lp + i * 2u64, 2u64, false, false) {
-                let u = port_guest_mem.GuestMemSys.rd_u16(lp + i * 2u64)
-                if u == 0u16 { break }
-                bytes.push(if u <= 0xFFu16 { u.to_u8() } else { 0x3Fu8 })
-                i += 1u64
+            let units: u64 = 0u64
+            while units + 1u64 < cap && wb_probe(lp + units * 2u64, 2u64, false, false) {
+                if port_guest_mem.GuestMemSys.rd_u16(lp + units * 2u64) == 0u16 { break }
+                units += 1u64
             }
+            let bytes = wbw26_utf16_buf_to_utf8(lp, units)
             if wb_scratch_alloc(bytes.len() + 1u64) is .Some(sc) {
                 defer wb_scratch_free(sc)
                 for k in 0u64..bytes.len() {
@@ -1231,14 +1234,13 @@ priv fn wbw25a2_dispatch_converted_proc(
                 defer wb_scratch_free(sc)
                 let a: [u64; 4] = [hwnd, msg.to_u64(), max_n, sc.0]
                 let n = std.num.min(wb_call_guest(sh, proc_va, a) ?? 0u64, max_n - 1u64)
-                if wb_probe(lp, n + 1u64, true, false) {
-                    for k in 0u64..n {
-                        let u = port_guest_mem.GuestMemSys.rd_u16(sc.0 + k * 2u64)
-                        port_guest_mem.GuestMemSys.wr_u8(lp + k, if u <= 0xFFu16 { u.to_u8() } else { 0x3Fu8 })
-                    }
-                    port_guest_mem.GuestMemSys.wr_u8(lp + n, 0u8)
+                let bytes = wbw26_utf16_buf_to_utf8(sc.0, n)
+                let out_n = std.num.min(bytes.len(), max_n - 1u64)
+                if wb_probe(lp, out_n + 1u64, true, false) {
+                    for k in 0u64..out_n { port_guest_mem.GuestMemSys.wr_u8(lp + k, bytes[k]) }
+                    port_guest_mem.GuestMemSys.wr_u8(lp + out_n, 0u8)
                 }
-                return n
+                return out_n
             }
         } else {
             if wb_scratch_alloc(max_n) is .Some(sc) {
@@ -1377,5 +1379,6 @@ priv fn wbw25a2_dlg_proc_slot(
         return 1u64
     }
     if sub >= 5u64 && sub <= 7u64 { return wbp11_slot31(sh, sub, a0, a1, a2, a3) }
+    if sub >= 10u64 && sub <= 14u64 { return wbw26_slot31_extra(sh, sub, a0, a1, a2, a3) }
     0u64
 }

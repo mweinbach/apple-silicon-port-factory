@@ -1,0 +1,718 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 26 Slice 4 runner hook helpers for `port_runner` (kept separate from
+/// `runner_hooks_gdi.blood` and `runner_hooks_gdi_b.blood` to stay well under
+/// 1,500 LOC per file).
+namespace port_runner
+
+// Reserved Wave 26 Slice 4 shared-handle kinds (owned by this slice).
+priv const W26_SHK_WOW_ACTIVE: u64 = 0x2605_0001u64
+priv const W26_SHK_MIP_ENABLED: u64 = 0x2605_0003u64
+priv const W26_SHK_PTR_TIMES_ACTIVE: u64 = 0x2605_0004u64
+priv const W26_SHK_WIN_PROC_ANSI: u64 = 0x2605_0005u64
+priv const W26_SHK_LOCAL_DRAG_ACTIVE: u64 = 0x2605_0006u64
+priv const W26_SHK_PRINT_REDIRECTED: u64 = 0x2605_0007u64
+
+// Existing `wwin32u` window band & UIAccess zorder shared-handle kinds.
+priv const W26_SHK_WIN_BAND: u64 = 0x5732_2016u64
+priv const W26_SHK_UIACCESS_Z: u64 = 0x5732_201Cu64
+
+// Paired Wave 26 Slice 3 shared-handle kinds (`win32u`, read-only here).
+priv const W26_SHK_FALLBACK_FG: u64 = 0x2604_0004u64
+priv const W26_SHK_CONSOLE_CARET: u64 = 0x2604_0005u64
+priv const W26_SHK_DRAG_ACTIVE: u64 = 0x2604_0006u64
+priv const W26_SHK_ACT_FILTER_CNT: u64 = 0x2604_0007u64
+priv const W26_SHK_DX_BM_DC: u64 = 0x2604_0009u64
+
+// Paired Wave 26 Slice 3 `wwin32u` internal bridge VAs (guarded by `contains`).
+priv const W26_VA_WIN32U_CONSOLE_CARET: u64 = 0xFFFF_4000_5002_0040u64
+priv const W26_VA_WIN32U_ON_MSG_PUMP: u64 = 0xFFFF_4000_5002_0060u64
+priv const W26_VA_WIN32U_FALLBACK_FG: u64 = 0xFFFF_4000_5202_0010u64
+priv const W26_VA_WIN32U_FILTER_SKIP: u64 = 0xFFFF_4000_5202_0020u64
+
+priv const W26_ID_BEGIN_PAINT: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 57u32
+priv const W26_ID_END_PAINT: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 58u32
+priv const W26_ID_GET_GUI_THREAD_INFO: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 84u32
+
+priv const W26_RDW_SHOW_INITIAL: u64 = 0x0485u64 // RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME
+priv const W26_MAX_RAW_HID_IN: u64 = 65536u64
+
+priv fn w26_monitor_work_origin(
+    h: RunnerHandle,
+    hwnd: u64,
+) -> (i32, i32) needs { RunnerHostServices, RunnerBaseLayers } {
+    let wx: i32 = 0i32
+    let wy: i32 = 0i32
+    let saved = win32_rt_base.tls_get_last_error()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if wave_call_export(h, "user32.dll", "MonitorFromWindow", [hwnd, 2u64], mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        if w25_shared_get(W25_SHK_MON_WORK, rep.r0) is .Some((mlo, _)) {
+            wx = (mlo & 0xFFFF_FFFFu64).to_u32().cast_signed()
+            wy = ((mlo >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    (wx, wy)
+}
+
+priv fn w26_pre_dispatch_extra(
+    id: u32,
+    rcx: u64,
+    rdx: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if rcx != 0u64 {
+        if id == win32_user_gdi_advapi.EXPORT_DELETE_DC {
+            if w25_shared_get(W26_SHK_DX_BM_DC, rcx) is .Some((_, 1u64)) {
+                return .Some(0u64)
+            }
+        } else if id == W2D_ID_SELECT_OBJECT && rdx != 0u64 {
+            if w25_shared_get(W26_SHK_DX_BM_DC, rcx) is .Some((hbm, 1u64)) && rdx != hbm {
+                return .Some(0u64)
+            }
+        }
+    }
+    .None
+}
+
+priv fn w26_fill_rect_needs_shard(
+    h: RunnerHandle,
+    hdc: u64,
+    hbr: u64,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    if !win32_user_gdi_advapi.is_hdc_handle(hdc) || w25_has_nonzero_viewport_org(h, hdc) {
+        return true
+    }
+    if hbr > 31u64 {
+        let local = with_uga_slot(h) { mut slot =>
+            !slot.is_empty() && win32_user_gdi_advapi.t4_is_local_gdi_brush(slot[0], hbr)
+        }
+        if !local { return true }
+    }
+    false
+}
+
+priv fn w26_def_wm_paint(
+    h: RunnerHandle,
+    hwnd: u64,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 { return 0u64 }
+    let .Some(pg) = acquire_burst_page(h) else { return 0u64 }
+    defer release_burst_page(h, pg)
+    let saved = win32_rt_base.tls_get_last_error()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wave_call_export(h, "user32.dll", "BeginPaint", [hwnd, pg.0], mut rep)
+    let _ = wave_call_export(h, "user32.dll", "EndPaint", [hwnd, pg.0], mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+    0u64
+}
+
+priv fn w26_begin_paint_post(
+    h: RunnerHandle,
+    hwnd: u64,
+    ps_va: u64,
+    hdc: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let saved = win32_rt_base.tls_get_last_error()
+    w2d_ensure_uga_surface(h, hdc)
+    if !w2d_is_gdi_a_locked() {
+        let _ = w2d_call_gdi_a(W2D_VA_SYNC_DC_CREATED, hdc, 0u64, 0u64, 0u64, 0u64)
+        w25b_track_window_dc(W2D_ID_GET_DC, hwnd, 0u64, hdc)
+    }
+    let _ = w25_call_u32(29u64, 4u64, hwnd, ps_va, 0u64, 0u64)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_end_paint_post(
+    h: RunnerHandle,
+    hwnd: u64,
+    ps_va: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 || ps_va == 0u64 { return }
+    let hdc = port_guest_mem.GuestMemSys.rd_u64(ps_va)
+    if hdc == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wave_call_export(h, "user32.dll", "ReleaseDC", [hwnd, hdc], mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_on_msg_pump_entered() needs { RunnerHostServices, RunnerBaseLayers } {
+    let saved = win32_rt_base.tls_get_last_error()
+    let _ = w2d_call_gdi_a(W26_VA_WIN32U_ON_MSG_PUMP, 0u64, 0u64, 0u64, 0u64, 0u64)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_has_active_filter() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    if w25_shared_get(W26_SHK_ACT_FILTER_CNT, 0u64) is .Some((cnt, _)) {
+        cnt > 0u64
+    } else {
+        false
+    }
+}
+
+priv fn w26_is_filtered_window(hwnd: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 || !w26_has_active_filter() { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    let skip = (w2d_call_gdi_a(W26_VA_WIN32U_FILTER_SKIP, hwnd, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
+    win32_rt_base.tls_set_last_error(saved)
+    skip
+}
+
+priv fn w26_resolve_next_fg(
+    h: RunnerHandle,
+    exclude: u64,
+    cur_nfg: u64,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let chosen = cur_nfg
+    let saved = win32_rt_base.tls_get_last_error()
+    let has_filter = w26_has_active_filter()
+    let fb: u64 = match w2d_call_gdi_a(W26_VA_WIN32U_FALLBACK_FG, 0u64, 0u64, 0u64, 0u64, 0u64) {
+        .Some(v) => v
+        .None => match w25_shared_get(W26_SHK_FALLBACK_FG, 0u64) { .Some((v, _)) => v, .None => 0u64 }
+    }
+    if fb != 0u64 && fb != exclude {
+        let fb_ok = with_uga_slot(h) { mut slot =>
+            !slot.is_empty() && win32_user_gdi_advapi.t4_is_valid_activate_target(slot[0], fb, exclude)
+        }
+        if fb_ok && !w26_is_filtered_window(fb) {
+            chosen = fb
+        }
+    }
+    if chosen == cur_nfg && has_filter && cur_nfg != 0u64 && w26_is_filtered_window(cur_nfg) {
+        let cands = with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { win32_user_gdi_advapi.t4_activate_candidates(slot[0], exclude) } else { [] }
+        }
+        let picked = 0u64
+        for i in 0u64..cands.len() {
+            if !w26_is_filtered_window(cands[i]) {
+                picked = cands[i]
+                break
+            }
+        }
+        chosen = picked
+    }
+    if chosen != cur_nfg {
+        let _ = with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { win32_user_gdi_advapi.t4_set_fg_focus(mut slot[0], chosen) }
+            0u64
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    chosen
+}
+
+priv fn w26_destroy_window_post(
+    h: RunnerHandle,
+    hwnd: u64,
+    was_fg: bool,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let _ = w2d_shared_take(W26_SHK_WIN_BAND, hwnd)
+    let _ = w2d_shared_take(W26_SHK_WIN_PROC_ANSI, hwnd)
+    let _ = w2d_shared_take(W26_SHK_PRINT_REDIRECTED, hwnd)
+    let _ = w2d_call_gdi_a(W26_VA_WIN32U_FALLBACK_FG, hwnd, 0u64, 0u64, 0u64, 0u64)
+    if was_fg {
+        let cur_fg = with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0]) } else { 0u64 }
+        }
+        let _ = w26_resolve_next_fg(h, hwnd, cur_fg)
+    }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_get_gui_thread_info_post(
+    h: RunnerHandle,
+    tid_arg: u64,
+    gui_va: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if gui_va == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let cur_caret = port_guest_mem.GuestMemSys.rd_u64(gui_va + 48u64)
+    if cur_caret == 0u64 {
+        let filled = false
+        if acquire_burst_page(h) is .Some(pg) {
+            for off in 0u64..4u64 { port_guest_mem.GuestMemSys.wr_u64(pg.0 + off * 8u64, 0u64) }
+            let fg_hwnd = port_guest_mem.GuestMemSys.rd_u64(gui_va + 8u64)
+            let no_fg: u64 = if fg_hwnd == 0u64 { 1u64 } else { 0u64 }
+            if (w2d_call_gdi_a(W26_VA_WIN32U_CONSOLE_CARET, no_fg, pg.0, 0u64, 0u64, 0u64) ?? 0u64) != 0u64 {
+                let ch = port_guest_mem.GuestMemSys.rd_u64(pg.0 + 0u64)
+                if ch != 0u64 {
+                    port_guest_mem.GuestMemSys.wr_u64(gui_va + 48u64, ch)
+                    port_guest_mem.GuestMemSys.wr_u32(gui_va + 56u64, port_guest_mem.GuestMemSys.rd_u32(pg.0 + 8u64))
+                    port_guest_mem.GuestMemSys.wr_u32(gui_va + 60u64, port_guest_mem.GuestMemSys.rd_u32(pg.0 + 12u64))
+                    port_guest_mem.GuestMemSys.wr_u32(gui_va + 64u64, port_guest_mem.GuestMemSys.rd_u32(pg.0 + 16u64))
+                    port_guest_mem.GuestMemSys.wr_u32(gui_va + 68u64, port_guest_mem.GuestMemSys.rd_u32(pg.0 + 20u64))
+                    if port_guest_mem.GuestMemSys.rd_u32(pg.0 + 24u64) != 0u32 {
+                        let fl = port_guest_mem.GuestMemSys.rd_u32(gui_va + 4u64)
+                        port_guest_mem.GuestMemSys.wr_u32(gui_va + 4u64, fl | 1u32)
+                    }
+                    filled = true
+                }
+            }
+            release_burst_page(h, pg)
+        }
+        if !filled {
+            if w25_shared_get(W26_SHK_CONSOLE_CARET, 0u64) is .Some((ch, _)) && ch != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(gui_va + 48u64, ch)
+                if w25b_shared_get_extra(W26_SHK_CONSOLE_CARET, 0u64) is .Some(raw) && raw.len() >= 16u64 {
+                    for k in 0u64..4u64 {
+                        let v = std.bytes.load_u32_le(raw.view_of(), k * 4u64)
+                        port_guest_mem.GuestMemSys.wr_u32(gui_va + 56u64 + k * 4u64, v)
+                    }
+                }
+            }
+        }
+    }
+    let eff_tid = if (tid_arg & 0xFFFF_FFFFu64) != 0u64 {
+        tid_arg & 0xFFFF_FFFFu64
+    } else {
+        win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64
+    }
+    if eff_tid != 0u64 {
+        let drag_hwnd: u64 = match w25_shared_get(W26_SHK_DRAG_ACTIVE, eff_tid) {
+            .Some((dh, _)) if dh != 0u64 => dh
+            _ => match w25_shared_get(W26_SHK_LOCAL_DRAG_ACTIVE, eff_tid) { .Some((dh, _)) => dh, .None => 0u64 }
+        }
+        if drag_hwnd != 0u64 {
+            let fl = port_guest_mem.GuestMemSys.rd_u32(gui_va + 4u64)
+            port_guest_mem.GuestMemSys.wr_u32(gui_va + 4u64, fl | 2u32)
+            port_guest_mem.GuestMemSys.wr_u64(gui_va + 40u64, drag_hwnd)
+        }
+    }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_msg_qs_bits(msg_u: u32) -> u32 {
+    if msg_u == 0x0200u32 { 0x0002u32 }
+    else if msg_u >= 0x0201u32 && msg_u <= 0x020Eu32 { 0x0004u32 }
+    else if msg_u >= 0x0100u32 && msg_u <= 0x0107u32 { 0x0001u32 }
+    else if msg_u == 0x000Fu32 { 0x0020u32 }
+    else if msg_u == 0x0113u32 { 0x0010u32 }
+    else if msg_u == 0x0312u32 { 0x0080u32 }
+    else if msg_u == 0x00FEu32 || msg_u == 0x00FFu32 { 0x0400u32 }
+    else if msg_u == 0x0240u32 { 0x0800u32 }
+    else if msg_u >= 0x0241u32 && msg_u <= 0x0257u32 { 0x1000u32 }
+    else { 0x0108u32 }
+}
+
+priv fn w26_signal_input_event(
+    h: RunnerHandle,
+    target: u64,
+    msg_u64: u64,
+    is_thread: bool,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let tid: u32 = if is_thread {
+        let t = (target & 0xFFFF_FFFFu64).to_u32()
+        if t != 0u32 { t } else { (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32() }
+    } else if target == 0u64 || target == 0xFFFFu64 {
+        (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
+    } else {
+        with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { win32_user_gdi_advapi.t4_window_owner_tid(slot[0], target) } else { 0u32 }
+        }
+    }
+    if tid == 0u32 { return }
+    let bits = w26_msg_qs_bits((msg_u64 & 0xFFFF_FFFFu64).to_u32())
+    let ev: u64 = w25_with_t4s<u64>({ mut st =>
+        let mask = st.wake_masks.lookup(tid) ?? 0u32
+        if (mask & bits) != 0u32 { st.input_events.lookup(tid) ?? 0u64 } else { 0u64 }
+    }) ?? 0u64
+    if ev == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wave_call_export(h, "kernel32.dll", "SetEvent", [ev], mut rep)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_on_xthread_send_enter(
+    sender_tid_u64: u64,
+    hwnd: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let tid = (sender_tid_u64 & 0xFFFF_FFFFu64).to_u32()
+    if tid == 0u32 { return .None }
+    w25_with_t4s<Option<u64>>({ mut st =>
+        let prev = st.send_receivers.lookup(tid)
+        st.send_receivers.insert(tid, hwnd)
+        prev
+    }) ?? .None
+}
+
+priv fn w26_on_xthread_send_exit(
+    sender_tid_u64: u64,
+    prev: Option<u64>,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let tid = (sender_tid_u64 & 0xFFFF_FFFFu64).to_u32()
+    if tid == 0u32 { return }
+    let _ = w25_with_t4s<u64>({ mut st =>
+        if prev is .Some(p) {
+            st.send_receivers.insert(tid, p)
+        } else {
+            let _ = st.send_receivers.remove(tid)
+        }
+        1u64
+    })
+}
+
+priv fn w26_drain_retired_clipboard(
+    h: RunnerHandle,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let retired = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_drain_retired_clipboard_handles(mut slot[0]) } else { [] }
+    }
+    if retired.is_empty() { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    for i in 0u64..retired.len() {
+        let _ = wave_call_export(h, "kernel32.dll", "GlobalFree", [retired[i]], mut rep)
+    }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_drain_send_input_moves(
+    h: RunnerHandle,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let moves = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_drain_send_input_moves(mut slot[0]) } else { [] }
+    }
+    if moves.is_empty() { return }
+    let .Some(pg) = acquire_burst_page(h) else { return }
+    defer release_burst_page(h, pg)
+    let saved = win32_rt_base.tls_get_last_error()
+    for i in 0u64..moves.len() {
+        let mv = moves[i]
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 0u64, mv.px.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 4u64, mv.py.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 8u64, mv.time)
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 12u64, if mv.has_abs { 1u32 } else { 0u32 })
+        port_guest_mem.GuestMemSys.wr_u64(pg.0 + 16u64, mv.extra)
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 24u64, mv.abs_x.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(pg.0 + 28u64, mv.abs_y.cast_unsigned())
+        let _ = w25_call_u32(31u64, 10u64, pg.0, 0u64, 0u64, 0u64)
+    }
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_mip_is_enabled() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    w25_shared_get(W26_SHK_MIP_ENABLED, 0u64).is_some()
+        || w25_shared_get(W26_SHK_PTR_TIMES_ACTIVE, 0u64).is_some()
+}
+
+priv fn w26_peek_promote_mouse(
+    msg_va: u64,
+    rm: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if msg_va == 0u64 || (rm & 1u64) == 0u64 { return }
+    let msg = port_guest_mem.GuestMemSys.rd_u32(msg_va + 8u64)
+    if msg >= 0x0241u32 && msg <= 0x0257u32 && w25_shared_get(W26_SHK_PTR_TIMES_ACTIVE, 0u64).is_some() {
+        let pid = port_guest_mem.GuestMemSys.rd_u64(msg_va + 16u64) & 0xFFFFu64
+        if pid != 0u64 {
+            let saved = win32_rt_base.tls_get_last_error()
+            let tid = win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64
+            let _ = w25_call_u32(31u64, 12u64, pid, tid, 0u64, 0u64)
+            win32_rt_base.tls_set_last_error(saved)
+        }
+        return
+    }
+    if msg < 0x0200u32 || msg > 0x020Eu32 || w25_shared_get(W26_SHK_MIP_ENABLED, 0u64).is_none() { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let _ = w25_call_u32(31u64, 11u64, msg_va, 0u64, 0u64, 0u64)
+    win32_rt_base.tls_set_last_error(saved)
+}
+
+priv fn w26_apply_window_band(
+    h: RunnerHandle,
+    hwnd: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 { return }
+    let info_opt = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_window_band_info(slot[0], hwnd) } else { Option.None }
+    }
+    let .Some((is_msg, parent, style, ex_style)) = info_opt else { return }
+    if is_msg { return }
+    if parent != 0u64 && parent != win32_user_gdi_advapi.HWND_DESKTOP_PSEUDO && parent != win32_user_gdi_advapi.HWND_MESSAGE {
+        if w25_shared_get(W26_SHK_WIN_BAND, parent) is .Some((pb, _)) && pb != 0u64 && pb != 1u64 {
+            w2d_shared_set(W26_SHK_WIN_BAND, hwnd, pb, 0u64)
+        }
+        return
+    }
+    if (style & 0x4000_0000u32) == 0u32 && (ex_style & 0x0000_0008u32) != 0u32 {
+        if w25_shared_get(W26_SHK_UIACCESS_Z, 0u64) is .Some((v, _)) && v != 0u64 {
+            w2d_shared_set(W26_SHK_WIN_BAND, hwnd, 2u64, 0u64)
+        }
+    }
+}
+
+priv fn w26_read_effective_wndproc(
+    h: RunnerHandle,
+    hwnd: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return .None
+    }
+    let vp = if !uga.is_empty() { win32_user_gdi_advapi.t4_effective_wndproc(uga[0], hwnd) } else { 0u64 }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    .Some(vp)
+}
+
+priv fn w26_handle_gwlp_wndproc(
+    h: RunnerHandle,
+    id: u32,
+    hwnd: u64,
+    new_val: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    w26_handle_gwlp_wndproc_ex(h, id == W25B_ID_SET_WLP_W, id == W25B_ID_GET_WLP_A, hwnd, new_val)
+}
+
+priv fn w26_handle_gwlp_wndproc_ex(
+    h: RunnerHandle,
+    is_set: bool,
+    want_ansi: bool,
+    hwnd: u64,
+    new_val: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let old_proc = w26_read_effective_wndproc(h, hwnd) ?? 0u64
+    if old_proc == 0u64 { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    let cur_uni = (w25_call_u32(31u64, 3u64, hwnd, 0u64, 0u64, 0u64) ?? 1u64) != 0u64
+    let cur_ansi = !cur_uni
+    let ret_val = if want_ansi == cur_ansi {
+        old_proc
+    } else {
+        let a_tok = w25_call_u32(31u64, 13u64, hwnd, old_proc, if cur_ansi { 1u64 } else { 0u64 }, 0u64) ?? 0u64
+        if a_tok != 0u64 { a_tok } else { old_proc }
+    }
+    if is_set {
+        let real_va = new_val
+        let target_ansi = if want_ansi { true } else { new_val == 0xFFFF_4000_2A00_00E0u64 }
+        if new_val >= W25B_PROC_ALIAS_FIRST && new_val <= W25B_PROC_ALIAS_LAST {
+            if acquire_burst_page(h) is .Some(pg) {
+                let ok = w25_call_u32_5(h, 31u64, 14u64, hwnd, new_val, 0u64, pg.0) ?? 0u64
+                if ok != 0u64 {
+                    real_va = port_guest_mem.GuestMemSys.rd_u64(pg.0 + 0u64)
+                    target_ansi = port_guest_mem.GuestMemSys.rd_u64(pg.0 + 8u64) != 0u64
+                }
+                release_burst_page(h, pg)
+            }
+        }
+        let uga_opt = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
+        if uga_opt is .Some(uga) {
+            if !uga.is_empty() { win32_user_gdi_advapi.t4_set_wndproc_ov(mut uga[0], hwnd, real_va) }
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        w2d_shared_set(W26_SHK_WIN_PROC_ANSI, hwnd, if target_ansi { 1u64 } else { 2u64 }, 0u64)
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    .Some(ret_val)
+}
+
+priv fn w26_bit_blt_pre(
+    h: RunnerHandle,
+    dst: u64,
+    src: u64,
+    rop: u32,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    w2d_ensure_uga_surface(h, dst)
+    if src != 0u64 { w2d_ensure_uga_surface(h, src) }
+    w2d_needs_shard_blt(h, dst, src, true, rop)
+        || w25_has_nonzero_viewport_org(h, dst)
+        || (src != 0u64 && w25_has_nonzero_viewport_org(h, src))
+}
+
+priv fn w26_wave_op_get_wlp_w(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if req.a0 != 0u64 && (req.a1 & 0xFFFF_FFFFu64) == 0xFFFF_FFFCu64 {
+        return match w26_read_effective_wndproc(h, req.a0) {
+            .Some(vp) => {
+                rep.r0 = vp
+                port_wave_abi.WAVE_HOST_OK
+            }
+            .None => port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+        }
+    }
+    wave_call_export_op(h, "user32.dll", "GetWindowLongPtrW", req, mut rep)
+}
+
+priv fn w26_wave_op_set_wlp(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if req.flags == 1u16 && req.a0 != 0u64 && (req.a1 & 0xFFFF_FFFFu64) == 0xFFFF_FFFCu64 {
+        if w26_handle_gwlp_wndproc_ex(h, true, true, req.a0, req.a2) is .Some(rv) {
+            rep.r0 = rv
+            return port_wave_abi.WAVE_HOST_OK
+        }
+    }
+    wave_call_export_op(h, "user32.dll", "SetWindowLongPtrW", req, mut rep)
+}
+
+priv fn w26_wave_op_dc_window(
+    h: RunnerHandle,
+    hdc: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    let hwnd = if !uga.is_empty() { win32_user_gdi_advapi.t4_display_dc_window(uga[0], hdc) } else { 0u64 }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    rep.r0 = hwnd
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn w26_wave_op_create_outer_dc(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let hwnd = req.a0
+    let ow = (req.a1 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let oh = ((req.a1 >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let cl = (req.a2 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let ct = ((req.a2 >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let cr = (req.a3 & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let cb = ((req.a3 >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    let hdc = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_create_window_outer_dc(mut slot[0], hwnd, ow, oh, cl, ct, cr, cb) } else { 0u64 }
+    }
+    if hdc != 0u64 && !w2d_is_gdi_a_locked() {
+        let saved = win32_rt_base.tls_get_last_error()
+        w25b_track_window_dc(W2D_ID_GET_DC, hwnd, 0u64, hdc)
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    rep.r0 = hdc
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn w26_try_wow_control_hook(
+    h: RunnerHandle,
+    proc: u64,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if proc == 0u64 || w25_shared_get(W26_SHK_WOW_ACTIVE, 0u64).is_none() { return .None }
+    let pg = acquire_burst_page(h)?
+    defer release_burst_page(h, pg)
+    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 0u64, wp)
+    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 8u64, lp)
+    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 16u64, 0u64)
+    let rv = w25_call_u32_5(h, 37u64, proc, hwnd, msg.to_u64(), pg.0, pg.0 + 16u64) ?? 0u64
+    if port_guest_mem.GuestMemSys.rd_u64(pg.0 + 16u64) != 0u64 { .Some(rv) } else { .None }
+}
+
+priv fn w26_wave_op_push_raw_hid(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let n = req.in_len.to_u64()
+    if n > W26_MAX_RAW_HID_IN { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let data: Vec<u8> = if n > 0u64 {
+        let .Some(b) = wave_read_host_bytes(req.in_ptr, n) else {
+            return port_wave_abi.WAVE_HOST_INVALID_ARG
+        }
+        move b
+    } else {
+        []
+    }
+    let hraw = with_uga_slot(h) { mut slot =>
+        if slot.is_empty() {
+            0u64
+        } else if req.flags == 1u16 {
+            win32_user_gdi_advapi.t4_deliver_synthetic_hid_raw(
+                mut slot[0],
+                req.a0,
+                (req.a1 & 0xFFFFu64).to_u16(),
+                (req.a2 & 0xFFFFu64).to_u16(),
+                data.view_of(),
+            )
+        } else {
+            win32_user_gdi_advapi.t4_push_raw_hid_event(
+                mut slot[0],
+                req.a0,
+                req.a1,
+                req.a2,
+                (req.a3 & 0xFFFF_FFFFu64).to_u32(),
+                (req.a4 & 0xFFFF_FFFFu64).to_u32(),
+                data.view_of(),
+            )
+        }
+    }
+    if hraw != 0u64 {
+        notify_uga_msg_wake(h)
+        if req.flags == 0u16 && req.a0 != 0u64 {
+            let _ = w25_call_u32(29u64, 3u64, req.a0, 0x00FFu64, 0u64, 0u64)
+            w26_signal_input_event(h, req.a0, 0x00FFu64, false)
+        }
+    }
+    rep.r0 = hraw
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn w26_shared_norm_rect(
+    hwnd: u64,
+) -> Option<T4sRect> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some((lo, hi)) = w25_shared_get(W25_SHK_WIN_NORM_RECT, hwnd) else { return .None }
+    .Some(T4sRect {
+        l: (lo & 0xFFFF_FFFFu64).to_u32().cast_signed(),
+        t: ((lo >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed(),
+        r: (hi & 0xFFFF_FFFFu64).to_u32().cast_signed(),
+        b: ((hi >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed(),
+    })
+}
+
+priv fn w26_restore_rect_for(
+    hwnd: u64,
+    cmd: u32,
+    was_min: bool,
+) -> Option<T4sRect> needs { RunnerHostServices, RunnerBaseLayers } {
+    if was_min && cmd == 9u32 {
+        let arr = w25_with_t4s<Option<T4sRect>>({ mut st =>
+            if st.win_extra.get_view(hwnd) is .Some(w) && w.has_arranged && !w.restore_max {
+                .Some(w.arranged)
+            } else { .None }
+        }) ?? .None
+        if arr is .Some(ar) { return .Some(ar) }
+    }
+    if w26_shared_norm_rect(hwnd) is .Some(nr) { return .Some(nr) }
+    w25_with_t4s<Option<T4sRect>>({ mut st =>
+        if st.win_extra.get_view(hwnd) is .Some(w) && w.has_normal && !(cmd == 9u32 && was_min && w.restore_max) {
+            .Some(w.normal)
+        } else { .None }
+    }) ?? .None
+}
+
+priv fn w26_restore_arranged_window(
+    h: RunnerHandle,
+    hwnd: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let (was_arr, opt_n): (bool, Option<T4sRect>) = w25_with_t4s<(bool, Option<T4sRect>)>({ mut st =>
+        if st.win_extra.remove(hwnd) is .Some(w) {
+            let ha = w.has_arranged
+            let on: Option<T4sRect> = if w.has_normal { .Some(w.normal) } else { .None }
+            if ha { w.has_arranged = false }
+            st.win_extra.insert(hwnd, move w)
+            (ha, on)
+        } else {
+            let no_r: Option<T4sRect> = .None
+            (false, no_r)
+        }
+    }) ?? (false, .None)
+    if !was_arr { return }
+    let norm_opt: Option<T4sRect> = if w26_shared_norm_rect(hwnd) is .Some(nr) { .Some(nr) } else { opt_n }
+    if norm_opt is .Some(nr) && nr.r > nr.l && nr.b > nr.t {
+        let saved = win32_rt_base.tls_get_last_error()
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let _ = wave_call_export(
+            h, "user32.dll", "SetWindowPos",
+            [hwnd, 0u64, nr.l.cast_unsigned().to_u64(), nr.t.cast_unsigned().to_u64(), (nr.r - nr.l).cast_unsigned().to_u64(), (nr.b - nr.t).cast_unsigned().to_u64(), 0x0014u64],
+            mut rep,
+        )
+        win32_rt_base.tls_set_last_error(saved)
+    }
+}

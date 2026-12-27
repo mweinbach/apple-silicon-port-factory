@@ -171,7 +171,9 @@ pub fn drawing_forget(mut state: User32EState, hwnd: u64) needs { User32EHost } 
     } else {
         let _ = state.lock_dcs.remove(hwnd)
     }
-    let _ = state.print_depth.remove(hwnd)
+    if state.print_depth.remove(hwnd).is_some() {
+        User32EHost.set_print_redirected(hwnd, false)
+    }
     dce_forget(mut state, hwnd)
 }
 
@@ -567,10 +569,18 @@ pub fn fn_is_window_redirected_for_print(
     ret_bool(d != 0u32)
 }
 
-priv fn dec_print_depth(mut state: User32EState, hwnd: u64) {
+/// Unlocked Win32 `IsWindowRedirectedForPrint(hwnd)` queried via the shared
+/// host mirror so re-entrant `WM_PAINT` callbacks inside `PrintWindow` do not
+/// contend on `SLOT_USER32_E`.
+pub fn fn_is_window_redirected_for_print_u(hwnd: u64) -> i32 needs { User32EHost } {
+    ret_bool(User32EHost.window_exists(hwnd) && User32EHost.is_print_redirected(hwnd))
+}
+
+priv fn dec_print_depth(mut state: User32EState, hwnd: u64) needs { User32EHost } {
     let cur = state.print_depth.lookup(hwnd) ?? 0u32
     if cur <= 1u32 {
         let _ = state.print_depth.remove(hwnd)
+        User32EHost.set_print_redirected(hwnd, false)
     } else {
         state.print_depth.insert(hwnd, cur - 1u32)
     }
@@ -615,6 +625,9 @@ pub fn fn_print_window(
         return WIN_FALSE
     }
     state.print_depth.insert(hwnd, cur_depth + 1u32)
+    if cur_depth == 0u32 {
+        User32EHost.set_print_redirected(hwnd, true)
+    }
     if !User32EHost.layered_has_surface(hwnd) {
         if drawing_dc(mut state, w, true) == 0u64
             || to_i32(User32EHost.call_sys(.RedrawWindow, hwnd, 0u64, 0u64, RDW_PRINT_FLAGS.to_u64())) == WIN_FALSE

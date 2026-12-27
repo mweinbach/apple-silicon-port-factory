@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 26 Slice 4 helpers for `win32_user32_d`:
+/// - Unlocked `begin_paint_prepare_u` (releases `User32DStateLease` before `WM_NCPAINT`/`WM_ERASEBKGND`).
+/// - Host gesture packet fallback (`0x1903:0xE4`) for `GetGestureInfo`/`GetGestureExtraArgs`/`CloseGestureInfoHandle`.
+/// - Touchpad frame publication (`0xFFFF_4000_2702_0230`) decoding `wb3e_encode_tp_samples` into `PointerFrame`.
+namespace win32_user32_d
+
+priv const W26_TP_SAMPLE_BYTES: u64 = 53u64
+priv const W26_TOUCH_MASK_PRESSURE: u32 = 0x0004u32
+
+priv fn w26_rd_u32_le(b: [u8], off: u64) -> u32 {
+    if off + 4u64 > b.len() { return 0u32 }
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+/// Prepare `BeginPaint` for `(hwnd, hdc)` without holding `User32DStateLease`
+/// across `WM_NCPAINT` / `WM_ERASEBKGND`. Returns `(has_dirty, rc_paint, f_erase)`.
+pub fn begin_paint_prepare_u(
+    hwnd: u64,
+    hdc: u64,
+) -> (bool, WinRect, bool) needs {
+    port_guest_mem.GuestMemSys,
+    User32DHost,
+    User32DStateLease,
+} {
+    let .Some(w) = require_window(hwnd) else { return (false, WinRect {}, false) }
+    let .Some(s) = User32DStateLease.take() else { return (false, WinRect {}, false) }
+    let ps = take_paint(mut s, hwnd)
+    let need_frame = ps.frame
+    let has_dirty = !ps.dirty.rects.is_empty()
+    let need_erase = (ps.erase || ps.delayed_erase) && has_dirty
+    let dirty_reg = ps.dirty.clone()
+    ps.frame = false
+    ps.erase = false
+    ps.delayed_erase = false
+    ps.internal = false
+    ps.dirty = RegionRects.empty()
+    put_paint(mut s, hwnd, move ps)
+    sync_paint_queue(s, w)
+    User32DStateLease.put(move s)
+    let rc = WinRect {}
+    if has_dirty {
+        let mirrored = mirror_region_for_window(w, dirty_reg, false) ?? dirty_reg
+        rc = mirrored.extents
+        if !mirrored.rects.is_empty() {
+            if User32DHost.gdi_dp_to_lp_rect(hwnd, rc) is .Some(lp) {
+                rc = lp
+            }
+        }
+    }
+    if need_frame {
+        let _ = User32DHost.send_message(hwnd, WM_NCPAINT, 1u64, 0u64)
+        if !User32DHost.window_exists(hwnd) { return (has_dirty, rc, false) }
+    }
+    let f_erase = false
+    if need_erase {
+        let res = User32DHost.send_message(hwnd, WM_ERASEBKGND, hdc, 0u64) ?? 0u64
+        f_erase = res == 0u64
+    }
+    (has_dirty, rc, f_erase)
+}
+
+priv fn w26_get_host_gesture_info(
+    handle: u64,
+    output_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(gp) = User32DHost.get_host_gesture(handle) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if gp.tid != 0u32 && gp.tid != current_tid() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let zero_buf: [u8; 56] = [0u8; 56]
+    if !wr_bytes(output_va, zero_buf) { return fail_bool(ERR_NOACCESS) }
+    let copy_n = if gp.info.len() < GESTURE_INFO_SIZE { gp.info.len() } else { GESTURE_INFO_SIZE }
+    if copy_n > 0u64 && !wr_bytes(output_va, gp.info.view_of()[0u64..copy_n]) {
+        return fail_bool(ERR_NOACCESS)
+    }
+    if (rd_u32(output_va) ?? 0u32) == 0u32 {
+        let _ = wr_u32(output_va, GESTURE_INFO_SIZE.to_u32())
+    }
+    WIN32_TRUE
+}
+
+priv fn w26_get_host_gesture_extra_args(
+    handle: u64,
+    count: u32,
+    args_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(gp) = User32DHost.get_host_gesture(handle) else {
+        return fail_bool(ERR_INVALID_HANDLE)
+    }
+    if gp.tid != 0u32 && gp.tid != current_tid() {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    if gp.extra.is_empty() {
+        return if count == 0u32 { WIN32_TRUE } else { fail_bool(ERR_NO_DATA) }
+    }
+    if args_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    if count.to_u64() < gp.extra.len() { return fail_bool(ERR_INSUFFICIENT_BUFFER) }
+    if !guest_valid(args_va, gp.extra.len(), true) || !wr_bytes(args_va, gp.extra.view_of()) {
+        return fail_bool(ERR_INVALID_ADDRESS)
+    }
+    WIN32_TRUE
+}
+
+priv fn w26_close_host_gesture(
+    handle: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if User32DHost.get_host_gesture(handle) is .Some(gp) {
+        if gp.tid != 0u32 && gp.tid != current_tid() {
+            return fail_bool(ERR_ACCESS_DENIED)
+        }
+        if User32DHost.close_host_gesture(handle) {
+            return WIN32_TRUE
+        }
+    }
+    fail_bool(ERR_INVALID_HANDLE)
+}
+
+/// Publish a precision touchpad frame decoded from `wb3e_encode_tp_samples`
+/// (`[count:u32_le, sample_0 (53B), ...]`) into `PointerState.frames` and
+/// dispatch `WM_POINTER*` messages to `th`.
+pub fn publish_touchpad_frame_from_raw(
+    mut state: User32DState,
+    th: u64,
+    did: u64,
+    fid: u32,
+    now_ms: u32,
+    key_states: u32,
+    start_qpc: u64,
+    raw: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if th == 0u64 || raw.len() < 4u64 { return false }
+    let .Some(w) = User32DHost.window_info(th) else { return false }
+    if w.destroying { return false }
+    let cnt = w26_rd_u32_le(raw, 0u64).to_u64()
+    if cnt == 0u64 || cnt > 64u64 || 4u64 + cnt * W26_TP_SAMPLE_BYTES > raw.len() { return false }
+    let frame_num = if fid != 0u32 { fid } else { pointer_next_frame(mut state.pointer) }
+    let gen_qpc = qpc_now()
+    let contacts: Vec<PointerContact> = Vec.with_capacity(cnt)
+    let downs: Vec<u32> = Vec.with_capacity(cnt)
+    let extra_flags: Vec<u32> = Vec.with_capacity(cnt)
+    let msgs: Vec<WinMsg> = []
+    for i in 0u64..cnt {
+        let o = 4u64 + i * W26_TP_SAMPLE_BYTES
+        let pid = w26_rd_u32_le(raw, o + 0u64)
+        let down_id = w26_rd_u32_le(raw, o + 4u64)
+        let flags = w26_rd_u32_le(raw, o + 8u64)
+        let change = w26_rd_u32_le(raw, o + 12u64)
+        let px = w26_rd_u32_le(raw, o + 16u64).cast_signed()
+        let py = w26_rd_u32_le(raw, o + 20u64).cast_signed()
+        let rpx = w26_rd_u32_le(raw, o + 24u64).cast_signed()
+        let rpy = w26_rd_u32_le(raw, o + 28u64).cast_signed()
+        let mx = w26_rd_u32_le(raw, o + 32u64).cast_signed()
+        let my = w26_rd_u32_le(raw, o + 36u64).cast_signed()
+        let rmx = w26_rd_u32_le(raw, o + 40u64).cast_signed()
+        let rmy = w26_rd_u32_le(raw, o + 44u64).cast_signed()
+        let has_p = raw[o + 48u64] != 0u8
+        let pressure = w26_rd_u32_le(raw, o + 49u64)
+        let p = PointerInfo {
+            kind: PT_TOUCHPAD
+            id: pid
+            frame: frame_num
+            flags
+            source: did
+            target: th
+            pixel: WinPoint { x: px, y: py }
+            metric: WinPoint { x: mx, y: my }
+            raw_pixel: WinPoint { x: rpx, y: rpy }
+            raw_metric: WinPoint { x: rmx, y: rmy }
+            time: now_ms
+            history: 1u32
+            input: 0i32
+            keys: key_states
+            performance: start_qpc
+            change
+            padding: 0u32
+        }
+        let ti = PointerTouchInfo {
+            pointer: p.clone()
+            flags: 0u32
+            mask: if has_p { W26_TOUCH_MASK_PRESSURE } else { 0u32 }
+            area: WinRect { left: px, top: py, right: px, bottom: py }
+            raw: WinRect { left: rpx, top: rpy, right: rpx, bottom: rpy }
+            orientation: 0u32
+            pressure: if has_p { pressure } else { 0u32 }
+        }
+        contacts.push(.Touch(move ti))
+        downs.push(down_id)
+        extra_flags.push(0u32)
+        if (flags & POINTER_FLAG_NEW) != 0u32 { msgs.push(pointer_win_msg(p, WM_POINTERENTER)) }
+        if (flags & POINTER_FLAG_DOWN) != 0u32 {
+            msgs.push(pointer_win_msg(p, WM_POINTERDOWN))
+        } else if (flags & POINTER_FLAG_UP) != 0u32 {
+            msgs.push(pointer_win_msg(p, WM_POINTERUP))
+        } else if (flags & POINTER_FLAG_UPDATE) != 0u32 {
+            msgs.push(pointer_win_msg(p, WM_POINTERUPDATE))
+        }
+        if (flags & (POINTER_FLAG_INRANGE | POINTER_FLAG_CANCELED)) != POINTER_FLAG_INRANGE {
+            msgs.push(pointer_win_msg(p, WM_POINTERLEAVE))
+        }
+    }
+    if msgs.is_empty() { return false }
+    let ttid = w.tid
+    let pids: Vec<u32> = Vec.with_capacity(contacts.len())
+    for ci in 0u64..contacts.len() { pids.push(contacts[ci].info().id) }
+    let fh = pointer_store_frame(mut state.pointer, PointerFrame {
+        target: th
+        contacts: move contacts
+        extra_flags: move extra_flags
+        down_frame_ids: move downs
+        input_start_qpc: start_qpc
+        gen_msgs_qpc: gen_qpc
+        retrieve_qpc: 0u64
+    })
+    if User32DHost.post_pointer_frame(th, ttid, msgs.view_of(), fh) {
+        for pi in 0u64..pids.len() {
+            User32DHost.record_pointer_frame_times(pids[pi], start_qpc, gen_qpc, 0u64, ttid, false)
+        }
+        state.pointer.current_frame.insert(ttid, fh)
+        User32DHost.set_pointer_input_source(ttid, PT_TOUCHPAD, true)
+        true
+    } else {
+        let _ = state.pointer.frames.remove(fh)
+        false
+    }
+}
+
+/// Stamp `retrieve_qpc = qpc_now()` on the calling thread's current pointer frame
+/// and all sibling contacts in `0x1903:0xE7` when `PeekMessage{A,W}` removes a
+/// `WM_POINTER*` message (`zero_ndu207`), releasing `User32DStateLease` first.
+pub fn stamp_pointer_retrieve_qpc_u(
+    pid: u32,
+    tid_in: u32,
+) needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+    if pid == 0u32 { return }
+    let tid = if tid_in != 0u32 { tid_in } else { current_tid() }
+    let ret_qpc = qpc_now()
+    let pids: Vec<u32> = []
+    if User32DStateLease.take() is .Some(st) {
+        if st.pointer.current_frame.lookup(tid) is .Some(fh) {
+            if st.pointer.frames.remove(fh) is .Some(f) {
+                let has_pid = false
+                for ci in 0u64..f.contacts.len() {
+                    let cpid = f.contacts[ci].info().id
+                    pids.push(cpid)
+                    if cpid == pid { has_pid = true }
+                }
+                if !has_pid { pids.clear() }
+                let updated = PointerFrame {
+                    target: f.target
+                    contacts: move f.contacts
+                    extra_flags: move f.extra_flags
+                    down_frame_ids: move f.down_frame_ids
+                    input_start_qpc: f.input_start_qpc
+                    gen_msgs_qpc: f.gen_msgs_qpc
+                    retrieve_qpc: if has_pid { ret_qpc } else { f.retrieve_qpc }
+                }
+                st.pointer.frames.insert(fh, move updated)
+            }
+        }
+        User32DStateLease.put(move st)
+    }
+    if pids.is_empty() { pids.push(pid) }
+    for pi in 0u64..pids.len() {
+        User32DHost.record_pointer_frame_times(pids[pi], 0u64, 0u64, ret_qpc, tid, true)
+    }
+}

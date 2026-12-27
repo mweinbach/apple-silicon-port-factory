@@ -266,8 +266,11 @@ priv fn wb_v2_caption_bounds(outer: WbRect, client: WbRect, style: u32) -> Optio
     if (style & 0x00C0_0000u32) != 0x00C0_0000u32 { return .None } // WS_CAPTION
     let cy = wb_lo32_i(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, 4u64) ?? 23u64)
     let top = if client.top > outer.top + cy { client.top - cy } else { outer.top }
-    if client.right <= client.left || cy <= 0i32 { return .None }
-    .Some(WbRect { left: client.left, top, right: client.right, bottom: top + cy })
+    let is_top = (style & 0x4000_0000u32) == 0u32
+    let left = if is_top { outer.left } else { client.left }
+    let right = if is_top { outer.right } else { client.right }
+    if right <= left || cy <= 0i32 { return .None }
+    .Some(WbRect { left, top, right, bottom: top + cy })
 }
 
 priv fn wb_v2_default_minmax() -> win32_user32_c.MinMaxInfo needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
@@ -664,7 +667,17 @@ priv fn wb_v2_window_logon_id() -> u64 needs { port_guest_mem.GuestMemSys, port_
 priv fn wb_v2_datafile_mapping(hinst: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if (hinst & 3u64) == 0u64 { return .None }
     let base = hinst & 0xFFFF_FFFF_FFFF_FFFCu64
-    let sz = wb_v2_sh_get_u64(WB_SHK_DATAFILE_TAG, base)?
+    let sz: u64 = if wbw26_sh_get_u64(WB_SHK_DATAFILE_TAG, base) is .Some(v) && v > 0u64 {
+        v
+    } else if wbw26_sh_get_u64(W26_SHK_DATAFILE_MAP, base) is .Some(v) && v > 0u64 {
+        v
+    } else if wb_v2_sh_get_u64(WB_SHK_DATAFILE_TAG, base) is .Some(v) && v > 0u64 {
+        v
+    } else if wb_module_by_addr(base) is .Some((mb, msz, _)) && mb == base && msz > 0u64 {
+        msz
+    } else {
+        0u64
+    }
     if sz == 0u64 { .None } else { .Some((base, sz)) }
 }
 

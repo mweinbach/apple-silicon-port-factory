@@ -832,6 +832,7 @@ priv fn get_raw_input_data_impl(
         set_last_error(ERROR_INVALID_PARAMETER)
         return UINT_ERR
     }
+    if (hraw & (HANDLE_TAG_MASK | W26_RAW_HID_BIT)) == (HRAWINPUT_HANDLE_TAG | W26_RAW_HID_BIT) { return w26_get_raw_input_data_hid(ext, hraw & HANDLE_PAYLOAD_MASK, cmd, pdata, pcb_va) }
     let .Some(raw) = untag_handle(hraw, HRAWINPUT_HANDLE_TAG) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return UINT_ERR
@@ -1253,7 +1254,9 @@ priv fn destroy_clipboard_buffers(mut ext: UgaBootExt) needs { port_guest_mem.Gu
     let keys: Vec<u32> = ext.clipboard_formats.keys()
     for k in keys {
         if ext.clipboard_formats.remove(k) is .Some(ent) {
+            let oh = ent.opaque_handle
             free_clipboard_entry_va(mut ent)
+            w26_retire_clipboard_handle(mut ext, oh, 0u64)
         }
     }
     for seg in ext.clipboard_stale_vas.view_of() {
@@ -1274,11 +1277,7 @@ priv fn flush_stale_clipboard_vas(mut ext: UgaBootExt) needs { port_guest_mem.Gu
 }
 
 priv fn stage_clipboard_bytes(mut ext: UgaBootExt, fmt: u32, move bytes: Vec<u8>) {
-    if ext.clipboard_formats.remove(fmt) is .Some(old) {
-        if old.guest_va != 0u64 && old.guest_alloc_len != 0u64 {
-            ext.clipboard_stale_vas.push((old.guest_va, old.guest_alloc_len))
-        }
-    }
+    w26_clear_clipboard_format(mut ext, fmt, 0u64)
     ext.clipboard_formats.insert(fmt, ClipboardEntry {
         bytes: move bytes
         opaque_handle: 0u64
@@ -1289,11 +1288,7 @@ priv fn stage_clipboard_bytes(mut ext: UgaBootExt, fmt: u32, move bytes: Vec<u8>
 }
 
 priv fn clear_clipboard_format_pure(mut ext: UgaBootExt, fmt: u32) {
-    if ext.clipboard_formats.remove(fmt) is .Some(old) {
-        if old.guest_va != 0u64 && old.guest_alloc_len != 0u64 {
-            ext.clipboard_stale_vas.push((old.guest_va, old.guest_alloc_len))
-        }
-    }
+    w26_clear_clipboard_format(mut ext, fmt, 0u64)
 }
 
 /// Synchronize UTF-8 text from the host pasteboard (`win32_window.clipboard_get_utf8`)
@@ -1419,6 +1414,7 @@ priv fn set_clipboard_data_impl(
     }
     if h_mem == 0u64 {
         if fmt != 0u32 {
+            w26_clear_clipboard_format(mut ext, fmt, 0u64)
             ext.clipboard_formats.insert(fmt, ClipboardEntry { bytes: [], opaque_handle: 0u64, guest_va: 0u64, guest_alloc_len: 0u64, dirty_va: false, delayed: true })
         }
         return 0u64
@@ -1447,7 +1443,7 @@ priv fn set_clipboard_data_impl(
         ext.clipboard_host_pending = .Some(move text)
         return h_mem
     }
-    clear_clipboard_format_pure(mut ext, fmt)
+    w26_clear_clipboard_format(mut ext, fmt, h_mem)
     ext.clipboard_formats.insert(fmt, ClipboardEntry {
         bytes: []
         opaque_handle: h_mem

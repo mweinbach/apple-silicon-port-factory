@@ -106,6 +106,7 @@ priv fn dispatch_mouse_input(
     mouse_data: u32,
     flags: u32,
     time_in: u32,
+    extra: u64,
     wheel_hover: bool,
 ) needs { port_guest_mem.GuestMemSys } {
     let ts = if time_in != 0u32 { time_in } else { monotonic_time_ms() }
@@ -145,6 +146,16 @@ priv fn dispatch_mouse_input(
     let client_lp = pack_point_lparam(clx, cly)
     let screen_lp = pack_point_lparam(state.ext.cursor_x, state.ext.cursor_y)
     if (flags & MOUSEEVENTF_MOVE) != 0u32 {
+        let is_abs = (flags & MOUSEEVENTF_ABSOLUTE) != 0u32
+        state.ext.send_input_moves.push(PendingMouseMove {
+            px: state.ext.cursor_x
+            py: state.ext.cursor_y
+            time: ts
+            extra
+            has_abs: is_abs
+            abs_x: if is_abs { dx } else { 0i32 }
+            abs_y: if is_abs { dy } else { 0i32 }
+        })
         let wp = current_mouse_wparam(state.ext).to_u64()
         post_mouse_msg(mut state, tid, hwnd, WM_MOUSEMOVE_U32, wp, client_lp, ts)
     }
@@ -286,7 +297,8 @@ pub fn send_input_with_wheel_mode(
             let .Some(mdata) = guest_read_u32(base + 16u64) else { break }
             let .Some(flags) = guest_read_u32(base + 20u64) else { break }
             let .Some(ts) = guest_read_u32(base + 24u64) else { break }
-            dispatch_mouse_input(mut state, tid, dx_u.cast_signed(), dy_u.cast_signed(), mdata, flags, ts, wheel_hover)
+            let extra = port_guest_mem.GuestMemSys.rd_u64(base + 32u64)
+            dispatch_mouse_input(mut state, tid, dx_u.cast_signed(), dy_u.cast_signed(), mdata, flags, ts, extra, wheel_hover)
             injected += 1u64
         } else if kind == INPUT_TYPE_KEYBOARD {
             let .Some(vk_scan) = guest_read_u32(base + 8u64) else { break }

@@ -546,6 +546,40 @@ pub fn try_dispatch_unlocked(
     User32CStateLease,
 } {
     if internal_slot_from_va(va) is .Some(slot) {
+        if slot == INT_SLOT_WOW_BASE + 7u64 {
+            let raw = a.rcx
+            let class_ptr = a.rdx
+            let unicode = low_u32(a.r9).cast_signed()
+            if !guest_valid(raw, 80u64, false) {
+                set_last_error(ERR_NOACCESS)
+                return .Handled(0u64)
+            }
+            let cs = rd_createstruct(raw)
+            let alloc_name: u64 = 0u64
+            let name_ptr = cs.name
+            if unicode == 0i32 && cs.name > 0xFFFFu64 {
+                let .Some(text) = guest_text_lossy(cs.name, true, 1_048_576u64) else {
+                    set_last_error(ERR_NOACCESS)
+                    return .Handled(0u64)
+                }
+                let .Some(s) = User32CStateLease.take() else { return .StateUnavailable }
+                alloc_name = alloc_guest_str_as_wstr_z(mut s, text)
+                User32CStateLease.put(move s)
+                if alloc_name == 0u64 {
+                    set_last_error(ERR_NOT_ENOUGH_MEMORY)
+                    return .Handled(0u64)
+                }
+                name_ptr = alloc_name
+            }
+            User32CHost.set_wow_creating(true)
+            let hwnd = User32CHost.create_window_ex_w(
+                cs.exstyle, class_ptr, name_ptr, cs.style.cast_unsigned(),
+                cs.x, cs.y, cs.cx, cs.cy, cs.parent, cs.menu, cs.instance, cs.create_params,
+            )
+            User32CHost.set_wow_creating(false)
+            if alloc_name != 0u64 { u32c_lease_free_va(alloc_name) }
+            return .Handled(hwnd)
+        }
         if slot == INT_SLOT_ORIGINAL_SCROLL_DRAW {
             if scroll_original_draw_body(a) {
                 scroll_update_focus_caret(a.arg(0u64), false)

@@ -331,6 +331,11 @@ pub struct UgaBootExt {
     priv hinstance_ov: Map<u64, u64>
     priv wnd_extra: Map<u64, Vec<u8>>
     priv focus_depth: u32
+    priv clipboard_retired_handles: Vec<u64>
+    priv send_input_moves: Vec<PendingMouseMove>
+    priv raw_hid_table: Map<u64, RawHidEvent>
+    priv raw_hid_order: Vec<u64>
+    priv next_raw_hid_seq: u64
 }
 
 pub fn UgaBootExt.new() -> UgaBootExt {
@@ -384,6 +389,11 @@ pub fn UgaBootExt.new() -> UgaBootExt {
         hinstance_ov: Map.new()
         wnd_extra: Map.new()
         focus_depth: 0u32
+        clipboard_retired_handles: Vec.new()
+        send_input_moves: Vec.new()
+        raw_hid_table: Map.new()
+        raw_hid_order: Vec.new()
+        next_raw_hid_seq: 1u64
     }
 }
 
@@ -803,20 +813,11 @@ priv fn dispatch_boot_export(
         }
         "GetWindowTextA" => {
             let hwnd = args.rcx
-            let dst = args.rdx
-            let cap = low_u32(args.r8).cast_signed()
-            if dst == 0u64 || cap <= 0i32 { return .Some(0u64) }
             let title: str = match state.ext.title_ov.get_cloned(hwnd) {
                 .Some(s) => s
                 .None => match state.user32.get_window(hwnd) { .Some(w) => w.title.clone(), .None => "" }
             }
-            let enc = encode_cp1252(title)
-            let copy_n = std.num.min(enc.len(), (cap - 1i32).to_u64())
-            if copy_n > 0u64 {
-                let _ = guest_write_exact(dst, enc.view_of()[0u64..copy_n])
-            }
-            let _ = (try port_guest_mem.wr_u8(dst + copy_n, 0u8)).is_ok()
-            .Some(copy_n)
+            .Some(w26_write_window_text_utf8(title, args.rdx, low_u32(args.r8).cast_signed()))
         }
         "GetWindowTextLengthA" => {
             let hwnd = args.rcx
@@ -825,7 +826,7 @@ priv fn dispatch_boot_export(
                 .Some(s) => s
                 .None => match state.user32.get_window(hwnd) { .Some(w) => w.title.clone(), .None => "" }
             }
-            .Some(encode_cp1252(title).len())
+            .Some(title.len())
         }
         "GetWindowTextW" => {
             let hwnd = args.rcx

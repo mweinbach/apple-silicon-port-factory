@@ -205,6 +205,9 @@ pub fn touch_accept_frame(mut state: User32DState, frame_handle: u64) needs { po
         return
     }
     if state.pointer.frames.remove(frame_handle) is .Some(f) {
+        let ret_qpc = qpc_now()
+        let pids: Vec<u32> = Vec.with_capacity(f.contacts.len())
+        for ci in 0u64..f.contacts.len() { pids.push(f.contacts[ci].info().id) }
         let updated = PointerFrame {
             target: f.target
             contacts: move f.contacts
@@ -212,10 +215,13 @@ pub fn touch_accept_frame(mut state: User32DState, frame_handle: u64) needs { po
             down_frame_ids: move f.down_frame_ids
             input_start_qpc: f.input_start_qpc
             gen_msgs_qpc: f.gen_msgs_qpc
-            retrieve_qpc: qpc_now()
+            retrieve_qpc: ret_qpc
         }
         state.pointer.frames.insert(frame_handle, move updated)
         state.pointer.current_frame.insert(tid, frame_handle)
+        for pi in 0u64..pids.len() {
+            User32DHost.record_pointer_frame_times(pids[pi], 0u64, 0u64, ret_qpc, tid, true)
+        }
     }
 }
 
@@ -577,6 +583,19 @@ pub fn api_enable_mouse_in_pointer(
     fail_bool(ERR_ACCESS_DENIED)
 }
 
+/// Internal bridge (`0xFFFF_4000_2702_0200`) for `NtUserEnableMouseInPointerForThread`.
+pub fn enable_mouse_in_pointer_for_thread(
+    mut state: User32DState,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
+    if state.pointer.policy == POLICY_DISABLED {
+        return fail_bool(ERR_ACCESS_DENIED)
+    }
+    let tid = current_tid()
+    state.pointer.thread_enabled.insert(tid, true)
+    User32DHost.on_mip_enabled()
+    WIN32_TRUE
+}
+
 pub fn pointer_mouse_enabled(state: User32DState) -> bool needs { port_guest_mem.GuestMemSys, User32DHost } {
     if state.pointer.policy == POLICY_ENABLED { return true }
     let tid = current_tid()
@@ -602,6 +621,7 @@ pub fn ord_enable_mouse_in_pointer_for_window(
     }
     if enable != WIN32_FALSE {
         let _ = state.mouse_in_pointer_win.insert(hwnd)
+        User32DHost.on_mip_enabled()
     } else {
         let _ = state.mouse_in_pointer_win.remove(hwnd)
     }
@@ -864,5 +884,110 @@ pub fn pointer_promote_mouse(
         padding: 0u32
     }
     state.pointer.current_mouse.insert(tid, info)
+    let _ = User32DHost.send_message(m.hwnd, out_msg, wp, make_long_u64(m.pt.x, m.pt.y))
+}
+
+/// Unlocked `pointer_promote_mouse` wrapper that releases `User32DStateLease`
+/// before dispatching `WM_POINTER*` so `WndProc` can call `GetPointerInfo` without `BUSY`.
+pub fn pointer_promote_mouse_u(
+    m: WinMsg,
+    extra_info: u64,
+) needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+    if m.hwnd == 0u64 { return }
+    if (extra_info & 0xFFFF_FF00u64) == 0xFF51_5700u64 { return }
+    let tid = current_tid()
+    let dpi = User32DHost.system_dpi()
+    let .Some(state) = User32DStateLease.take() else { return }
+    if !pointer_mouse_enabled(state) && !state.mouse_in_pointer_win.contains(m.hwnd) {
+        User32DStateLease.put(move state)
+        return
+    }
+    let prev = match state.pointer.current_mouse.lookup(tid) {
+        .Some(v) => v.flags
+        .None => 0u32
+    }
+    let wp32 = low_u32(m.wparam)
+    let buttons = ((wp32 & 0x03u32) << 4u32) | ((wp32 & 0x70u32) << 2u32)
+    let flags = POINTER_FLAG_INRANGE | buttons | (if buttons != 0u32 { POINTER_FLAG_INCONTACT } else { 0u32 })
+    let out_msg = 0u32
+    let frame_flags = 0u32
+    let btn_count = 0u32
+    for b in 4u32..9u32 {
+        if (buttons & (1u32 << b)) != 0u32 { btn_count += 1u32 }
+    }
+    match m.message {
+        0x0200u32 => {
+            if buttons == 0u32 { flags |= POINTER_FLAG_PRIMARY }
+            out_msg = WM_POINTERUPDATE
+            frame_flags = POINTER_FLAG_UPDATE
+        }
+        0x0201u32 | 0x0204u32 | 0x0207u32 | 0x020Bu32 | 0x0203u32 | 0x0206u32 | 0x0209u32 | 0x020Du32 => {
+            if btn_count > 1u32 {
+                out_msg = WM_POINTERUPDATE
+                frame_flags = POINTER_FLAG_UPDATE
+            } else {
+                flags |= POINTER_FLAG_PRIMARY
+                out_msg = WM_POINTERDOWN
+                frame_flags = POINTER_FLAG_DOWN
+            }
+        }
+        0x0202u32 | 0x0205u32 | 0x0208u32 | 0x020Cu32 => {
+            if buttons == 0u32 {
+                out_msg = WM_POINTERUP
+                frame_flags = POINTER_FLAG_UP
+            } else {
+                out_msg = WM_POINTERUPDATE
+                frame_flags = POINTER_FLAG_UPDATE
+            }
+        }
+        0x020Au32 => {
+            out_msg = WM_POINTERWHEEL
+            frame_flags = POINTER_FLAG_WHEEL
+        }
+        0x020Eu32 => {
+            out_msg = WM_POINTERHWHEEL
+            frame_flags = POINTER_FLAG_HWHEEL
+        }
+        _ => {
+            User32DStateLease.put(move state)
+            return
+        }
+    }
+    let wheel = out_msg == WM_POINTERWHEEL || out_msg == WM_POINTERHWHEEL
+    let delta = if wheel { u16_to_i16(low_u16(m.wparam >> 16u64)).to_i32() } else { 0i32 }
+    let high = if wheel { i16_to_u16(delta.to_i16()).to_u32() } else { flags }
+    let wp = (MOUSE_POINTER_ID | (high << 16u32)).to_u64()
+    let changed = (prev ^ buttons) & POINTER_BUTTONS_MASK
+    let change = 0u32
+    if changed != 0u32 && !wheel {
+        for b in 4u32..9u32 {
+            if (changed & (1u32 << b)) != 0u32 {
+                change = ((b - 4u32) * 2u32) + (if (buttons & (1u32 << b)) != 0u32 { 1u32 } else { 2u32 })
+                break
+            }
+        }
+    }
+    let metric = WinPoint { x: himetric(m.pt.x.to_i64(), dpi), y: himetric(m.pt.y.to_i64(), dpi) }
+    let info = PointerInfo {
+        kind: PT_MOUSE
+        id: MOUSE_POINTER_ID
+        frame: pointer_next_frame(mut state.pointer)
+        flags: flags | frame_flags
+        source: INVALID_HANDLE_U64
+        target: m.hwnd
+        pixel: m.pt
+        metric
+        raw_pixel: m.pt
+        raw_metric: metric
+        time: m.time
+        history: 1u32
+        input: delta
+        keys: wp32 & 0x7Fu32
+        performance: qpc_now()
+        change
+        padding: 0u32
+    }
+    state.pointer.current_mouse.insert(tid, info)
+    User32DStateLease.put(move state)
     let _ = User32DHost.send_message(m.hwnd, out_msg, wp, make_long_u64(m.pt.x, m.pt.y))
 }

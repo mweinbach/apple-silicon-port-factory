@@ -68,7 +68,10 @@ priv layer WaveUser32BHost(
     fn window_get_owner(hwnd: u64) -> u64 { wbw25_owner_of(hwnd) }
     fn window_get_ancestor(hwnd: u64, flags: u32) -> u64 { wb_call2(sh, "user32.dll", "GetAncestor", hwnd, flags.to_u64()) ?? 0u64 }
     fn window_get_dlg_item(hwnd: u64, id: i32) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 13u64, hwnd, wb_i32(id)) ?? 0u64 }
-    fn window_from_dc(hdc: u64) -> u64 { wb_v2_sh_get_u64(WB_SHK_U32_OUTER_DC, hdc) ?? 0u64 }
+    fn window_from_dc(hdc: u64) -> u64 {
+        let h = wb_v2_sh_get_u64(WB_SHK_U32_OUTER_DC, hdc) ?? 0u64
+        if h != 0u64 { h } else { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 13u64, hdc) ?? 0u64 }
+    }
     fn window_last_active_popup(hwnd: u64) -> u64 { wbw25_last_active_popup(hwnd) }
     fn window_internal_text(hwnd: u64) -> Option<Vec<u16>> { wb_window_text_units(hwnd) }
     fn window_set_text_units(hwnd: u64, units: [u16]) { wb_set_window_text_units(hwnd, units) }
@@ -783,4 +786,5 @@ priv layer WaveUser32BHost(
         let rep = port_wave_abi.WaveHostRep.zero()
         let _ = port_wave_abi.host_call(mut req, mut rep)
     }
+    fn set_menu_drag_callbacks(active: bool) { wbw26_set_menu_drag_callbacks(active) }
 }

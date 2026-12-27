@@ -627,6 +627,12 @@ priv layer WaveUser32DHost(
         win32_rt_base.tls_set_last_error(saved)
     }
     fn set_queue_attach_latch(tid: u32, latched: bool) { wb3w25_set_attach_latch(tid, latched) }
+    fn on_mip_enabled() { wbw26_on_mip_enabled() }
+    fn record_pointer_frame_times(pid: u32, start_qpc: u64, gen_qpc: u64, retrieve_qpc: u64, tid: u32, update_retrieve: bool) {
+        wbw26_record_pointer_frame_times(pid, start_qpc, gen_qpc, retrieve_qpc, tid, update_retrieve)
+    }
+    fn get_host_gesture(handle: u64) -> Option<win32_user32_d.HostGesturePacket> { wbw26_get_host_gesture(handle) }
+    fn close_host_gesture(handle: u64) -> bool { wbw26_close_host_gesture(handle) }
 }
 
 priv const WB_VA_GDI32A_SET_DRAWING_LOCKED: u64 = 0xFFFF_4000_0401_00D0u64
@@ -767,8 +773,14 @@ priv layer WaveUser32EHost(
     fn gdi_dc_has_memory_bitmap(hdc: u64) -> bool {
         wb_nz(wb_fwd2(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, hdc, 7u64))
     }
-    fn gdi_window_outer_dc(hwnd: u64, _w: i32, _h: i32, _local: win32_user32_e.Rect) -> u64 {
-        wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, hwnd) ?? 0u64
+    fn gdi_window_outer_dc(hwnd: u64, w: i32, h: i32, local: win32_user32_e.Rect) -> u64 {
+        let p_wh = (w.cast_unsigned().to_u64() & 0xFFFF_FFFFu64) | (h.cast_unsigned().to_u64() << 32u32)
+        let p_lt = (local.left.cast_unsigned().to_u64() & 0xFFFF_FFFFu64) | (local.top.cast_unsigned().to_u64() << 32u32)
+        let p_rb = (local.right.cast_unsigned().to_u64() & 0xFFFF_FFFFu64) | (local.bottom.cast_unsigned().to_u64() << 32u32)
+        let hdc = wb_fwd4(port_wave_abi.WAVE_OP_GDI32_DC_OP, 12u64, hwnd, p_wh, p_lt, p_rb) ?? 0u64
+        let out = if hdc != 0u64 { hdc } else { wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, hwnd) ?? 0u64 }
+        if out != 0u64 && hwnd != 0u64 { wb_v2_sh_set_u64(WB_SHK_U32_OUTER_DC, out, hwnd) }
+        out
     }
     fn gdi_get_transform(hdc: u64) -> Option<win32_user32_e.XForm> {
         let sc = wb_scratch_alloc(24u64)?
@@ -1010,6 +1022,8 @@ priv layer WaveUser32EHost(
         }
         prev
     }
+    fn set_print_redirected(hwnd: u64, active: bool) { wbw26_set_print_redirected(hwnd, active) }
+    fn is_print_redirected(hwnd: u64) -> bool { wbw26_is_print_redirected(hwnd) }
     fn invalidate_window(hwnd: u64) {
         let _ = wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 12u64, hwnd, 0u64, 1u64)
     }

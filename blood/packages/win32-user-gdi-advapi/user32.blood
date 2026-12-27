@@ -931,7 +931,7 @@ priv fn create_window_ex_resolved(
         return 0
     }
     let is_message_only = args.parent == HWND_MESSAGE
-    let parent_raw: Option<u64> = if args.parent == 0 || is_message_only {
+    let parent_raw: Option<u64> = if args.parent == 0 || args.parent == HWND_DESKTOP_PSEUDO || is_message_only {
         .None
     } else {
         let .Some(p_raw) = untag_handle(args.parent, HWND_HANDLE_TAG) else {
@@ -1254,7 +1254,8 @@ pub fn peek_message_w_for_tid(
         state.queues.insert(eff_tid, move queue)
         return uga_timer_peek_into(mut state, eff_tid, out_msg_va, hwnd, msg_filter_min, msg_filter_max, remove_msg)
     }
-    let matched = queue[idx]
+    let end_idx = w26_coalesce_mouse_move(queue.view_of(), idx, hwnd, msg_filter_min, msg_filter_max)
+    let matched = queue[end_idx]
     let encoded: [u8; 48] = [0u8; 48]
     if (try matched.write_le(mut encoded, 0)) is .Err(_) {
         state.queues.insert(eff_tid, move queue)
@@ -1266,9 +1267,7 @@ pub fn peek_message_w_for_tid(
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
-    if (remove_msg & PM_REMOVE) != 0u32 {
-        let _ = queue.try_remove(idx)
-    }
+    if (remove_msg & PM_REMOVE) != 0u32 { w26_remove_range(mut queue, idx, end_idx) }
     if !queue.is_empty() {
         state.queues.insert(eff_tid, move queue)
     }

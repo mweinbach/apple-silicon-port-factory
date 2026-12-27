@@ -404,6 +404,9 @@ priv fn w25b_pre_dispatch(
         }
         return .None
     }
+    if (id == W25B_ID_GET_WLP_W || id == W25B_ID_GET_WLP_A || id == W25B_ID_SET_WLP_W) && (rdx & 0xFFFF_FFFFu64) == 0xFFFF_FFFCu64 && rcx != 0u64 {
+        return w26_handle_gwlp_wndproc(h, id, rcx, r8)
+    }
     if (id == W25B_ID_GET_WLP_W || id == W25B_ID_GET_WLP_A || id == W25B_ID_SET_WLP_W) && rdx == W25B_DWLP_DLGPROC && rcx != 0u64 {
         if acquire_burst_page(h) is .Some(pg) {
             defer release_burst_page(h, pg)
@@ -525,6 +528,16 @@ priv fn w25b_def_wndproc_extra(
     }
     if msg == 0x0104u32 && wp == 0x1Bu64 && (lp & (1u64 << 29u32)) != 0u64 {
         let _ = w25_call_u32(31u64, 4u64, 1u64, 0u64, 0u64, 0u64)
+        return .Some(0u64)
+    }
+    if msg == 0x000Fu32 { return .Some(w26_def_wm_paint(h, hwnd)) } // WM_PAINT
+    if msg == 0x0010u32 { // WM_CLOSE
+        if hwnd != 0u64 {
+            let saved = win32_rt_base.tls_get_last_error()
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let _ = wave_call_export(h, "user32.dll", "DestroyWindow", [hwnd], mut rep)
+            win32_rt_base.tls_set_last_error(saved)
+        }
         return .Some(0u64)
     }
     if msg == 0x0053u32 { // WM_HELP
@@ -745,10 +758,15 @@ priv fn w25b_get_window_placement_post(
         port_guest_mem.GuestMemSys.wr_u32(wp_va + 4u64, fl | 2u32)
     }
     if w25_shared_get(W25_SHK_WIN_NORM_RECT, hwnd) is .Some((lo, hi)) {
-        port_guest_mem.GuestMemSys.wr_u32(wp_va + 28u64, (lo & 0xFFFF_FFFFu64).to_u32())
-        port_guest_mem.GuestMemSys.wr_u32(wp_va + 32u64, ((lo >> 32u32) & 0xFFFF_FFFFu64).to_u32())
-        port_guest_mem.GuestMemSys.wr_u32(wp_va + 36u64, (hi & 0xFFFF_FFFFu64).to_u32())
-        port_guest_mem.GuestMemSys.wr_u32(wp_va + 40u64, ((hi >> 32u32) & 0xFFFF_FFFFu64).to_u32())
+        let (wx, wy) = w26_monitor_work_origin(h, hwnd)
+        let nl = (lo & 0xFFFF_FFFFu64).to_u32().cast_signed() - wx
+        let nt = ((lo >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed() - wy
+        let nr = (hi & 0xFFFF_FFFFu64).to_u32().cast_signed() - wx
+        let nb = ((hi >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed() - wy
+        port_guest_mem.GuestMemSys.wr_u32(wp_va + 28u64, nl.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(wp_va + 32u64, nt.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(wp_va + 36u64, nr.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u32(wp_va + 40u64, nb.cast_unsigned())
     } else if info.1 {
         let wx: i32 = 0i32
         let wy: i32 = 0i32
@@ -801,6 +819,7 @@ priv fn w25b_note_send_input_move(
     inputs_va: u64,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
     if injected == 0u64 || inputs_va == 0u64 { return }
+    w26_drain_send_input_moves(h)
     let n = std.num.min(injected, 64u64)
     let moved = for i in 0u64..n {
         let base = inputs_va + i * 40u64

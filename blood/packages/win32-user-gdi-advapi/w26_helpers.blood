@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 26 Slice 4 helpers for `win32_user_gdi_advapi`:
+/// - `WM_MOUSEMOVE` coalescing on `PeekMessageW` (`win32u_pointer`).
+/// - Retired tagged clipboard `opaque_handle` tracking (`ntuser_a`).
+/// - `SendInput` `MOUSEEVENTF_MOVE` sample capture for `GetMouseMovePointsEx`.
+/// - `RIM_TYPEHID` raw input events & `GetRawInputData` (`zero_ptp298` / `zero_inputmore` / `zero_generic309`).
+/// - Foreground/activation candidate enumeration (`zero_filter292` / `zero_shell286`).
+/// - Local brush / window owner TID query helpers (`user32_dc` / `wndops`).
+namespace win32_user_gdi_advapi
+
+priv const W26_WM_MOUSEMOVE: u32 = 0x0200u32
+priv const W26_RIM_TYPEHID: u32 = 2u32
+priv const W26_RIDEV_EXCLUDE: u32 = 0x0000_0010u32
+priv const W26_RIDEV_PAGEONLY: u32 = 0x0000_0020u32
+priv const W26_RAW_HID_BIT: u64 = 0x0001_0000_0000_0000u64
+priv const W26_RAWHID_HDR_EXTRA: u32 = 8u32 // dwSizeHid (u32) + dwCount (u32)
+
+/// Queued `MOUSEEVENTF_MOVE` sample recorded during `SendInput` for bridging
+/// into `win32-user32-d`'s `mouse_history` ring outside `SLOT_UGA`.
+@derive(Copy)
+pub struct PendingMouseMove {
+    pub px: i32
+    pub py: i32
+    pub time: u32
+    pub extra: u64
+    pub has_abs: bool
+    pub abs_x: i32
+    pub abs_y: i32
+}
+
+priv struct RawHidEvent {
+    pub hwnd: u64
+    pub wparam: u64
+    pub device_handle: u64
+    pub size_hid: u32
+    pub count: u32
+    pub data: Vec<u8>
+}
+
+/// Return the last consecutive `WM_MOUSEMOVE` index starting at `idx` for the
+/// same `hwnd` that matches the caller's `PeekMessage` filter.
+priv fn w26_coalesce_mouse_move(
+    queue: [Msg],
+    idx: u64,
+    hwnd: u64,
+    fmin: u32,
+    fmax: u32,
+) -> u64 {
+    if idx >= queue.len() { return idx }
+    let first = queue[idx]
+    if first.message != W26_WM_MOUSEMOVE { return idx }
+    let end = idx
+    while end + 1u64 < queue.len() {
+        let nxt = queue[end + 1u64]
+        if nxt.message != W26_WM_MOUSEMOVE || nxt.hwnd != first.hwnd { break }
+        if !msg_matches_filter(nxt, hwnd, fmin, fmax) { break }
+        end += 1u64
+    }
+    end
+}
+
+/// Remove `queue[start..=end]` (inclusive) preserving order.
+priv fn w26_remove_range(mut queue: Vec<Msg>, start: u64, end: u64) {
+    if start > end || start >= queue.len() { return }
+    let count = end - start + 1u64
+    for _ in 0u64..count {
+        let _ = queue.try_remove(start)
+    }
+}
+
+/// Record a tagged opaque clipboard handle for deferred `GlobalFree` by the
+/// runner once `SLOT_UGA` is released.
+priv fn w26_retire_clipboard_handle(mut ext: UgaBootExt, h: u64, keep: u64) {
+    if h == 0u64 || h == keep || (h & HANDLE_TAG_MASK) == 0u64 { return }
+    for existing in ext.clipboard_retired_handles.view_of() {
+        if existing == h { return }
+    }
+    ext.clipboard_retired_handles.push(h)
+}
+
+/// Remove `fmt` from `clipboard_formats`, staging any guest VA and retiring
+/// any tagged opaque handle distinct from `keep`.
+priv fn w26_clear_clipboard_format(mut ext: UgaBootExt, fmt: u32, keep: u64) {
+    if ext.clipboard_formats.remove(fmt) is .Some(old) {
+        if old.guest_va != 0u64 && old.guest_alloc_len != 0u64 {
+            ext.clipboard_stale_vas.push((old.guest_va, old.guest_alloc_len))
+        }
+        w26_retire_clipboard_handle(mut ext, old.opaque_handle, keep)
+    }
+}
+
+/// Drain tagged opaque clipboard handles queued for `GlobalFree`.
+pub fn t4_drain_retired_clipboard_handles(mut state: UserGdiAdvapiState) -> Vec<u64> {
+    if state.ext.clipboard_retired_handles.is_empty() { return [] }
+    std.mem.replace(mut state.ext.clipboard_retired_handles, [])
+}
+
+/// Drain queued `SendInput` `MOUSEEVENTF_MOVE` samples.
+pub fn t4_drain_send_input_moves(mut state: UserGdiAdvapiState) -> Vec<PendingMouseMove> {
+    if state.ext.send_input_moves.is_empty() { return [] }
+    std.mem.replace(mut state.ext.send_input_moves, [])
+}
+
+/// Update `fg_hwnd` and `focus_hwnd` (used when activation filters or fallback
+/// foreground override the default candidate after `ShowWindow`/`DestroyWindow`).
+pub fn t4_set_fg_focus(mut state: UserGdiAdvapiState, hwnd: u64) {
+    state.ext.fg_hwnd = hwnd
+    state.ext.focus_hwnd = hwnd
+}
+
+/// Return `true` iff `hwnd` is a valid visible, enabled, non-minimized,
+/// non-message-only top-level activation target distinct from `exclude`.
+pub fn t4_is_valid_activate_target(state: UserGdiAdvapiState, hwnd: u64, exclude: u64) -> bool {
+    if hwnd == 0u64 || hwnd == exclude || hwnd == HWND_DESKTOP_PSEUDO || hwnd == HWND_MESSAGE {
+        return false
+    }
+    let is_top = match state.user32.get_window(hwnd) {
+        .Some(w) => !w.is_message_only && (effective_window_style(state, hwnd) & WS_CHILD_U32) == 0u32
+        .None => false
+    }
+    is_top && u32_w25_is_visible(state, hwnd) && u32_w25_is_enabled(state, hwnd) && !u32_w25_is_minimized(state, hwnd)
+}
+
+/// Return all valid top-level activation candidates in z-order (newest/top first).
+pub fn t4_activate_candidates(state: UserGdiAdvapiState, exclude: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let hwnds = state.user32.live_hwnds.view_of()
+    let i = hwnds.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = hwnds[i]
+        if t4_is_valid_activate_target(state, h, exclude) {
+            out.push(h)
+        }
+    }
+    move out
+}
+
+/// Return the owning thread ID of `hwnd`, or `0` if not a live window.
+pub fn t4_window_owner_tid(state: UserGdiAdvapiState, hwnd: u64) -> u32 {
+    match state.user32.get_window(hwnd) {
+        .Some(w) => (w.owner_tid & 0xFFFF_FFFFu64).to_u32()
+        .None => 0u32
+    }
+}
+
+/// Return `true` iff `hbr` is a stock brush or a brush owned by `state.gdi32`
+/// (as opposed to a brush created in `win32-gdi32-a`, e.g. `GetSysColorBrush`).
+pub fn t4_is_local_gdi_brush(state: UserGdiAdvapiState, hbr: u64) -> bool {
+    is_local_gdi_brush(state.gdi32, hbr)
+}
+
+/// Return `(is_message_only, parent, effective_style, effective_ex_style)` for `hwnd`.
+pub fn t4_window_band_info(state: UserGdiAdvapiState, hwnd: u64) -> Option<(bool, u64, u32, u32)> {
+    let .Some(w) = state.user32.get_window(hwnd) else { return .None }
+    .Some((w.is_message_only, w.parent, effective_window_style(state, hwnd), u32_w25_effective_ex_style(state, hwnd)))
+}
+
+/// Return the live `HWND` associated with a local display DC (`GetDC` /
+/// `GetWindowDC` / `BeginPaint`), or `0` for memory/invalid/released DCs.
+pub fn t4_display_dc_window(state: UserGdiAdvapiState, hdc: u64) -> u64 {
+    if !state.gdi32.is_display_dc(hdc) { return 0u64 }
+    let .Some(sel) = state.gdi32.dc_sel.lookup(hdc) else { return 0u64 }
+    if sel.hwnd != 0u64 && state.user32.is_live_window(sel.hwnd) { sel.hwnd } else { 0u64 }
+}
+
+/// Read the effective window procedure for `hwnd` (`0` if invalid/unset).
+pub fn t4_effective_wndproc(state: UserGdiAdvapiState, hwnd: u64) -> u64 {
+    if !state.user32.is_live_window(hwnd) { return 0u64 }
+    effective_wndproc(state, hwnd)
+}
+
+/// Override the window procedure for `hwnd` (`SetWindowLongPtr{A,W}(GWLP_WNDPROC)`).
+pub fn t4_set_wndproc_ov(mut state: UserGdiAdvapiState, hwnd: u64, nv: u64) {
+    if state.user32.is_live_window(hwnd) {
+        state.ext.wndproc_ov.insert(hwnd, nv)
+    }
+}
+
+priv fn w26_rebind_window_dcs(mut gdi: Gdi32State, hwnd: u64, old_hbm: u64, new_hbm: u64) {
+    let ks: Vec<u64> = []
+    for k in gdi.dc_sel.keys_view() { ks.push(k) }
+    for i in 0u64..ks.len() {
+        let hdc = ks[i]
+        if gdi.dc_sel.lookup(hdc) is .Some(s) && s.hwnd == hwnd {
+            if s.bitmap == 0u64 || s.bitmap == HGDIOBJ_DEFAULT_BITMAP || (old_hbm != 0u64 && s.bitmap == old_hbm) {
+                let updated = s
+                updated.bitmap = new_hbm
+                gdi.dc_sel.insert(hdc, updated)
+            }
+        }
+    }
+}
+
+/// Create a distinct outer window DC (`GetWindowDC`) sharing a single top-down
+/// 32-bpp BGRA guest buffer with `hwnd`'s client `hwnd_backbuf` sub-bitmap at
+/// `(cl, ct, cr, cb)` (`user32_window_shell` `SetPixel(client)` / `GetPixel(frame)`).
+pub fn t4_create_window_outer_dc(
+    mut state: UserGdiAdvapiState,
+    hwnd: u64,
+    ow_in: i32,
+    oh_in: i32,
+    cl: i32,
+    ct: i32,
+    cr: i32,
+    cb: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if hwnd == 0u64 || !state.user32.is_live_window(hwnd) { return 0u64 }
+    if ow_in <= 0i32 || oh_in <= 0i32 || ow_in > 4096i32 || oh_in > 4096i32 { return 0u64 }
+    let cw = cr - cl
+    let ch = cb - ct
+    if cl < 0i32 || ct < 0i32 || cw <= 0i32 || ch <= 0i32 || cr > ow_in || cb > oh_in { return 0u64 }
+    if cl == 0i32 && ct == 0i32 && cw == ow_in && ch == oh_in { return 0u64 }
+    let ow = ow_in.cast_unsigned()
+    let oh = oh_in.cast_unsigned()
+    let stride = ow.to_u64() * 4u64
+    let raw_bytes = stride * oh.to_u64()
+    let ps = std.num.max(port_guest_mem.page_size(), 0x1000u64)
+    let .Ok(alloc_len) = try port_bytes.align_up_u64(raw_bytes + stride, ps) else { return 0u64 }
+    let .Ok(va) = try port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false) else { return 0u64 }
+    let _ = (try port_guest_mem.zero(va, alloc_len)).is_ok()
+    let hbm_full = insert_bitmap(mut state.gdi32, BitmapObj { width: ow, height: oh, bpp: 32u16, bits: [] })
+    if hbm_full == 0u64 {
+        let _ = (try port_guest_mem.vm_free(va, alloc_len)).is_ok()
+        return 0u64
+    }
+    state.gdi32.dib_mappings.insert(hbm_full, (va, alloc_len))
+    let _ = state.gdi32.dib_top_down.insert(hbm_full)
+    let off = ct.cast_unsigned().to_u64() * stride + cl.cast_unsigned().to_u64() * 4u64
+    let hbm_client = insert_bitmap(mut state.gdi32, BitmapObj { width: cw.cast_unsigned(), height: ch.cast_unsigned(), bpp: 32u16, bits: [] })
+    if hbm_client == 0u64 {
+        let _ = delete_object(mut state.gdi32, hbm_full)
+        return 0u64
+    }
+    state.gdi32.external_surfaces.insert(hbm_client, (va + off, alloc_len - off, stride))
+    let old_bb = state.gdi32.hwnd_backbuf.lookup(hwnd) ?? 0u64
+    if old_bb != 0u64 {
+        if resolve_bitmap_surface(state.gdi32, old_bb) is .Some(osurf) {
+            let rw = std.num.min(osurf.width, cw.cast_unsigned()).to_u64()
+            let rh = std.num.min(osurf.height, ch.cast_unsigned())
+            for ry in 0u32..rh {
+                if read_surface_row_bgra(state.gdi32, osurf, ry) is .Some(row) {
+                    let nb = std.num.min(rw * 4u64, row.len())
+                    if nb > 0u64 {
+                        let _ = guest_write_exact(va + off + ry.to_u64() * stride, row.view_of()[0u64..nb])
+                    }
+                }
+            }
+        }
+    }
+    state.gdi32.hwnd_backbuf.insert(hwnd, hbm_client)
+    w26_rebind_window_dcs(mut state.gdi32, hwnd, old_bb, hbm_client)
+    let outer_dc = create_display_dc(mut state.gdi32, hwnd)
+    if outer_dc == 0u64 {
+        return 0u64
+    }
+    let sel = state.gdi32.dc_sel.lookup(outer_dc) ?? t4_default_sel()
+    sel.bitmap = hbm_full
+    state.gdi32.dc_sel.insert(outer_dc, sel)
+    outer_dc
+}
+
+/// Encode `title` as UTF-8 for `GetWindowTextA` / `GetWindowTextLengthA`
+/// (matching `crates/win32-rt/src/user32/window.rs` without splitting multibyte chars).
+priv fn w26_write_window_text_utf8(title: str, dst: u64, cap: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if dst == 0u64 || cap <= 0i32 { return 0u64 }
+    let bytes = std.bytes.of_str(title)
+    let limit = std.num.min(bytes.len(), (cap - 1i32).to_u64())
+    let n = title.floor_char_boundary(limit)
+    if n > 0u64 {
+        let _ = guest_write_exact(dst, bytes.view_of()[0u64..n])
+    }
+    let _ = (try port_guest_mem.wr_u8(dst + n, 0u8)).is_ok()
+    n
+}
+
+/// Insert a `RIM_TYPEHID` raw input event and post `WM_INPUT` to `target`.
+/// Returns the tagged `HRAWINPUT` handle, or `0` on invalid target / failure.
+pub fn t4_push_raw_hid_event(
+    mut state: UserGdiAdvapiState,
+    target: u64,
+    wparam: u64,
+    device_handle: u64,
+    size_hid: u32,
+    count: u32,
+    data: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if target == 0u64 || !state.user32.is_live_window(target) {
+        return 0u64
+    }
+    while state.ext.raw_hid_order.len() >= MAX_RAW_INPUT_RING {
+        if state.ext.raw_hid_order.try_remove(0u64) is .Some(old_raw) {
+            let _ = state.ext.raw_hid_table.remove(old_raw)
+        } else {
+            break
+        }
+    }
+    let seq = state.ext.next_raw_hid_seq
+    state.ext.next_raw_hid_seq = std.u64.wrapping_add(seq, 1u64)
+    if (state.ext.next_raw_hid_seq & 0x0000_FFFF_FFFF_FFFFu64) == 0u64 {
+        state.ext.next_raw_hid_seq = 1u64
+    }
+    let raw = W26_RAW_HID_BIT | (seq & 0x0000_FFFF_FFFF_FFFFu64)
+    let copy_data: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() { copy_data.push(data[i]) }
+    let eff_count = if count == 0u32 && !copy_data.is_empty() { 1u32 } else { count }
+    let eff_size = if size_hid == 0u32 && eff_count == 1u32 { copy_data.len().to_u32() } else { size_hid }
+    state.ext.raw_hid_table.insert(raw, RawHidEvent {
+        hwnd: target
+        wparam
+        device_handle
+        size_hid: eff_size
+        count: eff_count
+        data: move copy_data
+    })
+    state.ext.raw_hid_order.push(raw)
+    let hraw = tag_handle(HRAWINPUT_HANDLE_TAG, raw)
+    let _ = post_message_w(mut state.user32, target, WM_INPUT, wparam, hraw)
+    hraw
+}
+
+/// Deliver a synthetic HID report (`usage_page`, `usage`) to registered
+/// `RAWINPUTDEVICE` entries (respecting exact vs `RIDEV_PAGEONLY` & `RIDEV_EXCLUDE`).
+pub fn t4_deliver_synthetic_hid_raw(
+    mut state: UserGdiAdvapiState,
+    device_handle: u64,
+    usage_page: u16,
+    usage: u16,
+    report: [u8],
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let excluded = false
+    let targets: Vec<(u64, u64)> = []
+    let fg = if state.ext.focus_hwnd != 0u64 && state.user32.is_live_window(state.ext.focus_hwnd) {
+        state.ext.focus_hwnd
+    } else if state.ext.fg_hwnd != 0u64 && state.user32.is_live_window(state.ext.fg_hwnd) {
+        state.ext.fg_hwnd
+    } else {
+        0u64
+    }
+    for d in state.ext.raw_devices.view_of() {
+        if d.usage_page == usage_page && d.usage == usage && (d.flags & W26_RIDEV_EXCLUDE) != 0u32 {
+            excluded = true
+        }
+    }
+    for d in state.ext.raw_devices.view_of() {
+        if d.usage_page != usage_page || (d.flags & W26_RIDEV_EXCLUDE) != 0u32 { continue }
+        let page_only = (d.flags & W26_RIDEV_PAGEONLY) != 0u32
+        if page_only {
+            if excluded { continue }
+        } else if d.usage != usage {
+            continue
+        }
+        let target = if d.hwnd_target != 0u64 { d.hwnd_target } else { fg }
+        if target == 0u64 || !state.user32.is_live_window(target) { continue }
+        let is_focused = fg == 0u64 || fg == target
+        if !is_focused && (d.flags & RIDEV_INPUTSINK) == 0u32 { continue }
+        let wp = if is_focused { RIM_INPUT } else { RIM_INPUTSINK }
+        targets.push((target, wp))
+    }
+    let last_h: u64 = 0u64
+    let sz = report.len().to_u32()
+    for i in 0u64..targets.len() {
+        let (t, wp) = targets[i]
+        let h = t4_push_raw_hid_event(mut state, t, wp, device_handle, sz, 1u32, report)
+        if h != 0u64 { last_h = h }
+    }
+    last_h
+}
+
+/// Serve `GetRawInputData` for a `RIM_TYPEHID` handle (`(raw & W26_RAW_HID_BIT) != 0`).
+priv fn w26_get_raw_input_data_hid(
+    ext: UgaBootExt,
+    raw: u64,
+    cmd: u32,
+    pdata: u64,
+    pcb_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let .Some(ev) = ext.raw_hid_table.get_view(raw) else {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return UINT_ERR
+    }
+    let data_len = ev.data.len()
+    let full_u64 = RAWINPUTHEADER_SIZE.to_u64() + W26_RAWHID_HDR_EXTRA.to_u64() + data_len
+    if full_u64 > std.u32.MAX.to_u64() {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    let full_size = full_u64.to_u32()
+    let needed: u32 = if cmd == RID_HEADER {
+        RAWINPUTHEADER_SIZE
+    } else if cmd == RID_INPUT {
+        full_size
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    if pdata == 0u64 {
+        let _ = guest_write_u32(pcb_va, needed)
+        return 0u64
+    }
+    let cap = guest_read_u32(pcb_va) ?? 0u32
+    let _ = guest_write_u32(pcb_va, needed)
+    if cap < needed {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER)
+        return UINT_ERR
+    }
+    if !checked_va_span(pdata, needed.to_u64()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return UINT_ERR
+    }
+    let _ = (try port_guest_mem.zero(pdata, needed.to_u64())).is_ok()
+    let _ = guest_write_u32(pdata + 0u64, W26_RIM_TYPEHID)
+    let _ = guest_write_u32(pdata + 4u64, full_size)
+    let _ = guest_write_u64(pdata + 8u64, ev.device_handle)
+    let _ = guest_write_u64(pdata + 16u64, ev.wparam)
+    if cmd == RID_INPUT {
+        let _ = guest_write_u32(pdata + 24u64, ev.size_hid)
+        let _ = guest_write_u32(pdata + 28u64, ev.count)
+        if data_len > 0u64 {
+            let _ = guest_write_exact(pdata + 32u64, ev.data.view_of())
+        }
+    }
+    needed.to_u64()
+}

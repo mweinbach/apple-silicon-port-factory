@@ -370,6 +370,15 @@ priv fn wb3f_deliver_synthetic_hid_raw(
         report,
         mut rep,
     )
+    let rep2 = port_wave_abi.WaveHostRep.zero()
+    let _ = wb3f_op_call(
+        port_wave_abi.WAVE_OP_USER32_INPUT_KBD,
+        19u64,
+        1u16,
+        [device, usage_page.to_u64(), usage.to_u64()],
+        report,
+        mut rep2,
+    )
 }
 
 priv fn wb3f_remove_ext_input_device(device: u64) -> bool needs {
@@ -550,8 +559,31 @@ priv fn wb3f_parse_ptp_devices(raw: [u8]) -> Vec<win32_user32_d.HostPtpDevice> {
         let max_contacts = wb_v2_rd_u32_le(raw, off + 12u64) ?? 0u32
         let n_usages = wb_v2_rd_u32_le(raw, off + 16u64) ?? 0u32
         off += 20u64
-        if n_usages != 0u32 { break }
-        out.push(win32_user32_d.HostPtpDevice { handle, cursor, max_contacts, usages: [] })
+        let usages: Vec<win32_user32_d.HostPtpUsage> = []
+        if n_usages != 0u32 {
+            let nu = n_usages.to_u64()
+            if nu > 256u64 || raw.len() - off < nu * 24u64 { break }
+            for _ in 0u64..nu {
+                let lmin = (wb_v2_rd_u32_le(raw, off + 0u64) ?? 0u32).cast_signed()
+                let lmax = (wb_v2_rd_u32_le(raw, off + 4u64) ?? 0u32).cast_signed()
+                let pmin = (wb_v2_rd_u32_le(raw, off + 8u64) ?? 0u32).cast_signed()
+                let pmax = (wb_v2_rd_u32_le(raw, off + 12u64) ?? 0u32).cast_signed()
+                let ue = wb_v2_rd_u32_le(raw, off + 16u64) ?? 0u32
+                let pu = wb_v2_rd_u32_le(raw, off + 20u64) ?? 0u32
+                usages.push(win32_user32_d.HostPtpUsage {
+                    logical_min: lmin
+                    logical_max: lmax
+                    physical_min: pmin
+                    physical_max: pmax
+                    unit: (ue & 0xFFFFu32).to_u16()
+                    exponent: ((ue >> 16u32) & 0xFFFFu32).to_u16()
+                    page: (pu & 0xFFFFu32).to_u16()
+                    usage: ((pu >> 16u32) & 0xFFFFu32).to_u16()
+                })
+                off += 24u64
+            }
+        }
+        out.push(win32_user32_d.HostPtpDevice { handle, cursor, max_contacts, usages: move usages })
     }
     move out
 }
@@ -565,7 +597,7 @@ priv fn wb3f_live_ptp_devices() -> Vec<win32_user32_d.HostPtpDevice> needs {
     let (rc, raw) = wb3f_op_buf(
         port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE,
         0xF2u64,
-        0u16,
+        1u16,
         [0u64],
         ei,
         256u64,
@@ -586,11 +618,11 @@ priv fn wb3f_live_ptp_device(handle: u64) -> Option<win32_user32_d.HostPtpDevice
     let (rc, raw) = wb3f_op_buf(
         port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE,
         0xF2u64,
-        0u16,
+        1u16,
         [handle],
         ei,
-        64u64,
-        WB3F_MAX_KEY_BYTES,
+        256u64,
+        WB3F_MAX_PTP_BYTES,
         mut rep,
     )
     if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }

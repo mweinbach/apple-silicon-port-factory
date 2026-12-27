@@ -1562,13 +1562,14 @@ test "ANSI core windowing round-trips CP-1252 titles, classes, and WM_CHAR messa
             ) ?? 0u64
             assert hwnd != 0u64
 
-            // GetWindowTextLengthA & GetWindowTextA return exact CP-1252 bytes; GetWindowTextW decodes UTF-16.
-            assert dispatch_export(mut st, DLL_USER32, "GetWindowTextLengthA", Win64Args.from_regs(hwnd, 0, 0, 0, rsp)) == .Some(6u64)
+            // GetWindowTextLengthA & GetWindowTextA return UTF-8 bytes (matching crates/win32-rt/src/user32/window.rs); GetWindowTextW decodes UTF-16.
+            assert dispatch_export(mut st, DLL_USER32, "GetWindowTextLengthA", Win64Args.from_regs(hwnd, 0, 0, 0, rsp)) == .Some(9u64)
             let out_a = page + 0x400u64
-            assert dispatch_export(mut st, DLL_USER32, "GetWindowTextA", Win64Args.from_regs(hwnd, out_a, 32u64, 0, rsp)) == .Some(6u64)
-            let got_a: [u8; 7] = [0u8; 7]
+            assert dispatch_export(mut st, DLL_USER32, "GetWindowTextA", Win64Args.from_regs(hwnd, out_a, 32u64, 0, rsp)) == .Some(9u64)
+            let got_a: [u8; 10] = [0u8; 10]
             assert guest_read_exact(out_a, mut got_a)
-            assert got_a == raw_title
+            let exp_a: [u8; 10] = [0x43u8, 0x61u8, 0x66u8, 0xC3u8, 0xA9u8, 0x20u8, 0xE2u8, 0x82u8, 0xACu8, 0x00u8]
+            assert got_a == exp_a
             let out_w = page + 0x480u64
             let nw = dispatch_export(mut st, DLL_USER32, "GetWindowTextW", Win64Args.from_regs(hwnd, out_w, 32u64, 0, rsp)) ?? 0u64
             assert nw == 6u64
