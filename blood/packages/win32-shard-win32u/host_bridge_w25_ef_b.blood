@@ -67,16 +67,43 @@ priv fn wb3e_create_token_section() -> Option<u64> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let ea: [u64; 0] = []
     let rep = port_wave_abi.WaveHostRep.zero()
-    if wb3e_comp_call(0x3Cu64, 0u16, ea, mut rep) == port_wave_abi.WAVE_HOST_OK
-        && rep.r0 != 0u64
-        && rep.r1 != 0u64
+    if wb3e_comp_call(0x3Cu64, 0u16, ea, mut rep) != port_wave_abi.WAVE_HOST_OK
+        || rep.r0 == 0u64
+        || rep.r1 == 0u64
     {
-        .Some(rep.r1)
-    } else {
-        .None
+        return .None
     }
+    let sid = rep.r1
+    let mut_h = wb_fwd(
+        port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN, 0u64,
+        [WB_INVALID_HANDLE, 0u64, 0x02u64, 0u64, 0x1000u64, 0u64],
+    ) ?? 0u64
+    if mut_h != 0u64 {
+        let _ = wb_shared_reg_le(WB_SHK_W25_TOKEN_SEC_H, sid, mut_h, 0u64)
+    }
+    .Some(sid)
+}
+
+priv fn wb3e_open_token_section_handle(sid: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let _ = wb3e_comp_u64(0x3Du64, 0u16, [sid])
+    if wb_shared_lookup_le(WB_SHK_W25_TOKEN_SEC_H, sid) is .Some((master, _)) && master != 0u64 {
+        if wb_dup_handle_access(master, 0x0000_0004u32) is .Ok(dup) && dup != 0u64 {
+            return dup
+        }
+        if wb_dup_handle_self(master) is .Ok(dup) && dup != 0u64 {
+            return dup
+        }
+    }
+    0u64
 }
 
 priv fn wb3e_rd_rect_f(b: [u8], off: u64) -> Option<win32_win32u_f.Rect> {

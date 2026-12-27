@@ -22,7 +22,12 @@ priv layer WaveWin32uCHost(
     fn now_filetime() -> u64 { wb_filetime() } // live
     fn active_console_session_id() -> u32 { wb_session_id() } // live
     fn can_set_current_process_info(handle: u64) -> Result<bool, i32> {
-        .Ok(wb_is_self_process(handle))
+        if handle == WB_CUR_PROC { return .Ok(true) }
+        match wb_handle_info(handle) {
+            .None => .Err(WB_ST_INVALID_HANDLE)
+            .Some((7u64, acc, _, _)) => if (acc & 0x0200u32) == 0u32 { .Err(WB_ST_ACCESS_DENIED) } else { .Ok(wb_is_self_process(handle)) }
+            .Some(_) => .Err(WB_ST_OBJECT_TYPE_MISMATCH)
+        }
     } // live
     fn job_allows_session_handle(hwnd: u64) -> bool { wb3d_job_allows_session_handle(hwnd) } // live
     fn capability_check(name: str) -> Result<bool, i32> { wb3d_capability_check(name) } // live

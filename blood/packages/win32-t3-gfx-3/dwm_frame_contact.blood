@@ -129,6 +129,27 @@ pub fn set_frame_margins(
     S_OK
 }
 
+/// Re-entrancy-safe margin sync invoked from `win32_shell_misc` while its slot is held.
+/// Skips `composition_enabled()` (which calls back into `dwmapi!DwmIsCompositionEnabled`)
+/// and skips `invalidate_frame()` to avoid synchronous re-entry into `win32_shell_misc`.
+pub fn set_frame_margins_direct(
+    mut st: Win32T3Gfx3State,
+    hwnd: u64,
+    margins: [i32; 4],
+) -> i32 needs { Win32T3Gfx3Host } {
+    if st.destroyed || hwnd == 0u64 { return E_HANDLE }
+    let .Some(win) = Win32T3Gfx3Host.window_info(hwnd) else { return E_HANDLE }
+    if win.message_only || win.destroying { return E_HANDLE }
+    if (win.style & WS_CHILD) != 0u32 { return E_INVALIDARG }
+    let full = margins[0] < 0i32 || margins[1] < 0i32 || margins[2] < 0i32 || margins[3] < 0i32
+    let f = frame_take_or_new(mut st, win)
+    f.margins = if full { [-1i32, -1i32, -1i32, -1i32] } else { margins }
+    if !frame_is_empty(f) {
+        st.frames.insert(win.hwnd, move f)
+    }
+    S_OK
+}
+
 priv fn sync_host_accent(
     mut st: Win32T3Gfx3State,
     win: WindowInfo,

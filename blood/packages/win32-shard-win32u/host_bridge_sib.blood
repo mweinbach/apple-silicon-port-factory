@@ -1082,15 +1082,20 @@ priv fn sib_f_sw_cursor(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> boo
     }
 }
 
-priv fn sib_f_dconn_peer(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    sh.with { tbl =>
-        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
-            .Claimed { lease, value } => {
-                let r = if !value.is_empty() { win32_win32u_f.connected_peer_id(value[0]) } else { .None }
-                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
-                r
+priv fn sib_f_dconn_peer(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    provide { WaveWin32uFHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    let r = if !value.is_empty() { win32_win32u_f.connected_peer_id_pruned(mut value[0]) } else { .None }
+                    tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                    r
+                }
+                .Invalid | .Reentrant | .Contended => .None
             }
-            .Invalid | .Reentrant | .Contended => .None
         }
     }
 }

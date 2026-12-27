@@ -153,6 +153,7 @@ pub service Win32uFHost default Win32uFHost.Unavailable {
     fn heap_size(ptr: u64) -> Option<u64>
     fn reserve_commit_guest_section(aligned_len: u64) -> Option<(u64, u64)>
     fn release_guest_section(base: u64, len: u64)
+    fn protect_guest_ro(base: u64, len: u64) -> bool
     fn section_gen_matches(base: u64, gen: u64) -> bool
     fn ntstatus_to_dos_error(status: i32) -> u32
 
@@ -179,6 +180,9 @@ pub service Win32uFHost default Win32uFHost.Unavailable {
     fn alloc_kernel_handle(kind: OwnedHandleKind, obj_id: u64) -> u64
     fn close_kernel_handle(handle: u64)
     fn is_any_kernel_handle(handle: u64) -> bool
+    fn conn_obj_live(obj_id: u64) -> bool
+    fn release_conn_keep(obj_id: u64)
+    fn conn_handle_obj_id(handle: u64) -> u64
     fn resolve_event(handle: u64, need_modify: bool) -> EventResolve
     fn create_notification_event(manual_reset: bool, initial_signaled: bool) -> Option<(u64, u64)>
     fn signal_event(obj_id: u64)
@@ -190,6 +194,7 @@ pub service Win32uFHost default Win32uFHost.Unavailable {
     fn open_token_section_handle(section_id: u64) -> u64
     fn token_section_is_mapped(section_id: u64) -> bool
     fn duplicate_object_to_self(source: u64) -> Result<u64, i32>
+    fn duplicate_object_with_access(source: u64, access: u32) -> Result<u64, i32>
     fn can_duplicate_comp_handle(handle: u64) -> bool
     fn is_readable_disk_file(handle: u64) -> bool
 
@@ -439,6 +444,7 @@ pub layer Win32uFHost.Unavailable: Win32uFHost needs { port_guest_mem.GuestMemSy
     fn heap_size(_ptr: u64) -> Option<u64> { .None }
     fn reserve_commit_guest_section(_aligned_len: u64) -> Option<(u64, u64)> { .None }
     fn release_guest_section(_base: u64, _len: u64) {}
+    fn protect_guest_ro(_base: u64, _len: u64) -> bool { false }
     fn section_gen_matches(_base: u64, gen: u64) -> bool { gen == 0u64 }
     fn ntstatus_to_dos_error(status: i32) -> u32 { fallback_ntstatus_to_dos(status) }
 
@@ -463,6 +469,9 @@ pub layer Win32uFHost.Unavailable: Win32uFHost needs { port_guest_mem.GuestMemSy
     fn alloc_kernel_handle(_kind: OwnedHandleKind, _obj_id: u64) -> u64 { 0u64 }
     fn close_kernel_handle(_handle: u64) {}
     fn is_any_kernel_handle(_handle: u64) -> bool { false }
+    fn conn_obj_live(_obj_id: u64) -> bool { false }
+    fn release_conn_keep(_obj_id: u64) {}
+    fn conn_handle_obj_id(_handle: u64) -> u64 { 0u64 }
     fn resolve_event(_handle: u64, _need_modify: bool) -> EventResolve { .InvalidHandle }
     fn create_notification_event(_manual_reset: bool, _initial_signaled: bool) -> Option<(u64, u64)> { .None }
     fn signal_event(_obj_id: u64) {}
@@ -474,6 +483,7 @@ pub layer Win32uFHost.Unavailable: Win32uFHost needs { port_guest_mem.GuestMemSy
     fn open_token_section_handle(_section_id: u64) -> u64 { 0u64 }
     fn token_section_is_mapped(_section_id: u64) -> bool { false }
     fn duplicate_object_to_self(_source: u64) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
+    fn duplicate_object_with_access(_source: u64, _access: u32) -> Result<u64, i32> { .Err(ST_INVALID_HANDLE) }
     fn can_duplicate_comp_handle(_handle: u64) -> bool { false }
     fn is_readable_disk_file(_handle: u64) -> bool { false }
 

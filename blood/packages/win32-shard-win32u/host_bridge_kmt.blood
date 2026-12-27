@@ -414,6 +414,12 @@ priv fn wb_kmt_digests() -> (u64, u64, u64, u64) needs {
     for i in 0u64..mons.len() {
         let m = mons[i]
         mset = wb_fnv_u64(wb_fnv_u64(mset, m.id.to_u64()), m.hmon)
+        let (wlo, whi) = if wb_shared_lookup_le(WB_SHK_W2F_MON_WORK, m.hmon) is .Some(p) {
+            p
+        } else {
+            wb_w2f_pack_rect4(m.work.l, m.work.t, m.work.r, m.work.b)
+        }
+        mset = wb_fnv_u64(wb_fnv_u64(mset, wlo), whi)
         topo = wb_fnv_u64(topo, m.id.to_u64() | (if m.primary { 1u64 << 32u32 } else { 0u64 }))
         topo = wb_fnv_u64(topo, m.frame.l.cast_unsigned().to_u64() | (m.frame.t.cast_unsigned().to_u64() << 32u32))
         topo = wb_fnv_u64(topo, m.frame.r.cast_unsigned().to_u64() | (m.frame.b.cast_unsigned().to_u64() << 32u32))
@@ -897,14 +903,18 @@ priv fn wb_kmt_resolve_surface_handle(h: u64, req_access: u32) -> Result<u64, i3
 } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    let .Some(oid) = wb_event_oid(h) else {
-        if wb_handle_kind(h).is_some() { return .Err(WB_ST_OBJECT_TYPE_MISMATCH) }
+    let .Some((k, nt_acc, _, _)) = wb_handle_info(h) else {
         return .Err(WB_ST_INVALID_HANDLE)
+    }
+    if k != 2u64 { return .Err(WB_ST_OBJECT_TYPE_MISMATCH) }
+    let .Some(oid) = wb_event_oid(h) else {
+        return .Err(WB_ST_OBJECT_TYPE_MISMATCH)
     }
     let .Some((sid, acc)) = wb_shared_lookup_le(WB_SHK_COMP_SURFACE_ID, oid) else {
         return .Err(WB_ST_OBJECT_TYPE_MISMATCH)
     }
-    if (acc & req_access.to_u64()) != req_access.to_u64() { return .Err(WB_ST_ACCESS_DENIED) }
+    let eff = wb_intersect_nt_access(wb_u32(acc), nt_acc)
+    if (eff & req_access) != req_access { return .Err(WB_ST_ACCESS_DENIED) }
     .Ok(sid)
 }
 
@@ -979,16 +989,19 @@ priv fn wb_kmt_resolve_ext_shared(h: u64) -> win32_win32u_d.HostHandleResolve ne
 } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    if wb_event_oid(h) is .Some(oid) {
-        if wb_shared_lookup_le(WB_SHK_SHARED_RES_HANDLE, oid) is .Some(p) && p.0 != 0u64 {
-            return .Shared(p.0, wb_u32(p.1))
-        }
-        if wb_shared_lookup_le(WB_SHK_SHARED_TRIGGER_ID, oid) is .Some(p) && p.0 != 0u64 {
-            return .Trigger(p.0)
+    let .Some((k, nt_acc, _, _)) = wb_handle_info(h) else { return .InvalidHandle }
+    if k == 2u64 {
+        if wb_event_oid(h) is .Some(oid) {
+            if wb_shared_lookup_le(WB_SHK_SHARED_RES_HANDLE, oid) is .Some(p) && p.0 != 0u64 {
+                return .Shared(p.0, wb_intersect_nt_access(wb_u32(p.1), nt_acc))
+            }
+            if wb_shared_lookup_le(WB_SHK_SHARED_TRIGGER_ID, oid) is .Some(p) && p.0 != 0u64 {
+                return .Trigger(p.0)
+            }
         }
         return .WrongType
     }
-    if wb_handle_kind(h).is_some() { .WrongType } else { .InvalidHandle }
+    .WrongType
 }
 
 priv fn wb_kmt_alloc_trigger_state() -> u64 needs {

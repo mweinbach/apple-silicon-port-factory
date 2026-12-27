@@ -201,6 +201,7 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
     fn heap_size(_ptr: u64) -> Option<u64> { .None }
     fn reserve_commit_guest_section(_aligned_len: u64) -> Option<(u64, u64)> { .None }
     fn release_guest_section(_base: u64, _len: u64) {}
+    fn protect_guest_ro(_base: u64, _len: u64) -> bool { false }
     fn section_gen_matches(_base: u64, gen: u64) -> bool { gen == 0u64 }
     fn ntstatus_to_dos_error(status: i32) -> u32 { fallback_ntstatus_to_dos(status) }
 
@@ -235,6 +236,9 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
         let kh = sc_r64(sc, 0x208u64)
         handle == TEST_EVT_HANDLE || handle == TEST_SURF_HANDLE || handle == TEST_OTHER_HANDLE || handle == TEST_DISK_HANDLE || (kh != 0u64 && handle == kh)
     }
+    fn conn_obj_live(_obj_id: u64) -> bool { false }
+    fn release_conn_keep(_obj_id: u64) {}
+    fn conn_handle_obj_id(_handle: u64) -> u64 { 0u64 }
     fn resolve_event(handle: u64, _need_modify: bool) -> EventResolve {
         if handle == TEST_EVT_HANDLE { .Ok { obj_id: 77u64 } }
         else if handle == TEST_OTHER_HANDLE { .WrongType }
@@ -257,6 +261,11 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
     fn open_token_section_handle(_section_id: u64) -> u64 { 0x0009_0020u64 }
     fn token_section_is_mapped(_section_id: u64) -> bool { true }
     fn duplicate_object_to_self(source: u64) -> Result<u64, i32> {
+        if source == TEST_SURF_HANDLE { .Ok(0x0009_0030u64) }
+        else if source >= 0x0008_0001u64 && source <= 0x0008_00FFu64 { .Ok(source + 0x1000u64) }
+        else { .Err(ST_INVALID_HANDLE) }
+    }
+    fn duplicate_object_with_access(source: u64, _access: u32) -> Result<u64, i32> {
         if source == TEST_SURF_HANDLE { .Ok(0x0009_0030u64) }
         else if source >= 0x0008_0001u64 && source <= 0x0008_00FFu64 { .Ok(source + 0x1000u64) }
         else { .Err(ST_INVALID_HANDLE) }
@@ -1439,6 +1448,21 @@ test "batch132 visual graph, deletion tags, rollback, and cross-device children"
             restore_deleted_resources_front(mut state, ch1, tags.view_of())
             assert has_deleted_resources(state, ch1)
             assert !has_channel_visual(state, ch1, 2u32)
+
+            // RO view fallback preserves LastError and maps payload when host returns None.
+            set_last_error(0x1234u32)
+            let rv_opt = alloc_ro_view(16u64)
+            assert rv_opt is .Some(_)
+            if rv_opt is .Some(rv) {
+                assert !rv.host_owned
+                let payload: [u8; 4] = [0x44u8, 0x43u8, 0x4Fu8, 0x4Du8]
+                assert seal_ro_view(rv, payload)
+                assert port_guest_mem.GuestMemSys.rd_u8(rv.base) == 0x44u8
+                assert get_last_error() == 0x1234u32
+                free_ro_view(rv)
+            }
+            assert get_last_error() == 0x1234u32
+
             state.destroy_with_host()
         }
     }

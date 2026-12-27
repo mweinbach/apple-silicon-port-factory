@@ -275,6 +275,114 @@ priv fn wave_t4g_vblank_wait(
     port_wave_abi.WAVE_HOST_OK
 }
 
+priv fn wave_t4g_vblank_ensure_worker(
+    ctx: WaveHostCtx,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if t4g_is_shutting_down(ctx.h) {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let need_spawn = t4g_with_shared(ctx) { mut tbl =>
+        let cur = match tbl.entries.get_view("w25:gfx:vb_worker") {
+            .Some(e) => (e.native_val, e.flags)
+            .None => (0u64, 0u64)
+        }
+        let next_ep = std.u64.wrapping_add(cur.1, 1u64)
+        if cur.0 != 0u64 {
+            tbl.entries.insert("w25:gfx:vb_worker", WaveSharedHandleEntry { native_val: 1u64, flags: next_ep, extra: [] })
+            false
+        } else {
+            tbl.entries.insert("w25:gfx:vb_worker", WaveSharedHandleEntry { native_val: 1u64, flags: next_ep, extra: [] })
+            true
+        }
+    } ?? false
+    if need_spawn {
+        let ok = runner_try_send_spawn(ctx.h, .TpWork {
+            cb: 0xFFFF_4000_5002_0000u64
+            ctx: 0u64
+            pwk: 0u64
+            group: 0u64
+        })
+        if !ok {
+            let _ = t4g_with_shared(ctx) { mut tbl =>
+                tbl.entries.insert("w25:gfx:vb_worker", WaveSharedHandleEntry { native_val: 0u64, flags: 0u64, extra: [] })
+            }
+            rep.r0 = 0u64
+            return port_wave_abi.WAVE_HOST_OK
+        }
+    }
+    rep.r0 = 1u64
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wave_t4g_vblank_worker_loop(
+    ctx: WaveHostCtx,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let exited_clean = false
+    defer {
+        if !exited_clean {
+            let _ = t4g_with_shared(ctx) { mut tbl =>
+                let ep = if tbl.entries.get_view("w25:gfx:vb_worker") is .Some(e) { e.flags } else { 0u64 }
+                tbl.entries.insert("w25:gfx:vb_worker", WaveSharedHandleEntry { native_val: 0u64, flags: ep, extra: [] })
+            }
+        }
+    }
+    loop {
+        if t4g_is_shutting_down(ctx.h) { break }
+        let seen_ep = t4g_with_shared(ctx) { mut tbl =>
+            if tbl.entries.get_view("w25:gfx:vb_worker") is .Some(e) { e.flags } else { 0u64 }
+        } ?? 0u64
+        let step = t4_call_va_args(
+            ctx,
+            port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+            0xFFFF_4000_5502_0050u64,
+            [0u64],
+        )
+        let packed: u64 = match step {
+            .Some(v) => v
+            .None => {
+                let epoch = t4g_load_epoch(ctx.h, T4G_WAKE_VBLANK_BASE)
+                t4g_wait_key(ctx.h, T4G_WAKE_VBLANK_BASE, epoch, 1_000_000u64)
+                continue
+            }
+        }
+        if packed == 0u64 {
+            let should_exit = t4g_with_shared(ctx) { mut tbl =>
+                let cur_ep = if tbl.entries.get_view("w25:gfx:vb_worker") is .Some(e) { e.flags } else { 0u64 }
+                if cur_ep != seen_ep {
+                    false
+                } else {
+                    tbl.entries.insert("w25:gfx:vb_worker", WaveSharedHandleEntry { native_val: 0u64, flags: cur_ep, extra: [] })
+                    true
+                }
+            } ?? true
+            if should_exit {
+                exited_clean = true
+                break
+            }
+            continue
+        }
+        let hz = std.num.max(u32_lo(packed), 1u32)
+        let mid = u32_lo(packed >> 32u32)
+        let raw_wait = win32_dxgi.next_vblank_wait_ns(hz)
+        let wait_ns = std.num.min(std.num.max(raw_wait + 1_000_000u64, 1_000_000u64), 50_000_000u64)
+        let wkey = T4G_WAKE_VBLANK_BASE ^ mid.to_u64()
+        let epoch = t4g_load_epoch(ctx.h, wkey)
+        t4g_wait_key(ctx.h, wkey, epoch, wait_ns)
+        if t4g_is_shutting_down(ctx.h) { break }
+        let _ = t4_call_va_args(
+            ctx,
+            port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+            0xFFFF_4000_5502_0050u64,
+            [1u64],
+        )
+    }
+    rep.r0 = 1u64
+    port_wave_abi.WAVE_HOST_OK
+}
+
 // ---------------------------------------------------------------------------
 // 0x1601:65..=68 — `IDXGIKeyedMutex` (blocking wake-bucket wait + abandonment)
 // ---------------------------------------------------------------------------
@@ -561,7 +669,11 @@ priv fn wave_op_t4_gfx(
         60u64 | 61u64 | 62u64 | 63u64 => port_wave_abi.WAVE_HOST_NOT_SUPPORTED // D3D11 duplication not yet exposed in win32-d3d11
         64u64 => wave_t4g_vblank_wait(ctx, req, mut rep)
         65u64 | 66u64 | 67u64 | 68u64 => wave_t4g_km_op(ctx, req, mut rep)
-        69u64 => port_wave_abi.WAVE_HOST_NOT_SUPPORTED // No exported host tick hook into win32-win32u-b.vblank_on_tick yet
+        69u64 => if req.a0 == 1u64 {
+            wave_t4g_vblank_worker_loop(ctx, mut rep)
+        } else {
+            wave_t4g_vblank_ensure_worker(ctx, mut rep)
+        }
         70u64 | 73u64 | 74u64 | 75u64 => wave_t4g_gl_vk_op(ctx, req, mut rep)
         76u64 | 77u64 | 78u64 => wave_t4g_kmt_sync_op(ctx, req, mut rep)
         _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED

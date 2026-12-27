@@ -53,6 +53,12 @@ priv fn wb_on_default_desktop(hwnd: u64) -> bool needs {
     port_wave_abi.WaveHostSys,
 } {
     if !wb_is_interactive_station() { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    let desk = wb_call("user32.dll", "GetThreadDesktop", [wb_tid(0u32).to_u64()]) ?? 0u64
+    let denied = desk != 0u64 && desk != WB_DEFAULT_DESKTOP
+        && (wb3d_desktop_has_windows(desk) is .Err(5u32))
+    win32_rt_base.tls_set_last_error(saved)
+    if denied { return false }
     if hwnd == 0u64 { return true }
     let .Some((wtid, _)) = wb_window_tid_pid(hwnd) else { return false }
     wb_same_desktop(wb_tid(0u32), wtid)
@@ -1009,15 +1015,18 @@ priv fn wb_flip_get_tagged(shk: u64, h: u64) -> Option<u64> needs {
     .Some(p.0)
 }
 
-priv fn wb_e_resolve_event(h: u64) -> Result<u64, u32> needs {
+priv fn wb_e_resolve_event(h: u64, req_access: u32) -> Result<u64, u32> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    match wb_handle_kind(h) {
+    match wb_handle_info(h) {
         .None => .Err(WB_ST_INVALID_HANDLE.cast_unsigned())
-        .Some(2u64) => {
+        .Some((2u64, nt_acc, _, _)) => {
             if wb_event_oid(h) is .Some(raw_oid) && wb_is_tagged_fake_event(raw_oid) {
                 return .Err(WB_ST_OBJECT_TYPE_MISMATCH.cast_unsigned())
+            }
+            if (nt_acc & req_access) != req_access {
+                return .Err(WB_ST_ACCESS_DENIED.cast_unsigned())
             }
             let .Some(oid) = wb_event_from_handle_reg(h) else {
                 return .Err(WB_ST_INVALID_HANDLE.cast_unsigned())
@@ -1057,18 +1066,74 @@ priv fn wb_f_alloc_kernel_handle(
     if kind is .DCompSync && obj_id != 0u64 {
         let _ = wb_shared_reg_le(WB_SHK_F_SYNC_EVENT, obj_id, oid, 0u64)
     }
+    if kind is .DCompConnection && obj_id != 0u64 {
+        if wb_dup_handle_self(h) is .Ok(keep) && keep != 0u64 {
+            let _ = wb_shared_reg_le(WB_SHK_W25_CONN_KEEP, obj_id, keep, oid)
+        }
+    }
     h
 }
 
-priv fn wb_f_resolve_event(handle: u64) -> win32_win32u_f.EventResolve needs {
+priv fn wb_f_conn_obj_live(obj_id: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    match wb_handle_kind(handle) {
+    if obj_id == 0u64 { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some((keep, _)) = wb_shared_lookup_le(WB_SHK_W25_CONN_KEEP, obj_id) else {
+        return false
+    }
+    if keep == 0u64 {
+        wb_shared_remove_le(WB_SHK_W25_CONN_KEEP, obj_id)
+        return false
+    }
+    if wb_handle_info(keep) is .Some((2u64, _, rc, _)) && rc > 1u32 {
+        return true
+    }
+    wb_shared_remove_le(WB_SHK_W25_CONN_KEEP, obj_id)
+    let _ = wb_close_handle(keep)
+    false
+}
+
+priv fn wb_f_conn_release_keep(obj_id: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if obj_id == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if wb_shared_lookup_le(WB_SHK_W25_CONN_KEEP, obj_id) is .Some((keep, _)) {
+        wb_shared_remove_le(WB_SHK_W25_CONN_KEEP, obj_id)
+        if keep != 0u64 { let _ = wb_close_handle(keep) }
+    }
+}
+
+priv fn wb_f_conn_handle_obj_id(h: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if h == 0u64 { return 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    if !(wb_handle_info(h) is .Some((2u64, _, _, _))) { return 0u64 }
+    let .Some(oid) = wb_event_oid(h) else { return 0u64 }
+    let .Some((obj_id, tag)) = wb_shared_lookup_le(WB_SHK_F_OWNED_HANDLE, oid) else { return 0u64 }
+    if tag == 2u64 { obj_id } else { 0u64 }
+}
+
+priv fn wb_f_resolve_event(handle: u64, need_modify: bool) -> win32_win32u_f.EventResolve needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb_handle_info(handle) {
         .None => .InvalidHandle
-        .Some(2u64) => {
+        .Some((2u64, nt_acc, _, _)) => {
             if wb_event_oid(handle) is .Some(raw_oid) && wb_is_tagged_fake_event(raw_oid) {
                 return .WrongType
+            }
+            if need_modify && (nt_acc & 0x0002u32) == 0u32 {
+                return .AccessDenied
             }
             let oid = wb_event_from_handle_reg(handle) ?? handle
             .Ok { obj_id: oid }

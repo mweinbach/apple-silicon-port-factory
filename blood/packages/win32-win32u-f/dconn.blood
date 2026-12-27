@@ -27,11 +27,26 @@ pub fn connected_peer_id(state: Win32uFState) -> Option<u64> {
     if !state.destroyed && conn_is_connected(state) { .Some(state.active_conn_id) } else { .None }
 }
 
-priv fn check_conn_handle(state: Win32uFState, handle: u64) -> bool {
+/// Cross-slice hook that prunes dead host-backed connection handles (preserving
+/// `LastError`) before returning the active connected peer generation ID.
+pub fn connected_peer_id_pruned(
+    mut state: Win32uFState,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if state.destroyed { return .None }
+    if state.active_conn_id != 0u64 {
+        prune_dead_conn_handles_save_le(mut state)
+    }
+    connected_peer_id(state)
+}
+
+priv fn check_conn_handle(state: Win32uFState, handle: u64) -> bool needs { Win32uFHost } {
     if !conn_is_connected(state) { return false }
     match state.local_handles.lookup(handle) {
-        .Some(e) => e.kind == .DCompConnection && e.obj_id == state.active_conn_id
-        .None => false
+        .Some(e) => {
+            if e.kind != .DCompConnection || e.obj_id != state.active_conn_id { return false }
+            !e.host_backed || Win32uFHost.is_any_kernel_handle(handle)
+        }
+        .None => Win32uFHost.conn_handle_obj_id(handle) == state.active_conn_id
     }
 }
 
@@ -88,6 +103,7 @@ priv fn release_active_connection(
 ) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
     if state.active_conn_id != id { return }
     state.active_conn_id = 0u64
+    Win32uFHost.release_conn_keep(id)
     Win32uFHost.vblank_disconnect()
     stop_redirection(mut state)
     let rescan = dwm_has_waiting_groups(state)
@@ -195,6 +211,7 @@ priv fn prune_dead_conn_handles(
             && entry.kind == .DCompConnection
             && entry.host_backed
             && !Win32uFHost.is_any_kernel_handle(h)
+            && !Win32uFHost.conn_obj_live(entry.obj_id)
         {
             dead.push(h)
         }
@@ -205,6 +222,14 @@ priv fn prune_dead_conn_handles(
             release_active_connection(mut state, entry.obj_id)
         }
     }
+}
+
+priv fn prune_dead_conn_handles_save_le(
+    mut state: Win32uFState,
+) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let saved_le = get_last_error()
+    prune_dead_conn_handles(mut state)
+    set_last_error(saved_le)
 }
 
 /// `NtDCompositionCreateConnection` (3 args) -> `NTSTATUS`.
@@ -276,14 +301,23 @@ priv fn fn_nt_dcomp_destroy_connection(
     connection: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
     let .Some(entry) = state.local_handles.lookup(connection) else {
+        let alias_oid = Win32uFHost.conn_handle_obj_id(connection)
+        if alias_oid != 0u64 {
+            Win32uFHost.close_kernel_handle(connection)
+            close_conn_obj_ref(mut state, alias_oid)
+            release_active_connection(mut state, alias_oid)
+            return ST_SUCCESS
+        }
         if Win32uFHost.is_any_kernel_handle(connection) { return ST_OBJECT_TYPE_MISMATCH }
         return ST_INVALID_HANDLE
     }
     if entry.kind != .DCompConnection { return ST_OBJECT_TYPE_MISMATCH }
     if entry.host_backed && !Win32uFHost.is_any_kernel_handle(connection) {
-        let _ = state.local_handles.remove(connection)
-        close_conn_obj_ref(mut state, entry.obj_id)
-        release_active_connection(mut state, entry.obj_id)
+        if !Win32uFHost.conn_obj_live(entry.obj_id) {
+            let _ = state.local_handles.remove(connection)
+            close_conn_obj_ref(mut state, entry.obj_id)
+            release_active_connection(mut state, entry.obj_id)
+        }
         return ST_INVALID_HANDLE
     }
     let _ = state.local_handles.remove(connection)
@@ -485,7 +519,8 @@ priv fn fn_nt_dcomp_update_pointer_capture(
     mut state: Win32uFState,
     pid: u32,
     pointer_id: u32,
-) -> i32 {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    prune_dead_conn_handles_save_le(mut state)
     if !conn_is_connected(state) { return ST_ACCESS_DENIED }
     if pid == 0u32 {
         let _ = state.pointer_owners.remove(pointer_id)
@@ -693,6 +728,7 @@ priv fn fn_nt_token_manager_open_section_and_events(
     {
         return ST_ACCESS_VIOLATION
     }
+    prune_dead_conn_handles_save_le(mut state)
     let mgr_opt: Result<TokenManagerState, i32> = if !conn_is_connected(state) {
         .Err(ST_ACCESS_DENIED)
     } else if state.token_mgr is .Some(m) {
@@ -735,9 +771,12 @@ priv fn fn_nt_token_manager_open_section_and_events(
         }
     }
     let h_sec = Win32uFHost.open_token_section_handle(mgr.section_id)
-    let h_r = Win32uFHost.duplicate_object_to_self(mgr.ready_event_id).ok() ?? mgr.ready_event_id
-    let h_s = Win32uFHost.duplicate_object_to_self(mgr.start_event_id).ok() ?? mgr.start_event_id
-    if h_sec == 0u64 {
+    let h_r = Win32uFHost.duplicate_object_with_access(mgr.ready_event_id, 0x0010_0000u32).ok() ?? 0u64
+    let h_s = Win32uFHost.duplicate_object_with_access(mgr.start_event_id, 0x0010_0002u32).ok() ?? 0u64
+    if h_sec == 0u64 || h_r == 0u64 || h_s == 0u64 {
+        if h_sec != 0u64 { Win32uFHost.close_kernel_handle(h_sec) }
+        if h_r != 0u64 { Win32uFHost.close_kernel_handle(h_r) }
+        if h_s != 0u64 { Win32uFHost.close_kernel_handle(h_s) }
         return ST_NO_MEMORY
     }
     if wr_io_u64(sec_va, h_sec) && wr_io_u64(size_va, 0x1000u64)

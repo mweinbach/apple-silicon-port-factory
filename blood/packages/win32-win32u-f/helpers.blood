@@ -495,21 +495,37 @@ priv fn scratch_free(mut state: Win32uFState, ptr: u64) needs { port_guest_mem.G
 
 priv fn alloc_ro_view(
     payload_len: u64,
-) -> Option<RoView> needs { port_guest_mem.GuestMemSys } {
+) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
     let page_len = align_up_page(max_u64(payload_len, 1u64), 0x1000u64)?
+    let saved = get_last_error()
+    defer set_last_error(saved)
+    if Win32uFHost.reserve_commit_guest_section(page_len) is .Some((base, _)) {
+        if base != 0u64 {
+            return .Some(RoView { base, len: page_len, host_owned: true })
+        }
+    }
     let .Ok(base) = try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false) else {
         return .None
     }
     .Some(RoView { base, len: page_len, host_owned: false })
 }
 
-priv fn seal_ro_view(view: RoView, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn seal_ro_view(view: RoView, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    let saved = get_last_error()
+    defer set_last_error(saved)
     if !wr_bytes(view.base, data) {
-        let _ = (try port_guest_mem.vm_free(view.base, view.len)).is_ok()
+        free_ro_view(view)
         return false
     }
+    if view.host_owned {
+        if !Win32uFHost.protect_guest_ro(view.base, view.len) {
+            free_ro_view(view)
+            return false
+        }
+        return true
+    }
     if (try port_guest_mem.vm_protect(view.base, view.len, port_guest_mem.PROT_READ)).is_err() {
-        let _ = (try port_guest_mem.vm_free(view.base, view.len)).is_ok()
+        free_ro_view(view)
         return false
     }
     true
@@ -518,7 +534,9 @@ priv fn seal_ro_view(view: RoView, data: [u8]) -> bool needs { port_guest_mem.Gu
 priv fn free_ro_view(view: RoView) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
     if view.base == 0u64 || view.len == 0u64 { return }
     if view.host_owned {
+        let saved = get_last_error()
         Win32uFHost.release_guest_section(view.base, view.len)
+        set_last_error(saved)
     } else {
         let _ = (try port_guest_mem.vm_free(view.base, view.len)).is_ok()
     }

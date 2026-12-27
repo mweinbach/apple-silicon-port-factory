@@ -416,8 +416,8 @@ priv fn wb_call_user(
         .IsValidDpiAwarenessContext => wb_call("user32.dll", "IsValidDpiAwarenessContext", [a0]) ?? 0u64
         .GetAwarenessFromDpiAwarenessContext => wb_call("user32.dll", "GetAwarenessFromDpiAwarenessContext", [a0]) ?? 0xFFFF_FFFFu64
         .GetDpiFromDpiAwarenessContext => wb_call("user32.dll", "GetDpiFromDpiAwarenessContext", [a0]) ?? 0u64
-        .LogicalToPhysicalDpiPointForWindow => wb_call("user32.dll", "LogicalToPhysicalPointForPerMonitorDPI", [a0, a1]) ?? 0u64
-        .PhysicalToLogicalDpiPointForWindow => wb_call("user32.dll", "PhysicalToLogicalPointForPerMonitorDPI", [a0, a1]) ?? 0u64
+        .LogicalToPhysicalDpiPointForWindow => wbw3b_call_ord("user32.dll", 2715u16, [a0, a1]) ?? 0u64
+        .PhysicalToLogicalDpiPointForWindow => wbw3b_call_ord("user32.dll", 2716u16, [a0, a1]) ?? 0u64
         .SetWindowRgn => wb_call("user32.dll", "SetWindowRgn", [a0, a1, a2]) ?? 0u64
         .RedrawWindow => wb_call("user32.dll", "RedrawWindow", [a0, a1, a2, a3]) ?? 0u64
         .GetForegroundWindow => wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 17u64, []) ?? 0u64
@@ -471,6 +471,29 @@ priv fn wb_call_user(
         .RegisterGhostWindow => wb_i32_u64(wb3d_window_register_ghost(a0, a1))
         .HungWindowFromGhost => wb3d_window_hung_from_ghost(a0)
         .SetImeHotKey => wb_call("user32.dll", "CliImmSetHotKey", [a0, a1, a2, a3, a4]) ?? 0u64
+        .InheritWindowMonitor => {
+            if !wb_is_window(a0) {
+                win32_rt_base.tls_set_last_error(1400u32)
+                0u64
+            } else if a1 == 0u64 {
+                let own = wb_call("user32.dll", "GetWindow", [a0, 4u64]) ?? 0u64
+                let src = if own != 0u64 { own } else { wb_uga_get_ancestor(a0, 1u32) }
+                let mon = if src != 0u64 && wb_is_window(src) {
+                    wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 1u64, [src, 2u64]) ?? 0u64
+                } else {
+                    0u64
+                }
+                wb3d_window_set_inherited_monitor(a0, mon)
+                1u64
+            } else if !wb_is_window(a1) {
+                win32_rt_base.tls_set_last_error(1400u32)
+                0u64
+            } else {
+                let mon = wb_fwd(port_wave_abi.WAVE_OP_USER32_MONITOR_DPI, 1u64, [a1, 2u64]) ?? 0u64
+                wb3d_window_set_inherited_monitor(a0, mon)
+                1u64
+            }
+        }
         _ => {
             let _ = a5
             0u64

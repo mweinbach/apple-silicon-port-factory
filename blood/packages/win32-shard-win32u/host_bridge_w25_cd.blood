@@ -763,6 +763,22 @@ priv fn wb3d_input_init_device_injection(
     let ei: [u8; 0] = []
     if wb3d_comp_call(0xE9u64, init_flags, args, ei, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
         let dh = (try port_guest_mem.rd_u64(device_va)).ok() ?? 0u64
+        if dh != 0u64 {
+            let meta = std.bytes.Bytes.with_capacity(c_usages.to_u64() * 12u64)
+            for i in 0u64..c_usages.to_u64() {
+                let o = i * 32u64
+                meta.push_u16_le(wb3d_rd_u16_le(ub, o + 2u64) ?? 0u16)
+                meta.push_u16_le(wb3d_rd_u16_le(ub, o + 4u64) ?? 0u16)
+                meta.push_u32_le((wb3d_rd_i32_le(ub, o + 8u64) ?? 0i32).cast_unsigned())
+                meta.push_u32_le((wb3d_rd_i32_le(ub, o + 12u64) ?? 0i32).cast_unsigned())
+            }
+            let r_reg = port_wave_abi.WaveHostRep.zero()
+            let _ = wb3e_op_call(
+                port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, 0u16,
+                [WB_SHK_W25_INPUT_DEV_USAGES, dh, c_usages.to_u64(), 0u64],
+                meta.view_of(), mut r_reg,
+            )
+        }
         wb6_on_input_device_added(sh, dh, rep.r1, page, ca_usage, ub, c_usages)
         1i32
     } else {
@@ -786,6 +802,39 @@ priv fn wb3d_input_inject_device_input(
     }
     let span = count.to_u64() * 12u64
     if !wb_probe(values_va, span, false) { return wb3d_fail_le_i32(WB_ERR_NOACCESS) }
+    let r_lu = port_wave_abi.WaveHostRep.zero()
+    let ei_lu: [u8; 0] = []
+    let (rc_lu, u_raw) = wb3e_op_buf(
+        port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, 0u16,
+        [WB_SHK_W25_INPUT_DEV_USAGES, device], ei_lu, 3072u64, mut r_lu,
+    )
+    if rc_lu == port_wave_abi.WAVE_HOST_OK && u_raw.len() >= 12u64 {
+        let .Some(v_raw) = wb_read_bytes(values_va, span) else {
+            return wb3d_fail_le_i32(WB_ERR_NOACCESS)
+        }
+        let vb = v_raw.view_of()
+        let ub = u_raw.view_of()
+        let nu = ub.len() / 12u64
+        for i in 0u64..count.to_u64() {
+            let vo = i * 12u64
+            let vp = wb3d_rd_u16_le(vb, vo) ?? 0u16
+            let vu = wb3d_rd_u16_le(vb, vo + 2u64) ?? 0u16
+            let vv = wb3d_rd_i32_le(vb, vo + 4u64) ?? 0i32
+            let matched = false
+            for j in 0u64..nu {
+                let uo = j * 12u64
+                let up = wb3d_rd_u16_le(ub, uo) ?? 0u16
+                let uu = wb3d_rd_u16_le(ub, uo + 2u64) ?? 0u16
+                if up == vp && uu == vu {
+                    let lmin = wb3d_rd_i32_le(ub, uo + 4u64) ?? 1i32
+                    let lmax = wb3d_rd_i32_le(ub, uo + 8u64) ?? 0i32
+                    if vv >= lmin && vv <= lmax { matched = true }
+                    break
+                }
+            }
+            if !matched { return wb3d_fail_le_i32(WB_ERR_INVALID_PARAMETER) }
+        }
+    }
     let rep = port_wave_abi.WaveHostRep.zero()
     let ei: [u8; 0] = []
     if wb3d_comp_call(0xEAu64, 0u16, [device, values_va, count.to_u64()], ei, mut rep)
@@ -967,7 +1016,10 @@ priv fn wb3d_coremsg_attach_slot(hwnd: u64, capacity: u32) -> Result<(u32, u64),
         return .Err(WB_ERR_NOT_SUPPORTED)
     }
     if rep.r0 != 0u64 {
-        .Ok((wb_u32(rep.r1), rep.r2))
+        let saved = win32_rt_base.tls_get_last_error()
+        let iocp = wb_w2f_coremsg_attach(hwnd)
+        win32_rt_base.tls_set_last_error(saved)
+        .Ok((wb_u32(rep.r1), if iocp != 0u64 { iocp } else { rep.r2 }))
     } else {
         .Err(wb_u32(rep.r1))
     }

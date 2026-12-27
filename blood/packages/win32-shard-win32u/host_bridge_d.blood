@@ -375,21 +375,20 @@ priv layer WaveWin32uEHost(
         }
         h
     } // live
-    fn inspect_process_handle(h: u64, _ra: u32) -> win32_win32u_e.ProcessHandleStatus {
+    fn inspect_process_handle(h: u64, ra: u32) -> win32_win32u_e.ProcessHandleStatus {
         if h == WB_CUR_PROC { return .CurrentSelf }
-        if wb_is_self_process(h) { return .SelfGranted }
-        match wb_handle_kind(h) {
+        match wb_handle_info(h) {
             .None => .Invalid
-            .Some(7u64) => .AccessDenied
+            .Some((7u64, acc, _, _)) => if wb_is_self_process(h) && (acc & ra) == ra { .SelfGranted } else { .AccessDenied }
             .Some(_) => .TypeMismatch
         }
     } // live
     fn check_token_not_app_container() -> Result<(), u32> { wb_check_not_app_container() } // live
     fn open_existing_file_read(wide_z_va: u64) -> u64 {
-        wb_fwd(port_wave_abi.WAVE_OP_VFS_OPEN, 0u64, [wide_z_va, 0x8000_0000u64, 1u64, 0u64, 3u64, 0x80u64, 0u64]) ?? WB_INVALID_HANDLE
+        wb_fwd(port_wave_abi.WAVE_OP_VFS_OPEN, 0u64, [wide_z_va, 0x0012_0089u64, 7u64, 0u64, 3u64, 0x80u64, 0u64]) ?? WB_INVALID_HANDLE
     } // live
     fn close_handle(h: u64) { let _ = wb_close_handle(h) } // live
-    fn resolve_event_handle(h: u64, _ra: u32) -> Result<u64, u32> { wb_e_resolve_event(h) } // live
+    fn resolve_event_handle(h: u64, ra: u32) -> Result<u64, u32> { wb_e_resolve_event(h, ra) } // live
     fn event_create(manual_reset: bool, initial_state: bool) -> Option<u64> {
         let .Some(p) = wb_event_create_pair(manual_reset, initial_state) else { return .None }
         .Some(p.1)

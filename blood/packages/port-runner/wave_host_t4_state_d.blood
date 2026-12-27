@@ -891,3 +891,38 @@ priv fn t4s_discard_pointer_frame(
     }
     t4_ok(mut rep, 1u64)
 }
+
+priv fn t4s_set_shell_boost(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let shell = t4_call_export(ctx, "user32.dll", "GetShellWindow", []) ?? 0u64
+    if shell == 0u64 { return t4_ok(mut rep, 0u64) }
+    let live = t4s_with_uga(ctx.h) { mut u =>
+        u.user32.is_live_window(shell)
+    } ?? true
+    if !live { return t4_ok(mut rep, 0u64) }
+    let enable = req.a0 != 0u64
+    let console = req.a1 != 0u64
+    let now = t4_mono_ns()
+    let was_active = t4s_with_state(ctx) { mut st =>
+        let active = st.shell_boost
+            && st.shell_boost_ns != 0u64
+            && now >= st.shell_boost_ns
+            && (now - st.shell_boost_ns) < 5_000_000_000u64
+        st.shell_boost = enable
+        st.shell_boost_ns = if enable { now } else { 0u64 }
+        active
+    } ?? false
+    if console && enable && !was_active {
+        let kva = std.sync.Shared.with(ctx.h.inner) { ri => ri.atomics.kuser_va }
+        if kva != 0u64 {
+            let pid = t4_call_export(ctx, "kernel32.dll", "GetCurrentProcessId", []) ?? 0u64
+            if pid != 0u64 {
+                port_guest_mem.GuestMemSys.wr_u64(kva + 0x338u64, pid & 0xFFFF_FFFFu64)
+            }
+        }
+    }
+    t4_ok(mut rep, 1u64)
+}

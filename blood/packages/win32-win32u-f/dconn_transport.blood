@@ -133,7 +133,7 @@ priv fn make_command_view(
     channel: u32,
     next: u64,
     data: [u8],
-) -> Option<RoView> needs { port_guest_mem.GuestMemSys } {
+) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
     let total = 40u64 + data.len()
     let view = alloc_ro_view(total)?
     let buf = std.bytes.Bytes.with_capacity(total)
@@ -719,6 +719,7 @@ priv fn fn_nt_dcomp_ref_shared_resource_on_dwm_channel(
     sys_ch_va: u64,
     res_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    prune_dead_conn_handles_save_le(mut state)
     if !conn_is_connected(state) { return ST_ACCESS_DENIED }
     if !state.dwm.channels.contains(id) {
         if channel_batch_id(state, id).is_some() { return ST_INVALID_PARAMETER }
@@ -779,6 +780,7 @@ priv fn fn_nt_dcomp_submit_dwm_batch(
     value: u64,
     sync_h: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    prune_dead_conn_handles_save_le(mut state)
     if !conn_is_connected(state) { return ST_ACCESS_DENIED }
     let full = dwm_queue_full(state, true, id)
     if !state.dwm.channels.contains(id) {
@@ -869,6 +871,7 @@ priv fn fn_nt_dcomp_begin_frame(
         le_u32(b, 0x70u64), le_u32(b, 0x74u64), le_u32(b, 0x78u64),
         le_u32(b, 0x7Cu64), le_u32(b, 0x80u64),
     ]
+    prune_dead_conn_handles_save_le(mut state)
     if !check_conn_handle(state, conn_h) {
         return if wr_io_u64(frame_id_va, 0u64) { ST_ACCESS_DENIED } else { ST_ACCESS_VIOLATION }
     }
@@ -911,6 +914,7 @@ priv fn fn_nt_dcomp_get_connection_batch(
     if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
     let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
     let out_ok = valid_io(batches_va, 8u64, true)
+    prune_dead_conn_handles_save_le(mut state)
     if !check_conn_handle(state, conn_h) { return ST_ACCESS_DENIED }
     if id != 0u64 && (!state.has_ready_frame || state.ready_frame != id) {
         if vec_u64_contains(state.drained_frames.view_of(), id) { return ST_RESOURCE_IN_USE }
@@ -948,6 +952,7 @@ priv fn fn_nt_dcomp_confirm_frame(
             ST_ACCESS_VIOLATION
         }
     }
+    prune_dead_conn_handles_save_le(mut state)
     if !check_conn_handle(state, conn_h) { return ST_ACCESS_DENIED }
     if state.drained_frames.is_empty() || state.drained_frames[0u64] != id {
         if transport_contains_frame(state, id) { return ST_RESOURCE_IN_USE }
@@ -972,6 +977,7 @@ priv fn fn_nt_dcomp_discard_frame(
     if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
     let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
     if id == 0u64 { return ST_INVALID_PARAMETER }
+    prune_dead_conn_handles_save_le(mut state)
     if !check_conn_handle(state, conn_h) { return ST_ACCESS_DENIED }
     if state.has_ready_frame && state.ready_frame == id {
         state.has_ready_frame = false
@@ -999,6 +1005,7 @@ priv fn fn_nt_dcomp_retire_frame(
     let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
     if rd_io_bytes(stats_va, 32u64).is_none() { return ST_ACCESS_VIOLATION }
     if id == 0u64 { return ST_INVALID_PARAMETER }
+    prune_dead_conn_handles_save_le(mut state)
     if !check_conn_handle(state, conn_h) { return ST_ACCESS_DENIED }
     let drop_n: u64 = 0u64
     while drop_n < state.drained_frames.len() && state.drained_frames[drop_n] < id {

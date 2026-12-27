@@ -216,10 +216,9 @@ priv fn sib_d_set_grouping(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>, ena
     sh.with { tbl =>
         match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
             .Claimed { lease, value } => {
-                if !value.is_empty() {
-                    if enabled { win32_win32u_d.initialize_window_grouping(mut value[0u64]) }
-                    else { win32_win32u_d.uninitialize_window_grouping(mut value[0u64]) }
-                }
+                if value.is_empty() { value.push(win32_win32u_d.Win32uDState.new()) }
+                if enabled { win32_win32u_d.initialize_window_grouping(mut value[0u64]) }
+                else { win32_win32u_d.uninitialize_window_grouping(mut value[0u64]) }
                 tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
             }
             .Invalid | .Reentrant | .Contended => {}
@@ -730,18 +729,19 @@ priv fn wb_nt_lookup_obj(h: u64) -> Option<win32_win32u_b.NtObjRef> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let .Some(k) = wb_handle_kind(h) else { return .None }
+    let .Some((k, nt_acc, _, _)) = wb_handle_info(h) else { return .None }
     if k == 2u64 {
         let oid = wb_event_oid(h) ?? h
         if wb_shared_lookup_le(WB_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
             let tag = (fl >> 32u32) & 0xFFu64
             let grant = ((fl >> 40u32) & 1u64) != 0u64
-            return .Some(win32_win32u_b.NtObjRef { kind: wb_nt_tag_kind(tag), obj_id, access: wb_u32(fl), is_grant: grant })
+            let eff = wb_intersect_nt_access(wb_u32(fl), nt_acc)
+            return .Some(win32_win32u_b.NtObjRef { kind: wb_nt_tag_kind(tag), obj_id, access: eff, is_grant: grant })
         }
         if wb_is_tagged_fake_event(oid) {
             return .Some(win32_win32u_b.NtObjRef { kind: .Other, obj_id: h, access: 0u32 })
         }
-        return .Some(win32_win32u_b.NtObjRef { kind: .Event, obj_id: oid, access: 0x001F_0003u32 })
+        return .Some(win32_win32u_b.NtObjRef { kind: .Event, obj_id: oid, access: nt_acc })
     }
     .Some(win32_win32u_b.NtObjRef { kind: .Other, obj_id: h, access: 0x001F_0003u32 })
 }
@@ -930,9 +930,9 @@ priv fn sib_core_lookup_nt_obj(
     if handle == WB_CUR_PROC {
         return .Process { granted_access: 0x001F_FFFFu32, is_self: true }
     }
-    match wb_handle_kind(handle) {
+    match wb_handle_info(handle) {
         .None => .Missing
-        .Some(2u64) => {
+        .Some((2u64, _, _, _)) => {
             let oid = wb_event_oid(handle) ?? handle
             if wb_shared_lookup_le(WB_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
                 let tag = (fl >> 32u32) & 0xFFu64
@@ -948,7 +948,7 @@ priv fn sib_core_lookup_nt_obj(
             }
             if wb_is_tagged_fake_event(oid) { .Other } else { .Event }
         }
-        .Some(7u64) => .Process { granted_access: 0x001F_FFFFu32, is_self: wb_is_self_process(handle) }
+        .Some((7u64, acc, _, _)) => .Process { granted_access: acc, is_self: wb_is_self_process(handle) }
         .Some(_) => .Other
     }
 }

@@ -117,10 +117,16 @@ priv fn w25_t4_gfx_verify_ops(scratch: u64) needs {
     assert wave_test_call_op(kmt, 56u64, 0x999u64, 4096u64, 0u64, 64u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
 
     // Honest NOT_SUPPORTED subops (never fake success, never -38 stub)
-    let unsup: [u64; 9] = [39u64, 60u64, 61u64, 62u64, 63u64, 69u64, 70u64, 75u64, 76u64]
-    for i in 0u64..9u64 {
+    let unsup: [u64; 8] = [39u64, 60u64, 61u64, 62u64, 63u64, 70u64, 75u64, 76u64]
+    for i in 0u64..8u64 {
         assert wave_test_call_op(kmt, unsup[i], 0u64, 0u64, 0u64, 0u64).0 == port_wave_abi.WAVE_HOST_NOT_SUPPORTED
     }
+
+    // 0x1601:69 VBlank worker ensure (enqueues a single .TpWork on the live spawn channel; idempotent)
+    let (rvbe1, rpvbe1) = wave_test_call_op(kmt, 69u64, 0u64, 0u64, 0u64, 0u64)
+    assert rvbe1 == ok && rpvbe1.r0 == 1u64
+    let (rvbe2, rpvbe2) = wave_test_call_op(kmt, 69u64, 0u64, 0u64, 0u64, 0u64)
+    assert rvbe2 == ok && rpvbe2.r0 == 1u64
 
     // 0x1601:64 VBlank pacing (1000 Hz => <= 1 ms)
     let (rvb, rpvb) = wave_test_call_op(kmt, 64u64, 0u64, 1000u64, 0u64, 0u64)

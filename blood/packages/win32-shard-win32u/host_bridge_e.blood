@@ -19,6 +19,13 @@ priv layer WaveWin32uFHost(
     fn release_guest_section(base: u64, _len: u64) {
         if base != 0u64 { let _ = wb_fwd(port_wave_abi.WAVE_OP_VM_FREE, 0u64, [base, 0u64, 0x8000u64]) }
     } // live
+    fn protect_guest_ro(base: u64, len: u64) -> bool {
+        if base == 0u64 || len == 0u64 { return false }
+        let saved = win32_rt_base.tls_get_last_error()
+        let ok = (wb_fwd(port_wave_abi.WAVE_OP_VM_PROTECT, 0u64, [base, len, 0x02u64, 0u64]) ?? 0u64) != 0u64
+        win32_rt_base.tls_set_last_error(saved)
+        ok
+    } // live
     fn section_gen_matches(base: u64, gen: u64) -> bool { wb3e_section_gen_matches(base, gen) } // live
     fn ntstatus_to_dos_error(status: i32) -> u32 { wb_ntstatus_to_dos(status) } // live
 
@@ -49,7 +56,10 @@ priv layer WaveWin32uFHost(
     fn alloc_kernel_handle(kind: win32_win32u_f.OwnedHandleKind, obj_id: u64) -> u64 { wb_f_alloc_kernel_handle(kind, obj_id) } // live
     fn close_kernel_handle(handle: u64) { let _ = wb_close_handle(handle) } // live
     fn is_any_kernel_handle(handle: u64) -> bool { wb_handle_kind(handle).is_some() } // live
-    fn resolve_event(handle: u64, _need_modify: bool) -> win32_win32u_f.EventResolve { wb_f_resolve_event(handle) } // live
+    fn conn_obj_live(obj_id: u64) -> bool { wb_f_conn_obj_live(obj_id) } // live
+    fn release_conn_keep(obj_id: u64) { wb_f_conn_release_keep(obj_id) } // live
+    fn conn_handle_obj_id(handle: u64) -> u64 { wb_f_conn_handle_obj_id(handle) } // live
+    fn resolve_event(handle: u64, need_modify: bool) -> win32_win32u_f.EventResolve { wb_f_resolve_event(handle, need_modify) } // live
     fn create_notification_event(manual_reset: bool, initial_signaled: bool) -> Option<(u64, u64)> {
         wb_event_create_pair(manual_reset, initial_signaled)
     } // live
@@ -61,9 +71,10 @@ priv layer WaveWin32uFHost(
         wb_create_pagefile_section(aligned_size)
     } // live
     fn create_token_section() -> Option<u64> { wb3e_create_token_section() } // live
-    fn open_token_section_handle(sid: u64) -> u64 { wb3e_comp_u64(0x3Du64, 0u16, [sid]) } // live
+    fn open_token_section_handle(sid: u64) -> u64 { wb3e_open_token_section_handle(sid) } // live
     fn token_section_is_mapped(sid: u64) -> bool { wb3e_comp_bool(0x3Eu64, 0u16, [sid]) } // live
     fn duplicate_object_to_self(source: u64) -> Result<u64, i32> { wb_dup_handle_self(source) } // live
+    fn duplicate_object_with_access(source: u64, access: u32) -> Result<u64, i32> { wb_dup_handle_access(source, access) } // live
     fn can_duplicate_comp_handle(h: u64) -> bool { wb_can_dup_comp_handle(h) } // live
     fn is_readable_disk_file(handle: u64) -> bool { wb_is_readable_disk_file_checked(handle) } // live
 
@@ -410,7 +421,7 @@ priv layer WaveWin32uFHost(
         let _ = wb3e_comp_u64(0x3Bu64, 0u16, [cid, if cancelled { 1u64 } else { 0u64 }])
     } // live
     fn resolve_shared_resource(h: u64) -> win32_win32u_f.SharedResResolve {
-        sib_d_shared_resolve_inner(sh, h, 0u32, false)
+        sib_d_shared_resolve_inner(sh, h, 1u32, false)
     } // live
     fn create_shared_resource(rt: u32) -> Result<(u64, bool), i32> {
         sib_d_shared_create(sh, rt)

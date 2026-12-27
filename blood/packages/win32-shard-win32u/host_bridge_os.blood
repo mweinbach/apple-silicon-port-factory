@@ -15,7 +15,7 @@ priv fn wb_close_handle(h: u64) -> bool needs {
     (wb_fwd(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, [h]) ?? 0u64) != 0u64
 }
 
-priv fn wb_handle_kind(h: u64) -> Option<u64> needs {
+priv fn wb_handle_info(h: u64) -> Option<(u64, u32, u32, u32)> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
@@ -25,9 +25,23 @@ priv fn wb_handle_kind(h: u64) -> Option<u64> needs {
         == port_wave_abi.WAVE_HOST_OK
         && rep.r0 != 0u64
     {
-        .Some(rep.r1)
+        .Some((rep.r1, wb_u32(rep.r2), wb_u32(rep.r3), wb_u32(rep.r3 >> 32u32)))
     } else {
         .None
+    }
+}
+
+priv fn wb_intersect_nt_access(stored: u32, nt_acc: u32) -> u32 {
+    if nt_acc == 0x001F_0003u32 { stored } else { stored & nt_acc }
+}
+
+priv fn wb_handle_kind(h: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb_handle_info(h) {
+        .Some((k, _, _, _)) => .Some(k)
+        .None => .None
     }
 }
 
@@ -134,6 +148,28 @@ priv fn wb_event_dup_by_oid(oid: u64, access: u32) -> u64 needs {
     let dst = port_guest_mem.GuestMemSys.rd_u64(out_va)
     wb_free(out_va, 8u64)
     if ok { dst } else { 0u64 }
+}
+
+priv fn wb_dup_handle_access(src: u64, access: u32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if src == 0u64 { return .Err(WB_ST_INVALID_HANDLE) }
+    let out_va = wb_alloc(8u64)
+    if out_va == 0u64 { return .Err(WB_ST_NOT_SUPPORTED) }
+    let fb = WB_ST_NOT_SUPPORTED.cast_unsigned().to_u64()
+    let st = wb_i32(wb_fwd(
+        port_wave_abi.WAVE_OP_HANDLE_DUP, 1u64,
+        [WB_CUR_PROC, src, WB_CUR_PROC, out_va, access.to_u64(), 0u64, 0u64],
+    ) ?? fb)
+    let dst = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    wb_free(out_va, 8u64)
+    if st >= 0i32 {
+        wb_nt_track_if_nt_obj(dst)
+        .Ok(dst)
+    } else {
+        .Err(st)
+    }
 }
 
 priv fn wb_dup_handle_self(src: u64) -> Result<u64, i32> needs {
@@ -531,7 +567,14 @@ priv fn wb_reg_read_hkcu_str(subkey: str, value_name: Option<str>) -> Option<str
     let _ = wb_fwd(port_wave_abi.WAVE_OP_REG_CLOSE_KEY, 0u64, [hk])
     let ty = port_guest_mem.GuestMemSys.rd_u32(out + 8u64)
     let res: Option<str> = if st_q == 0u32 && (ty == 1u32 || ty == 2u32) {
-        wb_read_wstr_lossy(out + 32u64, 2048u64)
+        match wb_read_wstr_lossy(out + 32u64, 2048u64) {
+            .Some(raw_s) => if ty == 2u32 {
+                .Some(wb_vfs_str(port_wave_abi.WAVE_OP_ENV_EXPAND, 2u64, raw_s) ?? raw_s)
+            } else {
+                .Some(raw_s)
+            }
+            .None => .None
+        }
     } else {
         .None
     }
