@@ -924,46 +924,29 @@ priv fn try_open_named_sync(
     expected_kind: win32_rt_base.HandleKind,
     inherit: bool,
 ) -> NamedLookup needs { port_guest_mem.GuestMemSys } {
-    let .Some(entry) = state.named_sync.remove(name) else {
-        return .NotFound
-    }
-    let live: Vec<u64> = Vec.with_capacity(entry.handles.len() + 1)
-    for h in entry.handles {
-        if nt.handles.is_live(h) {
-            live.push(h)
-        }
-    }
-    if live.is_empty() {
-        return .NotFound
-    }
-    if entry.kind != expected_kind {
-        state.named_sync.insert(name.clone(), NamedSyncEntry { kind: entry.kind, handles: move live })
-        return .TypeMismatch
-    }
-    let flags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
-    let dup = try {
-        nt.handles.duplicate_with_flags(live[0], flags)?
-    } catch {
-        e => {
-            state.named_sync.insert(name.clone(), NamedSyncEntry { kind: entry.kind, handles: move live })
-            set_last_error_raw(e.win32_code())
-            return .Opened(0)
-        }
-    }
-    live.push(dup)
-    state.named_sync.insert(name.clone(), NamedSyncEntry { kind: entry.kind, handles: move live })
-    .Opened(dup)
+    let _ = state.named_sync.len()
+    let (st, dup) = win32_ntdll.nt_lookup_or_open_named_sync(mut nt, name, expected_kind, inherit, false, true, 0u32)
+    if st == 0i32 { return .NotFound }
+    if st == win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH { return .TypeMismatch }
+    if st == win32_ntdll.STATUS_OBJECT_NAME_EXISTS { return .Opened(dup) }
+    set_last_error_from_nt(st)
+    .Opened(0)
 }
 
 priv fn register_named_sync(
     mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
     name: str,
     kind: win32_rt_base.HandleKind,
     handle: u64,
 ) {
-    let handles: Vec<u64> = Vec.with_capacity(2)
-    handles.push(handle)
-    state.named_sync.insert(name.clone(), NamedSyncEntry { kind, handles: move handles })
+    let _ = state.named_sync.len()
+    win32_ntdll.nt_register_named_sync(mut nt, name, kind, handle)
+}
+
+/// Snapshot `(name, nt_type_name)` pairs for all registered named kernel sync objects.
+pub fn list_named_sync(nt: win32_ntdll.NtdllState) -> Vec<(str, str)> {
+    win32_ntdll.nt_list_named_sync(nt)
 }
 
 priv fn read_opt_sync_name(
@@ -1050,7 +1033,7 @@ priv fn create_event_common(
     }
     let handle = guest_read_u64(out_va) ?? 0
     if name_opt is .Some(name) && handle != 0 {
-        register_named_sync(mut state, name, .Event, handle)
+        register_named_sync(mut state, mut nt, name, .Event, handle)
     }
     set_last_error_raw(ERROR_SUCCESS)
     handle
@@ -1208,7 +1191,7 @@ priv fn create_mutex_common(
     if st < 0 { set_last_error_from_nt(st); return 0 }
     let handle = guest_read_u64(out_va) ?? 0
     if name_opt is .Some(name) && handle != 0 {
-        register_named_sync(mut state, name, .Mutex, handle)
+        register_named_sync(mut state, mut nt, name, .Mutex, handle)
     }
     set_last_error_raw(ERROR_SUCCESS)
     handle
@@ -1295,7 +1278,7 @@ priv fn create_semaphore_common(
     if st < 0 { set_last_error_from_nt(st); return 0 }
     let handle = guest_read_u64(out_va) ?? 0
     if name_opt is .Some(name) && handle != 0 {
-        register_named_sync(mut state, name, .Semaphore, handle)
+        register_named_sync(mut state, mut nt, name, .Semaphore, handle)
     }
     set_last_error_raw(ERROR_SUCCESS)
     handle
@@ -1390,7 +1373,7 @@ priv fn create_timer_common(
     if st < 0 { set_last_error_from_nt(st); return 0 }
     let handle = guest_read_u64(out_va) ?? 0
     if name_opt is .Some(name) && handle != 0 {
-        register_named_sync(mut state, name, .Timer, handle)
+        register_named_sync(mut state, mut nt, name, .Timer, handle)
     }
     set_last_error_raw(ERROR_SUCCESS)
     handle

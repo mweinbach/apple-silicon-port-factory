@@ -1092,6 +1092,69 @@ pub fn get_file_time(
     1
 }
 
+priv fn read_opt_filetime_arg(va: u64) -> Result<Option<u64>, u32> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .Ok(.None) }
+    let .Some(v) = guest_read_u64(va) else { return .Err(ERROR_NOACCESS) }
+    if v == 0u64 || v == 0xFFFF_FFFF_FFFF_FFFFu64 || v == 0xFFFF_FFFF_FFFF_FFFEu64 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(v))
+}
+
+/// `SetFileTime(hFile, lpCreationTime, lpLastAccessTime, lpLastWriteTime)`.
+pub fn set_file_time_full(
+    mut nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    ctime_va: u64,
+    atime_va: u64,
+    mtime_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    let host_opt: Option<str> = match nt.handles.get(h_file) {
+        .Some(.File(f)) => .Some(f.host_path.clone())
+        _ => .None
+    }
+    let .Some(host_path) = host_opt else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let ct = match read_opt_filetime_arg(ctime_va) { .Ok(v) => v, .Err(e) => { set_last_error_raw(e); return 0 } }
+    let at = match read_opt_filetime_arg(atime_va) { .Ok(v) => v, .Err(e) => { set_last_error_raw(e); return 0 } }
+    let mt = match read_opt_filetime_arg(mtime_va) { .Ok(v) => v, .Err(e) => { set_last_error_raw(e); return 0 } }
+    if ct.is_none() && at.is_none() && mt.is_none() {
+        return 1
+    }
+    if !host_path.is_empty() && host_path != "/dev/null" {
+        let a_ts: Option<std.time.Timestamp> = match at {
+            .Some(ft) => match win32_ntdll.filetime_to_timestamp(ft) {
+                .Some(ts) => .Some(ts)
+                .None => { set_last_error_raw(ERROR_INVALID_PARAMETER); return 0 }
+            }
+            .None => .None
+        }
+        let m_ts: Option<std.time.Timestamp> = match mt {
+            .Some(ft) => match win32_ntdll.filetime_to_timestamp(ft) {
+                .Some(ts) => .Some(ts)
+                .None => { set_last_error_raw(ERROR_INVALID_PARAMETER); return 0 }
+            }
+            .None => .None
+        }
+        let st_res: Result<(), std.sys.IoError> = match (a_ts, m_ts) {
+            (.Some(av), .Some(mv)) => try std.sys.Fs.set_times(host_path, .At { value: av }, .At { value: mv })
+            (.Some(av), .None) => try std.sys.Fs.set_times(host_path, .At { value: av }, .Omit)
+            (.None, .Some(mv)) => try std.sys.Fs.set_times(host_path, .Omit, .At { value: mv })
+            (.None, .None) => .Ok(())
+        }
+        if st_res is .Err(e) {
+            set_last_error_raw(map_io_error(e))
+            return 0
+        }
+        if ct.is_some() || at.is_some() {
+            nt.set_file_time_override(host_path, ct.is_some(), ct ?? 0u64, at.is_some(), at ?? 0u64)
+        }
+    }
+    1
+}
+
 /// `OpenSemaphoreW(dwDesiredAccess, bInheritHandle, lpName)`.
 pub fn open_semaphore_w(
     mut state: Kernel32State,

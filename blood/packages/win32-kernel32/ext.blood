@@ -869,13 +869,19 @@ pub fn copy_file_w_cached(
 }
 
 priv fn move_file_hosts(
+    nt: win32_ntdll.NtdllState,
     src_host: str,
     dst_host: str,
     flags: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let replace = (flags & MOVEFILE_REPLACE_EXISTING) != 0u32
-    if !replace && (try std.sys.Fs.stat(dst_host)).is_ok() {
+    let dst_exists = (try std.sys.Fs.stat(dst_host)).is_ok()
+    if !replace && dst_exists {
         set_last_error_raw(ERROR_ALREADY_EXISTS)
+        return 0
+    }
+    if !nt.can_delete_host_path(src_host) || (replace && dst_exists && !nt.can_delete_host_path(dst_host)) {
+        set_last_error_raw(win32_ntdll.ERROR_SHARING_VIOLATION)
         return 0
     }
     match (try std.sys.Fs.rename(src_host, dst_host)) {
@@ -903,7 +909,7 @@ pub fn move_file_ex_w(
     let .Some(dst) = read_guest_wstr(dst_va, ERROR_PATH_NOT_FOUND) else { return 0 }
     let .Some(src_host) = resolve_ci_imm(nt, src) else { return 0 }
     let .Some(dst_host) = resolve_ci_imm(nt, dst) else { return 0 }
-    move_file_hosts(src_host, dst_host, flags)
+    move_file_hosts(nt, src_host, dst_host, flags)
 }
 
 /// `MoveFileExW` with cached VFS lookup and invalidation on rename/move.
@@ -923,7 +929,7 @@ pub fn move_file_ex_w_cached(
         .Ok(meta) => meta.kind is .Dir
         .Err(_) => false
     }
-    let ok = move_file_hosts(src_host, dst_host, flags)
+    let ok = move_file_hosts(nt, src_host, dst_host, flags)
     if ok != 0 {
         if src_is_dir {
             nt.vfs.clear_dir_cache()

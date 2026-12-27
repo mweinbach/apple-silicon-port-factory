@@ -34,6 +34,15 @@ priv fn load_library_str(
     h_file: u64,
     dw_flags: u32,
 ) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    load_library_str_with_search(name, h_file, dw_flags, .None)
+}
+
+priv fn load_library_str_with_search(
+    name: str,
+    h_file: u64,
+    dw_flags: u32,
+    search_path: Option<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
     if h_file != 0 {
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
@@ -43,7 +52,7 @@ priv fn load_library_str(
         return 0
     }
     let base = try {
-        win32_ntdll.LoaderHooks.load_dll(.None, dw_flags, name)?
+        win32_ntdll.LoaderHooks.load_dll(search_path, dw_flags, name)?
     } catch {
         e => {
             set_last_error_from_nt(e.to_ntstatus())
@@ -90,6 +99,36 @@ pub fn load_library_ex_w(
     }
     let .Some(name) = read_guest_wstr(lp_lib_name, ERROR_MOD_NOT_FOUND) else { return 0 }
     load_library_str(name, h_file, dw_flags)
+}
+
+/// `LoadLibraryExA` with an optional extra search path (e.g. `SetDllDirectoryW`).
+pub fn load_library_ex_a_search(
+    lp_lib_name: u64,
+    h_file: u64,
+    dw_flags: u32,
+    search_path: Option<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if h_file != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(name) = read_guest_cstr(lp_lib_name, ERROR_MOD_NOT_FOUND) else { return 0 }
+    load_library_str_with_search(name, h_file, dw_flags, search_path)
+}
+
+/// `LoadLibraryExW` with an optional extra search path (e.g. `SetDllDirectoryW`).
+pub fn load_library_ex_w_search(
+    lp_lib_name: u64,
+    h_file: u64,
+    dw_flags: u32,
+    search_path: Option<str>,
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_ntdll.LoaderHooks } {
+    if h_file != 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(name) = read_guest_wstr(lp_lib_name, ERROR_MOD_NOT_FOUND) else { return 0 }
+    load_library_str_with_search(name, h_file, dw_flags, search_path)
 }
 
 /// `LoadLibraryA(lpLibFileName)`.

@@ -117,9 +117,22 @@ priv fn np_buf_consume_msgs_bytes(mut b: NamedPipeBuf, count: u64) {
     }
 }
 
+@derive(Copy, Eq)
+priv struct PendingPipeRead {
+    h_file: u64
+    buf_va: u64
+    want: u64
+    ov_va: u64
+    h_event: u64
+    skip_iocp: bool
+    msg_mode: bool
+}
+
 priv struct NamedPipeConn {
     s2c: NamedPipeBuf
     c2s: NamedPipeBuf
+    pending_s2c: Vec<PendingPipeRead> = []
+    pending_c2s: Vec<PendingPipeRead> = []
     server_open: bool
     client_open: bool
     disconnected_by_server: bool
@@ -696,9 +709,13 @@ pub fn disconnect_named_pipe(
             np_buf_clear(mut conn.c2s)
             conn.server_open = false
             conn.disconnected_by_server = true
+            let dropped_s2c = std.mem.replace(mut conn.pending_s2c, [])
+            let dropped_c2s = std.mem.replace(mut conn.pending_c2s, [])
             if conn.client_open {
                 state.named_pipes.conns.insert(cid, move conn)
             }
+            for pr in dropped_s2c { complete_overlapped_io(nt, pr.ov_va, pr.h_event, STATUS_PIPE_BROKEN, 0u64) }
+            for pr in dropped_c2s { complete_overlapped_io(nt, pr.ov_va, pr.h_event, STATUS_PIPE_BROKEN, 0u64) }
         }
     }
     srv.conn_id = 0u64
@@ -748,6 +765,25 @@ pub fn wait_named_pipe_w(
     wait_named_pipe_common(state, name_va, true)
 }
 
+priv fn np_cancel_pending_reads(
+    nt: win32_ntdll.NtdllState,
+    mut list: Vec<PendingPipeRead>,
+    ov_filter: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if list.is_empty() { return false }
+    let prev = std.mem.replace(mut list, [])
+    let any = false
+    for pr in prev {
+        if ov_filter == 0u64 || pr.ov_va == ov_filter {
+            complete_overlapped_io(nt, pr.ov_va, pr.h_event, STATUS_CANCELLED_NP, 0u64)
+            any = true
+        } else {
+            list.push(pr)
+        }
+    }
+    any
+}
+
 priv fn np_cancel_io(
     mut state: Kernel32State,
     nt: win32_ntdll.NtdllState,
@@ -755,15 +791,30 @@ priv fn np_cancel_io(
     ov_filter: u64,
 ) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
     let .Some(raw) = resolve_k32_ext_handle(state, h_pipe) else { return .None }
-    let sid = match state.k32_handles.get(raw) {
-        .Some(.NamedPipeServer(id)) => id
-        .Some(.NamedPipeClient(_)) => return .Some(false)
-        _ => return .None
+    match state.k32_handles.get(raw) {
+        .Some(.NamedPipeServer(sid)) => {
+            let .Some(srv) = state.named_pipes.servers.remove(sid) else { return .None }
+            let cancelled = np_cancel_pending_connect(nt, mut srv, ov_filter)
+            let cid = srv.conn_id
+            state.named_pipes.servers.insert(sid, move srv)
+            if cid != 0u64 && state.named_pipes.conns.remove(cid) is .Some(conn) {
+                if np_cancel_pending_reads(nt, mut conn.pending_c2s, ov_filter) { cancelled = true }
+                state.named_pipes.conns.insert(cid, move conn)
+            }
+            .Some(cancelled)
+        }
+        .Some(.NamedPipeClient(cid_k)) => {
+            let .Some(cli) = state.named_pipes.clients.get_view(cid_k) else { return .Some(false) }
+            let cid = cli.conn_id
+            let cancelled = false
+            if cid != 0u64 && state.named_pipes.conns.remove(cid) is .Some(conn) {
+                cancelled = np_cancel_pending_reads(nt, mut conn.pending_s2c, ov_filter)
+                state.named_pipes.conns.insert(cid, move conn)
+            }
+            .Some(cancelled)
+        }
+        _ => .None
     }
-    let .Some(srv) = state.named_pipes.servers.remove(sid) else { return .None }
-    let cancelled = np_cancel_pending_connect(nt, mut srv, ov_filter)
-    state.named_pipes.servers.insert(sid, move srv)
-    .Some(cancelled)
 }
 
 priv fn np_finalize_server(mut state: Kernel32State, sid: u64) needs { port_guest_mem.GuestMemSys } {
@@ -784,6 +835,14 @@ priv fn np_finalize_server(mut state: Kernel32State, sid: u64) needs { port_gues
     if srv.conn_id != 0u64 {
         if state.named_pipes.conns.remove(srv.conn_id) is .Some(conn) {
             conn.server_open = false
+            for pr in conn.pending_c2s {
+                let _ = guest_write_u64(pr.ov_va, STATUS_CANCELLED_NP.cast_unsigned().to_u64())
+            }
+            conn.pending_c2s.clear()
+            for pr in conn.pending_s2c {
+                let _ = guest_write_u64(pr.ov_va, STATUS_PIPE_BROKEN.cast_unsigned().to_u64())
+            }
+            conn.pending_s2c.clear()
             if conn.client_open {
                 state.named_pipes.conns.insert(srv.conn_id, move conn)
             }
@@ -791,10 +850,18 @@ priv fn np_finalize_server(mut state: Kernel32State, sid: u64) needs { port_gues
     }
 }
 
-priv fn np_finalize_client(mut state: Kernel32State, cid: u64) {
+priv fn np_finalize_client(mut state: Kernel32State, cid: u64) needs { port_guest_mem.GuestMemSys } {
     let .Some(cli) = state.named_pipes.clients.remove(cid) else { return }
     if state.named_pipes.conns.remove(cli.conn_id) is .Some(conn) {
         conn.client_open = false
+        for pr in conn.pending_s2c {
+            let _ = guest_write_u64(pr.ov_va, STATUS_CANCELLED_NP.cast_unsigned().to_u64())
+        }
+        conn.pending_s2c.clear()
+        for pr in conn.pending_c2s {
+            let _ = guest_write_u64(pr.ov_va, STATUS_PIPE_BROKEN.cast_unsigned().to_u64())
+        }
+        conn.pending_c2s.clear()
         if conn.server_open {
             state.named_pipes.conns.insert(cli.conn_id, move conn)
         }
@@ -954,7 +1021,27 @@ priv fn np_read_file(
     } else {
         np_read_from_buf(mut conn.s2c, conn.is_message_type, msg_mode, peer_open, lp_buffer, want)
     }
+    let queued_pending = false
+    if lp_overlapped != 0u64 && peer_open && (read_mode & PIPE_NOWAIT) == 0u32 && res == .Err(ERROR_NO_DATA) {
+        let _ = guest_write_u64(lp_overlapped, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
+        let _ = guest_write_u64(lp_overlapped + 8u64, 0u64)
+        let pr = PendingPipeRead {
+            h_file
+            buf_va: lp_buffer
+            want
+            ov_va: lp_overlapped
+            h_event
+            skip_iocp: (raw_ev & 1u64) != 0u64
+            msg_mode
+        }
+        if is_server { conn.pending_c2s.push(pr) } else { conn.pending_s2c.push(pr) }
+        queued_pending = true
+    }
     state.named_pipes.conns.insert(conn_id, move conn)
+    if queued_pending {
+        set_last_error_raw(win32_abi_core.ERROR_IO_PENDING)
+        return 0u32
+    }
     match res {
         .Ok((take, more)) => {
             guest_write_opt_u32(bytes_read_va, take.to_u32())
@@ -1034,7 +1121,35 @@ priv fn np_write_file(
     } else {
         np_write_to_buf(mut conn.c2s, conn.is_message_type, lp_buffer, want)
     }
+    let completed_reads: Vec<(PendingPipeRead, u64, bool)> = []
+    if res.is_ok() {
+        let q = if is_server {
+            std.mem.replace(mut conn.pending_s2c, [])
+        } else {
+            std.mem.replace(mut conn.pending_c2s, [])
+        }
+        let rem_q: Vec<PendingPipeRead> = []
+        for pr in q {
+            let rd = if is_server {
+                np_read_from_buf(mut conn.s2c, conn.is_message_type, pr.msg_mode, true, pr.buf_va, pr.want)
+            } else {
+                np_read_from_buf(mut conn.c2s, conn.is_message_type, pr.msg_mode, true, pr.buf_va, pr.want)
+            }
+            match rd {
+                .Ok((take, more)) => completed_reads.push((pr, take, more))
+                .Err(_) => rem_q.push(pr)
+            }
+        }
+        if is_server { conn.pending_s2c = move rem_q } else { conn.pending_c2s = move rem_q }
+    }
     state.named_pipes.conns.insert(conn_id, move conn)
+    for (pr, take, more) in completed_reads {
+        let st = if more { win32_abi_core.STATUS_BUFFER_OVERFLOW } else { 0i32 }
+        complete_overlapped_io(nt, pr.ov_va, pr.h_event, st, take)
+        if !pr.skip_iocp && pr.h_file != 0u64 {
+            iocp_notify_handle_completion(state, pr.h_file, take.to_u32(), pr.ov_va)
+        }
+    }
     match res {
         .Ok(()) => {
             guest_write_opt_u32(bytes_written_va, n_bytes)

@@ -410,13 +410,14 @@ priv fn move_file_checked(
         return report_result(try Kernel32BHost.reserve_delete_check(src))
     }
     let replace = (flags & MOVEFILE_REPLACE_EXISTING) != 0u32
-    if Kernel32BHost.path_symlink_exists(dst) && !replace {
+    let dst_exists = Kernel32BHost.path_symlink_exists(dst)
+    if dst_exists && !replace {
         return fail_bool(ERROR_ALREADY_EXISTS)
     }
     if (try Kernel32BHost.reserve_delete_check(src)) is .Err(e) {
         return fail_bool(e.code)
     }
-    if (try Kernel32BHost.reserve_delete_check(dst)) is .Err(e) {
+    if dst_exists && (try Kernel32BHost.reserve_delete_check(dst)) is .Err(e) {
         return fail_bool(e.code)
     }
     let ok = match (try Kernel32BHost.rename_file(src, dst, replace)) {

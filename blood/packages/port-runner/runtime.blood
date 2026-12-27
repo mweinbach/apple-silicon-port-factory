@@ -6228,8 +6228,12 @@ priv layer RunnerLoaderHooks(
                     let full_p = m.state.modules[i].full_path.clone()
                     let mod_n = m.state.modules[i].name.clone()
                     let cur_rc = m.state.modules[i].ref_count
-                    let is_fixed = m.state.modules[i].pinned || m.state.modules[i].is_builtin || cur_rc == port_mapper.PINNED_REF_COUNT
-                    let entry = if m.state.modules[i].initialized && m.state.modules[i].entry_rva != 0u32 {
+                    let is_bi = m.state.modules[i].is_builtin
+                    let is_fixed = m.state.modules[i].pinned || cur_rc == port_mapper.PINNED_REF_COUNT
+                    if !is_fixed && cur_rc == 0u32 {
+                        break
+                    }
+                    let entry = if !is_bi && m.state.modules[i].initialized && m.state.modules[i].entry_rva != 0u32 {
                         base_va + m.state.modules[i].entry_rva.to_u64()
                     } else {
                         0u64
@@ -6240,7 +6244,7 @@ priv layer RunnerLoaderHooks(
                             m.state.modules[i].ref_count = cur_rc - 1u32
                         } else if cur_rc == 1u32 {
                             m.state.modules[i].ref_count = 0u32
-                            should_detach = true
+                            should_detach = !is_bi
                         }
                     }
                     out = .Some((base_va, sz_img, full_p, mod_n, should_detach, entry))
@@ -6286,7 +6290,7 @@ priv layer RunnerLoaderHooks(
         }
         let found: Option<u64> = with_mapper(h) { mut slot =>
             if slot is .Some(m) {
-                if m.find_module(base_name) is .Some(lm) {
+                if m.find_module(base_name) is .Some(lm) && lm.ref_count > 0u32 {
                     return .Some(lm.base)
                 }
             }
@@ -7165,36 +7169,50 @@ priv fn dispatch_kernel32_call_body(
             return .Continue { rax: v }
         }
     }
+    if id == win32_kernel32.EXP_GET_USER_DEFAULT_LCID {
+        if runner_query_user_default_lcid(h) is .Some(v) {
+            return .Continue { rax: v }
+        }
+        return .Continue { rax: 0x0409u64 }
+    }
     if id == win32_kernel32.EXP_LOAD_LIBRARY_A {
         if check_explicit_load_library_wrong_arch(h, args.arg(0u64), false) {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_BAD_EXE_FORMAT)
             return .Continue { rax: 0u64 }
         }
-        return .Continue { rax: win32_kernel32.load_library_a(args.arg(0u64)) }
+        return .Continue { rax: win32_kernel32.load_library_ex_a_search(args.arg(0u64), 0u64, 0u32, runner_query_dll_dir(h, 0u32)) }
     }
     if id == win32_kernel32.EXP_LOAD_LIBRARY_W {
         if check_explicit_load_library_wrong_arch(h, args.arg(0u64), true) {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_BAD_EXE_FORMAT)
             return .Continue { rax: 0u64 }
         }
-        return .Continue { rax: win32_kernel32.load_library_w(args.arg(0u64)) }
+        return .Continue { rax: win32_kernel32.load_library_ex_w_search(args.arg(0u64), 0u64, 0u32, runner_query_dll_dir(h, 0u32)) }
     }
     if id == win32_kernel32.EXP_LOAD_LIBRARY_EX_A {
         if check_explicit_load_library_wrong_arch(h, args.arg(0u64), false) {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_BAD_EXE_FORMAT)
             return .Continue { rax: 0u64 }
         }
-        return .Continue { rax: win32_kernel32.load_library_ex_a(args.arg(0u64), args.arg(1u64), args.u32(2u64)) }
+        let fl = args.u32(2u64)
+        return .Continue { rax: win32_kernel32.load_library_ex_a_search(args.arg(0u64), args.arg(1u64), fl, runner_query_dll_dir(h, fl)) }
     }
     if id == win32_kernel32.EXP_LOAD_LIBRARY_EX_W {
         if check_explicit_load_library_wrong_arch(h, args.arg(0u64), true) {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_BAD_EXE_FORMAT)
             return .Continue { rax: 0u64 }
         }
-        return .Continue { rax: win32_kernel32.load_library_ex_w(args.arg(0u64), args.arg(1u64), args.u32(2u64)) }
+        let fl = args.u32(2u64)
+        return .Continue { rax: win32_kernel32.load_library_ex_w_search(args.arg(0u64), args.arg(1u64), fl, runner_query_dll_dir(h, fl)) }
     }
     if id == win32_kernel32.EXP_GET_PROC_ADDRESS {
         return .Continue { rax: win32_kernel32.get_proc_address(args.arg(0u64), args.arg(1u64)) }
+    }
+    if (id == win32_kernel32.EXP_GET_MODULE_HANDLE_EX_A || id == win32_kernel32.EXP_GET_MODULE_HANDLE_EX_W)
+        && (args.u32(0u64) & 4u32) != 0u32
+        && runner_is_unloaded_module_addr(h, args.arg(1u64), args.arg(2u64))
+    {
+        return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_FREE_LIBRARY {
         let hmod = args.arg(0u64)
@@ -7225,7 +7243,20 @@ priv fn dispatch_kernel32_call_body(
         return .Continue { rax: win32_kernel32.init_once_execute_once(args.arg(0u64), args.arg(1u64), args.arg(2u64), args.arg(3u64)).to_u64() }
     }
     if id == win32_kernel32.EXP_QUEUE_USER_WORK_ITEM {
-        return .Continue { rax: win32_kernel32.queue_user_work_item(args.arg(0u64), args.arg(1u64), args.u32(2u64)).to_u64() }
+        let fn_va = args.arg(0u64)
+        let ctx_va = args.arg(1u64)
+        let flags = args.u32(2u64)
+        if fn_va == 0u64 || (flags & 0xFE08u32) != 0u32 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+            return .Continue { rax: 0u64 }
+        }
+        if (flags & 0xFFFF_FFEEu32) != 0u32 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_SUPPORTED)
+            return .Continue { rax: 0u64 }
+        }
+        let sreq = win32_kernel32.SpawnThreadRequest { start_va: fn_va, param: ctx_va }
+        let th = spawn_guest_thread_full(h, sreq, false, true)
+        return .Continue { rax: if th != 0u64 { 1u64 } else { 0u64 } }
     }
     if id == win32_kernel32.EXP_GET_LAST_ERROR {
         return .Continue { rax: win32_kernel32.get_last_error().to_u64() }
@@ -7325,7 +7356,7 @@ priv fn dispatch_kernel32_call_body(
         return .Continue { rax: 0u64 }
     }
     if id == win32_kernel32.EXP_OPEN_THREAD {
-        return .Continue { rax: open_guest_thread(h, args.u32(2u64)) }
+        return .Continue { rax: runner_open_thread_with_closed_alive(h, args.u32(2u64)) }
     }
     if id == win32_kernel32.EXP_SET_THREAD_AFFINITY_MASK && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: 1u64 }
@@ -7448,7 +7479,13 @@ priv fn dispatch_kernel32_call_body(
         }
     }
     if id == win32_kernel32.EXP_CREATE_IO_COMPLETION_PORT {
-        return dispatch_create_io_completion_port_hooked(h, args.arg(0u64), args.arg(1u64), args.arg(2u64), args.u32(3u64))
+        let fh = args.arg(0u64)
+        let key = args.arg(2u64)
+        let act = dispatch_create_io_completion_port_hooked(h, fh, args.arg(1u64), key, args.u32(3u64))
+        if act is .Continue { rax } && rax != 0u64 && fh != 0u64 && fh != std.u64.MAX && fh != 0xFFFF_FFFFu64 {
+            w2d_shared_set(W25_SHK_IOCP_BIND_RT, fh, rax, key)
+        }
+        return act
     }
     if id == win32_kernel32.EXP_GET_QUEUED_COMPLETION_STATUS {
         return dispatch_iocp_wait_unlocked(h, false, args)
@@ -7504,8 +7541,16 @@ priv fn dispatch_kernel32_call_body(
         win32_rt_base.tls_set_last_error(0u32)
         return .Continue { rax: 2u64 }
     }
-    if id == win32_kernel32.EXP_GET_HANDLE_INFORMATION && is_thread_handle(args.arg(0u64)) {
-        return .Continue { rax: get_thread_handle_info(h, args.arg(0u64), args.arg(1u64)).to_u64() }
+    if id == win32_kernel32.EXP_SET_THREAD_DESCRIPTION {
+        return .Continue { rax: runner_set_thread_description(h, args.arg(0u64), args.arg(1u64)) }
+    }
+    if id == win32_kernel32.EXP_GET_HANDLE_INFORMATION {
+        if is_thread_handle(args.arg(0u64)) {
+            return .Continue { rax: get_thread_handle_info(h, args.arg(0u64), args.arg(1u64)).to_u64() }
+        }
+        if runner_try_get_nt_handle_info(h, args.arg(0u64), args.arg(1u64)) is .Some(v) {
+            return .Continue { rax: v }
+        }
     }
     if id == win32_kernel32.EXP_CLOSE_HANDLE && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: close_thread_handle(h, args.arg(0u64)).to_u64() }
@@ -7519,6 +7564,16 @@ priv fn dispatch_kernel32_call_body(
     }
     if id == win32_kernel32.EXP_CLOSE_HANDLE && is_ws2_watch_handle_w25(args.arg(0u64)) {
         return .Continue { rax: close_ws2_watch_handle_w25(h, args.arg(0u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE {
+        let hobj_u = args.arg(0u64)
+        let prefix_u = hobj_u & 0xFFFF_FFFF_FFF0_0000u64
+        if prefix_u == 0x0000_0000_2770_0000u64 || prefix_u == 0x0000_0000_2760_0000u64 {
+            let sym = if prefix_u == 0x0000_0000_2770_0000u64 { "CloseDesktop" } else { "CloseWindowStation" }
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let _ = wave_call_export(h, "user32.dll", sym, [hobj_u], mut rep)
+            return .Continue { rax: rep.r0 & 0xFFFF_FFFFu64 }
+        }
     }
     if id == win32_kernel32.EXP_CANCEL_IO || id == win32_kernel32.EXP_CANCEL_IO_EX {
         let is_ex = id == win32_kernel32.EXP_CANCEL_IO_EX
@@ -7664,6 +7719,7 @@ priv fn dispatch_kernel32_call_body(
                 let ok = win32_kernel32.close_k32_handle(mut k32, hobj).to_u64()
                 put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
                 if ok != 0u64 {
+                    let _ = w2d_shared_take(W25_SHK_IOCP_BIND_RT, hobj)
                     if child_info_opt is .Some(ci) {
                         release_child_proc_ref(h, ci.host_handle_id, hobj)
                     } else if win32_kernel32.is_file_mapping_handle(hobj) {
@@ -7707,6 +7763,9 @@ priv fn dispatch_kernel32_call_body(
             invalidate_sync_cache(h)
         }
         if closed_nt {
+            if res is .Continue { rax } && rax != 0u64 {
+                let _ = w2d_shared_take(W25_SHK_IOCP_BIND_RT, args.arg(0u64))
+            }
             notify_sync_handle(h, args.arg(0u64))
         }
         return res
@@ -8815,12 +8874,18 @@ priv fn dispatch_uga_get_message(
     hwnd: u64,
     f_min: u32,
     f_max: u32,
-) -> DispatchAction needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_window.WindowAppkitFfi, OutputSink } {
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    win32_user_gdi_advapi.GuestWndProc,
+} {
     if msg_va == 0u64 {
         win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
         return .Continue { rax: std.u64.MAX }
     }
+    let idle_start_ns: u64 = 0u64
     loop {
+        if runner_drain_xthread_send_msgs(h) { idle_start_ns = 0u64 }
         let seen_epoch = load_uga_msg_epoch(h)
         let .Some((got, bad_hwnd)) = peek_uga_message_inplace(h, id, msg_va, hwnd, f_min, f_max) else {
             return reentrant_busy_action(h, "GetMessage")
@@ -8832,6 +8897,17 @@ priv fn dispatch_uga_get_message(
         if bad_hwnd {
             win32_rt_base.tls_set_last_error(1400u32)
             return .Continue { rax: std.u64.MAX }
+        }
+        if runner_is_headless_busy_modal_deadlock(h) {
+            let now_i = std.sys.Clock.now()
+            if idle_start_ns == 0u64 {
+                idle_start_ns = now_i
+            } else if now_i >= idle_start_ns && now_i - idle_start_ns >= 500_000_000u64 {
+                win32_rt_base.tls_set_last_error(1459u32)
+                return .Continue { rax: std.u64.MAX }
+            }
+        } else {
+            idle_start_ns = 0u64
         }
         if is_process_exiting(h) {
             return .Continue { rax: 0u64 }
@@ -9146,6 +9222,11 @@ priv fn dispatch_uga_call(
     if id == win32_user_gdi_advapi.EXPORT_CALL_WINDOW_PROC_W {
         let a4 = make_uga_args(rcx, rdx, r8, r9, rsp).arg_u64(4)
         return .Continue { rax: if rcx != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(rcx, rdx, win32_user_gdi_advapi.low_u32(r8), r9, a4) } else { 0u64 } }
+    }
+    if (id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_A || id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_W)
+        && runner_try_xthread_send_message(h, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9, id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_W) is .Some(rv)
+    {
+        return .Continue { rax: rv }
     }
     if id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_A
         || id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_W
@@ -14176,13 +14257,15 @@ priv fn run_config_inner(
         .Ok(pe) => (pe.headers.characteristics & pe_image.consts.IMAGE_FILE_DLL) != 0u16
         .Err(_) => false
     }
+    let sys32_norm = wave_ascii_lower_str(std.path.normalize(std.path.join(drive_c, "Windows/System32")))
+    let exe_in_sys32 = wave_ascii_lower_str(std.path.normalize(exe_dir)) == sys32_norm
     let exe_idx_res = if pe_is_dll {
         try mapper.load_dll(exe_name, exe_win_path, pe_bytes.view_of()) { dep =>
-            read_guest_dll_bytes(search_dirs.view_of(), dep)
+            if exe_in_sys32 && runner_is_sys32_builtin_dep(dep, tsv_builtin_dlls) { .None } else { read_guest_dll_bytes(search_dirs.view_of(), dep) }
         }
     } else {
         try mapper.load_exe(exe_name, exe_win_path, pe_bytes.view_of()) { dep =>
-            read_guest_dll_bytes(search_dirs.view_of(), dep)
+            if exe_in_sys32 && runner_is_sys32_builtin_dep(dep, tsv_builtin_dlls) { .None } else { read_guest_dll_bytes(search_dirs.view_of(), dep) }
         }
     }
     let exe_idx = match exe_idx_res {

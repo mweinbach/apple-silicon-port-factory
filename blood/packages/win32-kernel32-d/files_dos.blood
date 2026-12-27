@@ -449,8 +449,16 @@ priv fn op_define_dos_device(
                 .Err(e) => return fail_bool(e)
             }
         }
-        return match dos_remove_link(mut st, name, false, nt, (flags & DDD_EXACT_MATCH_ON_REMOVE) != 0u32) {
-            .Ok(_) => win32_abi_core.TRUE
+        let letter = name.byte(0u64)
+        return match dos_remove_link(mut st, name.clone(), false, nt, (flags & DDD_EXACT_MATCH_ON_REMOVE) != 0u32) {
+            .Ok(_) => {
+                if st.dos_links.get_view(name) is .Some(list) && list.len() > 0u64 {
+                    Kernel32DHost.notify_drive_alias(letter, list[list.len() - 1u64].target.clone(), true)
+                } else {
+                    Kernel32DHost.notify_drive_alias(letter, "", false)
+                }
+                win32_abi_core.TRUE
+            }
             .Err(e) => fail_bool(e)
         }
     }
@@ -461,9 +469,14 @@ priv fn op_define_dos_device(
         .Ok(p) => move p
         .Err(e) => return fail_bool(e)
     }
+    let letter = name.byte(0u64)
+    let target_copy = pair.0.clone()
     let link = DosLink { name: move name, target: move pair.0, nt: move pair.1, volume: false }
     match dos_insert_link(mut st, move link) {
-        .Ok(_) => win32_abi_core.TRUE
+        .Ok(_) => {
+            Kernel32DHost.notify_drive_alias(letter, target_copy, true)
+            win32_abi_core.TRUE
+        }
         .Err(e) => fail_bool(e)
     }
 }

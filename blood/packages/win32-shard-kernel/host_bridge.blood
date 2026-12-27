@@ -73,6 +73,14 @@ priv fn try_bridge_unlocked_kernel32_d(
     port_wave_abi.WaveHostSys,
     win32_kernel32_d.Kernel32DStateLease,
 } {
+    if req.va == win32_kernel32_d.INTERNAL_POOL_PUMP_VA {
+        wb_run_legacy_pool_pump(sh)
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(0u64))
+    }
+    if req.va == win32_kernel32_d.INTERNAL_POOL_WORKER_VA {
+        wb_run_legacy_pool_worker(sh, req.rcx)
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(0u64))
+    }
     let a = win32_kernel32_d.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveKernel32DHost(sh.share()) } {
         win32_kernel32_d.try_dispatch_unlocked(req.va, a)
@@ -105,9 +113,11 @@ priv fn bridge_kernel32_e(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveKernel32EHost(sh.share()) } {
+    let reply = provide { WaveKernel32EHost(sh.share()) } {
         dispatch_body_kernel32_e(mut st, req)
     }
+    wb_ensure_legacy_pool_pump(st)
+    reply
 }
 
 priv fn bridge_kernel32_f(

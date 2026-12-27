@@ -292,7 +292,7 @@ priv fn open_file_mapping_impl(
         set_last_error_raw(FM_ERR_FILE_NOT_FOUND)
         return 0
     }
-    let want_write = (desired_access & FM_ACCESS_WRITE) != 0u32 && (desired_access & FM_ACCESS_COPY) == 0u32
+    let want_write = (desired_access & FM_ACCESS_WRITE) != 0u32 && !fm_is_copy_access(desired_access)
     if want_write && !eobj.writable {
         set_last_error_raw(FM_ERR_ACCESS_DENIED)
         return 0
@@ -325,6 +325,10 @@ priv fn open_file_mapping_impl(
             0
         }
     }
+}
+
+priv fn fm_is_copy_access(desired_access: u32) -> bool {
+    (desired_access & (std.u32.MAX ^ FM_ACCESS_EXECUTE)) == FM_ACCESS_COPY
 }
 
 pub fn open_file_mapping_a(
@@ -405,7 +409,7 @@ pub fn map_view_of_file_ex(
         return 0
     }
 
-    let is_copy = (desired_access & FM_ACCESS_COPY) != 0u32
+    let is_copy = fm_is_copy_access(desired_access)
         || obj.protect == FM_PAGE_WRITECOPY
         || obj.protect == FM_PAGE_EXECUTE_WRITECOPY
     let is_write = (desired_access & FM_ACCESS_WRITE) != 0u32

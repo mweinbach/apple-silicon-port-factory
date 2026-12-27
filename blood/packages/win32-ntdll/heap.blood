@@ -14,12 +14,23 @@ priv const HEAP_HANDLE_STRIDE: u64 = 0x1000
 /// Sentinel returned by `RtlSizeHeap` on failure (`(SIZE_T)-1`).
 pub const RTL_SIZE_HEAP_FAILED: u64 = std.u64.MAX
 
+@derive(Copy, Eq, Show)
+priv struct HeapBlockMeta {
+    heap: u64
+    size: u64
+    gen: u64
+}
+
 /// Owned registry of `win32_rt_base.GuestHeap` instances, always containing the
 /// default process heap until `HeapTable.destroy()` is called.
 pub struct HeapTable {
     priv process_heap: u64
     priv next_handle: u64
     priv heaps: Map<u64, win32_rt_base.GuestHeap>
+    priv live_blocks: Map<u64, HeapBlockMeta> = Map.new()
+    priv page_blocks: Map<u64, Vec<u64>> = Map.new()
+    priv large_blocks: Vec<u64> = []
+    priv next_block_gen: u64 = 1u64
 }
 
 /// Create a `HeapTable` containing an initialized growable default process heap.
@@ -52,6 +63,95 @@ pub fn HeapTable.destroy(mut t: HeapTable) needs { port_guest_mem.GuestMemSys } 
             let _ = (try heap.destroy()).is_ok()
         }
     }
+    t.live_blocks.clear()
+    t.page_blocks.clear()
+    t.large_blocks.clear()
+}
+
+priv fn heap_track_alloc(mut t: HeapTable, heap_h: u64, ptr: u64, size: u64) {
+    if ptr == 0u64 { return }
+    let g = t.next_block_gen
+    t.next_block_gen = std.u64.wrapping_add(g, 1u64)
+    if t.next_block_gen == 0u64 { t.next_block_gen = 1u64 }
+    let span = if size == 0u64 { 1u64 } else { size }
+    t.live_blocks.insert(ptr, HeapBlockMeta { heap: heap_h, size: span, gen: g })
+    let p0 = ptr >> 16u32
+    let p1 = (ptr + (span - 1u64)) >> 16u32
+    if p0 == p1 {
+        let bucket = t.page_blocks.remove(p0) ?? []
+        bucket.push(ptr)
+        t.page_blocks.insert(p0, move bucket)
+    } else {
+        t.large_blocks.push(ptr)
+    }
+}
+
+priv fn heap_vec_remove_u64(v: Vec<u64>, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(v.len())
+    for x in v {
+        if x != target { out.push(x) }
+    }
+    out
+}
+
+priv fn heap_track_free(mut t: HeapTable, ptr: u64) {
+    if ptr == 0u64 { return }
+    let .Some(meta) = t.live_blocks.remove(ptr) else { return }
+    let p0 = ptr >> 16u32
+    let p1 = (ptr + (meta.size - 1u64)) >> 16u32
+    if p0 == p1 {
+        if t.page_blocks.remove(p0) is .Some(bucket) {
+            let kept = heap_vec_remove_u64(bucket, ptr)
+            if !kept.is_empty() { t.page_blocks.insert(p0, move kept) }
+        }
+    } else {
+        let prev = std.mem.replace(mut t.large_blocks, [])
+        t.large_blocks = heap_vec_remove_u64(prev, ptr)
+    }
+}
+
+priv fn heap_track_destroy(mut t: HeapTable, heap_h: u64) {
+    let to_drop: Vec<u64> = []
+    let ks = t.live_blocks.keys_view()
+    for i in 0u64..ks.len() {
+        let p = ks[i]
+        if t.live_blocks.lookup(p) is .Some(m) && m.heap == heap_h {
+            to_drop.push(p)
+        }
+    }
+    for p in to_drop { heap_track_free(mut t, p) }
+}
+
+/// Return the monotonic non-zero generation of the live heap block fully
+/// covering `[va, va + len)`, or `.None` when not inside a live heap block.
+pub fn HeapTable.block_gen_for_range(t: HeapTable, va: u64, len: u64) -> Option<u64> {
+    if va == 0u64 || len == 0u64 { return .None }
+    if t.live_blocks.lookup(va) is .Some(m) {
+        if len <= m.size { return .Some(m.gen) }
+        return .None
+    }
+    let p0 = va >> 16u32
+    if t.page_blocks.get_view(p0) is .Some(bucket) {
+        for i in 0u64..bucket.len() {
+            let base = bucket[i]
+            if base <= va {
+                if t.live_blocks.lookup(base) is .Some(m) {
+                    let off = va - base
+                    if off < m.size && len <= m.size - off { return .Some(m.gen) }
+                }
+            }
+        }
+    }
+    for i in 0u64..t.large_blocks.len() {
+        let base = t.large_blocks[i]
+        if base <= va {
+            if t.live_blocks.lookup(base) is .Some(m) {
+                let off = va - base
+                if off < m.size && len <= m.size - off { return .Some(m.gen) }
+            }
+        }
+    }
+    .None
 }
 
 /// Win64 `RTL_HEAP_PARAMETERS` structure layout (`ntifs.h`, 96 bytes).
@@ -174,6 +274,7 @@ pub fn rtl_destroy_heap(
             return heap_handle
         }
     }
+    heap_track_destroy(mut state.heaps, heap_handle)
     0
 }
 
@@ -196,6 +297,7 @@ pub fn rtl_allocate_heap(
         }
     }
     state.heaps.heaps.insert(heap_handle, move heap)
+    heap_track_alloc(mut state.heaps, heap_handle, res, size)
     res
 }
 
@@ -220,7 +322,12 @@ pub fn rtl_free_heap(
         }
     }
     state.heaps.heaps.insert(heap_handle, move heap)
-    if ok { 1 } else { 0 }
+    if ok {
+        heap_track_free(mut state.heaps, ptr)
+        1
+    } else {
+        0
+    }
 }
 
 /// `RtlReAllocateHeap(HeapHandle, Flags, BaseAddress, Size)`.
@@ -244,6 +351,10 @@ pub fn rtl_re_allocate_heap(
         }
     }
     state.heaps.heaps.insert(heap_handle, move heap)
+    if res != 0u64 {
+        heap_track_free(mut state.heaps, ptr)
+        heap_track_alloc(mut state.heaps, heap_handle, res, size)
+    }
     res
 }
 

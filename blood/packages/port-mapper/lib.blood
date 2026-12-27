@@ -2704,6 +2704,10 @@ pub fn ImageMapper.load_builtin(
     if m.state.unloaded { fail .UnloadedMapper }
     let canon = m.registry.canonical_dll(dll_name)
     if m.by_name.get_cloned_str(canon) is .Some(existing) {
+        let cur = m.state.modules[existing].ref_count
+        if !m.state.modules[existing].pinned && cur != PINNED_REF_COUNT {
+            m.state.modules[existing].ref_count = std.num.min(cur + 1u32, PINNED_REF_COUNT - 1u32)
+        }
         return existing
     }
     let mark = begin_batch(mut m)
@@ -2715,7 +2719,7 @@ pub fn ImageMapper.load_builtin(
             rollback_batch(mut m, mark)
         }
     }
-    let idx = materialize_builtin(mut m, canon, [], true, false)?
+    let idx = materialize_builtin(mut m, canon, [], false, false)?
     committed = true
     idx
 }

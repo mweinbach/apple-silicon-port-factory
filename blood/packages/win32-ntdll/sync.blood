@@ -189,7 +189,7 @@ priv fn sleep_until_deadline(dl: NtDeadline) needs { port_guest_mem.GuestMemSys 
 pub fn nt_create_event(
     mut state: NtdllState,
     handle_out_va: u64,
-    _desired_access: u32,
+    desired_access: u32,
     obj_attrs_va: u64,
     event_type: u32,
     initial_state: u8,
@@ -206,25 +206,47 @@ pub fn nt_create_event(
         .Ok(v) => v
         .Err(st) => return st
     }
+    let flags = match oa {
+        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
+        .None => 0u32
+    }
+    let sync_name: Option<str> = match read_opt_nt_sync_name(oa) {
+        .Err(st) => return st
+        .Ok(.None) => .None
+        .Ok(.Some((nm, icase, open_if))) => {
+            if !guest_write_u64(handle_out_va, 0u64) { return STATUS_ACCESS_VIOLATION }
+            let (lst, lh) = nt_lookup_or_open_named_sync(
+                mut state, nm, .Event, (flags & win32_rt_base.HANDLE_FLAG_INHERIT) != 0u32, icase, open_if, map_event_access(desired_access),
+            )
+            if lst != 0i32 {
+                if lst == STATUS_OBJECT_NAME_EXISTS && !guest_write_u64(handle_out_va, lh) {
+                    let _ = state.handle_access.remove(lh)
+                    let _ = (try state.handles.close(lh)).is_ok()
+                    return STATUS_ACCESS_VIOLATION
+                }
+                return lst
+            }
+            .Some(move nm)
+        }
+    }
     let .Ok(slot) = try state.sync_pool.alloc_slot(win32_rt_base.EVENT_STATE_SIZE, 8) else {
         return STATUS_INSUFFICIENT_RESOURCES
     }
     let .Ok(ev) = try win32_rt_base.Event.init_at(slot, reset_mode, initial_state != 0) else {
         return STATUS_INSUFFICIENT_RESOURCES
     }
-    let flags = match oa {
-        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
-        .None => 0u32
-    }
     let handle = try {
         state.handles.insert_with_flags(.Event, flags, .Event(ev))?
     } catch {
         e => return map_handle_err(e)
     }
+    state.handle_access.insert(handle, map_event_access(desired_access))
     if !guest_write_u64(handle_out_va, handle) {
+        let _ = state.handle_access.remove(handle)
         let _ = (try state.handles.close(handle)).is_ok()
         return STATUS_ACCESS_VIOLATION
     }
+    if sync_name is .Some(nm) { nt_register_named_sync(mut state, nm, .Event, handle) }
     STATUS_SUCCESS
 }
 
@@ -234,13 +256,26 @@ priv fn get_event(state: NtdllState, handle: u64) -> Result<win32_rt_base.Event,
     .Ok(ev)
 }
 
+priv fn get_event_modify(state: NtdllState, handle: u64) -> Result<win32_rt_base.Event, i32> {
+    let ev = get_event(state, handle)
+    match ev {
+        .Ok(e) => {
+            if state.handle_access.lookup(handle) is .Some(acc) && (acc & EVENT_MODIFY_STATE) == 0u32 {
+                return .Err(STATUS_ACCESS_DENIED)
+            }
+            .Ok(e)
+        }
+        .Err(st) => .Err(st)
+    }
+}
+
 /// `NtSetEvent(EventHandle, PreviousState)`.
 pub fn nt_set_event(
     state: NtdllState,
     handle: u64,
     prev_state_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let ev = match get_event(state, handle) {
+    let ev = match get_event_modify(state, handle) {
         .Ok(e) => e
         .Err(st) => return st
     }
@@ -256,7 +291,7 @@ pub fn nt_reset_event(
     handle: u64,
     prev_state_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let ev = match get_event(state, handle) {
+    let ev = match get_event_modify(state, handle) {
         .Ok(e) => e
         .Err(st) => return st
     }
@@ -272,7 +307,7 @@ pub fn nt_clear_event(
     state: NtdllState,
     handle: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let ev = match get_event(state, handle) {
+    let ev = match get_event_modify(state, handle) {
         .Ok(e) => e
         .Err(st) => return st
     }
@@ -286,7 +321,7 @@ pub fn nt_pulse_event(
     handle: u64,
     prev_state_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let ev = match get_event(state, handle) {
+    let ev = match get_event_modify(state, handle) {
         .Ok(e) => e
         .Err(st) => return st
     }
@@ -318,15 +353,33 @@ pub fn nt_create_mutant(
         .Ok(v) => v
         .Err(st) => return st
     }
+    let flags = match oa {
+        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
+        .None => 0u32
+    }
+    let sync_name: Option<str> = match read_opt_nt_sync_name(oa) {
+        .Err(st) => return st
+        .Ok(.None) => .None
+        .Ok(.Some((nm, icase, open_if))) => {
+            if !guest_write_u64(handle_out_va, 0u64) { return STATUS_ACCESS_VIOLATION }
+            let (lst, lh) = nt_lookup_or_open_named_sync(
+                mut state, nm, .Mutex, (flags & win32_rt_base.HANDLE_FLAG_INHERIT) != 0u32, icase, open_if, 0u32,
+            )
+            if lst != 0i32 {
+                if lst == STATUS_OBJECT_NAME_EXISTS && !guest_write_u64(handle_out_va, lh) {
+                    let _ = (try state.handles.close(lh)).is_ok()
+                    return STATUS_ACCESS_VIOLATION
+                }
+                return lst
+            }
+            .Some(move nm)
+        }
+    }
     let .Ok(slot) = try state.sync_pool.alloc_slot(win32_rt_base.MUTEX_STATE_SIZE, 8) else {
         return STATUS_INSUFFICIENT_RESOURCES
     }
     let .Ok(mtx) = try win32_rt_base.Mutex.init_at(slot, initial_owner != 0) else {
         return STATUS_INSUFFICIENT_RESOURCES
-    }
-    let flags = match oa {
-        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
-        .None => 0u32
     }
     let handle = try {
         state.handles.insert_with_flags(.Mutex, flags, .Mutant(mtx))?
@@ -337,6 +390,7 @@ pub fn nt_create_mutant(
         let _ = (try state.handles.close(handle)).is_ok()
         return STATUS_ACCESS_VIOLATION
     }
+    if sync_name is .Some(nm) { nt_register_named_sync(mut state, nm, .Mutex, handle) }
     STATUS_SUCCESS
 }
 
@@ -389,15 +443,33 @@ pub fn nt_create_semaphore(
         .Ok(v) => v
         .Err(st) => return st
     }
+    let flags = match oa {
+        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
+        .None => 0u32
+    }
+    let sync_name: Option<str> = match read_opt_nt_sync_name(oa) {
+        .Err(st) => return st
+        .Ok(.None) => .None
+        .Ok(.Some((nm, icase, open_if))) => {
+            if !guest_write_u64(handle_out_va, 0u64) { return STATUS_ACCESS_VIOLATION }
+            let (lst, lh) = nt_lookup_or_open_named_sync(
+                mut state, nm, .Semaphore, (flags & win32_rt_base.HANDLE_FLAG_INHERIT) != 0u32, icase, open_if, 0u32,
+            )
+            if lst != 0i32 {
+                if lst == STATUS_OBJECT_NAME_EXISTS && !guest_write_u64(handle_out_va, lh) {
+                    let _ = (try state.handles.close(lh)).is_ok()
+                    return STATUS_ACCESS_VIOLATION
+                }
+                return lst
+            }
+            .Some(move nm)
+        }
+    }
     let .Ok(slot) = try state.sync_pool.alloc_slot(win32_rt_base.SEMAPHORE_STATE_SIZE, 8) else {
         return STATUS_INSUFFICIENT_RESOURCES
     }
     let .Ok(sem) = try win32_rt_base.Semaphore.init_at(slot, initial_count.cast_unsigned(), maximum_count.cast_unsigned()) else {
         return STATUS_INSUFFICIENT_RESOURCES
-    }
-    let flags = match oa {
-        .Some(a) => handle_flags_from_obj_attrs(a.attributes)
-        .None => 0u32
     }
     let handle = try {
         state.handles.insert_with_flags(.Semaphore, flags, .Semaphore(sem))?
@@ -408,6 +480,7 @@ pub fn nt_create_semaphore(
         let _ = (try state.handles.close(handle)).is_ok()
         return STATUS_ACCESS_VIOLATION
     }
+    if sync_name is .Some(nm) { nt_register_named_sync(mut state, nm, .Semaphore, handle) }
     STATUS_SUCCESS
 }
 

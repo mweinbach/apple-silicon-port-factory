@@ -507,9 +507,6 @@ pub fn create_legacy_timer_inner(
         completion_event: 0u64
         deleted: false
     })
-    if due_time_ms == 0u32 {
-        let _ = poll_legacy_threadpool(mut state, due_ns)
-    }
     WIN32_TRUE
 }
 
@@ -566,9 +563,6 @@ pub fn k32_set_timer_queue_timer(
         completion_event: 0u64
         deleted: false
     })
-    if due_ms == 0u32 {
-        let _ = poll_legacy_threadpool(mut state, due_ns)
-    }
     id
 }
 
@@ -620,6 +614,10 @@ pub fn k32_delete_timer_queue_timer(
     t.deleted = true
     t.generation += 1u64
     if comp_kind == 1i32 {
+        if t.pending != 0u64 {
+            t.completion_event = 0u64
+            state.legacy_timers.insert(timer, t)
+        }
         return WIN32_TRUE
     }
     if t.pending != 0u64 {
@@ -841,6 +839,10 @@ pub fn k32_unregister_wait_ex(
         w.pinned_object = 0u64
     }
     if comp_kind == 1i32 {
+        if w.pending != 0u64 {
+            w.completion_event = 0u64
+            state.legacy_waits.insert(wait_handle, move w)
+        }
         return WIN32_TRUE
     }
     if w.pending != 0u64 {

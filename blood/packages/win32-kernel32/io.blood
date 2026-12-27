@@ -97,7 +97,7 @@ priv fn duplicate_file_mapping_handle(
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0
     }
-    let is_copy = (desired_access & FM_ACCESS_COPY) != 0u32
+    let is_copy = fm_is_copy_access(desired_access)
     let req_write = (desired_access & (FM_ACCESS_WRITE | 0x5000_0000u32)) != 0u32
     let max_allowed = (desired_access & 0x0200_0000u32) != 0u32
     if !same_access && req_write && !is_copy && !ewritable {
@@ -1276,7 +1276,8 @@ priv fn resolve_ci_imm(
     nt: win32_ntdll.NtdllState,
     path: str,
 ) -> Option<str> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    match (try nt.vfs.resolve_case_insensitive(path)) {
+    let rewritten = nt.rewrite_win_path(path)
+    match (try nt.vfs.resolve_case_insensitive(rewritten)) {
         .Ok(host) => .Some(move host)
         .Err(e) => {
             fail_vfs(e)
@@ -1289,7 +1290,8 @@ priv fn resolve_ci_cached(
     mut nt: win32_ntdll.NtdllState,
     path: str,
 ) -> Option<str> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
-    match (try nt.vfs.resolve_case_insensitive_cached(path)) {
+    let rewritten = nt.rewrite_win_path(path)
+    match (try nt.vfs.resolve_case_insensitive_cached(rewritten)) {
         .Ok(host) => .Some(move host)
         .Err(e) => {
             fail_vfs(e)
@@ -1467,6 +1469,7 @@ pub fn get_file_attributes_ex_w_cached(
 }
 
 priv fn delete_file_host(
+    nt: win32_ntdll.NtdllState,
     host: str,
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let meta = try {
@@ -1479,6 +1482,10 @@ priv fn delete_file_host(
     }
     if meta.kind is .Dir {
         set_last_error_raw(ERROR_ACCESS_DENIED)
+        return 0
+    }
+    if !nt.can_delete_host_path(host) {
+        set_last_error_raw(win32_ntdll.ERROR_SHARING_VIOLATION)
         return 0
     }
     let res = try std.sys.Fs.remove(host)
@@ -1498,7 +1505,7 @@ pub fn delete_file_a(
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
     let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
-    delete_file_host(host)
+    delete_file_host(nt, host)
 }
 
 /// `DeleteFileA(lpFileName)` with cached VFS lookup and invalidation on delete.
@@ -1508,8 +1515,9 @@ pub fn delete_file_a_cached(
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_cstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
     let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
-    let ok = delete_file_host(host)
+    let ok = delete_file_host(nt, host)
     if ok != 0 {
+        nt.forget_file_time_override(host)
         nt.vfs.invalidate_path(host)
     }
     ok
@@ -1522,7 +1530,7 @@ pub fn delete_file_w(
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
     let .Some(host) = resolve_ci_imm(nt, path) else { return 0 }
-    delete_file_host(host)
+    delete_file_host(nt, host)
 }
 
 /// `DeleteFileW(lpFileName)` with cached VFS lookup and invalidation on delete.
@@ -1532,8 +1540,9 @@ pub fn delete_file_w_cached(
 ) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     let .Some(path) = read_guest_wstr(lp_file_name, ERROR_PATH_NOT_FOUND) else { return 0 }
     let .Some(host) = resolve_ci_cached(mut nt, path) else { return 0 }
-    let ok = delete_file_host(host)
+    let ok = delete_file_host(nt, host)
     if ok != 0 {
+        nt.forget_file_time_override(host)
         nt.vfs.invalidate_path(host)
     }
     ok
@@ -1981,8 +1990,9 @@ priv fn set_current_directory_str(
             return 0
         }
     }
+    let rewritten = nt.rewrite_win_path(norm)
     let host = try {
-        nt.vfs.resolve_case_insensitive_cached(norm)?
+        nt.vfs.resolve_case_insensitive_cached(rewritten)?
     } catch {
         e => {
             fail_vfs(e)

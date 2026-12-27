@@ -205,10 +205,11 @@ priv fn wave_gen_is_backed_type(mtype: u32) -> bool {
     mtype == WAVE_MEM_PRIVATE || mtype == WAVE_MEM_MAPPED || mtype == WAVE_MEM_IMAGE
 }
 
-priv fn wave_gen_query_mbi(
+priv fn wave_gen_query_mbi_gen(
     h: RunnerHandle,
     va: u64,
-) -> Option<(u64, u64, u32, u32, u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    span_len: u64,
+) -> Option<(u64, u64, u32, u32, u32, u32, u64, u64)> needs { port_guest_mem.GuestMemSys } {
     if va < WAVE_GUEST_MIN_ADDR || va >= WAVE_ICU_SYNTH_MIN {
         return .None
     }
@@ -217,6 +218,8 @@ priv fn wave_gen_query_mbi(
     let tmp = page.0
     let nt = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }?
     let st = win32_ntdll.nt_query_virtual_memory(nt, std.u64.MAX, va, 0u32, tmp, WAVE_HOST_MBI_SIZE, 0u64)
+    let vgen = if st >= 0i32 { nt.vm.alloc_gen_at(va) ?? 0u64 } else { 0u64 }
+    let hgen = if st >= 0i32 && span_len > 0u64 { nt.heaps.block_gen_for_range(va, span_len) ?? 0u64 } else { 0u64 }
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     if st < 0i32 { return .None }
     let alloc_base = port_guest_mem.GuestMemSys.rd_u64(tmp + 8u64)
@@ -225,7 +228,17 @@ priv fn wave_gen_query_mbi(
     let state = port_guest_mem.GuestMemSys.rd_u32(tmp + 32u64)
     let prot = port_guest_mem.GuestMemSys.rd_u32(tmp + 36u64)
     let mtype = port_guest_mem.GuestMemSys.rd_u32(tmp + 40u64)
-    .Some((alloc_base, region_sz, alloc_prot, state, prot, mtype))
+    .Some((alloc_base, region_sz, alloc_prot, state, prot, mtype, vgen, hgen))
+}
+
+priv fn wave_gen_query_mbi(
+    h: RunnerHandle,
+    va: u64,
+) -> Option<(u64, u64, u32, u32, u32, u32)> needs { port_guest_mem.GuestMemSys } {
+    let .Some((ab, rsz, ap, st, prot, mtype, _, _)) = wave_gen_query_mbi_gen(h, va, 0u64) else {
+        return .None
+    }
+    .Some((ab, rsz, ap, st, prot, mtype))
 }
 
 priv fn wave_gen_alloc_token(
@@ -234,11 +247,13 @@ priv fn wave_gen_alloc_token(
     ap: u32,
     prot: u32,
     mtype: u32,
+    vgen: u64,
+    hgen: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let is_exec = win32_ntdll.is_exec_protect(prot) || win32_ntdll.is_exec_protect(ap)
     let cgen = if is_exec { win32_ntdll.code_gen() } else { 0u64 }
     let pm = ap.to_u64() | (mtype.to_u64() << 32u32)
-    wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(6u64, ab), rsz), pm), cgen))
+    wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(6u64, ab), rsz), pm), cgen), vgen), hgen))
 }
 
 /// Dispatch `WAVE_OP_RUNTIME_GEN` (`0x0006`). Preserves guest `LastError`.
@@ -323,10 +338,10 @@ priv fn wave_op_runtime_gen(
             port_wave_abi.WAVE_HOST_OK
         }
         3u64 => {
-            if wave_gen_query_mbi(h, req.a0) is .Some((ab, rsz, ap, st, prot, mtype)) {
+            if wave_gen_query_mbi_gen(h, req.a0, 1u64) is .Some((ab, rsz, ap, st, prot, mtype, vgen, hgen)) {
                 if ab != 0u64 && st != WAVE_MEM_FREE && wave_gen_is_backed_type(mtype) {
                     rep.r0 = 1u64
-                    rep.r1 = wave_gen_alloc_token(ab, rsz, ap, prot, mtype)
+                    rep.r1 = wave_gen_alloc_token(ab, rsz, ap, prot, mtype, vgen, hgen)
                 }
             }
             port_wave_abi.WAVE_HOST_OK
@@ -336,10 +351,10 @@ priv fn wave_op_runtime_gen(
             let .Ok(last) = try std.u64.checked_add(req.a0, req.a1 - 1u64) else {
                 return port_wave_abi.WAVE_HOST_OK
             }
-            if wave_gen_query_mbi(h, req.a0) is .Some((ab1, rsz1, ap1, st1, p1, mt1)) {
+            if wave_gen_query_mbi_gen(h, req.a0, req.a1) is .Some((ab1, rsz1, ap1, st1, p1, mt1, vg1, hg1)) {
                 if ab1 != 0u64 && st1 != WAVE_MEM_FREE && wave_gen_is_backed_type(mt1) {
-                    if wave_gen_query_mbi(h, last) is .Some((ab2, _, ap2, st2, p2, mt2)) {
-                        if ab1 == ab2 && st2 != WAVE_MEM_FREE && mt1 == mt2 {
+                    if wave_gen_query_mbi_gen(h, last, 0u64) is .Some((ab2, _, ap2, st2, p2, mt2, vg2, _)) {
+                        if ab1 == ab2 && vg1 == vg2 && st2 != WAVE_MEM_FREE && mt1 == mt2 {
                             let is_exec = win32_ntdll.is_exec_protect(p1)
                                 || win32_ntdll.is_exec_protect(ap1)
                                 || win32_ntdll.is_exec_protect(p2)
@@ -347,7 +362,7 @@ priv fn wave_op_runtime_gen(
                             let cgen = if is_exec { win32_ntdll.code_gen() } else { 0u64 }
                             let pm = ap1.to_u64() | (mt1.to_u64() << 32u32)
                             rep.r0 = 1u64
-                            rep.r1 = wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(7u64, ab1), rsz1), pm), cgen))
+                            rep.r1 = wave_gen_nz(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(wave_gen_mix(7u64, ab1), rsz1), pm), cgen), vg1), hg1))
                         }
                     }
                 }
@@ -368,4 +383,358 @@ priv fn wave_op_runtime_gen(
         }
         _ => port_wave_abi.WAVE_HOST_NOT_SUPPORTED
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 25 cross-slice kernel/runtime/loader/UGA helpers
+// ---------------------------------------------------------------------------
+
+priv const W25_SHK_THREAD_DESC_RT: u64 = 0x574B_0008u64
+priv const W25_SHK_IOCP_BIND_RT: u64 = 0x574B_000Eu64
+priv const W25_SHK_XMSG_NEXT: u64 = 0x2501_0010u64
+priv const W25_SHK_XMSG_SLOT: u64 = 0x2501_0011u64
+priv const W25_SHK_XMSG_QUEUE: u64 = 0x2501_0012u64
+priv const W25_SHK_XMSG_REPLY: u64 = 0x2501_0013u64
+
+priv fn runner_query_user_default_lcid(
+    h: RunnerHandle,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let page = acquire_burst_page(h)?
+    defer release_burst_page(h, page)
+    port_guest_mem.GuestMemSys.wr_u32(page.0, 0x0409u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 2] = [1u64, page.0]
+    let rc = wave_call_export(h, "ntdll.dll", "NtQueryDefaultLocale", args, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && (rep.r0 & 0xFFFF_FFFFu64) == 0u64 {
+        let lcid = port_guest_mem.GuestMemSys.rd_u32(page.0)
+        if lcid != 0u32 { return .Some(lcid.to_u64()) }
+    }
+    .None
+}
+
+priv fn runner_query_dll_dir(
+    h: RunnerHandle,
+    dw_flags: u32,
+) -> Option<str> needs { RunnerHostServices, RunnerBaseLayers } {
+    let search_mask: u32 = 0x0000_1F00u32
+    if (dw_flags & search_mask) != 0u32 && (dw_flags & 0x0000_1400u32) == 0u32 {
+        return .None
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let page = acquire_burst_page(h)?
+    defer release_burst_page(h, page)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 2] = [1024u64, page.0]
+    let rc = wave_call_export(h, "kernel32.dll", "GetDllDirectoryW", args, mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let n = (rep.r0 & 0xFFFF_FFFFu64)
+    if n == 0u64 || n >= 1024u64 { return .None }
+    match (try win32_rt_base.read_wstr_u16(page.0, n + 1u64)) {
+        .Ok(s) if !s.is_empty() => .Some(move s)
+        _ => .None
+    }
+}
+
+priv fn runner_open_thread_with_closed_alive(
+    h: RunnerHandle,
+    tid: u32,
+) -> u64 needs { RunnerHostServices } {
+    let existing = open_guest_thread(h, tid)
+    if existing != 0u64 { return existing }
+    let (res_dup, reg_tid): (Option<u64>, u32) = with_meta(h) { mut m =>
+        let keys = m.threads.keys()
+        for primary in keys {
+            if m.threads.get_cloned(primary) is .Some(info) && info.tid == tid && !info.exited {
+                let seq = m.next_thread_seq
+                m.next_thread_seq += 1u64
+                let dup_h = THREAD_HANDLE_TAG | (seq & THREAD_HANDLE_PAYLOAD_MASK)
+                m.thread_aliases.insert(dup_h, primary)
+                let ni = info
+                ni.closed = false
+                ni.refcount += 1u32
+                m.threads.insert(primary, ni)
+                return (.Some(dup_h), info.tid)
+            }
+        }
+        (.None, 0u32)
+    }
+    if res_dup is .Some(dup_h) {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            win32_kernel32.register_thread_handle_tid(mut k32, dup_h, reg_tid)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        }
+        return dup_h
+    }
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+    0u64
+}
+
+priv fn runner_try_get_nt_handle_info(
+    h: RunnerHandle,
+    hobj: u64,
+    out_va: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if hobj == 0u64 || win32_kernel32.is_k32_owned_handle(hobj) { return .None }
+    let in_nt = with_nt_slot(h) { mut slot =>
+        if slot is .Some(nt) { nt.handles.kind_of(hobj).is_some() } else { true }
+    }
+    if in_nt { return .None }
+    if out_va == 0u64 {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
+        return .Some(0u64)
+    }
+    let page = acquire_burst_page(h)?
+    defer release_burst_page(h, page)
+    let saved_le = win32_rt_base.tls_get_last_error()
+    let prefix_u = hobj & 0xFFFF_FFFF_FFF0_0000u64
+    if prefix_u == 0x0000_0000_2760_0000u64 || prefix_u == 0x0000_0000_2770_0000u64 {
+        port_guest_mem.GuestMemSys.zero(page.0, 16u64)
+        let urep = port_wave_abi.WaveHostRep.zero()
+        let uargs: [u64; 5] = [hobj, 1u64, page.0, 12u64, page.0 + 12u64]
+        let urc = wave_call_export(h, "user32.dll", "GetUserObjectInformationW", uargs, mut urep)
+        if urc == port_wave_abi.WAVE_HOST_OK && (urep.r0 & 0xFFFF_FFFFu64) != 0u64 {
+            let flags: u32 = if port_guest_mem.GuestMemSys.rd_u32(page.0) != 0u32 { 1u32 } else { 0u32 }
+            if (try port_guest_mem.wr_u32(out_va, flags)).is_ok() {
+                win32_rt_base.tls_set_last_error(saved_le)
+                return .Some(1u64)
+            }
+            win32_rt_base.tls_set_last_error(998u32)
+            return .Some(0u64)
+        }
+        return .None
+    }
+    port_guest_mem.GuestMemSys.wr_u16(page.0, 0u16)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 5] = [hobj, 4u64, page.0, 2u64, 0u64]
+    let rc = wave_call_export(h, "ntdll.dll", "NtQueryObject", args, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && (rep.r0 & 0xFFFF_FFFFu64) == 0u64 {
+        let b0 = port_guest_mem.GuestMemSys.rd_u8(page.0)
+        let b1 = port_guest_mem.GuestMemSys.rd_u8(page.0 + 1u64)
+        let flags: u32 = (if b0 != 0u8 { 1u32 } else { 0u32 }) | (if b1 != 0u8 { 2u32 } else { 0u32 })
+        if (try port_guest_mem.wr_u32(out_va, flags)).is_ok() {
+            win32_rt_base.tls_set_last_error(saved_le)
+            return .Some(1u64)
+        }
+        win32_rt_base.tls_set_last_error(998u32)
+        return .Some(0u64)
+    }
+    .None
+}
+
+priv fn runner_set_thread_description(
+    h: RunnerHandle,
+    th: u64,
+    desc_va: u64,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    let tid: u32 = if th == win32_abi_core.CURRENT_THREAD_HANDLE {
+        win32_user_gdi_advapi.current_tid().to_u32()
+    } else if is_thread_handle(th) {
+        match with_meta(h, { mut m => resolve_thread_handle(m, th) }) {
+            .Some((_, info)) => info.tid
+            .None => return 0x8007_0006u64
+        }
+    } else {
+        return 0x8007_0006u64
+    }
+    let desc = if desc_va == 0u64 {
+        ""
+    } else {
+        match (try win32_rt_base.read_wstr_u16(desc_va, 2048u64)) {
+            .Ok(s) => move s
+            .Err(_) => return 0x8007_0057u64
+        }
+    }
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return 0x8000_4005u64 }
+    defer close_wave_host_ctx(move ctx)
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let key = wave_shared_handle_key(W25_SHK_THREAD_DESC_RT, tid.to_u64())
+            let raw = std.bytes.of_str(desc)
+            sh.with { tbl =>
+                if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 10_000_000u64) is .Claimed { lease, value } {
+                    value.entries.insert(key.clone(), WaveSharedHandleEntry { native_val: 0u64, flags: 0u64, extra: raw.clone() })
+                    tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                }
+            }
+            port_wave_abi.shared_table_release(move sh)
+        }
+    }
+    0u64
+}
+
+priv fn runner_is_unloaded_module_addr(
+    h: RunnerHandle,
+    addr: u64,
+    ph_out: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if addr == 0u64 { return false }
+    let unloaded = with_mapper(h) { mut slot =>
+        if slot is .Some(m) && m.module_at(addr) is .Some(lm) {
+            !lm.pinned && lm.ref_count == 0u32
+        } else {
+            false
+        }
+    }
+    if !unloaded { return false }
+    if ph_out != 0u64 { let _ = (try port_guest_mem.wr_u64(ph_out, 0u64)).is_ok() }
+    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_MOD_NOT_FOUND)
+    true
+}
+
+priv fn runner_is_sys32_builtin_dep(dep: str, tsv_builtins: Set<str>) -> bool {
+    let lo = wave_ascii_lower_str(dep)
+    lo == "ntdll.dll"
+        || lo == "kernel32.dll"
+        || lo == "kernelbase.dll"
+        || lo == "user32.dll"
+        || lo == "advapi32.dll"
+        || lo == "ucrtbase.dll"
+        || lo == "mapistub.dll"
+        || tsv_builtins.contains(lo)
+}
+
+priv fn runner_xmsg_enqueue(
+    owner_tid: u64,
+    cur_tid: u64,
+    move payload: Vec<u8>,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
+    defer close_wave_host_ctx(move ctx)
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return .None }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
+    defer port_wave_abi.shared_table_release(move sh)
+    let out: Option<u64> = sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 10_000_000u64) {
+            .Claimed { lease, value } => {
+                let nk = wave_shared_handle_key(W25_SHK_XMSG_NEXT, 0u64)
+                let id: u64 = match value.entries.get_view(nk) {
+                    .Some(e) => std.u64.wrapping_add(e.native_val, 1u64)
+                    .None => 1u64
+                }
+                let use_id = if id == 0u64 { 1u64 } else { id }
+                value.entries.insert(nk, WaveSharedHandleEntry { native_val: use_id, flags: 0u64, extra: [] })
+                let sk = wave_shared_handle_key(W25_SHK_XMSG_SLOT, use_id)
+                value.entries.insert(sk, WaveSharedHandleEntry { native_val: owner_tid, flags: cur_tid, extra: payload.clone() })
+                let qk = wave_shared_handle_key(W25_SHK_XMSG_QUEUE, owner_tid)
+                let qbuf = std.bytes.Bytes.new()
+                if value.entries.remove(qk.clone()) is .Some(qe) {
+                    qbuf.push_bytes(qe.extra.view_of())
+                }
+                qbuf.push_u64_le(use_id)
+                value.entries.insert(qk, WaveSharedHandleEntry { native_val: 0u64, flags: 0u64, extra: std.bytes.Bytes.into_vec(move qbuf) })
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                .Some(use_id)
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    out
+}
+
+priv fn runner_try_xthread_send_message(
+    h: RunnerHandle,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    wide: bool,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers, std.sys.Clock } {
+    if hwnd == 0u64 { return .None }
+    let cur_tid = win32_user_gdi_advapi.current_tid()
+    let owner_tid: u64 = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() {
+            match slot[0].user32.get_window(hwnd) {
+                .Some(w) => w.owner_tid
+                .None => 0u64
+            }
+        } else { 0u64 }
+    }
+    if owner_tid == 0u64 || owner_tid == cur_tid { return .None }
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    b.push_u64_le(hwnd)
+    b.push_u64_le(msg.to_u64())
+    b.push_u64_le(wp)
+    b.push_u64_le(lp)
+    b.push_u64_le(if wide { 1u64 } else { 0u64 })
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let req_id_opt = runner_xmsg_enqueue(owner_tid, cur_tid, move payload)
+    let .Some(req_id) = req_id_opt else { return .None }
+    notify_uga_msg_wake(h)
+    loop {
+        if w2d_shared_take(W25_SHK_XMSG_REPLY, req_id) is .Some((rv, _, _)) {
+            return .Some(rv)
+        }
+        if is_process_exiting(h) || !(check_wait_abort(h) is .None) {
+            let _ = w2d_shared_take(W25_SHK_XMSG_SLOT, req_id)
+            let _ = w2d_shared_take(W25_SHK_XMSG_REPLY, req_id)
+            return .Some(0u64)
+        }
+        let alive = with_uga_slot(h) { mut slot =>
+            if !slot.is_empty() { slot[0].user32.get_window(hwnd).is_some() } else { true }
+        }
+        if !alive {
+            let _ = w2d_shared_take(W25_SHK_XMSG_SLOT, req_id)
+            return .Some(0u64)
+        }
+        let owner_exited = with_meta(h) { mut m =>
+            let keys = m.threads.keys_view()
+            for i in 0u64..keys.len() {
+                if m.threads.get_cloned(keys[i]) is .Some(info) && info.tid.to_u64() == owner_tid && info.exited {
+                    return true
+                }
+            }
+            false
+        }
+        if owner_exited {
+            let _ = w2d_shared_take(W25_SHK_XMSG_SLOT, req_id)
+            return .Some(0u64)
+        }
+        sleep_brief_ns(200_000u64)
+    }
+}
+
+priv fn runner_drain_xthread_send_msgs(
+    h: RunnerHandle,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers, win32_user_gdi_advapi.GuestWndProc } {
+    let cur_tid = win32_user_gdi_advapi.current_tid()
+    if cur_tid == 0u64 { return false }
+    let .Some((_, _, raw)) = w2d_shared_take(W25_SHK_XMSG_QUEUE, cur_tid) else { return false }
+    let n = raw.len() / 8u64
+    for i in 0u64..n {
+        let req_id = std.bytes.load_u64_le(raw.view_of(), i * 8u64)
+        if w2d_shared_take(W25_SHK_XMSG_SLOT, req_id) is .Some((_, _, payload)) && payload.len() >= 40u64 {
+            let hwnd = std.bytes.load_u64_le(payload.view_of(), 0u64)
+            let msg = (std.bytes.load_u64_le(payload.view_of(), 8u64) & 0xFFFF_FFFFu64).to_u32()
+            let wp = std.bytes.load_u64_le(payload.view_of(), 16u64)
+            let lp = std.bytes.load_u64_le(payload.view_of(), 24u64)
+            let wide = std.bytes.load_u64_le(payload.view_of(), 32u64) != 0u64
+            let rv = uga_w25_send_message(h, hwnd, msg, wp, lp, wide)
+            w2d_shared_set(W25_SHK_XMSG_REPLY, req_id, rv, 1u64)
+        }
+    }
+    n > 0u64
+}
+
+priv fn runner_is_headless_busy_modal_deadlock(h: RunnerHandle) -> bool needs { port_guest_mem.GuestMemSys } {
+    let cur_tid = win32_user_gdi_advapi.current_tid()
+    let meta_ok = with_meta(h) { mut m =>
+        if m.windowed || !m.host_windows.is_empty() { return false }
+        let keys = m.threads.keys_view()
+        for i in 0u64..keys.len() {
+            if m.threads.get_cloned(keys[i]) is .Some(info) && !info.exited && info.tid.to_u64() != cur_tid {
+                return false
+            }
+        }
+        true
+    }
+    if !meta_ok { return false }
+    let has_timer = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { win32_user_gdi_advapi.t4_has_any_live_timer(slot[0]) } else { true }
+    }
+    !has_timer
 }

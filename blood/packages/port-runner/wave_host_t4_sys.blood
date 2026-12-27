@@ -563,7 +563,17 @@ priv fn t4_sys_kernel_state(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
                 }
                 Option<str>.None
             } ?? .None
-            if found is .Some(tn) {
+            let found_k32: Option<str> = if found.is_none() {
+                let nt_items: Vec<(str, str)> = with_nt_slot(h) { mut slot =>
+                    if slot is .Some(nt) { win32_ntdll.nt_list_named_sync(nt) } else { [] }
+                }
+                for it in nt_items {
+                    if it.0 == name || (icase && wave_ascii_lower_str(it.0) == want) {
+                        break Option<str>.Some(it.1.clone())
+                    }
+                } else { Option<str>.None }
+            } else { found }
+            if found_k32 is .Some(tn) {
                 rep.r0 = 1u64
                 wave_write_host_str(req, mut rep, tn)
             } else {
@@ -596,8 +606,23 @@ priv fn t4_sys_kernel_state(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
                 }
                 (c, std.bytes.Bytes.into_vec(move b))
             } ?? (0u64, [])
-            rep.r0 = cnt
-            wave_write_host_bytes(req, mut rep, packed.view_of())
+            let k32_items: Vec<(str, str)> = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { win32_ntdll.nt_list_named_sync(nt) } else { [] }
+            }
+            let out_cnt = cnt
+            let out_packed = packed
+            if !k32_items.is_empty() {
+                let b2 = std.bytes.Bytes.with_capacity(out_packed.len() + 64u64)
+                b2.push_bytes(out_packed.view_of())
+                for it in k32_items {
+                    wave_push_lp(mut b2, std.bytes.of_str(it.0).view_of())
+                    wave_push_lp(mut b2, std.bytes.of_str(it.1).view_of())
+                    out_cnt += 1u64
+                }
+                out_packed = std.bytes.Bytes.into_vec(move b2)
+            }
+            rep.r0 = out_cnt
+            wave_write_host_bytes(req, mut rep, out_packed.view_of())
         }
         22u64 => t4_ok(mut rep, 0u64)
         23u64 => {
@@ -760,6 +785,25 @@ priv fn t4_sys_kernel_state(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
                 p
             } ?? false
             t4_ok(mut rep, if prev { 1u64 } else { 0u64 })
+        }
+        51u64 => {
+            let .Some(tgt) = wave_read_utf8(req, 4096u64) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+            with_nt_slot(h) { mut slot => if std.mem.take(mut slot) is .Some(nt) { nt.set_drive_alias((req.a0 & 0xFFu64).to_u8(), tgt); nt.vfs.clear_dir_cache(); slot = .Some(move nt) } }
+            t4_ok(mut rep, 1u64)
+        }
+        52u64 => {
+            with_nt_slot(h) { mut slot => if std.mem.take(mut slot) is .Some(nt) { nt.remove_drive_alias((req.a0 & 0xFFu64).to_u8()); nt.vfs.clear_dir_cache(); slot = .Some(move nt) } }
+            t4_ok(mut rep, 1u64)
+        }
+        53u64 => {
+            let total = t4_with_kstate(ctx) { st =>
+                let sum: u64 = 0u64
+                if st.heap_ext_segs.get_view(req.a0) is .Some(segs) {
+                    for i in 0u64..segs.len() { sum = std.u64.saturating_add(sum, segs[i].1) }
+                }
+                sum
+            } ?? 0u64
+            t4_ok(mut rep, total)
         }
         _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
     }
@@ -1172,13 +1216,17 @@ priv fn t4_sys_vm_heap_io(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut 
                 let .Some(nt) = slot else { return .None }
                 match nt.handles.get(sh) {
                     .Some(.Section(sec)) => {
-                        let p = sec.page_protect & 0xFFu32
-                        if p == 0x04u32 || p == 0x08u32 || p == 0x40u32 || p == 0x80u32 {
-                            .Some(0x000F_001Fu32)
-                        } else if p == 0x20u32 {
-                            .Some(0x000F_000Du32)
+                        if nt.handle_access_of(sh) is .Some(acc) {
+                            .Some(acc)
                         } else {
-                            .Some(0x000F_0005u32)
+                            let p = sec.page_protect & 0xFFu32
+                            if p == 0x04u32 || p == 0x08u32 || p == 0x40u32 || p == 0x80u32 {
+                                .Some(0x000F_001Fu32)
+                            } else if p == 0x20u32 {
+                                .Some(0x000F_000Du32)
+                            } else {
+                                .Some(0x000F_0005u32)
+                            }
                         }
                     }
                     _ => .None
@@ -1388,13 +1436,19 @@ priv fn t4_sys_heap_op(
             defer release_burst_page(h, page)
             let .Some((ab, rsz, st_m, _, _)) = t4_query_mbi_nt(h, addr, page.0) else { return t4_ok(mut rep, 0u64) }
             if st_m != 0x1000u32 || rsz < len { return t4_ok(mut rep, 0u64) }
-            let gen = t4_with_kstate(ctx) { mut st =>
-                if st.heap_res_gens.lookup(ab) is .Some(g) { return g }
-                let ng = st.next_res_gen
-                st.next_res_gen = std.u64.wrapping_add(ng, 1u64)
-                st.heap_res_gens.insert(ab, ng)
-                ng
-            } ?? 0u64
+            let vm_gen: Option<u64> = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { nt.vm.alloc_gen_at(addr) } else { .None }
+            }
+            let gen = match vm_gen {
+                .Some(g) => g
+                .None => t4_with_kstate(ctx) { mut st =>
+                    if st.heap_res_gens.lookup(ab) is .Some(g) { return g }
+                    let ng = st.next_res_gen
+                    st.next_res_gen = std.u64.wrapping_add(ng, 1u64)
+                    st.heap_res_gens.insert(ab, ng)
+                    ng
+                } ?? 0u64
+            }
             rep.r0 = 1u64
             rep.r1 = ab
             rep.r2 = gen
@@ -1405,7 +1459,13 @@ priv fn t4_sys_heap_op(
             let gen = req.a1
             let off = req.a2
             let len = req.a3
-            let match_gen = (t4_with_kstate(ctx) { st => st.heap_res_gens.lookup(base) == .Some(gen) } ?? false)
+            let cur_vg: Option<u64> = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { nt.vm.alloc_gen_at(base) } else { .None }
+            }
+            let match_gen = match cur_vg {
+                .Some(g) => g == gen
+                .None => (t4_with_kstate(ctx) { st => st.heap_res_gens.lookup(base) == .Some(gen) } ?? false)
+            }
             if !match_gen || off > std.u64.MAX - base { return t4_ok(mut rep, 0u64) }
             let va = base + off
             t4_ok(mut rep, if len == 0u64 || runner_subpage_probe(h, va, len, true) { 1u64 } else { 0u64 })

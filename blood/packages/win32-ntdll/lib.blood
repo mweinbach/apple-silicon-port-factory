@@ -599,6 +599,16 @@ pub struct NtdllState {
     priv priority_class: u16
     /// Monotonic counter snapshot captured when `NtdllState` was constructed.
     pub boot_cntvct: u64
+    /// Open regular-file share-access records keyed by raw host descriptor.
+    priv open_file_shares: Map<i32, FileShareEntry> = Map.new()
+    /// Per-handle granted `ACCESS_MASK` for events and sections.
+    priv handle_access: Map<u64, u32> = Map.new()
+    /// Dynamic `DefineDosDeviceW` drive-letter aliases (`'A'..'Z'` -> target Windows dir).
+    priv drive_aliases: Map<u8, str> = Map.new()
+    /// Explicit `SetFileTime` overrides (`canonical_host_path -> (has_c, ctime, has_a, atime)`).
+    priv file_time_overrides: Map<str, (bool, u64, bool, u64)> = Map.new()
+    /// Shared named kernel synchronization objects (`Event`, `Mutant`, `Semaphore`, `Timer`).
+    priv named_sync: Map<str, NtNamedSyncEntry> = Map.new()
     priv destroyed: bool
 }
 
@@ -728,6 +738,11 @@ pub fn NtdllState.destroy(
         }
     }
     s.open_fds.clear()
+    s.open_file_shares.clear()
+    s.handle_access.clear()
+    s.named_sync.clear()
+    s.drive_aliases.clear()
+    s.file_time_overrides.clear()
     let sfds: Vec<i32> = Vec.new()
     for sfd in s.section_fds.items_view() {
         sfds.push(sfd)

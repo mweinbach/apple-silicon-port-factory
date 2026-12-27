@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Asynchronous unlocked pump and worker execution for `win32_kernel32_e`
+/// legacy threadpool timers and registered waits.
+///
+/// Uses `0x23`'s unlocked dispatch entry (`try_bridge_unlocked_kernel32_d`) on
+/// `INTERNAL_POOL_PUMP_VA` / `INTERNAL_POOL_WORKER_VA` so guest callbacks run
+/// with zero shard slots held (zero `BUSY` reentrancy, zero runtime JIT).
+namespace win32_shard_kernel
+
+priv const WB_W25_SHK_LEGACY_PUMP: u64 = 0x2501_0009u64
+priv const WB_POOL_POLL_SLICE_NS: u64 = 2_000_000u64
+
+priv fn wb_pool_is_exiting() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_RUNTIME_GEN)
+    req.subop = 1u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK {
+        return true
+    }
+    (rep.r0 & 3u64) != 0u64
+}
+
+priv fn wb_pool_now_ns() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    wb_mono_ns()
+}
+
+priv fn wb_pool_spawn_detached(entry_va: u64, param: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a: [u64; 6] = [0u64, 0u64, entry_va, param, 0u64, 0u64]
+    let th = wb_dispatch_u64("kernel32.dll", "CreateThread", a) ?? 0u64
+    if th == 0u64 { return false }
+    let ca: [u64; 1] = [th]
+    let _ = wb_call_fwd_u64(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ca)
+    true
+}
+
+priv fn wb_ensure_legacy_pool_pump(
+    st: win32_kernel32_e.Kernel32EState,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !win32_kernel32_e.has_armed_legacy_items(st) { return }
+    if wb_sh_get(WB_W25_SHK_LEGACY_PUMP, 0u64) is .Some((v, _)) && v != 0u64 { return }
+    let empty: [u8; 0] = []
+    let _ = wb_sh_set(WB_W25_SHK_LEGACY_PUMP, 0u64, 1u64, 0u64, empty)
+    if !wb_pool_spawn_detached(win32_kernel32_d.INTERNAL_POOL_PUMP_VA, 0u64) {
+        let _ = wb_sh_set(WB_W25_SHK_LEGACY_PUMP, 0u64, 0u64, 0u64, empty)
+    }
+}
+
+priv fn wb_pool_finish_inner(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_kernel32_e.Kernel32EState,
+    item: win32_kernel32_e.LegacyPendingDispatch,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveKernel32EHost(sh.share()) } {
+        win32_kernel32_e.finish_legacy_item(mut st, item.is_timer, item.id, item.queue)
+    }
+}
+
+priv fn wb_pool_claim_inner(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_kernel32_e.Kernel32EState,
+    now_ns: u64,
+) -> win32_kernel32_e.LegacyClaimBatch needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    provide { WaveKernel32EHost(sh.share()) } {
+        win32_kernel32_e.claim_due_legacy_items(mut st, now_ns)
+    }
+}
+
+priv fn wb_run_legacy_pool_worker(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ticket: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let item_opt: Option<win32_kernel32_e.LegacyPendingDispatch> = sh.with { tbl =>
+        match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+            .Claimed { lease, value } => {
+                let it = if value.is_empty() {
+                    Option<win32_kernel32_e.LegacyPendingDispatch>.None
+                } else {
+                    value[0].legacy_pending.remove(ticket)
+                }
+                tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                it
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    let .Some(item) = item_opt else { return }
+    if item.cb_va != 0u64 && !wb_pool_is_exiting() {
+        let a: [u64; 2] = [item.param, item.arg1]
+        let _ = wb_call_guest(item.cb_va, a)
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    wb_pool_finish_inner(sh, mut value[0], item)
+                }
+                tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+            }
+            .Reentrant | .Contended | .Invalid => {}
+        }
+    }
+}
+
+priv fn wb_run_legacy_pool_pump(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    loop {
+        if wb_pool_is_exiting() { break }
+        let now_ns = wb_pool_now_ns()
+        let claimed: Option<win32_kernel32_e.LegacyClaimBatch> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+                .Claimed { lease, value } => {
+                    let batch = if value.is_empty() {
+                        win32_kernel32_e.LegacyClaimBatch { tickets: [], has_armed: false, next_due_ns: 0u64, has_next_due: false }
+                    } else {
+                        wb_pool_claim_inner(sh, mut value[0], now_ns)
+                    }
+                    if !batch.has_armed && batch.tickets.is_empty() {
+                        let empty: [u8; 0] = []
+                        let _ = wb_sh_set(WB_W25_SHK_LEGACY_PUMP, 0u64, 0u64, 0u64, empty)
+                    }
+                    tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                    .Some(move batch)
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        let .Some(batch) = move claimed else {
+            let wf = std.sync.WaitFlag.new()
+            let _ = wf.wait_timeout(WB_POOL_POLL_SLICE_NS)
+            wf.close()
+            continue
+        }
+        for tk in batch.tickets {
+            if !wb_pool_spawn_detached(win32_kernel32_d.INTERNAL_POOL_WORKER_VA, tk) {
+                wb_run_legacy_pool_worker(sh, tk)
+            }
+        }
+        if !batch.has_armed {
+            break
+        }
+        let sleep_ns: u64 = if batch.has_next_due && batch.next_due_ns <= now_ns {
+            100_000u64
+        } else if batch.has_next_due {
+            std.num.min(batch.next_due_ns - now_ns, WB_POOL_POLL_SLICE_NS)
+        } else {
+            WB_POOL_POLL_SLICE_NS
+        }
+        let wf = std.sync.WaitFlag.new()
+        let _ = wf.wait_timeout(sleep_ns)
+        wf.close()
+    }
+}

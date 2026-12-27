@@ -312,7 +312,7 @@ priv fn wb_nt_query_buf(
             return win32_kernel32_d.NtQueryResult { status: WB_STATUS_ACCESS_VIOLATION, data: [], returned_len: 0u32 }
         }
         let ret_va = sc.0 + cap
-        port_guest_mem.GuestMemSys.wr_u32(ret_va, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(ret_va, std.u32.MAX)
         let st = if has_handle {
             let a: [u64; 5] = [handle, class.to_u64(), sc.0, cap, ret_va]
             match wb_call_fwd_u64(op, subop, a) {
@@ -326,7 +326,9 @@ priv fn wb_nt_query_buf(
                 .None => WB_STATUS_NOT_IMPLEMENTED
             }
         }
-        let ret_len = port_guest_mem.GuestMemSys.rd_u32(ret_va)
+        let raw_ret = port_guest_mem.GuestMemSys.rd_u32(ret_va)
+        let ret_written = raw_ret != std.u32.MAX
+        let ret_len = if ret_written { raw_ret } else { 0u32 }
         if !has_handle && (st == WB_STATUS_INFO_LENGTH_MISMATCH || st == WB_STATUS_BUFFER_TOO_SMALL) {
             let need = ret_len.to_u64()
             if need > cap && need <= WB_MAX_SAFE_IO {
@@ -336,15 +338,14 @@ priv fn wb_nt_query_buf(
             }
         }
         let copy_n = if st == WB_STATUS_SUCCESS {
-            let used = if ret_len > 0u32 { std.num.min(ret_len.to_u64(), cap) } else { cap }
-            used
+            if ret_written { std.num.min(ret_len.to_u64(), cap) } else { cap }
         } else {
             0u64
         }
         return win32_kernel32_d.NtQueryResult {
             status: st
             data: wb_read_scratch_bytes(sc.0, copy_n)
-            returned_len: if st == WB_STATUS_SUCCESS && ret_len == 0u32 { copy_n.to_u32() } else { ret_len }
+            returned_len: if st == WB_STATUS_SUCCESS && !ret_written { copy_n.to_u32() } else { ret_len }
         }
     }
     win32_kernel32_d.NtQueryResult { status: WB_STATUS_BUFFER_TOO_SMALL, data: [], returned_len: 0u32 }
@@ -1123,6 +1124,16 @@ priv layer WaveKernel32DHost(
     }
 
     fn nt_device_to_win32(nt_path: str) -> Option<str> { wb_nt_device_to_win32(nt_path) }
+
+    fn notify_drive_alias(letter: u8, target: str, adding: bool) {
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE)
+        req.subop = if adding { 51u64 } else { 52u64 }
+        req.a0 = letter.to_u64()
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let raw = std.bytes.of_str(target)
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    }
 
     fn notify_folder_mount(dir: str, volume: str, adding: bool) {
         let .Some(sc) = wb_alloc_scratch(16_384u64) else { return }

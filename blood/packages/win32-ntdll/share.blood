@@ -1,0 +1,427 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// File share-access tracking (`IoCheckShareAccess`), per-handle `ACCESS_MASK`
+/// mapping for events/sections, dynamic DOS drive aliases (`DefineDosDeviceW`),
+/// and `SetFileTime` creation/access timestamp overrides for `win32_ntdll`.
+namespace win32_ntdll
+
+pub const FILE_SHARE_READ: u32 = 0x0000_0001u32
+pub const FILE_SHARE_WRITE: u32 = 0x0000_0002u32
+pub const FILE_SHARE_DELETE: u32 = 0x0000_0004u32
+pub const FILE_EXECUTE: u32 = 0x0000_0020u32
+
+pub const EVENT_QUERY_STATE: u32 = 0x0000_0001u32
+pub const EVENT_MODIFY_STATE: u32 = 0x0000_0002u32
+pub const EVENT_ALL_ACCESS: u32 = 0x001F_0003u32
+
+pub const SECTION_QUERY: u32 = 0x0000_0001u32
+pub const SECTION_MAP_WRITE: u32 = 0x0000_0002u32
+pub const SECTION_MAP_READ: u32 = 0x0000_0004u32
+pub const SECTION_MAP_EXECUTE: u32 = 0x0000_0008u32
+pub const SECTION_EXTEND_SIZE: u32 = 0x0000_0010u32
+pub const SECTION_ALL_ACCESS: u32 = 0x000F_001Fu32
+
+priv struct FileShareEntry {
+    key: str
+    read: bool
+    write: bool
+    delete: bool
+    share_r: bool
+    share_w: bool
+    share_d: bool
+}
+
+priv fn share_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    (try b.to_str()).ok() ?? s.clone()
+}
+
+priv fn share_host_key(host_path: str) -> str needs { std.sys.Fs } {
+    let resolved = (try std.sys.Fs.resolve(host_path)).ok() ?? host_path.clone()
+    share_ascii_lower(resolved)
+}
+
+priv fn share_access_flags(
+    desired_access: u32,
+    disposition: u32,
+    options: u32,
+) -> (bool, bool, bool) {
+    let mut_read = (desired_access & (FILE_READ_DATA | FILE_EXECUTE | GENERIC_READ | GENERIC_EXECUTE | GENERIC_ALL)) != 0u32
+    let mut_write = (desired_access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL)) != 0u32
+        || disposition == FILE_OVERWRITE
+        || disposition == FILE_OVERWRITE_IF
+        || disposition == FILE_SUPERSEDE
+    let mut_del = (desired_access & (DELETE_ACCESS | GENERIC_ALL)) != 0u32
+        || (options & FILE_DELETE_ON_CLOSE) != 0u32
+        || disposition == FILE_SUPERSEDE
+    (mut_read, mut_write, mut_del)
+}
+
+priv fn nt_check_share_conflict(
+    state: NtdllState,
+    host_path: str,
+    desired_access: u32,
+    share_access: u32,
+    disposition: u32,
+    options: u32,
+) -> bool needs { std.sys.Fs } {
+    if state.open_file_shares.is_empty() || host_path.is_empty() || host_path == "/dev/null" {
+        return false
+    }
+    let (br, bw, bd) = share_access_flags(desired_access, disposition, options)
+    // Attribute-only opens (e.g. `FILE_READ_ATTRIBUTES`) never conflict or restrict.
+    if !br && !bw && !bd {
+        return false
+    }
+    let bsr = (share_access & FILE_SHARE_READ) != 0u32
+    let bsw = (share_access & FILE_SHARE_WRITE) != 0u32
+    let bsd = (share_access & FILE_SHARE_DELETE) != 0u32
+    let key = share_host_key(host_path)
+    let fds = state.open_file_shares.keys_view()
+    for i in 0u64..fds.len() {
+        if state.open_file_shares.get_view(fds[i]) is .Some(a) && a.key == key {
+            if (br && !a.share_r)
+                || (bw && !a.share_w)
+                || (bd && !a.share_d)
+                || (a.read && !bsr)
+                || (a.write && !bsw)
+                || (a.delete && !bsd)
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn nt_record_file_share(
+    mut state: NtdllState,
+    raw_fd: i32,
+    host_path: str,
+    desired_access: u32,
+    share_access: u32,
+    disposition: u32,
+    options: u32,
+) needs { std.sys.Fs } {
+    if raw_fd < 0 || host_path.is_empty() || host_path == "/dev/null" {
+        return
+    }
+    let (read, write, delete) = share_access_flags(desired_access, disposition, options)
+    if !read && !write && !delete {
+        return
+    }
+    let key = share_host_key(host_path)
+    state.open_file_shares.insert(raw_fd, FileShareEntry {
+        key
+        read
+        write
+        delete
+        share_r: (share_access & FILE_SHARE_READ) != 0u32
+        share_w: (share_access & FILE_SHARE_WRITE) != 0u32
+        share_d: (share_access & FILE_SHARE_DELETE) != 0u32
+    })
+}
+
+priv fn nt_can_delete_host_path_except(
+    state: NtdllState,
+    host_path: str,
+    skip_fd: i32,
+) -> bool needs { std.sys.Fs } {
+    if state.open_file_shares.is_empty() || host_path.is_empty() {
+        return true
+    }
+    let key = share_host_key(host_path)
+    let fds = state.open_file_shares.keys_view()
+    for i in 0u64..fds.len() {
+        let fd = fds[i]
+        if fd == skip_fd { continue }
+        if state.open_file_shares.get_view(fd) is .Some(a) && a.key == key && !a.share_d {
+            return false
+        }
+    }
+    true
+}
+
+/// Return `false` if any live data-access open on `host_path` lacks `FILE_SHARE_DELETE`.
+pub fn NtdllState.can_delete_host_path(
+    s: NtdllState,
+    host_path: str,
+) -> bool needs { std.sys.Fs } {
+    nt_can_delete_host_path_except(s, host_path, -1)
+}
+
+/// Remove a tracked share entry and drop any timestamp override on unlink.
+pub fn NtdllState.forget_file_time_override(mut s: NtdllState, host_path: str) needs { std.sys.Fs } {
+    if s.file_time_overrides.is_empty() { return }
+    let key = share_host_key(host_path)
+    let _ = s.file_time_overrides.remove(key)
+}
+
+/// Record optional `SetFileTime` creation/last-access FILETIME overrides for `host_path`.
+pub fn NtdllState.set_file_time_override(
+    mut s: NtdllState,
+    host_path: str,
+    set_c: bool,
+    ctime: u64,
+    set_a: bool,
+    atime: u64,
+) needs { std.sys.Fs } {
+    if !set_c && !set_a { return }
+    let key = share_host_key(host_path)
+    let cur = s.file_time_overrides.lookup(key) ?? (false, 0u64, false, 0u64)
+    s.file_time_overrides.insert(key, (
+        set_c || cur.0,
+        if set_c { ctime } else { cur.1 },
+        set_a || cur.2,
+        if set_a { atime } else { cur.3 },
+    ))
+}
+
+priv fn nt_get_file_time_override(
+    s: NtdllState,
+    host_path: str,
+) -> Option<(bool, u64, bool, u64)> needs { std.sys.Fs } {
+    if s.file_time_overrides.is_empty() { return .None }
+    s.file_time_overrides.lookup(share_host_key(host_path))
+}
+
+/// Expand generic/maximum access bits for an NT Event object.
+pub fn map_event_access(desired: u32) -> u32 {
+    if (desired & (GENERIC_ALL | MAXIMUM_ALLOWED)) != 0u32 {
+        return EVENT_ALL_ACCESS
+    }
+    let out = desired & EVENT_ALL_ACCESS
+    if (desired & GENERIC_READ) != 0u32 { out = out | 0x0002_0001u32 }
+    if (desired & GENERIC_WRITE) != 0u32 { out = out | 0x0002_0002u32 }
+    if (desired & GENERIC_EXECUTE) != 0u32 { out = out | 0x0012_0000u32 }
+    out
+}
+
+/// Expand generic/maximum access bits for an NT Section object.
+pub fn map_section_access(desired: u32) -> u32 {
+    if (desired & (GENERIC_ALL | MAXIMUM_ALLOWED)) != 0u32 {
+        return SECTION_ALL_ACCESS
+    }
+    let out = desired & 0x001F_001Fu32
+    if (desired & GENERIC_READ) != 0u32 { out = out | 0x0002_0005u32 }
+    if (desired & GENERIC_WRITE) != 0u32 { out = out | 0x0002_0002u32 }
+    if (desired & GENERIC_EXECUTE) != 0u32 { out = out | 0x0002_0008u32 }
+    out
+}
+
+/// Return the recorded granted `ACCESS_MASK` for `handle`, if tracked.
+pub fn NtdllState.handle_access_of(s: NtdllState, handle: u64) -> Option<u32> {
+    s.handle_access.lookup(handle)
+}
+
+/// Register a dynamic `DefineDosDeviceW` drive alias (`letter` ASCII `'A'..'Z'`).
+pub fn NtdllState.set_drive_alias(mut s: NtdllState, letter: u8, target: str) {
+    let up = if letter >= 97u8 && letter <= 122u8 { letter - 32u8 } else { letter }
+    if up < 65u8 || up > 90u8 { return }
+    let trimmed = target.clone()
+    while trimmed.len() > 3u64 && (trimmed.ends_with("\\") || trimmed.ends_with("/")) {
+        trimmed = trimmed[0u64..trimmed.len() - 1u64].clone()
+    }
+    s.drive_aliases.insert(up, trimmed)
+}
+
+/// Remove a dynamic `DefineDosDeviceW` drive alias.
+pub fn NtdllState.remove_drive_alias(mut s: NtdllState, letter: u8) {
+    let up = if letter >= 97u8 && letter <= 122u8 { letter - 32u8 } else { letter }
+    let _ = s.drive_aliases.remove(up)
+}
+
+/// Rewrite a Windows or `\??\`-prefixed path whose drive letter matches an active
+/// `DefineDosDeviceW` alias into the target path (preserving any suffix).
+pub fn NtdllState.rewrite_win_path(s: NtdllState, win_path: str) -> str {
+    if s.drive_aliases.is_empty() || win_path.len() < 2u64 {
+        return win_path.clone()
+    }
+    let prefix_len: u64 = if win_path.starts_with("\\??\\") || win_path.starts_with("\\\\?\\") || win_path.starts_with("\\\\.\\") {
+        4u64
+    } else {
+        0u64
+    }
+    if win_path.len() < prefix_len + 2u64 || win_path.byte(prefix_len + 1u64) != 58u8 {
+        return win_path.clone()
+    }
+    let raw_ch = win_path.byte(prefix_len)
+    let up = if raw_ch >= 97u8 && raw_ch <= 122u8 { raw_ch - 32u8 } else { raw_ch }
+    let .Some(target) = s.drive_aliases.get_cloned(up) else {
+        return win_path.clone()
+    }
+    let rest_off = prefix_len + 2u64
+    if rest_off < win_path.len() {
+        let sep = win_path.byte(rest_off)
+        if sep != 92u8 && sep != 47u8 {
+            return win_path.clone()
+        }
+    }
+    let out = target
+    if rest_off < win_path.len() {
+        if out.ends_with("\\") {
+            out.push(win_path[rest_off + 1u64..win_path.len()])
+        } else {
+            out.push(win_path[rest_off..win_path.len()])
+        }
+    }
+    out
+}
+
+/// Convert a Windows `FILETIME` (100ns ticks since 1601-01-01) to a Unix `Timestamp` (ns).
+pub fn filetime_to_timestamp(ft: u64) -> Option<std.time.Timestamp> {
+    let epoch: u64 = 116_444_736_000_000_000u64
+    if ft >= epoch {
+        let diff = ft - epoch
+        if diff > 92_233_720_368_547_758u64 { return .None }
+        .Some(std.time.Timestamp { ns: (diff * 100u64).cast_signed() })
+    } else {
+        let diff = epoch - ft
+        if diff > 92_233_720_368_547_758u64 { return .None }
+        .Some(std.time.Timestamp { ns: -(diff * 100u64).cast_signed() })
+    }
+}
+
+/// Entry tracking a named kernel synchronization object in `NtdllState`.
+pub struct NtNamedSyncEntry {
+    pub kind: win32_rt_base.HandleKind
+    pub handles: Vec<u64>
+}
+
+priv fn strip_nt_bno_prefix(raw: str) -> str {
+    let bno = "\\basenamedobjects\\"
+    if raw.len() > bno.len() && std.text.eq_ignore_ascii_case(raw[0u64..bno.len()], bno) {
+        return raw[bno.len()..raw.len()].clone()
+    }
+    let sess = "\\sessions\\"
+    if raw.len() > sess.len() && std.text.eq_ignore_ascii_case(raw[0u64..sess.len()], sess) {
+        let i = sess.len()
+        while i < raw.len() {
+            let b = raw.byte(i)
+            if b >= 48u8 && b <= 57u8 { i += 1u64 } else { break }
+        }
+        if i > sess.len() && raw.len() > i + bno.len()
+            && std.text.eq_ignore_ascii_case(raw[i..i + bno.len()], bno)
+        {
+            return raw[i + bno.len()..raw.len()].clone()
+        }
+    }
+    raw.clone()
+}
+
+priv fn find_named_sync_key(state: NtdllState, name: str, icase: bool) -> Option<str> {
+    if state.named_sync.contains(name) { return .Some(name.clone()) }
+    if !icase { return .None }
+    let ks = state.named_sync.keys_view()
+    for i in 0u64..ks.len() {
+        if std.text.eq_ignore_ascii_case(ks[i], name) {
+            return .Some(ks[i].clone())
+        }
+    }
+    .None
+}
+
+/// Look up an existing named kernel sync object in `state.named_sync`.
+/// Returns `(0, 0)` when absent, `(STATUS_OBJECT_TYPE_MISMATCH, 0)` or
+/// `(STATUS_OBJECT_NAME_COLLISION, 0)` on conflict, or `(STATUS_OBJECT_NAME_EXISTS, dup)`
+/// when `open_existing` is true and a live handle was duplicated.
+pub fn nt_lookup_or_open_named_sync(
+    mut state: NtdllState,
+    name: str,
+    expected_kind: win32_rt_base.HandleKind,
+    inherit: bool,
+    icase: bool,
+    open_existing: bool,
+    event_access: u32,
+) -> (i32, u64) {
+    let .Some(key) = find_named_sync_key(state, name, icase) else { return (0i32, 0u64) }
+    let .Some(entry) = state.named_sync.remove(key) else { return (0i32, 0u64) }
+    let live: Vec<u64> = Vec.with_capacity(entry.handles.len() + 1u64)
+    for h in entry.handles {
+        if state.handles.is_live(h) { live.push(h) }
+    }
+    if live.is_empty() { return (0i32, 0u64) }
+    if entry.kind != expected_kind {
+        state.named_sync.insert(key.clone(), NtNamedSyncEntry { kind: entry.kind, handles: move live })
+        return (if open_existing { STATUS_OBJECT_TYPE_MISMATCH } else { STATUS_OBJECT_NAME_COLLISION }, 0u64)
+    }
+    if !open_existing {
+        state.named_sync.insert(key.clone(), NtNamedSyncEntry { kind: entry.kind, handles: move live })
+        return (STATUS_OBJECT_NAME_COLLISION, 0u64)
+    }
+    let flags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
+    let dup = try {
+        state.handles.duplicate_with_flags(live[0u64], flags)?
+    } catch {
+        e => {
+            state.named_sync.insert(key.clone(), NtNamedSyncEntry { kind: entry.kind, handles: move live })
+            return (map_handle_err(e), 0u64)
+        }
+    }
+    if expected_kind == .Event {
+        state.handle_access.insert(dup, if event_access != 0u32 { event_access } else { EVENT_ALL_ACCESS })
+    }
+    live.push(dup)
+    state.named_sync.insert(key.clone(), NtNamedSyncEntry { kind: entry.kind, handles: move live })
+    (STATUS_OBJECT_NAME_EXISTS, dup)
+}
+
+/// Register a newly created named kernel sync object handle in `state.named_sync`.
+pub fn nt_register_named_sync(
+    mut state: NtdllState,
+    name: str,
+    kind: win32_rt_base.HandleKind,
+    handle: u64,
+) {
+    let handles: Vec<u64> = Vec.with_capacity(2u64)
+    handles.push(handle)
+    state.named_sync.insert(name.clone(), NtNamedSyncEntry { kind, handles: move handles })
+}
+
+/// Snapshot `(name, nt_type_name)` pairs for all live named kernel sync objects.
+pub fn nt_list_named_sync(state: NtdllState) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let ks = state.named_sync.keys_view()
+    for i in 0u64..ks.len() {
+        let nm = ks[i]
+        if state.named_sync.get_view(nm) is .Some(entry) {
+            let has_live = for j in 0u64..entry.handles.len() {
+                if state.handles.is_live(entry.handles[j]) { break true }
+            } else { false }
+            if !has_live { continue }
+            let tn: str = match entry.kind {
+                .Event => "Event"
+                .Mutex => "Mutant"
+                .Semaphore => "Semaphore"
+                .Timer => "Timer"
+                _ => ""
+            }
+            if !tn.is_empty() { out.push((nm.clone(), tn)) }
+        }
+    }
+    out
+}
+
+/// Read an optional NT sync object name from `ObjectAttributes` (stripping
+/// `\BaseNamedObjects\` and `\Sessions\<n>\BaseNamedObjects\`).
+priv fn read_opt_nt_sync_name(
+    oa: Option<ObjectAttributes>,
+) -> Result<Option<(str, bool, bool)>, i32> needs { port_guest_mem.GuestMemSys } {
+    let .Some(a) = oa else { return .Ok(.None) }
+    if a.object_name_va == 0u64 || a.root_directory != 0u64 { return .Ok(.None) }
+    let raw = try {
+        win32_rt_base.read_unicode_string(a.object_name_va, MAX_OBJECT_NAME_UNITS)?
+    } catch {
+        win32_rt_base.StringError.NullPointer => return .Ok(.None)
+        win32_rt_base.StringError.InvalidUtf16 => return .Err(STATUS_OBJECT_NAME_INVALID)
+        win32_rt_base.StringError.Unterminated | win32_rt_base.StringError.Overflow => return .Err(STATUS_NAME_TOO_LONG)
+        _ => return .Err(STATUS_ACCESS_VIOLATION)
+    }
+    if raw.is_empty() { return .Ok(.None) }
+    let norm = strip_nt_bno_prefix(raw)
+    if norm.is_empty() { return .Err(STATUS_OBJECT_NAME_INVALID) }
+    .Ok(.Some((move norm, (a.attributes & OBJ_CASE_INSENSITIVE) != 0u32, (a.attributes & OBJ_OPENIF) != 0u32)))
+}

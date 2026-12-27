@@ -51,7 +51,7 @@ pub fn section_win_path_to_nt_path(win_path: str) -> str {
 pub fn nt_create_section(
     mut state: NtdllState,
     section_handle_va: u64,
-    _desired_access: u32,
+    desired_access: u32,
     obj_attrs_va: u64,
     max_size_va: u64,
     page_protect: u32,
@@ -156,7 +156,9 @@ pub fn nt_create_section(
     }
     set_extra_section_nt_path(mut state, handle, move nt_path)
     let _ = state.section_fds.insert(fd)
+    state.handle_access.insert(handle, map_section_access(desired_access))
     if !guest_write_u64(section_handle_va, handle) {
+        let _ = state.handle_access.remove(handle)
         rollback_extra_object(mut state, handle)
         let _ = state.section_fds.remove(fd)
         let _ = (try port_guest_mem.fd_close(fd)).is_ok()

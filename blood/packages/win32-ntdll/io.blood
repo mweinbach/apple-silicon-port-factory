@@ -215,11 +215,13 @@ priv fn is_current_thread_handle(state: NtdllState, h: u64) -> bool {
 priv fn close_file_object(mut state: NtdllState, file: FileObject) needs { std.sys.Fs } {
     if file.raw_fd >= 0 {
         let _ = state.dir_cursors.remove(file.raw_fd)
+        let _ = state.open_file_shares.remove(file.raw_fd)
         untrack_open_fd(mut state, file.raw_fd)
         let _ = close_raw_fd_best_effort(file.raw_fd)
     }
     if file.delete_pending && !file.host_path.is_empty() {
         if (try std.sys.Fs.remove(file.host_path)).is_ok() {
+            state.forget_file_time_override(file.host_path)
             state.vfs.invalidate_path(file.host_path)
         }
     }
@@ -238,6 +240,7 @@ pub fn nt_close(
     } catch {
         e => return map_handle_err(e)
     }
+    let _ = state.handle_access.remove(handle)
     if outcome is .Destroyed { value, .. } {
         if value is .File(file) {
             close_file_object(mut state, file)
@@ -263,7 +266,7 @@ pub fn nt_duplicate_object(
     source_handle: u64,
     target_process: u64,
     target_handle_va: u64,
-    _desired_access: u32,
+    desired_access: u32,
     handle_attributes: u32,
     options: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
@@ -308,6 +311,30 @@ pub fn nt_duplicate_object(
     let .Some(src_flags) = state.handles.flags(source_handle) else {
         return STATUS_INVALID_HANDLE
     }
+    let new_access_opt: Option<u32> = if target_process != 0 && target_handle_va != 0 {
+        match state.handle_access.lookup(source_handle) {
+            .Some(src_acc) => {
+                if (options & DUPLICATE_SAME_ACCESS) != 0 {
+                    .Some(src_acc)
+                } else if (desired_access & MAXIMUM_ALLOWED) != 0 {
+                    .Some(src_acc)
+                } else {
+                    let want = match state.handles.kind_of(source_handle) {
+                        .Some(.Event) => map_event_access(desired_access)
+                        .Some(.Section) => map_section_access(desired_access)
+                        _ => desired_access
+                    }
+                    if (want & (std.u32.MAX ^ src_acc)) != 0u32 {
+                        return STATUS_ACCESS_DENIED
+                    }
+                    .Some(want)
+                }
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
     let new_flags = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
         src_flags
     } else {
@@ -321,6 +348,9 @@ pub fn nt_duplicate_object(
             state.handles.duplicate_with_flags(source_handle, new_flags)?
         } catch {
             e => return map_handle_err(e)
+        }
+        if new_access_opt is .Some(na) {
+            state.handle_access.insert(dup, na)
         }
         if !guest_write_u64(target_handle_va, dup) {
             let _ = nt_close(mut state, dup)
@@ -408,7 +438,8 @@ priv fn resolve_file_object_path(
         }
         raw_name
     }
-    let norm_win = try { state.vfs.normalize(combined)? } catch { e => return .Err(map_vfs_err(e)) }
+    let rewritten = state.rewrite_win_path(combined)
+    let norm_win = try { state.vfs.normalize(rewritten)? } catch { e => return .Err(map_vfs_err(e)) }
     let case_insensitive = (oa.attributes & OBJ_CASE_INSENSITIVE) != 0
     let host_path = if case_insensitive {
         try { state.vfs.resolve_case_insensitive_cached(norm_win)? } catch { e => return .Err(map_vfs_err(e)) }
@@ -550,7 +581,7 @@ pub fn nt_create_file(
     io_status_va: u64,
     alloc_size_va: u64,
     _file_attributes: u32,
-    _share_access: u32,
+    share_access: u32,
     create_disposition: u32,
     create_options: u32,
     ea_buffer_va: u64,
@@ -603,6 +634,11 @@ pub fn nt_create_file(
         if existing_is_dir {
             open_host_directory(mut state.vfs, host_path, FILE_OPEN)
         } else {
+            if !state.open_file_shares.is_empty() && (try std.sys.Fs.stat(host_path)).is_ok() {
+                if nt_check_share_conflict(state, host_path, desired_access, share_access, create_disposition, create_options) {
+                    return STATUS_SHARING_VIOLATION
+                }
+            }
             open_host_regular_file(host_path, desired_access, create_disposition)
         }
     }
@@ -643,6 +679,9 @@ pub fn nt_create_file(
         }
     }
     track_open_fd(mut state, raw_fd, host_path)
+    if !is_dir {
+        nt_record_file_share(mut state, raw_fd, host_path, desired_access, share_access, create_disposition, create_options)
+    }
     if !guest_write_u64(file_handle_va, handle) {
         let _ = nt_close(mut state, handle)
         return STATUS_ACCESS_VIOLATION
@@ -952,10 +991,16 @@ pub fn nt_query_information_file(
             }
             let mtime = timestamp_to_filetime(meta.modified)
             let ctime = if meta.changed.ns != 0 { timestamp_to_filetime(meta.changed) } else { mtime }
+            let atime = mtime
+            let f_host = match state.handles.get(file_handle) { .Some(.File(f)) => f.host_path.clone(), _ => "" }
+            if !f_host.is_empty() && nt_get_file_time_override(state, f_host) is .Some((hc, cv, ha, av)) {
+                if hc { ctime = cv }
+                if ha { atime = av }
+            }
             let attrs = if snap.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL }
             let buf: [u8; 40] = [0u8; 40]
             std.bytes.store_u64_le_slice(mut buf, 0, ctime)
-            std.bytes.store_u64_le_slice(mut buf, 8, mtime)
+            std.bytes.store_u64_le_slice(mut buf, 8, atime)
             std.bytes.store_u64_le_slice(mut buf, 16, mtime)
             std.bytes.store_u64_le_slice(mut buf, 24, ctime)
             std.bytes.store_u32_le_slice(mut buf, 32, attrs)
@@ -1055,6 +1100,12 @@ pub fn nt_set_information_file(
             }
             let .Some(flag) = guest_read_u8(info_va) else { return STATUS_ACCESS_VIOLATION }
             let del = flag != 0
+            if del && !snap.is_dir {
+                let f_host = match state.handles.get(file_handle) { .Some(.File(f)) => f.host_path.clone(), _ => "" }
+                if !f_host.is_empty() && !nt_can_delete_host_path_except(state, f_host, snap.raw_fd) {
+                    return STATUS_SHARING_VIOLATION
+                }
+            }
             let _ = state.handles.get_mut(file_handle) { mut obj =>
                 if obj is .File(f) {
                     let updated = FileObject {
@@ -1124,8 +1175,12 @@ pub fn nt_delete_file(
         .Ok(pair) => pair
         .Err(st) => return st
     }
+    if !state.can_delete_host_path(host_path) {
+        return STATUS_SHARING_VIOLATION
+    }
     match (try std.sys.Fs.remove(host_path)) {
         .Ok(()) => {
+            state.forget_file_time_override(host_path)
             state.vfs.invalidate_path(host_path)
             STATUS_SUCCESS
         }

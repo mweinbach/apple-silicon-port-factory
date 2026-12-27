@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Non-blocking claim/finish helpers for asynchronous execution of legacy
+/// threadpool timers (`CreateTimerQueueTimer` / `SetTimerQueueTimer`) and
+/// registered waits (`RegisterWaitForSingleObject{,Ex}`) without holding
+/// `Kernel32EState` across guest callbacks.
+namespace win32_kernel32_e
+
+@derive(Copy, Eq, Show)
+pub struct LegacyPendingDispatch {
+    pub is_timer: bool
+    pub id: u64
+    pub queue: u64
+    pub cb_va: u64
+    pub param: u64
+    pub arg1: u64
+}
+
+@derive(Eq, Show)
+pub struct LegacyClaimBatch {
+    pub tickets: Vec<u64>
+    pub has_armed: bool
+    pub next_due_ns: u64
+    pub has_next_due: bool
+}
+
+/// Return `true` if any non-deleted legacy timer or registered wait is armed.
+pub fn has_armed_legacy_items(state: Kernel32EState) -> bool {
+    for k in state.legacy_timers.keys_view() {
+        if state.legacy_timers.lookup(k) is .Some(t) && t.armed && !t.deleted {
+            return true
+        }
+    }
+    for k in state.legacy_waits.keys_view() {
+        if state.legacy_waits.get_view(k) is .Some(w) && w.armed && !w.deleted {
+            return true
+        }
+    }
+    false
+}
+
+/// Claim all legacy timers due at or before `now_ns` and all registered waits
+/// whose waitable object is signaled or deadline expired, enqueueing each under
+/// a monotonic ticket in `state.legacy_pending` for unlocked worker execution.
+pub fn claim_due_legacy_items(
+    mut state: Kernel32EState,
+    now_ns: u64,
+) -> LegacyClaimBatch needs { Kernel32EHost } {
+    let tickets: Vec<u64> = []
+    let has_armed = false
+    let has_next_due = false
+    let next_due_ns: u64 = 0u64
+
+    let tkeys: Vec<u64> = []
+    for k in state.legacy_timers.keys_view() { tkeys.push(k) }
+    for k in tkeys {
+        let .Some(raw) = state.legacy_timers.remove(k) else { continue }
+        let t = raw
+        if t.armed && !t.deleted {
+            if t.due_ns <= now_ns {
+                let item = LegacyPendingDispatch {
+                    is_timer: true
+                    id: k
+                    queue: t.queue
+                    cb_va: t.cb_va
+                    param: t.param
+                    arg1: 1u64
+                }
+                t.pending += 1u64
+                if t.period_ms > 0u32 {
+                    t.due_ns = max_u64(sat_add_u64(t.due_ns, ms_to_ns(t.period_ms)), now_ns)
+                } else {
+                    t.armed = false
+                }
+                if t.queue != 0u64 && state.legacy_queues.remove(t.queue) is .Some(rq) {
+                    let mq = rq
+                    mq.pending += 1u64
+                    state.legacy_queues.insert(t.queue, mq)
+                }
+                let tk = state.next_legacy_ticket
+                state.next_legacy_ticket = std.u64.wrapping_add(tk, 1u64)
+                state.legacy_pending.insert(tk, item)
+                tickets.push(tk)
+            }
+            if t.armed && !t.deleted {
+                has_armed = true
+                if !has_next_due || t.due_ns < next_due_ns {
+                    has_next_due = true
+                    next_due_ns = t.due_ns
+                }
+            }
+        }
+        state.legacy_timers.insert(k, t)
+    }
+
+    let wkeys: Vec<u64> = []
+    for k in state.legacy_waits.keys_view() { wkeys.push(k) }
+    for k in wkeys {
+        let .Some(raw) = state.legacy_waits.remove(k) else { continue }
+        let w = move raw
+        if w.armed && !w.deleted {
+            if w.once || w.pending < MAX_POOL_WORKERS {
+                let is_pseudo = w.object == CURRENT_PROCESS_HANDLE || w.object == CURRENT_THREAD_HANDLE
+                let status = if is_pseudo { WaitPollStatus.Pending } else { Kernel32EHost.poll_waitable(w.object) }
+                let timed_out: i32 = match status {
+                    .Signaled => 0i32
+                    .Abandoned | .Failed => 1i32
+                    .Pending => if w.has_deadline && w.deadline_ns <= now_ns { 1i32 } else { -1i32 }
+                }
+                if timed_out >= 0i32 {
+                    let item = LegacyPendingDispatch {
+                        is_timer: false
+                        id: k
+                        queue: 0u64
+                        cb_va: w.cb_va
+                        param: w.param
+                        arg1: timed_out.cast_unsigned().to_u64()
+                    }
+                    w.pending += 1u64
+                    if w.once {
+                        w.armed = false
+                    } else if w.has_deadline {
+                        w.deadline_ns = sat_add_u64(now_ns, ms_to_ns(w.milliseconds))
+                    }
+                    let tk = state.next_legacy_ticket
+                    state.next_legacy_ticket = std.u64.wrapping_add(tk, 1u64)
+                    state.legacy_pending.insert(tk, item)
+                    tickets.push(tk)
+                }
+            }
+            if w.armed && !w.deleted {
+                has_armed = true
+                if w.has_deadline && (!has_next_due || w.deadline_ns < next_due_ns) {
+                    has_next_due = true
+                    next_due_ns = w.deadline_ns
+                }
+            }
+        }
+        state.legacy_waits.insert(k, move w)
+    }
+
+    LegacyClaimBatch { tickets: move tickets, has_armed, next_due_ns, has_next_due }
+}
+
+/// Complete a previously claimed legacy timer/wait callback, signaling its
+/// `completion_event` and pruning it once `deleted && pending == 0`.
+pub fn finish_legacy_item(
+    mut state: Kernel32EState,
+    is_timer: bool,
+    id: u64,
+    queue: u64,
+) needs { Kernel32EHost } {
+    if is_timer {
+        if state.legacy_timers.remove(id) is .Some(rt) {
+            let mt = rt
+            if mt.pending > 0u64 { mt.pending -= 1u64 }
+            if mt.deleted && mt.pending == 0u64 {
+                if mt.completion_event != 0u64 {
+                    let _ = Kernel32EHost.set_event(mt.completion_event)
+                }
+            } else {
+                state.legacy_timers.insert(id, mt)
+            }
+        }
+        finish_legacy_queue_pending(mut state, queue)
+    } else {
+        if state.legacy_waits.remove(id) is .Some(rw) {
+            let mw = move rw
+            if mw.pending > 0u64 { mw.pending -= 1u64 }
+            if mw.deleted && mw.pending == 0u64 {
+                if mw.completion_event != 0u64 {
+                    let _ = Kernel32EHost.set_event(mw.completion_event)
+                }
+            } else {
+                state.legacy_waits.insert(id, move mw)
+            }
+        }
+    }
+}

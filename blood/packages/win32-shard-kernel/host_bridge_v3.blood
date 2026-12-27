@@ -237,12 +237,22 @@ priv fn wb_v3_snapshot_heap(
             if is_proc {
                 .Ok(win32_kernel32_core.HeapSnapshot.Process { allocated, committed })
             } else {
+                let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE)
+                req.subop = 53u64
+                req.a0 = heap
+                let rep = port_wave_abi.WaveHostRep.zero()
+                let ext_bytes: u64 = if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+                    rep.r0
+                } else {
+                    0u64
+                }
+                let reserved = std.u64.saturating_add(committed, ext_bytes)
                 .Ok(win32_kernel32_core.HeapSnapshot.Private {
                     identity_id: heap
                     allocated
                     committed
-                    reserved: committed
-                    max_reserve: committed
+                    reserved
+                    max_reserve: reserved
                     blocks: move blocks
                 })
             }

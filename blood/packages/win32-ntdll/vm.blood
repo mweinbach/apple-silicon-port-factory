@@ -206,6 +206,8 @@ pub struct VmAllocation {
     pub is_write_watch: bool = false
     /// Dirty write-watch granularity-page indices (`(va - base) / host_page_size`).
     pub dirty_pages: Set<u64> = Set.new()
+    /// Strictly monotonic non-zero allocation generation (distinguishes ABA reuse at same VA).
+    pub alloc_gen: u64 = 0u64
 }
 
 /// Owned table of guest virtual-memory allocations.
@@ -223,6 +225,26 @@ pub struct VmTable {
     pub write_watch_alloc_count: u64 = 0u64
     /// Queued guest code-invalidation `(base, size)` ranges (`(0, 0)` = full flush).
     pub pending_code_invalidations: Vec<(u64, u64)>
+    /// Monotonic counter stamped onto newly created `VmAllocation` records.
+    priv next_alloc_gen: u64 = 1u64
+}
+
+priv fn take_vm_alloc_gen(mut t: VmTable) -> u64 {
+    let g = t.next_alloc_gen
+    t.next_alloc_gen = std.u64.wrapping_add(g, 1u64)
+    if t.next_alloc_gen == 0u64 { t.next_alloc_gen = 1u64 }
+    g
+}
+
+/// Return the monotonic non-zero generation of the live `VmAllocation` containing `va`.
+pub fn VmTable.alloc_gen_at(t: VmTable, va: u64) -> Option<u64> {
+    for i in 0u64..t.allocs.len() {
+        let a = t.allocs[i]
+        if va >= a.base && va - a.base < a.size {
+            return .Some(a.alloc_gen)
+        }
+    }
+    .None
 }
 
 priv fn query_host_page_size() -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -350,6 +372,7 @@ pub fn VmTable.register_mapped_with_path(
             return false
         }
     }
+    let alloc_gen = take_vm_alloc_gen(mut t)
     t.allocs.push(VmAllocation {
         base
         size
@@ -358,6 +381,7 @@ pub fn VmTable.register_mapped_with_path(
         mem_type: MEM_MAPPED
         extents: [VmExtent { offset: 0, len: size, state: MEM_COMMIT, protect }]
         nt_path: nt_path.clone()
+        alloc_gen
     })
     true
 }
@@ -400,6 +424,7 @@ pub fn VmTable.register_mapped_image(
             return false
         }
     }
+    let alloc_gen = take_vm_alloc_gen(mut t)
     let alloc = VmAllocation {
         base
         size: logical_size
@@ -409,6 +434,7 @@ pub fn VmTable.register_mapped_image(
         extents: [VmExtent { offset: 0, len: logical_size, state: MEM_COMMIT, protect: PAGE_READONLY }]
         nt_path: nt_path.clone()
         owns_mapping: false
+        alloc_gen
     }
     insert_alloc_sorted(mut t, move alloc)
     true
@@ -1126,6 +1152,7 @@ pub fn nt_allocate_virtual_memory(
         state: init_state
         protect: init_prot
     })
+    let alloc_gen = take_vm_alloc_gen(mut state.vm)
     let alloc = VmAllocation {
         base: chosen_base
         size: logical_size
@@ -1135,6 +1162,7 @@ pub fn nt_allocate_virtual_memory(
         extents: move extents
         is_write_watch: want_write_watch
         dirty_pages: Set.new()
+        alloc_gen
     }
     insert_alloc_sorted(mut state.vm, move alloc)
     let added_restricted: u64 = if want_commit && is_noaccess_or_guard_prot(protect) {
