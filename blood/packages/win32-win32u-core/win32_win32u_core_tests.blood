@@ -415,6 +415,10 @@ priv layer MockHost(sc: u64): Win32uCoreHost needs { port_guest_mem.GuestMemSys 
     fn dwm_composition_attr(_hwnd: u64, attr: u32) -> u32 { attr + 1u32 }
     fn dwm_get_accent(_hwnd: u64) -> (u32, u32, u32, u32) { (3u32, 0u32, 0xFF00_0000u32, 0u32) }
     fn dwm_set_tab_target(_hwnd: u64, _target: u32) -> Result<(), u32> { .Ok(()) }
+    fn sprite_classify_dc(_hdc: u64) -> SpriteDcKind { .Invalid }
+    fn sprite_alloc_backing(_byte_len: u64) -> u64 { 0u64 }
+    fn sprite_free_backing(_bits_va: u64, _byte_len: u64) {}
+    fn sprite_create_surface_dc(_width: u32, _height: u32, _stride: u32, _bits_va: u64, _byte_len: u64) -> (u64, u64) { (0u64, 0u64) }
 
     fn classes_unregister(_n: u64, _i: u64, _m: u64) -> i32 { WIN_TRUE }
     fn classes_proc_for_window(hwnd: u64, ansi: bool) -> Option<u64> {
@@ -559,7 +563,9 @@ test "win32u core fail-closed fallbacks and exact arithmetic helpers" {
     provide { port_guest_mem.GuestMemSys } {
         let state = Win32uCoreState.new()
         let nt_ni = ret_i32(NT_NOT_IMPLEMENTED)
-        assert t_call(mut state, "NtGdiDdCreateFullscreenSprite", 0u64, 0u64, 0u64, 0u64) == nt_ni
+        assert t_call(mut state, "NtGdiDdCreateFullscreenSprite", 0u64, 0u64, 0u64, 0u64) == ret_i32(NT_INVALID_PARAMETER)
+        assert t_call(mut state, "NtGdiDdNotifyFullscreenSpriteUpdate", 0u64, 0u64, 0u64, 0u64) == ret_i32(NT_INVALID_PARAMETER)
+        assert t_call(mut state, "NtGdiDdDestroyFullscreenSprite", 0u64, 0u64, 0u64, 0u64) == ret_i32(NT_INVALID_PARAMETER)
         assert t_call(mut state, "NtGdiGetStats", 0u64, 0u64, 0u64, 0u64) == nt_ni
         assert t_call(mut state, "NtGdiDdDDICreateDCFromMemory", 0u64, 0u64, 0u64, 0u64) == nt_ni
         assert t_call(mut state, "NtUserQueryDisplayConfig", 0u64, 0u64, 0u64, 0u64) == ERR_NOT_SUPPORTED.to_u64()

@@ -3,11 +3,37 @@
 namespace win32_shard_winstor
 
 priv const WSD_ERR_INSUFFICIENT_BUFFER: u32 = 122u32
+priv const WSD_ERR_PRIVILEGE_NOT_HELD: u32 = 1314u32
+priv const WSD_ERR_BAD_IMP_LEVEL: u32 = 1346u32
+priv const WSD_ERR_CANT_OPEN_ANON: u32 = 1347u32
+priv const WSD_ERR_BAD_TOKEN_TYPE: u32 = 1349u32
 priv const WSD_URL_UNESCAPE_INPLACE: u64 = 0x0010_0000u64
 priv const WSD_POLICY_SENTINEL: u32 = 0xFFFF_FFFFu32
 priv const WSD_TOKEN_MAX_CLASS: u32 = 64u32
 priv const WSD_SHK_PROFILE498: u64 = 0x2506_0003u64
 priv const WSD_SHK_PROFILE_REG_CLASS: u64 = 0x2506_0012u64
+
+priv fn wsd_ntstatus_to_win32(status: u32) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match status {
+        0xC000_0008u32 | 0xC000_0024u32 => WS_ERR_INVALID_HANDLE
+        0xC000_000Du32 => WS_ERR_INVALID_PARAM
+        0xC000_0017u32 => WS_ERR_NOT_ENOUGH_MEM
+        0xC000_0022u32 => WS_ERR_ACCESS_DENIED
+        0xC000_0061u32 => WSD_ERR_PRIVILEGE_NOT_HELD
+        0xC000_007Cu32 => WS_ERR_NO_TOKEN
+        0xC000_00A5u32 => WSD_ERR_BAD_IMP_LEVEL
+        0xC000_00A6u32 => WSD_ERR_CANT_OPEN_ANON
+        0xC000_00A8u32 => WSD_ERR_BAD_TOKEN_TYPE
+        0xC000_00BBu32 => WS_ERR_NOT_SUPPORTED
+        _ => {
+            let .Some(dos) = ws_call_export("ntdll.dll", "RtlNtStatusToDosErrorNoTeb", [status.to_u64()]) else {
+                return WS_ERR_ACCESS_DENIED
+            }
+            let code = ws_u32(dos)
+            if code == 0u32 || code == 317u32 { WS_ERR_ACCESS_DENIED } else { code }
+        }
+    }
+}
 
 priv fn wsd_call_ord_or_hash(dll: str, ord: u16, hash_name: str, args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if ws_call_export_ord(dll, ord, args) is .Some(v) { return .Some(v) }
@@ -651,17 +677,38 @@ priv layer WaveWinstorageDHost(
         imp_level: u32,
         token_type: u32,
     ) -> Result<u64, u32> {
-        let ova = ws_scratch_alloc(8u64)
-        if ova == 0u64 { return .Err(WS_ERR_NOT_ENOUGH_MEM) }
-        defer ws_scratch_free(ova)
-        ws_wr_u64(ova, 0u64)
-        let a: [u64; 6] = [token, required_access.to_u64(), 0u64, imp_level.to_u64(), token_type.to_u64(), ova]
-        let (rc, rep) = ws_call_export_rep("advapi32.dll", "DuplicateTokenEx", a)
+        // Call `ntdll.dll!NtDuplicateToken` so `win32_advapi32_b.duplicate_guest_token`
+        // enforces non-widening handle access (`TOKEN_IMPERSONATE` / `TOKEN_DUPLICATE` /
+        // `TOKEN_QUERY`), matching Rust `assoc469.rs`'s `prepare_token_duplicate`.
+        let buf = ws_scratch_alloc(80u64)
+        if buf == 0u64 { return .Err(WS_ERR_NOT_ENOUGH_MEM) }
+        defer ws_scratch_free(buf)
+        let zeros: [u8; 80] = [0u8; 80]
+        if (try port_guest_mem.write_from(buf, zeros)).is_err() {
+            return .Err(WS_ERR_NOT_ENOUGH_MEM)
+        }
+        let oa_va = buf
+        let qos_va = buf + 48u64
+        let out_va = buf + 64u64
+        ws_wr_u32(oa_va, 48u32)
+        ws_wr_u64(oa_va + 40u64, qos_va)
+        ws_wr_u32(qos_va, 12u32)
+        ws_wr_u32(qos_va + 4u64, imp_level)
+        let a: [u64; 6] = [
+            token,
+            required_access.to_u64(),
+            oa_va,
+            0u64,
+            token_type.to_u64(),
+            out_va,
+        ]
+        let (rc, rep) = ws_call_export_rep("ntdll.dll", "NtDuplicateToken", a)
         if rc != port_wave_abi.WAVE_HOST_OK { return .Err(WS_ERR_CALL_NOT_IMPL) }
-        if ws_u32(rep.r0) == 0u32 {
-            .Err(if rep.win32_err == 0u32 { WS_ERR_ACCESS_DENIED } else { rep.win32_err })
+        let status = ws_u32(rep.r0)
+        if status != 0u32 {
+            .Err(wsd_ntstatus_to_win32(status))
         } else {
-            .Ok(ws_rd_u64(ova))
+            .Ok(ws_rd_u64(out_va))
         }
     }
 

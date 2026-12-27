@@ -127,6 +127,9 @@ priv fn try_bridge_unlocked_win32u_core(
     if wb26_win32u_core_try_internal(sh, req) is .Some(ires) {
         return ires
     }
+    if wb26_win32u_core_try_sprite_export(sh, req, a) is .Some(sres) {
+        return sres
+    }
     let res = provide { WaveWin32uCoreHost(sh.share()) } {
         win32_win32u_core.try_dispatch_unlocked(req.va, a)
     }
@@ -160,6 +163,11 @@ priv fn bridge_win32u_core(
     }
     if req.va == win32_win32u_core.DISPATCH_BASE + 230u64 * win32_win32u_core.DISPATCH_STRIDE {
         wb26_sync_console_caret(st)
+    }
+    if win32_win32u_core.export_id_from_va(req.va) is .Some(eid) {
+        if eid == 31u64 || eid == 65u64 || eid == 66u64 {
+            wb26_sync_sprite_counts(st)
+        }
     }
     if st.lpk_flags != before_lpk {
         let saved_le = win32_rt_base.tls_get_last_error()

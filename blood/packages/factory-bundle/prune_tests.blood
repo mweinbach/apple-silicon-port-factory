@@ -462,3 +462,29 @@ test "discover_extra_game_dlls probes files over 4096 bytes and resolves symlink
         assert found[0u64].ends_with("/GuestLarge64.dll")
     }
 }
+
+test "collect_ios_link_deps excludes aspf_cryptokit and orders CryptoKit after Security" {
+    assert is_shard_lib_name("aspf_cryptokit")
+    assert !is_shard_lib_name("z")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/pkgs/port-runner")?
+        std.sys.write_text(
+            "/pkgs/port-runner/package.blood",
+            "Package {\n    name: \"port-runner\"\n    ffi: Ffi {\n        macos: Link {\n            frameworks: [\"AppKit\", \"Accelerate\", \"CryptoKit\", \"Security\"]\n            libs: [\"aspf_cryptokit\", \"wkernel\", \"z\"]\n        }\n    }\n}\n",
+        )?
+        let (fws, libs) = collect_ios_link_deps("/pkgs", "port-runner")
+        assert !libs.contains("aspf_cryptokit")
+        assert !libs.contains("wkernel")
+        assert libs.contains("z")
+        assert !fws.contains("AppKit")
+        let sec_i: u64 = 999u64
+        let ck_i: u64 = 999u64
+        let acc_i: u64 = 999u64
+        for i in 0u64..fws.len() {
+            if fws[i] == "Security" { sec_i = i }
+            if fws[i] == "CryptoKit" { ck_i = i }
+            if fws[i] == "Accelerate" { acc_i = i }
+        }
+        assert sec_i < ck_i && ck_i < acc_i
+    }
+}

@@ -1,0 +1,590 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32/sprite410.rs unit tests.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests for `sprite410.blood` (`NtGdiDd{Create,Notify,Destroy}FullscreenSprite`
+/// and internal bridge slots `7..=9`). Zero globals or TLS slots.
+namespace win32_win32u_core
+
+priv const ST_DC_DISPLAY: u64 = 0x4400_0010u64
+priv const ST_DC_DISPLAY2: u64 = 0x4400_0020u64
+priv const ST_DC_WINDOW: u64 = 0x4400_0030u64
+priv const ST_DC_MEM: u64 = 0x4400_0040u64
+priv const ST_DC_INVALID: u64 = 0x4400_00FFu64
+priv const ST_HWND_APP: u64 = 0x0002_1234u64
+priv const ST_SURF_DC_BASE: u64 = 0x4400_1000u64
+priv const ST_SURF_BM_BASE: u64 = 0x4200_1000u64
+
+priv fn st_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    rd_u64(sc + off) ?? 0u64
+}
+
+priv fn st_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    let _ = wr_u64(sc + off, v)
+}
+
+priv fn st_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    st_wr(sc, off, st_rd(sc, off) + 1u64)
+}
+
+priv fn st_is_dead(sc: u64, hdc: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let n = st_rd(sc, 0x98u64)
+    for i in 0u64..n {
+        if st_rd(sc, 0x100u64 + i * 8u64) == hdc { return true }
+    }
+    false
+}
+
+priv fn st_mark_dead(sc: u64, hdc: u64) needs { port_guest_mem.GuestMemSys } {
+    if st_is_dead(sc, hdc) { return }
+    let n = st_rd(sc, 0x98u64)
+    if n < 32u64 {
+        st_wr(sc, 0x100u64 + n * 8u64, hdc)
+        st_wr(sc, 0x98u64, n + 1u64)
+    }
+}
+
+priv fn st_find_surface(sc: u64, hdc: u64) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let n = st_rd(sc, 0x90u64)
+    for i in 0u64..n {
+        let base = 0x200u64 + i * 32u64
+        if st_rd(sc, base) == hdc {
+            return (st_rd(sc, base + 8u64), st_rd(sc, base + 16u64), st_rd(sc, base + 24u64))
+        }
+    }
+    (0u64, 0u64, 0u64)
+}
+
+priv fn st_is_known_surface_dc(sc: u64, hdc: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let (hbm, _, _) = st_find_surface(sc, hdc)
+    hbm != 0u64
+}
+
+priv fn st_make_sc(mut state: Win32uCoreState, w: u32, h: u32) -> (u64, u64) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let sc = scratch_alloc(mut state, 4096u64, true)
+    let arena = scratch_alloc(mut state, 65_536u64, true)
+    let io = scratch_alloc(mut state, 4096u64, true)
+    assert sc != 0u64 && arena != 0u64 && io != 0u64
+    st_wr(sc, 0x00u64, arena)
+    st_wr(sc, 0x08u64, arena + 65_536u64)
+    st_wr(sc, 0x40u64, 10i32.cast_unsigned().to_u64())
+    st_wr(sc, 0x48u64, 20i32.cast_unsigned().to_u64())
+    st_wr(sc, 0x50u64, w.to_u64())
+    st_wr(sc, 0x58u64, h.to_u64())
+    (sc, io)
+}
+
+priv fn st_put_px(bits_va: u64, stride: u64, x: u64, y: u64, b: u8, g: u8, r: u8, a: u8) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let px: [u8; 4] = [b, g, r, a]
+    assert wr_bytes(bits_va + y * stride + x * 4u64, px)
+}
+
+priv fn st_get_px(bits_va: u64, stride: u64, x: u64, y: u64) -> (u8, u8, u8, u8) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let raw = Vec.zeroed_u8(4u64)
+    assert (try port_guest_mem.read_into(bits_va + y * stride + x * 4u64, mut raw.view_of_mut())).is_ok()
+    (raw[0u64], raw[1u64], raw[2u64], raw[3u64])
+}
+
+priv fn st_create(
+    mut state: Win32uCoreState,
+    hdc: u64,
+    color: u32,
+    ph_sprite: u64,
+    phdc_sprite: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    t_call_h(mut state, "NtGdiDdCreateFullscreenSprite", hdc, color.to_u64(), ph_sprite, phdc_sprite)
+}
+
+priv fn st_notify(
+    mut state: Win32uCoreState,
+    hdc: u64,
+    h_sprite: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    t_call_h(mut state, "NtGdiDdNotifyFullscreenSpriteUpdate", hdc, h_sprite, 0u64, 0u64)
+}
+
+priv fn st_destroy(
+    mut state: Win32uCoreState,
+    hdc: u64,
+    h_sprite: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    t_call_h(mut state, "NtGdiDdDestroyFullscreenSprite", hdc, h_sprite, 0u64, 0u64)
+}
+
+priv layer SpriteTestHost(sc: u64): Win32uCoreHost needs { port_guest_mem.GuestMemSys } {
+    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        if len == 0u64 { return true }
+        let bad = st_rd(sc, 0x68u64)
+        if addr == 0u64 || (bad != 0u64 && ranges_overlap(addr, len, bad, 64u64)) {
+            return false
+        }
+        checked_add64(addr, len).is_some()
+    }
+    fn is_io_accessible(addr: u64, len: u64, _write: bool) -> bool {
+        addr != 0u64 && checked_add64(addr, len).is_some()
+    }
+    fn heap_size(ptr: u64) -> Option<u64> {
+        let small = st_rd(sc, 0x60u64)
+        if small != 0u64 && ptr == small { .Some(4u64) } else { .None }
+    }
+    fn monotonic_ms() -> u64 { 0u64 }
+    fn macos_active() -> bool { false }
+    fn call_ext(_dll: ExtDll, symbol: str, args: [u64]) -> Option<u64> {
+        if symbol == "DeleteDC" && !args.is_empty() {
+            st_inc(sc, 0x70u64)
+            st_mark_dead(sc, args[0u64])
+            return .Some(1u64)
+        }
+        if symbol == "GdiFlush" {
+            st_inc(sc, 0x78u64)
+            return .Some(1u64)
+        }
+        .None
+    }
+
+    fn current_pid() -> u32 { 1u32 }
+    fn current_tid() -> u32 { 1u32 }
+    fn current_session_id() -> u32 { 1u32 }
+    fn is_debugger_present() -> bool { false }
+    fn is_self_process(_handle: u64) -> bool { false }
+    fn is_child_process_handle(_handle: u64) -> bool { false }
+    fn job_allows_session_handle(_handle: u64) -> bool { true }
+    fn is_live_process_thread(_tid: u32) -> bool { false }
+    fn ntstatus_to_win32(_status: i32) -> u32 { ERR_GEN_FAILURE }
+    fn set_last_status(_status: u32) {}
+    fn global_get_atom_name(_atom: u16) -> Option<str> { .None }
+    fn capture_effective_user_sid() -> Result<Vec<u8>, i32> { .Err(NT_ACCESS_DENIED) }
+    fn module_file_name_w(_hmodule: u64) -> Option<str> { .None }
+    fn locale_default_acp(_lang_id: u16) -> u32 { 1252u32 }
+    fn translate_charset_info_acp(_acp: u32) -> Option<(u32, u32, u32)> { .None }
+
+    fn kmt_parse_object_attributes(_attrs_va: u64) -> Result<KmtObjectAttrs, i32> { .Err(NT_INVALID_PARAMETER) }
+    fn nt_lookup_object(_handle: u64) -> NtObjectKind { .Missing }
+    fn nt_insert_handle(_kind: NtObjectKind, _handle_flags: u32) -> Option<u64> { .None }
+    fn nt_close_handle(_handle: u64) {}
+    fn nt_lookup_named_object(_name: str) -> NtObjectKind { .Missing }
+    fn nt_insert_named_object(_name: str, _kind: NtObjectKind) -> Result<(), i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn nt_unregister_named_object(_name: str, _object_id: u64) {}
+    fn event_set(_handle: u64) {}
+    fn event_reset(_handle: u64) {}
+
+    fn advapi_trace_mixed_dpi() {}
+    fn advapi_guest_developer_mode() -> bool { false }
+    fn reg_read_hkcu_string(_subkey: str, _value_name: Option<str>) -> Option<str> { .None }
+    fn profile_read_string(_section: str, _key: str) -> Option<str> { .None }
+    fn audio_has_output_devices() -> bool { false }
+    fn winmm_play_sound_async_file(_path: str) -> bool { false }
+
+    fn desktop_hwnd() -> u64 { DEFAULT_DESKTOP_HWND }
+    fn on_interactive_station() -> bool { true }
+    fn same_desktop(_tid_a: u32, _tid_b: u32) -> bool { true }
+    fn window_exists(_hwnd: u64) -> bool { false }
+    fn window_snap(_hwnd: u64) -> Option<WindowInfoSnap> { .None }
+    fn window_properties(_hwnd: u64) -> Option<Vec<WindowPropEntry>> { .None }
+    fn window_client_origin_screen(_hwnd: u64) -> Option<Point> { .None }
+    fn window_client_size(_hwnd: u64) -> Option<(i32, i32)> { .None }
+    fn window_map_rect_dpi(_hwnd: u64, _rect: Rect, _has_dpi: bool, _dpi: u32) -> Option<Rect> { .None }
+    fn window_phys_to_logical_dpi(_hwnd: u64, _pt: Point) -> Option<Point> { .None }
+    fn shell_window() -> Option<WindowInfoSnap> { .None }
+    fn foreground_window() -> u64 { 0u64 }
+    fn queue_notify_dispatch(_tid: u32) {}
+    fn queue_id_if_owned(_tid: u32) -> Option<u64> { .None }
+    fn post_message(_hwnd: u64, _msg: u32, _wp: u64, _lp: i64) -> bool { false }
+    fn dispatch_win_event(_event: u32, _hwnd: u64, _id_object: i32, _id_child: i32) {}
+    fn trigger_sound_sentry() {}
+    fn allow_foreground_activation() {}
+    fn clipboard_metadata(_format: u32) -> Result<(bool, bool), u32> { .Err(1418u32) }
+    fn cursor_raw_state() -> (u64, bool) { (0u64, false) }
+    fn cursor_load_system(_idc: u16) -> u64 { 0u64 }
+    fn keyboard_layout_active() -> u64 { 0u64 }
+    fn keyboard_layout_list() -> Vec<u64> { [] }
+    fn is_touch_or_pen_source(_device: u64) -> bool { false }
+    fn virtual_screen() -> Rect { Rect.new(0i32, 0i32, 100i32, 100i32) }
+    fn class_name_by_atom(_atom: u16) -> Option<str> { .None }
+
+    fn gdi_client_entry(_index: u32) -> Option<Vec<u8>> { .None }
+    fn gdi_display_state_counters() -> (u32, u32, u32) { (0u32, 0u32, 0u32) }
+    fn gdi_display_dc_source(_hdc: u64) -> Option<u32> { .None }
+    fn gdi_dc_window_handle(_hdc: u64) -> u64 { 0u64 }
+    fn gdi_dib_transfer_range(_i: u64, _u: u32, _mi: u32, _mb: u32, _hs: bool, _s: u32) -> bool { false }
+    fn monitor_primary_rect() -> Rect {
+        let x = st_rd(sc, 0x40u64).to_u32().cast_signed()
+        let y = st_rd(sc, 0x48u64).to_u32().cast_signed()
+        let w = st_rd(sc, 0x50u64).to_u32().cast_signed()
+        let h = st_rd(sc, 0x58u64).to_u32().cast_signed()
+        Rect.new(x, y, x + w, y + h)
+    }
+    fn monitor_dpi_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn monitor_dpi_scaled_for_window(_hwnd: u64) -> u32 { 96u32 }
+    fn monitor_dpi_for_monitor(_hmon: u64) -> Option<u32> { .Some(96u32) }
+    fn monitor_display_source(_name: str) -> Option<u32> { .None }
+    fn monitor_window_display_source(hwnd: u64) -> Option<u32> {
+        if hwnd == ST_HWND_APP { .Some(1u32) } else { .None }
+    }
+    fn monitor_list(_database: bool) -> Vec<MonitorInfo> {
+        let x = st_rd(sc, 0x40u64).to_u32().cast_signed()
+        let y = st_rd(sc, 0x48u64).to_u32().cast_signed()
+        let w = st_rd(sc, 0x50u64).to_u32()
+        let h = st_rd(sc, 0x58u64).to_u32()
+        let r0 = Rect.new(x, y, x + w.cast_signed(), y + h.cast_signed())
+        let r1 = Rect.new(x + w.cast_signed(), y, x + w.cast_signed() + 4i32, y + 4i32)
+        [
+            MonitorInfo { id: 0u32, primary: true, rect: r0, refresh_num: 60u32, refresh_den: 1u32, refresh_hz: 60u32, boot_persistent: true, modes: [] }
+            MonitorInfo { id: 1u32, primary: false, rect: r1, refresh_num: 60u32, refresh_den: 1u32, refresh_hz: 60u32, boot_persistent: false, modes: [] }
+        ]
+    }
+    fn monitor_ccd_adapter_luid() -> u64 { 0u64 }
+    fn monitor_ccd_device_info_u32(_t: u32, _l: u64, _tid: u32) -> Option<u32> { .None }
+    fn dxgi_adapter_identity() -> Option<AdapterIdentity> { .None }
+    fn dxgi_monitor_exclusively_owned(_monitor_id: u32) -> bool { false }
+    fn setupapi_primary_display_adapter() -> Option<DisplayAdapterDesc> { .None }
+    fn dwm_composition_enabled() -> Option<bool> {
+        let m = st_rd(sc, 0x20u64)
+        if m == 0u64 { .Some(true) } else if m == 1u64 { .Some(false) } else { .None }
+    }
+    fn dwm_is_live_window(_hwnd: u64) -> Option<WindowInfoSnap> { .None }
+    fn dwm_composition_attr(_hwnd: u64, _attr: u32) -> u32 { 0u32 }
+    fn dwm_get_accent(_hwnd: u64) -> (u32, u32, u32, u32) { (0u32, 0u32, 0u32, 0u32) }
+    fn dwm_set_tab_target(_hwnd: u64, _target: u32) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn sprite_classify_dc(hdc: u64) -> SpriteDcKind {
+        if st_is_dead(sc, hdc) { return .Invalid }
+        if hdc == ST_DC_DISPLAY { return .DisplayPrimary }
+        if hdc == ST_DC_DISPLAY2 { return .DisplaySource(1u32) }
+        if hdc == ST_DC_WINDOW { return .DisplayWindow(ST_HWND_APP) }
+        if hdc == ST_DC_MEM || st_is_known_surface_dc(sc, hdc) { return .Memory }
+        .Invalid
+    }
+    fn sprite_alloc_backing(byte_len: u64) -> u64 {
+        if st_rd(sc, 0x28u64) != 0u64 || byte_len == 0u64 { return 0u64 }
+        let cur = st_rd(sc, 0x00u64)
+        let end = st_rd(sc, 0x08u64)
+        let aligned = (byte_len + 15u64) & (std.u64.MAX ^ 15u64)
+        if cur + aligned > end { return 0u64 }
+        st_wr(sc, 0x00u64, cur + aligned)
+        st_inc(sc, 0x10u64)
+        cur
+    }
+    fn sprite_free_backing(bits_va: u64, byte_len: u64) {
+        st_inc(sc, 0x18u64)
+        st_wr(sc, 0x80u64, bits_va)
+        st_wr(sc, 0x88u64, byte_len)
+    }
+    fn sprite_create_surface_dc(
+        _width: u32,
+        _height: u32,
+        _stride: u32,
+        bits_va: u64,
+        byte_len: u64,
+    ) -> (u64, u64) {
+        if st_rd(sc, 0x30u64) != 0u64 { return (0u64, 0u64) }
+        let seq = st_rd(sc, 0x38u64) + 1u64
+        st_wr(sc, 0x38u64, seq)
+        let hdc = ST_SURF_DC_BASE + seq
+        let hbm = ST_SURF_BM_BASE + seq
+        let n = st_rd(sc, 0x90u64)
+        if n < 32u64 {
+            let base = 0x200u64 + n * 32u64
+            st_wr(sc, base, hdc)
+            st_wr(sc, base + 8u64, hbm)
+            st_wr(sc, base + 16u64, bits_va)
+            st_wr(sc, base + 24u64, byte_len)
+            st_wr(sc, 0x90u64, n + 1u64)
+        }
+        (hdc, hbm)
+    }
+
+    fn classes_unregister(_n: u64, _i: u64, _m: u64) -> i32 { WIN_FALSE }
+    fn classes_proc_for_window(_hwnd: u64, _ansi: bool) -> Option<u64> { .None }
+    fn icons_get_info(_i: u64, _info: u64, _m: u64, _r: u64) -> i32 { WIN_FALSE }
+    fn icons_reserve(_is_icon: bool) -> u64 { 0u64 }
+    fn sibling_nt_gdi_init() -> i32 { WIN_FALSE }
+    fn composition_channel_batch_id(_channel: u32) -> Option<u32> { .None }
+    fn focus301_video_overlay_active(_hwnd: u64) -> bool { false }
+    fn delegate316_is_window_delegated(_hwnd: u64) -> bool { false }
+    fn ptp298_is_live_device(_device: u64) -> bool { false }
+    fn interaction333_dispatch_promoted_dial_rotation(_mode: u32, _delta: i32) {}
+    fn dial_is_ext_device_live(_eh: u64, _lid: u64) -> bool { false }
+
+    fn kmt_dupl_can_close_adapter(_h: bool, _l: u64) -> i32 { NT_SUCCESS }
+    fn kmt_device_luid(_device: u32) -> Result<u64, i32> { .Err(NT_INVALID_PARAMETER) }
+    fn kmt_validate_shared_surface(_device: u32, _surf: u64) -> i32 { NT_INVALID_HANDLE }
+    fn kmt_get_shared_resource_adapter_luid(_p: u64) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_va_reserve(_h: bool, _a: u64, _pq: u32, _b: u64, _mn: u64, _mx: u64, _s: u64, _dz: bool, _dp: u64) -> Result<(u64, u64), i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_va_map(_pq: u32, _b: u64, _mn: u64, _mx: u64, _ha: u32, _op: u64, _sp: u64, _pr: u64, _dp: u64) -> Result<(u64, u64), i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_va_free(_l: u64, _b: u64, _e: u64) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_va_update(_d: u32, _c: u32, _f: u32, _fv: u64, _dnw: bool, _ops: [KmtVaOp]) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_update_alloc_property(_pq: u32, _ha: u32, _ss: u32, _ps: u32, _fl: u32, _mk: u32) -> Result<u64, i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_flush_heap_transitions(_l: u64) {}
+    fn kmt_trim_process_commitment(_requested: u64) -> u64 { 0u64 }
+    fn kmt_submit_command(_c: u64, _cl: u32, _fl: u32, _pt: u64, _ps: u32, _ct: [u32], _pr: [u32]) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_submit_command_to_hw_queue(_hq: u32, _pi: u64, _cb: u64, _cl: u32, _ps: u32, _pr: [u32]) -> i32 { NT_NOT_IMPLEMENTED }
+}
+
+test "sprite410 internal VA addresses match slots 7..=9" {
+    assert INTERNAL_W26_SPRITE_OWNS_BITMAP_VA == 0xFFFF_4000_5002_0070u64
+    assert INTERNAL_W26_SPRITE_ON_DC_DELETED_VA == 0xFFFF_4000_5002_0080u64
+    assert INTERNAL_W26_SPRITE_COMPOSE_BGRA_VA == 0xFFFF_4000_5002_0090u64
+}
+
+test "sprite410 lifecycle fill notify compose destroy and LastError preservation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uCoreState.new()
+        let (sc, io) = st_make_sc(mut state, 4u32, 3u32)
+        provide { SpriteTestHost(sc) } {
+            set_last_error(0x1357_2468u32)
+            let ph = io
+            let pdc = io + 8u64
+            // COLORREF 0xAB_332211 -> R=0x11, G=0x22, B=0x33 (high byte masked)
+            assert st_create(mut state, ST_DC_DISPLAY, 0xAB_332211u32, ph, pdc) == ret_i32(NT_SUCCESS)
+            assert get_last_error() == 0x1357_2468u32
+            let hs = rd_u64(ph) ?? 0u64
+            let hdc_sp = rd_u64(pdc) ?? 0u64
+            assert hs != 0u64 && (hs >> 56u32) == 0u64
+            assert hdc_sp != 0u64
+            let (hbm_sp, bits_va, byte_len) = st_find_surface(sc, hdc_sp)
+            assert hbm_sp != 0u64 && bits_va != 0u64 && byte_len == 48u64
+            assert sprite_counts(state) == (1u64, 1u64)
+            assert sprite_pixel_bytes(state) == 48u64
+            assert sprite_owns_bitmap(state, hbm_sp)
+            assert !sprite_owns_bitmap(state, 0u64)
+            assert !sprite_owns_bitmap(state, hbm_sp + 1u64)
+
+            // Initial backing is filled with opaque BGRA color key.
+            assert st_get_px(bits_va, 16u64, 0u64, 0u64) == (0x33u8, 0x22u8, 0x11u8, 0xFFu8)
+            assert st_get_px(bits_va, 16u64, 3u64, 2u64) == (0x33u8, 0x22u8, 0x11u8, 0xFFu8)
+
+            // Draw pixel (1,1) = (B=0xAA, G=0xBB, R=0xCC, A=0x00); hidden before notify.
+            st_put_px(bits_va, 16u64, 1u64, 1u64, 0xAAu8, 0xBBu8, 0xCCu8, 0x00u8)
+            let cap = Vec.zeroed_u8(48u64)
+            cap[0u64] = 0x77u8
+            assert !sprite_compose_desktop_bgra(state, 10i32, 20i32, 4u32, 3u32, mut cap.view_of_mut())
+            assert cap[0u64] == 0x77u8
+
+            // Notify using a live memory DC succeeds and flushes.
+            assert st_notify(mut state, ST_DC_MEM, hs) == ret_i32(NT_SUCCESS)
+            assert get_last_error() == 0x1357_2468u32
+            assert st_rd(sc, 0x78u64) == 1u64
+            assert sprite_pixel_bytes(state) == 96u64
+
+            // Uncommitted draw at (2,0) stays hidden until second notify.
+            st_put_px(bits_va, 16u64, 2u64, 0u64, 0x10u8, 0x20u8, 0x30u8, 0xFFu8)
+            assert sprite_compose_desktop_bgra(state, 10i32, 20i32, 4u32, 3u32, mut cap.view_of_mut())
+            assert cap[0u64] == 0x77u8 // key pixel transparent
+            let o11 = (1u64 * 4u64 + 1u64) * 4u64
+            assert cap[o11] == 0xAAu8 && cap[o11 + 1u64] == 0xBBu8 && cap[o11 + 2u64] == 0xCCu8 && cap[o11 + 3u64] == 0xFFu8
+            let o20 = 2u64 * 4u64
+            assert cap[o20] == 0u8 && cap[o20 + 2u64] == 0u8
+
+            // Guest-VA compose parity + partial clipping.
+            let gva = io + 256u64
+            let _ = wr_bytes(gva, [0x55u8, 0x55u8, 0x55u8, 0x55u8, 0x66u8, 0x66u8, 0x66u8, 0x66u8])
+            assert sprite_compose_desktop_guest_va(state, 10i32, 21i32, 2u32, 1u32, gva)
+            assert st_get_px(gva, 8u64, 0u64, 0u64) == (0x55u8, 0x55u8, 0x55u8, 0x55u8)
+            assert st_get_px(gva, 8u64, 1u64, 0u64) == (0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8)
+            assert !sprite_compose_desktop_guest_va(state, 100i32, 100i32, 2u32, 2u32, gva)
+
+            // Second notify restores (1,1) to key and publishes (2,0).
+            st_put_px(bits_va, 16u64, 1u64, 1u64, 0x33u8, 0x22u8, 0x11u8, 0x00u8)
+            assert st_notify(mut state, hdc_sp, hs) == ret_i32(NT_SUCCESS)
+            let cap2 = Vec.zeroed_u8(48u64)
+            assert sprite_compose_desktop_bgra(state, 10i32, 20i32, 4u32, 3u32, mut cap2.view_of_mut())
+            assert cap2[o11] == 0u8 && cap2[o11 + 3u64] == 0u8
+            assert cap2[o20] == 0x10u8 && cap2[o20 + 1u64] == 0x20u8 && cap2[o20 + 2u64] == 0x30u8 && cap2[o20 + 3u64] == 0xFFu8
+
+            // Destroy removes sprite & published buffer, keeps backing alive while hdc_sp lives.
+            assert st_destroy(mut state, ST_DC_MEM, hs) == ret_i32(NT_SUCCESS)
+            assert get_last_error() == 0x1357_2468u32
+            assert sprite_counts(state) == (0u64, 1u64)
+            assert sprite_pixel_bytes(state) == 48u64
+            assert sprite_owns_bitmap(state, hbm_sp)
+            assert st_rd(sc, 0x18u64) == 0u64
+            let cap3 = Vec.zeroed_u8(48u64)
+            assert !sprite_compose_desktop_bgra(state, 10i32, 20i32, 4u32, 3u32, mut cap3.view_of_mut())
+
+            // Stale notify / destroy return documented errors.
+            assert st_notify(mut state, ST_DC_DISPLAY, hs) == ret_i32(NT_INVALID_HANDLE)
+            assert st_destroy(mut state, ST_DC_DISPLAY, hs) == ret_i32(NT_INVALID_PARAMETER)
+
+            // Wrong DC does not detach; matching DC releases backing.
+            assert sprite_on_dc_deleted(mut state, ST_DC_MEM, hbm_sp) == 0u64
+            assert sprite_on_dc_deleted(mut state, hdc_sp, hbm_sp) == hbm_sp
+            assert !sprite_owns_bitmap(state, hbm_sp)
+            assert sprite_counts(state) == (0u64, 0u64)
+            assert sprite_pixel_bytes(state) == 0u64
+            assert st_rd(sc, 0x18u64) == 1u64
+            assert st_rd(sc, 0x80u64) == bits_va && st_rd(sc, 0x88u64) == 48u64
+        }
+        state.destroy()
+    }
+}
+
+test "sprite410 dc deleted before destroy and lazy reap of dead dc" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uCoreState.new()
+        let (sc, io) = st_make_sc(mut state, 2u32, 2u32)
+        provide { SpriteTestHost(sc) } {
+            // 1. Explicit sprite_on_dc_deleted with hbm_hint=0 before Destroy.
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, io, io + 8u64) == ret_i32(NT_SUCCESS)
+            let hs1 = rd_u64(io) ?? 0u64
+            let dc1 = rd_u64(io + 8u64) ?? 0u64
+            let (bm1, bits1, _) = st_find_surface(sc, dc1)
+            st_put_px(bits1, 8u64, 0u64, 0u64, 1u8, 2u8, 3u8, 4u8)
+            assert sprite_on_dc_deleted(mut state, dc1, 0u64) == bm1
+            st_mark_dead(sc, dc1)
+            assert sprite_counts(state) == (1u64, 0u64)
+            assert st_rd(sc, 0x18u64) == 0u64 // backing still owned by sprite
+            assert st_notify(mut state, ST_DC_DISPLAY, hs1) == ret_i32(NT_SUCCESS)
+            let cap = Vec.zeroed_u8(16u64)
+            assert sprite_compose_desktop_bgra(state, 10i32, 20i32, 2u32, 2u32, mut cap.view_of_mut())
+            assert cap[0u64] == 1u8 && cap[1u64] == 2u8 && cap[2u64] == 3u8 && cap[3u64] == 0xFFu8
+            assert st_destroy(mut state, ST_DC_DISPLAY, hs1) == ret_i32(NT_SUCCESS)
+            assert sprite_counts(state) == (0u64, 0u64) && sprite_pixel_bytes(state) == 0u64
+            assert st_rd(sc, 0x18u64) == 1u64
+
+            // 2. Lazy reap on Destroy when DC dies without hook.
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, io, io + 8u64) == ret_i32(NT_SUCCESS)
+            let hs2 = rd_u64(io) ?? 0u64
+            let dc2 = rd_u64(io + 8u64) ?? 0u64
+            let (bm2, _, _) = st_find_surface(sc, dc2)
+            st_mark_dead(sc, dc2)
+            assert st_destroy(mut state, ST_DC_DISPLAY, hs2) == ret_i32(NT_SUCCESS)
+            assert sprite_counts(state) == (0u64, 0u64)
+            let pending = sprite_take_pending_delete_hbms(mut state)
+            assert pending.len() == 1u64 && pending[0u64] == bm2
+
+            // 3. Lazy reap on Create when prior destroyed sprite's DC later dies.
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, io, io + 8u64) == ret_i32(NT_SUCCESS)
+            let hs3 = rd_u64(io) ?? 0u64
+            let dc3 = rd_u64(io + 8u64) ?? 0u64
+            let (bm3, _, _) = st_find_surface(sc, dc3)
+            assert st_destroy(mut state, ST_DC_DISPLAY, hs3) == ret_i32(NT_SUCCESS)
+            assert sprite_counts(state) == (0u64, 1u64)
+            st_mark_dead(sc, dc3)
+            assert st_create(mut state, ST_DC_DISPLAY2, 0u32, io, io + 8u64) == ret_i32(NT_SUCCESS)
+            let pending2 = sprite_take_pending_delete_hbms(mut state)
+            assert pending2.len() == 1u64 && pending2[0u64] == bm3
+            assert sprite_counts(state) == (1u64, 1u64)
+            let hs4 = rd_u64(io) ?? 0u64
+            let dc4 = rd_u64(io + 8u64) ?? 0u64
+            assert st_destroy(mut state, ST_DC_WINDOW, hs4) == ret_i32(NT_SUCCESS)
+            assert sprite_on_dc_deleted(mut state, dc4, 0u64) != 0u64
+            assert sprite_counts(state) == (0u64, 0u64) && sprite_pixel_bytes(state) == 0u64
+        }
+        state.destroy()
+    }
+}
+
+test "sprite410 validation dwm unaligned outputs z-order and active cap" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uCoreState.new()
+        let (sc, io) = st_make_sc(mut state, 2u32, 2u32)
+        provide { SpriteTestHost(sc) } {
+            let p0 = io + 16u64
+            let p1 = io + 32u64
+            let small = io + 64u64
+            let bad = io + 128u64
+            st_wr(sc, 0x60u64, small)
+            st_wr(sc, 0x68u64, bad)
+            let sent: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+            let _ = wr_u64(p0, sent)
+            let _ = wr_u64(p1, sent)
+            set_last_error(0x4242u32)
+
+            // Invalid / memory DCs, null, overflow, bad, small heap, identical, overlapping.
+            assert st_create(mut state, 0u64, 0u32, p0, p1) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_INVALID, 0u32, p0, p1) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_MEM, 0u32, p0, p1) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, 0u64, p1) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, 0u64) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, std.u64.MAX - 4u64, p1) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, bad, p1) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, bad) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, small, p1) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, small) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, p0) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, p0 + 4u64) == ret_i32(NT_INVALID_PARAMETER)
+            assert (rd_u64(p0) ?? 0u64) == sent && (rd_u64(p1) ?? 0u64) == sent
+
+            // Notify/Destroy reject invalid DC.
+            assert st_notify(mut state, ST_DC_INVALID, 1u64) == ret_i32(NT_INVALID_PARAMETER)
+            assert st_destroy(mut state, ST_DC_INVALID, 1u64) == ret_i32(NT_INVALID_PARAMETER)
+
+            // DWM disabled / unknown.
+            st_wr(sc, 0x20u64, 1u64)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, p1) == ret_i32(NT_NOT_SUPPORTED)
+            assert st_notify(mut state, ST_DC_DISPLAY, 1u64) == ret_i32(NT_INVALID_HANDLE)
+            assert st_destroy(mut state, ST_DC_DISPLAY, 1u64) == ret_i32(NT_INVALID_PARAMETER)
+            st_wr(sc, 0x20u64, 0u64)
+
+            // Allocation & surface creation rollback leak nothing.
+            st_wr(sc, 0x28u64, 1u64)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, p1) == ret_i32(NT_NO_MEMORY)
+            st_wr(sc, 0x28u64, 0u64)
+            st_wr(sc, 0x30u64, 1u64)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, p1) == ret_i32(NT_NO_MEMORY)
+            assert st_rd(sc, 0x10u64) == 1u64 && st_rd(sc, 0x18u64) == 1u64
+            st_wr(sc, 0x30u64, 0u64)
+            assert sprite_counts(state) == (0u64, 0u64) && sprite_pixel_bytes(state) == 0u64
+            assert get_last_error() == 0x4242u32
+
+            // Unaligned outputs succeed without touching surrounding canary bytes.
+            let base = io + 256u64
+            let _ = wr_u8(base, 0xA5u8)
+            let _ = wr_u8(base + 17u64, 0x5Au8)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, base + 1u64, base + 9u64) == ret_i32(NT_SUCCESS)
+            assert (rd_u8(base) ?? 0u8) == 0xA5u8 && (rd_u8(base + 17u64) ?? 0u8) == 0x5Au8
+            let hs_u = rd_u64(base + 1u64) ?? 0u64
+            let dc_u = rd_u64(base + 9u64) ?? 0u64
+
+            // Second sprite above first: opaque covers, color-key reveals first.
+            assert st_create(mut state, ST_DC_DISPLAY, 0x00FF_00FFu32, p0, p1) == ret_i32(NT_SUCCESS)
+            let hs_top = rd_u64(p0) ?? 0u64
+            let dc_top = rd_u64(p1) ?? 0u64
+            let (_, bits_bot, _) = st_find_surface(sc, dc_u)
+            let (_, bits_top, _) = st_find_surface(sc, dc_top)
+            st_put_px(bits_bot, 8u64, 0u64, 0u64, 0x11u8, 0x22u8, 0x33u8, 0xFFu8)
+            st_put_px(bits_bot, 8u64, 1u64, 0u64, 0x44u8, 0x55u8, 0x66u8, 0xFFu8)
+            st_put_px(bits_top, 8u64, 0u64, 0u64, 0x77u8, 0x88u8, 0x99u8, 0xFFu8)
+            assert st_notify(mut state, ST_DC_DISPLAY, hs_u) == ret_i32(NT_SUCCESS)
+            assert st_notify(mut state, ST_DC_DISPLAY, hs_top) == ret_i32(NT_SUCCESS)
+            let cap = Vec.zeroed_u8(16u64)
+            assert sprite_compose_desktop_bgra(state, 10i32, 20i32, 2u32, 2u32, mut cap.view_of_mut())
+            assert cap[0u64] == 0x77u8 && cap[1u64] == 0x88u8 && cap[2u64] == 0x99u8
+            assert cap[4u64] == 0x44u8 && cap[5u64] == 0x55u8 && cap[6u64] == 0x66u8
+
+            // Clean up first two, then verify SPRITE_MAX_ACTIVE (16) cap and recovery.
+            assert st_destroy(mut state, ST_DC_DISPLAY, hs_u) == ret_i32(NT_SUCCESS)
+            assert st_destroy(mut state, ST_DC_DISPLAY, hs_top) == ret_i32(NT_SUCCESS)
+            let _ = sprite_on_dc_deleted(mut state, dc_u, 0u64)
+            let _ = sprite_on_dc_deleted(mut state, dc_top, 0u64)
+            st_wr(sc, 0x90u64, 0u64) // reset mock surface table
+            let handles: Vec<u64> = []
+            let dcs: Vec<u64> = []
+            for _ in 0u64..SPRITE_MAX_ACTIVE {
+                assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, p1) == ret_i32(NT_SUCCESS)
+                handles.push(rd_u64(p0) ?? 0u64)
+                dcs.push(rd_u64(p1) ?? 0u64)
+            }
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, p1) == ret_i32(NT_NO_MEMORY)
+            assert st_destroy(mut state, ST_DC_DISPLAY, handles[0u64]) == ret_i32(NT_SUCCESS)
+            let _ = sprite_on_dc_deleted(mut state, dcs[0u64], 0u64)
+            assert st_create(mut state, ST_DC_DISPLAY, 0u32, p0, p1) == ret_i32(NT_SUCCESS)
+            let extra_h = rd_u64(p0) ?? 0u64
+            let extra_dc = rd_u64(p1) ?? 0u64
+            assert st_destroy(mut state, ST_DC_DISPLAY, extra_h) == ret_i32(NT_SUCCESS)
+            let _ = sprite_on_dc_deleted(mut state, extra_dc, 0u64)
+            for i in 1u64..handles.len() {
+                assert st_destroy(mut state, ST_DC_DISPLAY, handles[i]) == ret_i32(NT_SUCCESS)
+                let _ = sprite_on_dc_deleted(mut state, dcs[i], 0u64)
+            }
+            assert sprite_counts(state) == (0u64, 0u64) && sprite_pixel_bytes(state) == 0u64
+        }
+        state.destroy()
+    }
+}

@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/gdi32/sprite410.rs (DirectDraw
+// fullscreen sprite syscalls in win32u.dll / win32kfull.sys).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Guest-local Win64 `win32u.dll` DirectDraw fullscreen sprite syscalls:
+/// - `NtGdiDdCreateFullscreenSprite` (export id `31`)
+/// - `NtGdiDdDestroyFullscreenSprite` (export id `65`)
+/// - `NtGdiDdNotifyFullscreenSpriteUpdate` (export id `66`)
+///
+/// Plus internal integration helpers for `win32_shard_win32u` and Wave 2 GDI
+/// teardown hooks (`INTERNAL_W25_BASE` slots `7..=9`):
+/// - slot `7` (`0xFFFF_4000_5002_0070`): `sprite_owns_bitmap(hbm) -> 0/1`
+/// - slot `8` (`0xFFFF_4000_5002_0080`): `sprite_on_dc_deleted(hdc, hbm_hint) -> removed_hbm_or_0`
+/// - slot `9` (`0xFFFF_4000_5002_0090`): `sprite_compose_desktop_bgra(pack_i32(x, y), pack_u32(w, h), dib_va) -> 0/1`
+///
+/// None of the three syscalls modifies `TEB.LastErrorValue`.
+namespace win32_win32u_core
+
+pub const SPRITE_MAX_ACTIVE: u64 = 16u64
+pub const SPRITE_MAX_TRACKED_BITMAPS: u64 = 32u64
+pub const SPRITE_MAX_DIM: u64 = 16_384u64
+pub const SPRITE_MAX_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const SPRITE_MAX_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+/// Non-exported internal bridge VA for `sprite_owns_bitmap(hbm) -> 0/1`.
+pub const INTERNAL_W26_SPRITE_OWNS_BITMAP_VA: u64 = INTERNAL_W25_BASE + 7u64 * DISPATCH_STRIDE
+/// Non-exported internal bridge VA for `sprite_on_dc_deleted(hdc, hbm_hint) -> removed_hbm_or_0`.
+pub const INTERNAL_W26_SPRITE_ON_DC_DELETED_VA: u64 = INTERNAL_W25_BASE + 8u64 * DISPATCH_STRIDE
+/// Non-exported internal bridge VA for `sprite_compose_desktop_bgra(pt, sz, dib_va) -> 0/1`.
+pub const INTERNAL_W26_SPRITE_COMPOSE_BGRA_VA: u64 = INTERNAL_W25_BASE + 9u64 * DISPATCH_STRIDE
+
+// Opaque handle base with top byte 0x00 (zero new top-byte handle tag).
+priv const SPRITE_HANDLE_BASE: u64 = 0x0000_0000_5350_0000u64
+priv const SPRITE_HANDLE_MAX_SEQ: u64 = 0x00FF_FFFFu64
+priv const SPRITE_FILL_CHUNK_BYTES: u64 = 65_536u64
+
+priv fn sprite_colorref_to_bgr(color: u32) -> (u8, u8, u8) {
+    let rgb = color & 0x00FF_FFFFu32
+    let b = ((rgb >> 16u32) & 0xFFu32).to_u8()
+    let g = ((rgb >> 8u32) & 0xFFu32).to_u8()
+    let r = (rgb & 0xFFu32).to_u8()
+    (b, g, r)
+}
+
+priv fn sprite_output_slot_ok(va: u64) -> bool needs { Win32uCoreHost } {
+    if va == 0u64 || checked_add64(va, 8u64).is_none() {
+        return false
+    }
+    if !Win32uCoreHost.is_accessible(va, 8u64, true) {
+        return false
+    }
+    if Win32uCoreHost.heap_size(va) is .Some(sz) {
+        if sz < 8u64 { return false }
+    }
+    true
+}
+
+priv fn sprite_outputs_valid(ph_sprite: u64, phdc_sprite: u64) -> bool needs { Win32uCoreHost } {
+    if ph_sprite == 0u64 || phdc_sprite == 0u64 {
+        return false
+    }
+    if checked_add64(ph_sprite, 8u64).is_none() || checked_add64(phdc_sprite, 8u64).is_none() {
+        return false
+    }
+    if ranges_overlap(ph_sprite, 8u64, phdc_sprite, 8u64) {
+        return false
+    }
+    sprite_output_slot_ok(ph_sprite) && sprite_output_slot_ok(phdc_sprite)
+}
+
+priv fn sprite_rect_nonempty(r: Rect) -> Option<Rect> {
+    if r.left < r.right && r.top < r.bottom { .Some(r) } else { .None }
+}
+
+priv fn sprite_resolve_source_rect(source: u32) -> Option<Rect> needs { Win32uCoreHost } {
+    let mons = Win32uCoreHost.monitor_list(false)
+    for i in 0u64..mons.len() {
+        if mons[i].id == source {
+            return sprite_rect_nonempty(mons[i].rect)
+        }
+    }
+    let idx = source.to_u64()
+    if idx < mons.len() {
+        return sprite_rect_nonempty(mons[idx].rect)
+    }
+    if source == 0u32 && mons.is_empty() {
+        return sprite_rect_nonempty(Win32uCoreHost.monitor_primary_rect())
+    }
+    .None
+}
+
+priv fn sprite_resolve_primary_rect() -> Option<Rect> needs { Win32uCoreHost } {
+    let mons = Win32uCoreHost.monitor_list(false)
+    for i in 0u64..mons.len() {
+        if mons[i].primary {
+            return sprite_rect_nonempty(mons[i].rect)
+        }
+    }
+    if !mons.is_empty() {
+        return sprite_rect_nonempty(mons[0u64].rect)
+    }
+    sprite_rect_nonempty(Win32uCoreHost.monitor_primary_rect())
+}
+
+priv fn sprite_resolve_monitor_rect(target: SpriteDcKind) -> Option<Rect> needs { Win32uCoreHost } {
+    match target {
+        .DisplaySource(src) => sprite_resolve_source_rect(src)
+        .DisplayPrimary => sprite_resolve_primary_rect()
+        .DisplayWindow(hwnd) => {
+            if hwnd == 0u64 || hwnd == Win32uCoreHost.desktop_hwnd() {
+                sprite_resolve_primary_rect()
+            } else {
+                let src = Win32uCoreHost.monitor_window_display_source(hwnd)?
+                sprite_resolve_source_rect(src)
+            }
+        }
+        .Invalid | .Memory => .None
+    }
+}
+
+priv fn sprite_is_display_kind(k: SpriteDcKind) -> bool {
+    match k {
+        .DisplaySource(_) | .DisplayPrimary | .DisplayWindow(_) => true
+        .Invalid | .Memory => false
+    }
+}
+
+priv fn sprite_is_live_dc_kind(k: SpriteDcKind) -> bool {
+    match k {
+        .Invalid => false
+        _ => true
+    }
+}
+
+priv fn sprite_alloc_handle(mut state: Win32uCoreState) -> u64 {
+    let seq = if state.sprite_next_handle == 0u64 { 1u64 } else { state.sprite_next_handle }
+    for _ in 0u64..64u64 {
+        let cand = SPRITE_HANDLE_BASE + (seq << 4u64)
+        seq = if seq >= SPRITE_HANDLE_MAX_SEQ { 1u64 } else { seq + 1u64 }
+        if !state.sprite_entries.contains(cand) {
+            state.sprite_next_handle = seq
+            return cand
+        }
+    }
+    0u64
+}
+
+priv fn sprite_alloc_backing_id(mut state: Win32uCoreState) -> u64 {
+    let id = if state.sprite_next_backing_id == 0u64 { 1u64 } else { state.sprite_next_backing_id }
+    state.sprite_next_backing_id = wrap_add_u64(id, 1u64)
+    if state.sprite_next_backing_id == 0u64 {
+        state.sprite_next_backing_id = 1u64
+    }
+    id
+}
+
+priv fn sprite_release_backing(mut state: Win32uCoreState, backing_id: u64) needs { Win32uCoreHost } {
+    let .Some(bk) = state.sprite_backings.remove(backing_id) else { return }
+    if bk.refs > 1u32 {
+        state.sprite_backings.insert(backing_id, SpriteBacking {
+            refs: bk.refs - 1u32
+            bits_va: bk.bits_va
+            byte_len: bk.byte_len
+        })
+        return
+    }
+    if bk.bits_va != 0u64 && bk.byte_len != 0u64 {
+        Win32uCoreHost.sprite_free_backing(bk.bits_va, bk.byte_len)
+    }
+    state.sprite_pixel_bytes = sat_sub_u64(state.sprite_pixel_bytes, bk.byte_len)
+}
+
+priv fn sprite_fill_backing(
+    bits_va: u64,
+    byte_len: u64,
+    key_b: u8,
+    key_g: u8,
+    key_r: u8,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if bits_va == 0u64 || byte_len == 0u64 || (byte_len & 3u64) != 0u64 {
+        return false
+    }
+    let chunk_len = min_u64(byte_len, SPRITE_FILL_CHUNK_BYTES)
+    let chunk = Vec.zeroed_u8(chunk_len)
+    let px_count = chunk_len / 4u64
+    for p in 0u64..px_count {
+        let o = p * 4u64
+        chunk[o] = key_b
+        chunk[o + 1u64] = key_g
+        chunk[o + 2u64] = key_r
+        chunk[o + 3u64] = 0xFFu8
+    }
+    let off: u64 = 0u64
+    while off < byte_len {
+        let take = min_u64(chunk_len, byte_len - off)
+        if !wr_bytes(bits_va + off, chunk.view_of()[0u64..take]) {
+            return false
+        }
+        off += take
+    }
+    true
+}
+
+priv fn sprite_reap_dead_bitmaps(mut state: Win32uCoreState) needs { Win32uCoreHost } {
+    if state.sprite_bitmaps.is_empty() { return }
+    let dead: Vec<(u64, u64)> = []
+    for hbm in state.sprite_bitmaps.keys_view() {
+        if state.sprite_bitmaps.lookup(hbm) is .Some(bm) {
+            if !sprite_is_live_dc_kind(Win32uCoreHost.sprite_classify_dc(bm.hdc)) {
+                dead.push((bm.hdc, hbm))
+            }
+        }
+    }
+    for i in 0u64..dead.len() {
+        let pair = dead[i]
+        let removed = sprite_on_dc_deleted(mut state, pair.0, pair.1)
+        if removed != 0u64 {
+            state.sprite_pending_delete_hbms.push(removed)
+        }
+    }
+}
+
+priv fn sprite_rollback_surface(
+    mut state: Win32uCoreState,
+    hdc_sprite: u64,
+    hbm_sprite: u64,
+    bits_va: u64,
+    byte_len: u64,
+) needs { Win32uCoreHost } {
+    if hdc_sprite != 0u64 {
+        let _ = ext1(.Gdi32, "DeleteDC", hdc_sprite, 0u64)
+    }
+    if hbm_sprite != 0u64 {
+        state.sprite_pending_delete_hbms.push(hbm_sprite)
+    }
+    if bits_va != 0u64 && byte_len != 0u64 {
+        Win32uCoreHost.sprite_free_backing(bits_va, byte_len)
+    }
+}
+
+/// Return `true` iff `hbm` is currently a kernel-owned fullscreen sprite backing bitmap.
+pub fn sprite_owns_bitmap(state: Win32uCoreState, hbm: u64) -> bool {
+    if state.destroyed || hbm == 0u64 { return false }
+    state.sprite_bitmaps.contains(hbm)
+}
+
+/// Detach a fullscreen sprite backing bitmap when its caller-owned memory DC is
+/// deleted via `DeleteDC`. Pass `hbm_hint = 0` to match by `hdc` alone.
+/// Returns the removed `HBITMAP` handle when matched (caller removes it from
+/// `Gdi32State` without holding `SLOT_WIN32U_CORE`), or `0` otherwise.
+pub fn sprite_on_dc_deleted(
+    mut state: Win32uCoreState,
+    hdc: u64,
+    hbm_hint: u64,
+) -> u64 needs { Win32uCoreHost } {
+    if state.destroyed || (hdc == 0u64 && hbm_hint == 0u64) || state.sprite_bitmaps.is_empty() {
+        return 0u64
+    }
+    let target_hbm: u64 = if hbm_hint != 0u64 {
+        match state.sprite_bitmaps.lookup(hbm_hint) {
+            .Some(bm) if bm.hdc == hdc => hbm_hint
+            _ => 0u64
+        }
+    } else {
+        let found: u64 = 0u64
+        for k in state.sprite_bitmaps.keys_view() {
+            if state.sprite_bitmaps.lookup(k) is .Some(bm) {
+                if bm.hdc == hdc {
+                    found = k
+                    break
+                }
+            }
+        }
+        found
+    }
+    if target_hbm == 0u64 { return 0u64 }
+    let .Some(bm) = state.sprite_bitmaps.remove(target_hbm) else { return 0u64 }
+    sprite_release_backing(mut state, bm.backing_id)
+    target_hbm
+}
+
+/// Return `(active_sprite_count, active_bitmap_count)` for the `0x2609_0001` mirror.
+pub fn sprite_counts(state: Win32uCoreState) -> (u64, u64) {
+    (state.sprite_entries.len(), state.sprite_bitmaps.len())
+}
+
+/// Return total charged sprite backing + published pixel bytes.
+pub fn sprite_pixel_bytes(state: Win32uCoreState) -> u64 {
+    state.sprite_pixel_bytes
+}
+
+/// Drain any `HBITMAP` handles whose owning `HDC` died without calling
+/// `sprite_on_dc_deleted`, so the caller can invoke `DeleteObject` unlocked.
+pub fn sprite_take_pending_delete_hbms(mut state: Win32uCoreState) -> Vec<u64> {
+    std.mem.take(mut state.sprite_pending_delete_hbms)
+}
+
+priv fn sprite_sorted_visible_keys(state: Win32uCoreState) -> Vec<u64> {
+    let items: Vec<(u64, u64)> = []
+    for k in state.sprite_entries.keys_view() {
+        if state.sprite_entries.get_view(k) is .Some(sp) {
+            if sp.visible && sp.has_published && !sp.published.is_empty() {
+                items.push((sp.order, k))
+            }
+        }
+    }
+    let n = items.len()
+    for i in 1u64..n {
+        let cur = items[i]
+        let j = i
+        while j > 0u64 && items[j - 1u64].0 > cur.0 {
+            items[j] = items[j - 1u64]
+            j -= 1u64
+        }
+        items[j] = cur
+    }
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(items[i].1)
+    }
+    move out
+}
+
+/// Composite visible, notified fullscreen sprites in creation order into a
+/// top-down 32-bpp BGRA host buffer `[cap_x, cap_x + width) x [cap_y, cap_y + height)`.
+/// Callers must verify `dwm_composition_enabled()` before invoking.
+/// Returns `true` if at least one pixel was modified.
+pub fn sprite_compose_desktop_bgra(
+    state: Win32uCoreState,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    mut dib_slice: [u8],
+) -> bool {
+    if state.destroyed || width == 0u32 || height == 0u32 || state.sprite_entries.is_empty() {
+        return false
+    }
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let .Some(px_total) = checked_mul64(w_u, h_u) else { return false }
+    let .Some(expected_len) = checked_mul64(px_total, 4u64) else { return false }
+    if dib_slice.len() < expected_len { return false }
+
+    let keys = sprite_sorted_visible_keys(state)
+    if keys.is_empty() { return false }
+
+    let cap_x0 = cap_x.to_i64()
+    let cap_y0 = cap_y.to_i64()
+    let cap_x1 = cap_x0 + w_u.to_i64()
+    let cap_y1 = cap_y0 + h_u.to_i64()
+    let wrote_any = false
+
+    for ki in 0u64..keys.len() {
+        let .Some(sp) = state.sprite_entries.get_view(keys[ki]) else { continue }
+        let src_x0 = sp.rect.left.to_i64()
+        let src_y0 = sp.rect.top.to_i64()
+        let src_x1 = src_x0 + sp.width.to_i64()
+        let src_y1 = src_y0 + sp.height.to_i64()
+        let ix0 = if cap_x0 > src_x0 { cap_x0 } else { src_x0 }
+        let iy0 = if cap_y0 > src_y0 { cap_y0 } else { src_y0 }
+        let ix1 = if cap_x1 < src_x1 { cap_x1 } else { src_x1 }
+        let iy1 = if cap_y1 < src_y1 { cap_y1 } else { src_y1 }
+        if ix0 >= ix1 || iy0 >= iy1 { continue }
+
+        let row_bytes = sp.width * 4u64
+        let sy = iy0
+        while sy < iy1 {
+            let src_y = (sy - src_y0).cast_unsigned()
+            let dst_y = (sy - cap_y0).cast_unsigned()
+            let src_row = src_y * sp.stride
+            if src_row + row_bytes > sp.published.len() { break }
+            let dst_row = dst_y * w_u * 4u64
+            let sx = ix0
+            while sx < ix1 {
+                let s = src_row + (sx - src_x0).cast_unsigned() * 4u64
+                let b = sp.published[s]
+                let g = sp.published[s + 1u64]
+                let r = sp.published[s + 2u64]
+                if b != sp.key_b || g != sp.key_g || r != sp.key_r {
+                    let d = dst_row + (sx - cap_x0).cast_unsigned() * 4u64
+                    dib_slice[d] = b
+                    dib_slice[d + 1u64] = g
+                    dib_slice[d + 2u64] = r
+                    dib_slice[d + 3u64] = 0xFFu8
+                    wrote_any = true
+                }
+                sx += 1i64
+            }
+            sy += 1i64
+        }
+    }
+    wrote_any
+}
+
+/// Composite visible, notified fullscreen sprites directly into a top-down
+/// 32-bpp BGRA guest buffer at `dib_va` (`width * height * 4` bytes).
+/// Callers must verify `dwm_composition_enabled()` before invoking.
+/// Returns `true` if at least one pixel was modified.
+pub fn sprite_compose_desktop_guest_va(
+    state: Win32uCoreState,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    dib_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if state.destroyed || dib_va == 0u64 || width == 0u32 || height == 0u32
+        || state.sprite_entries.is_empty()
+    {
+        return false
+    }
+    let w_u = width.to_u64()
+    let h_u = height.to_u64()
+    let .Some(px_total) = checked_mul64(w_u, h_u) else { return false }
+    let .Some(expected_len) = checked_mul64(px_total, 4u64) else { return false }
+    if checked_add64(dib_va, expected_len).is_none() { return false }
+
+    let keys = sprite_sorted_visible_keys(state)
+    if keys.is_empty() { return false }
+
+    let cap_x0 = cap_x.to_i64()
+    let cap_y0 = cap_y.to_i64()
+    let cap_x1 = cap_x0 + w_u.to_i64()
+    let cap_y1 = cap_y0 + h_u.to_i64()
+    let wrote_any = false
+
+    for ki in 0u64..keys.len() {
+        let .Some(sp) = state.sprite_entries.get_view(keys[ki]) else { continue }
+        let src_x0 = sp.rect.left.to_i64()
+        let src_y0 = sp.rect.top.to_i64()
+        let src_x1 = src_x0 + sp.width.to_i64()
+        let src_y1 = src_y0 + sp.height.to_i64()
+        let ix0 = if cap_x0 > src_x0 { cap_x0 } else { src_x0 }
+        let iy0 = if cap_y0 > src_y0 { cap_y0 } else { src_y0 }
+        let ix1 = if cap_x1 < src_x1 { cap_x1 } else { src_x1 }
+        let iy1 = if cap_y1 < src_y1 { cap_y1 } else { src_y1 }
+        if ix0 >= ix1 || iy0 >= iy1 { continue }
+
+        let span_px = (ix1 - ix0).cast_unsigned()
+        let span_bytes = span_px * 4u64
+        let src_x_off = (ix0 - src_x0).cast_unsigned() * 4u64
+        let dst_x_off = (ix0 - cap_x0).cast_unsigned() * 4u64
+        let row_bytes = sp.width * 4u64
+        let row_buf = Vec.zeroed_u8(span_bytes)
+        let sy = iy0
+        while sy < iy1 {
+            let src_y = (sy - src_y0).cast_unsigned()
+            let dst_y = (sy - cap_y0).cast_unsigned()
+            let src_row = src_y * sp.stride
+            if src_row + row_bytes > sp.published.len() { break }
+            let src_base = src_row + src_x_off
+            let dirty = for px in 0u64..span_px {
+                let s = src_base + px * 4u64
+                if sp.published[s] != sp.key_b
+                    || sp.published[s + 1u64] != sp.key_g
+                    || sp.published[s + 2u64] != sp.key_r
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dirty {
+                let dst_va = dib_va + dst_y * w_u * 4u64 + dst_x_off
+                if (try port_guest_mem.read_into(dst_va, mut row_buf.view_of_mut())).is_err() {
+                    break
+                }
+                for px in 0u64..span_px {
+                    let s = src_base + px * 4u64
+                    let b = sp.published[s]
+                    let g = sp.published[s + 1u64]
+                    let r = sp.published[s + 2u64]
+                    if b != sp.key_b || g != sp.key_g || r != sp.key_r {
+                        let d = px * 4u64
+                        row_buf[d] = b
+                        row_buf[d + 1u64] = g
+                        row_buf[d + 2u64] = r
+                        row_buf[d + 3u64] = 0xFFu8
+                    }
+                }
+                if !wr_bytes(dst_va, row_buf.view_of()) { break }
+                wrote_any = true
+            }
+            sy += 1i64
+        }
+    }
+    wrote_any
+}
+
+priv fn fn_nt_gdi_dd_create_fullscreen_sprite(
+    mut state: Win32uCoreState,
+    hdc: u64,
+    color: u32,
+    ph_sprite: u64,
+    phdc_sprite: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let saved_le = get_last_error()
+    defer set_last_error(saved_le)
+    if state.destroyed { return NT_INVALID_PARAMETER }
+    if !sprite_outputs_valid(ph_sprite, phdc_sprite) {
+        return NT_INVALID_PARAMETER
+    }
+    let target = Win32uCoreHost.sprite_classify_dc(hdc)
+    if !sprite_is_display_kind(target) {
+        return NT_INVALID_PARAMETER
+    }
+    if Win32uCoreHost.dwm_composition_enabled() != .Some(true) {
+        return NT_NOT_SUPPORTED
+    }
+    let .Some(rect) = sprite_resolve_monitor_rect(target) else {
+        return NT_INVALID_PARAMETER
+    }
+    let width_i64 = rect.right.to_i64() - rect.left.to_i64()
+    let height_i64 = rect.bottom.to_i64() - rect.top.to_i64()
+    if width_i64 <= 0i64 || height_i64 <= 0i64
+        || width_i64 > std.i32.MAX.to_i64() || height_i64 > std.i32.MAX.to_i64()
+    {
+        return NT_INVALID_PARAMETER
+    }
+    let width = width_i64.cast_unsigned()
+    let height = height_i64.cast_unsigned()
+    if width > SPRITE_MAX_DIM || height > SPRITE_MAX_DIM {
+        return NT_NO_MEMORY
+    }
+    let .Some(stride) = checked_mul64(width, 4u64) else { return NT_NO_MEMORY }
+    let .Some(byte_len) = checked_mul64(stride, height) else { return NT_NO_MEMORY }
+    if byte_len == 0u64 || byte_len > SPRITE_MAX_BYTES {
+        return NT_NO_MEMORY
+    }
+
+    sprite_reap_dead_bitmaps(mut state)
+    if state.sprite_entries.len() >= SPRITE_MAX_ACTIVE
+        || state.sprite_bitmaps.len() >= SPRITE_MAX_TRACKED_BITMAPS
+    {
+        return NT_NO_MEMORY
+    }
+    let .Some(next_total) = checked_add64(state.sprite_pixel_bytes, byte_len) else {
+        return NT_NO_MEMORY
+    }
+    if next_total > SPRITE_MAX_TOTAL_BYTES {
+        return NT_NO_MEMORY
+    }
+
+    let (key_b, key_g, key_r) = sprite_colorref_to_bgr(color)
+    let bits_va = Win32uCoreHost.sprite_alloc_backing(byte_len)
+    if bits_va == 0u64 {
+        return NT_NO_MEMORY
+    }
+    if !sprite_fill_backing(bits_va, byte_len, key_b, key_g, key_r) {
+        Win32uCoreHost.sprite_free_backing(bits_va, byte_len)
+        return NT_NO_MEMORY
+    }
+    let (hdc_sprite, hbm_sprite) = Win32uCoreHost.sprite_create_surface_dc(
+        width.to_u32(), height.to_u32(), stride.to_u32(), bits_va, byte_len,
+    )
+    if hdc_sprite == 0u64 || hbm_sprite == 0u64 {
+        sprite_rollback_surface(mut state, hdc_sprite, hbm_sprite, bits_va, byte_len)
+        return NT_NO_MEMORY
+    }
+
+    let h_sprite = sprite_alloc_handle(mut state)
+    if h_sprite == 0u64 {
+        sprite_rollback_surface(mut state, hdc_sprite, hbm_sprite, bits_va, byte_len)
+        return NT_NO_MEMORY
+    }
+    if Win32uCoreHost.sprite_classify_dc(hdc) != target
+        || !sprite_outputs_valid(ph_sprite, phdc_sprite)
+    {
+        sprite_rollback_surface(mut state, hdc_sprite, hbm_sprite, bits_va, byte_len)
+        return NT_INVALID_PARAMETER
+    }
+    if !wr_u64(ph_sprite, h_sprite) || !wr_u64(phdc_sprite, hdc_sprite) {
+        sprite_rollback_surface(mut state, hdc_sprite, hbm_sprite, bits_va, byte_len)
+        return NT_INVALID_PARAMETER
+    }
+
+    let backing_id = sprite_alloc_backing_id(mut state)
+    let order = state.sprite_next_order
+    state.sprite_next_order = wrap_add_u64(order, 1u64)
+    state.sprite_pixel_bytes = next_total
+    state.sprite_backings.insert(backing_id, SpriteBacking { refs: 2u32, bits_va, byte_len })
+    state.sprite_bitmaps.insert(hbm_sprite, SpriteBitmap { hdc: hdc_sprite, backing_id })
+    state.sprite_entries.insert(h_sprite, FullscreenSprite {
+        rect
+        width
+        height
+        stride
+        byte_len
+        key_b
+        key_g
+        key_r
+        backing_id
+        hdc: hdc_sprite
+        hbm: hbm_sprite
+        visible: false
+        order
+        has_published: false
+        published: []
+    })
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_notify_fullscreen_sprite_update(
+    mut state: Win32uCoreState,
+    hdc: u64,
+    h_sprite: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let saved_le = get_last_error()
+    defer set_last_error(saved_le)
+    if state.destroyed { return NT_INVALID_PARAMETER }
+    if !sprite_is_live_dc_kind(Win32uCoreHost.sprite_classify_dc(hdc)) {
+        return NT_INVALID_PARAMETER
+    }
+    if Win32uCoreHost.dwm_composition_enabled() != .Some(true) {
+        return NT_INVALID_HANDLE
+    }
+    if !state.sprite_entries.contains(h_sprite) {
+        return NT_INVALID_HANDLE
+    }
+    let _ = ext0(.Gdi32, "GdiFlush", 0u64)
+    let .Some(sp) = state.sprite_entries.remove(h_sprite) else {
+        return NT_INVALID_HANDLE
+    }
+    let .Some(bk) = state.sprite_backings.lookup(sp.backing_id) else {
+        state.sprite_entries.insert(h_sprite, move sp)
+        return NT_INVALID_HANDLE
+    }
+    if bk.bits_va == 0u64 || sp.byte_len == 0u64 || bk.byte_len < sp.byte_len {
+        state.sprite_entries.insert(h_sprite, move sp)
+        return NT_INVALID_HANDLE
+    }
+    let charged_new = false
+    if !sp.has_published || sp.published.len() != sp.byte_len {
+        let old_len = if sp.has_published { sp.published.len() } else { 0u64 }
+        let base_used = sat_sub_u64(state.sprite_pixel_bytes, old_len)
+        let .Some(next_total) = checked_add64(base_used, sp.byte_len) else {
+            state.sprite_entries.insert(h_sprite, move sp)
+            return NT_NO_MEMORY
+        }
+        if next_total > SPRITE_MAX_TOTAL_BYTES {
+            state.sprite_entries.insert(h_sprite, move sp)
+            return NT_NO_MEMORY
+        }
+        sp.published = Vec.zeroed_u8(sp.byte_len)
+        sp.has_published = true
+        state.sprite_pixel_bytes = next_total
+        charged_new = true
+    }
+    if (try port_guest_mem.read_into(bk.bits_va, mut sp.published.view_of_mut())).is_err() {
+        if charged_new {
+            state.sprite_pixel_bytes = sat_sub_u64(state.sprite_pixel_bytes, sp.byte_len)
+            sp.published = []
+            sp.has_published = false
+        }
+        state.sprite_entries.insert(h_sprite, move sp)
+        return NT_INVALID_HANDLE
+    }
+    sp.visible = true
+    state.sprite_entries.insert(h_sprite, move sp)
+    NT_SUCCESS
+}
+
+priv fn fn_nt_gdi_dd_destroy_fullscreen_sprite(
+    mut state: Win32uCoreState,
+    hdc: u64,
+    h_sprite: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let saved_le = get_last_error()
+    defer set_last_error(saved_le)
+    if state.destroyed { return NT_INVALID_PARAMETER }
+    if !sprite_is_live_dc_kind(Win32uCoreHost.sprite_classify_dc(hdc)) {
+        return NT_INVALID_PARAMETER
+    }
+    if Win32uCoreHost.dwm_composition_enabled() != .Some(true) {
+        return NT_INVALID_PARAMETER
+    }
+    let .Some(sp) = state.sprite_entries.remove(h_sprite) else {
+        return NT_INVALID_PARAMETER
+    }
+    if sp.has_published {
+        state.sprite_pixel_bytes = sat_sub_u64(state.sprite_pixel_bytes, sp.published.len())
+    }
+    let sp_hdc = sp.hdc
+    let sp_hbm = sp.hbm
+    let sp_backing = sp.backing_id
+    sprite_release_backing(mut state, sp_backing)
+    // If the caller deleted `hdc_sprite` without a `DeleteDC` hook wired yet,
+    // reclaim the orphaned bitmap tracking and backing immediately.
+    if state.sprite_bitmaps.contains(sp_hbm)
+        && !sprite_is_live_dc_kind(Win32uCoreHost.sprite_classify_dc(sp_hdc))
+    {
+        let removed = sprite_on_dc_deleted(mut state, sp_hdc, sp_hbm)
+        if removed != 0u64 {
+            state.sprite_pending_delete_hbms.push(removed)
+        }
+    }
+    NT_SUCCESS
+}

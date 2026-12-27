@@ -53,12 +53,13 @@ SHARD_LIBS = {
     "wkernel", "wntdll", "wuser32", "wwin32u", "wgdid2d", "wshell", "wole",
     "wcombase", "wwinstor", "wmf", "wcodecs", "waudio", "wgfx", "wnet",
     "wnetras", "wdotnet", "wdata", "wdiag", "wsysadmin",
+    "aspf_cryptokit",
 }
 PREFERRED_FW_ORDER = [
     "Network", "Metal", "MetalFX", "QuartzCore", "CoreGraphics", "UIKit",
     "Foundation", "CoreFoundation", "AudioToolbox", "CoreAudio", "AVFoundation",
     "AVFAudio", "VideoToolbox", "CoreVideo", "CoreMedia", "GameController",
-    "CoreHaptics", "Security", "Accelerate",
+    "CoreHaptics", "Security", "CryptoKit", "Accelerate",
 ]
 PREFERRED_LIB_ORDER = ["z", "resolv"]
 

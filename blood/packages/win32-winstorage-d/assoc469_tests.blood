@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/assoc469.rs and
+// zero_sassoc469.c (L941..EOF token access & short-output pointer checks).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unit tests covering `assoc469.blood` token-access non-widening, pseudo/bad
+/// handles, restricted/deny-only tokens, caller thread token checks, and short
+/// heap `BOOL*` output buffers (`zero_sassoc469` L941..EOF).
+namespace win32_winstorage_d
+
+priv const T_TOK_Q_PRIMARY: u64 = 0x5010u64
+priv const T_TOK_Q_IMP: u64 = 0x5011u64
+priv const T_TOK_NO_IMP: u64 = 0x5012u64
+priv const T_TOK_ID: u64 = 0x5013u64
+priv const T_TOK_REST: u64 = 0x5014u64
+priv const T_TOK_DENY_USER: u64 = 0x5015u64
+priv const T_TOK_NON_TOKEN: u64 = 0x5016u64
+priv const T_TOK_PSEUDO_PROC: u64 = 0xFFFF_FFFF_FFFF_FFFCu64
+priv const T_TOK_PSEUDO_EFF: u64 = 0xFFFF_FFFF_FFFF_FFFAu64
+
+priv const F_CALLER_REST: u64 = 1024u64
+priv const F_CALLER_LOW: u64 = 2048u64
+priv const F_CALLER_DENY_USER: u64 = 4096u64
+priv const F_TINY_HEAP: u64 = 8192u64
+priv const T_TINY_HEAP_OFF: u64 = 0x160u64
+
+priv fn t_a469_heap_size(cfg: u64, ptr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if t_flag(cfg, F_TINY_HEAP) && ptr != 0u64 && ptr == t_rd(cfg, T_TINY_HEAP_OFF) {
+        .Some(2u64)
+    } else {
+        .None
+    }
+}
+
+priv fn t_a469_open_thread_token(cfg: u64) -> Option<Result<u64, u32>> needs {
+    port_guest_mem.GuestMemSys
+} {
+    if t_flag(cfg, F_CALLER_REST) || t_flag(cfg, F_CALLER_LOW) || t_flag(cfg, F_CALLER_DENY_USER) {
+        .Some(.Ok(T_TOK_CALLER))
+    } else {
+        .None
+    }
+}
+
+priv fn t_a469_get_token_info(
+    cfg: u64,
+    token: u64,
+    info_class: u32,
+    buf_va: u64,
+    buf_len: u32,
+) -> Option<TokenInfoResult> needs { port_guest_mem.GuestMemSys } {
+    if token == T_TOK_NON_TOKEN {
+        return .Some(TokenInfoResult { ok: false, returned_len: 0u32, win32_err: ERROR_INVALID_HANDLE })
+    }
+    if info_class == TOKEN_USER_CLASS {
+        let deny = token == T_TOK_DENY_USER || (token == T_TOK_CALLER && t_flag(cfg, F_CALLER_DENY_USER))
+        if deny {
+            if buf_len < 28u32 {
+                return .Some(TokenInfoResult { ok: false, returned_len: 28u32, win32_err: ERROR_INSUFFICIENT_BUFFER })
+            }
+            t_write_sid_info(buf_va, 5u8, 1001u32, SE_GROUP_USE_FOR_DENY_ONLY)
+            return .Some(TokenInfoResult { ok: true, returned_len: 28u32, win32_err: 0u32 })
+        }
+        return .None
+    }
+    if info_class == TOKEN_INTEGRITY_LEVEL_CLASS && token == T_TOK_CALLER && t_flag(cfg, F_CALLER_LOW) {
+        if buf_len < 28u32 {
+            return .Some(TokenInfoResult { ok: false, returned_len: 28u32, win32_err: ERROR_INSUFFICIENT_BUFFER })
+        }
+        t_write_sid_info(buf_va, 16u8, SECURITY_MANDATORY_LOW_RID, SE_GROUP_INTEGRITY)
+        return .Some(TokenInfoResult { ok: true, returned_len: 28u32, win32_err: 0u32 })
+    }
+    if buf_len < 4u32 { return .None }
+    if info_class == TOKEN_TYPE_CLASS && (token == T_TOK_Q_PRIMARY || token == T_TOK_PSEUDO_PROC) {
+        port_guest_mem.GuestMemSys.wr_u32(buf_va, TOKEN_PRIMARY)
+        return .Some(TokenInfoResult { ok: true, returned_len: 4u32, win32_err: 0u32 })
+    }
+    if info_class == TOKEN_IMPERSONATION_LEVEL_CLASS && token == T_TOK_ID {
+        port_guest_mem.GuestMemSys.wr_u32(buf_va, 1u32) // SecurityIdentification
+        return .Some(TokenInfoResult { ok: true, returned_len: 4u32, win32_err: 0u32 })
+    }
+    if info_class == TOKEN_IS_RESTRICTED_CLASS {
+        let rest = token == T_TOK_REST || (token == T_TOK_CALLER && t_flag(cfg, F_CALLER_REST))
+        if rest {
+            port_guest_mem.GuestMemSys.wr_u32(buf_va, 1u32)
+            return .Some(TokenInfoResult { ok: true, returned_len: 4u32, win32_err: 0u32 })
+        }
+    }
+    .None
+}
+
+priv fn t_a469_dup_token(token: u64, required_access: u32) -> Result<u64, u32> {
+    if token == T_TOK_NON_TOKEN { return .Err(ERROR_INVALID_HANDLE) }
+    let granted: u32 = if token == T_TOK_Q_PRIMARY || token == T_TOK_Q_IMP {
+        TOKEN_QUERY
+    } else if token == T_TOK_NO_IMP {
+        TOKEN_QUERY | TOKEN_DUPLICATE
+    } else if token == T_TOK_PSEUDO_PROC || token == T_TOK_PSEUDO_EFF {
+        TOKEN_QUERY | 0x0010u32 // TOKEN_QUERY_SOURCE
+    } else {
+        TOKEN_ACCESS_DUP_IMP_QUERY
+    }
+    if (required_access & (0xFFFF_FFFFu32 ^ granted)) != 0u32 {
+        return .Err(ERROR_ACCESS_DENIED)
+    }
+    if token == T_TOK_CALLER { return .Ok(T_TOK_CALLER) }
+    if token == T_TOK_REST { return .Ok(T_TOK_REST) }
+    if token == T_TOK_DENY_USER { return .Ok(T_TOK_DENY_USER) }
+    .Ok(T_TOK_DUP)
+}
+
+test "assoc469 token access rights non-widening pseudo handles and short outputs" {
+    provide { port_guest_mem.GuestMemSys } {
+        let st = new()
+        let cfg = t_make_cfg(mut st)
+        provide { MockWinstorageDHost(cfg) } {
+            let qname = "QueryStorageAccess_FullTrustCaller_ForToken"
+            let pname = "PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage"
+            let doc_p = t_wide(cfg, "C:\\Users\\t\\Documents\\a.txt")
+            let nt_p = t_wide(cfg, "\\Device\\HarddiskVolume1\\Users\\t\\Documents\\a.txt")
+            let p_acc = t_alloc(cfg, 4u64)
+            let pf1 = t_alloc(cfg, 4u64)
+            let pf2 = t_alloc(cfg, 4u64)
+
+            // Insufficient access rights & pseudo-tokens -> E_ACCESSDENIED (non-widening).
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_NO_IMP, doc_p, p_acc, 0u64, 0u64)) == E_ACCESSDENIED)
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_Q_PRIMARY, doc_p, p_acc, 0u64, 0u64)) == E_ACCESSDENIED)
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_Q_IMP, doc_p, p_acc, 0u64, 0u64)) == E_ACCESSDENIED)
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_PSEUDO_PROC, doc_p, p_acc, 0u64, 0u64)) == E_ACCESSDENIED)
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_PSEUDO_EFF, doc_p, p_acc, 0u64, 0u64)) == E_ACCESSDENIED)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, T_TOK_NO_IMP, pf1, pf2, 0u64)) == E_ACCESSDENIED)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, T_TOK_PSEUDO_EFF, pf1, pf2, 0u64)) == E_ACCESSDENIED)
+
+            // Invalid / null / non-token handles -> HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE).
+            let hr_inv = win32_hr(ERROR_INVALID_HANDLE)
+            assert(t_call(mut st, qname, Win64Args.from_regs(0u64, doc_p, p_acc, 0u64, 0u64)) == hr_inv)
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_NON_TOKEN, doc_p, p_acc, 0u64, 0u64)) == hr_inv)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, T_TOK_NON_TOKEN, pf1, pf2, 0u64)) == hr_inv)
+
+            // Identification-level token -> HRESULT_FROM_WIN32(ERROR_BAD_IMPERSONATION_LEVEL).
+            let hr_bad_imp = win32_hr(ERROR_BAD_IMPERSONATION_LEVEL)
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_ID, doc_p, p_acc, 0u64, 0u64)) == hr_bad_imp)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, T_TOK_ID, pf1, pf2, 0u64)) == hr_bad_imp)
+
+            // Restricted & deny-only-user targets -> S_OK + FALSE.
+            port_guest_mem.GuestMemSys.wr_u32(p_acc, 99u32)
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_REST, doc_p, p_acc, 0u64, 0u64)) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(p_acc) == FALSE_BOOL.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(p_acc, 99u32)
+            assert(t_call(mut st, qname, Win64Args.from_regs(T_TOK_DENY_USER, doc_p, p_acc, 0u64, 0u64)) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(p_acc) == FALSE_BOOL.cast_unsigned())
+            port_guest_mem.GuestMemSys.wr_u32(pf1, 99u32)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, T_TOK_REST, pf1, pf2, 0u64)) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pf1) == FALSE_BOOL.cast_unsigned())
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, T_TOK_DENY_USER, pf1, pf2, 0u64)) == S_OK)
+            assert(port_guest_mem.GuestMemSys.rd_u32(pf1) == FALSE_BOOL.cast_unsigned())
+
+            // Caller thread impersonating restricted, low-IL, or deny-only-user -> E_ACCESSDENIED.
+            t_set_flag(cfg, F_CALLER_REST)
+            assert(t_call(mut st, qname, Win64Args.from_regs(0x5003u64, doc_p, p_acc, 0u64, 0u64)) == E_ACCESSDENIED)
+            t_clr_flag(cfg, F_CALLER_REST)
+            t_set_flag(cfg, F_CALLER_LOW)
+            assert(t_call(mut st, qname, Win64Args.from_regs(0x5003u64, doc_p, p_acc, 0u64, 0u64)) == E_ACCESSDENIED)
+            t_clr_flag(cfg, F_CALLER_LOW)
+            t_set_flag(cfg, F_CALLER_DENY_USER)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, 0x5003u64, pf1, pf2, 0u64)) == E_ACCESSDENIED)
+            t_clr_flag(cfg, F_CALLER_DENY_USER)
+
+            // Short heap BOOL* (2 bytes), NULL, and inaccessible output pointers -> E_POINTER.
+            let tiny = t_alloc(cfg, 8u64)
+            t_wr(cfg, T_TINY_HEAP_OFF, tiny)
+            t_set_flag(cfg, F_TINY_HEAP)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, 0x5003u64, tiny, pf2, 0u64)) == E_POINTER)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, 0x5003u64, pf1, tiny, 0u64)) == E_POINTER)
+            assert(t_call(mut st, qname, Win64Args.from_regs(0x5003u64, doc_p, tiny, 0u64, 0u64)) == E_POINTER)
+            t_clr_flag(cfg, F_TINY_HEAP)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, 0x5003u64, 0u64, pf2, 0u64)) == E_POINTER)
+            assert(t_call(mut st, pname, Win64Args.from_regs(nt_p, 0x5003u64, pf1, T_BAD_VA, 0u64)) == E_POINTER)
+            assert(t_call(mut st, qname, Win64Args.from_regs(0x5003u64, doc_p, 0u64, 0u64, 0u64)) == E_POINTER)
+            assert(t_call(mut st, qname, Win64Args.from_regs(0x5003u64, doc_p, T_BAD_VA, 0u64, 0u64)) == E_POINTER)
+            assert(t_call(mut st, qname, Win64Args.from_regs(0x5003u64, T_BAD_VA, p_acc, 0u64, 0u64)) == E_POINTER)
+        }
+        st.destroy()
+    }
+}

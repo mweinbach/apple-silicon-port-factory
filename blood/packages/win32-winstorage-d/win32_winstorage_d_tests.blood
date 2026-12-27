@@ -547,7 +547,7 @@ priv layer MockWinstorageDHost(cfg: u64): WinstorageDHost needs { port_guest_mem
     }
     fn span_generation(_addr: u64, _len: u64) -> u64 { 1u64 }
     fn callback_generation(_fn_va: u64) -> u64 { 1u64 }
-    fn heap_alloc_size(_ptr: u64) -> Option<u64> { .None }
+    fn heap_alloc_size(ptr: u64) -> Option<u64> { t_a469_heap_size(cfg, ptr) }
     fn is_unborrowed_process_heap_exact(base: u64, size: u64) -> bool {
         base != 0u64 && base == t_rd(cfg, 0x70u64) && size == t_rd(cfg, 0x78u64)
     }
@@ -714,10 +714,12 @@ priv layer MockWinstorageDHost(cfg: u64): WinstorageDHost needs { port_guest_mem
     }
     fn reg_close_key(_hkey: u64) {}
     fn open_thread_token(_thread: u64, _access: u32, _open_as_self: bool) -> Result<u64, u32> {
+        if t_a469_open_thread_token(cfg) is .Some(r) { return r }
         .Err(ERROR_NO_TOKEN)
     }
     fn open_process_token(_process: u64, _access: u32) -> Result<u64, u32> { .Ok(T_TOK_CALLER) }
     fn get_token_information(token: u64, info_class: u32, buf_va: u64, buf_len: u32) -> TokenInfoResult {
+        if t_a469_get_token_info(cfg, token, info_class, buf_va, buf_len) is .Some(r) { return r }
         if info_class == TOKEN_USER_CLASS || info_class == TOKEN_INTEGRITY_LEVEL_CLASS {
             if buf_len < 28u32 {
                 return TokenInfoResult { ok: false, returned_len: 28u32, win32_err: ERROR_INSUFFICIENT_BUFFER }
@@ -748,11 +750,11 @@ priv layer MockWinstorageDHost(cfg: u64): WinstorageDHost needs { port_guest_mem
     }
     fn duplicate_token_impersonation(
         token: u64,
-        _required_access: u32,
+        required_access: u32,
         _imp_level: u32,
         _token_type: u32,
     ) -> Result<u64, u32> {
-        .Ok(if token == T_TOK_CALLER { T_TOK_CALLER } else { T_TOK_DUP })
+        t_a469_dup_token(token, required_access)
     }
     fn close_handle(_handle: u64) {}
 

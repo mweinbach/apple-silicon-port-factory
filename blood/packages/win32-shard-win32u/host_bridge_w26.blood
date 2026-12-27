@@ -26,6 +26,7 @@ priv const WB_SHK_W26_DX_ACTIVE_DC: u64 = 0x2604_0009u64
 priv const WB_SHK_W26_TOOLTIP_LIST: u64 = 0x2604_000Au64
 priv const WB_SHK_W26_TOOLTIP_CTRL: u64 = 0x2604_000Bu64
 priv const WB_SHK_W26_INK_DISP_GEN: u64 = 0x2604_000Cu64
+priv const WB_SHK_W26_SPRITE_ACTIVE: u64 = 0x2609_0001u64
 
 priv const WB26_U32_ENABLE_MIP_VA: u64 = 0xFFFF_4000_2702_0200u64
 priv const WB26_WM_TOOLTIPDISMISS: u64 = 0x0345u64
@@ -90,9 +91,30 @@ priv fn wb26_win32u_core_try_internal(
         return .None
     }
     let slot = (req.va - base) / stride
+    if slot == 9u64 {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
+        if !wb26_sprite_has_active() || wb_dwm_enabled() != .Some(true) {
+            return .Some(.Replied(port_wave_abi.WaveCallReply.continue_rax(0u64)))
+        }
+        let .Some(st) = win32_win32u_core.Win32uCoreStateLease.take() else {
+            return .Some(.StateUnavailable)
+        }
+        let hit = win32_win32u_core.sprite_compose_desktop_guest_va(
+            st,
+            wb3e_lo32_i(req.rcx),
+            wb3e_hi32_i(req.rcx),
+            wb3e_lo32_u(req.rdx),
+            wb3e_hi32_u(req.rdx),
+            req.r8,
+        )
+        win32_win32u_core.Win32uCoreStateLease.put(move st)
+        return .Some(.Replied(port_wave_abi.WaveCallReply.continue_rax(if hit { 1u64 } else { 0u64 })))
+    }
     let .Some(st) = win32_win32u_core.Win32uCoreStateLease.take() else {
         return .Some(.StateUnavailable)
     }
+    let saved_le = win32_rt_base.tls_get_last_error()
     let rax: u64 = provide { WaveWin32uCoreHost(sh.share()) } {
         match slot {
             4u64 => {
@@ -129,6 +151,8 @@ priv fn wb26_win32u_core_try_internal(
                 win32_win32u_core.on_message_pump_entered(mut st)
                 1u64
             }
+            7u64 => if win32_win32u_core.sprite_owns_bitmap(st, req.rcx) { 1u64 } else { 0u64 }
+            8u64 => win32_win32u_core.sprite_on_dc_deleted(mut st, req.rcx, req.rdx)
             _ => 0u64
         }
     }
@@ -137,9 +161,238 @@ priv fn wb26_win32u_core_try_internal(
     } else if slot == 6u64 {
         let g = win32_win32u_core.start_glass_state(st)
         wb5f_sync_start_glass(g.0, g.1)
+    } else if slot == 7u64 || slot == 8u64 {
+        if slot == 8u64 && rax != 0u64 {
+            wb26_sync_sprite_counts(st)
+        }
+        win32_rt_base.tls_set_last_error(saved_le)
     }
     win32_win32u_core.Win32uCoreStateLease.put(move st)
     .Some(.Replied(port_wave_abi.WaveCallReply.continue_rax(rax)))
+}
+
+// ---------------------------------------------------------------------------
+// `zero_sprite410`: `NtGdiDd*FullscreenSprite` bridge & `0x2609_0001` mirror
+// ---------------------------------------------------------------------------
+
+priv fn wb26_sync_sprite_counts(
+    st: win32_win32u_core.Win32uCoreState,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (sprites, bitmaps) = win32_win32u_core.sprite_counts(st)
+    let _ = wb_shared_reg_le(WB_SHK_W26_SPRITE_ACTIVE, 0u64, sprites, bitmaps)
+}
+
+priv fn wb26_sprite_has_active() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb_shared_lookup_le(WB_SHK_W26_SPRITE_ACTIVE, 0u64) {
+        .Some((sprites, _)) => sprites != 0u64
+        .None => false
+    }
+}
+
+priv fn wb26_sprite_classify_dc(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hdc: u64,
+) -> win32_win32u_core.SpriteDcKind needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    if hdc == 0u64 || win32_gdi32_a.stock_index(hdc).is_some() {
+        return .Invalid
+    }
+    if sib_gdi_b_meta_kind(sh, hdc) != 0u32 {
+        return .Invalid
+    }
+    if wb_shared_lookup_le(WB3C_SHK_PRINTER_DC, hdc).is_some() {
+        return .Invalid
+    }
+    let top = hdc >> 56u32
+    if top == WB_TOP_HDC {
+        let ty = wb_uga_obj_type(hdc)
+        if ty == 0u32 || wb6_sib_gdi_a_is_info_dc(sh, hdc) {
+            return .Invalid
+        }
+        if ty == 3u32 {
+            let hwnd = wb_w2f_outer_dc_hwnd(hdc)
+            if hwnd != 0u64 && hwnd != wb_desktop_hwnd() {
+                return .DisplayWindow(hwnd)
+            }
+            return .DisplayPrimary
+        }
+        return if ty == 10u32 { .Memory } else { .Invalid }
+    }
+    if top == WB_TOP_HBITMAP || top == WB_TOP_HBRUSH || top == WB_TOP_HPEN {
+        return .Invalid
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let kind: win32_win32u_core.SpriteDcKind = if !value.is_empty() && !value[0u64].destroyed {
+                    if value[0u64].dcs.get_view(hdc) is .Some(dc) {
+                        if dc.info_dc {
+                            .Invalid
+                        } else if dc.display_source is .Some(src) {
+                            .DisplaySource(src)
+                        } else if dc.window != 0u64 {
+                            .DisplayWindow(dc.window)
+                        } else if dc.external_is_mem {
+                            .Memory
+                        } else {
+                            .DisplayPrimary
+                        }
+                    } else {
+                        .Invalid
+                    }
+                } else {
+                    .Invalid
+                }
+                tbl.release<Vec<win32_gdi32_a.Gdi32AState>>(SLOT_GDI32_A, move lease, move value)
+                kind
+            }
+            .Invalid | .Reentrant | .Contended => .Invalid
+        }
+    }
+}
+
+priv fn wb26_sprite_alloc_backing(byte_len: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if byte_len == 0u64 { return 0u64 }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_VM_ALLOC)
+    req.a1 = byte_len
+    req.a2 = 0x3000u64
+    req.a3 = 0x04u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { rep.r0 } else { 0u64 }
+}
+
+priv fn wb26_sprite_free_backing(bits_va: u64, _byte_len: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if bits_va == 0u64 { return }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_VM_FREE)
+    req.a0 = bits_va
+    req.a2 = 0x8000u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+}
+
+priv fn wb26_sprite_create_surface_dc(
+    width: u32,
+    height: u32,
+    stride: u32,
+    bits_va: u64,
+    byte_len: u64,
+) -> (u64, u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP)
+    req.subop = 10u64
+    req.a0 = width.to_u64()
+    req.a1 = height.to_u64()
+    req.a2 = stride.to_u64()
+    req.a3 = bits_va
+    req.a4 = byte_len
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        (rep.r0, rep.r1)
+    } else {
+        (0u64, 0u64)
+    }
+}
+
+priv fn wb26_win32u_core_try_sprite_export(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+    a: win32_win32u_core.Win64Args,
+) -> Option<UnlockedDispatchOutcome> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_win32u_core.Win32uCoreStateLease,
+} {
+    let id = win32_win32u_core.export_id_from_va(req.va)?
+    if id != 31u64 && id != 65u64 && id != 66u64 { return .None }
+    let .Some(st) = win32_win32u_core.Win32uCoreStateLease.take() else {
+        return .Some(.StateUnavailable)
+    }
+    let rax_opt = provide { WaveWin32uCoreHost(sh.share()) } {
+        win32_win32u_core.dispatch_by_id_with_host(mut st, id, a)
+    }
+    wb26_sync_sprite_counts(st)
+    let dead_hbms = win32_win32u_core.sprite_take_pending_delete_hbms(mut st)
+    win32_win32u_core.Win32uCoreStateLease.put(move st)
+    if !dead_hbms.is_empty() {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        for i in 0u64..dead_hbms.len() {
+            let _ = wb_call("gdi32.dll", "DeleteObject", [dead_hbms[i]])
+        }
+        win32_rt_base.tls_set_last_error(saved_le)
+    }
+    let rax = rax_opt ?? 0xC000_000Du64
+    .Some(.Replied(port_wave_abi.WaveCallReply.continue_rax(rax)))
+}
+
+priv fn wb26_sprite_compose_guest(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    dib_va: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if dib_va == 0u64 || w == 0u32 || h == 0u32 || !wb26_sprite_has_active() { return }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    if wb_dwm_enabled() != .Some(true) { return }
+    let _ = sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    let _ = win32_win32u_core.sprite_compose_desktop_guest_va(value[0u64], x, y, w, h, dib_va)
+                }
+                tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
+}
+
+priv fn wb26_sprite_compose_slice(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    mut buf: [u8],
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if w == 0u32 || h == 0u32 || !wb26_sprite_has_active() { return }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    if wb_dwm_enabled() != .Some(true) { return }
+    let _ = sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                if !value.is_empty() {
+                    let _ = win32_win32u_core.sprite_compose_desktop_bgra(value[0u64], x, y, w, h, mut buf)
+                }
+                tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+            }
+            .Invalid | .Reentrant | .Contended => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

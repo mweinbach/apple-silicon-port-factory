@@ -45,8 +45,11 @@ pub const DISPATCH_END: u64 = DISPATCH_BASE + (EXPORT_COUNT * DISPATCH_STRIDE)
 /// - slot `4`: `console_caret_for_gui_thread(no_active_fg, out_28b_va) -> 0/1`
 /// - slot `5`: `console_window_owner(hwnd, out_8b_va) -> 0/1`
 /// - slot `6`: `on_message_pump_entered() -> 1`
+/// - slot `7`: `sprite_owns_bitmap(hbm) -> 0/1`
+/// - slot `8`: `sprite_on_dc_deleted(hdc, hbm_hint) -> removed_hbm_or_0`
+/// - slot `9`: `sprite_compose_desktop_bgra(pack_i32(x, y), pack_u32(w, h), dib_va) -> 0/1`
 pub const INTERNAL_W25_BASE: u64 = DISPATCH_BASE + 0x0002_0000u64
-pub const INTERNAL_W25_COUNT: u64 = 7u64
+pub const INTERNAL_W25_COUNT: u64 = 10u64
 /// Reserved 16 MiB band size.
 pub const BAND_SIZE: u64 = 0x0100_0000u64
 /// Exclusive upper bound of the 16 MiB band.
@@ -469,6 +472,16 @@ pub enum ExtDll {
     Kernel32
 }
 
+/// Live DC classification for `sprite410` (`NtGdiDd*FullscreenSprite`).
+@derive(Copy, Eq, Show)
+pub enum SpriteDcKind {
+    Invalid
+    DisplaySource(u32)
+    DisplayPrimary
+    DisplayWindow(u64)
+    Memory
+}
+
 // ---------------------------------------------------------------------------
 // Internal per-module state records stored inside `Win32uCoreState`
 // ---------------------------------------------------------------------------
@@ -626,6 +639,37 @@ priv struct SwapChainObj {
     global_metadata: Vec<u8>
 }
 
+@derive(Copy, Default, Eq, Show)
+priv struct SpriteBacking {
+    refs: u32 = 0u32
+    bits_va: u64 = 0u64
+    byte_len: u64 = 0u64
+}
+
+@derive(Copy, Default, Eq, Show)
+priv struct SpriteBitmap {
+    hdc: u64 = 0u64
+    backing_id: u64 = 0u64
+}
+
+priv struct FullscreenSprite {
+    rect: Rect
+    width: u64
+    height: u64
+    stride: u64
+    byte_len: u64
+    key_b: u8
+    key_g: u8
+    key_r: u8
+    backing_id: u64
+    hdc: u64
+    hbm: u64
+    visible: bool
+    order: u64
+    has_published: bool
+    published: Vec<u8>
+}
+
 /// Owned, instance-scoped runtime state for `win32_win32u_core` (zero new TLS
 /// or process-global slots). All state is cleared by the idempotent `.destroy()`.
 pub struct Win32uCoreState {
@@ -671,6 +715,15 @@ pub struct Win32uCoreState {
     // `kmtswap.rs` process-local WDDM swapchain objects (dense u64 IDs, top byte 0x00)
     priv swap_next_id: u64
     priv swapchains: Map<u64, SwapChainObj>
+    // `sprite410.rs` DirectDraw fullscreen sprite table (opaque handles, top byte 0x00)
+    priv sprite_next_handle: u64
+    priv sprite_next_backing_id: u64
+    priv sprite_next_order: u64
+    priv sprite_pixel_bytes: u64
+    priv sprite_entries: Map<u64, FullscreenSprite>
+    priv sprite_bitmaps: Map<u64, SpriteBitmap>
+    priv sprite_backings: Map<u64, SpriteBacking>
+    priv sprite_pending_delete_hbms: Vec<u64>
 }
 
 priv fn new_edgy_data() -> EdgyData {
@@ -740,6 +793,14 @@ pub fn Win32uCoreState.with_dispatch(base: u64, stride: u64) -> Win32uCoreState 
         hybrid_slot_2: 0u32
         swap_next_id: 1u64
         swapchains: Map.new()
+        sprite_next_handle: 1u64
+        sprite_next_backing_id: 1u64
+        sprite_next_order: 0u64
+        sprite_pixel_bytes: 0u64
+        sprite_entries: Map.new()
+        sprite_bitmaps: Map.new()
+        sprite_backings: Map.new()
+        sprite_pending_delete_hbms: []
     }
 }
 
@@ -785,4 +846,12 @@ pub fn Win32uCoreState.destroy(mut state: Win32uCoreState) needs { port_guest_me
     state.hybrid_slot_2 = 0u32
     state.swap_next_id = 1u64
     state.swapchains = Map.new()
+    state.sprite_next_handle = 1u64
+    state.sprite_next_backing_id = 1u64
+    state.sprite_next_order = 0u64
+    state.sprite_pixel_bytes = 0u64
+    state.sprite_entries = Map.new()
+    state.sprite_bitmaps = Map.new()
+    state.sprite_backings = Map.new()
+    state.sprite_pending_delete_hbms = []
 }
