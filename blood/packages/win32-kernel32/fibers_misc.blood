@@ -1142,6 +1142,17 @@ pub fn set_file_time_full(
             }
             .None => .None
         }
+        let prev_ctime_ft: u64 = if ct.is_none() && mt.is_some() {
+            match (try std.sys.Fs.stat(host_path)) {
+                .Ok(st) => {
+                    let ts = if st.changed.ns != 0 { st.changed } else { st.modified }
+                    win32_ntdll.timestamp_to_filetime(ts)
+                }
+                .Err(_) => 0u64
+            }
+        } else {
+            0u64
+        }
         let st_res: Result<(), std.sys.IoError> = match (a_ts, m_ts) {
             (.Some(av), .Some(mv)) => try std.sys.Fs.set_times(host_path, .At { value: av }, .At { value: mv })
             (.Some(av), .None) => try std.sys.Fs.set_times(host_path, .At { value: av }, .Omit)
@@ -1154,6 +1165,11 @@ pub fn set_file_time_full(
         }
         if ct.is_some() || at.is_some() {
             nt.set_file_time_override(host_path, ct.is_some(), ct ?? 0u64, at.is_some(), at ?? 0u64)
+        }
+        if ct.is_none() && prev_ctime_ft != 0u64 {
+            if mt is .Some(m_ft) {
+                nt.lower_birth_on_mtime(host_path, m_ft, prev_ctime_ft)
+            }
         }
     }
     1

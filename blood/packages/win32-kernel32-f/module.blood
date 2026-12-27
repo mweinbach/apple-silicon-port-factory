@@ -121,10 +121,18 @@ pub fn set_dll_directory_a(mut state: Kernel32FState, p: u64) -> i32 needs { por
 }
 
 pub fn get_dll_directory_w(state: Kernel32FState, cap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
+    if Kernel32FHost.loader_dll_directory() is .Some(s) {
+        let units = if s.is_empty() { Vec.new() } else { win32_rt_base.utf8_to_utf16_units(s) }
+        return buf_write_directory(units.view_of(), out_va, true, cap)
+    }
     buf_write_directory(state.legacy_dll_text.view_of(), out_va, true, cap)
 }
 
 pub fn get_dll_directory_a(state: Kernel32FState, cap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
+    if Kernel32FHost.loader_dll_directory() is .Some(s) {
+        let units = if s.is_empty() { Vec.new() } else { win32_rt_base.utf8_to_utf16_units(s) }
+        return buf_write_directory(units.view_of(), out_va, false, cap)
+    }
     buf_write_directory(state.legacy_dll_text.view_of(), out_va, false, cap)
 }
 
@@ -192,6 +200,22 @@ pub fn remove_dll_directory(
     } else {
         fail_bool(ERROR_INVALID_PARAMETER)
     }
+}
+
+/// Snapshot of `SetDefaultDllDirectories` mask for cross-shard `LdrGetDllPath` sync.
+pub fn default_dll_directories_mask(state: Kernel32FState) -> Option<u32> {
+    state.default_dll_dirs_mask
+}
+
+/// Snapshot of `AddDllDirectory` paths in insertion order for cross-shard `LdrGetDllPath` sync.
+pub fn added_dll_directory_paths(state: Kernel32FState) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(state.added_dll_dirs.len())
+    for i in 0u64..state.added_dll_dirs.len() {
+        if state.added_dll_dirs.get_view(i) is .Some(item) {
+            out.push(item.path.clone())
+        }
+    }
+    move out
 }
 
 pub fn load_packaged_library(

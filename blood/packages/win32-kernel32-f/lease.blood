@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/module/{mod,resources}.rs.
+// ABI from Wine 12.0-rc2 dlls/kernelbase/loader.c and dlls/kernel32/resource.c;
+// Copyright the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+/// `win32_kernel32_f` (slot `0x25`), releasing `Kernel32FState` across
+/// `EnumResource{Types,Names,Languages}{,Ex}{A,W}` guest callbacks,
+/// `GetDllDirectory{A,W}` / `SetDllDirectory{A,W}`, and stateless MUI queries
+/// (`GetFileMUIInfo` / `GetFileMUIPath`).
+namespace win32_kernel32_f
+
+/// Ownership-transfer lease over `Kernel32FState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_kernel32_f` contract).
+pub service Kernel32FStateLease {
+    fn take() -> Option<Kernel32FState>
+    fn put(move st: Kernel32FState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum Kernel32FUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn get_dll_directory_unlocked(
+    cap: u32,
+    out_va: u64,
+    wide: bool,
+) -> Kernel32FUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo, Kernel32FStateLease } {
+    if Kernel32FHost.loader_dll_directory() is .Some(s) {
+        let units = if s.is_empty() { Vec.new() } else { win32_rt_base.utf8_to_utf16_units(s) }
+        return .Handled(buf_write_directory(units.view_of(), out_va, wide, cap).to_u64())
+    }
+    let .Some(st) = Kernel32FStateLease.take() else { return .StateUnavailable }
+    let units = st.legacy_dll_text.clone()
+    Kernel32FStateLease.put(move st)
+    .Handled(buf_write_directory(units.view_of(), out_va, wide, cap).to_u64())
+}
+
+priv fn set_dll_directory_unlocked(
+    addr: u64,
+    wide: bool,
+) -> Kernel32FUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo, Kernel32FStateLease } {
+    let .Some(st) = Kernel32FStateLease.take() else { return .StateUnavailable }
+    let ok = if wide { set_dll_directory_w(mut st, addr) } else { set_dll_directory_a(mut st, addr) }
+    Kernel32FStateLease.put(move st)
+    .Handled(bool_to_rax(ok))
+}
+
+priv fn enum_resources_unlocked(
+    module_in: u64,
+    level: u32,
+    ty_va: u64,
+    name_va: u64,
+    wide: bool,
+    callback: u64,
+    param: u64,
+    flags: u32,
+) -> Kernel32FUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo, Kernel32FStateLease } {
+    if flags != 0u32 && (flags & RESOURCE_ENUM_LN) == 0u32 {
+        return .Handled(bool_to_rax(WIN32_FALSE))
+    }
+    if callback == 0u64 {
+        return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+    }
+    let module: u64 = if module_in == 0u64 {
+        Kernel32FHost.loader_main_module() ?? 0u64
+    } else {
+        module_in
+    }
+    let entries = match enum_resources_collect(module, level, ty_va, name_va, wide) {
+        .Ok(e) => move e
+        .Err(e) => return .Handled(bool_to_rax(fail_bool(e)))
+    }
+    let result = WIN32_FALSE
+    for it in entries {
+        if !Kernel32FHost.is_valid_callback(callback) {
+            return .Handled(bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)))
+        }
+        let scratch: u64 = 0u64
+        let item_arg: u64 = if !it.is_text {
+            it.id.to_u64()
+        } else {
+            let raw = if wide {
+                let r = encode_u16_units_le(it.text.view_of())
+                push_u16_le(mut r, 0u16)
+                move r
+            } else {
+                let s = decode_utf16_units_lossy(it.text.view_of())
+                let r = clone_bytes(std.bytes.of_str(s).view_of())
+                r.push(0u8)
+                move r
+            }
+            let .Some(st) = Kernel32FStateLease.take() else { return .StateUnavailable }
+            let ptr = alloc_scratch_bytes(mut st, raw.view_of())
+            Kernel32FStateLease.put(move st)
+            if ptr == 0u64 { return .Handled(bool_to_rax(fail_bool(ERROR_NOT_ENOUGH_MEMORY))) }
+            scratch = ptr
+            ptr
+        }
+        let call_res = if level == 0u32 {
+            try Kernel32FHost.call_guest5(callback, module, item_arg, param, 0u64, 0u64)
+        } else if level == 1u32 {
+            try Kernel32FHost.call_guest5(callback, module, ty_va, item_arg, param, 0u64)
+        } else {
+            try Kernel32FHost.call_guest5(callback, module, ty_va, name_va, item_arg, param)
+        }
+        if scratch != 0u64 {
+            if Kernel32FStateLease.take() is .Some(st2) {
+                free_scratch(mut st2, scratch)
+                Kernel32FStateLease.put(move st2)
+            }
+        }
+        match call_res {
+            .Err(e) => return .Handled(bool_to_rax(fail_bool(e.code)))
+            .Ok(rc) => {
+                result = low_i32(rc)
+                if result == WIN32_FALSE { break }
+            }
+        }
+    }
+    .Handled(bool_to_rax(result))
+}
+
+/// Dispatch unlocked `win32_kernel32_f` exports without holding `Kernel32FState`
+/// across host queries or guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Kernel32FUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Kernel32FHost,
+    win32_rt_base.GuestIo,
+    Kernel32FStateLease,
+} {
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+        return .Fallback
+    }
+    match id {
+        30u64 => enum_resources_unlocked(a.rcx, 2u32, a.rdx, a.r8, false, a.r9, a.arg(4u64), 0u32)
+        31u64 => enum_resources_unlocked(a.rcx, 2u32, a.rdx, a.r8, false, a.r9, a.arg(4u64), low_u32(a.arg(5u64)))
+        32u64 => enum_resources_unlocked(a.rcx, 2u32, a.rdx, a.r8, true, a.r9, a.arg(4u64), low_u32(a.arg(5u64)))
+        33u64 => enum_resources_unlocked(a.rcx, 2u32, a.rdx, a.r8, true, a.r9, a.arg(4u64), 0u32)
+        34u64 => enum_resources_unlocked(a.rcx, 1u32, a.rdx, 0u64, false, a.r8, a.r9, 0u32)
+        35u64 => enum_resources_unlocked(a.rcx, 1u32, a.rdx, 0u64, false, a.r8, a.r9, low_u32(a.arg(4u64)))
+        36u64 => enum_resources_unlocked(a.rcx, 1u32, a.rdx, 0u64, true, a.r8, a.r9, low_u32(a.arg(4u64)))
+        37u64 => enum_resources_unlocked(a.rcx, 1u32, a.rdx, 0u64, true, a.r8, a.r9, 0u32)
+        38u64 => enum_resources_unlocked(a.rcx, 0u32, 0u64, 0u64, false, a.rdx, a.r8, 0u32)
+        39u64 => enum_resources_unlocked(a.rcx, 0u32, 0u64, 0u64, false, a.rdx, a.r8, low_u32(a.r9))
+        40u64 => enum_resources_unlocked(a.rcx, 0u32, 0u64, 0u64, true, a.rdx, a.r8, low_u32(a.r9))
+        41u64 => enum_resources_unlocked(a.rcx, 0u32, 0u64, 0u64, true, a.rdx, a.r8, 0u32)
+        65u64 => get_dll_directory_unlocked(low_u32(a.rcx), a.rdx, false)
+        66u64 => get_dll_directory_unlocked(low_u32(a.rcx), a.rdx, true)
+        67u64 => .Handled(bool_to_rax(get_file_mui_info(low_u32(a.rcx), a.rdx, a.r8, a.r9)))
+        68u64 => .Handled(bool_to_rax(get_file_mui_path(low_u32(a.rcx), a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64))))
+        151u64 => set_dll_directory_unlocked(a.rcx, false)
+        152u64 => set_dll_directory_unlocked(a.rcx, true)
+        _ => .Fallback
+    }
+}

@@ -2147,6 +2147,10 @@ priv fn win_path_to_nt_path(full_path: str, fallback_name: str) -> str {
             let rest: view str = p[2u64..p.len()]
             return "\\Device\\HarddiskVolume1$rest"
         }
+        if drive == 'Z' || drive == 'z' {
+            let rest: view str = p[2u64..p.len()]
+            return "\\Device\\HarddiskVolume2$rest"
+        }
         return "\\??\\$p"
     }
     "\\Device\\HarddiskVolume1\\$p"
@@ -4130,6 +4134,8 @@ priv fn is_pe32plus_file(host_path: str) -> Result<(), u32> needs { std.sys.Fs }
 priv fn build_spawn_vfs(ctx: ChildSpawnContext) -> Option<(win32_rt_base.Vfs, Vec<str>)> needs { std.sys.Fs } {
     let vcfg = win32_rt_base.VfsConfig.new(ctx.drive_c, ctx.win_dir, .Some(ctx.game_dir.clone()))
     let .Ok(vfs) = try win32_rt_base.Vfs.new(move vcfg) else { return .None }
+    // Default Wine `Z:\ -> /` mount (overridden if `ctx.mounts` specifies `Z:`).
+    let _ = (try vfs.add_mount("Z:\\", "/")).is_ok()
     for m in ctx.mounts {
         let _ = (try vfs.add_mount(m.0, m.1)).is_ok()
     }
@@ -6849,6 +6855,11 @@ priv fn dispatch_ntdll_call(
         let closed = t4_ktm_close(args.arg(0u64))
         return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
     }
+    if id == win32_ntdll.EXP_NT_CLOSE {
+        if w25_try_close_power_handle(args.arg(0u64)) is .Some(closed) {
+            return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+        }
+    }
     if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && w25_is_passive_handle(args.arg(1u64)) {
         let inh = (args.u32(5u64) & 2u32) != 0u32
         let st = w25_passive_duplicate(h, args.arg(1u64), args.u32(4u64), inh, args.u32(6u64), args.arg(3u64))
@@ -8179,6 +8190,12 @@ priv fn dispatch_kernel32_call_body(
         let closed = t4_ktm_close(args.arg(0u64))
         if !closed { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE) }
         return .Continue { rax: if closed { 1u64 } else { 0u64 } }
+    }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE {
+        if w25_try_close_power_handle(args.arg(0u64)) is .Some(closed) {
+            if !closed { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE) }
+            return .Continue { rax: if closed { 1u64 } else { 0u64 } }
+        }
     }
     if id == win32_kernel32.EXP_CLOSE_HANDLE && w25_is_debug_obj_handle(args.arg(0u64)) {
         let closed = w25_ntdll_core_close_debug(args.arg(0u64))
@@ -10020,8 +10037,13 @@ priv fn dispatch_uga_call(
         return .Continue { rax: uga_w25_def_wndproc(h, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9, false) }
     }
     if id == win32_user_gdi_advapi.EXPORT_CALL_WINDOW_PROC_W {
-        let a4 = make_uga_args(rcx, rdx, r8, r9, rsp).arg_u64(4)
-        return .Continue { rax: if rcx != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(rcx, rdx, win32_user_gdi_advapi.low_u32(r8), r9, a4) } else { 0u64 } }
+        let a = make_uga_args(rcx, rdx, r8, r9, rsp)
+        if rcx >= W25B_PROC_ALIAS_FIRST && rcx <= W25B_PROC_ALIAS_LAST {
+            if w25b_pre_dispatch(h, id, rcx, rdx, r8, r9, a) is .Some(rv) {
+                return .Continue { rax: rv }
+            }
+        }
+        return .Continue { rax: if rcx != 0u64 { win32_user_gdi_advapi.GuestWndProc.call(rcx, rdx, win32_user_gdi_advapi.low_u32(r8), r9, a.arg_u64(4)) } else { 0u64 } }
     }
     if (id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_A || id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_W)
         && runner_try_xthread_send_message(h, rcx, win32_user_gdi_advapi.low_u32(rdx), r8, r9, id == win32_user_gdi_advapi.EXPORT_SEND_MESSAGE_W) is .Some(rv)
@@ -10045,12 +10067,24 @@ priv fn dispatch_uga_call(
         return dispatch_enum_display_monitors(h, rcx, rdx, r8, r9)
     }
     if id == win32_user_gdi_advapi.EXPORT_MESSAGE_BOX_W {
+        let style = r9 & 0xFFFF_FFFFu64
+        if (style & 0x4000u64) != 0u64 || w25b_has_any_modal_hook() {
+            if w25b_pre_dispatch(h, id, rcx, rdx, r8, r9, make_uga_args(rcx, rdx, r8, r9, rsp)) is .Some(rv) {
+                return .Continue { rax: rv }
+            }
+        }
         let text = if rdx != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(rdx, 512u64)).ok() ?? "" } else { "" }
         let cap = if r8 != 0u64 { (try win32_rt_base.read_wstr_u16_lossy(r8, 128u64)).ok() ?? "" } else { "" }
         emit_stderr_line("[MessageBoxW] $cap: $text")
         return .Continue { rax: 1u64 }
     }
     if id == win32_user_gdi_advapi.EXPORT_MESSAGE_BOX_A {
+        let style = r9 & 0xFFFF_FFFFu64
+        if (style & 0x4000u64) != 0u64 || w25b_has_any_modal_hook() {
+            if w25b_pre_dispatch(h, id, rcx, rdx, r8, r9, make_uga_args(rcx, rdx, r8, r9, rsp)) is .Some(rv) {
+                return .Continue { rax: rv }
+            }
+        }
         let text = if rdx != 0u64 { (try win32_rt_base.read_cstr_u8_lossy(rdx, 512u64)).ok() ?? "" } else { "" }
         let cap = if r8 != 0u64 { (try win32_rt_base.read_cstr_u8_lossy(r8, 128u64)).ok() ?? "" } else { "" }
         emit_stderr_line("[MessageBoxA] $cap: $text")
@@ -10064,44 +10098,114 @@ priv fn dispatch_uga_call(
         let timeout = (r8 & 0xFFFF_FFFFu64).to_u32()
         let wake_mask = (r9 & 0xFFFF_FFFFu64).to_u32()
         let flags = ((make_uga_args(rcx, rdx, r8, r9, rsp).arg_u32(4)) & 0xFFFFFFFFu32)
-        if count > 63u32 || (count > 0u32 && rdx == 0u64) || (flags & ~0x7u32) != 0u32 {
+        if count > 63u32 || (count > 0u32 && rdx == 0u64) || (flags & ~0xFu32) != 0u32 {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_PARAMETER)
             return .Continue { rax: 0xFFFF_FFFFu64 }
         }
         let eff_mask = wake_mask & 0x1CFFu32
         let wait_all = if (flags & 1u32) != 0u32 { 1u32 } else { 0u32 }
         let alertable = if (flags & 2u32) != 0u32 { 1u32 } else { 0u32 }
+        let mwmo_attach = (flags & 8u32) != 0u32
+        let tid = win32_user_gdi_advapi.current_tid()
+        if mwmo_attach {
+            let _ = com_shared_set(W25_SHK_THREAD_WAIT_ATTACH, tid, 1u64, 0u64)
+        }
+        defer {
+            if mwmo_attach {
+                com_shared_remove(W25_SHK_THREAD_WAIT_ATTACH, tid)
+            }
+        }
+        let watch_attach = wait_all == 0u32 && (
+            mwmo_attach || (w25_shared_get(W25_SHK_THREAD_WAIT_ATTACH, tid) is .Some((v, _)) && v != 0u64)
+        )
+        let has_dl = timeout != 0xFFFF_FFFFu32
+        let start_ns = if watch_attach && has_dl && timeout > 0u32 { std.sys.Clock.now() } else { 0u64 }
+        let dl_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout.to_u64(), 1_000_000u64))
         if count == 0u32 {
-            let tid = win32_user_gdi_advapi.current_tid()
             if uga_w25_msg_wait_ready(h, tid, eff_mask, 0u32, wait_all) {
                 return .Continue { rax: 0u64 }
             }
-            return match sleep_unlocked(h, if timeout > 10u32 { 10u32 } else { timeout }, alertable) {
+            if !watch_attach {
+                return match sleep_unlocked(h, if timeout > 10u32 { 10u32 } else { timeout }, alertable) {
+                    .Done(rc) => {
+                        if rc == win32_kernel32.WAIT_IO_COMPLETION {
+                            let _ = deliver_pending_apcs(h)
+                            .Continue { rax: rc.to_u64() }
+                        } else {
+                            let ready = uga_w25_msg_wait_ready(h, tid, eff_mask, 0u32, wait_all)
+                            .Continue { rax: if ready { 0u64 } else { 258u64 } }
+                        }
+                    }
+                    .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
+                    .Exiting => .Stop(.ThreadExit { code: 0u32 })
+                }
+            }
+            loop {
+                if uga_w25_msg_wait_ready(h, tid, eff_mask, 0u32, wait_all) {
+                    return .Continue { rax: 0u64 }
+                }
+                if timeout == 0u32 { return .Continue { rax: 258u64 } }
+                let slice: u32 = if has_dl {
+                    let now = std.sys.Clock.now()
+                    if now >= dl_ns { return .Continue { rax: 258u64 } }
+                    let rem = ((dl_ns - now) + 999_999u64) / 1_000_000u64
+                    if rem > 5u64 { 5u32 } else { rem.to_u32() }
+                } else { 5u32 }
+                match sleep_unlocked(h, slice, alertable) {
+                    .Done(rc) => {
+                        if rc == win32_kernel32.WAIT_IO_COMPLETION {
+                            let _ = deliver_pending_apcs(h)
+                            return .Continue { rax: rc.to_u64() }
+                        }
+                    }
+                    .Timeout => return .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
+                    .Exiting => return .Stop(.ThreadExit { code: 0u32 })
+                }
+            }
+        }
+        if wait_all == 0u32 && uga_w25_msg_wait_ready(h, tid, eff_mask, count, 0u32) {
+            return .Continue { rax: count.to_u64() }
+        }
+        if !watch_attach {
+            return match wait_multiple_unlocked(h, count, rdx, wait_all, timeout, alertable) {
                 .Done(rc) => {
                     if rc == win32_kernel32.WAIT_IO_COMPLETION {
                         let _ = deliver_pending_apcs(h)
-                        .Continue { rax: rc.to_u64() }
-                    } else {
-                        let ready = uga_w25_msg_wait_ready(h, tid, eff_mask, 0u32, wait_all)
-                        .Continue { rax: if ready { 0u64 } else { 258u64 } }
                     }
+                    .Continue { rax: rc.to_u64() }
                 }
                 .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
                 .Exiting => .Stop(.ThreadExit { code: 0u32 })
             }
         }
-        if wait_all == 0u32 && eff_mask != 0u32 && uga_w25_msg_wait_ready(h, win32_user_gdi_advapi.current_tid(), eff_mask, count, 0u32) {
-            return .Continue { rax: count.to_u64() }
-        }
-        return match wait_multiple_unlocked(h, count, rdx, wait_all, timeout, alertable) {
-            .Done(rc) => {
-                if rc == win32_kernel32.WAIT_IO_COMPLETION {
-                    let _ = deliver_pending_apcs(h)
-                }
-                .Continue { rax: rc.to_u64() }
+        loop {
+            if uga_w25_msg_wait_ready(h, tid, eff_mask, count, 0u32) {
+                return .Continue { rax: count.to_u64() }
             }
-            .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
-            .Exiting => .Stop(.ThreadExit { code: 0u32 })
+            let slice: u32 = if timeout == 0u32 {
+                0u32
+            } else if has_dl {
+                let now = std.sys.Clock.now()
+                if now >= dl_ns { return .Continue { rax: 258u64 } }
+                let rem = ((dl_ns - now) + 999_999u64) / 1_000_000u64
+                if rem > 5u64 { 5u32 } else { rem.to_u32() }
+            } else { 5u32 }
+            match wait_multiple_unlocked(h, count, rdx, wait_all, slice, alertable) {
+                .Done(rc) => {
+                    if rc != 258u32 {
+                        if rc == win32_kernel32.WAIT_IO_COMPLETION {
+                            let _ = deliver_pending_apcs(h)
+                        }
+                        return .Continue { rax: rc.to_u64() }
+                    }
+                    if timeout == 0u32 {
+                        let ready = uga_w25_msg_wait_ready(h, tid, eff_mask, count, 0u32)
+                        return .Continue { rax: if ready { count.to_u64() } else { 258u64 } }
+                    }
+                }
+                .Timeout => return .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in MsgWaitForMultipleObjectsEx" })
+                .Exiting => return .Stop(.ThreadExit { code: 0u32 })
+            }
         }
     }
     if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 158u32 {
@@ -15260,6 +15364,9 @@ priv fn run_config_inner(
             return RunOutput.with_code(EXIT_ERROR, "ntdll init error")
         }
     }
+    // Default Wine `Z:\ -> /` mount (matching `crates/win32-rt/src/path.rs:264`;
+    // overridden if `win_dir`, `PORT_MOUNTS`, or `--mount` explicitly sets `Z:`).
+    let _ = (try nt_state.vfs.add_mount("Z:\\", "/")).is_ok()
     // Mount `win_dir` to `game_dir`, optional PSPC SDK, and apply `PORT_MOUNTS` + `--mount`.
     let _ = (try nt_state.vfs.add_mount(win_dir, game_dir)).is_ok()
     if pspc_plan is .Some(pp) {

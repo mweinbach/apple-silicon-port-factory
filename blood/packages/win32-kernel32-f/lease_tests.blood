@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/module/{mod,resources}.rs
+// (Wine 12.0-rc2 dlls/kernelbase/loader.c; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `Kernel32FStateLease` and `try_dispatch_unlocked`.
+namespace win32_kernel32_f
+
+priv fn drop_k32f_lease_box(move m: std.sync.Shared<std.sync.Mutex<Option<Kernel32FState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer TestK32fLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<Kernel32FState>>>,
+): Kernel32FStateLease {
+    defer drop_k32f_lease_box(move slot)
+    fn take() -> Option<Kernel32FState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: Kernel32FState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+test "kernel32_f_lease_dispatch_fallback_busy_and_dll_dir" {
+    provide { port_guest_mem.GuestMemSys, Kernel32FHost.Unavailable, win32_rt_base.GuestIo.Direct } {
+        let st = Kernel32FState.new()
+        let box = std.sync.Shared.new_mutex(Option<Kernel32FState>.Some(move st))
+        let get_dir_w = DISPATCH_BASE + 66u64 * DISPATCH_STRIDE
+        let set_dir_w = DISPATCH_BASE + 152u64 * DISPATCH_STRIDE
+        let enum_types = DISPATCH_BASE + 41u64 * DISPATCH_STRIDE
+        let other_va = DISPATCH_BASE
+        let zero = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+        provide { TestK32fLease(box.share()) } {
+            assert try_dispatch_unlocked(other_va, zero) is .Fallback
+            let .Some(held) = Kernel32FStateLease.take() else { assert false; return }
+            assert try_dispatch_unlocked(get_dir_w, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(set_dir_w, zero) is .StateUnavailable
+            assert try_dispatch_unlocked(enum_types, zero) == .Handled(0u64)
+            Kernel32FStateLease.put(move held)
+            assert try_dispatch_unlocked(get_dir_w, zero) == .Handled(1u64)
+            assert try_dispatch_unlocked(set_dir_w, zero) == .Handled(1u64)
+        }
+        let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
+        drop_k32f_lease_box(move box)
+        if rem is .Some(s) { s.destroy() } else { assert false }
+    }
+}

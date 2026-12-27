@@ -31,6 +31,7 @@ priv const WD_W25_KIND_FR_OWNED: u64 = 0x2512_000Au64
 priv const WD_W25_KIND_IMALLOC: u64 = 0x2512_0010u64
 
 priv const WD_W25_SLOT_SETUP_CORE: u64 = 0x0Fu64
+priv const WD_W25_VA_K32D_RECOVER_APP: u64 = 0xFFFF_4000_2303_0020u64
 priv const WD_W25_DEFAULT_CLK_TCK_HZ: i64 = 100i64
 
 // ---------------------------------------------------------------------------
@@ -63,31 +64,15 @@ priv fn wd_w25_has_modal_driver() -> bool needs {
 }
 
 priv fn wd_w25_recover_submitted_app(
-    _has_exception: bool,
-    _exception_code: u32,
+    has_exception: bool,
+    exception_code: u32,
 ) needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     if !wd_w25_can_invoke_guest() { return }
-    let .Some((va, kind)) = wb_resolve_export("kernel32.dll", "GetApplicationRecoveryCallback") else {
-        return
-    }
-    if kind != 1u64 || wb_is_self_slot(va, WD_SLOT_HEX_WMI_1) { return }
-    let .Some(sc) = wb_scratch_alloc(32u64) else { return }
-    defer wb_scratch_free(sc)
-    port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 8u64, 0u64)
-    let qa: [u64; 5] = [WB_INVALID_HANDLE, sc.0, sc.0 + 8u64, sc.0 + 16u64, sc.0 + 20u64]
-    let (rc, rep) = wd_peer_call_rep(WD_SLOT_HEX_WMI_1, "kernel32.dll", "GetApplicationRecoveryCallback", qa, true)
-    if rc != port_wave_abi.WAVE_HOST_OK || wb_lo32(rep.r0) != 0u32 { return }
-    let cb = port_guest_mem.GuestMemSys.rd_u64(sc.0)
-    let param = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
-    let (cb_ok, cb_valid) = wb_is_valid_callback(cb)
-    if cb != 0u64 && cb_ok && cb_valid {
-        let ca: [u64; 1] = [param]
-        let _ = wb_call_guest(cb, ca)
-    }
+    let ra: [u64; 2] = [if has_exception { 1u64 } else { 0u64 }, exception_code.to_u64()]
+    let _ = wb_dispatch_va(WD_W25_VA_K32D_RECOVER_APP, ra, 0u32, 0u64, 0u64, 0u64, 0u64, true)
 }
 
 priv fn wd_w25_on_map_view(base: u64, len: u64, writable: bool) needs {

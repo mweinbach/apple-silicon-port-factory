@@ -17,11 +17,14 @@ priv const WB_W25_SHK_TP_IOCP: u64 = 0x2501_0002u64
 priv const WB_W25_SHK_SYS_EXEC_STATE: u64 = 0x2501_0022u64
 priv const WB_W25_SHK_WOW_FREE: u64 = 0x2501_0023u64
 priv const WB_W25_SHK_PAINT_SCRATCH: u64 = 0x2501_0025u64
+priv const WB_W25_SHK_LEGACY_DLL_DIR: u64 = 0x2501_0026u64
+priv const WB_W25_SHK_DLL_SEARCH_CFG: u64 = 0x2501_0027u64
 
 priv const WB_W25_ERR_IO_PENDING: u32 = 997u32
 priv const WB_W25_ST_PENDING: u64 = 0x0000_0103u64
 priv const WB_W25_ST_BUFFER_OVERFLOW: u64 = 0x8000_0005u64
 priv const WB_W25_FILE_WRITE_ATTRIBUTES: u32 = 0x100u32
+priv const WB_W25_DELETE_ACCESS: u32 = 0x0001_0000u32
 priv const WB_W25_FILE_TYPE_DISK: u32 = 1u32
 priv const WB_W25_FILE_TYPE_PIPE: u32 = 3u32
 priv const WB_W25_TOKEN_QUERY: u64 = 8u64
@@ -240,7 +243,8 @@ priv fn wb_w25_priv_move_file_identity(
     // creation time without touching `new_win`'s bytes; verify persistence
     // before deleting `old_win` (never silently delete when `SetFileTime` does
     // not update creation time).
-    let old_h = match wb_open_file_w(old_win, WB_GENERIC_READ, WB_FILE_SHARE_ALL, 0u64, 3u32, 0u32, 0u64) {
+    let old_access = if delete_on_success { WB_GENERIC_READ | WB_W25_DELETE_ACCESS } else { WB_GENERIC_READ }
+    let old_h = match wb_open_file_w(old_win, old_access, WB_FILE_SHARE_ALL, 0u64, 3u32, 0u32, 0u64) {
         .Ok((h, _)) => h
         .Err(code) => fail win32_kernel32_b.HostWin32Error { code }
     }
@@ -582,6 +586,25 @@ priv fn wb_w25_convert_aux_counter(
 } {
     let (rc, rep) = wb_w25_op(port_wave_abi.WAVE_OP_CLOCK_QPC_QPF, 1u64, dir.to_u64(), from, to_va, err_va, 0u64)
     if rc == port_wave_abi.WAVE_HOST_OK { wb_i32_lo(rep.r0) } else { WB_STATUS_NOT_SUPPORTED }
+}
+
+priv fn wb_w25_mirror_dll_search_cfg(
+    st: win32_kernel32_f.Kernel32FState,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let packed: u64 = match win32_kernel32_f.default_dll_directories_mask(st) {
+        .Some(mask) => (1u64 << 32u32) | mask.to_u64()
+        .None => 0u64
+    }
+    let dirs = win32_kernel32_f.added_dll_directory_paths(st)
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..dirs.len() {
+        b.push_str(dirs[i])
+        b.push_byte(0u8)
+    }
+    let extra = std.bytes.Bytes.into_vec(move b)
+    let _ = wb_sh_set(WB_W25_SHK_DLL_SEARCH_CFG, 0u64, packed, dirs.len(), extra.view_of())
 }
 
 priv fn wb_w25_generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTableView> needs {

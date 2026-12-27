@@ -359,6 +359,50 @@ pub fn res_dir_find_first(
     .Ok((start, len))
 }
 
+priv fn enum_resources_collect(
+    module: u64,
+    level: u32,
+    ty_va: u64,
+    name_va: u64,
+    wide: bool,
+) -> Result<Vec<ResDirItem>, u32> needs { port_guest_mem.GuestMemSys, Kernel32FHost, win32_rt_base.GuestIo } {
+    let tree = match res_dir_open(module) {
+        .Ok(t) => t
+        .Err(e) => { return .Err(e) }
+    }
+    if level == 0u32 {
+        return res_dir_entries(tree, 0u64, false)
+    }
+    if level == 1u32 {
+        let tk = match parse_resource_key(ty_va, wide) {
+            .Ok(k) => move k
+            .Err(e) => { return .Err(e) }
+        }
+        let sub = match res_dir_descend(tree, 0u64, tk, ERROR_RESOURCE_TYPE_NOT_FOUND) {
+            .Ok(v) => v
+            .Err(e) => { return .Err(e) }
+        }
+        return res_dir_entries(tree, sub, false)
+    }
+    let tk = match parse_resource_key(ty_va, wide) {
+        .Ok(k) => move k
+        .Err(e) => { return .Err(e) }
+    }
+    let nk = match parse_resource_key(name_va, wide) {
+        .Ok(k) => move k
+        .Err(e) => { return .Err(e) }
+    }
+    let sub_t = match res_dir_descend(tree, 0u64, tk, ERROR_RESOURCE_TYPE_NOT_FOUND) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    let sub_n = match res_dir_descend(tree, sub_t, nk, ERROR_RESOURCE_NAME_NOT_FOUND) {
+        .Ok(v) => v
+        .Err(e) => { return .Err(e) }
+    }
+    res_dir_entries(tree, sub_n, true)
+}
+
 /// Resource enumeration level: `0` = Types, `1` = Names(`ty`), `2` = Languages(`ty`, `name`).
 pub fn enum_resources(
     mut state: Kernel32FState,
@@ -382,49 +426,9 @@ pub fn enum_resources(
     } else {
         module_in
     }
-    let tree = match res_dir_open(module) {
-        .Ok(t) => t
+    let entries = match enum_resources_collect(module, level, ty_va, name_va, wide) {
+        .Ok(e) => move e
         .Err(e) => { return fail_bool(e) }
-    }
-    let entries = if level == 0u32 {
-        match res_dir_entries(tree, 0u64, false) {
-            .Ok(e) => move e
-            .Err(e) => { return fail_bool(e) }
-        }
-    } else if level == 1u32 {
-        let tk = match parse_resource_key(ty_va, wide) {
-            .Ok(k) => move k
-            .Err(e) => { return fail_bool(e) }
-        }
-        let sub = match res_dir_descend(tree, 0u64, tk, ERROR_RESOURCE_TYPE_NOT_FOUND) {
-            .Ok(v) => v
-            .Err(e) => { return fail_bool(e) }
-        }
-        match res_dir_entries(tree, sub, false) {
-            .Ok(e) => move e
-            .Err(e) => { return fail_bool(e) }
-        }
-    } else {
-        let tk = match parse_resource_key(ty_va, wide) {
-            .Ok(k) => move k
-            .Err(e) => { return fail_bool(e) }
-        }
-        let nk = match parse_resource_key(name_va, wide) {
-            .Ok(k) => move k
-            .Err(e) => { return fail_bool(e) }
-        }
-        let sub_t = match res_dir_descend(tree, 0u64, tk, ERROR_RESOURCE_TYPE_NOT_FOUND) {
-            .Ok(v) => v
-            .Err(e) => { return fail_bool(e) }
-        }
-        let sub_n = match res_dir_descend(tree, sub_t, nk, ERROR_RESOURCE_NAME_NOT_FOUND) {
-            .Ok(v) => v
-            .Err(e) => { return fail_bool(e) }
-        }
-        match res_dir_entries(tree, sub_n, true) {
-            .Ok(e) => move e
-            .Err(e) => { return fail_bool(e) }
-        }
     }
 
     let result = WIN32_FALSE

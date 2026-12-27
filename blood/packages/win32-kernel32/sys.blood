@@ -325,6 +325,34 @@ pub fn get_current_processor_number() -> u32 {
     0
 }
 
+/// `GetCurrentProcessorNumber()` selecting a stable virtual processor in the
+/// current thread's allowed group-0 affinity mask (matching `kernel32::threads`).
+pub fn get_current_processor_number_for(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let process = active_proc_mask(clamped_ncpu(nt))
+    let allowed = current_thread_affinity_mask(state, nt) & process
+    if allowed == 0u64 { return 0u32 }
+    let count: u64 = 0u64
+    let tmp = allowed
+    while tmp != 0u64 {
+        tmp = tmp & (tmp - 1u64)
+        count += 1u64
+    }
+    let skip = (current_tid_u64() / 4u64) % count
+    let rem = allowed
+    for _ in 0u64..skip {
+        rem = rem & (rem - 1u64)
+    }
+    let bit: u32 = 0u32
+    while (rem & 1u64) == 0u64 {
+        rem = rem >> 1u32
+        bit += 1u32
+    }
+    bit
+}
+
 /// `GetCurrentProcessorNumberEx(ProcNumber)`.
 /// Writes a 4-byte `PROCESSOR_NUMBER { Group: 0, Number: 0, Reserved: 0 }`.
 pub fn get_current_processor_number_ex(
@@ -334,6 +362,50 @@ pub fn get_current_processor_number_ex(
     let _ = guest_write_u16(proc_number_va, 0u16)
     let _ = guest_write_u8(proc_number_va + 2, 0u8)
     let _ = guest_write_u8(proc_number_va + 3, 0u8)
+}
+
+/// `GetCurrentProcessorNumberEx(ProcNumber)` using the thread's affinity mask.
+pub fn get_current_processor_number_ex_for(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    proc_number_va: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    if proc_number_va == 0 { return }
+    let cpu = get_current_processor_number_for(state, nt)
+    let _ = guest_write_u16(proc_number_va, 0u16)
+    let _ = guest_write_u8(proc_number_va + 2, (cpu & 0xFFu32).to_u8())
+    let _ = guest_write_u8(proc_number_va + 3, 0u8)
+}
+
+/// Convert a Win32 drive path to its canonical NT device path (`PROCESS_NAME_NATIVE`),
+/// matching `crates/win32-rt/src/path.rs::win32_to_nt_device_path`.
+priv fn win_path_to_native_nt(raw: str) -> str {
+    let p = raw.trim()
+    if p.len() >= 2u64 && p.byte(1u64) == ':' {
+        let ch = p.byte(0u64)
+        let up = if ch >= 'a' && ch <= 'z' { ch - 32u8 } else { ch }
+        let vol: u32 = if up == 'C' {
+            1u32
+        } else if up == 'Z' {
+            2u32
+        } else if up >= 'A' && up <= 'Z' {
+            3u32 + (up - 'A').to_u32()
+        } else {
+            1u32
+        }
+        let rest: view str = p[2u64..p.len()]
+        if rest.is_empty() {
+            return "\\Device\\HarddiskVolume$vol"
+        }
+        if rest.byte(0u64) == '\\' {
+            return "\\Device\\HarddiskVolume$vol$rest"
+        }
+        return "\\Device\\HarddiskVolume$vol\\$rest"
+    }
+    if !p.is_empty() && p.byte(0u64) == '\\' {
+        return p.clone()
+    }
+    "\\Device\\HarddiskVolume1\\$p"
 }
 
 /// `GetSystemInfo(lpSystemInfo)`. Strictly unaligned-safe 48-byte Win64 `SYSTEM_INFO`.

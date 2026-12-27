@@ -93,8 +93,49 @@ priv fn enter_ums_scheduling_mode_unlocked(
     .Handled(i32_to_rax(win32_abi_core.TRUE))
 }
 
-/// Dispatch `EnterUmsSchedulingMode` without holding `Kernel32DState` across
-/// the guest `SchedulerProc` callback.
+priv fn recover_submitted_application_unlocked(
+    has_exception: bool,
+    exception_code: u32,
+) -> Kernel32DUnlockedResult needs { Kernel32DHost, Kernel32DStateLease } {
+    let tid = Kernel32DHost.current_tid()
+    let now = Kernel32DHost.monotonic_ns()
+    let .Some(st) = Kernel32DStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Kernel32DStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(reg) = st.recovery_reg else {
+        Kernel32DStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    if !valid_guest_callback(reg.callback) || st.recovery_active {
+        Kernel32DStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let deadline = checked_add64(now, reg.interval_ns) ?? std.u64.MAX
+    let exc: Option<u32> = if has_exception { .Some(exception_code) } else { .None }
+    st.recovery_active = true
+    st.recovery_progress.insert(tid, RecoveryProgress {
+        interval_ns: reg.interval_ns
+        deadline_ns: deadline
+        exception: exc
+        finished: false
+        result: false
+    })
+    Kernel32DStateLease.put(move st)
+    let _ = Kernel32DHost.call_guest3(reg.callback, reg.parameter, 0u64, 0u64)
+    let .Some(st2) = Kernel32DStateLease.take() else { return .StateUnavailable }
+    st2.recovery_active = false
+    let final_prog = st2.recovery_progress.remove(tid)
+    Kernel32DStateLease.put(move st2)
+    if final_prog is .Some(p) && p.finished && p.result {
+        return .Handled(1u64)
+    }
+    .Handled(0u64)
+}
+
+/// Dispatch `EnterUmsSchedulingMode` and internal `INTERNAL_RECOVER_APP_VA`
+/// without holding `Kernel32DState` across guest callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
@@ -103,6 +144,9 @@ pub fn try_dispatch_unlocked(
     Kernel32DHost,
     Kernel32DStateLease,
 } {
+    if va == INTERNAL_RECOVER_APP_VA {
+        return recover_submitted_application_unlocked(a.rcx != 0u64, (a.rdx & 0xFFFF_FFFFu64).to_u32())
+    }
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }

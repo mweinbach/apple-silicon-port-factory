@@ -388,10 +388,16 @@ priv layer WaveNtdllCoreHost(
                             0u32
                         }
                         let eff_hc = std.num.max(hc, std.num.max(tracked, 1u32))
-                        let eff_acc = if access != 0u32 && access != 0x001F_0003u32 { access } else { wh_u32(fl) }
+                        let eff_acc = if access != 0x001F_0003u32 { access & wh_u32(fl) } else { wh_u32(fl) }
+                        let obj_name: Option<str> = if wh_v2_sh_get_bytes(WH_WIN32U_SHK_NT_NAMED_REV, hk) is .Some(raw) && !raw.is_empty() {
+                            let nm = std.text.from_utf8_lossy(raw.view_of())
+                            if nm.starts_with("\\") { .Some(move nm) } else { .Some("\\BaseNamedObjects\\$nm") }
+                        } else {
+                            .None
+                        }
                         return .Some(win32_ntdll_core.ObjectQueryInfo {
                             type_name: "DxgkDisplayManagerObject"
-                            object_name: .None
+                            object_name: move obj_name
                             flags
                             granted_access: eff_acc
                             handle_count: eff_hc
@@ -1282,32 +1288,37 @@ priv layer WaveNtdllBHost(
         if first.is_empty() { [] } else { win32_rt_base.utf8_to_utf16_units(first) }
     }
     fn set_dll_directory_units(has_value: bool, units: [u16]) -> bool {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
         let s = if has_value { wh_u16_to_str_lossy(units) } else { "" }
         let raw = std.bytes.of_str(s)
         let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_DLL_DIR)
         req.subop = 2u64
         let rep = port_wave_abi.WaveHostRep.zero()
         let empty: [u8; 0] = []
-        port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK
+        let ok = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty) == port_wave_abi.WAVE_HOST_OK
+        if ok {
+            if has_value {
+                wh_v2_sh_set_bytes(WH_W25_SHK_LEGACY_DLL_DIR, 0u64, raw.view_of())
+            } else {
+                let _ = wh_call_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE, 0u64, 0u16, WH_W25_SHK_LEGACY_DLL_DIR, 0u64, 0u64, 0u64)
+            }
+        }
+        ok
     }
-    fn add_dll_directory(path_w: [u16]) -> Result<u64, u32> {
-        let s = wh_u16_to_str_lossy(path_w)
-        if s.is_empty() { return .Err(WH_ERR_INVALID_PARAMETER) }
-        let raw = std.bytes.of_str(s)
-        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_LOADER_DLL_DIR)
-        req.subop = 1u64
-        let rep = port_wave_abi.WaveHostRep.zero()
-        let empty: [u8; 0] = []
-        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
-        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Ok(rep.r0) } else { .Err(WH_ERR_INVALID_PARAMETER) }
-    }
+    fn add_dll_directory(path_w: [u16]) -> Result<u64, u32> { wh_v2_add_dll_directory(path_w) }
     fn remove_dll_directory(cookie: u64) -> u32 { wh_v2_remove_dll_directory(cookie) }
     fn set_default_dll_directories(flags: u32) -> u32 { wh_v2_set_default_dll_directories(flags) }
     fn dll_search_paths() -> win32_ntdll_b.DllSearchPaths {
+        let saved_le = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved_le)
         let empty: [u8; 0] = []
-        let (rc, _rep, raw) = wh_call_bufs_auto(
-            port_wave_abi.WAVE_OP_LOADER_DLL_DIR, 0u64, 0u16, 0u64, 0u64, 0u64, empty, 512u64,
+        let (rc, rep, raw) = wh_call_bufs_auto(
+            port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP, 0u64, 0u16,
+            WH_W25_SHK_DLL_SEARCH_CFG, 0u64, 0u64, empty, 512u64,
         )
+        let has_defaults = rc == port_wave_abi.WAVE_HOST_OK && ((rep.r0 >> 32u32) & 1u64) != 0u64
+        let defaults = if has_defaults { wh_u32(rep.r0) } else { 0u32 }
         let extra: Vec<str> = []
         if rc == port_wave_abi.WAVE_HOST_OK {
             let start: u64 = 0u64
@@ -1321,11 +1332,17 @@ priv layer WaveNtdllBHost(
                 }
             }
         }
+        let (has_legacy, legacy): (bool, Vec<u16>) = if wh_v2_sh_get_bytes(WH_W25_SHK_LEGACY_DLL_DIR, 0u64) is .Some(lraw) {
+            let ls = std.text.from_utf8_lossy(lraw.view_of())
+            (true, if ls.is_empty() { [] } else { win32_rt_base.utf8_to_utf16_units(ls) })
+        } else {
+            (false, [])
+        }
         win32_ntdll_b.DllSearchPaths {
-            has_defaults: false
-            defaults: 0u32
-            has_legacy: false
-            legacy: []
+            has_defaults
+            defaults
+            has_legacy
+            legacy: move legacy
             extra: move extra
         }
     }

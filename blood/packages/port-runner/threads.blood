@@ -5548,6 +5548,96 @@ priv fn t4_ktm_close(ktm_h: u64) -> bool needs { port_guest_mem.GuestMemSys, Run
     } ?? false
 }
 
+priv const W25_SHK_K32_OBJ_HANDLE: u64 = 0x574B_0004u64
+priv const W25_K32_OBJ_KIND_POWER: u64 = 0x101u64
+priv const W25_K32D_CLOSE_HANDLE_VA: u64 = 0xFFFF_4000_2303_0030u64
+
+priv fn w25_try_close_power_handle(hobj: u64) -> Option<bool> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some((kind, _)) = w25_shared_get(W25_SHK_K32_OBJ_HANDLE, hobj) else { return .None }
+    if kind != W25_K32_OBJ_KIND_POWER { return .None }
+    com_shared_remove(W25_SHK_K32_OBJ_HANDLE, hobj)
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    if host_ctx == 0u64 || !W2Dispatch.call_w2_shard_contains(WSHARD_KERNEL, W25_K32D_CLOSE_HANDLE_VA) {
+        return .Some(false)
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let closed = match W2Dispatch.call_w2_shard(
+        WSHARD_KERNEL, host_ctx, W25_K32D_CLOSE_HANDLE_VA,
+        hobj, 0u64, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) {
+        .Continue(v) => v != 0u64
+        _ => false
+    }
+    .Some(closed)
+}
+
+priv fn t4_mui_find_rc_config(base: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 { return .None }
+    if ((try port_guest_mem.probe_ld16(base)).ok() ?? 0u16) != 0x5A4Du16 { return .None }
+    let e_lfanew = ((try port_guest_mem.probe_ld32(base + 0x3Cu64)).ok() ?? 0u32).to_u64()
+    if e_lfanew == 0u64 || e_lfanew > 0x10_0000u64 { return .None }
+    if ((try port_guest_mem.probe_ld32(base + e_lfanew)).ok() ?? 0u32) != 0x0000_4550u32 { return .None }
+    let nsec = std.num.min(((try port_guest_mem.probe_ld16(base + e_lfanew + 6u64)).ok() ?? 0u16).to_u64(), 64u64)
+    let opt_sz = ((try port_guest_mem.probe_ld16(base + e_lfanew + 20u64)).ok() ?? 0u16).to_u64()
+    let sec_va = base + e_lfanew + 24u64 + opt_sz
+    for i in 0u64..nsec {
+        let s = sec_va + i * 40u64
+        let w0 = (try port_guest_mem.probe_ld32(s)).ok() ?? 0u32
+        let w1 = (try port_guest_mem.probe_ld16(s + 4u64)).ok() ?? 0u16
+        if w0 == 0x7273_722Eu32 && w1 == 0x0063u16 {
+            let vsz = ((try port_guest_mem.probe_ld32(s + 8u64)).ok() ?? 0u32).to_u64()
+            let rva = ((try port_guest_mem.probe_ld32(s + 12u64)).ok() ?? 0u32).to_u64()
+            let limit = std.num.min(vsz, 262_144u64)
+            let off: u64 = 0u64
+            while off + 132u64 <= limit {
+                if ((try port_guest_mem.probe_ld32(base + rva + off)).ok() ?? 0u32) == 0xFECD_FECDu32 {
+                    return .Some(base + rva + off)
+                }
+                off += 4u64
+            }
+        }
+    }
+    .None
+}
+
+priv fn t4_mui_match_satellite(
+    src_base: u64,
+    alt_base: u64,
+    lang: str,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(mc) = t4_mui_find_rc_config(src_base) else { return false }
+    let .Some(ac) = t4_mui_find_rc_config(alt_base) else { return false }
+    let mk = (try port_guest_mem.probe_ld32(mc + 16u64)).ok() ?? 0u32
+    let ak = (try port_guest_mem.probe_ld32(ac + 16u64)).ok() ?? 0u32
+    if (mk & 1u32) == 0u32 || (ak & 2u32) == 0u32 { return false }
+    for k in 0u64..16u64 {
+        let .Ok(b1) = try port_guest_mem.probe_ld8(mc + 20u64 + k) else { return false }
+        let .Ok(b2) = try port_guest_mem.probe_ld8(ac + 20u64 + k) else { return false }
+        if b1 != b2 { return false }
+    }
+    let a_ext = ((try port_guest_mem.probe_ld32(ac + 4u64)).ok() ?? 0u32).to_u64()
+    let l_off = ((try port_guest_mem.probe_ld32(ac + 116u64)).ok() ?? 0u32).to_u64()
+    let l_len = ((try port_guest_mem.probe_ld32(ac + 120u64)).ok() ?? 0u32).to_u64()
+    if a_ext < 132u64 || l_off == 0u64 || l_len < 2u64 || l_len > 170u64 || (l_len & 1u64) != 0u64 {
+        return false
+    }
+    if l_off > a_ext || l_len > a_ext - l_off { return false }
+    let n_chars = (l_len / 2u64) - 1u64
+    if n_chars != lang.len() { return false }
+    for i in 0u64..n_chars {
+        let .Ok(u) = try port_guest_mem.probe_ld16(ac + l_off + i * 2u64) else { return false }
+        if u > 0x7Fu16 { return false }
+        let c1 = u.to_u8()
+        let c2 = lang.byte(i)
+        let l1 = if c1 >= 65u8 && c1 <= 90u8 { c1 + 32u8 } else { c1 }
+        let l2 = if c2 >= 65u8 && c2 <= 90u8 { c2 + 32u8 } else { c2 }
+        if l1 != l2 { return false }
+    }
+    ((try port_guest_mem.probe_ld16(ac + l_off + n_chars * 2u64)).ok() ?? 1u16) == 0u16
+}
+
 priv fn t4_ke_pair_direct(
     h: RunnerHandle,
     handle: u64,

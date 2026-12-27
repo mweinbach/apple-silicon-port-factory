@@ -1683,7 +1683,7 @@ pub fn dispatch_kernel32_by_id_with_hooks(
             port_guest_mem.fence(.SeqCst)
             .Return64(0)
         }
-        EXP_GET_CURRENT_PROCESSOR_NUMBER => ret32(get_current_processor_number())
+        EXP_GET_CURRENT_PROCESSOR_NUMBER => ret32(get_current_processor_number_for(state, nt))
         EXP_RTL_CAPTURE_STACK_BACK_TRACE | EXP_FREE_LIBRARY_WHEN_CALLBACK_RETURNS | EXP_GET_LARGE_PAGE_MINIMUM => .Return64(0)
         EXP_RTL_UNWIND => rtl_unwind_ex(mut nt, args.arg(0), args.arg(1), args.arg(2), args.arg(3), 0, 0)
         EXP_FIND_FIRST_FILE_A => .Return64(find_first_file_a_cached(mut state, mut nt, args.arg(0), args.arg(1)))
@@ -1830,13 +1830,19 @@ pub fn dispatch_kernel32_by_id_with_hooks(
             .Return64(0)
         }
         EXP_QUERY_FULL_PROCESS_IMAGE_NAME_A => {
+            let flags = args.u32(1)
             let sz_va = args.arg(3)
-            if sz_va == 0 {
+            if sz_va == 0 || (flags & (1u32 ^ std.u32.MAX)) != 0u32 {
                 set_last_error_raw(ERROR_INVALID_PARAMETER)
                 .Return64(0)
             } else {
+                let text = if (flags & 1u32) != 0u32 {
+                    win_path_to_native_nt(state.config.exe_path)
+                } else {
+                    state.config.exe_path.clone()
+                }
                 let cap = guest_read_u32(sz_va) ?? 0u32
-                let n = write_sized_cstr(args.arg(2), cap, state.config.exe_path, false)
+                let n = write_sized_cstr(args.arg(2), cap, text, false)
                 if n > 0 && n < cap {
                     let _ = guest_write_u32(sz_va, n)
                     .Return64(1)
@@ -2058,7 +2064,7 @@ pub fn dispatch_kernel32_by_id_with_hooks(
         ))
         EXP_GET_MAXIMUM_PROCESSOR_GROUP_COUNT => ret32(get_maximum_processor_group_count().to_u32())
         EXP_GET_CURRENT_PROCESSOR_NUMBER_EX => {
-            get_current_processor_number_ex(args.arg(0))
+            get_current_processor_number_ex_for(state, nt, args.arg(0))
             .Return64(0)
         }
         EXP_OPEN_PROCESS_TOKEN => ret32(open_process_token(

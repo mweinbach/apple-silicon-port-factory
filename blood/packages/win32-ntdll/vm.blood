@@ -114,6 +114,12 @@ pub fn effective_host_prot(win_prot: u32) -> u32 {
     }
 }
 
+/// Return `true` iff `win_prot` is a copy-on-write page protection.
+priv fn is_writecopy_protect(win_prot: u32) -> bool {
+    let base = win_prot & WIN_PAGE_BASE_MASK
+    base == PAGE_WRITECOPY || base == PAGE_EXECUTE_WRITECOPY
+}
+
 /// Return `true` iff `win_prot` grants logical Windows execute permission.
 pub fn is_exec_protect(win_prot: u32) -> bool {
     match win_prot & WIN_PAGE_BASE_MASK {
@@ -208,6 +214,8 @@ pub struct VmAllocation {
     pub dirty_pages: Set<u64> = Set.new()
     /// Strictly monotonic non-zero allocation generation (distinguishes ABA reuse at same VA).
     pub alloc_gen: u64 = 0u64
+    /// Maximum protection granted to a `MEM_MAPPED` view at map time (`0` for non-mapped regions).
+    pub view_max_protect: u32 = 0u32
 }
 
 /// Owned table of guest virtual-memory allocations.
@@ -382,6 +390,7 @@ pub fn VmTable.register_mapped_with_path(
         extents: [VmExtent { offset: 0, len: size, state: MEM_COMMIT, protect }]
         nt_path: nt_path.clone()
         alloc_gen
+        view_max_protect: protect
     })
     true
 }
@@ -1060,6 +1069,11 @@ pub fn nt_allocate_virtual_memory(
     if !is_valid_page_protect(protect) {
         return STATUS_INVALID_PAGE_PROTECTION
     }
+    // New reservations and null-base commits are anonymous private memory;
+    // write-copy protections require a section view (matching `kernel32/memory.rs`).
+    if (want_reserve || (req_base == 0 && want_commit)) && is_writecopy_protect(protect) {
+        return STATUS_INVALID_PAGE_PROTECTION
+    }
     // Committing into an existing reservation when `MEM_RESERVE` is not set.
     if want_commit && !want_reserve && req_base != 0 {
         let .Some((start, span)) = round_guest_range(req_base, req_size) else {
@@ -1081,6 +1095,10 @@ pub fn nt_allocate_virtual_memory(
         if rel_end > alloc.size {
             let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
             return STATUS_CONFLICTING_ADDRESSES
+        }
+        if alloc.mem_type == MEM_PRIVATE && is_writecopy_protect(protect) {
+            let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+            return STATUS_INVALID_PAGE_PROTECTION
         }
         // Collect newly committed sub-ranges so we zero only newly committed pages
         // (re-committing an already-committed page updates its protection without wiping data).
@@ -1295,7 +1313,7 @@ pub fn nt_free_virtual_memory(
             }
             return STATUS_MEMORY_NOT_ALLOCATED
         }
-        if state.vm.allocs[idx].mem_type == MEM_IMAGE {
+        if state.vm.allocs[idx].mem_type == MEM_IMAGE || state.vm.allocs[idx].mem_type == MEM_MAPPED {
             return STATUS_UNABLE_TO_FREE_VM
         }
         let base = state.vm.allocs[idx].base
@@ -1519,6 +1537,12 @@ pub fn nt_protect_virtual_memory(
         let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
         return STATUS_CONFLICTING_ADDRESSES
     }
+    if (alloc.mem_type == MEM_PRIVATE && is_writecopy_protect(new_protect))
+        || (alloc.mem_type == MEM_MAPPED && alloc.view_max_protect != 0u32 && !mapped_protect_allowed(alloc.view_max_protect, new_protect))
+    {
+        let _ = try { state.vm.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+        return STATUS_INVALID_PAGE_PROTECTION
+    }
     let first_old_prot: Option<u32> = .None
     let was_exec = false
     let prev_na_or_guard = false
@@ -1635,6 +1659,162 @@ pub fn nt_protect_virtual_memory(
     STATUS_SUCCESS
 }
 
+priv fn mapped_protect_allowed(max_prot: u32, new_prot: u32) -> bool {
+    let nb = new_prot & WIN_PAGE_BASE_MASK
+    if nb == PAGE_NOACCESS { return true }
+    match max_prot & WIN_PAGE_BASE_MASK {
+        PAGE_NOACCESS => false
+        PAGE_READONLY => nb == PAGE_READONLY
+        PAGE_WRITECOPY => nb == PAGE_READONLY || nb == PAGE_WRITECOPY
+        PAGE_READWRITE => nb == PAGE_READONLY || nb == PAGE_WRITECOPY || nb == PAGE_READWRITE
+        PAGE_EXECUTE => nb == PAGE_EXECUTE
+        PAGE_EXECUTE_READ => nb == PAGE_READONLY || nb == PAGE_EXECUTE || nb == PAGE_EXECUTE_READ
+        PAGE_EXECUTE_WRITECOPY => nb != PAGE_READWRITE && nb != PAGE_EXECUTE_READWRITE
+        PAGE_EXECUTE_READWRITE => true
+        _ => true
+    }
+}
+
+priv fn working_set_prot_index(prot: u32) -> u64 {
+    match prot & WIN_PAGE_BASE_MASK {
+        PAGE_READONLY => 1u64
+        PAGE_EXECUTE => 2u64
+        PAGE_EXECUTE_READ => 3u64
+        PAGE_READWRITE => 4u64
+        PAGE_WRITECOPY => 5u64
+        PAGE_EXECUTE_READWRITE => 6u64
+        PAGE_EXECUTE_WRITECOPY => 7u64
+        _ => 0u64
+    }
+}
+
+priv fn working_set_ex_attr(vm: VmTable, addr: u64) -> u64 {
+    let page = align_down64(addr, GUEST_PAGE_SIZE)
+    let .Some(idx) = find_alloc_index_containing(vm, page) else { return 0u64 }
+    let a = vm.allocs[idx]
+    let rel = page - a.base
+    for e in a.extents {
+        if rel >= e.offset && rel < e.offset + e.len {
+            if e.state != MEM_COMMIT { return 0u64 }
+            let shared = a.mem_type == MEM_IMAGE || (a.mem_type == MEM_MAPPED && !a.nt_path.is_empty())
+            let base_p = e.protect & WIN_PAGE_BASE_MASK
+            if (e.protect & PAGE_GUARD) != 0 || base_p == 0 || base_p == PAGE_NOACCESS {
+                return if shared { 1u64 << 15u32 } else { 0u64 }
+            }
+            let sharing: u64 = if shared { (1u64 << 15u32) | (1u64 << 1u32) } else { 0u64 }
+            return 1u64 | sharing | ((e.protect & 0x7FFu32).to_u64() << 4u32)
+        }
+    }
+    0u64
+}
+
+priv fn sorted_vm_alloc_indices(vm: VmTable) -> Vec<u64> {
+    let n = vm.allocs.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let base_i = vm.allocs[i].base
+        order.push(i)
+        let j = i
+        while j > 0u64 && vm.allocs[order[j - 1u64]].base > base_i {
+            let prev = order[j - 1u64]
+            order[j - 1u64] = i
+            order[j] = prev
+            j -= 1u64
+        }
+    }
+    move order
+}
+
+priv fn query_working_set_info(
+    vm: VmTable,
+    info_va: u64,
+    length: u64,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if ret_len_va != 0 && checked_add64(ret_len_va, 8u64).is_none() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if length >= 8u64 && (info_va == 0 || checked_add64(info_va, 8u64).is_none()) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let capacity: u64 = if length >= 8u64 { (length / 8u64) - 1u64 } else { 0u64 }
+    let blocks: Vec<u64> = Vec.with_capacity(std.num.min(capacity, 4096u64))
+    let count: u64 = 0u64
+    let order = sorted_vm_alloc_indices(vm)
+    for oi in 0u64..order.len() {
+        let a = vm.allocs[order[oi]]
+        if a.mem_type != MEM_PRIVATE && a.mem_type != MEM_IMAGE && a.mem_type != MEM_MAPPED {
+            continue
+        }
+        let shared = a.mem_type == MEM_IMAGE || (a.mem_type == MEM_MAPPED && !a.nt_path.is_empty())
+        let share_bits: u64 = if shared { (1u64 << 8u32) | (1u64 << 5u32) } else { 0u64 }
+        for e in a.extents {
+            if e.state != MEM_COMMIT || (e.protect & PAGE_GUARD) != 0 { continue }
+            let pidx = working_set_prot_index(e.protect)
+            if pidx == 0u64 { continue }
+            let nc: u64 = if (e.protect & PAGE_NOCACHE) != 0 { 1u64 << 3u32 } else { 0u64 }
+            let raw_start = a.base + e.offset
+            let .Some(first) = align_up64(raw_start, GUEST_PAGE_SIZE) else { continue }
+            let lim = a.base + std.num.min(e.offset + e.len, a.size)
+            let pg = first
+            while pg < lim {
+                if count < capacity {
+                    blocks.push((pg & (std.u64.MAX ^ 0xFFFu64)) | share_bits | nc | pidx)
+                }
+                count += 1u64
+                pg += GUEST_PAGE_SIZE
+            }
+        }
+    }
+    let required = (count + 1u64) * 8u64
+    if required <= length {
+        if checked_add64(info_va, required).is_none() {
+            return STATUS_ACCESS_VIOLATION
+        }
+        for i in 0u64..blocks.len() {
+            if !guest_write_u64(info_va + (i + 1u64) * 8u64, blocks[i]) {
+                return STATUS_ACCESS_VIOLATION
+            }
+        }
+    }
+    if length >= 8u64 && !guest_write_u64(info_va, count) {
+        return STATUS_ACCESS_VIOLATION
+    }
+    guest_write_opt_u64(ret_len_va, required)
+    if required > length { STATUS_INFO_LENGTH_MISMATCH } else { STATUS_SUCCESS }
+}
+
+priv fn query_working_set_ex_info(
+    vm: VmTable,
+    info_va: u64,
+    length: u64,
+    ret_len_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if length < 16u64 {
+        return STATUS_INFO_LENGTH_MISMATCH
+    }
+    let used = length - (length % 16u64)
+    if info_va == 0 || checked_add64(info_va, used).is_none() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    if ret_len_va != 0 && checked_add64(ret_len_va, 8u64).is_none() {
+        return STATUS_ACCESS_VIOLATION
+    }
+    let off: u64 = 0u64
+    while off < used {
+        let .Some(addr) = guest_read_u64(info_va + off) else {
+            return STATUS_ACCESS_VIOLATION
+        }
+        let attr = working_set_ex_attr(vm, addr)
+        if !guest_write_u64(info_va + off + 8u64, attr) {
+            return STATUS_ACCESS_VIOLATION
+        }
+        off += 16u64
+    }
+    guest_write_opt_u64(ret_len_va, length)
+    STATUS_SUCCESS
+}
+
 /// `NtQueryVirtualMemory(ProcessHandle, BaseAddress, InfoClass, Info, Length, ReturnLength)`.
 /// Supports `MemoryBasicInformation` (`0`, 48-byte Win64 struct) and
 /// `MemoryMappedFilenameInformation` (`2`, Win64 `UNICODE_STRING` + NUL-terminated UTF-16LE NT path).
@@ -1647,8 +1827,17 @@ pub fn nt_query_virtual_memory(
     length: u64,
     ret_len_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if info_class == 4u32 {
+        if !is_current_process(process_handle) {
+            return STATUS_INVALID_INFO_CLASS
+        }
+        return query_working_set_ex_info(state.vm, info_va, length, ret_len_va)
+    }
     if !is_current_process(process_handle) {
         return STATUS_INVALID_HANDLE
+    }
+    if info_class == 1u32 {
+        return query_working_set_info(state.vm, info_va, length, ret_len_va)
     }
     if info_class == MEMORY_MAPPED_FILENAME_INFORMATION_CLASS {
         let page_base = align_down64(base_address, GUEST_PAGE_SIZE)

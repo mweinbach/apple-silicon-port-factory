@@ -1190,52 +1190,6 @@ priv fn t4_sys_setupapi_op(
 // 0x0902..=0x0A07 — Threads, FLS, TP, child procs, APCs, loader/MUI
 // ---------------------------------------------------------------------------
 
-priv fn t4_pe_has_mui_checksum(base: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if base == 0u64 { return .None }
-    let .Ok(mz) = try port_guest_mem.probe_ld16(base) else { return .None }
-    if mz != 0x5A4Du16 { return .None }
-    let .Ok(e_lfanew_u) = try port_guest_mem.probe_ld32(base + 0x3Cu64) else { return .None }
-    let e_lfanew = e_lfanew_u.to_u64()
-    if e_lfanew == 0u64 || e_lfanew > 0x10_0000u64 { return .None }
-    let .Ok(sig) = try port_guest_mem.probe_ld32(base + e_lfanew) else { return .None }
-    if sig != 0x0000_4550u32 { return .None }
-    let .Ok(nsec_u) = try port_guest_mem.probe_ld16(base + e_lfanew + 6u64) else { return .None }
-    let .Ok(opt_sz_u) = try port_guest_mem.probe_ld16(base + e_lfanew + 20u64) else { return .None }
-    let sec_va = base + e_lfanew + 24u64 + opt_sz_u.to_u64()
-    let nsec = std.num.min(nsec_u.to_u64(), 64u64)
-    for i in 0u64..nsec {
-        let s = sec_va + i * 40u64
-        let .Ok(w0) = try port_guest_mem.probe_ld32(s) else { return .None }
-        let .Ok(w1) = try port_guest_mem.probe_ld16(s + 4u64) else { return .None }
-        if w0 == 0x7273_722Eu32 && w1 == 0x0063u16 {
-            let .Ok(vsz) = try port_guest_mem.probe_ld32(s + 8u64) else { return .None }
-            let .Ok(rva) = try port_guest_mem.probe_ld32(s + 12u64) else { return .None }
-            let limit = std.num.min(vsz.to_u64(), 262_144u64)
-            let off: u64 = 0u64
-            while off + 52u64 <= limit {
-                let .Ok(m) = try port_guest_mem.probe_ld32(base + rva.to_u64() + off) else { break }
-                if m == 0xFECD_FECDu32 {
-                    let ck = Vec.zeroed_u8(16u64)
-                    for k in 0u64..16u64 {
-                        ck[k] = (try port_guest_mem.probe_ld8(base + rva.to_u64() + off + 20u64 + k)).ok() ?? 0u8
-                    }
-                    return .Some(move ck)
-                }
-                off += 4u64
-            }
-        }
-    }
-    .None
-}
-
-priv fn t4_bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0u64..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
-}
-
 priv fn t4_sys_proc_thr_ldr(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
     let h = ctx.h
     match req.op {
@@ -1466,12 +1420,8 @@ priv fn t4_sys_proc_thr_ldr(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
             11u64 => {
                 let src_base = req.a0 & (std.u64.MAX ^ 3u64)
                 let alt_base = req.a1 & (std.u64.MAX ^ 3u64)
-                let ok = if t4_pe_has_mui_checksum(src_base) is .Some(c1) {
-                    if t4_pe_has_mui_checksum(alt_base) is .Some(c2) { t4_bytes_eq(c1.view_of(), c2.view_of()) } else { false }
-                } else {
-                    false
-                }
-                t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+                let lang = wave_read_utf8(req, 128u64) ?? ""
+                t4_ok(mut rep, if t4_mui_match_satellite(src_base, alt_base, lang) { 1u64 } else { 0u64 })
             }
             12u64 => {
                 let pin_id = req.a0
