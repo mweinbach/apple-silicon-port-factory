@@ -31,6 +31,9 @@ priv const W26_SHK_HOTKEY_COUNT: u64 = 0x260E_0005u64
 priv const W26_SHK_INPUT_SRC_CNT: u64 = 0x260E_0006u64
 priv const W26_SHK_CON_OWNER_ACTIVE: u64 = 0x260E_000Bu64
 priv const W26_SHK_CON_OWNER_MAP: u64 = 0x260E_000Du64
+priv const W26_SHK_PTP_ACTIVE: u64 = 0x260E_0012u64
+priv const W26_SHK_TP_CAPABLE: u64 = 0x260E_0013u64
+priv const W26_SHK_HW_MON_DPI: u64 = 0x260E_0014u64
 priv const W26_SHK_PTR_EXTRA_INFO: u64 = 0x250C_0002u64
 
 // Paired Wave 26 Slice 3 `wwin32u` internal bridge VAs (guarded by `contains`).
@@ -241,9 +244,11 @@ priv fn w26_end_paint_post(
 }
 
 priv fn w26_on_msg_pump_entered() needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
-    let saved = win32_rt_base.tls_get_last_error()
-    let _ = w2d_call_gdi_a(W26_VA_WIN32U_ON_MSG_PUMP, 0u64, 0u64, 0u64, 0u64, 0u64)
-    win32_rt_base.tls_set_last_error(saved)
+    if w25_shared_get(W26_SHK_GLASS_USED, 0u64) is .Some((v, _)) && v != 0u64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = w2d_call_gdi_a(W26_VA_WIN32U_ON_MSG_PUMP, 0u64, 0u64, 0u64, 0u64, 0u64)
+        win32_rt_base.tls_set_last_error(saved)
+    }
 }
 
 priv fn w26_has_active_filter() -> bool needs { RunnerHostServices, RunnerThreadLocal } {
@@ -1162,7 +1167,7 @@ priv fn w26_send_input_pre(
     let tk = w26_tid_key()
     let tid32 = (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
     let has_hk = w25_shared_get(W26_SHK_HOTKEY_COUNT, 0u64) is .Some((n, _)) && n > 0u64
-    let has_ptp = w26d_flag_set(0x260E_0012u64, 0u64)
+    let has_ptp = w26d_flag_set(W26_SHK_PTP_ACTIVE, 0u64)
     let has_ll = w25_has_hook(14i32, tid32)
     let src_ovr = w25_shared_get(W26_SHK_INJECT_SRC_OVR, tk)
     let need = has_ll || src_ovr.is_some()

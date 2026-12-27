@@ -725,6 +725,7 @@ priv fn t4s_dwm_confirm_frame(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, 
             if fid > st.latest_confirmed_fid { st.latest_confirmed_fid = fid }
             if fid > st.latest_presented_fid { st.latest_presented_fid = fid }
             st.channel_pending = Map.new()
+            st.conn_confirm_gen = std.u64.saturating_add(st.conn_confirm_gen, 1u64)
             let done_conns: Vec<u64> = []
             if !st.conn_sync_waiters.is_empty() {
                 let prev_w = std.mem.take(mut st.conn_sync_waiters)
@@ -922,6 +923,10 @@ priv fn t4s_dwm_remove_sync_waiter(ctx: WaveHostCtx, wid: u64) needs { port_gues
 }
 
 priv fn t4s_dwm_wait_sync(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock } {
+    if (req.flags & 2u16) != 0u16 {
+        let gen = t4s_with_state<u64>(ctx) { mut st => st.conn_confirm_gen } ?? 0u64
+        return t4_ok(mut rep, gen)
+    }
     let conn = req.a0
     let deferred = req.a1 != 0u64
     let ticket = req.a2
@@ -934,17 +939,28 @@ priv fn t4s_dwm_wait_sync(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut 
         t4_wake_notify_all(ctx.h, wkey)
         return t4_ok(mut rep, 0u64)
     }
+    let use_gen = (req.flags & 4u16) != 0u16
+    let need_passes: u64 = if deferred { 2u64 } else { 1u64 }
+    let target_gen = std.u64.saturating_add(req.a4, need_passes)
     let tms = t4s_lo32_u(req.a3)
     let has_dl = tms != 0xFFFF_FFFFu32
     let (already, wid): (bool, u64) = t4s_with_state<(bool, u64)>(ctx) { mut st =>
         let cur = st.conn_sync_ticket.lookup(conn) ?? 0u64
-        if ticket == 0u64 || ticket <= cur {
+        let gen_done = use_gen && st.conn_confirm_gen >= target_gen
+        if ticket == 0u64 || ticket <= cur || gen_done {
             (true, 0u64)
         } else if has_dl && tms == 0u32 {
             (false, 0u64)
         } else {
+            let rem: u32 = if use_gen {
+                std.num.min(target_gen - st.conn_confirm_gen, std.u32.MAX.to_u64()).to_u32()
+            } else if deferred {
+                2u32
+            } else {
+                1u32
+            }
             let id = t4s_next(mut st)
-            st.conn_sync_waiters.push((id, conn, if deferred { 2u32 } else { 1u32 }))
+            st.conn_sync_waiters.push((id, conn, rem))
             (false, id)
         }
     } ?? (true, 0u64)
@@ -955,7 +971,7 @@ priv fn t4s_dwm_wait_sync(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut 
         let ep = t4_wake_epoch(ctx.h, wkey)
         let done = t4s_with_state(ctx) { mut st =>
             let cur = st.conn_sync_ticket.lookup(conn) ?? 0u64
-            if ticket <= cur {
+            if ticket <= cur || (use_gen && st.conn_confirm_gen >= target_gen) {
                 true
             } else {
                 let pending = for i in 0u64..st.conn_sync_waiters.len() {

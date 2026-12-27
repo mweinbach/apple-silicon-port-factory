@@ -254,6 +254,7 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
     fn signal_event(obj_id: u64) {
         sc_inc(sc, 0x080u64)
         sc_w64(sc, 0x088u64, obj_id)
+        if sc_r64(sc, 0x310u64) != 0u64 { sc_inc(sc, 0x300u64) }
     }
     fn wait_event_blocking(_obj_id: u64) -> bool { false }
     fn wake_sync_object(_obj_id: u64) { sc_inc(sc, 0x0E8u64) }
@@ -702,7 +703,9 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
         fid
     }
     fn confirm_empty_frame(fid: u64, _stats: CompositionFrameStats) { sc_w64(sc, 0x098u64, fid) }
-    fn wait_connection_sync(_conn_id: u64, _deferred: bool, _ticket: u64, _timeout_ms: u32) -> i32 {
+    fn connection_sync_gen() -> u64 { sc_r64(sc, 0x300u64) }
+    fn wait_connection_sync(_conn_id: u64, _deferred: bool, _ticket: u64, _timeout_ms: u32, base_gen: u64) -> i32 {
+        sc_w64(sc, 0x308u64, base_gen)
         sc_r32(sc, 0x150u64).cast_signed()
     }
     fn wait_channel_completions(_channel: u32, _all: bool) -> i32 { ST_TIMEOUT }

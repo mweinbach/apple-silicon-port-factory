@@ -6,6 +6,12 @@ namespace win32_shard_netras
 
 priv const WB_KIND_SRV_EVENT: u64 = 0xA801u64
 priv const WB_KIND_SVC_RUN: u64 = 0xA802u64
+priv const WB_KIND_SERVER_ALIASES: u64 = 0x2701_0001u64
+priv const WB_SERVER_ALIAS_MAX_COUNT: u64 = 256u64
+priv const WB_SERVER_ALIAS_CHUNK_MAX: u64 = 4096u64
+priv const WB_SERVER_ALIAS_MAX_CHUNKS: u64 = 64u64
+priv const WB_ID_NET_SERVER_ALIAS_ADD: u64 = 68u64
+priv const WB_ID_NET_SERVER_ALIAS_DEL: u64 = 69u64
 priv const WB_SVC_KEY_WKSTA: u64 = 1u64
 priv const WB_PEER_FLAG_PRESERVE_LE: u16 = 8u16
 priv const WB_SIO_QUERY_SECURITY: u32 = 0xD800_00C9u32
@@ -61,6 +67,97 @@ priv fn wb_shared_reg(kind: u64, key: u64, val: u64, flags: u64) -> bool needs {
 } {
     let a: [u64; 4] = [kind, key, val, flags]
     wb_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER, 0u64, a).is_some()
+}
+
+priv fn wb_shared_reg_extra(
+    kind: u64,
+    key: u64,
+    val: u64,
+    flags: u64,
+    extra: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    req.a3 = flags
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    port_wave_abi.host_call_bufs(mut req, mut rep, extra, mut empty) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wb_clear_stale_alias_chunks(from_chunk: u64, to_chunk: u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let cap = std.num.min(to_chunk, WB_SERVER_ALIAS_MAX_CHUNKS)
+    if from_chunk <= cap {
+        for k in from_chunk..=cap {
+            let _ = wb_shared_remove(WB_KIND_SERVER_ALIASES, k)
+        }
+    }
+}
+
+priv fn wb_sync_server_aliases(
+    aliases: [win32_t3_net_ras_3.ServerAliasRecord],
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let prev_chunks = match wb_shared_lookup(WB_KIND_SERVER_ALIASES, 0u64) {
+        .Some((c, _)) => c
+        .None => 0u64
+    }
+    let cnt = std.num.min(aliases.len(), WB_SERVER_ALIAS_MAX_COUNT)
+    if cnt == 0u64 {
+        let _ = wb_shared_remove(WB_KIND_SERVER_ALIASES, 0u64)
+        wb_clear_stale_alias_chunks(1u64, prev_chunks)
+        return
+    }
+    let chunks: Vec<Vec<u8>> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..cnt {
+        let raw = std.bytes.of_str(aliases[i].alias)
+        if raw.is_empty() || 4u64 + raw.len() > WB_SERVER_ALIAS_CHUNK_MAX { continue }
+        if !cur.is_empty() && cur.len() + 4u64 + raw.len() > WB_SERVER_ALIAS_CHUNK_MAX {
+            chunks.push(std.bytes.Bytes.into_vec(std.mem.replace(mut cur, std.bytes.Bytes.new())))
+            if chunks.len() >= WB_SERVER_ALIAS_MAX_CHUNKS { break }
+        }
+        cur.push_u32_le(raw.len().to_u32())
+        cur.push_bytes(raw.view_of())
+    }
+    if !cur.is_empty() && chunks.len() < WB_SERVER_ALIAS_MAX_CHUNKS {
+        chunks.push(std.bytes.Bytes.into_vec(move cur))
+    }
+    if chunks.is_empty() {
+        let _ = wb_shared_remove(WB_KIND_SERVER_ALIASES, 0u64)
+        wb_clear_stale_alias_chunks(1u64, prev_chunks)
+        return
+    }
+    if chunks.len() == 1u64 {
+        let _ = wb_shared_reg_extra(WB_KIND_SERVER_ALIASES, 0u64, 0u64, cnt, chunks[0u64].view_of())
+        wb_clear_stale_alias_chunks(1u64, prev_chunks)
+    } else {
+        let nchunks = chunks.len()
+        for i in 0u64..nchunks {
+            let _ = wb_shared_reg_extra(WB_KIND_SERVER_ALIASES, i + 1u64, 0u64, 0u64, chunks[i].view_of())
+        }
+        let empty: [u8; 0] = []
+        let _ = wb_shared_reg_extra(WB_KIND_SERVER_ALIASES, 0u64, nchunks, cnt, empty)
+        wb_clear_stale_alias_chunks(nchunks + 1u64, prev_chunks)
+    }
+}
+
+priv fn wb_maybe_sync_server_aliases(
+    st: win32_t3_net_ras_3.Win32T3NetRas3State,
+    req: port_wave_abi.WaveCallReq,
+    rep: port_wave_abi.WaveCallReply,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if rep.status != port_wave_abi.WAVE_STATUS_CONTINUE || (rep.rax & 0xFFFF_FFFFu64) != 0u64 { return }
+    let base = win32_t3_net_ras_3.DISPATCH_BASE
+    let stride = win32_t3_net_ras_3.DISPATCH_STRIDE
+    if req.va < base || ((req.va - base) % stride) != 0u64 { return }
+    let id = (req.va - base) / stride
+    if id != WB_ID_NET_SERVER_ALIAS_ADD && id != WB_ID_NET_SERVER_ALIAS_DEL { return }
+    wb_sync_server_aliases(st.server_aliases.view_of())
 }
 
 priv fn wb_shared_lookup(kind: u64, key: u64) -> Option<(u64, u64)> needs {

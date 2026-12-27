@@ -6,6 +6,10 @@ namespace win32_shard_net
 
 priv const NB_KIND_PRIV_FRAME: u64 = 0x5B01u64
 priv const NB_KIND_SVC_RUN: u64 = 0xA802u64
+priv const NB_KIND_SERVER_ALIASES: u64 = 0x2701_0001u64
+priv const NB_SERVER_ALIAS_MAX_COUNT: u64 = 256u64
+priv const NB_SERVER_ALIAS_CHUNK_MAX: u64 = 4096u64
+priv const NB_SERVER_ALIAS_MAX_CHUNKS: u64 = 64u64
 priv const NB_SVC_KEY_WKSTA: u64 = 1u64
 priv const NB_SVC_KEY_SERVER: u64 = 2u64
 priv const NB_PEER_FLAG_PRESERVE_LE: u16 = 8u16
@@ -556,27 +560,46 @@ priv fn nb_outbound_trust_names() -> Vec<Vec<u16>> needs {
     move out
 }
 
+priv fn nb_unpack_aliases_into(raw: [u8], mut out: Vec<str>) {
+    let off: u64 = 0u64
+    while off < raw.len() && out.len() < NB_SERVER_ALIAS_MAX_COUNT {
+        let .Some(s) = nb_unpack_lp32_str(raw, mut off) else { break }
+        if !s.is_empty() { out.push(move s) }
+    }
+}
+
 priv fn nb_query_server_aliases() -> Vec<str> needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
-    let sc = nb_scratch_alloc(32u64)
-    if sc == 0u64 { return [] }
-    defer nb_scratch_free(sc)
-    port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
-    port_guest_mem.GuestMemSys.wr_u32(sc + 8u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u32(sc + 12u64, 0u32)
-    port_guest_mem.GuestMemSys.wr_u32(sc + 16u64, 0u32)
-    let args: [u64; 7] = [0u64, 0u64, sc, 0xFFFF_FFFFu64, sc + 8u64, sc + 12u64, sc + 16u64]
-    let .Some(st_u) = nb_peer_call(0x5Bu64, "srvcli.dll", "NetServerAliasEnum", args, false) else { return [] }
-    let buf = port_guest_mem.GuestMemSys.rd_u64(sc)
-    defer { if buf != 0u64 { let _ = nb_netapi_free(buf) } }
-    let st = nb_lo32(st_u)
-    if (st != 0u32 && st != NB_ERR_MORE_DATA) || buf == 0u64 { return [] }
-    let cnt = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc + 8u64).to_u64(), 256u64)
-    let out: Vec<str> = Vec.with_capacity(cnt)
-    for i in 0u64..cnt {
-        let s = nb_read_wstr(port_guest_mem.GuestMemSys.rd_u64(buf + i * 24u64), 260u64)
-        if !s.is_empty() { out.push(move s) }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let buf = Vec.zeroed_u8(NB_SERVER_ALIAS_CHUNK_MAX)
+    let empty: [u8; 0] = []
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = NB_KIND_SERVER_ALIASES
+    req.a1 = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut()) != port_wave_abi.WAVE_HOST_OK {
+        return []
+    }
+    let out: Vec<str> = []
+    if rep.r0 == 0u64 {
+        let n = std.num.min(rep.out_len.to_u64(), NB_SERVER_ALIAS_CHUNK_MAX)
+        nb_unpack_aliases_into(buf.view_of()[0u64..n], mut out)
+    } else {
+        let nchunks = std.num.min(rep.r0, NB_SERVER_ALIAS_MAX_CHUNKS)
+        for k in 1u64..=nchunks {
+            let creq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+            creq.a0 = NB_KIND_SERVER_ALIASES
+            creq.a1 = k
+            let crep = port_wave_abi.WaveHostRep.zero()
+            if port_wave_abi.host_call_bufs(mut creq, mut crep, empty, mut buf.view_of_mut()) != port_wave_abi.WAVE_HOST_OK {
+                break
+            }
+            let n = std.num.min(crep.out_len.to_u64(), NB_SERVER_ALIAS_CHUNK_MAX)
+            nb_unpack_aliases_into(buf.view_of()[0u64..n], mut out)
+            if out.len() >= NB_SERVER_ALIAS_MAX_COUNT { break }
+        }
     }
     move out
 }

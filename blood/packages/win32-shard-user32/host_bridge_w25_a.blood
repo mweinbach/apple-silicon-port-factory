@@ -432,6 +432,10 @@ priv fn wbw25_set_paint_pending(hwnd: u64, pending: bool) needs {
     if !wb_is_window(hwnd) { return }
     let .Some(sc) = wb_scratch_alloc(48u64) else { return }
     defer wb_scratch_free(sc)
+    let tk = wb_w2f_cur_tid().to_u64()
+    let owned = wb_v2_sh_get_u64(WBP11_SHK_INTERNAL_PEEK, tk).is_none()
+    if owned { wb_v2_sh_set_u64(WBP11_SHK_INTERNAL_PEEK, tk, 1u64) }
+    defer { if owned { wb_v2_sh_rem(WBP11_SHK_INTERNAL_PEEK, tk) } }
     if pending {
         let a: [u64; 5] = [sc.0, hwnd, WBW25_WM_PAINT, WBW25_WM_PAINT, 0u64]
         if !wb_nz(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, a)) {

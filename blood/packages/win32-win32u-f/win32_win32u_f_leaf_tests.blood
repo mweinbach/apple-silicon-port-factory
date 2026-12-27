@@ -99,3 +99,58 @@ test "NtDCompositionDuplicateHandleToProcess allows DCompSync and rejects DCompC
         }
     }
 }
+
+priv fn rel_win32u_f_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<Win32uFState>>>) {
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv layer LeafWin32uFLease(
+    move cell: std.sync.Shared<std.sync.Mutex<Option<Win32uFState>>>,
+): Win32uFStateLease {
+    defer rel_win32u_f_cell(move cell)
+    fn take() -> Option<Win32uFState> {
+        std.sync.Shared.with_mutex(cell) { mut cur => std.mem.take(mut cur) }
+    }
+    fn put(move st: Win32uFState) {
+        std.sync.Shared.with_mutex(cell) { mut cur => cur = .Some(move st) }
+    }
+}
+
+test "NtDCompositionSyncWait samples confirm gen before signaling connection" {
+    provide { port_guest_mem.GuestMemSys } {
+        let state = Win32uFState.new()
+        let sc = scratch_alloc(mut state, 4096u64, true)
+        let buf = scratch_alloc(mut state, 4096u64, true)
+        init_mock(sc)
+        let conn_va = buf + 0x030u64
+        provide { MockHost(sc) } {
+            sc_w64(sc, 0x200u64, 0x0008_0020u64)
+            sc_w64(sc, 0x208u64, 0x0008_0020u64)
+            assert as_i32(call_host(mut state, "NtDCompositionCreateConnection", 0u64, 0u64, conn_va, 0u64)) == ST_SUCCESS
+            let cid = state.active_conn_id
+            if state.conns.lookup(cid) is .Some(c) {
+                let u = c
+                u.event_handle = 0x501u64
+                state.conns.insert(cid, u)
+            }
+            sc_w32(sc, 0x150u64, ST_SUCCESS.cast_unsigned())
+            sc_w64(sc, 0x300u64, 17u64)
+            sc_w64(sc, 0x310u64, 1u64) // bump gen inside signal_event to simulate preempt-confirm race
+            assert as_i32(call_host(mut state, "NtDCompositionSyncWait", 0u64, 0u64, 0u64, 0u64)) == ST_SUCCESS
+            assert sc_r64(sc, 0x300u64) == 18u64
+            assert sc_r64(sc, 0x308u64) == 17u64
+
+            let cell = std.sync.Shared.new_mutex(Option<Win32uFState>.Some(move state))
+            provide { LeafWin32uFLease(std.sync.Shared.share(cell)) } {
+                let va = DISPATCH_BASE + 35u64 * DISPATCH_STRIDE
+                let r = try_dispatch_unlocked(va, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64))
+                assert r is .Handled(v) && as_i32(v) == ST_SUCCESS
+            }
+            assert sc_r64(sc, 0x300u64) == 19u64
+            assert sc_r64(sc, 0x308u64) == 18u64
+            let back = std.sync.Shared.with_mutex(cell) { mut cur => std.mem.take(mut cur) }
+            std.sync.Shared.release_mutex(move cell)
+            if back is .Some(st) { st.destroy_with_host() }
+        }
+    }
+}
