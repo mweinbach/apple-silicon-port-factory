@@ -969,17 +969,34 @@ priv layer WaveSetupApiBHost(
         let icon_va = sc.0
         let id_va = sc.0 + 8u64
         let p_va = sc.0 + 16u64
+        port_guest_mem.GuestMemSys.wr_u64(icon_va, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(id_va, 0u64)
         if !wb_stage_bytes(p_va, enc.view_of()) { return 0u64 }
         let a: [u64; 8] = [
             p_va, index.to_i64().cast_unsigned(), cx.to_i64().cast_unsigned(),
             cy.to_i64().cast_unsigned(), icon_va, id_va, 1u64, 0u64,
         ]
         let (rc, rep) = wb_dispatch_export("user32.dll", "PrivateExtractIconsW", a)
-        if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 > 0u64 {
-            port_guest_mem.GuestMemSys.rd_u64(icon_va)
-        } else {
-            0u64
+        let cnt = wb_lo32(rep.r0)
+        if rc == port_wave_abi.WAVE_HOST_OK && cnt > 0u32 && cnt != 0xFFFF_FFFFu32 {
+            let h = port_guest_mem.GuestMemSys.rd_u64(icon_va)
+            if h != 0u64 { return h }
         }
+        // `user32!PrivateExtractIconsW` cannot read builtin `shell32.dll` icon
+        // resources from its synthetic PE header; `shell32!SHDefExtractIconW`
+        // resolves the builtin shell icon catalog while preserving on-disk lookup.
+        if cx > 0i32 && cx == cy && cx <= 0xFFFFi32 {
+            port_guest_mem.GuestMemSys.wr_u64(icon_va, 0u64)
+            let sa: [u64; 6] = [
+                p_va, index.to_i64().cast_unsigned(), 0u64,
+                icon_va, 0u64, cx.to_i64().cast_unsigned() & 0xFFFFu64,
+            ]
+            let (src, srep) = wb_dispatch_export("shell32.dll", "SHDefExtractIconW", sa)
+            if src == port_wave_abi.WAVE_HOST_OK && wb_lo32(srep.r0) == 0u32 {
+                return port_guest_mem.GuestMemSys.rd_u64(icon_va)
+            }
+        }
+        0u64
     }
     fn destroy_icon(hicon: u64) {
         if hicon == 0u64 { return }

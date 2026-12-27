@@ -904,3 +904,54 @@ priv layer RunnerCryptoSec1Host(
     fn create_dialog_indirect_param(_hi: u64, _t: u64, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
     fn create_dialog_param(_hi: u64, _r: u64, _n: str, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
 }
+
+/// Dispatch `wldap32.dll` exports while holding one loader reference on
+/// `wldap32.dll` per active `ldap_startup` instance and releasing it on the
+/// matching `ldap_cleanup` so the module stays live until the last cleanup.
+priv fn dispatch_wldap32_w25(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    target: DispatchTarget,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.wldap32) }) {
+        .Ready(s) => move s
+        .Init => win32_wldap32.WldapState.new()
+        .Busy => return reentrant_busy_action(h, "win32-wldap32")
+    }
+    let before = win32_wldap32.startup_handle_count(st)
+    let res = win32_wldap32.dispatch_va(mut st, va, rcx, rdx, r8, r9, rsp)
+    let after = win32_wldap32.startup_handle_count(st)
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.wldap32, sg_h) }
+    if after != before {
+        with_mapper(h) { mut slot =>
+            if std.mem.take(mut slot) is .Some(m) {
+                if m.find_module_index("wldap32.dll") is .Some(idx) {
+                    let cur = m.state.modules[idx].ref_count
+                    let is_fixed = m.state.modules[idx].pinned || cur == port_mapper.PINNED_REF_COUNT
+                    if !is_fixed && cur > 0u32 {
+                        if after > before {
+                            for _ in 0u64..(after - before) {
+                                bump_module_ref_count(mut m.state.modules[idx])
+                            }
+                        } else {
+                            let drop_n = before - after
+                            m.state.modules[idx].ref_count = if drop_n >= cur.to_u64() {
+                                0u32
+                            } else {
+                                cur - drop_n.to_u32()
+                            }
+                        }
+                    }
+                }
+                slot = .Some(move m)
+            }
+        }
+    }
+    finish_opt_u64(h, target, res)
+}

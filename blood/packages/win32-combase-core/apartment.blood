@@ -77,6 +77,18 @@ priv fn retire_apartment(mut state: CombaseCoreState, apt: ApartmentId) needs {
     CombaseCoreHost.on_apartment_retired(apt.id, apt.is_mta)
 }
 
+/// Return `true` when the shared MTA will still have at least one active user
+/// (another initialized MTA thread or a `CoIncrementMTAUsage` cookie) after
+/// `tid` detaches (when `detaching_tid` is `true`) or immediately otherwise.
+pub fn will_mta_survive_detach(state: CombaseCoreState, tid: u32, detaching_tid: bool) -> bool {
+    if detaching_tid {
+        if state.thread_apts.lookup(tid) is .Some(prev) && prev.apt.is_mta {
+            return state.mta_users > 1u64
+        }
+    }
+    state.mta_users > 0u64
+}
+
 /// Detach `tid` from its COM apartment without invoking guest callbacks or
 /// retiring the apartment yet, returning any apartment whose last member left.
 pub fn detach_proxy_apartment(mut state: CombaseCoreState, tid: u32) -> Option<ApartmentId> {

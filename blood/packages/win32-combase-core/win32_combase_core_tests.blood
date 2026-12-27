@@ -800,7 +800,14 @@ test "apartments contexts activation factories and ps clsid" {
             assert(t_call_i32(mut st, "CoGetApartmentType", Win64Args.from_regs(apt, qual, 0u64, 0u64, 0u64)) == S_OK)
             assert((guest_rd_u32(apt) ?? 0u32).cast_signed() == APTTYPE_MTA)
             assert((guest_rd_u32(qual) ?? 0u32).cast_signed() == APTTYPEQUALIFIER_IMPLICIT_MTA)
+            let tid0 = CombaseCoreHost.current_thread_id()
+            assert(will_mta_survive_detach(st, tid0, false))
+            assert(will_mta_survive_detach(st, tid0, true))
+            set_proxy_apartment(mut st, tid0, .Some(true))
+            assert(will_mta_survive_detach(st, tid0, true))
+            let _ = detach_proxy_apartment(mut st, tid0)
             assert(t_call_i32(mut st, "CoDecrementMTAUsage", Win64Args.from_regs(cookie, 0u64, 0u64, 0u64, 0u64)) == S_OK)
+            assert(!will_mta_survive_detach(st, tid0, false))
             assert(t_call_i32(mut st, "CoGetApartmentType", Win64Args.from_regs(apt, qual, 0u64, 0u64, 0u64)) == CO_E_NOTINITIALIZED)
 
             // RoInitialize STA -> MAINSTA, reinit S_FALSE, mode mismatch RPC_E_CHANGED_MODE

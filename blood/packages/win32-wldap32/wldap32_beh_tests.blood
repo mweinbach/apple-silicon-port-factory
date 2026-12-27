@@ -63,15 +63,21 @@ test "wldap32 startup cleanup options and struct mirroring" {
         assert port_guest_mem.GuestMemSys.rd_u64(out1) == 0u64
 
         port_guest_mem.GuestMemSys.wr_u32(ver + 4u64, LAPI_MAJOR_VER1)
+        assert startup_handle_count(st) == 0u64
         assert dispatch_by_name(mut st, "ldap_startup", ver, out1, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert startup_handle_count(st) == 1u64
         assert dispatch_by_name(mut st, "ldap_startup", ver, out2, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert startup_handle_count(st) == 2u64
         let h1 = port_guest_mem.GuestMemSys.rd_u64(out1)
         let h2 = port_guest_mem.GuestMemSys.rd_u64(out2)
         assert h1 != 0u64 && h2 != 0u64 && h1 != h2
         assert dispatch_by_name(mut st, "ldap_cleanup", h1 ^ (1u64 << 40), 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_PARAM_ERROR.to_u64())
+        assert startup_handle_count(st) == 2u64
         assert dispatch_by_name(mut st, "ldap_cleanup", h1, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert startup_handle_count(st) == 1u64
         assert dispatch_by_name(mut st, "ldap_cleanup", h1, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_PARAM_ERROR.to_u64())
         assert dispatch_by_name(mut st, "ldap_cleanup", h2, 0u64, 0u64, 0u64, 0u64) == .Some(LDAP_SUCCESS.to_u64())
+        assert startup_handle_count(st) == 0u64
 
         let ld = ldap_init_a(mut st, 0u64, LDAP_PORT)
         assert ld != 0u64

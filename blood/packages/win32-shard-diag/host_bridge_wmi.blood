@@ -365,6 +365,27 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
             let dup = port_guest_mem.GuestMemSys.rd_u64(sc.0)
             if dup != 0u64 { return .Ok(dup) }
         }
+        // `DuplicateHandle` skips `TOKEN_HANDLE_TAG` in the runner and
+        // `DuplicateToken` requires `TOKEN_DUPLICATE` (absent on `TOKEN_QUERY`
+        // tokens). When `handle` is a live `uga.advapi32` token, clone a fresh
+        // backing token handle with the same type/impersonation level.
+        let qreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO)
+        qreq.subop = 10u64
+        qreq.flags = 1u16
+        qreq.a0 = handle
+        let qrep = port_wave_abi.WaveHostRep.zero()
+        if wb_call_raw(mut qreq, mut qrep, true) == port_wave_abi.WAVE_HOST_OK && qrep.r0 != 0u64 {
+            let creq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO)
+            creq.subop = 10u64
+            creq.flags = 2u16
+            creq.a0 = qrep.r1 & 0xFFu64
+            creq.a1 = (qrep.r1 >> 8u64) & 0xFFu64
+            creq.a2 = 0x0008u64 // TOKEN_QUERY
+            let crep = port_wave_abi.WaveHostRep.zero()
+            if wb_call_raw(mut creq, mut crep, true) == port_wave_abi.WAVE_HOST_OK && crep.r0 != 0u64 {
+                return .Ok(crep.r0)
+            }
+        }
         .Err(wb_err_or(rep.win32_err, WB_ERR_INVALID_HANDLE))
     }
     fn close_handle(handle: u64) -> bool { wb_close_handle(handle) }
@@ -705,12 +726,10 @@ priv layer WaveDiagWmi2Host(
     }
     fn load_datafile_message(path: str, msg_id: u32, lang_id: u16) -> Option<str> {
         let enc = win32_rt_base.utf8_to_utf16le_z(path)
-        let .Some(sc) = wb_scratch_alloc(enc.len() + 4096u64) else { return .None }
+        let .Some(sc) = wb_scratch_alloc(enc.len()) else { return .None }
         defer wb_scratch_free(sc)
-        let p_va = sc.0
-        let buf_va = sc.0 + enc.len()
-        if !wb_stage_bytes(p_va, enc.view_of()) { return .None }
-        let la: [u64; 3] = [p_va, 0u64, 2u64]
+        if !wb_stage_bytes(sc.0, enc.view_of()) { return .None }
+        let la: [u64; 3] = [sc.0, 0u64, 2u64]
         let (lrc, lrep) = wb_op(port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY, 0u64, la)
         if lrc != port_wave_abi.WAVE_HOST_OK || lrep.r0 == 0u64 { return .None }
         let hmod = lrep.r0
@@ -718,10 +737,7 @@ priv layer WaveDiagWmi2Host(
             let fa: [u64; 1] = [hmod]
             let _ = wb_op(port_wave_abi.WAVE_OP_LOADER_FREE_LIBRARY, 0u64, fa)
         }
-        let ma: [u64; 7] = [0x0A00u64, hmod, msg_id.to_u64(), lang_id.to_u64(), buf_va, 2048u64, 0u64]
-        let (mrc, mrep) = wb_op(port_wave_abi.WAVE_OP_LOCALE_FORMAT_MSG, 0u64, ma)
-        if mrc != port_wave_abi.WAVE_HOST_OK || mrep.r0 == 0u64 { return .None }
-        wb_read_wstr(buf_va, 2048u64)
+        wd_load_pe_msgtable_entry(hmod, msg_id, lang_id)
     }
     fn etw_event_write_transfer(
         reg_handle: u64,

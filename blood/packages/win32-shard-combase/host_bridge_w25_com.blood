@@ -675,11 +675,28 @@ priv fn wb_w25_try_internal_com_host(
         11u64 => wb_w25_malloc_spy_op(sh, req.rcx, req.rdx, req.r8)
         12u64 => {
             let tid = wb_current_tid()
-            let core_id = match wb_core_apt_for_tid(sh, SLOT_COMBASE_C, tid) {
-                .Some(a) => a.id
-                .None => 0u64
+            let c_timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_CORE)
+            let (core_id, mta_survives): (u64, bool) = sh.with { tbl =>
+                if tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, c_timeout) is .Claimed { lease, value } {
+                    let out: (u64, bool) = if !value.is_empty() {
+                        let cid = match win32_combase_core.current_apartment_id_for(value[0u64], tid) {
+                            .Some(a) => a.id
+                            .None => 0u64
+                        }
+                        let surv = req.rcx != 0u64
+                            && win32_combase_core.will_mta_survive_detach(value[0u64], tid, req.r9 != 0u64)
+                        (cid, surv)
+                    } else {
+                        (0u64, false)
+                    }
+                    tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
+                    out
+                } else {
+                    (0u64, false)
+                }
             }
-            let eff_id = if core_id != 0u64 { core_id } else { req.rdx }
+            let eff_id = if mta_survives { 0u64 } else if core_id != 0u64 { core_id } else { req.rdx }
+            let is_last = req.r8 != 0u64 && !mta_survives
             let kind: win32_combase_c.ApartmentKind = if req.rcx != 0u64 { .Mta } else { .Sta }
             let do_rot = false
             provide { WaveCombaseCHost(sh.share()) } {
@@ -687,7 +704,7 @@ priv fn wb_w25_try_internal_com_host(
                     if eff_id != 0u64 {
                         win32_combase_c.lifecycle_uninitialize_apartment(mut st, kind, eff_id)
                     }
-                    if req.r8 != 0u64 {
+                    if is_last {
                         do_rot = win32_combase_c.rot_cleanup_enabled(st)
                         win32_combase_c.clear_cleanup_flag(mut st, 2u32)
                     }
@@ -735,7 +752,7 @@ priv fn wb_w25_try_internal_com_host(
             if do_rot {
                 wb_w25_detach_rot_unlocked(sh, 0u64)
             }
-            if req.r8 != 0u64 {
+            if is_last {
                 wb_w25_at_host_shutdown()
             }
             if req.r9 != 0u64 {

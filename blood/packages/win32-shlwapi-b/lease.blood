@@ -437,6 +437,160 @@ priv fn shlb_message_box_check_ex_u(
     .Handled(ret)
 }
 
+priv fn shlb_vt_zone_add_page_u(
+    hpage: u64,
+    lparam: u64,
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBStateLease } {
+    let .Some(st) = ShlwapiBStateLease.take() else { return .StateUnavailable }
+    let ret = vt_zone_add_page(mut st, hpage, lparam)
+    ShlwapiBStateLease.put(move st)
+    .Handled(ret)
+}
+
+priv fn shlb_zone_clear_active_u() needs { ShlwapiBStateLease } {
+    if ShlwapiBStateLease.take() is .Some(st) {
+        st.zone_collecting = .None
+        st.in_zone = false
+        ShlwapiBStateLease.put(move st)
+    }
+}
+
+/// Unlocked `#383` `ZoneConfigureW` (`id == 150`): releases `ShlwapiBStateLease`
+/// across `inetcpl.cpl!AddInternetPropertySheetsEx` and `PropertySheetW` so
+/// synchronous `VT_ZONE_ADD_PAGE` (slot `25`) and dialog callbacks never trip
+/// `BUSY re-entrant` on slot `0x09`.
+priv fn shlb_zone_configure_w_u(
+    hwnd: u64,
+    url_va: u64,
+) -> ShlwapiBUnlockedResult needs { port_guest_mem.GuestMemSys, ShlwapiBHost, ShlwapiBStateLease } {
+    let .Some(st0) = ShlwapiBStateLease.take() else { return .StateUnavailable }
+    if st0.in_zone {
+        ShlwapiBStateLease.put(move st0)
+        set_last_error(ERR_BUSY)
+        return .Handled(0u64)
+    }
+    st0.in_zone = true
+    let cb = vtable_token(st0, VT_ZONE_ADD_PAGE)
+    ShlwapiBStateLease.put(move st0)
+    defer shlb_zone_clear_active_u()
+
+    if url_va == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(0u64)
+    }
+    let .Some(url_u) = checked_wide_units(url_va, INTERNET_MAX_URL_LENGTH - 1u64) else {
+        set_last_error(ERR_NOACCESS)
+        return .Handled(0u64)
+    }
+    if ShlwapiBHost.call_kernel(.HasLoader, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) == 0u64 {
+        return .Handled(0u64)
+    }
+    let cpl_va = shlb_alloc_w_str_u("inetcpl.cpl")
+    let hmod = if cpl_va == 0u64 { 0u64 } else { ShlwapiBHost.call_kernel(.LoadLibraryW, cpl_va, 0u64, 0u64, 0u64, 0u64, 0u64) }
+    shlb_free_unlocked(cpl_va)
+    if hmod == 0u64 {
+        return .Handled(0u64)
+    }
+    let entry = ShlwapiBHost.get_proc_address_guest(hmod, "AddInternetPropertySheetsEx", 0u16)
+    if entry == 0u64 {
+        let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Handled(0u64)
+    }
+    let prior = get_last_error()
+    let sh_va = shlb_alloc_w_str_u(SHLWAPI_DLL)
+    let sh_hinst = if sh_va == 0u64 { 0u64 } else { ShlwapiBHost.call_kernel(.GetModuleHandleW, sh_va, 0u64, 0u64, 0u64, 0u64, 0u64) }
+    shlb_free_unlocked(sh_va)
+    set_last_error(prior)
+
+    let buf = shlb_alloc_unlocked(512u64, true)
+    let sz_url_va = shlb_alloc_w_u(url_u.view_of())
+    if buf == 0u64 || sz_url_va == 0u64 {
+        shlb_free_unlocked(buf)
+        shlb_free_unlocked(sz_url_va)
+        let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+        return .Handled(0u64)
+    }
+    let iepsi = buf
+    let exposed = buf + 64u64
+    let clean = buf + 160u64
+    let view_pages = buf + 256u64
+    let acc_pages = buf + 384u64
+    let _ = wr_u32(iepsi, 0x40u32)
+    let _ = wr_u32(iepsi + 4u64, IEPSF_CONFIGURE_ZONES)
+    let _ = wr_u64(iepsi + 8u64, sz_url_va)
+    let _ = wr_u32(exposed, 0x60u32)
+    let _ = wr_u32(exposed + 4u64, PSH_PROPTITLE)
+    let _ = wr_u64(exposed + 8u64, hwnd)
+    let _ = wr_u64(exposed + 16u64, sh_hinst)
+    let _ = wr_u64(exposed + 32u64, IDS_ZONE_CAPTION)
+    let _ = wr_u64(exposed + 56u64, view_pages)
+    let _ = move_guest(clean, exposed, 0x60u64)
+
+    if ShlwapiBStateLease.take() is .Some(st1) {
+        st1.zone_collecting = .Some(ZonePageCollection { header_va: exposed, view_va: view_pages, accepted: [] })
+        ShlwapiBStateLease.put(move st1)
+    }
+    let _ = ShlwapiBHost.call_guest(entry, cb, exposed, 0u64, 0u64, iepsi, 0u64, 0u64, 0u64, 0u64)
+    let prop_hinst = rd_u64(exposed + 16u64) ?? sh_hinst
+    let final_hinst = if prop_hinst == hmod || prop_hinst == sh_hinst { prop_hinst } else { sh_hinst }
+    let final_cap = rd_u64(exposed + 32u64) ?? IDS_ZONE_CAPTION
+    let col_opt: Option<ZonePageCollection> = if ShlwapiBStateLease.take() is .Some(st2) {
+        let taken = std.mem.take(mut st2.zone_collecting)
+        ShlwapiBStateLease.put(move st2)
+        move taken
+    } else {
+        .None
+    }
+    if col_opt is .Some(col) {
+        let count = col.accepted.len()
+        for i in 0u64..count {
+            let _ = wr_u64(acc_pages + (i * 8u64), col.accepted[i])
+        }
+        if count > 0u64 {
+            let _ = wr_u64(clean + 16u64, final_hinst)
+            let _ = wr_u64(clean + 32u64, final_cap)
+            let _ = wr_u32(clean + 40u64, count.to_u32())
+            let _ = wr_u64(clean + 56u64, acc_pages)
+            let cap_va: u64 = 0u64
+            if final_hinst == sh_hinst && final_cap == IDS_ZONE_CAPTION {
+                if ShlwapiBHost.load_mui_string(SHLWAPI_DLL, "shlwapi.dll.mui", IDS_ZONE_CAPTION.to_u32()) is .Some(cu) {
+                    cap_va = shlb_alloc_w_u(cu.view_of())
+                    if cap_va != 0u64 { let _ = wr_u64(clean + 32u64, cap_va) }
+                }
+            }
+            let ps = ShlwapiBHost.call_comctl(.PropertySheetW, clean, 0u64, 0u64, 0u64)
+            if ps == 0xFFFF_FFFF_FFFF_FFFFu64 {
+                let err = get_last_error()
+                for i in 0u64..count {
+                    let _ = ShlwapiBHost.call_comctl(.DestroyPropertySheetPage, col.accepted[i], 0u64, 0u64, 0u64)
+                }
+                set_last_error(err)
+            }
+            shlb_free_unlocked(cap_va)
+        } else if sh_hinst == 0u64 {
+            set_last_error(ERR_RESOURCE_NAME_NOT_FOUND)
+        } else {
+            match ShlwapiBHost.load_mui_string(SHLWAPI_DLL, "shlwapi.dll.mui", IDS_ZONE_NO_PAGES_TEXT) {
+                .None => set_last_error(ERR_RESOURCE_NAME_NOT_FOUND)
+                .Some(tu) => {
+                    let t_va = shlb_alloc_w_u(tu.view_of())
+                    let c_va = match ShlwapiBHost.load_mui_string(SHLWAPI_DLL, "shlwapi.dll.mui", IDS_ZONE_NO_PAGES_TITLE) {
+                        .Some(cu) => shlb_alloc_w_u(cu.view_of())
+                        .None => 0u64
+                    }
+                    let _ = ShlwapiBHost.call_user(.MessageBoxW, hwnd, t_va, c_va, 0x10u64, 0u64, 0u64)
+                    shlb_free_unlocked(t_va)
+                    shlb_free_unlocked(c_va)
+                }
+            }
+        }
+    }
+    shlb_free_unlocked(buf)
+    shlb_free_unlocked(sz_url_va)
+    let _ = ShlwapiBHost.call_kernel(.FreeLibrary, hmod, 0u64, 0u64, 0u64, 0u64, 0u64)
+    .Handled(0u64)
+}
+
 /// Dispatch callback-invoking `win32_shlwapi_b` tokens under `ShlwapiBStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -469,6 +623,9 @@ pub fn try_dispatch_unlocked(
         if id == 139u32 {
             return shlb_message_box_check_ex_u(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), true)
         }
+        if id == 150u32 {
+            return shlb_zone_configure_w_u(a.rcx, a.rdx)
+        }
         if id == 199u32 {
             return shlb_message_box_help_a_u(a.rcx, a.rdx, a.r8, a.u32(3u64), a.i32(4u64), a.arg(5u64), a.u32(6u64))
         }
@@ -492,6 +649,9 @@ pub fn try_dispatch_unlocked(
         }
         if slot == VT_WAIT_CB_WRAPPER {
             return shlb_wait_cb_wrapper_u(a.rcx, a.rdx)
+        }
+        if slot == VT_ZONE_ADD_PAGE {
+            return shlb_vt_zone_add_page_u(a.rcx, a.rdx)
         }
     }
     .Fallback
