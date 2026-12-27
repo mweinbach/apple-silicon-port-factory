@@ -285,6 +285,96 @@ pub fn passive_create_section_from_bytes(
     .Ok(h)
 }
 
+/// Duplicate a passive `SEC_IMAGE` section or passive process handle.
+/// Returns `STATUS_SUCCESS` (0) or an NTSTATUS error; writes `0` to `out_va` on denial.
+pub fn passive_duplicate(
+    mut st: NtdllCState,
+    handle: u64,
+    desired: u32,
+    inherit: bool,
+    options: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(g) = st.passive.grants.lookup(handle) else { return STATUS_INVALID_HANDLE }
+    let same_access = (options & 2u32) != 0u32
+    let same_attrs = (options & 4u32) != 0u32
+    let close_src = (options & 1u32) != 0u32
+    let new_access: u32 = if same_access || (desired & 0x0200_0000u32) != 0u32 {
+        g.access
+    } else if g.is_process {
+        let m = desired & 0x001F_FFFFu32
+        if (desired & 0x1000_0000u32) != 0u32 { 0x001F_FFFFu32 } else { m }
+    } else {
+        passive_map_section_access(desired)
+    }
+    if !same_access && (desired & 0x0200_0000u32) == 0u32 && (new_access & (g.access ^ 0xFFFF_FFFFu32)) != 0u32 {
+        if out_va != 0u64 { let _ = wr_u64_checked(out_va, 0u64) }
+        return STATUS_ACCESS_DENIED
+    }
+    if out_va == 0u64 {
+        if close_src { let _ = try_close_handle(mut st, handle) }
+        return STATUS_SUCCESS
+    }
+    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    let hflags: u32 = if same_attrs {
+        st.handle_flags.lookup(handle) ?? 0u32
+    } else if inherit {
+        1u32
+    } else {
+        0u32
+    }
+    let prefix = if g.is_process { HANDLE_PREFIX_PASSIVE_PROC } else { HANDLE_PREFIX_PASSIVE_SEC }
+    let nh = alloc_handle(mut st, prefix, hflags)
+    if g.is_process {
+        let .Some(p_val) = st.passive.procs.remove(g.target_id) else {
+            let _ = st.handle_flags.remove(nh)
+            return STATUS_INVALID_HANDLE
+        }
+        let p = p_val
+        p.handles += 1u32
+        st.passive.procs.insert(g.target_id, move p)
+    } else {
+        let .Some(im_val) = st.passive.images.remove(g.target_id) else {
+            let _ = st.handle_flags.remove(nh)
+            return STATUS_INVALID_HANDLE
+        }
+        let im = im_val
+        im.handles += 1u32
+        im.refs += 1u32
+        st.passive.images.insert(g.target_id, move im)
+    }
+    st.passive.grants.insert(nh, PassiveGrant { is_process: g.is_process, target_id: g.target_id, access: new_access })
+    wr_u64_raw(out_va, nh)
+    if close_src { let _ = try_close_handle(mut st, handle) }
+    STATUS_SUCCESS
+}
+
+/// Internal hook: create a passive `SEC_IMAGE` section from guest buffer `(buf_va, buf_len)`
+/// and write the handle into `out_va`.
+pub fn passive_create_section_from_guest(
+    mut st: NtdllCState,
+    desired: u32,
+    buf_va: u64,
+    buf_len: u64,
+    handle_flags: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    if out_va == 0u64 || !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    if buf_va == 0u64 || buf_len == 0u64 || buf_len > PASSIVE_MAX_IMAGE_BYTES {
+        return 0xC000_007Bu32
+    }
+    let .Some(raw) = rd_bytes_checked(buf_va, buf_len) else {
+        return STATUS_ACCESS_VIOLATION
+    }
+    match passive_create_section_from_bytes(mut st, desired, raw.view_of(), handle_flags) {
+        .Ok(h) => {
+            wr_u64_raw(out_va, h)
+            STATUS_SUCCESS
+        }
+        .Err(e) => e
+    }
+}
+
 pub fn nt_create_process_ex(
     mut st: NtdllCState,
     out_va: u64,

@@ -153,13 +153,19 @@ priv layer WaveNtdllDHost(
     }
     fn handle_query_sync(h: u64, kind: u32) -> win32_ntdll_d.SyncQueryRes {
         if kind != win32_ntdll_d.SYNC_KIND_EVENT { return .Err(WH_ST_NOT_SUPPORTED) }
-        match wh_event_query(h) {
-            .Some((signaled, manual_reset, _)) => .Pair {
+        match wh_event_query_status(h) {
+            .Ok((signaled, manual_reset, _)) => .Pair {
                 first: if manual_reset { 0i32 } else { 1i32 }
                 second: if signaled { 1i32 } else { 0i32 }
                 width: 4u32
             }
-            .None => if wh_handle_kind(h).is_some() { .Err(WH_ST_OBJECT_TYPE_MISMATCH) } else { .Err(WH_ST_INVALID_HANDLE) }
+            .Err(st) => if st == WH_ST_ACCESS_DENIED {
+                .Err(WH_ST_ACCESS_DENIED)
+            } else if wh_handle_kind(h).is_some() {
+                .Err(WH_ST_OBJECT_TYPE_MISMATCH)
+            } else {
+                .Err(WH_ST_INVALID_HANDLE)
+            }
         }
     }
     fn handle_open_sync(kind: u32, access: u32, name: str, obj_flags: u32) -> win32_ntdll_d.HandleStatus {
@@ -224,8 +230,12 @@ priv layer WaveNtdllDHost(
             WH_ST_INVALID_HANDLE
         }
     }
-    fn thread_queue_native_apc(h: u64, has_cb: bool, cb: u64, a0: u64, _b: u64, _c: u64) -> i32 {
+    fn thread_queue_native_apc(h: u64, has_cb: bool, cb: u64, a0: u64, b: u64, c: u64) -> i32 {
         if !has_cb { return wh_w25_thread_alert_handle(h) }
+        let tid = wh_w25_cur_tid()
+        let has_extra = b != 0u64 || c != 0u64
+        if has_extra { wh_v2_sh_set_pair(WH_W25_SHK_APC_EXTRA, tid, b, c) }
+        defer { if has_extra { wh_shared_remove(WH_W25_SHK_APC_EXTRA, tid) } }
         let a: [u64; 3] = [cb, h, a0]
         let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_QUEUE_USER_APC, 0u64, a, WH_ERR_NOT_SUPPORTED)
         if ok { WH_ST_SUCCESS } else { wh_win32_to_nt(err) }

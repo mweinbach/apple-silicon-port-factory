@@ -516,6 +516,175 @@ pub fn k32_peek_console_input_a(mut st: Kernel32EState, h: u64, dst: u64, len: u
     read_input_impl(mut st, h, dst, len, cnt, CONSOLE_READ_NOREMOVE | CONSOLE_READ_NOWAIT, true)
 }
 
+priv fn conio_ext_pair(scan: u16, ctrl: u32) -> (u8, u8) {
+    let enhanced = (ctrl & 0x0100u32) != 0u32
+    let has_ctrl = (ctrl & 0x000Cu32) != 0u32
+    let has_alt = (ctrl & 0x0003u32) != 0u32
+    let prefix: u8 = if enhanced && !has_alt { 0xE0u8 } else { 0u8 }
+    let code: u8 = if enhanced && has_ctrl {
+        match scan {
+            0x47u16 => 0x77u8
+            0x48u16 => 0x8Du8
+            0x49u16 => 0x84u8
+            0x4Bu16 => 0x73u8
+            0x4Du16 => 0x74u8
+            0x4Fu16 => 0x75u8
+            0x50u16 => 0x91u8
+            0x51u16 => 0x76u8
+            0x52u16 => 0x92u8
+            0x53u16 => 0x93u8
+            _ => (scan & 0xFFu16).to_u8()
+        }
+    } else if enhanced && has_alt {
+        match scan {
+            0x47u16 => 0x97u8
+            0x48u16 => 0x98u8
+            0x49u16 => 0x99u8
+            0x4Bu16 => 0x9Bu8
+            0x4Du16 => 0x9Du8
+            0x4Fu16 => 0x9Fu8
+            0x50u16 => 0xA0u8
+            0x51u16 => 0xA1u8
+            0x52u16 => 0xA2u8
+            0x53u16 => 0xA3u8
+            _ => (scan & 0xFFu16).to_u8()
+        }
+    } else {
+        (scan & 0xFFu16).to_u8()
+    }
+    (prefix, code)
+}
+
+priv fn conio_is_key_event_usable(r: InputRecord) -> bool {
+    if !rec_is_down(r) { return false }
+    if r.words[7] != 0u16 { return true }
+    let vk = r.words[5]
+    if vk == 0x10u16 || vk == 0x11u16 || vk == 0x12u16 || vk == 0x14u16 || vk == 0x90u16 || vk == 0x91u16 {
+        return false
+    }
+    r.words[6] != 0u16
+}
+
+priv fn conio_pop_one_record(mut state: Kernel32EState) -> Option<InputRecord> needs { Kernel32EHost } {
+    let idx: u64 = 0u64
+    let n = state.console_input.records.len()
+    while idx < n && !conio_is_key_event_usable(state.console_input.records[idx]) {
+        idx += 1u64
+    }
+    if idx >= n {
+        if n > 0u64 {
+            state.console_input.records = Vec.new()
+            refresh_input_ready(state)
+        }
+        return .None
+    }
+    let rec = state.console_input.records[idx]
+    let next_recs: Vec<InputRecord> = Vec.with_capacity(n - idx)
+    if rec.words[4] > 1u16 {
+        let rem = rec
+        rem.words[4] = rem.words[4] - 1u16
+        next_recs.push(rem)
+    }
+    for i in (idx + 1u64)..n {
+        next_recs.push(state.console_input.records[i])
+    }
+    state.console_input.records = move next_recs
+    refresh_input_ready(state)
+    .Some(rec)
+}
+
+/// Internal host hook for `<conio.h>` against the virtual console queue:
+/// - `op == 0`: non-consuming `_kbhit` (`1` if a usable keydown is queued, else `0`).
+/// - `op == 1`: pop 1 narrow key (encoding UTF-16 via active console CP, combining
+///   adjacent surrogate pairs), writing bytes into `out_va[0..len]` and returning `len`.
+/// - `op == 2`: pop 1 wide key, writing `u16` unit(s) into `out_va` and returning unit count.
+pub fn k32_conio_key_op(
+    mut state: Kernel32EState,
+    handle: u64,
+    op: u32,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Ok((cp, _)) = resolve_input_handle(state, handle, CONSOLE_READ) else { return 0u64 }
+    if state.console_input.closed { return 0u64 }
+    if op == 0u32 {
+        for i in 0u64..state.console_input.records.len() {
+            if conio_is_key_event_usable(state.console_input.records[i]) { return 1u64 }
+        }
+        return 0u64
+    }
+    if out_va == 0u64 { return 0u64 }
+    let .Some(rec) = conio_pop_one_record(mut state) else { return 0u64 }
+    let uchar = rec.words[7]
+    if uchar == 0u16 {
+        let (pfx, code) = conio_ext_pair(rec.words[6], rec_flags(rec))
+        if op == 1u32 {
+            port_guest_mem.GuestMemSys.wr_u8(out_va, pfx)
+            port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, code)
+        } else {
+            port_guest_mem.GuestMemSys.wr_u16(out_va, pfx.to_u16())
+            port_guest_mem.GuestMemSys.wr_u16(out_va + 2u64, code.to_u16())
+        }
+        return 2u64
+    }
+    if op == 2u32 {
+        port_guest_mem.GuestMemSys.wr_u16(out_va, uchar)
+        return 1u64
+    }
+    let units: Vec<u16> = Vec.with_capacity(2u64)
+    units.push(uchar)
+    if uchar >= 0xD800u16 && uchar <= 0xDBFFu16 {
+        let n = state.console_input.records.len()
+        let j: u64 = 0u64
+        while j < n && !conio_is_key_event_usable(state.console_input.records[j]) { j += 1u64 }
+        if j < n {
+            let lo = state.console_input.records[j].words[7]
+            if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                let _ = conio_pop_one_record(mut state)
+                units.push(lo)
+            }
+        }
+    }
+    if cp == 65001u32 {
+        let cp_val: u32 = if units.len() == 2u64 {
+            0x1_0000u32 + (((units[0].to_u32() - 0xD800u32) << 10u32) | (units[1].to_u32() - 0xDC00u32))
+        } else {
+            units[0].to_u32()
+        }
+        if cp_val < 0x80u32 {
+            port_guest_mem.GuestMemSys.wr_u8(out_va, cp_val.to_u8())
+            return 1u64
+        } else if cp_val < 0x800u32 {
+            port_guest_mem.GuestMemSys.wr_u8(out_va, (0xC0u32 | (cp_val >> 6u32)).to_u8())
+            port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, (0x80u32 | (cp_val & 0x3Fu32)).to_u8())
+            return 2u64
+        } else if cp_val < 0x1_0000u32 {
+            port_guest_mem.GuestMemSys.wr_u8(out_va, (0xE0u32 | (cp_val >> 12u32)).to_u8())
+            port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, (0x80u32 | ((cp_val >> 6u32) & 0x3Fu32)).to_u8())
+            port_guest_mem.GuestMemSys.wr_u8(out_va + 2u64, (0x80u32 | (cp_val & 0x3Fu32)).to_u8())
+            return 3u64
+        } else {
+            port_guest_mem.GuestMemSys.wr_u8(out_va, (0xF0u32 | (cp_val >> 18u32)).to_u8())
+            port_guest_mem.GuestMemSys.wr_u8(out_va + 1u64, (0x80u32 | ((cp_val >> 12u32) & 0x3Fu32)).to_u8())
+            port_guest_mem.GuestMemSys.wr_u8(out_va + 2u64, (0x80u32 | ((cp_val >> 6u32) & 0x3Fu32)).to_u8())
+            port_guest_mem.GuestMemSys.wr_u8(out_va + 3u64, (0x80u32 | (cp_val & 0x3Fu32)).to_u8())
+            return 4u64
+        }
+    }
+    match Kernel32EHost.encode_cp(cp, units.view_of()) {
+        .Ok(enc) => {
+            let cnt = min_u64(enc.bytes.len(), 8u64)
+            for k in 0u64..cnt {
+                port_guest_mem.GuestMemSys.wr_u8(out_va + k, enc.bytes[k])
+            }
+            cnt
+        }
+        .Err(_) => {
+            port_guest_mem.GuestMemSys.wr_u8(out_va, if uchar < 0x80u16 { uchar.to_u8() } else { 0x3Fu8 })
+            1u64
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Command history exports (9 exports) & helper
 // ---------------------------------------------------------------------------

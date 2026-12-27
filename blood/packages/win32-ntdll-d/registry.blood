@@ -199,7 +199,10 @@ pub fn reg_open_read_key(
     }
     let sub = reg_checked_subkey(sub_in)?
     match NtdllDHost.reg_native_open(root, sub, access, inherit) {
-        .Ok { handle, .. } => handle
+        .Ok { handle, .. } => {
+            if inherit { let _ = NtdllDHost.handle_set_flags(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+            handle
+        }
         .Err(code) => fail .Code(reg_error(root, code))
     }
 }
@@ -403,10 +406,10 @@ priv fn reg_key_info_inner(
         push_le_u32(mut header, offset)
         push_le_u32(mut header, cls)
         push_le_u32(mut header, record.subkeys)
-        push_le_u32(mut header, record.max_name)
-        push_le_u32(mut header, record.max_class)
+        push_le_u32(mut header, std.u32.saturating_mul(record.max_name, 2u32))
+        push_le_u32(mut header, std.u32.saturating_mul(record.max_class, 2u32))
         push_le_u32(mut header, record.values)
-        push_le_u32(mut header, record.max_value_name)
+        push_le_u32(mut header, std.u32.saturating_mul(record.max_value_name, 2u32))
         push_le_u32(mut header, record.max_value_data)
         tail = move c
     } else if class == 3u32 {
@@ -416,9 +419,9 @@ priv fn reg_key_info_inner(
         push_le_u64(mut header, record.modified)
         push_le_u32(mut header, 0u32)
         push_le_u32(mut header, record.subkeys)
-        push_le_u32(mut header, record.max_name)
+        push_le_u32(mut header, std.u32.saturating_mul(record.max_name, 2u32))
         push_le_u32(mut header, record.values)
-        push_le_u32(mut header, record.max_value_name)
+        push_le_u32(mut header, std.u32.saturating_mul(record.max_value_name, 2u32))
         push_le_u32(mut header, record.max_value_data)
         push_le_u32(mut header, n)
         push_le_u32(mut header, 0u32)

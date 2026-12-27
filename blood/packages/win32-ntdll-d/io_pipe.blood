@@ -227,6 +227,7 @@ priv fn nt_create_named_pipe_inner(
                 }
             }
         }
+        set_last_error(0u32)
         match NtdllDHost.pipe_create_w(
             win_path, open_mode, pipe_mode,
             win_max, outbound_quota, inbound_quota, timeout_ms, inherit,
@@ -237,7 +238,8 @@ priv fn nt_create_named_pipe_inner(
                 return st
             }
             .Ok { handle: h, last_error } => {
-                if last_error != ERROR_ALREADY_EXISTS {
+                let eff_err = if last_error != 0u32 { last_error } else { get_last_error() }
+                if eff_err != ERROR_ALREADY_EXISTS {
                     let _ = NtdllDHost.handle_close(h)
                     write_iosb_status(io_status_block, STATUS_OBJECT_NAME_NOT_FOUND)
                     return STATUS_OBJECT_NAME_NOT_FOUND
@@ -247,6 +249,7 @@ priv fn nt_create_named_pipe_inner(
             }
         }
     } else {
+        set_last_error(0u32)
         match NtdllDHost.pipe_create_w(
             win_path, open_mode, pipe_mode,
             win_max, outbound_quota, inbound_quota, timeout_ms, inherit,
@@ -257,8 +260,9 @@ priv fn nt_create_named_pipe_inner(
                 return st
             }
             .Ok { handle: h, last_error } => {
+                let eff_err = if last_error != 0u32 { last_error } else { get_last_error() }
                 handle = h
-                info = if last_error == ERROR_ALREADY_EXISTS { FILE_OPENED } else { FILE_CREATED }
+                info = if eff_err == ERROR_ALREADY_EXISTS { FILE_OPENED } else { FILE_CREATED }
             }
         }
     }

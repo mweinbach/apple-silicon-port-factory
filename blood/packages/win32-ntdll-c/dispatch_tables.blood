@@ -282,10 +282,21 @@ pub fn export_id_from_va(va: u64) -> Option<u32> {
     export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va)
 }
 
-/// True iff `va` lies on a default-band export token or internal `NtUser` routing thunk.
+/// Decode a non-exported internal host-bridge hook VA into slot index `0..INTERNAL_HOOK_COUNT`.
+pub fn internal_hook_from_va(va: u64) -> Option<u32> {
+    if va < INTERNAL_HOOK_BASE { return .None }
+    let delta = va - INTERNAL_HOOK_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let idx = delta / DISPATCH_STRIDE
+    if idx >= INTERNAL_HOOK_COUNT { return .None }
+    .Some(idx.to_u32())
+}
+
+/// True iff `va` lies on a default-band export token, internal `NtUser` thunk, or internal hook.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(va).is_some()
         || ntuser_thunk_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || internal_hook_from_va(va).is_some()
 }
 
 priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {

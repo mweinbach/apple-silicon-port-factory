@@ -80,11 +80,11 @@ pub fn write_io_status_block(
     if addr == 0 {
         return false
     }
-    let buf: [u8; 16] = [0u8; 16]
-    std.bytes.store_u32_le_slice(mut buf, 0, status.cast_unsigned())
-    std.bytes.store_u32_le_slice(mut buf, 4, 0u32)
-    std.bytes.store_u64_le_slice(mut buf, 8, information)
-    guest_write_bytes(addr, buf)
+    let .Some(info_va) = (try std.u64.checked_add(addr, 8u64)).ok() else {
+        return false
+    }
+    // Preserve the 4-byte padding at `+4` on Win64 `IO_STATUS_BLOCK`.
+    guest_write_u32(addr, status.cast_unsigned()) && guest_write_u64(info_va, information)
 }
 
 priv fn handle_flags_from_obj_attrs(attrs: u32) -> u32 {
@@ -325,6 +325,7 @@ pub fn nt_duplicate_object(
                         _ => desired_access
                     }
                     if (want & (std.u32.MAX ^ src_acc)) != 0u32 {
+                        let _ = guest_write_u64(target_handle_va, 0u64)
                         return STATUS_ACCESS_DENIED
                     }
                     .Some(want)

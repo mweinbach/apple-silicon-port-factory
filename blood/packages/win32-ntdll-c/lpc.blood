@@ -687,14 +687,34 @@ pub fn lpc_query_object(st: NtdllCState, handle: u64, flags: u32) -> Option<Owne
 }
 
 pub fn lpc_on_thread_exit(mut st: NtdllCState, tid: u64) {
-    let .Some(list) = st.lpc.notices.remove(tid) else { return }
+    let _ = lpc_on_thread_exit_notified(mut st, tid)
+}
+
+pub fn lpc_on_thread_exit_notified(mut st: NtdllCState, tid: u64) -> bool {
+    let .Some(list) = st.lpc.notices.remove(tid) else { return false }
+    let sent = false
     for n in list {
         if lpc_link_for(st, n.endpoint) is .Ok(link) {
             let buf = zero_vec(8u64)
             vec_put_u64_le(mut buf, 0u64, n.created)
             lpc_notify(mut st, link, n.endpoint, LPC_CLIENT_DIED, n.sender, buf.view_of())
+            sent = true
         }
     }
+    sent
+}
+
+/// Probe wait state of an LPC/ALPC port handle:
+/// `0` = not signaled, `1` = signaled, `2` = invalid handle, `3` = not a waitable port.
+pub fn lpc_port_wait_state(st: NtdllCState, handle: u64) -> u64 {
+    let .Some(g) = st.lpc.handles.lookup(handle) else { return 2u64 }
+    let .Some(p) = st.lpc.ports.get_view(g.port_id) else { return 2u64 }
+    if p.cfg.alpc && (p.cfg.flags & 0x4_0000u32) == 0u32 { return 3u64 }
+    let ep = p.endpoint
+    for i in 0u64..st.lpc.queue.len() {
+        if route_matches(st.lpc.queue[i].route, ep) { return 1u64 }
+    }
+    0u64
 }
 
 priv fn lpc_enqueue(

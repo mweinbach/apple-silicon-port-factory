@@ -31,6 +31,11 @@ pub const NTUSER_THUNK_COUNT: u64 = 34u64
 /// Exclusive upper bound of internal `NtUser` routing thunks.
 pub const NTUSER_THUNK_END: u64 = NTUSER_THUNK_BASE + (NTUSER_THUNK_COUNT * DISPATCH_STRIDE)
 
+/// Non-exported internal host-bridge hook VA band (`0xFFFF_4000_1E02_0000`, stride 16).
+pub const INTERNAL_HOOK_BASE: u64 = DISPATCH_BASE + 0x0002_0000u64
+/// Number of internal non-exported hook slots (not registered in `DllRegistry`).
+pub const INTERNAL_HOOK_COUNT: u64 = 8u64
+
 /// Offset from `rsp` to the 5th Win64 argument (`x86_interp.HostCall`).
 pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
 
@@ -438,12 +443,31 @@ pub fn query_object_info(st: NtdllCState, handle: u64) -> Option<OwnedObjectInfo
     .None
 }
 
+/// Update `HANDLE_FLAG_*` bits for a live `win32_ntdll_c`-owned handle.
+pub fn set_handle_flags(mut st: NtdllCState, handle: u64, mask: u32, flags: u32) -> bool {
+    if st.destroyed || !has_live_handle(st, handle) { return false }
+    let cur = st.handle_flags.lookup(handle) ?? 0u32
+    let next = (cur & (0xFFFF_FFFFu32 ^ mask)) | (flags & mask)
+    if next == 0u32 {
+        let _ = st.handle_flags.remove(handle)
+    } else {
+        st.handle_flags.insert(handle, next)
+    }
+    true
+}
+
 /// Deliver `LPC_CLIENT_DIED` notices and drop thread-local UI language preferences
 /// for exiting guest thread `tid`.
 pub fn on_thread_exit(mut st: NtdllCState, tid: u64) {
-    if st.destroyed { return }
-    lpc_on_thread_exit(mut st, tid)
+    let _ = on_thread_exit_notified(mut st, tid)
+}
+
+/// Like `on_thread_exit`, returning `true` iff at least one `LPC_CLIENT_DIED` notice was queued.
+pub fn on_thread_exit_notified(mut st: NtdllCState, tid: u64) -> bool {
+    if st.destroyed { return false }
+    let sent = lpc_on_thread_exit_notified(mut st, tid)
     let _ = st.locale.thread_prefs.remove(tid)
+    sent
 }
 
 /// Allocate the next unique handle under `prefix` (non-zero lower 32 bits).

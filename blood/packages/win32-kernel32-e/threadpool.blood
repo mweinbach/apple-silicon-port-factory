@@ -117,6 +117,8 @@ priv fn bool_from_status(
 ) -> i32 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
     if status == STATUS_SUCCESS {
         WIN32_TRUE
+    } else if status == STATUS_TOO_MANY_THREADS {
+        fail_bool(565u32)
     } else {
         fail_bool(Kernel32EHost.ntstatus_to_dos_error(status))
     }
@@ -1097,12 +1099,51 @@ priv fn parse_tp_env(
     })
 }
 
+pub fn count_disassociated_owner(state: Kernel32EState, owner_kind: u32, owner_handle: u64) -> u64 {
+    if owner_kind == 0u32 || owner_handle == 0u64 { return 0u64 }
+    let total: u64 = 0u64
+    let ks = state.cb_instances.keys_view()
+    for i in 0u64..ks.len() {
+        if state.cb_instances.get_view(ks[i]) is .Some(stack) {
+            let sv = stack.view_of()
+            for j in 0u64..sv.len() {
+                let inst = sv[j]
+                if inst.disassociated && inst.owner_kind == owner_kind && inst.owner_handle == owner_handle {
+                    total += 1u64
+                }
+            }
+        }
+    }
+    total
+}
+
+pub fn k32_create_native_threadpool_io(
+    mut state: Kernel32EState,
+    fl: u64,
+    pfnio: u64,
+    pv: u64,
+    pcbe: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    create_threadpool_io_impl(mut state, fl, pfnio, pv, pcbe, true)
+}
+
 pub fn k32_create_threadpool_io(
     mut state: Kernel32EState,
     fl: u64,
     pfnio: u64,
     pv: u64,
     pcbe: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    create_threadpool_io_impl(mut state, fl, pfnio, pv, pcbe, false)
+}
+
+priv fn create_threadpool_io_impl(
+    mut state: Kernel32EState,
+    fl: u64,
+    pfnio: u64,
+    pv: u64,
+    pcbe: u64,
+    native: bool,
 ) -> u64 needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
     if fl == 0u64 || fl == INVALID_HANDLE_VALUE || pfnio == 0u64 {
         return fail_null(ERROR_INVALID_PARAMETER)
@@ -1116,7 +1157,7 @@ pub fn k32_create_threadpool_io(
     state.tp_ios.insert(handle, TpIoObj {
         file_handle: fl
         bound: true
-        native: false
+        native
         cb_va: pfnio
         ctx: pv
         pool: env.pool
@@ -1194,6 +1235,54 @@ pub fn dispatch_tp_io_completion(
     io.queued.push(TpIoQueuedCompletion { overlapped, nt_status, bytes, generation: gen })
     state.tp_ios.insert(pio, move io)
     true
+}
+
+/// Pop one queued completion from `pio` without invoking the callback (so `port-runner`
+/// can run guest callbacks with `SLOT_KERNEL32_E` unlocked). Writes 8 `u64` words to
+/// `out_va`: `[cb_va, ctx, pool, finalizer, flags(lf | native<<1), overlapped, nt_status, bytes]`.
+pub fn pop_tp_io_item(
+    mut state: Kernel32EState,
+    pio: u64,
+    out_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 { return 0u64 }
+    let .Some(raw) = state.tp_ios.remove(pio) else { return 0u64 }
+    let io = move raw
+    if io.queued.is_empty() {
+        state.tp_ios.insert(pio, move io)
+        return 0u64
+    }
+    let item = io.queued[0]
+    let rest: Vec<TpIoQueuedCompletion> = Vec.with_capacity(io.queued.len() - 1u64)
+    for i in 1u64..io.queued.len() { rest.push(io.queued[i]) }
+    io.queued = move rest
+    io.running_callbacks += 1u64
+    let flags: u64 = (if io.long_function { 1u64 } else { 0u64 }) | (if io.native { 2u64 } else { 0u64 })
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 0u64, io.cb_va)
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, io.ctx)
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 16u64, io.pool)
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 24u64, io.finalizer)
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 32u64, flags)
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 40u64, item.overlapped)
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 48u64, item.nt_status)
+    port_guest_mem.GuestMemSys.wr_u64(out_va + 56u64, item.bytes)
+    state.tp_ios.insert(pio, move io)
+    1u64
+}
+
+/// Decrement `running_callbacks` (and `disassociated`) after an unlocked `TpIo` callback finishes.
+pub fn finish_tp_io_item(mut state: Kernel32EState, pio: u64, detached: bool) {
+    if state.tp_ios.remove(pio) is .Some(rio) {
+        let mio = move rio
+        if mio.running_callbacks > 0u64 { mio.running_callbacks -= 1u64 }
+        if detached && mio.disassociated > 0u64 { mio.disassociated -= 1u64 }
+        state.tp_ios.insert(pio, move mio)
+    }
+}
+
+/// Return the owning `PTP_POOL` handle for `pio` (or `0` when absent/default pool).
+pub fn tp_io_pool_of(state: Kernel32EState, pio: u64) -> u64 {
+    if state.tp_ios.get_view(pio) is .Some(io) { io.pool } else { 0u64 }
 }
 
 /// Wait for (and deterministically drain queued) callbacks on `pio`.

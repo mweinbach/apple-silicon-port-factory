@@ -251,11 +251,14 @@ priv fn wd_watch_capture(kind: u64, addr: u64, len: u64) -> Option<u64> needs {
     if wb_lo32(rep.r2) != 0x1000u32 { return .None }
     let .Ok(reg_end) = try std.u64.checked_add(rep.r0, rep.r1) else { return .None }
     if addr < rep.r0 || end > reg_end { return .None }
+    let (grc, grep) = wb_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 3u64, a)
+    let vm_gen: u64 = if grc == port_wave_abi.WAVE_HOST_OK && grep.r0 != 0u64 { grep.r1 } else { 0u64 }
     let tok = wd_alloc_luid()
     if tok == 0u64 { return .None }
-    let b = std.bytes.Bytes.with_capacity(16u64)
+    let b = std.bytes.Bytes.with_capacity(24u64)
     b.push_u64_le(rep.r0)
     b.push_u64_le(rep.r3)
+    b.push_u64_le(vm_gen)
     if wd_sh_reg(kind, tok, addr, len, b.view_of()) { .Some(tok) } else { .None }
 }
 
@@ -272,7 +275,15 @@ priv fn wd_watch_live(kind: u64, token: u64) -> bool needs {
     let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_MEM_QUERY_REGION, 0u64, a)
     if rc != port_wave_abi.WAVE_HOST_OK { return false }
     let .Ok(reg_end) = try std.u64.checked_add(rep.r0, rep.r1) else { return false }
-    wb_lo32(rep.r2) == 0x1000u32 && addr >= rep.r0 && end <= reg_end && rep.r3 == orig_r3
+    if wb_lo32(rep.r2) != 0x1000u32 || addr < rep.r0 || end > reg_end || rep.r3 != orig_r3 { return false }
+    if extra.len() >= 24u64 {
+        let orig_gen = std.bytes.load_u64_le(extra.view_of(), 16u64)
+        if orig_gen != 0u64 {
+            let (grc, grep) = wb_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 3u64, a)
+            if grc != port_wave_abi.WAVE_HOST_OK || grep.r0 == 0u64 || grep.r1 != orig_gen { return false }
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------

@@ -306,11 +306,24 @@ priv fn override_id_from_va(va: u64) -> Option<u64> {
     .Some(id)
 }
 
-/// Return `true` iff `va` maps to one of the 200 default export tokens, `CONSOLE_WNDPROC_VA`, or an override.
+priv const INTERNAL_DISPATCH_BASE: u64 = DISPATCH_BASE + 0x0003_0000u64
+priv const INTERNAL_EXPORT_COUNT: u64 = 9u64
+
+priv fn internal_id_from_va(va: u64) -> Option<u64> {
+    if va < INTERNAL_DISPATCH_BASE { return .None }
+    let delta = va - INTERNAL_DISPATCH_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let id = delta / DISPATCH_STRIDE
+    if id >= INTERNAL_EXPORT_COUNT { return .None }
+    .Some(id)
+}
+
+/// Return `true` iff `va` maps to one of the 200 default export tokens, `CONSOLE_WNDPROC_VA`, an override, or an internal hook.
 pub fn is_dispatch_va(va: u64) -> bool {
     va == CONSOLE_WNDPROC_VA
         || export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
         || override_id_from_va(va).is_some()
+        || internal_id_from_va(va).is_some()
 }
 
 /// Register all 200 `kernel32.dll` exports at `base_va + id * stride` (never `kernelbase.dll`).
@@ -664,6 +677,23 @@ pub fn dispatch_va_at_with_host(
             16u64 => .Some(bool_to_rax(k32_set_console_cp(mut state, low_u32(a.rcx))))
             17u64 => .Some(bool_to_rax(k32_set_console_output_cp(mut state, low_u32(a.rcx))))
             18u64 => .Some(bool_to_rax(console_set_title(mut state, a.rcx, true)))
+            _ => .None
+        }
+    }
+    if internal_id_from_va(va) is .Some(iid) {
+        return match iid {
+            0u64 => .Some(begin_callback_instance(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9 != 0u64))
+            1u64 => .Some(if end_callback_instance(mut state, a.rcx) { 1u64 } else { 0u64 })
+            2u64 => .Some(count_disassociated_owner(state, low_u32(a.rcx), a.rdx))
+            3u64 => .Some(k32_create_native_threadpool_io(mut state, a.rcx, a.rdx, a.r8, a.r9))
+            4u64 => .Some(if dispatch_tp_io_completion(mut state, a.rcx, a.rdx, a.r8, a.r9) { 1u64 } else { 0u64 })
+            5u64 => .Some(pop_tp_io_item(mut state, a.rcx, a.rdx))
+            6u64 => {
+                finish_tp_io_item(mut state, a.rcx, a.rdx != 0u64)
+                .Some(0u64)
+            }
+            7u64 => .Some(k32_conio_key_op(mut state, a.rcx, low_u32(a.rdx), a.r8))
+            8u64 => .Some(tp_io_pool_of(state, a.rcx))
             _ => .None
         }
     }

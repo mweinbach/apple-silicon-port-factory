@@ -207,7 +207,9 @@ test "p1 behavioral OpenProcess IsDebuggerPresent GetComputerNameW and console m
         assert (guest_read_u64(pbi_va + 32u64) ?? 0u64) == 0x1000u64
         assert get_exit_code_process(nt, hp, info_va) == 1u32
         assert (guest_read_u32(info_va) ?? 0u32) == STILL_ACTIVE
-        assert wait_for_single_object(mut state, mut nt, hp, 0u32) == WAIT_TIMEOUT
+        // `hp` was opened with `0x0200` (lacking `SYNCHRONIZE`), so waiting must be denied.
+        assert wait_for_single_object(mut state, mut nt, hp, 0u32) == WAIT_FAILED
+        assert get_last_error() == ERROR_ACCESS_DENIED
         let tok_va = buf + 0x280u64
         assert dispatch_kernel32_by_id(mut state, mut nt, EXP_OPEN_PROCESS_TOKEN, win32_ntdll.Win64Args.from_regs(hp, 8u64, tok_va, 0, 0)) == .Return64(1u64)
         assert (guest_read_u64(tok_va) ?? 0u64) == CURRENT_PROCESS_TOKEN
@@ -220,6 +222,7 @@ test "p1 behavioral OpenProcess IsDebuggerPresent GetComputerNameW and console m
         // (both as duplicated source and as source/target process duplicating a named pipe).
         let hp_inh = open_process(state, mut nt, 0x100400u32, 1u32, 0x1000u32)
         assert is_sign_ext_i32_handle(hp_inh) && hp_inh != CURRENT_PROCESS_HANDLE
+        assert wait_for_single_object(mut state, mut nt, hp_inh, 0u32) == WAIT_TIMEOUT
         assert get_handle_information(nt, hp_inh, info_va) == 1u32
         assert (guest_read_u32(info_va) ?? 0u32) == win32_rt_base.HANDLE_FLAG_INHERIT
         let dup_p_va = buf + 0x288u64

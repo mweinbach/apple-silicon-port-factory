@@ -328,7 +328,42 @@ pub fn dispatch_va_with_host(
     if ntuser_thunk_from_va(base, stride, va) is .Some(slot) {
         return .Some(dispatch_ntuser_thunk(st, slot, a.rcx, a.u32(1u64), a.r8, a.r9))
     }
+    if internal_hook_from_va(va) is .Some(hook) {
+        return .Some(dispatch_internal_hook(mut st, hook, a))
+    }
     .None
+}
+
+priv fn dispatch_internal_hook(
+    mut st: NtdllCState,
+    hook: u32,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    match hook {
+        0u32 => {
+            let is_port = (a.rcx & HANDLE_KIND_MASK) == HANDLE_PREFIX_PORT
+            let closed = try_close_handle(mut st, a.rcx)
+            if closed && is_port { NtdllCHost.notify_port_waiters() }
+            if closed { 1u64 } else { 0u64 }
+        }
+        1u32 => {
+            if on_thread_exit_notified(mut st, a.rcx) { NtdllCHost.notify_port_waiters() }
+            0u64
+        }
+        2u32 => lpc_port_wait_state(st, a.rcx)
+        3u32 => passive_create_section_from_guest(mut st, a.u32(0u64), a.rdx, a.r8, a.u32(3u64), a.arg(4u64)).to_u64()
+        4u32 => match passive_query(st, a.rcx, a.u32(1u64) != 0u32, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64)) {
+            .Some(rc) => 0x1_0000_0000u64 | rc.to_u64()
+            .None => 0u64
+        }
+        5u32 => match passive_terminate(mut st, a.rcx, a.u32(1u64)) {
+            .Some(rc) => 0x1_0000_0000u64 | rc.to_u64()
+            .None => 0u64
+        }
+        6u32 => passive_duplicate(mut st, a.rcx, a.u32(1u64), a.u32(2u64) != 0u32, a.u32(3u64), a.arg(4u64)).to_u64()
+        7u32 => if set_handle_flags(mut st, a.rcx, a.u32(1u64), a.u32(2u64)) { 1u64 } else { 0u64 }
+        _ => 0u64
+    }
 }
 
 /// Dispatch a synthetic export VA or internal `NtUser` routing thunk relative to

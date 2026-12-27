@@ -81,11 +81,12 @@ pub fn rtl_create_query_debug_buffer(
                 let _ = NtdllCHost.vm_free_region(alloc.base)
                 return 0u64
             }
+            let gen = NtdllCHost.vm_generation(alloc.base) ?? alloc.generation
             DebugView {
                 base: alloc.base
                 reserved: alloc.size
                 committed: DBG_PAGE
-                generation: alloc.generation
+                generation: gen
                 local_size: 0u64
             }
         }
@@ -133,6 +134,8 @@ pub fn rtl_destroy_query_debug_buffer(mut st: NtdllCState, buf_va: u64) -> u32 n
     let rc: u32 = if view.local_size != 0u64 {
         let _ = (try port_guest_mem.vm_free(view.base, view.local_size)).is_ok()
         STATUS_SUCCESS
+    } else if NtdllCHost.vm_generation(buf_va) is .Some(g) && g != view.generation {
+        STATUS_INVALID_PARAMETER
     } else {
         let r = NtdllCHost.vm_free_region(view.base)
         if r == STATUS_SUCCESS || r == STATUS_INVALID_PARAMETER { r } else { return STATUS_UNSUCCESSFUL }
@@ -155,7 +158,9 @@ pub fn debug_buffer_publish(
     let view = view_val
     if view.local_size == 0u64 {
         if NtdllCHost.vm_generation(buf_va) is .Some(g) {
-            if g != expected_gen { return STATUS_INVALID_PARAMETER }
+            if g != expected_gen { return STATUS_ACCESS_VIOLATION }
+        } else if expected_gen != 0u64 {
+            return STATUS_ACCESS_VIOLATION
         }
     }
     let .Some(used) = checked_add64(DBG_HEADER_SIZE, payload.len()) else { return STATUS_NO_MEMORY }
@@ -180,6 +185,9 @@ pub fn debug_buffer_publish(
             }
         }
         view.committed = end
+        if view.local_size == 0u64 {
+            if NtdllCHost.vm_generation(view.base) is .Some(ng) { view.generation = ng }
+        }
         st.debug_bufs.insert(buf_va, view)
     }
     if !probe_write(view.base, used) { return STATUS_ACCESS_VIOLATION }

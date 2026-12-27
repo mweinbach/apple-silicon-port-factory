@@ -530,6 +530,8 @@ priv struct TpWorkEntry {
     pool: u64
     cleanup_group: u64
     cancel_callback: u64
+    finalization_callback: u64
+    flags: u32
 }
 
 /// Monotonic deadline for a threadpool timer or wait.
@@ -625,8 +627,8 @@ pub struct Kernel32State {
     priv thread_affinities: Map<u64, u64>
     /// Per-thread Win32 priority values (keyed by Win32 `tid`; absent means `THREAD_PRIORITY_NORMAL`).
     priv thread_priorities: Map<u32, i32>
-    /// Per-thread FIFO user-mode APC queues (`tid -> [(pfnAPC, dwData), ...]`).
-    priv apc_queues: Map<u32, Vec<(u64, u64)>>
+    /// Per-thread FIFO user-mode APC queues (`tid -> [(pfnAPC, a0, a1, a2), ...]`).
+    priv apc_queues: Map<u32, Vec<(u64, u64, u64, u64)>>
     /// External thread handle -> Win32 `tid` map populated by the embedding runner.
     priv thread_handle_tids: Map<u64, u32>
     /// Per-file-handle I/O priority hints (keyed by generational `NtdllState` handle).
@@ -650,6 +652,8 @@ pub struct Kernel32State {
     priv file_mapping_fds: Map<u64, i32>
     /// Named file-mapping index (`name -> tagged handle`).
     priv named_mappings: Map<str, u64>
+    /// Monotonic kernel-object identity counter shared across duplicated/opened file mappings.
+    priv next_fm_obj_id: u64
     /// Moveable `HGLOBAL`/`HLOCAL` objects (`'Z'`-tagged handles) backed by the process heap.
     priv global_handles: win32_rt_base.HandleTable<GlobalMemObj>
     /// Reverse lookup `heap_ptr -> tagged HGLOBAL` for `GlobalHandle`/`LocalHandle`.
@@ -785,6 +789,7 @@ pub fn Kernel32State.new(move config: Kernel32Config) -> Kernel32State {
         file_mappings: win32_rt_base.HandleTable.with_capacity(8)
         file_mapping_fds: Map.new()
         named_mappings: Map.new()
+        next_fm_obj_id: 1u64
         global_handles: win32_rt_base.HandleTable.with_capacity(8)
         global_ptr_to_handle: Map.new()
         find_handles: win32_rt_base.HandleTable.with_capacity(8)

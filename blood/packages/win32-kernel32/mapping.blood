@@ -31,12 +31,30 @@ priv const FM_ERR_MAPPED_ALIGNMENT: u32 = 1132u32
 
 @derive(Eq, Show)
 priv struct FileMappingObj {
+    obj_id: u64
     fd: i32
     size: u64
     protect: u32
     writable: bool
+    access: u32
     name: Option<str>
     nt_path: str
+}
+
+priv fn default_fm_access(protect: u32, writable: bool) -> u32 {
+    let base: u32 = if writable { 0x000F_001Fu32 } else { 0x000F_001Du32 }
+    if protect == FM_PAGE_EXECUTE_READ || protect == FM_PAGE_EXECUTE_READWRITE || protect == FM_PAGE_EXECUTE_WRITECOPY {
+        base | 0x0000_0008u32
+    } else {
+        base
+    }
+}
+
+priv fn alloc_fm_obj_id(mut state: Kernel32State) -> u64 {
+    let id = state.next_fm_obj_id
+    state.next_fm_obj_id = std.u64.wrapping_add(id, 1u64)
+    if state.next_fm_obj_id == 0u64 { state.next_fm_obj_id = 1u64 }
+    0x0059_0000_0000_0000u64 | (id & 0x0000_FFFF_FFFF_FFFFu64)
 }
 
 priv fn tag_fm_handle(raw: u64) -> u64 {
@@ -74,6 +92,7 @@ priv fn create_file_mapping_impl(
     mut state: Kernel32State,
     nt: win32_ntdll.NtdllState,
     h_file: u64,
+    inherit: bool,
     fl_protect: u32,
     max_size_high: u32,
     max_size_low: u32,
@@ -84,6 +103,7 @@ priv fn create_file_mapping_impl(
         return 0
     }
     let req_size = (max_size_high.to_u64() << 32) | max_size_low.to_u64()
+    let hflags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
 
     // Check existing named mapping first (returns duplicated-fd handle + ERROR_ALREADY_EXISTS).
     if name_opt is .Some(ref_name) && !ref_name.is_empty() {
@@ -98,14 +118,16 @@ priv fn create_file_mapping_impl(
                         }
                     }
                     let obj = FileMappingObj {
+                        obj_id: eobj.obj_id
                         fd: dup_fd
                         size: eobj.size
                         protect: eobj.protect
                         writable: eobj.writable
+                        access: eobj.access
                         name: .None
                         nt_path: eobj.nt_path.clone()
                     }
-                    match (try state.file_mappings.insert(.Other, move obj)) {
+                    match (try state.file_mappings.insert_with_flags(.Other, hflags, move obj)) {
                         .Ok(raw) => {
                             let h = tag_fm_handle(raw)
                             state.file_mapping_fds.insert(h, dup_fd)
@@ -208,15 +230,18 @@ priv fn create_file_mapping_impl(
         .Some(nm) if !nm.is_empty() => .Some(nm.clone())
         _ => .None
     }
+    let obj_id = alloc_fm_obj_id(mut state)
     let obj = FileMappingObj {
+        obj_id
         fd
         size
         protect: base_prot
         writable
+        access: default_fm_access(base_prot, writable)
         name: stored_name.clone()
         nt_path
     }
-    let raw = match (try state.file_mappings.insert(.Other, move obj)) {
+    let raw = match (try state.file_mappings.insert_with_flags(.Other, hflags, move obj)) {
         .Ok(r) => r
         .Err(_) => {
             let _ = (try port_guest_mem.fd_close(fd)).is_ok()
@@ -237,7 +262,7 @@ pub fn create_file_mapping_a(
     mut state: Kernel32State,
     nt: win32_ntdll.NtdllState,
     h_file: u64,
-    _lp_attrs: u64,
+    lp_attrs: u64,
     fl_protect: u32,
     max_size_high: u32,
     max_size_low: u32,
@@ -249,14 +274,15 @@ pub fn create_file_mapping_a(
         let .Some(s) = read_guest_cstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
         .Some(s)
     }
-    create_file_mapping_impl(mut state, nt, h_file, fl_protect, max_size_high, max_size_low, name_opt)
+    let inherit = security_attrs_inherit(lp_attrs)
+    create_file_mapping_impl(mut state, nt, h_file, inherit, fl_protect, max_size_high, max_size_low, name_opt)
 }
 
 pub fn create_file_mapping_w(
     mut state: Kernel32State,
     nt: win32_ntdll.NtdllState,
     h_file: u64,
-    _lp_attrs: u64,
+    lp_attrs: u64,
     fl_protect: u32,
     max_size_high: u32,
     max_size_low: u32,
@@ -268,14 +294,17 @@ pub fn create_file_mapping_w(
         let .Some(s) = read_guest_wstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
         .Some(s)
     }
-    create_file_mapping_impl(mut state, nt, h_file, fl_protect, max_size_high, max_size_low, name_opt)
+    let inherit = security_attrs_inherit(lp_attrs)
+    create_file_mapping_impl(mut state, nt, h_file, inherit, fl_protect, max_size_high, max_size_low, name_opt)
 }
 
 priv fn open_file_mapping_impl(
     mut state: Kernel32State,
     desired_access: u32,
+    inherit: bool,
     name: str,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let hflags = if inherit { win32_rt_base.HANDLE_FLAG_INHERIT } else { 0u32 }
     if name.is_empty() {
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
@@ -305,14 +334,16 @@ priv fn open_file_mapping_impl(
         }
     }
     let obj = FileMappingObj {
+        obj_id: eobj.obj_id
         fd: dup_fd
         size: eobj.size
         protect: eobj.protect
         writable: eobj.writable && (desired_access & FM_ACCESS_WRITE) != 0u32
+        access: win32_ntdll.map_section_access(desired_access)
         name: .None
         nt_path: eobj.nt_path.clone()
     }
-    match (try state.file_mappings.insert(.Other, move obj)) {
+    match (try state.file_mappings.insert_with_flags(.Other, hflags, move obj)) {
         .Ok(raw) => {
             let h = tag_fm_handle(raw)
             state.file_mapping_fds.insert(h, dup_fd)
@@ -334,21 +365,86 @@ priv fn fm_is_copy_access(desired_access: u32) -> bool {
 pub fn open_file_mapping_a(
     mut state: Kernel32State,
     desired_access: u32,
-    _inherit: u32,
+    inherit: u32,
     lp_name: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let .Some(name) = read_guest_cstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
-    open_file_mapping_impl(mut state, desired_access, name)
+    open_file_mapping_impl(mut state, desired_access, inherit != 0u32, name)
 }
 
 pub fn open_file_mapping_w(
     mut state: Kernel32State,
     desired_access: u32,
-    _inherit: u32,
+    inherit: u32,
     lp_name: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let .Some(name) = read_guest_wstr(lp_name, ERROR_INVALID_PARAMETER) else { return 0 }
-    open_file_mapping_impl(mut state, desired_access, name)
+    open_file_mapping_impl(mut state, desired_access, inherit != 0u32, name)
+}
+
+/// Return the logical byte size of a live file-mapping handle, or `0` if invalid.
+pub fn file_mapping_size(state: Kernel32State, h_map: u64) -> u64 {
+    let .Some(raw) = untag_fm_handle(h_map) else { return 0u64 }
+    let .Some(obj) = state.file_mappings.get(raw) else { return 0u64 }
+    obj.size
+}
+
+/// Return `(obj_id, granted_access, flags, handle_count)` for a live file-mapping handle.
+pub fn file_mapping_handle_meta(state: Kernel32State, h_map: u64) -> Option<(u64, u32, u32, u32)> {
+    let raw = untag_fm_handle(h_map)?
+    let obj = state.file_mappings.get(raw)?
+    let flags = state.file_mappings.flags(raw) ?? 0u32
+    let rc = state.file_mappings.refcount(raw)
+    let hc = if rc == 0u64 { 1u32 } else if rc > std.u32.MAX.to_u64() { std.u32.MAX } else { rc.to_u32() }
+    .Some((obj.obj_id, obj.access, flags, hc))
+}
+
+/// `GetHandleInformation` for `FILE_MAP_HANDLE_TAG` handles.
+pub fn get_file_mapping_handle_information(
+    state: Kernel32State,
+    h_object: u64,
+    flags_out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if flags_out_va == 0u64 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(raw) = untag_fm_handle(h_object) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    let .Some(flags) = state.file_mappings.flags(raw) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if !guest_write_u32(flags_out_va, flags) {
+        set_last_error_raw(ERROR_NOACCESS)
+        return 0
+    }
+    1
+}
+
+/// `SetHandleInformation` for `FILE_MAP_HANDLE_TAG` handles.
+pub fn set_file_mapping_handle_information(
+    mut state: Kernel32State,
+    h_object: u64,
+    dw_mask: u32,
+    dw_flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let valid = win32_rt_base.HANDLE_FLAG_INHERIT | win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE
+    if (dw_mask & (std.u32.MAX ^ valid)) != 0u32 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(raw) = untag_fm_handle(h_object) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    if (try state.file_mappings.set_flags(raw, dw_mask, dw_flags)).is_err() {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    1
 }
 
 /// Close a `FILE_MAP_HANDLE_TAG`-tagged file-mapping handle. Existing mapped views

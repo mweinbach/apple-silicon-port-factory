@@ -244,6 +244,8 @@ priv fn wh_win32_to_nt_u32(code: u32) -> u32 {
         258u32 => 0x0000_0102u32
         259u32 => 0x8000_001Au32
         998u32 => 0xC000_0005u32
+        1168u32 => 0xC000_0225u32
+        1223u32 => 0xC000_0120u32
         1314u32 => 0xC000_0061u32
         1460u32 => 0x0000_0102u32
         _ => 0xC000_0001u32
@@ -883,11 +885,7 @@ priv fn wh_special_dir_w(
 }
 
 priv fn wh_default_user_sid() -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let empty: [u8; 0] = []
-    let (rc, _rep, raw) = wh_call_bufs_auto(
-        port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 4u64, 0u16, 0u64, 0u64, 0u64, empty, 128u64,
-    )
-    if rc == port_wave_abi.WAVE_HOST_OK && raw.len() >= 8u64 { .Some(move raw) } else { .None }
+    .Some(win32_advapi32_b.token_user_sid())
 }
 
 priv fn wh_sid_to_str(sid: [u8]) -> Option<str> {
@@ -958,6 +956,17 @@ priv fn wh_handle_kind(h: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys
     if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(rep.r1) } else { .None }
 }
 
+/// Returns `(kind_code, granted_access, handle_count, handle_flags)`.
+priv fn wh_handle_query_meta(h: u64) -> Option<(u64, u32, u32, u32)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_HANDLE_QUERY_INFO, 2u64, 0u16, h, 0u64, 0u64, 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let access = wh_u32(rep.r2)
+    let hc_raw = wh_u32(rep.r3)
+    let hc = if hc_raw == 0u32 { 1u32 } else { hc_raw }
+    let flags = wh_u32(rep.r3 >> 32u32)
+    .Some((rep.r1, access, hc, flags))
+}
+
 priv fn wh_handle_kind_name(k: u64) -> str {
     match k {
         1u64 => "File"
@@ -981,14 +990,30 @@ priv fn wh_event_oid(h: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, 
     if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(rep.r0) } else { .None }
 }
 
-priv fn wh_event_query(
+priv const WH_W25_SHK_SG_ACTIVE: u64 = 0x2502_006Au64
+priv const WH_W25_SHK_APC_EXTRA: u64 = 0x2502_006Cu64
+priv const WH_W25_SHK_TP_IOCP: u64 = 0x2501_0002u64
+priv const WH_W25_SHK_BIND_IO_ST: u64 = 0x2501_001Eu64
+
+priv fn wh_w25_cur_tid() -> u64 needs { port_guest_mem.GuestMemSys } {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        let tid = port_guest_mem.GuestMemSys.rd_u32(teb + 0x48u64)
+        if tid != 0u32 { return tid.to_u64() }
+    }
+    1u64
+}
+
+priv fn wh_event_query_status(
     h: u64,
-) -> Option<(bool, bool, u64)> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+) -> Result<(bool, bool, u64), i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_EVENT_OP, 7u64, 0u16, h, 0u64, 0u64, 0u64)
     if rc == port_wave_abi.WAVE_HOST_OK {
-        .Some((rep.r0 != 0u64, rep.r1 != 0u64, rep.r2))
+        .Ok((rep.r0 != 0u64, rep.r1 != 0u64, rep.r2))
+    } else if rc == port_wave_abi.WAVE_HOST_ACCESS_DENIED {
+        .Err(WH_ST_ACCESS_DENIED)
     } else {
-        .None
+        .Err(WH_ST_INVALID_HANDLE)
     }
 }
 
@@ -1035,7 +1060,7 @@ priv fn wh_handle_identity(
     if h == WH_CURRENT_THR { return .Some((6u64, wh_thread_tid(self_slot, h).to_u64())) }
     let .Some(k) = wh_handle_kind(h) else { return .None }
     let oid = match k {
-        2u64 => wh_event_oid(h) ?? 0u64
+        2u64 | 8u64 => wh_event_oid(h) ?? 0u64
         6u64 => wh_thread_tid(self_slot, h).to_u64()
         _ => 0u64
     }

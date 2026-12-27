@@ -378,9 +378,22 @@ pub fn export_id_from_va(base: u64, stride: u64, va: u64) -> Option<u32> {
     .Some(idx.to_u32())
 }
 
-/// True iff `va` lies on a valid aligned slot in `[DISPATCH_BASE, DISPATCH_END)`.
+priv const INTERNAL_HOOK_BASE: u64 = 0xFFFF_4000_1C01_0000u64
+priv const INTERNAL_HOOK_COUNT: u64 = 1u64
+
+priv fn internal_hook_id_from_va(va: u64) -> Option<u64> {
+    if va < INTERNAL_HOOK_BASE { return .None }
+    let delta = va - INTERNAL_HOOK_BASE
+    if (delta % DISPATCH_STRIDE) != 0u64 { return .None }
+    let id = delta / DISPATCH_STRIDE
+    if id >= INTERNAL_HOOK_COUNT { return .None }
+    .Some(id)
+}
+
+/// True iff `va` lies on a valid aligned slot in `[DISPATCH_BASE, DISPATCH_END)` or an internal hook.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || internal_hook_id_from_va(va).is_some()
 }
 
 /// Return the 49 pure `.Forward` export descriptors as owned `ForwardExport` records.

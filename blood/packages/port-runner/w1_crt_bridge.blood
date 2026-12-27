@@ -1195,6 +1195,7 @@ priv fn w1_console_write_bytes(
     let .Some(sh) = w1_std_redirect_handle(h, win32_kernel32.STD_OUTPUT_HANDLE) else {
         return .Ok(win32_crt.CrtStdio.write(win32_crt.STREAM_STDOUT, bytes))
     }
+    if w25_vcon_write_bytes(h, sh, bytes) is .Some(res) { return res }
     with_crt_files(h) { mut tbl =>
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 { return .Err(win32_crt.ENOMEM) }
@@ -1224,6 +1225,9 @@ priv fn w1_console_write_bytes(
 priv fn w1_console_write_wide(
     h: RunnerHandle, units: [u16],
 ) -> Result<u64, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if w1_std_redirect_handle(h, win32_kernel32.STD_OUTPUT_HANDLE) is .Some(sh) {
+        if w25_vcon_write_wide(h, sh, units) is .Some(res) { return res }
+    }
     let s = w1_utf16_to_str_lossy(units)
     let raw = std.bytes.of_str(s)
     match w1_console_write_bytes(h, raw.view_of()) {
@@ -1236,6 +1240,7 @@ priv fn w1_console_read_byte(
     h: RunnerHandle,
 ) -> Result<Option<u8>, i32> needs { RunnerHostServices, RunnerBaseLayers } {
     let .Some(sh) = w1_std_redirect_handle(h, win32_kernel32.STD_INPUT_HANDLE) else { return .Err(win32_crt.ENOSYS) }
+    if w25_vcon_read_byte(h, sh) is .Some(res) { return res }
     with_crt_files(h) { mut tbl =>
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 { return .Err(win32_crt.ENOMEM) }
@@ -1298,16 +1303,22 @@ priv fn w1_console_read_wide_opt(
 priv fn w1_console_read_wide(
     h: RunnerHandle,
 ) -> Result<Option<u16>, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if w1_std_redirect_handle(h, win32_kernel32.STD_INPUT_HANDLE) is .Some(sh) {
+        if w25_vcon_read_wide(h, sh) is .Some(res) { return res }
+    }
     w1_console_read_wide_opt(h, false)
 }
 
-priv fn w1_console_kbhit(h: RunnerHandle) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn w1_console_kbhit(h: RunnerHandle) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     if std.sync.Shared.with(h.inner, { ri_h => take_lazy_if_ready_once(ri_h.ext.w1.ucrt_io) }) is .Some(.Some(st)) {
         let has = win32_ucrt_io.ucrt_conio_has_pushback(st)
         put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.w1.ucrt_io, sg_h) }
         if has { return 1i32 }
     }
     let .Some(sh) = w1_std_redirect_handle(h, win32_kernel32.STD_INPUT_HANDLE) else { return 0i32 }
+    if w25_vcon_kbhit(sh) is .Some(v) { return v }
     with_crt_files(h) { mut tbl =>
         let scratch = ensure_crt_scratch(mut tbl)
         if scratch == 0u64 { return 0i32 }

@@ -104,6 +104,8 @@ priv fn clear_member_cleanup_group_link(mut state: Kernel32State, member_h: u64,
                     pool: w.pool
                     cleanup_group: 0
                     cancel_callback: 0
+                    finalization_callback: w.finalization_callback
+                    flags: w.flags
                 })
             }
             .Timer(t) if t.cleanup_group == group_h => {
@@ -347,6 +349,15 @@ pub fn close_threadpool(mut state: Kernel32State, ptpp: u64) {
     let _ = (try state.tp_objects.close(raw)).is_ok()
 }
 
+/// Return the configured `max_threads` for a live `PTP_POOL`, if any.
+pub fn tp_pool_max_threads(state: Kernel32State, ptpp: u64) -> Option<u32> {
+    let raw = untag_tp_handle(ptpp)?
+    match state.tp_objects.get(raw) {
+        .Some(.Pool(p)) => .Some(p.max_threads)
+        _ => .None
+    }
+}
+
 /// `SetThreadpoolThreadMaximum(ptpp, cthrdMost)`.
 pub fn set_threadpool_thread_maximum(mut state: Kernel32State, ptpp: u64, max_threads: u32) {
     let .Some(raw) = untag_tp_handle(ptpp) else { return }
@@ -522,6 +533,8 @@ pub fn create_threadpool_work(
         pool: env.pool
         cleanup_group: env.cleanup_group
         cancel_callback: env.cancel_callback
+        finalization_callback: env.finalization_callback
+        flags: env.flags
     })) else {
         set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
         return 0
@@ -554,6 +567,8 @@ priv fn drain_work_item(
                         pool: e.pool
                         cleanup_group: e.cleanup_group
                         cancel_callback: e.cancel_callback
+                        finalization_callback: e.finalization_callback
+                        flags: e.flags
                     })
                 }
             }
@@ -589,6 +604,8 @@ pub fn submit_threadpool_work(
                     pool: e.pool
                     cleanup_group: e.cleanup_group
                     cancel_callback: e.cancel_callback
+                    finalization_callback: e.finalization_callback
+                    flags: e.flags
                 })
                 accepted = true
             }
@@ -609,6 +626,21 @@ pub fn peek_work_item_for_async(
     let .Some(raw) = untag_tp_handle(pwk) else { return .None }
     match state.tp_objects.get(raw) {
         .Some(.Work(e)) if !e.work.closed => .Some((e.work.callback_va, e.work.context, e.cleanup_group))
+        _ => .None
+    }
+}
+
+/// Full async snapshot of a live `PTP_WORK`:
+/// `(callback_va, context, pool, cleanup_group, finalization_callback, flags)`.
+pub fn peek_work_item_full_for_async(
+    state: Kernel32State,
+    pwk: u64,
+) -> Option<(u64, u64, u64, u64, u64, u32)> {
+    let raw = untag_tp_handle(pwk)?
+    match state.tp_objects.get(raw) {
+        .Some(.Work(e)) if !e.work.closed => .Some((
+            e.work.callback_va, e.work.context, e.pool, e.cleanup_group, e.finalization_callback, e.flags,
+        ))
         _ => .None
     }
 }
@@ -645,6 +677,8 @@ pub fn wait_for_threadpool_work_callbacks(
                     pool: e.pool
                     cleanup_group: e.cleanup_group
                     cancel_callback: e.cancel_callback
+                    finalization_callback: e.finalization_callback
+                    flags: e.flags
                 })
             }
         }
@@ -679,6 +713,8 @@ pub fn close_threadpool_work(
                 pool: e.pool
                 cleanup_group: 0
                 cancel_callback: 0
+                finalization_callback: e.finalization_callback
+                flags: e.flags
             })
         }
     }

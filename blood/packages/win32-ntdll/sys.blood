@@ -943,12 +943,24 @@ pub fn nt_open_current_process_handle(
     pid: u32,
     inherit: bool,
 ) -> Result<u64, i32> {
+    nt_open_current_process_handle_with_access(mut state, pid, inherit, 0x001F_FFFFu32)
+}
+
+/// Allocate a real, closeable `HandleKind.Process` handle for `pid` in `state.handles`,
+/// recording the mapped `desired_access` mask in `state.handle_access`.
+pub fn nt_open_current_process_handle_with_access(
+    mut state: NtdllState,
+    pid: u32,
+    inherit: bool,
+    desired_access: u32,
+) -> Result<u64, i32> {
     let flags = if inherit { HANDLE_FLAG_INHERIT } else { 0u32 }
     let h = try {
         insert_extra_object(mut state, flags, 0u64, 0u32, .Process(pid))?
     } catch {
         e => return .Err(map_handle_err(e))
     }
+    state.handle_access.insert(h, map_process_access(desired_access))
     .Ok(h)
 }
 

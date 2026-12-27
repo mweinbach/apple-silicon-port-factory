@@ -267,15 +267,41 @@ priv fn wave_op_handles_sync(
                     return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
                 }
                 let kind_opt = nt.handles.kind_of(req.a0)
+                let nt_acc = nt.handle_access_of(req.a0) ?? 0u32
+                let nt_flags = nt.handles.flags(req.a0) ?? 0u32
+                let nt_rc = if kind_opt.is_some() { nt.handles.refcount(req.a0) } else { 0u64 }
                 put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
                 if kind_opt is .Some(k) {
+                    let hc = if nt_rc == 0u64 { 1u64 } else if nt_rc > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { nt_rc }
                     rep.r0 = 1u64
                     rep.r1 = wave_handle_kind_code(k)
+                    rep.r2 = nt_acc.to_u64()
+                    rep.r3 = hc | (nt_flags.to_u64() << 32u32)
                 } else if win32_kernel32.is_file_mapping_handle(req.a0)
                     && with_meta(h, { m => m.file_map_sizes.contains(req.a0) })
                 {
+                    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+                        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                    }
+                    let fm_meta = win32_kernel32.file_mapping_handle_meta(k32, req.a0)
+                    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
                     rep.r0 = 1u64
                     rep.r1 = 8u64
+                    if fm_meta is .Some((_, acc, fl, hc)) {
+                        rep.r2 = acc.to_u64()
+                        rep.r3 = hc.to_u64() | (fl.to_u64() << 32u32)
+                    } else {
+                        rep.r2 = 0u64
+                        rep.r3 = 1u64
+                    }
+                } else if (req.a0 & 0xFF00_0000_0000_0000u64) == 0x5200_0000_0000_0000u64
+                    && w25_is_live_reg_handle(h, req.a0)
+                {
+                    let rfl = w25_reg_handle_flags(req.a0)
+                    rep.r0 = 1u64
+                    rep.r1 = 11u64
+                    rep.r2 = 0u64
+                    rep.r3 = 1u64 | (rfl.to_u64() << 32u32)
                 } else if win32_kernel32.is_k32_ext_handle(req.a0) {
                     let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
                         return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
@@ -306,6 +332,14 @@ priv fn wave_op_handles_sync(
                     0u64
                 }
                 put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                if oid == 0u64 && win32_kernel32.is_file_mapping_handle(req.a0) {
+                    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+                        if win32_kernel32.file_mapping_handle_meta(k32, req.a0) is .Some((foid, _, _, _)) {
+                            oid = foid
+                        }
+                        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                    }
+                }
                 if oid == 0u64 { return port_wave_abi.WAVE_HOST_NOT_FOUND }
                 rep.r0 = oid
                 port_wave_abi.WAVE_HOST_OK
@@ -346,10 +380,16 @@ priv fn wave_op_handles_sync(
                 let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
                     return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
                 }
+                let denied = false
                 let info: Option<(bool, bool, u64)> = if nt.handles.get(req.a0) is .Some(obj) {
                     if obj is .Event(ev) {
-                        let sig = (try ev.is_signaled()).ok() ?? false
-                        .Some((sig, ev.is_manual_reset(), ev.addr))
+                        if nt.handle_access_of(req.a0) is .Some(acc) && (acc & 1u32) == 0u32 {
+                            denied = true
+                            .None
+                        } else {
+                            let sig = (try ev.is_signaled()).ok() ?? false
+                            .Some((sig, ev.is_manual_reset(), ev.addr))
+                        }
                     } else {
                         .None
                     }
@@ -357,6 +397,7 @@ priv fn wave_op_handles_sync(
                     .None
                 }
                 put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                if denied { return port_wave_abi.WAVE_HOST_ACCESS_DENIED }
                 let .Some((sig, manual, oid)) = info else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
                 rep.r0 = if sig { 1u64 } else { 0u64 }
                 rep.r1 = if manual { 1u64 } else { 0u64 }
@@ -400,7 +441,18 @@ priv fn wave_op_handles_sync(
         }
         port_wave_abi.WAVE_OP_IOCP_OP => match req.subop {
             0u64 => wave_call_export_op(h, "kernel32.dll", "CreateIoCompletionPort", req, mut rep)
-            1u64 => wave_call_export_op(h, "kernel32.dll", "PostQueuedCompletionStatus", req, mut rep)
+            1u64 => {
+                if (req.a0 & 0xFFFF_FFFF_0000_0000u64) == 0x0024_0007_0000_0000u64 {
+                    rep.r0 = if w25_spawn_tp_io_drain(h, req.a0) { 1u64 } else { 0u64 }
+                    port_wave_abi.WAVE_HOST_OK
+                } else if w25_is_bind_io_iocp(req.a0) {
+                    let st = w25_take_bind_io_status()
+                    rep.r0 = if w25_spawn_bind_io_cb(h, req.a2, st, req.a1, req.a3) { 1u64 } else { 0u64 }
+                    port_wave_abi.WAVE_HOST_OK
+                } else {
+                    wave_call_export_op(h, "kernel32.dll", "PostQueuedCompletionStatus", req, mut rep)
+                }
+            }
             2u64 => wave_call_export_op(h, "kernel32.dll", "GetQueuedCompletionStatus", req, mut rep)
             3u64 => wave_call_export_op(h, "kernel32.dll", "GetQueuedCompletionStatusEx", req, mut rep)
             4u64 => wave_call_export_op(h, "kernel32.dll", "CancelIoEx", req, mut rep)
@@ -606,7 +658,13 @@ priv fn wave_op_threads_proc(
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_QUEUE_USER_APC => match req.subop {
-            0u64 => wave_call_export_op(h, "kernel32.dll", "QueueUserAPC", req, mut rep)
+            0u64 => {
+                if w25_take_pending_apc_extra() is .Some((b, c)) {
+                    w25_queue_user_apc_ex_op(h, req, b, c, mut rep)
+                } else {
+                    wave_call_export_op(h, "kernel32.dll", "QueueUserAPC", req, mut rep)
+                }
+            }
             1u64 => wave_call_export_op(h, "ntdll.dll", "NtTestAlert", req, mut rep)
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }

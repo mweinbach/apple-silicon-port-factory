@@ -151,7 +151,31 @@ pub fn nt_enumerate_value_key(
     result_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
     if index == 0xFFFF_FFFFu32 { return STATUS_NO_MORE_ENTRIES }
-    reg_value_info(st, key, .None, index, class, info_va, len, result_va)
+    let eff_index = index
+    if index < 4096u32 {
+        if (try NtdllCHost.reg_value_info(key, .None, 0u32)) is .Ok(first) && !first.name.is_empty() {
+            let k: u32 = 1u32
+            let def_idx: Option<u32> = .None
+            while k < 4096u32 {
+                match try NtdllCHost.reg_value_info(key, .None, k) {
+                    .Ok(v) if v.name.is_empty() => {
+                        def_idx = .Some(k)
+                        break
+                    }
+                    .Ok(_) => k += 1u32
+                    .Err(_) => break
+                }
+            }
+            if def_idx is .Some(di) {
+                if index == 0u32 {
+                    eff_index = di
+                } else if index <= di {
+                    eff_index = index - 1u32
+                }
+            }
+        }
+    }
+    reg_value_info(st, key, .None, eff_index, class, info_va, len, result_va)
 }
 
 pub fn rtlp_nt_query_value_key(

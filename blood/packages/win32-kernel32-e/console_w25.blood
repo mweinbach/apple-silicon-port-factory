@@ -560,13 +560,36 @@ priv fn write_console_impl(
             if s.cur_x > 0i32 { s.cur_x -= 1i32 }
             continue
         }
-        if screen_in_bounds(s, s.cur_x, s.cur_y) {
-            let idx = screen_cell_index(s, s.cur_x, s.cur_y)
-            if idx < s.cells.len() {
-                s.cells[idx] = ConsoleCell { ch, attr: s.attributes }
+        let dbl = is_double_width(state.console_out_cp, ch)
+        if dbl && s.cur_x == s.width - 1i32 && s.width > 1i32 && wrap {
+            if screen_in_bounds(s, s.cur_x, s.cur_y) {
+                let bidx = screen_cell_index(s, s.cur_x, s.cur_y)
+                if bidx < s.cells.len() {
+                    screen_unlink_pair(mut s, bidx)
+                    s.cells[bidx] = ConsoleCell { ch: 32u16, attr: s.attributes & bnot16(CELL_DBCS) }
+                }
+            }
+            s.cur_x = 0i32
+            s.cur_y += 1i32
+            if s.cur_y >= s.height {
+                screen_scroll_up_one(mut s)
+                s.cur_y = s.height - 1i32
             }
         }
-        s.cur_x += 1i32
+        let base_attr = s.attributes & bnot16(CELL_DBCS)
+        if screen_in_bounds(s, s.cur_x, s.cur_y) {
+            let idx = screen_cell_index(s, s.cur_x, s.cur_y)
+            if dbl && s.cur_x + 1i32 < s.width && idx + 1u64 < s.cells.len() {
+                screen_unlink_pair(mut s, idx)
+                screen_unlink_pair(mut s, idx + 1u64)
+                s.cells[idx] = ConsoleCell { ch, attr: base_attr | CELL_LEADING }
+                s.cells[idx + 1u64] = ConsoleCell { ch, attr: base_attr | CELL_TRAILING }
+            } else if idx < s.cells.len() {
+                screen_unlink_pair(mut s, idx)
+                s.cells[idx] = ConsoleCell { ch, attr: base_attr }
+            }
+        }
+        s.cur_x += if dbl && s.cur_x + 1i32 < s.width { 2i32 } else { 1i32 }
         if s.cur_x >= s.width {
             if wrap {
                 s.cur_x = 0i32

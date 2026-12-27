@@ -270,11 +270,15 @@ priv fn t4k_handle_query_op(
             if proc_h == T4K_CURRENT_PROCESS {
                 return t4_ok2(mut rep, 1u64, T4K_PROCESS_ALL_ACCESS)
             }
-            let is_self = with_nt_slot(h) { mut slot =>
-                if slot is .Some(nt) { win32_ntdll.is_current_process_handle(nt, proc_h) } else { false }
+            let self_acc: Option<u32> = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) && win32_ntdll.is_current_process_handle(nt, proc_h) {
+                    .Some(nt.handle_access_of(proc_h) ?? T4K_PROCESS_ALL_ACCESS.to_u32())
+                } else {
+                    .None
+                }
             }
-            if is_self {
-                return t4_ok2(mut rep, 1u64, T4K_PROCESS_ALL_ACCESS)
+            if self_acc is .Some(acc) {
+                return t4_ok2(mut rep, 1u64, acc.to_u64())
             }
             if lookup_k32_child_info_blocking(h, proc_h, true, false).is_some() {
                 return t4_ok2(mut rep, 1u64, T4K_PROCESS_ALL_ACCESS)

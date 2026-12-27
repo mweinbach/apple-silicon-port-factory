@@ -204,8 +204,8 @@ pub fn has_pending_apc(state: Kernel32State, tid: u32) -> bool {
     }
 }
 
-/// Pop and return the oldest `(pfnAPC, dwData)` APC queued for `tid` (FIFO), or `.None`.
-pub fn pop_thread_apc(mut state: Kernel32State, tid: u32) -> Option<(u64, u64)> {
+/// Pop and return the oldest `(pfnAPC, a0, a1, a2)` APC queued for `tid` (FIFO), or `.None`.
+pub fn pop_thread_apc_ex(mut state: Kernel32State, tid: u32) -> Option<(u64, u64, u64, u64)> {
     let .Some(q) = state.apc_queues.remove(tid) else { return .None }
     if q.is_empty() {
         return .None
@@ -218,21 +218,28 @@ pub fn pop_thread_apc(mut state: Kernel32State, tid: u32) -> Option<(u64, u64)> 
     .Some(first)
 }
 
-/// Remove and return all queued `(pfnAPC, dwData)` APCs for `tid` in FIFO order.
-pub fn take_thread_apcs(mut state: Kernel32State, tid: u32) -> Vec<(u64, u64)> {
-    match state.apc_queues.remove(tid) {
-        .Some(q) => move q
-        .None => Vec.new()
-    }
+/// Pop and return the oldest `(pfnAPC, dwData)` APC queued for `tid` (FIFO), or `.None`.
+pub fn pop_thread_apc(mut state: Kernel32State, tid: u32) -> Option<(u64, u64)> {
+    let .Some((pfn, a0, _, _)) = pop_thread_apc_ex(mut state, tid) else { return .None }
+    .Some((pfn, a0))
 }
 
-/// Enqueue `(pfn_apc, dw_data)` directly onto `tid`'s FIFO APC queue.
-/// Returns `1` on success, or `0` with `LastError` set on invalid arguments.
-pub fn queue_user_apc_for_tid(
+/// Remove and return all queued `(pfnAPC, dwData)` APCs for `tid` in FIFO order.
+pub fn take_thread_apcs(mut state: Kernel32State, tid: u32) -> Vec<(u64, u64)> {
+    let .Some(q) = state.apc_queues.remove(tid) else { return Vec.new() }
+    let out: Vec<(u64, u64)> = Vec.with_capacity(q.len())
+    for item in q { out.push((item.0, item.1)) }
+    move out
+}
+
+/// Enqueue `(pfn_apc, a0, a1, a2)` directly onto `tid`'s FIFO APC queue.
+pub fn queue_user_apc_for_tid_ex(
     mut state: Kernel32State,
     pfn_apc: u64,
     tid: u32,
-    dw_data: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if pfn_apc == 0 {
         set_last_error_raw(ERROR_INVALID_PARAMETER)
@@ -246,9 +253,40 @@ pub fn queue_user_apc_for_tid(
         .Some(existing) => move existing
         .None => Vec.new()
     }
-    q.push((pfn_apc, dw_data))
+    q.push((pfn_apc, a0, a1, a2))
     state.apc_queues.insert(tid, move q)
     1
+}
+
+/// Enqueue `(pfn_apc, dw_data)` directly onto `tid`'s FIFO APC queue.
+/// Returns `1` on success, or `0` with `LastError` set on invalid arguments.
+pub fn queue_user_apc_for_tid(
+    mut state: Kernel32State,
+    pfn_apc: u64,
+    tid: u32,
+    dw_data: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    queue_user_apc_for_tid_ex(mut state, pfn_apc, tid, dw_data, 0u64, 0u64)
+}
+
+/// `NtQueueApcThread`-compatible 3-argument APC enqueue.
+pub fn queue_user_apc_ex(
+    mut state: Kernel32State,
+    pfn_apc: u64,
+    h_thread: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if pfn_apc == 0 {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    let .Some(tid) = resolve_thread_handle_tid(state, h_thread) else {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0
+    }
+    queue_user_apc_for_tid_ex(mut state, pfn_apc, tid, a0, a1, a2)
 }
 
 /// `QueueUserAPC(pfnAPC, hThread, dwData)`.
@@ -924,8 +962,19 @@ priv fn try_open_named_sync(
     expected_kind: win32_rt_base.HandleKind,
     inherit: bool,
 ) -> NamedLookup needs { port_guest_mem.GuestMemSys } {
+    try_open_named_sync_with_access(mut state, mut nt, name, expected_kind, inherit, 0u32)
+}
+
+priv fn try_open_named_sync_with_access(
+    mut state: Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    name: str,
+    expected_kind: win32_rt_base.HandleKind,
+    inherit: bool,
+    event_access: u32,
+) -> NamedLookup needs { port_guest_mem.GuestMemSys } {
     let _ = state.named_sync.len()
-    let (st, dup) = win32_ntdll.nt_lookup_or_open_named_sync(mut nt, name, expected_kind, inherit, false, true, 0u32)
+    let (st, dup) = win32_ntdll.nt_lookup_or_open_named_sync(mut nt, name, expected_kind, inherit, false, true, event_access)
     if st == 0i32 { return .NotFound }
     if st == win32_ntdll.STATUS_OBJECT_TYPE_MISMATCH { return .TypeMismatch }
     if st == win32_ntdll.STATUS_OBJECT_NAME_EXISTS { return .Opened(dup) }
@@ -994,7 +1043,8 @@ priv fn create_event_common(
     let .Ok(name_opt) = read_opt_sync_name(name_va, is_wide) else { return 0 }
     let inherit = security_attrs_inherit(sa_va)
     if name_opt is .Some(name) {
-        match try_open_named_sync(mut state, mut nt, name, .Event, inherit) {
+        let ev_acc = win32_ntdll.map_event_access(desired_access)
+        match try_open_named_sync_with_access(mut state, mut nt, name, .Event, inherit, ev_acc) {
             .Opened(h) => {
                 if h != 0 {
                     set_last_error_raw(ERROR_ALREADY_EXISTS)
@@ -1117,7 +1167,7 @@ pub fn create_event_ex_w(
 pub fn open_event_w(
     mut state: Kernel32State,
     mut nt: win32_ntdll.NtdllState,
-    _desired_access: u32,
+    desired_access: u32,
     inherit_handle: u32,
     name_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -1126,7 +1176,8 @@ pub fn open_event_w(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    match try_open_named_sync(mut state, mut nt, name, .Event, inherit_handle != 0) {
+    let ev_acc = win32_ntdll.map_event_access(desired_access)
+    match try_open_named_sync_with_access(mut state, mut nt, name, .Event, inherit_handle != 0, ev_acc) {
         .Opened(h) => h
         .TypeMismatch => {
             set_last_error_raw(ERROR_INVALID_HANDLE)
