@@ -1,6 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// Re-entrant modal dialog state-lease helper for `win32_t3_crypto_sec_1`.
+/// Re-entrant modal dialog state-lease service and unlocked dispatch helpers
+/// for `win32_t3_crypto_sec_1` (slot `0xA1`).
+///
+/// Mirrors `win32_ncrypt_ext.NcryptExtStateLease` so `port-runner`
+/// (`w_direct_dispatch.blood`) can dispatch stateless dialog-procedure probes
+/// and unlocked modal-dialog callbacks without holding `WDIR_SLOT_CRYPTO_SEC_1`.
 namespace win32_t3_crypto_sec_1
+
+/// Ownership-transfer lease over `CryptoSec1State`.
+pub service CryptoSec1StateLease {
+    fn take() -> Option<CryptoSec1State>
+    fn put(move st: CryptoSec1State)
+}
+
+/// Outcome of `try_dispatch_unlocked` / `try_dispatch_unlocked_at`.
+@derive(Copy, Eq, Show)
+pub enum CryptoSec1UnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
 
 priv fn cs1_run_modal_dialog(
     mut st: CryptoSec1State,
@@ -13,4 +32,102 @@ priv fn cs1_run_modal_dialog(
     let (res, restored) = CryptoSec1Host.run_dialog_unlocked(move saved, tmpl_va, owner, dlg_proc, lparam)
     st = move restored
     res
+}
+
+/// Run a modal dialog via `CryptoSec1StateLease` without holding state across
+/// `CryptoSec1Host.dialog_box_indirect_param_w`.
+pub fn cs1_run_modal_dialog_leased(
+    tmpl_va: u64,
+    owner: u64,
+    dlg_proc: u64,
+    lparam: i64,
+) -> i64 needs { CryptoSec1Host } {
+    CryptoSec1Host.dialog_box_indirect_param_w(tmpl_va, owner, dlg_proc, lparam)
+}
+
+/// Borrow `CryptoSec1State` transiently from `CryptoSec1StateLease`, always
+/// returning it before yielding `.Some(r)`. Returns `.None` when the lease is
+/// currently unavailable.
+pub fn cs1_with_leased_state<R>(
+    f: (mut CryptoSec1State) -> R,
+) -> Option<R> needs { CryptoSec1StateLease } {
+    let .Some(st) = CryptoSec1StateLease.take() else { return .None }
+    let out = f(mut st)
+    CryptoSec1StateLease.put(move st)
+    .Some(move out)
+}
+
+/// Return `true` when internal modal dialog slot `43..=47` inspects `msg`
+/// (and therefore may read or mutate `CryptoSec1State`). All other messages
+/// unconditionally return `0` without touching state.
+pub fn modal_dlgproc_handles_msg(slot: u32, msg: u32) -> bool {
+    match slot {
+        SLOT_UI_SELECT_CA_DLG | SLOT_UI_PROTECT_FAIL_DLG | SLOT_UI_CERTMGR_DLG | SLOT_UI_ACUI_DLG => {
+            msg == WM_INITDIALOG || msg == WM_COMMAND || msg == WM_CLOSE || msg == WM_NCDESTROY
+        }
+        SLOT_UI_SHEET_DLG => {
+            msg == WM_INITDIALOG
+                || msg == WM_DESTROY
+                || msg == WM_CLOSE
+                || msg == WM_COMMAND
+                || msg == PSM_GETCURRENTPAGEHWND
+                || msg == PSM_CHANGED
+                || msg == PSM_UNCHANGED
+                || msg == PSM_SETCURSEL
+                || msg == PSM_PRESSBUTTON
+        }
+        _ => false
+    }
+}
+
+/// Attempt to dispatch `va` without holding `WDIR_SLOT_CRYPTO_SEC_1` across
+/// stateless dialog-procedure invocations (`SLOT_UI_CERT_GEN_DLG..=SLOT_UI_SHEET_DLG`).
+/// Callers wiring `port-runner/w_direct_dispatch.blood` fall back to
+/// `dispatch_va_with_host` on `.Fallback`.
+pub fn try_dispatch_unlocked_at(
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> CryptoSec1UnlockedResult needs { port_guest_mem.GuestMemSys, CryptoSec1Host, CryptoSec1StateLease } {
+    let .Some(slot) = internal_slot_from_va_at(base, stride, va) else {
+        return .Fallback
+    }
+    let msg = low_u32(a.rdx)
+    match slot {
+        SLOT_UI_CERT_GEN_DLG | SLOT_UI_CERT_DET_DLG | SLOT_UI_CERT_HIER_DLG | SLOT_UI_CERT_CTL_DLG | SLOT_UI_VIEW_SIG_DLG => {
+            .Handled(cui_default_page_dlgproc(msg))
+        }
+        SLOT_UI_SELECT_CA_DLG | SLOT_UI_PROTECT_FAIL_DLG | SLOT_UI_CERTMGR_DLG | SLOT_UI_ACUI_DLG | SLOT_UI_SHEET_DLG => {
+            if !modal_dlgproc_handles_msg(slot, msg) {
+                return .Handled(0u64)
+            }
+            let .Some(st) = CryptoSec1StateLease.take() else {
+                return .StateUnavailable
+            }
+            if st.destroyed {
+                CryptoSec1StateLease.put(move st)
+                return .Fallback
+            }
+            let res: u64 = match slot {
+                SLOT_UI_SELECT_CA_DLG => cui_select_ca_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
+                SLOT_UI_PROTECT_FAIL_DLG => cui_protect_failure_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
+                SLOT_UI_CERTMGR_DLG => cui_certmgr_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
+                SLOT_UI_ACUI_DLG => cui_acui_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
+                SLOT_UI_SHEET_DLG => cui_sheet_dlgproc(mut st, a.rcx, msg, a.r8, a.r9)
+                _ => 0u64
+            }
+            CryptoSec1StateLease.put(move st)
+            .Handled(res)
+        }
+        _ => .Fallback
+    }
+}
+
+/// Default-base wrapper around `try_dispatch_unlocked_at`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> CryptoSec1UnlockedResult needs { port_guest_mem.GuestMemSys, CryptoSec1Host, CryptoSec1StateLease } {
+    try_dispatch_unlocked_at(DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }

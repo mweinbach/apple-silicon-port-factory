@@ -385,8 +385,16 @@ test "lazy ICO rollback, multi-rect clip Exclude/Xor/Complement, and DirectDraw7
         assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 8u64) ?? 0, Win64Args.from_host_call(surf, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 2, xmm0: 0, returns_xmm0: false })
         assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 16u64) ?? 0, Win64Args.from_host_call(surf, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 1, xmm0: 0, returns_xmm0: false })
         assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 16u64) ?? 0, Win64Args.from_host_call(surf, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
+        // Retired surface header is zeroed and quarantined so a fresh surface does not reuse its VA.
+        assert guest_rd_u64(surf) == .Some(0u64)
+        assert dispatch_gdiplus(mut st, guest_rd_u64(dd_vt + 6u64 * 8u64) ?? 0, Win64Args.from_host_call(dd, desc_va, surf_va, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
+        let surf2 = guest_rd_u64(surf_va) ?? 0
+        assert surf2 != 0 && surf2 != surf
+        assert dispatch_gdiplus(mut st, guest_rd_u64(svt + 16u64) ?? 0, Win64Args.from_host_call(surf2, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
         assert dispatch_gdiplus(mut st, guest_rd_u64(dd_vt + 16u64) ?? 0, Win64Args.from_host_call(dd, 0, 0, 0, 0)) == .Some(DispatchResult { rax: 0, xmm0: 0, returns_xmm0: false })
-        // Only the persistent 704 B vtable table remains until st.destroy().
+        let retired = drain_retired_ddraw_surfaces(mut st)
+        assert retired.len() == 2 && retired[0] == surf && retired[1] == surf2
+        // Only the persistent 704 B vtable table remains after draining until st.destroy().
         assert st.heap_live_blocks() == 1
         st.destroy()
         assert st.heap_live_blocks() == 0

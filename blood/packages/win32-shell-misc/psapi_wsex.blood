@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Additive `NtQueryVirtualMemory` delegation hook for `psapi.dll!QueryWorkingSetEx`.
+namespace win32_shell_misc
+
+/// `MemoryWorkingSetExInformation` (`4`) class for `NtQueryVirtualMemory`.
+pub const MEMORY_WORKING_SET_EX_INFORMATION: u32 = 4u32
+/// Win64 `MEMORY_WORKING_SET_EX_INFORMATION` record size (`sizeof == 16`).
+pub const WORKING_SET_EX_RECORD_SIZE: u32 = 16u32
+/// `STATUS_NOT_SUPPORTED` (`0xC000_00BB`).
+priv const STATUS_NOT_SUPPORTED_I32: i32 = -0x3FFF_FF45
+
+/// Optional host hook bridging `ntdll.dll!NtQueryVirtualMemory` so
+/// `psapi.dll!QueryWorkingSetEx` can delegate class `4`
+/// (`MemoryWorkingSetExInformation`) without altering `ProcessQueryHook`.
+/// Returning `.None` preserves the honest `ERROR_NOT_SUPPORTED` fallback.
+pub service VirtualMemoryQueryHook default VirtualMemoryQueryHook.Unavailable {
+    fn nt_query_virtual_memory(
+        process_handle: u64,
+        base_address: u64,
+        info_class: u32,
+        info_va: u64,
+        info_len: u64,
+    ) -> Option<i32>
+}
+
+/// Default fail-closed `VirtualMemoryQueryHook` returning `.None`.
+pub layer VirtualMemoryQueryHook.Unavailable: VirtualMemoryQueryHook {
+    fn nt_query_virtual_memory(
+        _process_handle: u64,
+        _base_address: u64,
+        _info_class: u32,
+        _info_va: u64,
+        _info_len: u64,
+    ) -> Option<i32> { .None }
+}
+
+priv fn psapi_ntstatus_to_win32(status: i32) -> u32 {
+    if status == win32_abi_core.STATUS_SUCCESS { return ERROR_SUCCESS }
+    if status == win32_abi_core.STATUS_INFO_LENGTH_MISMATCH { return ERROR_BAD_LENGTH }
+    if status == win32_abi_core.STATUS_ACCESS_VIOLATION { return ERROR_NOACCESS }
+    if status == win32_abi_core.STATUS_INVALID_HANDLE
+        || status == win32_abi_core.STATUS_OBJECT_TYPE_MISMATCH
+    {
+        return ERROR_INVALID_HANDLE
+    }
+    if status == win32_abi_core.STATUS_INVALID_INFO_CLASS
+        || status == win32_abi_core.STATUS_INVALID_PARAMETER
+        || status == win32_abi_core.STATUS_INVALID_CID
+    {
+        return ERROR_INVALID_PARAMETER
+    }
+    if status == win32_abi_core.STATUS_ACCESS_DENIED { return ERROR_ACCESS_DENIED }
+    if status == win32_abi_core.STATUS_NO_MEMORY { return ERROR_NOT_ENOUGH_MEMORY }
+    if status == win32_abi_core.STATUS_BUFFER_TOO_SMALL { return ERROR_INSUFFICIENT_BUFFER }
+    if status == win32_abi_core.STATUS_NOT_IMPLEMENTED { return ERROR_CALL_NOT_IMPLEMENTED }
+    if status == STATUS_NOT_SUPPORTED_I32 { return ERROR_NOT_SUPPORTED }
+    if status == win32_abi_core.STATUS_UNSUCCESSFUL { return win32_abi_core.ERROR_GEN_FAILURE }
+    win32_abi_core.ERROR_MR_MID_NOT_FOUND
+}
+
+/// `QueryWorkingSetEx(hProcess, pv, cb) -> BOOL` delegating to
+/// `VirtualMemoryQueryHook.nt_query_virtual_memory(hProcess, 0, 4, pv, cb)`
+/// when a host layer is installed, and returning honest `ERROR_NOT_SUPPORTED`
+/// otherwise (after Win64 handle, length, and pointer checks).
+pub fn query_working_set_ex_with_vm(
+    h_process: u64,
+    pv_va: u64,
+    cb: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook, VirtualMemoryQueryHook } {
+    if VirtualMemoryQueryHook.nt_query_virtual_memory(
+        h_process,
+        0u64,
+        MEMORY_WORKING_SET_EX_INFORMATION,
+        pv_va,
+        cb.to_u64(),
+    ) is .Some(status) {
+        if status == win32_abi_core.STATUS_SUCCESS {
+            return WIN32_TRUE
+        }
+        set_last_error(psapi_ntstatus_to_win32(status))
+        return WIN32_FALSE
+    }
+    if !check_process_handle(h_process) {
+        set_last_error(ERROR_INVALID_HANDLE)
+        return WIN32_FALSE
+    }
+    if cb < WORKING_SET_EX_RECORD_SIZE {
+        set_last_error(ERROR_BAD_LENGTH)
+        return WIN32_FALSE
+    }
+    if pv_va == 0u64 {
+        set_last_error(ERROR_NOACCESS)
+        return WIN32_FALSE
+    }
+    set_last_error(ERROR_NOT_SUPPORTED)
+    WIN32_FALSE
+}

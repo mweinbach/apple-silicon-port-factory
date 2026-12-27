@@ -1392,22 +1392,17 @@ pub fn get_process_image_file_name_w(
     write_psapi_string_w(path, buf_va, n_size, true)
 }
 
-/// `QueryWorkingSetEx(hProcess, pv, cb) -> BOOL` (honest `ERROR_NOT_SUPPORTED`).
+/// `QueryWorkingSetEx(hProcess, pv, cb) -> BOOL` without a VM query hook
+/// (delegates to `query_working_set_ex_with_vm` with
+/// `VirtualMemoryQueryHook.Unavailable`).
 pub fn query_working_set_ex(
     h_process: u64,
     pv_va: u64,
     cb: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, ProcessQueryHook } {
-    if !check_process_handle(h_process) {
-        set_last_error(ERROR_INVALID_HANDLE)
-        return WIN32_FALSE
+    provide { VirtualMemoryQueryHook.Unavailable } {
+        query_working_set_ex_with_vm(h_process, pv_va, cb)
     }
-    if pv_va == 0 || cb == 0u32 {
-        set_last_error(ERROR_INVALID_PARAMETER)
-        return WIN32_FALSE
-    }
-    set_last_error(ERROR_NOT_SUPPORTED)
-    WIN32_FALSE
 }
 
 /// `EmptyWorkingSet(hProcess) -> BOOL`.

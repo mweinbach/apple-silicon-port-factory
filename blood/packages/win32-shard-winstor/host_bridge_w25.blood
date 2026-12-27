@@ -409,7 +409,12 @@ priv fn ws_w25_refresh_notify_worker(
     let empty: [u64; 0] = []
     let reg_hw = ws_call_export("user32.dll", "GetShellChangeNotifyWindow", empty) ?? 0u64
     if reg_hw != 0u64 {
-        return reg_hw == hwnd
+        if reg_hw != hwnd { return false }
+        let gva = ws_call_export("windows.storage.dll", "Global_WindowsStorage_hwndSCN", empty) ?? 0u64
+        if gva != 0u64 {
+            let _ = (try port_guest_mem.atomic_store_u64(gva, hwnd, .Release)).is_ok()
+        }
+        return true
     }
     let glob_hw = ws_global_hwnd_scn(sh)
     glob_hw == 0u64 || glob_hw == hwnd

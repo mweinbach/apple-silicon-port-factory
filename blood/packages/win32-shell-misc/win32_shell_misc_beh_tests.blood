@@ -270,3 +270,90 @@ test "EnumProcessModulesEx post-filters unfiltered ProcessQueryHook module snaps
         assert guest_read_u64(mods_va) == .Some(0x1_4000_0000)
     }
 }
+
+priv layer MockWorkingSetVmHook(target_va: u64): VirtualMemoryQueryHook needs { port_guest_mem.GuestMemSys } {
+    fn nt_query_virtual_memory(
+        process_handle: u64,
+        base_address: u64,
+        info_class: u32,
+        info_va: u64,
+        info_len: u64,
+    ) -> Option<i32> {
+        if base_address != 0u64 || info_class != MEMORY_WORKING_SET_EX_INFORMATION {
+            return .Some(win32_abi_core.STATUS_INVALID_PARAMETER)
+        }
+        if process_handle != CURRENT_PROCESS_HANDLE {
+            return .Some(win32_abi_core.STATUS_INVALID_INFO_CLASS)
+        }
+        if info_len < 16u64 {
+            return .Some(win32_abi_core.STATUS_INFO_LENGTH_MISMATCH)
+        }
+        if info_va == 0u64 {
+            return .Some(win32_abi_core.STATUS_ACCESS_VIOLATION)
+        }
+        let used = info_len - (info_len % 16u64)
+        let off: u64 = 0u64
+        while off < used {
+            let va = guest_read_u64(info_va + off) ?? 0u64
+            let flags: u64 = if va == target_va { 0x41u64 } else { 0u64 }
+            let _ = guest_write_u64(info_va + off + 8u64, flags)
+            off += 16u64
+        }
+        .Some(win32_abi_core.STATUS_SUCCESS)
+    }
+}
+
+test "QueryWorkingSetEx validates fallback and delegates class 4 via VirtualMemoryQueryHook" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        ProcessQueryHook.ConfigFallback,
+        SubclassCallback.Zero,
+        GuestCallHook.Unavailable,
+        ShellHostHook.Unavailable,
+        UxthemeBridgeHook.Unavailable,
+    } {
+        let (base, len) = alloc_test_region(PAGE_MIN)
+        defer free_test_region(base, len)
+        let st = ShellMiscState.default_state()
+        defer st.destroy()
+        let slots_va = base + 0x101
+        let target_va = base + 0x807
+        assert guest_write_u64(slots_va, target_va)
+        assert guest_write_u64(slots_va + 8, 0u64)
+        assert guest_write_u64(slots_va + 16, 0u64)
+        assert guest_write_u64(slots_va + 24, 1u64)
+        assert guest_write_u64(slots_va + 32, 0xDEAD_BEEFu64)
+
+        assert query_working_set_ex(0u64, slots_va, 16u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_HANDLE
+        assert query_working_set_ex(CURRENT_PROCESS_HANDLE, slots_va, 15u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_BAD_LENGTH
+        assert query_working_set_ex(CURRENT_PROCESS_HANDLE, 0u64, 16u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOACCESS
+        assert query_working_set_ex(CURRENT_PROCESS_HANDLE, slots_va, 16u32) == WIN32_FALSE
+        assert get_last_error() == ERROR_NOT_SUPPORTED
+
+        provide { MockWorkingSetVmHook(target_va) } {
+            let tok = export_token(EXP_QUERY_WORKING_SET_EX)
+            let bad_len = Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, slots_va, 15u64, 0u64, 0u64)
+            assert dispatch_shell_misc_with_all_hooks(mut st, tok, bad_len) == .Some(0u64)
+            assert get_last_error() == ERROR_BAD_LENGTH
+
+            let bad_ptr = Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, 0u64, 16u64, 0u64, 0u64)
+            assert dispatch_shell_misc_with_all_hooks(mut st, tok, bad_ptr) == .Some(0u64)
+            assert get_last_error() == ERROR_NOACCESS
+
+            let bad_proc = Win64Args.from_host_call(0x1234u64, slots_va, 16u64, 0u64, 0u64)
+            assert dispatch_shell_misc_with_all_hooks(mut st, tok, bad_proc) == .Some(0u64)
+            assert get_last_error() == ERROR_INVALID_PARAMETER
+
+            let ok = Win64Args.from_host_call(CURRENT_PROCESS_HANDLE, slots_va, 40u64, 0u64, 0u64)
+            assert dispatch_shell_misc_with_all_hooks(mut st, tok, ok) == .Some(1u64)
+            assert guest_read_u64(slots_va) == .Some(target_va)
+            assert guest_read_u64(slots_va + 8) == .Some(0x41u64)
+            assert guest_read_u64(slots_va + 16) == .Some(0u64)
+            assert guest_read_u64(slots_va + 24) == .Some(0u64)
+            assert guest_read_u64(slots_va + 32) == .Some(0xDEAD_BEEFu64)
+        }
+    }
+}

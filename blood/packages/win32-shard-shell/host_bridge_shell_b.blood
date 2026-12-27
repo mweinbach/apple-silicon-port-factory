@@ -5,6 +5,31 @@
 namespace win32_shard_shell
 
 priv const WB_S32B_HWND_TAG: u64 = 0x57u64 << 56u32
+/// Shared-handle kind written by `win32-shard-user32` (`0x4750_1048`) holding
+/// a 16-byte LE `(popup, item_data)` pair keyed by calling thread ID.
+priv const WB_SHK_U32_W25_LAST_MENU_SEL: u64 = 0x4750_1048u64
+
+/// Read and clear the per-thread last menu selection posted by
+/// `TrackPopupMenuEx`. Supplies a 16-byte output buffer directly instead of
+/// `wbc_shared_lookup_extra`, which probes with an empty buffer.
+priv fn wb_s32b_take_last_menu_sel(tid: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u64 { return .None }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = WB_SHK_U32_W25_LAST_MENU_SEL
+    req.a1 = tid
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let buf: [u8; 16] = [0u8; 16]
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf)
+    wbc_shared_remove(WB_SHK_U32_W25_LAST_MENU_SEL, tid)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.out_len.to_u64() < 16u64 {
+        return .None
+    }
+    .Some((std.bytes.load_u64_le(buf, 0u64), std.bytes.load_u64_le(buf, 8u64)))
+}
 
 /// Resolve a full `HWND` or a 32-bit `DWORD`-truncated `HWND` (as carried by
 /// `CHANGEREGISTRATION.hwnd`) by restoring `user32`'s `'W'` tag when live.
@@ -557,9 +582,19 @@ priv layer WaveShell32BHost(
         } else { .None }
     }
     fn track_popup_menu_observed(hmenu: u64, flags: u32, x: i32, y: i32, owner: u64, params_va: u64) -> win32_shell32_b.HostTrackPopupResult {
+        let tid = wb_pid_tid().1.to_u64()
+        if tid != 0u64 { wbc_shared_remove(WB_SHK_U32_W25_LAST_MENU_SEL, tid) }
         let a: [u64; 6] = [hmenu, flags.to_u64(), wb_i32_u64(x), wb_i32_u64(y), owner, params_va]
         let ret = wb_i32(wb_exp_r0("user32.dll", "TrackPopupMenuEx", a, 0u64))
-        win32_shell32_b.HostTrackPopupResult { ret }
+        match wb_s32b_take_last_menu_sel(tid) {
+            .Some((popup, item_data)) => win32_shell32_b.HostTrackPopupResult {
+                ret
+                has_selection: true
+                popup
+                item_data
+            }
+            .None => win32_shell32_b.HostTrackPopupResult { ret }
+        }
     }
     fn begin_paint(hwnd: u64, ps_va: u64) -> u64 { wb_fwd2(port_wave_abi.WAVE_OP_GDI32_DC_OP, 5u64, hwnd, ps_va, 0u64) }
     fn end_paint(hwnd: u64, ps_va: u64) -> bool { wb_fwd2(port_wave_abi.WAVE_OP_GDI32_DC_OP, 6u64, hwnd, ps_va, 0u64) != 0u64 }

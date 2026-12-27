@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for `CryptoSec1StateLease` and `try_dispatch_unlocked`.
+namespace win32_t3_crypto_sec_1
+
+priv layer EmptyCs1Lease: CryptoSec1StateLease {
+    fn take() -> Option<CryptoSec1State> { .None }
+    fn put(move _st: CryptoSec1State) {}
+}
+
+priv fn cs1_release_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<CryptoSec1State>>>) {
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv layer BoxedCs1Lease(
+    move cell: std.sync.Shared<std.sync.Mutex<Option<CryptoSec1State>>>,
+): CryptoSec1StateLease {
+    defer cs1_release_cell(move cell)
+
+    fn take() -> Option<CryptoSec1State> {
+        std.sync.Shared.with_mutex(cell) { mut cur => std.mem.take(mut cur) }
+    }
+    fn put(move st: CryptoSec1State) {
+        std.sync.Shared.with_mutex(cell) { mut cur => cur = .Some(move st) }
+    }
+}
+
+priv fn slot_va_default(slot: u32) -> u64 {
+    DISPATCH_BASE + (INTERNAL_BASE_INDEX + slot.to_u64()) * DISPATCH_STRIDE
+}
+
+test "try_dispatch_unlocked handles stateless dialog messages without taking lease" {
+    provide { port_guest_mem.GuestMemSys, CryptoSec1Host.Unavailable, EmptyCs1Lease } {
+        let wm_show: u64 = 0x0018u64
+        let gen_va = slot_va_default(SLOT_UI_CERT_GEN_DLG)
+        assert try_dispatch_unlocked(gen_va, Win64Args.from_host_call(1u64, WM_INITDIALOG.to_u64(), 0u64, 0u64, 0u64))
+            == .Handled(1u64)
+        assert try_dispatch_unlocked(gen_va, Win64Args.from_host_call(1u64, wm_show, 1u64, 0u64, 0u64))
+            == .Handled(0u64)
+
+        let slots: [u32; 5] = [
+            SLOT_UI_SELECT_CA_DLG,
+            SLOT_UI_PROTECT_FAIL_DLG,
+            SLOT_UI_CERTMGR_DLG,
+            SLOT_UI_ACUI_DLG,
+            SLOT_UI_SHEET_DLG,
+        ]
+        for i in 0u64..5u64 {
+            let va = slot_va_default(slots[i])
+            assert try_dispatch_unlocked(va, Win64Args.from_host_call(0x100u64, wm_show, 1u64, 0u64, 0u64))
+                == .Handled(0u64)
+            assert try_dispatch_unlocked(va, Win64Args.from_host_call(0x100u64, WM_INITDIALOG.to_u64(), 0u64, 0u64, 0u64))
+                == .StateUnavailable
+        }
+        assert modal_dlgproc_handles_msg(SLOT_UI_SHEET_DLG, PSM_SETCURSEL)
+        assert !modal_dlgproc_handles_msg(SLOT_UI_SELECT_CA_DLG, PSM_SETCURSEL)
+        assert !modal_dlgproc_handles_msg(SLOT_UI_SELECT_CA_DLG, WM_DESTROY)
+        assert modal_dlgproc_handles_msg(SLOT_UI_SHEET_DLG, WM_DESTROY)
+        assert try_dispatch_unlocked(DISPATCH_BASE, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64))
+            == .Fallback
+    }
+}
+
+test "cs1_with_leased_state and try_dispatch_unlocked restore CryptoSec1State" {
+    let cell = std.sync.Shared.new_mutex(Option<CryptoSec1State>.Some(CryptoSec1State.new()))
+    provide { port_guest_mem.GuestMemSys, CryptoSec1Host.Unavailable, BoxedCs1Lease(std.sync.Shared.share(cell)) } {
+        let seen = cs1_with_leased_state { mut st =>
+            next_token(mut st)
+        }
+        assert seen.is_some()
+        let sheet_va = slot_va_default(SLOT_UI_SHEET_DLG)
+        assert try_dispatch_unlocked(sheet_va, Win64Args.from_host_call(0x200u64, WM_INITDIALOG.to_u64(), 0u64, 999u64, 0u64))
+            == .Handled(0u64)
+        let still_there = std.sync.Shared.with_mutex(cell) { mut cur => cur.is_some() }
+        assert still_there
+    }
+    std.sync.Shared.release_mutex(move cell)
+}

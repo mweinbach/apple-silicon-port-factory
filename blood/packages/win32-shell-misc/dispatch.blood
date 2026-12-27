@@ -999,6 +999,27 @@ pub fn dispatch_shell_misc_with_uxtheme_hook(
     dispatch_shell_misc_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, args)
 }
 
+/// Dispatch a token with both `UxthemeBridgeHook` and `VirtualMemoryQueryHook`
+/// active (routing `QueryWorkingSetEx` through `NtQueryVirtualMemory` class 4).
+pub fn dispatch_shell_misc_with_all_hooks(
+    mut state: ShellMiscState,
+    token: u64,
+    args: Win64Args,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    ProcessQueryHook,
+    SubclassCallback,
+    GuestCallHook,
+    ShellHostHook,
+    UxthemeBridgeHook,
+    VirtualMemoryQueryHook,
+} {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, token) == .Some(EXP_QUERY_WORKING_SET_EX) {
+        return .Some(i32_to_rax(query_working_set_ex_with_vm(args.rcx, args.rdx, low_u32(args.r8))))
+    }
+    dispatch_shell_misc_with_uxtheme_hook(mut state, token, args)
+}
+
 /// Dispatch an export by `(dll, key)` (supporting both named symbols and
 /// `comctl32` / `uxtheme` ordinals).
 pub fn dispatch_shell_misc_export(
