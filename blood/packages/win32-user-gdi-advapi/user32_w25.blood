@@ -707,3 +707,21 @@ pub fn t4_child_parent_hwnd(state: UserGdiAdvapiState, hwnd: u64) -> u64 {
         w.parent
     }
 }
+
+/// Return the child control `HWND` when `(hdlg, item_id)` resolves to a live `Edit`
+/// control, else `0` (preserving `LastError`).
+pub fn t4_edit_dlg_item_hwnd(
+    state: UserGdiAdvapiState,
+    hdlg: u64,
+    item_id: i32,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let saved = get_last_error()
+    let ctrl = if state.user32.is_live_window(hdlg) {
+        u32_w25_get_dlg_item(state, hdlg, item_id)
+    } else { 0u64 }
+    set_last_error(saved)
+    if ctrl == 0u64 { return 0u64 }
+    let .Some(w) = state.user32.get_window(ctrl) else { return 0u64 }
+    let .Some(c) = state.user32.get_class(w.class_atom) else { return 0u64 }
+    if c.name == "Edit" || c.name == "EDIT" || c.name == "edit" { ctrl } else { 0u64 }
+}

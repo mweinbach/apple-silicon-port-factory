@@ -295,6 +295,31 @@ priv fn alloc_packet_handle(mut ts: TouchState) -> u64 {
     h
 }
 
+/// Transfer ownership of a caller-owned `HTOUCHINPUT` packet to `(hwnd, target_tid)`
+/// under a fresh handle (invalidating `handle`), returning `.None` if `handle` is not
+/// a live caller-owned touch packet.
+pub fn transfer_touch_packet(
+    mut state: User32DState,
+    hwnd: u64,
+    target_tid: u32,
+    handle: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let caller = current_tid()
+    let .Some(pv) = state.touch.packets.get_cloned(handle) else { return .None }
+    if !pv.is_touch || pv.tid != caller { return .None }
+    let _ = state.touch.packets.remove(handle)
+    let nh = alloc_packet_handle(mut state.touch)
+    pv.hwnd = hwnd
+    pv.tid = target_tid
+    state.touch.packets.insert(nh, move pv)
+    .Some(nh)
+}
+
+/// Drop a newly transferred `HTOUCHINPUT` handle if `PostMessage` fails after transfer.
+pub fn retract_touch_packet(mut state: User32DState, handle: u64) {
+    let _ = state.touch.packets.remove(handle)
+}
+
 priv fn read_packet(state: User32DState, handle: u64) -> Result<LegacyPacket, u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
     let tid = current_tid()
     let .Some(pv) = state.touch.packets.get_cloned(handle) else {

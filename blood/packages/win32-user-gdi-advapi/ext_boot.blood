@@ -430,8 +430,8 @@ priv fn effective_window_rect(state: UserGdiAdvapiState, hwnd: u64) -> Option<Re
         return .Some(r)
     }
     let .Some(w) = state.user32.get_window(hwnd) else { return .None }
-    let cw = if w.width <= 0 { 1280i32 } else { w.width }
-    let ch = if w.height <= 0 { 720i32 } else { w.height }
+    let cw = if w.width == -2147483648i32 { 1280i32 } else if w.width < 0i32 { 0i32 } else { w.width }
+    let ch = if w.height == -2147483648i32 { 720i32 } else if w.height < 0i32 { 0i32 } else { w.height }
     let cx = if w.x == -2147483648i32 { 0i32 } else { w.x }
     let cy = if w.y == -2147483648i32 { 0i32 } else { w.y }
     .Some(Rect { left: cx, top: cy, right: cx + cw, bottom: cy + ch })
@@ -937,8 +937,9 @@ priv fn dispatch_boot_export(
         "ClientToScreen" => {
             if args.rdx == 0u64 || !checked_va_span(args.rdx, 8u64) { return .Some(0u64) }
             let .Some(r) = effective_window_rect(state, args.rcx) else { return .Some(0u64) }
-            let px = port_guest_mem.GuestMemSys.rd_u32(args.rdx).cast_signed() + r.left
-            let py = port_guest_mem.GuestMemSys.rd_u32(args.rdx + 4u64).cast_signed() + r.top
+            let (bx, top_pad) = window_chrome_padding(effective_window_style(state, args.rcx))
+            let px = port_guest_mem.GuestMemSys.rd_u32(args.rdx).cast_signed() + r.left + bx
+            let py = port_guest_mem.GuestMemSys.rd_u32(args.rdx + 4u64).cast_signed() + r.top + top_pad
             let _ = guest_write_u32(args.rdx, px.cast_unsigned())
             let _ = guest_write_u32(args.rdx + 4u64, py.cast_unsigned())
             .Some(1u64)
@@ -946,8 +947,9 @@ priv fn dispatch_boot_export(
         "ScreenToClient" => {
             if args.rdx == 0u64 || !checked_va_span(args.rdx, 8u64) { return .Some(0u64) }
             let .Some(r) = effective_window_rect(state, args.rcx) else { return .Some(0u64) }
-            let px = port_guest_mem.GuestMemSys.rd_u32(args.rdx).cast_signed() - r.left
-            let py = port_guest_mem.GuestMemSys.rd_u32(args.rdx + 4u64).cast_signed() - r.top
+            let (bx, top_pad) = window_chrome_padding(effective_window_style(state, args.rcx))
+            let px = port_guest_mem.GuestMemSys.rd_u32(args.rdx).cast_signed() - (r.left + bx)
+            let py = port_guest_mem.GuestMemSys.rd_u32(args.rdx + 4u64).cast_signed() - (r.top + top_pad)
             let _ = guest_write_u32(args.rdx, px.cast_unsigned())
             let _ = guest_write_u32(args.rdx + 4u64, py.cast_unsigned())
             .Some(1u64)
@@ -1313,7 +1315,9 @@ priv fn dispatch_boot_export(
             if args.rcx == 0u64 || args.rdx == 0u64 || !checked_va_span(args.rdx, RECT_SIZE) {
                 return .Some(0u64)
             }
-            .Some(1u64)
+            let .Some(r) = try_read_rect_guest(args.rdx) else { return .Some(0u64) }
+            ensure_window_dc_surface(mut state, args.rcx)
+            .Some(i32_to_rax(draw_focus_rect_gdi(mut state.gdi32, args.rcx, r)))
         }
         "EnableWindow" => {
             let hwnd = args.rcx

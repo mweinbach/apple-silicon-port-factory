@@ -262,6 +262,7 @@ priv layer WaveUser32DHost(
         any
     }
     fn set_pointer_input_source(tid: u32, kind: u32, injected: bool) {
+        if kind == 2u32 || kind == 3u32 { wbp11_note_touch_pen_suppress() }
         let dev: u32 = if kind == 3u32 { 8u32 } else if kind == 5u32 { 16u32 } else { 4u32 }
         let org: u32 = if injected { 2u32 } else { 1u32 }
         if wb3f_slot_is_owned_here(sh, SLOT_USER32_CORE) { return }
@@ -731,7 +732,7 @@ priv layer WaveUser32EHost(
             .GetSysColorBrush => wb_call1(sh, "user32.dll", "GetSysColorBrush", a0) ?? 0u64
             .FillRect => wb_fwd3(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 5u64, a0, a1, a2) ?? 0u64
             .DrawCaption => wb_call4(sh, "user32.dll", "DrawCaption", a0, a1, a2, a3) ?? 0u64
-            .DrawWindowScrollbars => 0u64
+            .DrawWindowScrollbars => wbp11_draw_window_scrollbars(sh, a0, a1, a2)
             .SetCurrentDirectoryW => wb_fwd1(port_wave_abi.WAVE_OP_VFS_GET_SET_CWD, 2u64, a0) ?? 0u64
             .SystemParametersInfoW => wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 2u64, a0, a1, a2, a3) ?? 0u64
         }
@@ -823,7 +824,7 @@ priv layer WaveUser32EHost(
     fn host_set_cursor(handle: u64) -> Option<u64> {
         wb_call1(sh, "user32.dll", "SetCursor", handle)
     }
-    fn host_cursor_suppressed() -> bool { wb_w2f_cursor_suppressed() }
+    fn host_cursor_suppressed() -> bool { wbp11_cursor_suppressed(sh) }
     fn host_effective_cursor(raw: u64, visible: bool) -> u64 { wb3f_host_effective_cursor(raw, visible) }
     fn host_animated_frame(handle: u64, step: u32) -> Option<win32_user32_e.AnimatedFrame> { wb3f_host_animated_frame(handle, step) }
     fn host_icon_step(handle: u64, step: u32) -> u64 { wb3f_host_icon_step(handle, step) }

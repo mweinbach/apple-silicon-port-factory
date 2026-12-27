@@ -634,11 +634,20 @@ priv fn wbw25_set_active_window(
         wb3b_comp_void(WBW25A2_T4S_BROKERED_FG, 0u16, [prev_brokered])
     }
     wbw25_on_set_active(hwnd)
+    let cur_tid = wb_w2f_cur_tid()
     if prev != 0u64 && prev != hwnd && wb_is_window(prev) {
-        wbw25_send_if_unlocked(sh, prev, WBW25_WM_ACTIVATE, 0u64, hwnd)
+        if wb_window_tid_pid(prev).0 != cur_tid {
+            let _ = wb_call4(sh, "user32.dll", "SendNotifyMessageW", prev, WBW25_WM_ACTIVATE, 0u64, hwnd)
+        } else {
+            wbw25_send_if_unlocked(sh, prev, WBW25_WM_ACTIVATE, 0u64, hwnd)
+        }
     }
     if hwnd != prev {
-        wbw25_send_if_unlocked(sh, hwnd, WBW25_WM_ACTIVATE, 1u64, prev)
+        if wb_window_tid_pid(hwnd).0 != cur_tid {
+            let _ = wb_call4(sh, "user32.dll", "SendNotifyMessageW", hwnd, WBW25_WM_ACTIVATE, 1u64, prev)
+        } else {
+            wbw25_send_if_unlocked(sh, hwnd, WBW25_WM_ACTIVATE, 1u64, prev)
+        }
     }
     .Some(prev)
 }

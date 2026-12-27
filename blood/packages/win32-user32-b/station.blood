@@ -762,11 +762,10 @@ pub fn u32b_set_user_object_information(mut s: User32BState, h: u64, index: i32,
     WIN32_TRUE
 }
 
-priv fn station_enum_impl(mut s: User32BState, station: u64, callback: u64, param: i64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
-    if callback <= 0xFFFFu64 { return fail_bool(ERR_INVALID_PARAMETER) }
+priv fn station_snapshot_names(s: User32BState, station: u64) -> Result<Vec<str>, u32> {
     let parent_id: Option<u32> = if station != 0u64 {
-        let .Ok(oh) = station_lookup(s, station, false) else { return fail_bool(ERR_INVALID_HANDLE) }
-        if (oh.access & WINSTA_ENUMDESKTOPS) == 0u32 { return fail_bool(ERR_ACCESS_DENIED) }
+        let .Ok(oh) = station_lookup(s, station, false) else { return .Err(ERR_INVALID_HANDLE) }
+        if (oh.access & WINSTA_ENUMDESKTOPS) == 0u32 { return .Err(ERR_ACCESS_DENIED) }
         .Some(oh.object_id)
     } else {
         .None
@@ -776,6 +775,15 @@ priv fn station_enum_impl(mut s: User32BState, station: u64, callback: u64, para
         if s.station_objects.get_view(k) is .Some(obj) {
             if obj.parent_id == parent_id { names.push(obj.name.clone()) }
         }
+    }
+    .Ok(move names)
+}
+
+priv fn station_enum_impl(mut s: User32BState, station: u64, callback: u64, param: i64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, User32BHost } {
+    if callback <= 0xFFFFu64 { return fail_bool(ERR_INVALID_PARAMETER) }
+    let names = match station_snapshot_names(s, station) {
+        .Ok(v) => move v
+        .Err(e) => return fail_bool(e)
     }
     let result = WIN32_TRUE
     for name in names {

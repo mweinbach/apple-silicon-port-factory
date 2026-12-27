@@ -411,3 +411,43 @@ priv fn w25_write_row_1bpp(
     }
     res ?? false
 }
+
+/// Return `true` when non-default `hbm` is currently selected into another live DC.
+pub fn bitmap_selected_in_other_dc(state: Gdi32State, hdc: u64, hbm: u64) -> bool {
+    if hbm == 0u64 || hbm == HGDIOBJ_DEFAULT_BITMAP { return false }
+    for k in state.dc_sel.keys_view() {
+        if k == hdc || !state.is_live_dc(k) { continue }
+        if state.dc_sel.lookup(k) is .Some(other) && other.bitmap == hbm {
+            return true
+        }
+    }
+    false
+}
+
+/// Win32 `DrawFocusRect(hdc, lprc)` — XOR-inverts the 1px rectangle border so a
+/// second call on the same rectangle restores the original pixels.
+priv fn draw_focus_rect_gdi(
+    mut state: Gdi32State,
+    hdc: u64,
+    r: Rect,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if !state.is_live_dc(hdc) { return WIN32_FALSE }
+    let w = r.right.to_i64() - r.left.to_i64()
+    let h = r.bottom.to_i64() - r.top.to_i64()
+    if w <= 0i64 || h <= 0i64 { return WIN32_TRUE }
+    let wi = if w > std.i32.MAX.to_i64() { std.i32.MAX } else { w.to_i32() }
+    let hi = if h > std.i32.MAX.to_i64() { std.i32.MAX } else { h.to_i32() }
+    let _ = pat_blt(mut state, hdc, r.left, r.top, wi, 1i32, DSTINVERT)
+    if hi > 1i32 {
+        let _ = pat_blt(mut state, hdc, r.left, std.i32.wrapping_sub(r.bottom, 1i32), wi, 1i32, DSTINVERT)
+    }
+    if hi > 2i32 {
+        let mid = hi - 2i32
+        let ty = std.i32.wrapping_add(r.top, 1i32)
+        let _ = pat_blt(mut state, hdc, r.left, ty, 1i32, mid, DSTINVERT)
+        if wi > 1i32 {
+            let _ = pat_blt(mut state, hdc, std.i32.wrapping_sub(r.right, 1i32), ty, 1i32, mid, DSTINVERT)
+        }
+    }
+    WIN32_TRUE
+}

@@ -63,6 +63,7 @@ priv const DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION_SIZE: u64 = 312
 
 priv const DISPLAYCONFIG_SOURCE_IN_USE: u32 = 1
 priv const DISPLAYCONFIG_TARGET_IN_USE: u32 = 1
+priv const DISPLAYCONFIG_TARGET_FORCED_BOOT: u32 = 0x10
 priv const DISPLAYCONFIG_OUTPUT_TECH_DP_EXTERNAL: u32 = 10
 priv const DISPLAYCONFIG_OUTPUT_TECH_INTERNAL: u32 = 0x8000_0000
 priv const DISPLAYCONFIG_ROTATION_IDENTITY: u32 = 1
@@ -287,7 +288,9 @@ pub fn query_display_config(
         std.bytes.store_u32_le_slice(mut pi, 52u64, 1u32)
         std.bytes.store_u32_le_slice(mut pi, 56u64, DISPLAYCONFIG_SCANLINE_PROGRESSIVE)
         std.bytes.store_u32_le_slice(mut pi, 60u64, 1u32) // targetAvailable = TRUE
-        std.bytes.store_u32_le_slice(mut pi, 64u64, DISPLAYCONFIG_TARGET_IN_USE)
+        let tgt_status = DISPLAYCONFIG_TARGET_IN_USE
+            | (if state.ext.ccd_boot_persist.lookup(idx) ?? false { DISPLAYCONFIG_TARGET_FORCED_BOOT } else { 0u32 })
+        std.bytes.store_u32_le_slice(mut pi, 64u64, tgt_status)
         std.bytes.store_u32_le_slice(mut pi, 68u64, path_flags)
         if !guest_write_exact(paths_va + i * DISPLAYCONFIG_PATH_INFO_SIZE, pi) {
             return ERROR_NOACCESS
@@ -465,7 +468,7 @@ pub fn display_config_get_device_info(
             let cur = state.ext.ccd_dpi_rel.lookup(id) ?? 0i32
             let _ = guest_write_u32(pkt_va + 20u64, (-2i32).cast_unsigned())
             let _ = guest_write_u32(pkt_va + 24u64, cur.cast_unsigned())
-            let _ = guest_write_u32(pkt_va + 28u64, 4u32)
+            let _ = guest_write_u32(pkt_va + 28u64, 5u32)
             ERROR_SUCCESS
         }
         _ => ERROR_INVALID_PARAMETER
@@ -541,7 +544,7 @@ pub fn display_config_set_device_info_with_state(
         }
         DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE => {
             let step = val.cast_signed()
-            if step < -2i32 || step > 4i32 { return ERROR_INVALID_PARAMETER }
+            if step < -2i32 || step > 5i32 { return ERROR_INVALID_PARAMETER }
             state.ext.ccd_dpi_rel.insert(id, step)
             ERROR_SUCCESS
         }

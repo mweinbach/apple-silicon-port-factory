@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// `wbp11_default_hit_test` derived from `crates/win32-rt/src/user32/window/hit.rs`
+// (adapted from Wine 12.0-rc2 dlls/win32u/defwnd.c).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Wave 25-11 (`W25-user32-paired-11`) additive `win32_shard_user32` helpers:
+/// cursor-suppression bit sync on touch/pen injection, `WM_TOUCH` handle
+/// transfer/retract, default `WM_NCHITTEST`, and `SHELLHOOK` notifications.
+namespace win32_shard_user32
+
+priv const WBP11_WS_EX_DLGMODALFRAME: u32 = 0x0000_0001u32
+priv const WBP11_SHK_SUPPRESS_PENDING_MOVE: u64 = 0x4750_104Cu64
+priv const WBP11_SHK_INTERNAL_PEEK: u64 = 0x4750_104Du64
+priv const WBP11_WS_EX_TOOLWINDOW: u32 = 0x0000_0080u32
+priv const WBP11_WS_EX_CONTEXTHELP: u32 = 0x0000_0400u32
+priv const WBP11_WS_EX_LAYOUTRTL: u32 = 0x0040_0000u32
+priv const WBP11_WS_MAXIMIZEBOX: u32 = 0x0001_0000u32
+priv const WBP11_WS_MINIMIZEBOX: u32 = 0x0002_0000u32
+priv const WBP11_WS_THICKFRAME: u32 = 0x0004_0000u32
+priv const WBP11_WS_SYSMENU: u32 = 0x0008_0000u32
+priv const WBP11_WS_DLGFRAME: u32 = 0x0040_0000u32
+priv const WBP11_WS_CAPTION: u32 = 0x00C0_0000u32
+priv const WBP11_WS_CHILD: u32 = 0x4000_0000u32
+
+priv fn wbp11_set_sh_u64_both(kind: u64, key: u64, val: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    b.push_u64_le(val)
+    let v = std.bytes.Bytes.into_vec(move b)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = val
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let _ = port_wave_abi.host_call_bufs(mut req, mut rep, v.view_of(), mut empty)
+}
+
+/// Re-assert the shared cursor-suppression bit (bit 0) on touch/pen pointer
+/// injection so a second touch/pen after a mouse move re-hides the cursor.
+priv fn wbp11_note_touch_pen_suppress() needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    wb_v2_sh_rem(WBP11_SHK_SUPPRESS_PENDING_MOVE, 0u64)
+    let cur = wb_v2_sh_get_u64(WB_SHK_U32_W2F_CURSOR_SUPPRESS, 0u64) ?? 0u64
+    if (cur & 1u64) == 0u64 {
+        wbp11_set_sh_u64_both(WB_SHK_U32_W2F_CURSOR_SUPPRESS, 0u64, cur | 1u64)
+    }
+}
+
+/// Read cursor suppression state, settling any deferred mouse-move check recorded
+/// while `win32-win32u-b` held its slot during `NtUserInjectMouseInput`.
+priv fn wbp11_cursor_suppressed(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if !wb_w2f_cursor_suppressed() { return false }
+    let v = wb_v2_sh_get_u64(WB_SHK_U32_W2F_CURSOR_SUPPRESS, 0u64) ?? 0u64
+    if (v & 1u64) != 0u64 && wb_v2_sh_get_u64(WBP11_SHK_SUPPRESS_PENDING_MOVE, 0u64).is_some() {
+        let saved = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_last_error(0u32)
+        let en = (wb_call1(sh, "win32u.dll", "NtUserIsMouseInputEnabled", 0u64) ?? 0u64) != 0u64
+        let le = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_last_error(saved)
+        if le != 170u32 {
+            wb_v2_sh_rem(WBP11_SHK_SUPPRESS_PENDING_MOVE, 0u64)
+            if en {
+                let next = v & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 1u64)
+                wbp11_set_sh_u64_both(WB_SHK_U32_W2F_CURSOR_SUPPRESS, 0u64, next)
+                return next != 0u64
+            }
+        }
+    }
+    true
+}
+
+priv fn wbp11_sext16(v: u64) -> i32 {
+    let u = (v & 0xFFFFu64).to_u32()
+    (if (u & 0x8000u32) != 0u32 { u | 0xFFFF_0000u32 } else { u }).cast_signed()
+}
+
+priv fn wbp11_pt_in(r: WbRect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+priv fn wbp11_take_edge(mut avail: WbRect, size: i32, left: bool) -> WbRect {
+    if avail.left >= avail.right || size <= 0i32 { return WbRect {} }
+    if left {
+        let nr = std.num.min(std.i32.saturating_add(avail.left, size), avail.right)
+        let part = WbRect { left: avail.left, top: avail.top, right: nr, bottom: avail.bottom }
+        avail.left = nr
+        part
+    } else {
+        let nl = std.num.max(std.i32.saturating_sub(avail.right, size), avail.left)
+        let part = WbRect { left: nl, top: avail.top, right: avail.right, bottom: avail.bottom }
+        avail.right = nl
+        part
+    }
+}
+
+priv fn wbp11_metric(idx: u64, fallback: i32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    match wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, idx) {
+        .Some(v) => {
+            let m = wb_lo32_i(v)
+            if m > 0i32 { m } else { fallback }
+        }
+        .None => fallback
+    }
+}
+
+priv fn wbp11_default_hit_test(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+    lp: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hwnd == 0u64 { return 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let .Some(s) = wb_win_snap(hwnd) else { return 0u64 }
+    let x = wbp11_sext16(lp)
+    let y = wbp11_sext16(lp >> 16u32)
+    let outer = s.outer
+    if !wbp11_pt_in(outer, x, y) { return 0u64 }
+    let client = WbRect {
+        left: s.client_origin_x
+        top: s.client_origin_y
+        right: s.client_origin_x + (s.client.right - s.client.left)
+        bottom: s.client_origin_y + (s.client.bottom - s.client.top)
+    }
+    if wbp11_pt_in(client, x, y) { return 1u64 }
+    let bx_l = std.num.max(client.left - outer.left, 0i32)
+    let bx_r = std.num.max(outer.right - client.right, 0i32)
+    let bx_b = std.num.max(outer.bottom - client.bottom, 0i32)
+    let inner = WbRect {
+        left: std.i32.saturating_add(outer.left, bx_l)
+        top: std.i32.saturating_add(outer.top, bx_b)
+        right: std.i32.saturating_sub(outer.right, bx_r)
+        bottom: std.i32.saturating_sub(outer.bottom, bx_b)
+    }
+    let thick = (s.style & WBP11_WS_THICKFRAME) != 0u32 && (s.style & WBP11_WS_CAPTION) != WBP11_WS_DLGFRAME
+    if !wbp11_pt_in(inner, x, y) {
+        if !thick { return 18u64 } // HTBORDER
+        let sx = wbp11_metric(30u64, 23i32)
+        let sy = wbp11_metric(31u64, 23i32)
+        let fl = x < inner.left || (x < std.i32.saturating_add(inner.left, sx) && (y < inner.top || y >= inner.bottom))
+        let fr = x >= inner.right || (x >= std.i32.saturating_sub(inner.right, sx) && (y < inner.top || y >= inner.bottom))
+        let ft = y < inner.top || (y < std.i32.saturating_add(inner.top, sy) && (x < inner.left || x >= inner.right))
+        let fb = y >= inner.bottom || (y >= std.i32.saturating_sub(inner.bottom, sy) && (x < inner.left || x >= inner.right))
+        if ft && fl { return 13u64 }
+        if ft && fr { return 14u64 }
+        if ft { return 12u64 }
+        if fb && fl { return 16u64 }
+        if fb && fr { return 17u64 }
+        if fb { return 15u64 }
+        if fl { return 10u64 }
+        return 11u64
+    }
+    if (s.style & WBP11_WS_CAPTION) == WBP11_WS_CAPTION && client.top > outer.top {
+        let has_menu = (s.style & WBP11_WS_CHILD) == 0u32
+            && (wb_call1(sh, "user32.dll", "GetMenu", hwnd) ?? 0u64) != 0u64
+        let menu_h = if has_menu { wbp11_metric(15u64, 20i32) } else { 0i32 }
+        let cap_b = std.num.max(inner.top, std.i32.saturating_sub(client.top, menu_h))
+        let cap = WbRect { left: inner.left, top: inner.top, right: inner.right, bottom: cap_b }
+        if wbp11_pt_in(cap, x, y) {
+            if (s.style & WBP11_WS_SYSMENU) != 0u32 {
+                let tool = (s.exstyle & WBP11_WS_EX_TOOLWINDOW) != 0u32
+                let rtl = (s.exstyle & WBP11_WS_EX_LAYOUTRTL) != 0u32
+                let sz = wbp11_metric(if tool { 51u64 } else { 4u64 }, 23i32)
+                let avail = cap
+                let nc_fl = if !wb3b_slot_is_owned_here(sh, SLOT_UXTHEME_EXT) {
+                    wb_v2_uxtheme_nc_flags(sh, hwnd)
+                } else { 0u32 }
+                let icons = wb3w25_win_icons(hwnd)
+                let has_icon = icons.0 != 0u64 || icons.1 != 0u64 || icons.2 != 0u64
+                if !tool && (nc_fl & 4u32) == 0u32 && ((s.exstyle & WBP11_WS_EX_DLGMODALFRAME) == 0u32 || has_icon) {
+                    let sys_r = wbp11_take_edge(mut avail, std.num.max(sz - 1i32, 0i32), !rtl)
+                    if wbp11_pt_in(sys_r, x, y) { return 3u64 } // HTSYSMENU
+                }
+                let close_r = wbp11_take_edge(mut avail, sz, rtl)
+                if wbp11_pt_in(close_r, x, y) { return 20u64 } // HTCLOSE
+                if !tool {
+                    let btn = wbp11_metric(30u64, sz)
+                    if (s.style & (WBP11_WS_MINIMIZEBOX | WBP11_WS_MAXIMIZEBOX)) != 0u32 {
+                        let max_r = wbp11_take_edge(mut avail, btn, rtl)
+                        if wbp11_pt_in(max_r, x, y) { return 9u64 } // HTMAXBUTTON
+                        let min_r = wbp11_take_edge(mut avail, btn, rtl)
+                        if wbp11_pt_in(min_r, x, y) { return 8u64 } // HTMINBUTTON
+                    } else if (s.exstyle & WBP11_WS_EX_CONTEXTHELP) != 0u32 {
+                        let help_r = wbp11_take_edge(mut avail, btn, rtl)
+                        if wbp11_pt_in(help_r, x, y) { return 21u64 } // HTHELP
+                    }
+                }
+            }
+            return 2u64 // HTCAPTION
+        }
+    }
+    if (s.style & WBP11_WS_CHILD) == 0u32
+        && y < client.top && x >= client.left && x < client.right
+        && (wb_call1(sh, "user32.dll", "GetMenu", hwnd) ?? 0u64) != 0u64
+    {
+        return 5u64 // HTMENU
+    }
+    0u64 // HTNOWHERE
+}
+
+priv fn wbp11_shell_hook_notify(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ev: u64,
+    hwnd: u64,
+    active: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if hwnd == 0u64 || wb3b_slot_is_owned_here(sh, SLOT_USER32_E) { return 0u64 }
+    let has = sh.with { tbl =>
+        match tbl.claim<Vec<win32_user32_e.User32EState>>(SLOT_USER32_E, 0u64) {
+            .Claimed { lease, value } => {
+                let any = !value.is_empty() && win32_user32_e.desktop_has_shell_listeners(value[0u64])
+                tbl.release<Vec<win32_user32_e.User32EState>>(SLOT_USER32_E, move lease, move value)
+                any
+            }
+            .Invalid | .Reentrant | .Contended => false
+        }
+    }
+    if !has { return 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let snap_opt: Option<win32_user32_e.WindowSnap> = if ev == 1u64 || ev == 6u64 {
+        provide { WaveUser32EHost(sh.share()) } { win32_user32_e.User32EHost.window_snap(hwnd) }
+    } else { .None }
+    let meta = new_lease_meta()
+    let lctx = LeaseCtx_user32_e { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+    provide { SlotLease_user32_e(move lctx), WaveUser32EHost(sh.share()) } {
+        if win32_user32_e.User32EStateLease.take() is .Some(se) {
+            if ev == 1u64 {
+                if snap_opt is .Some(snap) {
+                    win32_user32_e.desktop_window_created(mut se, snap, active)
+                }
+            } else if ev == 4u64 {
+                win32_user32_e.desktop_window_activated(se, hwnd)
+            } else if ev == 6u64 {
+                if snap_opt is .Some(snap) {
+                    win32_user32_e.desktop_window_redraw(se, snap)
+                }
+            }
+            win32_user32_e.User32EStateLease.put(move se)
+        }
+    }
+    std.sync.Shared.release(move meta)
+    1u64
+}
+
+priv fn wbp11_touch_transfer(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let meta = new_lease_meta()
+    let lctx = LeaseCtx_user32_d { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+    let out: u64 = provide { SlotLease_user32_d(move lctx), WaveUser32DHost(sh.share()) } {
+        if win32_user32_d.User32DStateLease.take() is .Some(sd) {
+            let rv = if op == 0u64 {
+                win32_user32_d.transfer_touch_packet(mut sd, a1, wb_lo32(a2), a3) ?? 0u64
+            } else {
+                win32_user32_d.retract_touch_packet(mut sd, a1)
+                0u64
+            }
+            win32_user32_d.User32DStateLease.put(move sd)
+            rv
+        } else { 0u64 }
+    }
+    std.sync.Shared.release(move meta)
+    out
+}
+
+priv fn wbp11_draw_window_scrollbars(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+    hdc: u64,
+    rect_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if rect_va == 0u64 { return 0u64 }
+    let outer = win32_user32_c.Rect.new(
+        port_guest_mem.GuestMemSys.rd_u32(rect_va + 0u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(rect_va + 4u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(rect_va + 8u64).cast_signed(),
+        port_guest_mem.GuestMemSys.rd_u32(rect_va + 12u64).cast_signed(),
+    )
+    let meta = new_lease_meta()
+    let lctx = LeaseCtx_user32_c { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_user32_c(move lctx), WaveUser32CHost(sh.share()) } {
+        win32_user32_c.scroll_draw_nonclient_u(hwnd, hdc, outer)
+    }
+    std.sync.Shared.release(move meta)
+    if ok { 1u64 } else { 0u64 }
+}
+
+priv fn wbp11_slot31(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sub: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if sub == 5u64 { return wbp11_touch_transfer(sh, a0, a1, a2, a3) }
+    if sub == 6u64 { return wbp11_default_hit_test(sh, a0, a1) }
+    if sub == 7u64 { return wbp11_shell_hook_notify(sh, a0, a1, a2) }
+    0u64
+}

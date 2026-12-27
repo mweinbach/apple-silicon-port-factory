@@ -377,6 +377,7 @@ priv fn uga_w25_on_window_created(
             put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
         }
     }
+    w25b_notify_window_created(h, hwnd)
 }
 
 priv fn uga_w25_send_message(
@@ -573,9 +574,10 @@ priv fn w25_drain_dde_for_current_thread(
     h: RunnerHandle,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
     let tid = (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
+    let clear_glass = w25_shared_get(W25B_SHK_INTERNAL_PEEK, tid.to_u64()).is_none()
     for _ in 0u32..64u32 {
         let (dispatches, notifies, work): (Vec<u32>, Vec<(u32, u32, u64, u64)>, Vec<u64>) = w25_with_t4s({ mut st =>
-            if st.glass_active {
+            if clear_glass && st.glass_active {
                 st.glass_active = false
                 st.glass_deadline_ms = 0u64
             }
@@ -779,7 +781,10 @@ priv fn uga_gdi_pre_dispatch(
         let inj = with_uga_slot(h) { mut slot =>
             if !slot.is_empty() { win32_user_gdi_advapi.send_input_with_wheel_mode(mut slot[0], (rcx & 0xFFFF_FFFFu64).to_u32(), rdx, a.arg_i32(2), true) } else { 0u64 }
         }
-        if inj > 0u64 { notify_uga_msg_wake(h) }
+        if inj > 0u64 {
+            notify_uga_msg_wake(h)
+            w25b_note_send_input_move(h, inj, rdx)
+        }
         return .Some(inj)
     }
     if id == W25_ID_GET_SYS_COLOR {
@@ -1086,7 +1091,8 @@ priv fn uga_gdi_pre_dispatch(
         let uga_opt = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }
         let local_ty = if uga_opt is .Some(uga) {
             let t = if uga[0].gdi32.is_live_dc(rcx) {
-                win32_user_gdi_advapi.local_selectable_object_type(uga[0].gdi32, rdx)
+                let lt = win32_user_gdi_advapi.local_selectable_object_type(uga[0].gdi32, rdx)
+                if lt == win32_user_gdi_advapi.OBJ_BITMAP && win32_user_gdi_advapi.bitmap_selected_in_other_dc(uga[0].gdi32, rcx, rdx) { 0xFFFFu32 } else { lt }
             } else { 0xFFFFu32 }
             put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
             t
@@ -1280,6 +1286,7 @@ priv fn uga_gdi_post_dispatch(
                 let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0018u64, if nv { 1u64 } else { 0u64 }, 0u64], mut rep)
                 w25b_send_show_poschanged(h, rcx, nv)
             }
+            if nv && nfg == rcx && ofg != rcx { let _ = w25_call_u32(31u64, 7u64, 4u64, rcx, 0u64, 0u64) }
             if (cmd == 2u32 || cmd == 6u32 || cmd == 7u32 || cmd == 11u32) && ofg == rcx && nfg != rcx {
                 let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0006u64, 0u64, nfg], mut rep)
                 if nfg != 0u64 { let _ = wave_call_export(h, "user32.dll", "SendMessageW", [nfg, 0x0006u64, 1u64, rcx], mut rep) }
@@ -1289,6 +1296,7 @@ priv fn uga_gdi_post_dispatch(
     }
     if id == W25B_ID_MOVE_WINDOW && (rax & 0xFFFF_FFFFu64) != 0u64 && rcx != 0u64 { w25b_send_move_poschanged(h, rcx) }
     if id == W2D_ID_GET_DC || id == W2D_ID_RELEASE_DC { w25b_track_window_dc(id, rcx, rdx, rax) }
+    w25b_post_dispatch_extra(h, id, rcx, rdx, rax)
     if id == W2D_ID_CREATE_DIB_SECTION && rax != 0u64 { w25_sync_dib_palette(h, rax) }
     if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 84u32 && (rax & 0xFFFF_FFFFu64) != 0u64 { let _ = w25_call_u32(29u64, 2u64, rcx, rdx, 0u64, 0u64) }
     if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 57u32 && rax != 0u64 { let _ = w25_call_u32(29u64, 4u64, rcx, rdx, 0u64, 0u64) }
