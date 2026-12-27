@@ -213,10 +213,26 @@ priv fn wb_process_exists(pid: u32) -> bool needs {
 } {
     if pid == 0u32 { return false }
     if pid == wb_pid(0u32) { return true }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let h = wb_fwd(port_wave_abi.WAVE_OP_PROCESS_OP, 0u64, [0x1000u64, 0u64, pid.to_u64()]) ?? 0u64
-    if h == 0u64 { return false }
-    let _ = wb_close_handle(h)
-    true
+    if h != 0u64 {
+        let _ = wb_close_handle(h)
+        return true
+    }
+    // Fall back to `NtOpenProcess` for passive/native child processes (`win32-ntdll-c`).
+    let sc = wb_alloc(72u64)
+    if sc == 0u64 { return false }
+    defer wb_free(sc, 72u64)
+    for i in 0u64..9u64 { port_guest_mem.GuestMemSys.wr_u64(sc + i * 8u64, 0u64) }
+    port_guest_mem.GuestMemSys.wr_u32(sc, 48u32)
+    port_guest_mem.GuestMemSys.wr_u64(sc + 48u64, pid.to_u64())
+    if wb_call("ntdll.dll", "NtOpenProcess", [sc + 64u64, 0x0400u64, sc, sc + 48u64]) is .Some(st) && wb_i32(st) == 0i32 {
+        let nh = port_guest_mem.GuestMemSys.rd_u64(sc + 64u64)
+        if nh != 0u64 { let _ = wb_call("ntdll.dll", "NtClose", [nh]) }
+        return nh != 0u64
+    }
+    false
 }
 
 priv fn wb_open_proc_token(access: u32) -> Option<u64> needs {

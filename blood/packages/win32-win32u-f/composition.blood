@@ -166,13 +166,14 @@ pub fn confirm_channel_batches(mut state: Win32uFState, frame_id: u64) {
     }
 }
 
-/// Cross-slice hook for `cap171` to queue a pending visual capture on `channel`.
-pub fn queue_channel_capture(
+/// Queue a pending visual capture on `channel`, returning `(status, replaced_capture_id)`
+/// without invoking `Win32uFHost` (callers release any replaced capture without signaling).
+pub fn queue_channel_capture_replacing(
     mut state: Win32uFState,
     channel: u32,
     capture_id: u64,
-) -> i32 needs { Win32uFHost } {
-    if state.destroyed { return ST_ACCESS_DENIED }
+) -> (i32, u64) {
+    if state.destroyed { return (ST_ACCESS_DENIED, 0u64) }
     let cur_caps: u64 = 0u64
     let keys = state.channels.keys_view()
     for i in 0u64..keys.len() {
@@ -180,17 +181,25 @@ pub fn queue_channel_capture(
             if ch.capture_id != 0u64 { cur_caps += 1u64 }
         }
     }
-    let .Some(ch) = state.channels.remove(channel) else { return ST_ACCESS_DENIED }
+    let .Some(ch) = state.channels.remove(channel) else { return (ST_ACCESS_DENIED, 0u64) }
     if ch.capture_id == 0u64 && cur_caps >= 4096u64 {
         state.channels.insert(channel, move ch)
-        return ST_NO_MEMORY
+        return (ST_NO_MEMORY, 0u64)
     }
     let old = ch.capture_id
     let updated = ch
     updated.capture_id = capture_id
     state.channels.insert(channel, move updated)
-    if old != 0u64 { Win32uFHost.complete_visual_capture(old, true) }
-    ST_SUCCESS
+    (ST_SUCCESS, old)
+}
+
+/// Cross-slice hook for `cap171` to queue a pending visual capture on `channel`.
+pub fn queue_channel_capture(
+    mut state: Win32uFState,
+    channel: u32,
+    capture_id: u64,
+) -> i32 needs { Win32uFHost } {
+    queue_channel_capture_replacing(mut state, channel, capture_id).0
 }
 
 priv fn total_deferred_commits(state: Win32uFState) -> u64 {

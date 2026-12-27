@@ -402,11 +402,7 @@ priv fn wb_call_user(
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     match op {
         .SetDisplayConfig => wb_call("user32.dll", "SetDisplayConfig", [a0, a1, a2, a3, a4]) ?? WB_ERR_NOT_SUPPORTED.to_u64()
-        .NtDisplayConfigSetDeviceInfo => {
-            let fb = WB_ST_NOT_SUPPORTED.cast_unsigned().to_u64()
-            let .Some(r) = wb_call("user32.dll", "DisplayConfigSetDeviceInfo", [a0]) else { return fb }
-            wb_win32_to_ntstatus(wb_u32(r)).cast_unsigned().to_u64()
-        }
+        .NtDisplayConfigSetDeviceInfo => wb_w25_nt_disp_cfg_set_info(a0)
         .GetAltTabInfoA => wb_call("user32.dll", "GetAltTabInfoA", [a0, a1, a2, a3, a4]) ?? 0u64
         .GetAltTabInfoW => wb_call("user32.dll", "GetAltTabInfoW", [a0, a1, a2, a3, a4]) ?? 0u64
         .IsTouchWindow => wb_call("user32.dll", "IsTouchWindow", [a0, a1]) ?? 0u64
@@ -494,6 +490,14 @@ priv fn wb_call_user(
                 1u64
             }
         }
+        .SuppressDisplayChange => wb_w25_set_disp_suppress(a0, a1 != 0u64)
+        .IsDisplayChangeSuppressed => wb_w25_is_disp_suppress(a0)
+        .SBGetParms => wb_w25_sb_get_parms(a0, a1, a2, a3)
+        .RealInternalGetMessage => wb_w25_real_internal_get_msg(a0, a1, a2, a3, a4, a5)
+        .ZapActiveAndFocus => wb_w25_zap_active_and_focus()
+        .RegisterSystemThreadNoMerge => wbw3b_call_ord("user32.dll", 2570u16, [a0, 1u64]) ?? 1u64
+        .SetThreadQueueMerge => wbw3b_call_ord("user32.dll", 2570u16, [a0, a1]) ?? 1u64
+        .RegisterTooltipDismiss => wb_call("user32.dll", "RegisterForTooltipDismissNotification", [a0, a1]) ?? 0u64
         _ => {
             let _ = a5
             0u64

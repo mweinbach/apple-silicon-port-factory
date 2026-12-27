@@ -947,6 +947,16 @@ priv fn wb6_top_level_windows() -> Vec<u64> needs {
     let out: Vec<u64> = []
     let queue: Vec<u64> = []
     let seen: Set<u64> = Set.new()
+    // Walk top-level Z-order top-to-bottom first (matches `wbw25_top_level_windows`
+    // and `win32-rt` `window::top_level_windows`); `FindWindowExA` is oldest-first.
+    let zcur = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 12u64, [0u64]) ?? 0u64
+    let zsteps: u64 = 0u64
+    while zcur != 0u64 && zsteps < WB_MAX_ENUM_WINDOWS {
+        if !seen.insert(zcur) { break }
+        queue.push(zcur)
+        zsteps += 1u64
+        zcur = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 11u64, [zcur, 2u64]) ?? 0u64
+    }
     let roots = wb_window_children(0u64)
     for i in 0u64..roots.len() {
         let h = roots[i]

@@ -156,31 +156,14 @@ priv fn fn_nt_user_do_sound_disconnect(
     st
 }
 
-priv fn fn_nt_user_play_event_sound(
-    state: Win32uCoreState,
-    id_sound: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
-    let saved_err = get_last_error()
-    if !extended_sounds_enabled() {
-        set_last_error(saved_err)
-        return WIN_TRUE
-    }
-    let session_id = Win32uCoreHost.current_session_id()
-    let sid = match Win32uCoreHost.capture_effective_user_sid() {
-        .Ok(s) => move s
-        .Err(_) => {
-            set_last_error(saved_err)
-            return WIN_TRUE
-        }
-    }
-    let connected = match state.sound_conn {
-        .Some(c) => c.session_id == session_id && u8_vecs_eq(c.user_sid.view_of(), sid.view_of())
+priv fn sound_conn_matches(state: Win32uCoreState, session_id: u32, sid: [u8]) -> bool {
+    match state.sound_conn {
+        .Some(c) => c.session_id == session_id && u8_vecs_eq(c.user_sid.view_of(), sid)
         .None => false
     }
-    if !connected {
-        set_last_error(saved_err)
-        return WIN_TRUE
-    }
+}
+
+priv fn play_event_sound_deliver(id_sound: u32) needs { Win32uCoreHost } {
     let route = classify_event_sound(id_sound)
     let alias = sound_alias_for_index(route.alias_idx)
     let resolved: Option<str> = if route.is_a11y {
@@ -199,6 +182,57 @@ priv fn fn_nt_user_play_event_sound(
     }
     Win32uCoreHost.dispatch_win_event(EVENT_SYSTEM_SOUND, 0u64, OBJID_SOUND, route.sound_child)
     Win32uCoreHost.trigger_sound_sentry()
+}
+
+priv fn fn_nt_user_play_event_sound_unlocked(
+    id_sound: u32,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, Win32uCoreStateLease } {
+    let saved_err = get_last_error()
+    if !extended_sounds_enabled() {
+        set_last_error(saved_err)
+        return .Some(WIN_TRUE)
+    }
+    let session_id = Win32uCoreHost.current_session_id()
+    let sid = match Win32uCoreHost.capture_effective_user_sid() {
+        .Ok(s) => move s
+        .Err(_) => {
+            set_last_error(saved_err)
+            return .Some(WIN_TRUE)
+        }
+    }
+    let .Some(st) = Win32uCoreStateLease.take() else {
+        set_last_error(saved_err)
+        return .None
+    }
+    let connected = sound_conn_matches(st, session_id, sid.view_of())
+    Win32uCoreStateLease.put(move st)
+    if connected {
+        play_event_sound_deliver(id_sound)
+    }
+    set_last_error(saved_err)
+    .Some(WIN_TRUE)
+}
+
+priv fn fn_nt_user_play_event_sound(
+    state: Win32uCoreState,
+    id_sound: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    let saved_err = get_last_error()
+    if !extended_sounds_enabled() {
+        set_last_error(saved_err)
+        return WIN_TRUE
+    }
+    let session_id = Win32uCoreHost.current_session_id()
+    let sid = match Win32uCoreHost.capture_effective_user_sid() {
+        .Ok(s) => move s
+        .Err(_) => {
+            set_last_error(saved_err)
+            return WIN_TRUE
+        }
+    }
+    if sound_conn_matches(state, session_id, sid.view_of()) {
+        play_event_sound_deliver(id_sound)
+    }
     set_last_error(saved_err)
     WIN_TRUE
 }

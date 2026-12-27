@@ -6,8 +6,13 @@
 /// Focused unit tests for `Win32uCoreStateLease` and `try_dispatch_unlocked`.
 namespace win32_win32u_core
 
+priv layer MockWin32uCoreLease: Win32uCoreStateLease {
+    fn take() -> Option<Win32uCoreState> { .None }
+    fn put(move _st: Win32uCoreState) {}
+}
+
 test "win32u_core_lease_dispatch_stateless_and_fallback" {
-    provide { port_guest_mem.GuestMemSys, Win32uCoreHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, Win32uCoreHost.Unavailable, MockWin32uCoreLease } {
         let del_va = DISPATCH_BASE + 68u64 * DISPATCH_STRIDE
         let parent_va = DISPATCH_BASE + 432u64 * DISPATCH_STRIDE
         let stateful_va = DISPATCH_BASE
@@ -15,5 +20,187 @@ test "win32u_core_lease_dispatch_stateless_and_fallback" {
         assert try_dispatch_unlocked(stateful_va, zero) is .Fallback
         assert try_dispatch_unlocked(del_va, zero) == .Handled(0u64)
         assert try_dispatch_unlocked(parent_va, zero) == .Handled(0u64)
+        assert is_dispatch_va(INTERNAL_W25_BASE + DISPATCH_STRIDE)
+    }
+}
+
+priv fn release_core_cell(move cell: std.sync.Shared<std.sync.Mutex<Option<Win32uCoreState>>>) {
+    std.sync.Shared.release_mutex(move cell)
+}
+
+priv layer CoreTestLease(
+    move cell: std.sync.Shared<std.sync.Mutex<Option<Win32uCoreState>>>,
+): Win32uCoreStateLease needs { port_guest_mem.GuestMemSys } {
+    defer release_core_cell(move cell)
+    fn take() -> Option<Win32uCoreState> {
+        std.sync.Shared.with_mutex(cell) { mut slot => std.mem.take(mut slot) }
+    }
+    fn put(move st: Win32uCoreState) {
+        std.sync.Shared.with_mutex(cell) { mut slot => slot = .Some(move st) }
+    }
+}
+
+priv layer ReentrantSoundHost(log_va: u64): Win32uCoreHost needs {
+    port_guest_mem.GuestMemSys,
+    Win32uCoreStateLease,
+} {
+    fn is_accessible(a: u64, l: u64, w: bool) -> bool { probe_guest_span(a, l, w) }
+    fn is_io_accessible(a: u64, l: u64, w: bool) -> bool { probe_guest_span(a, l, w) }
+    fn heap_size(_p: u64) -> Option<u64> { .None }
+    fn monotonic_ms() -> u64 { 0u64 }
+    fn macos_active() -> bool { false }
+    fn call_ext(_d: ExtDll, _s: str, _a: [u64]) -> Option<u64> { .None }
+    fn current_pid() -> u32 { 1u32 }
+    fn current_tid() -> u32 { 1u32 }
+    fn current_session_id() -> u32 { 1u32 }
+    fn is_debugger_present() -> bool { false }
+    fn is_self_process(_h: u64) -> bool { false }
+    fn is_child_process_handle(_h: u64) -> bool { false }
+    fn job_allows_session_handle(_h: u64) -> bool { true }
+    fn is_live_process_thread(_t: u32) -> bool { false }
+    fn ntstatus_to_win32(_s: i32) -> u32 { ERR_GEN_FAILURE }
+    fn set_last_status(_s: u32) {}
+    fn global_get_atom_name(_a: u16) -> Option<str> { .None }
+    fn capture_effective_user_sid() -> Result<Vec<u8>, i32> { .Ok([1u8, 1u8, 0u8, 5u8]) }
+    fn module_file_name_w(_h: u64) -> Option<str> { .None }
+    fn locale_default_acp(_l: u16) -> u32 { 0u32 }
+    fn translate_charset_info_acp(_a: u32) -> Option<(u32, u32, u32)> { .None }
+    fn kmt_parse_object_attributes(_a: u64) -> Result<KmtObjectAttrs, i32> { .Err(NT_INVALID_PARAMETER) }
+    fn nt_lookup_object(_h: u64) -> NtObjectKind { .Missing }
+    fn nt_insert_handle(_k: NtObjectKind, _f: u32) -> Option<u64> { .None }
+    fn nt_close_handle(_h: u64) {}
+    fn nt_lookup_named_object(_n: str) -> NtObjectKind { .Missing }
+    fn nt_insert_named_object(_n: str, _k: NtObjectKind) -> Result<(), i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn nt_unregister_named_object(_n: str, _i: u64) {}
+    fn event_set(_h: u64) {}
+    fn event_reset(_h: u64) {}
+    fn advapi_trace_mixed_dpi() {}
+    fn advapi_guest_developer_mode() -> bool { false }
+    fn reg_read_hkcu_string(_k: str, _v: Option<str>) -> Option<str> { .None }
+    fn profile_read_string(_s: str, _k: str) -> Option<str> { .None }
+    fn audio_has_output_devices() -> bool { false }
+    fn winmm_play_sound_async_file(_p: str) -> bool { false }
+    fn desktop_hwnd() -> u64 { DEFAULT_DESKTOP_HWND }
+    fn on_interactive_station() -> bool { false }
+    fn same_desktop(_a: u32, _b: u32) -> bool { false }
+    fn window_exists(_h: u64) -> bool { false }
+    fn window_snap(_h: u64) -> Option<WindowInfoSnap> { .None }
+    fn window_properties(_h: u64) -> Option<Vec<WindowPropEntry>> { .None }
+    fn window_client_origin_screen(_h: u64) -> Option<Point> { .None }
+    fn window_client_size(_h: u64) -> Option<(i32, i32)> { .None }
+    fn window_map_rect_dpi(_h: u64, _r: Rect, _hd: bool, _d: u32) -> Option<Rect> { .None }
+    fn window_phys_to_logical_dpi(_h: u64, _p: Point) -> Option<Point> { .None }
+    fn shell_window() -> Option<WindowInfoSnap> { .None }
+    fn foreground_window() -> u64 { 0u64 }
+    fn queue_notify_dispatch(_t: u32) {}
+    fn queue_id_if_owned(_t: u32) -> Option<u64> { .None }
+    fn post_message(_h: u64, _m: u32, _w: u64, _l: i64) -> bool { false }
+    fn dispatch_win_event(_e: u32, _h: u64, _o: i32, _c: i32) {
+        if Win32uCoreStateLease.take() is .Some(st) {
+            let st_rc = fn_nt_user_do_sound_disconnect(mut st)
+            Win32uCoreStateLease.put(move st)
+            port_guest_mem.GuestMemSys.wr_u32(log_va, 1u32)
+            port_guest_mem.GuestMemSys.wr_u32(log_va + 4u64, st_rc.cast_unsigned())
+        }
+    }
+    fn trigger_sound_sentry() {
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 8u64, 1u32)
+    }
+    fn allow_foreground_activation() {}
+    fn clipboard_metadata(_f: u32) -> Result<(bool, bool), u32> { .Err(1418u32) }
+    fn cursor_raw_state() -> (u64, bool) { (0u64, false) }
+    fn cursor_load_system(_i: u16) -> u64 { 0u64 }
+    fn keyboard_layout_active() -> u64 { 0u64 }
+    fn keyboard_layout_list() -> Vec<u64> { [] }
+    fn is_touch_or_pen_source(_d: u64) -> bool { false }
+    fn virtual_screen() -> Rect { Rect {} }
+    fn class_name_by_atom(_a: u16) -> Option<str> { .None }
+    fn gdi_client_entry(_i: u32) -> Option<Vec<u8>> { .None }
+    fn gdi_display_state_counters() -> (u32, u32, u32) { (0u32, 0u32, 0u32) }
+    fn gdi_display_dc_source(_h: u64) -> Option<u32> { .None }
+    fn gdi_dc_window_handle(_h: u64) -> u64 { 0u64 }
+    fn gdi_dib_transfer_range(_i: u64, _u: u32, _mi: u32, _mb: u32, _h: bool, _s: u32) -> bool { false }
+    fn monitor_primary_rect() -> Rect { Rect {} }
+    fn monitor_dpi_for_window(_h: u64) -> u32 { 0u32 }
+    fn monitor_dpi_scaled_for_window(_h: u64) -> u32 { 0u32 }
+    fn monitor_dpi_for_monitor(_h: u64) -> Option<u32> { .None }
+    fn monitor_display_source(_n: str) -> Option<u32> { .None }
+    fn monitor_window_display_source(_h: u64) -> Option<u32> { .None }
+    fn monitor_list(_d: bool) -> Vec<MonitorInfo> { [] }
+    fn monitor_ccd_adapter_luid() -> u64 { 0u64 }
+    fn monitor_ccd_device_info_u32(_t: u32, _l: u64, _id: u32) -> Option<u32> { .None }
+    fn dxgi_adapter_identity() -> Option<AdapterIdentity> { .None }
+    fn dxgi_monitor_exclusively_owned(_m: u32) -> bool { false }
+    fn setupapi_primary_display_adapter() -> Option<DisplayAdapterDesc> { .None }
+    fn dwm_composition_enabled() -> Option<bool> { .None }
+    fn dwm_is_live_window(_h: u64) -> Option<WindowInfoSnap> { .None }
+    fn dwm_composition_attr(_h: u64, _a: u32) -> u32 { 0u32 }
+    fn dwm_get_accent(_h: u64) -> (u32, u32, u32, u32) { (0u32, 0u32, 0u32, 0u32) }
+    fn dwm_set_tab_target(_h: u64, _t: u32) -> Result<(), u32> { .Err(ERR_NOT_SUPPORTED) }
+    fn classes_unregister(_n: u64, _i: u64, _m: u64) -> i32 { WIN_FALSE }
+    fn classes_proc_for_window(_h: u64, _a: bool) -> Option<u64> { .None }
+    fn icons_get_info(_i: u64, _v: u64, _m: u64, _r: u64) -> i32 { WIN_FALSE }
+    fn icons_reserve(_i: bool) -> u64 { 0u64 }
+    fn sibling_nt_gdi_init() -> i32 { WIN_FALSE }
+    fn composition_channel_batch_id(_c: u32) -> Option<u32> { .None }
+    fn focus301_video_overlay_active(_h: u64) -> bool { false }
+    fn delegate316_is_window_delegated(_h: u64) -> bool { false }
+    fn ptp298_is_live_device(_d: u64) -> bool { false }
+    fn interaction333_dispatch_promoted_dial_rotation(_m: u32, _d: i32) {}
+    fn dial_is_ext_device_live(_e: u64, _l: u64) -> bool { false }
+    fn kmt_dupl_can_close_adapter(_h: bool, _l: u64) -> i32 { NT_SUCCESS }
+    fn kmt_device_luid(_d: u32) -> Result<u64, i32> { .Err(NT_INVALID_PARAMETER) }
+    fn kmt_validate_shared_surface(_d: u32, _s: u64) -> i32 { NT_INVALID_HANDLE }
+    fn kmt_get_shared_resource_adapter_luid(_p: u64) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_va_reserve(_h: bool, _a: u64, _p: u32, _b: u64, _mn: u64, _mx: u64, _s: u64, _dz: bool, _dp: u64) -> Result<(u64, u64), i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_va_map(_p: u32, _b: u64, _mn: u64, _mx: u64, _ha: u32, _o: u64, _sp: u64, _pr: u64, _dp: u64) -> Result<(u64, u64), i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_va_free(_l: u64, _b: u64, _e: u64) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_va_update(_d: u32, _c: u32, _f: u32, _fv: u64, _dn: bool, _o: [KmtVaOp]) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_update_alloc_property(_p: u32, _h: u32, _s: u32, _pr: u32, _f: u32, _m: u32) -> Result<u64, i32> { .Err(NT_NOT_IMPLEMENTED) }
+    fn kmt_flush_heap_transitions(_l: u64) {}
+    fn kmt_trim_process_commitment(_r: u64) -> u64 { 0u64 }
+    fn kmt_submit_command(_c: u64, _cl: u32, _f: u32, _pt: u64, _ps: u32, _ct: [u32], _pr: [u32]) -> i32 { NT_NOT_IMPLEMENTED }
+    fn kmt_submit_command_to_hw_queue(_hq: u32, _pi: u64, _cb: u64, _cl: u32, _ps: u32, _pr: [u32]) -> i32 { NT_NOT_IMPLEMENTED }
+}
+
+test "win32u_core_play_event_sound_releases_lease_on_winevent" {
+    provide { port_guest_mem.GuestMemSys } {
+        let log_va = port_guest_mem.GuestMemSys.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, 0i32)
+        assert log_va != 0u64
+        defer { let _ = (try port_guest_mem.vm_free(log_va, 4096u64)).is_ok() }
+        let _ = (try port_guest_mem.zero(log_va, 4096u64)).is_ok()
+        let cell = std.sync.Shared.new_mutex<Option<Win32uCoreState>>(.Some(Win32uCoreState.new()))
+        defer release_core_cell(move cell)
+        provide { CoreTestLease(cell.share()) } {
+            provide { ReentrantSoundHost(log_va) } {
+                let .Some(st0) = Win32uCoreStateLease.take() else {
+                    assert false
+                    return
+                }
+                assert fn_nt_user_do_sound_connect(mut st0) == NT_SUCCESS
+                Win32uCoreStateLease.put(move st0)
+                set_last_error(0x1100_0532u32)
+                let play_va = DISPATCH_BASE + 384u64 * DISPATCH_STRIDE
+                let args = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
+                assert try_dispatch_unlocked(play_va, args) == .Handled(1u64)
+                assert get_last_error() == 0x1100_0532u32
+                assert port_guest_mem.GuestMemSys.rd_u32(log_va) == 1u32
+                assert port_guest_mem.GuestMemSys.rd_u32(log_va + 4u64).cast_signed() == NT_SUCCESS
+                assert port_guest_mem.GuestMemSys.rd_u32(log_va + 8u64) == 1u32
+                let .Some(st1) = Win32uCoreStateLease.take() else {
+                    assert false
+                    return
+                }
+                assert fn_nt_user_do_sound_disconnect(mut st1) == NT_ACCESS_DENIED
+                st1.destroy()
+            }
+        }
+        provide { MockWin32uCoreLease } {
+            provide { ReentrantSoundHost(log_va) } {
+                let play_va = DISPATCH_BASE + 384u64 * DISPATCH_STRIDE
+                assert try_dispatch_unlocked(play_va, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64))
+                    == .StateUnavailable
+            }
+        }
     }
 }

@@ -672,16 +672,28 @@ priv fn wb3e_dwm_publish_desktop_thumbnail(
     wb3e_map_thumb_result(rc, rep.r0)
 }
 
-priv fn wb3e_dcomp_queue_visual_capture(ch: u32, cid: u64) -> u32 needs {
+priv fn wb3e_dcomp_queue_visual_capture(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ch: u32,
+    cid: u64,
+) -> u32 needs {
     port_guest_mem.GuestMemSys,
-    port_wave_abi.WaveHostSys,
 } {
-    let rep = port_wave_abi.WaveHostRep.zero()
-    if wb3e_comp_call(0x3Au64, 0u16, [ch.to_u64(), cid], mut rep) != port_wave_abi.WAVE_HOST_OK {
-        return WB_ST_ACCESS_DENIED.cast_unsigned()
+    let denied = WB_ST_ACCESS_DENIED.cast_unsigned()
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let st = if !value.is_empty() {
+                    win32_win32u_f.queue_channel_capture_replacing(mut value[0u64], ch, cid).0.cast_unsigned()
+                } else {
+                    denied
+                }
+                tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lease, move value)
+                st
+            }
+            .Invalid | .Reentrant | .Contended => denied
+        }
     }
-    let err = wb_u32(rep.r0)
-    if err == 0u32 { 0u32 } else { wb3e_err_to_nt(err) }
 }
 
 priv fn wb3e_sink_resolve_handle(h: u64) -> Result<u64, u32> needs {

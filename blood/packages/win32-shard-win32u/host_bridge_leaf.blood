@@ -55,8 +55,16 @@ priv fn wb_on_default_desktop(hwnd: u64) -> bool needs {
     if !wb_is_interactive_station() { return false }
     let saved = win32_rt_base.tls_get_last_error()
     let desk = wb_call("user32.dll", "GetThreadDesktop", [wb_tid(0u32).to_u64()]) ?? 0u64
-    let denied = desk != 0u64 && desk != WB_DEFAULT_DESKTOP
-        && (wb3d_desktop_has_windows(desk) is .Err(5u32))
+    let denied = false
+    if desk != 0u64 && desk != WB_DEFAULT_DESKTOP {
+        if wb3d_desktop_has_windows(desk) is .Err(5u32) {
+            denied = true
+        } else {
+            win32_rt_base.tls_set_last_error(0u32)
+            let _ = wb_call("user32.dll", "EnumDesktopWindows", [desk, 0u64, 0u64])
+            if win32_rt_base.tls_get_last_error() == 5u32 { denied = true }
+        }
+    }
     win32_rt_base.tls_set_last_error(saved)
     if denied { return false }
     if hwnd == 0u64 { return true }

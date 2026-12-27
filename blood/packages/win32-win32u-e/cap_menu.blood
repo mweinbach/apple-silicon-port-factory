@@ -649,15 +649,28 @@ priv fn visual_capture_inner(
         return STATUS_INVALID_PARAMETER
     }
     let cap_id = alloc_seq_id(mut state)
-    state.pending_captures.insert(cap_id, PendingVisualCapture {
-        width, height, format, event_id, section_ref: sec_ref, section_size: sec_size
-    })
     let st = Win32uEHost.dcomp_queue_visual_capture(channel, cap_id)
     if st != STATUS_SUCCESS {
-        let _ = state.pending_captures.remove(cap_id)
         Win32uEHost.event_release(event_id)
         Win32uEHost.section_release(sec_ref)
+        return st
     }
+    // Overwriting a pending capture drops its handles without signaling (matches `composition.rs:154`).
+    let stale: Vec<u64> = []
+    for k in state.pending_captures.keys_view() {
+        if state.pending_captures.get_view(k) is .Some(prev) && prev.channel == channel {
+            stale.push(k)
+        }
+    }
+    for k in stale.view_of() {
+        if state.pending_captures.remove(k) is .Some(prev) {
+            Win32uEHost.event_release(prev.event_id)
+            Win32uEHost.section_release(prev.section_ref)
+        }
+    }
+    state.pending_captures.insert(cap_id, PendingVisualCapture {
+        channel, width, height, format, event_id, section_ref: sec_ref, section_size: sec_size
+    })
     st
 }
 

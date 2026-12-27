@@ -102,10 +102,14 @@ priv fn try_bridge_unlocked_win32u_core(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_win32u_core.Win32uCoreStateLease,
 } {
     if req.va == win32_win32u_core.INTERNAL_W25_BASE {
         let _ = wb_fwd(port_wave_abi.WAVE_OP_GPU_KMT_OP, 69u64, [1u64])
         return .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
+    }
+    if req.va == win32_win32u_core.INTERNAL_W25_BASE + win32_win32u_core.DISPATCH_STRIDE {
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(wb_w25_station_enum_cb(req.rcx, req.rdx)))
     }
     let a = win32_win32u_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveWin32uCoreHost(sh.share()) } {

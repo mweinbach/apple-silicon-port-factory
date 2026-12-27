@@ -236,8 +236,8 @@ priv fn wave_op_user32(
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY => match req.subop {
-            0u64 => wave_call_export_op(h, "user32.dll", "GetWindowRect", req, mut rep)
-            1u64 => wave_call_export_op(h, "user32.dll", "GetClientRect", req, mut rep)
+            0u64 => t2_user32_window_rect(h, req, mut rep, false)
+            1u64 => t2_user32_window_rect(h, req, mut rep, true)
             2u64 => wave_call_export_op(h, "user32.dll", "GetWindowThreadProcessId", req, mut rep)
             3u64 => wave_call_export_op(h, "user32.dll", "GetWindowLongPtrW", req, mut rep)
             4u64 => wave_call_export_op(h, "user32.dll", "GetWindowLongW", req, mut rep)
@@ -446,7 +446,7 @@ priv fn wave_op_gdi32(
             3u64 => wave_call_export_op(h, "gdi32.dll", "PatBlt", req, mut rep)
             4u64 => wave_call_export_op(h, "msimg32.dll", "AlphaBlend", req, mut rep)
             5u64 => wave_call_export_op(h, "user32.dll", "FillRect", req, mut rep)
-            6u64 => wave_call_export_op(h, "user32.dll", "DrawFocusRect", req, mut rep)
+            6u64 => t2_user32_draw_focus_rect(h, req, mut rep)
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_GDI32_FONT_TEXT => match req.subop {
@@ -620,5 +620,107 @@ priv fn wave_op_shared_handles(
         }
         rep.out_len = extra_out.len().to_u32()
     }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t2_user32_window_rect(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+    client: bool,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let hwnd = req.a0
+    let out_va = req.a1
+    if hwnd != 0u64 && out_va != 0u64 {
+        let zero_pos: Option<(i32, i32)> = t4s_with_uga<Option<(i32, i32)>>(h) { mut u =>
+            if u.ext.rect_ov.lookup(hwnd).is_some() { return .None }
+            let .Some(w) = u.user32.get_window(hwnd) else { return .None }
+            if w.width == 0i32 && w.height == 0i32 {
+                let cx = if client || w.x == -2147483648i32 { 0i32 } else { w.x }
+                let cy = if client || w.y == -2147483648i32 { 0i32 } else { w.y }
+                .Some((cx, cy))
+            } else {
+                .None
+            }
+        } ?? .None
+        if zero_pos is .Some((cx, cy)) {
+            let buf: [u8; 16] = [0u8; 16]
+            std.bytes.store_u32_le_slice(mut buf, 0u64, cx.cast_unsigned())
+            std.bytes.store_u32_le_slice(mut buf, 4u64, cy.cast_unsigned())
+            std.bytes.store_u32_le_slice(mut buf, 8u64, cx.cast_unsigned())
+            std.bytes.store_u32_le_slice(mut buf, 12u64, cy.cast_unsigned())
+            rep.r0 = if runner_subpage_write(h, out_va, buf) { 1u64 } else { 0u64 }
+            return port_wave_abi.WAVE_HOST_OK
+        }
+    }
+    let sym = if client { "GetClientRect" } else { "GetWindowRect" }
+    wave_call_export_op(h, "user32.dll", sym, req, mut rep)
+}
+
+priv fn t2_rd_i32_le(b: [u8], off: u64) -> i32 {
+    (b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)).cast_signed()
+}
+
+priv fn t2_user32_draw_focus_rect(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let hdc = req.a0
+    let rect_va = req.a1
+    if hdc == 0u64 || rect_va == 0u64 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let raw: [u8; 16] = [0u8; 16]
+    if !runner_subpage_read(h, rect_va, mut raw) {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let rl = t2_rd_i32_le(raw, 0u64)
+    let rt = t2_rd_i32_le(raw, 4u64)
+    let rr = t2_rd_i32_le(raw, 8u64)
+    let rb = t2_rd_i32_le(raw, 12u64)
+    if rl >= rr || rt >= rb {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let left = std.num.max(rl, 0i32)
+    let top = std.num.max(rt, 0i32)
+    let right = std.num.min(rr, 16384i32)
+    let bottom = std.num.min(rb, 16384i32)
+    let ok = t4s_with_uga<bool>(h) { mut u =>
+        if !u.gdi32.is_live_dc(hdc) { return false }
+        let rop: u32 = 0x0055_0009u32 // DSTINVERT
+        let par = rl ^ rt
+        let x = left
+        while x < right {
+            if rt >= top && rt < bottom && ((x ^ rt ^ par) & 1i32) == 0i32 {
+                let _ = win32_user_gdi_advapi.pat_blt(mut u.gdi32, hdc, x, rt, 1i32, 1i32, rop)
+            }
+            let by = rb - 1i32
+            if by != rt && by >= top && rb <= bottom && ((x ^ by ^ par) & 1i32) == 0i32 {
+                let _ = win32_user_gdi_advapi.pat_blt(mut u.gdi32, hdc, x, by, 1i32, 1i32, rop)
+            }
+            x += 1i32
+        }
+        let y = std.num.max(top, rt + 1i32)
+        let y_end = std.num.min(bottom, rb - 1i32)
+        while y < y_end {
+            if rl >= left && rl < right && ((rl ^ y ^ par) & 1i32) == 0i32 {
+                let _ = win32_user_gdi_advapi.pat_blt(mut u.gdi32, hdc, rl, y, 1i32, 1i32, rop)
+            }
+            let rx = rr - 1i32
+            if rx != rl && rx >= left && rr <= right && ((rx ^ y ^ par) & 1i32) == 0i32 {
+                let _ = win32_user_gdi_advapi.pat_blt(mut u.gdi32, hdc, rx, y, 1i32, 1i32, rop)
+            }
+            y += 1i32
+        }
+        true
+    } ?? false
+    rep.r0 = if ok { 1u64 } else { 0u64 }
     port_wave_abi.WAVE_HOST_OK
 }
