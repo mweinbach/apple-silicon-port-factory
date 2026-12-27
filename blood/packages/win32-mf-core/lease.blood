@@ -316,7 +316,18 @@ priv fn asf_plugin_begin_u(a: Win64Args) -> MfCoreUnlockedResult needs {
     if is_own_com_va(st, p_bs) {
         MfCoreStateLease.put(move st); return .Handled(hr_to_rax(E_INVALIDARG))
     }
+    let .Some(p_c) = st.asf_plugins.remove(pe.id) else {
+        MfCoreStateLease.put(move st); return .Handled(hr_to_rax(E_INVALIDARG))
+    }
+    let p_pin = p_c
+    if p_pin.refs >= std.u32.MAX {
+        st.asf_plugins.insert(pe.id, p_pin)
+        MfCoreStateLease.put(move st); return .Handled(hr_to_rax(E_OUTOFMEMORY))
+    }
+    p_pin.refs += 1u32
+    st.asf_plugins.insert(pe.id, p_pin)
     MfCoreStateLease.put(move st)
+    defer asf_plugin_unpin_id_u(pe.id)
 
     let bs_ref = match mfc_com_qi_u(p_bs, IID_IMFBYTESTREAM) {
         .Ok(b) => b
@@ -1164,6 +1175,53 @@ priv fn end_create_object_u(is_http: bool, a: Win64Args) -> MfCoreUnlockedResult
     }
 }
 
+priv fn asf_plugin_unpin_id_u(id: u32) needs {
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+} {
+    let .Some(st) = MfCoreStateLease.take() else { return }
+    if st.destroyed { MfCoreStateLease.put(move st); return }
+    let .Some(p_c) = st.asf_plugins.remove(id) else { MfCoreStateLease.put(move st); return }
+    let p = p_c
+    if p.refs > 1u32 {
+        p.refs -= 1u32
+        st.asf_plugins.insert(id, p)
+        MfCoreStateLease.put(move st)
+        return
+    }
+    let base = p.base
+    let inner = p.inner_handler_va
+    free_com_header(mut st, base, 1u32)
+    MfCoreStateLease.put(move st)
+    mfc_com_release_u(inner)
+}
+
+priv fn asf_plugin_release_u(this_va: u64) -> MfCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+} {
+    let .Some(st) = MfCoreStateLease.take() else { return .StateUnavailable }
+    if st.destroyed { MfCoreStateLease.put(move st); return .Fallback }
+    let .Some(pe) = lookup_com(st, this_va, KIND_ASF_PLUGIN) else {
+        MfCoreStateLease.put(move st); return .Handled(0u64)
+    }
+    let .Some(p_c) = st.asf_plugins.remove(pe.id) else {
+        MfCoreStateLease.put(move st); return .Handled(0u64)
+    }
+    let p = p_c
+    if p.refs > 1u32 {
+        p.refs -= 1u32
+        let r = p.refs
+        st.asf_plugins.insert(pe.id, p)
+        MfCoreStateLease.put(move st)
+        return .Handled(r.to_u64())
+    }
+    let base = p.base
+    let inner = p.inner_handler_va
+    free_com_header(mut st, base, 1u32)
+    MfCoreStateLease.put(move st)
+    mfc_com_release_u(inner)
+    .Handled(0u64)
+}
+
 /// Dispatch re-entrant ASF plugin and HTTP scheme plugin COM slots without
 /// holding `MfCoreState` across outbound COM or work-item calls.
 pub fn try_dispatch_unlocked(
@@ -1178,6 +1236,7 @@ pub fn try_dispatch_unlocked(
         return span_stream_slot_u(target.slot, a)
     }
     if target.iface == VT_ASF_PLUGIN {
+        if target.slot == 2u32 { return asf_plugin_release_u(a.rcx) }
         if target.slot == 3u32 { return asf_plugin_begin_u(a) }
         if target.slot == 4u32 { return end_create_object_u(false, a) }
         if target.slot == 5u32 { return asf_plugin_cancel_u(a.rcx, a.rdx) }

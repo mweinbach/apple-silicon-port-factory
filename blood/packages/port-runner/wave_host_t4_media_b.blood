@@ -741,7 +741,7 @@ priv fn wave_media_dup_event(
     ev_req.a0 = h_event
     let ev_rep = port_wave_abi.WaveHostRep.zero()
     let ev_rc = run_with_wave_base_layers(ctx, ev_req, mut ev_rep)
-    if ev_rc != port_wave_abi.WAVE_HOST_OK {
+    if ev_rc != port_wave_abi.WAVE_HOST_OK && ev_rc != port_wave_abi.WAVE_HOST_ACCESS_DENIED {
         return if !has_cb { .Err(WM_HR_E_HANDLE) } else { .Ok(0u64) }
     }
     let .Some(sc) = wave_media_scratch_alloc(16u64) else { return .Err(WM_HR_E_OUTOFMEMORY) }
@@ -863,7 +863,7 @@ priv fn wave_media_op_mf(
         }
         24u64 => {
             if req.a0 == 0u64 { rep.r0 = WM_HR_E_POINTER; return port_wave_abi.WAVE_HOST_OK }
-            let (drc, hr) = wave_media_dispatch_async_ex(ctx, req.a0, 0u32, 0u64, req.a1 != 0u64, false, true)
+            let (drc, hr) = wave_media_dispatch_async_q(ctx, req.a0, 0u32, 0u64, req.a1 != 0u64, false, true, true)
             if drc != port_wave_abi.WAVE_HOST_OK { return drc }
             rep.r0 = hr
             port_wave_abi.WAVE_HOST_OK

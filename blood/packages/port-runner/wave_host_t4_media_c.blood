@@ -509,8 +509,28 @@ priv fn wave_media_dispatch_async_ex(
     cb_transfer_on_busy: bool,
     res_transfer_on_busy: bool,
 ) -> (i32, u64) needs { RunnerHostServices } {
+    wave_media_dispatch_async_q(ctx, result_va, queue_id, delay_ms, res_already_owned, cb_transfer_on_busy, res_transfer_on_busy, false)
+}
+
+priv fn wave_media_dispatch_async_q(
+    ctx: WaveHostCtx,
+    result_va: u64,
+    queue_id: u32,
+    delay_ms: u64,
+    res_already_owned: bool,
+    cb_transfer_on_busy: bool,
+    res_transfer_on_busy: bool,
+    from_invoke: bool,
+) -> (i32, u64) needs { RunnerHostServices } {
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
+    if wm_sq_try_reply(ctx, result_va, if from_invoke { 0u32 } else { queue_id }) is .Some(rhr) {
+        if res_already_owned {
+            let empty_r: [u64; 0] = []
+            let _ = wave_media_call_com(ctx, result_va, 2u64, empty_r)
+        }
+        return (port_wave_abi.WAVE_HOST_OK, rhr)
+    }
     let p = match wm_probe_async_result(ctx, result_va, res_already_owned, res_transfer_on_busy) {
         .Ok(v) => v
         .Err(e) => return e
@@ -537,6 +557,10 @@ priv fn wave_media_dispatch_async_ex(
             let _ = wave_media_call_va(ctx, p.fn2, ra)
         }
         return (port_wave_abi.WAVE_HOST_OK, WM_HR_S_OK)
+    }
+    let .Some((eff_queue, gp_flags, cb_inv, is_serial)) = wm_sq_query_params(ctx, p.cb_va, p.cb_inv, queue_id, from_invoke) else {
+        wave_media_close_h(ctx, dup_ev)
+        return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_INVALIDARG)
     }
     let thunk_va = wm_ensure_async_thunk_q(ctx)
     let set_ev_va = wave_resolve_export_va(ctx.h, "kernel32.dll", "SetEvent") ?? 0u64
@@ -568,32 +592,71 @@ priv fn wave_media_dispatch_async_ex(
             return e
         }
     }
+    let is_reply = is_serial && (gp_flags & WM_ASYNC_REPLY_CALLBACK) != 0u32
+    let tok_va: u64 = 0u64
+    let tok_rel: u64 = 0u64
+    let pkt_res_va = result_va
+    let pkt_res_rel_w = pkt_res_rel
+    if is_reply {
+        if wm_sq_alloc_reply_token(ctx) is .Some((tv, tr)) {
+            tok_va = tv; tok_rel = tr; pkt_res_va = tv; pkt_res_rel_w = tr
+        } else {
+            if pkt_cb_rel != 0u64 && !cb_transfer_on_busy { let _ = wave_media_call_va(ctx, pkt_cb_rel, [p.cb_va]) }
+            if did_add_res && p.fn2 != 0u64 { let _ = wave_media_call_va(ctx, p.fn2, [result_va]) }
+            let _ = wave_media_call_export(ctx, "kernel32.dll", "HeapFree", [proc_heap, 0u64, pkt])
+            wave_media_close_h(ctx, dup_ev)
+            return (port_wave_abi.WAVE_HOST_OK, WM_HR_E_OUTOFMEMORY)
+        }
+    }
     port_guest_mem.GuestMemSys.wr_u64(pkt + 0x00u64, p.cb_va)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x08u64, p.cb_inv)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x08u64, cb_inv)
     port_guest_mem.GuestMemSys.wr_u64(pkt + 0x10u64, pkt_cb_rel)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x18u64, result_va)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x20u64, pkt_res_rel)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x18u64, pkt_res_va)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x20u64, pkt_res_rel_w)
     port_guest_mem.GuestMemSys.wr_u64(pkt + 0x28u64, dup_ev)
     port_guest_mem.GuestMemSys.wr_u64(pkt + 0x30u64, set_ev_va)
     port_guest_mem.GuestMemSys.wr_u64(pkt + 0x38u64, close_va)
     port_guest_mem.GuestMemSys.wr_u64(pkt + 0x40u64, hfree_va)
     port_guest_mem.GuestMemSys.wr_u64(pkt + 0x48u64, proc_heap)
     port_guest_mem.GuestMemSys.wr_u32(pkt + 0x50u64, u32_lo(delay_ms))
-    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x54u64, queue_id)
+    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x54u64, eff_queue)
     port_guest_mem.GuestMemSys.wr_u64(pkt + 0x58u64, sleep_va)
-    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x60u64, if queue_id != 0u32 { WM_PEER_MFPLATB_SET_QTID } else { 0u64 })
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x60u64, if eff_queue != 0u32 { WM_PEER_MFPLATB_SET_QTID } else { 0u64 })
+    if is_serial {
+        match wm_sq_enqueue(ctx, eff_queue, pkt, is_reply, tok_va, result_va, pkt_res_rel, tok_rel) {
+            .Ok(false) => return (port_wave_abi.WAVE_HOST_OK, WM_HR_S_OK)
+            .Ok(true) => {}
+            .Err(ehr) => {
+                if is_reply { let _ = wave_media_call_va(ctx, tok_rel, [tok_va]); let _ = wave_media_call_va(ctx, tok_rel, [tok_va]) }
+                if pkt_cb_rel != 0u64 && !cb_transfer_on_busy { let _ = wave_media_call_va(ctx, pkt_cb_rel, [p.cb_va]) }
+                if did_add_res && p.fn2 != 0u64 { let _ = wave_media_call_va(ctx, p.fn2, [result_va]) }
+                let _ = wave_media_call_export(ctx, "kernel32.dll", "HeapFree", [proc_heap, 0u64, pkt])
+                wave_media_close_h(ctx, dup_ev)
+                return (port_wave_abi.WAVE_HOST_OK, ehr)
+            }
+        }
+    }
     let ta: [u64; 3] = [thunk_va, pkt, 0u64]
     let (trc, tr) = wave_media_call_export(ctx, "kernel32.dll", "TrySubmitThreadpoolCallback", ta)
     if trc == port_wave_abi.WAVE_HOST_OK && tr.r0 != 0u64 {
         return (port_wave_abi.WAVE_HOST_OK, WM_HR_S_OK)
     }
+    if is_serial {
+        if is_reply && !did_add_res { wm_sq_clear_gate_orig_rel(ctx, tok_va) }
+        wm_sq_on_invoke_done(ctx, eff_queue)
+        if is_reply {
+            let _ = wm_sq_try_reply(ctx, tok_va, 0u32)
+            let _ = wave_media_call_va(ctx, tok_rel, [tok_va])
+        } else if did_add_res && p.fn2 != 0u64 {
+            let _ = wave_media_call_va(ctx, p.fn2, [result_va])
+        }
+    } else if did_add_res && p.fn2 != 0u64 {
+        let ra: [u64; 1] = [result_va]
+        let _ = wave_media_call_va(ctx, p.fn2, ra)
+    }
     if pkt_cb_rel != 0u64 && !cb_transfer_on_busy {
         let ca: [u64; 1] = [p.cb_va]
         let _ = wave_media_call_va(ctx, pkt_cb_rel, ca)
-    }
-    if did_add_res && p.fn2 != 0u64 {
-        let ra: [u64; 1] = [result_va]
-        let _ = wave_media_call_va(ctx, p.fn2, ra)
     }
     let fa: [u64; 3] = [proc_heap, 0u64, pkt]
     let _ = wave_media_call_export(ctx, "kernel32.dll", "HeapFree", fa)
@@ -903,7 +966,13 @@ priv fn wave_media_op_thread_state(
     let tk = wm_caller_teb_key()
     if req.a0 == 0u64 {
         let q = u32_lo(req.a1).to_u64()
-        if q == 0u64 { wave_media_kv_remove(ctx, "qtid:$tk") } else { wave_media_kv_set(ctx, "qtid:$tk", q, 1u64) }
+        if q == 0u64 {
+            if wm_kv_take(ctx, "qtid:$tk") is .Some(prev_q) {
+                if prev_q != 0u64 { wm_sq_on_invoke_done(ctx, u32_lo(prev_q)) }
+            }
+        } else {
+            wave_media_kv_set(ctx, "qtid:$tk", q, 1u64)
+        }
         rep.r0 = 1u64
     } else if req.a0 == 1u64 {
         let prev = wave_media_kv_get(ctx, "held:$tk") ?? 0u64
@@ -1330,6 +1399,7 @@ priv fn dispatch_ext_mf(
             }
         }
         if is_ar_release && res == .Some(0u64) && rcx != 0u64 {
+            wm_sq_on_token_freed(ctx, rcx)
             let cb_opt = wave_media_kv_get(ctx, "ar_cb:$rcx")
             let rel_opt = wave_media_kv_get(ctx, "ar_rel:$rcx")
             if cb_opt.is_some() { wave_media_kv_remove(ctx, "ar_cb:$rcx") }
@@ -1382,10 +1452,18 @@ priv fn dispatch_ext_mf(
             let empty_p: [u64; 0] = []
             let _ = wave_media_call_va(ctx, WM_PEER_MFPLATB_REFRESH_PLAT, empty_p)
         }
+        if exp_opt == .Some(33u32) && res == .Some(WM_HR_S_OK) && rdx != 0u64 {
+            let sq_id = (try port_guest_mem.rd_u32(rdx)).ok() ?? 0u32
+            wm_sq_register(ctx, sq_id, u32_lo(rcx))
+        }
+        if exp_opt == .Some(13u32) && res == .Some(WM_HR_S_OK) {
+            wm_sq_on_unlock(ctx, u32_lo(rcx))
+        }
         if exp_opt == .Some(1u32) && res == .Some(WM_HR_S_OK) {
             let empty: [u64; 0] = []
             let _ = wave_media_call_export(ctx, "rtworkq.dll", "RtwqShutdown", empty)
             let _ = wave_media_call_va(ctx, WM_PEER_MFPLATB_REFRESH_PLAT, empty)
+            if wave_media_platform_hr(ctx) != WM_HR_S_OK { wm_sq_reset_all(ctx) }
         }
         if exp_opt == .Some(38u32) && cancel_active && res == .Some(WM_HR_MF_E_NOT_FOUND) {
             let chr = wave_media_cancel_wait(ctx, rcx)

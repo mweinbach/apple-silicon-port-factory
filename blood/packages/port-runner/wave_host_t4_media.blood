@@ -119,3 +119,544 @@ priv fn wave_op_t4_media(
     }
     port_wave_abi.WAVE_HOST_NOT_SUPPORTED
 }
+
+// ---------------------------------------------------------------------------
+// Serial work-queue FIFO ordering and `MFASYNC_REPLY_CALLBACK` gating
+// ---------------------------------------------------------------------------
+
+priv const WM_ASYNC_REPLY_CALLBACK: u32 = 8u32
+priv const WM_SQ_FLAG_IN_FLIGHT: u64 = 1u64 << 32u32
+priv const WM_SQ_FLAG_CLOSED: u64 = 1u64 << 33u32
+priv const WM_SQ_GATE_REPLIED: u64 = 1u64
+priv const WM_SQ_GATE_RETURNED: u64 = 2u64
+priv const WM_SQ_GATE_DONE: u64 = 3u64
+priv const WM_SQ_MAX_EXTRA_BYTES: u64 = 65_536u64
+priv const WM_SQ_MAX_HOPS: u64 = 64u64
+
+priv fn wm_sq_push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 0xFFu64).to_u8())
+    out.push(((v >> 8u32) & 0xFFu64).to_u8())
+    out.push(((v >> 16u32) & 0xFFu64).to_u8())
+    out.push(((v >> 24u32) & 0xFFu64).to_u8())
+    out.push(((v >> 32u32) & 0xFFu64).to_u8())
+    out.push(((v >> 40u32) & 0xFFu64).to_u8())
+    out.push(((v >> 48u32) & 0xFFu64).to_u8())
+    out.push(((v >> 56u32) & 0xFFu64).to_u8())
+}
+
+priv fn wm_sq_rd_u64_le(data: [u8], off: u64) -> u64 {
+    std.bytes.load_u64_le(data, off)
+}
+
+priv fn wm_sq_has_any(ctx: WaveHostCtx) -> bool needs { port_guest_mem.GuestMemSys } {
+    (wave_media_kv_get(ctx, "sq:cnt") ?? 0u64) > 0u64
+}
+
+priv fn wm_sq_is_serial(ctx: WaveHostCtx, qid: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+    if qid == 0u32 { return false }
+    if wave_media_kv_get(ctx, "sq:meta:$qid") is .Some(v) {
+        return (v & WM_SQ_FLAG_CLOSED) == 0u64
+    }
+    false
+}
+
+priv fn wm_sq_dec_cnt_locked(mut entries: Map<str, WaveSharedHandleEntry>) {
+    let ck = wave_media_kv_key("sq:cnt")
+    if entries.remove(ck.clone()) is .Some(ce) {
+        if ce.native_val > 1u64 {
+            entries.insert(move ck, WaveSharedHandleEntry { native_val: ce.native_val - 1u64, flags: 0u64, extra: [] })
+        }
+    }
+}
+
+priv fn wm_sq_register(ctx: WaveHostCtx, qid: u32, target_q: u32) needs { port_guest_mem.GuestMemSys } {
+    if qid == 0u32 { return }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            let mk = wave_media_kv_key("sq:meta:$qid")
+            let existed = value.entries.contains(mk)
+            value.entries.insert(move mk, WaveSharedHandleEntry {
+                native_val: target_q.to_u64(), flags: 0u64, extra: []
+            })
+            if !existed {
+                let ck = wave_media_kv_key("sq:cnt")
+                let prev = if value.entries.get_view(ck) is .Some(ce) { ce.native_val } else { 0u64 }
+                value.entries.insert(move ck, WaveSharedHandleEntry { native_val: prev + 1u64, flags: 0u64, extra: [] })
+            }
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+        }
+    }
+}
+
+priv fn wm_sq_mark_closed(ctx: WaveHostCtx, qid: u32) needs { port_guest_mem.GuestMemSys } {
+    if qid == 0u32 { return }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            let mk = wave_media_kv_key("sq:meta:$qid")
+            if value.entries.remove(mk.clone()) is .Some(me) {
+                let in_flight = (me.native_val & WM_SQ_FLAG_IN_FLIGHT) != 0u64
+                if !in_flight && me.flags == 0u64 && me.extra.is_empty() {
+                    wm_sq_dec_cnt_locked(mut value.entries)
+                } else {
+                    me.native_val = me.native_val | WM_SQ_FLAG_CLOSED
+                    value.entries.insert(move mk, move me)
+                }
+            }
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+        }
+    }
+}
+
+priv fn wm_sq_on_unlock(ctx: WaveHostCtx, qid: u32) needs { RunnerHostServices } {
+    if qid == 0u32 || !wm_sq_is_serial(ctx, qid) { return }
+    let tk = wm_caller_teb_key()
+    let pk = "sq_probe:$tk"
+    if wave_media_kv_get(ctx, pk).is_some() { return }
+    wave_media_kv_set(ctx, pk, 1u64, 1u64)
+    let alive = wave_media_wq_exists(ctx, qid)
+    wave_media_kv_remove(ctx, pk)
+    if !alive { wm_sq_mark_closed(ctx, qid) }
+}
+
+priv fn wm_sq_on_token_freed(ctx: WaveHostCtx, tok_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if tok_va == 0u64 { return }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            if value.entries.remove(wave_media_kv_key("sq:tok:$tok_va")) is .Some(te) {
+                let _ = value.entries.remove(wave_media_kv_key("sq:gate:${te.native_val}"))
+                let tk = wave_media_kv_key("sq:tcnt")
+                if value.entries.remove(tk.clone()) is .Some(ce) {
+                    if ce.native_val > 1u64 {
+                        value.entries.insert(move tk, WaveSharedHandleEntry { native_val: ce.native_val - 1u64, flags: 0u64, extra: [] })
+                    }
+                }
+            }
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+        }
+    }
+}
+
+priv fn wm_sq_reset_all(ctx: WaveHostCtx) needs { port_guest_mem.GuestMemSys } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            let drop_keys: Vec<str> = []
+            for k in value.entries.keys_view() {
+                if k.starts_with("w25:mf:sq:") { drop_keys.push(k.clone()) }
+            }
+            for k in drop_keys { let _ = value.entries.remove(k) }
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+        }
+    }
+}
+
+priv fn wm_sq_cascade_locked(
+    mut entries: Map<str, WaveSharedHandleEntry>,
+    start_q: u32,
+    pkt_va: u64,
+    first_gid: u64,
+    allow_missing_first: bool,
+    mut to_submit: Vec<u64>,
+) -> bool {
+    let cur_q = start_q
+    let cur_gid = first_gid
+    let hops: u64 = 0u64
+    while hops < WM_SQ_MAX_HOPS {
+        let mk = wave_media_kv_key("sq:meta:$cur_q")
+        let .Some(me) = entries.remove(mk.clone()) else {
+            if hops == 0u64 && !allow_missing_first { return false }
+            to_submit.push(pkt_va)
+            return true
+        }
+        let target_q = (me.native_val & 0xFFFF_FFFFu64).to_u32()
+        let in_flight = (me.native_val & WM_SQ_FLAG_IN_FLIGHT) != 0u64
+        let closed = (me.native_val & WM_SQ_FLAG_CLOSED) != 0u64
+        if hops == 0u64 && !allow_missing_first && closed {
+            entries.insert(move mk, move me)
+            return false
+        }
+        if in_flight {
+            if me.extra.len() + 16u64 > WM_SQ_MAX_EXTRA_BYTES {
+                entries.insert(move mk, move me)
+                return false
+            }
+            wm_sq_push_u64_le(mut me.extra, pkt_va)
+            wm_sq_push_u64_le(mut me.extra, cur_gid)
+            entries.insert(move mk, move me)
+            return true
+        }
+        if closed {
+            if me.extra.is_empty() && me.flags == 0u64 {
+                wm_sq_dec_cnt_locked(mut entries)
+            } else {
+                entries.insert(move mk, move me)
+            }
+            cur_q = target_q
+            cur_gid = 0u64
+            hops += 1u64
+            continue
+        }
+        me.native_val = me.native_val | WM_SQ_FLAG_IN_FLIGHT
+        me.flags = cur_gid
+        entries.insert(move mk, move me)
+        cur_q = target_q
+        cur_gid = 0u64
+        hops += 1u64
+    }
+    to_submit.push(pkt_va)
+    true
+}
+
+priv fn wm_sq_advance_locked(
+    mut entries: Map<str, WaveSharedHandleEntry>,
+    qid: u32,
+    mut to_submit: Vec<u64>,
+) {
+    let mk = wave_media_kv_key("sq:meta:$qid")
+    let .Some(me) = entries.remove(mk.clone()) else { return }
+    let target_q = (me.native_val & 0xFFFF_FFFFu64).to_u32()
+    let closed = (me.native_val & WM_SQ_FLAG_CLOSED) != 0u64
+    me.native_val = me.native_val & (WM_SQ_FLAG_IN_FLIGHT ^ std.u64.MAX)
+    me.flags = 0u64
+    if me.extra.len() >= 16u64 {
+        let next_pkt = wm_sq_rd_u64_le(me.extra.view_of(), 0u64)
+        let next_gid = wm_sq_rd_u64_le(me.extra.view_of(), 8u64)
+        let rem: Vec<u8> = if me.extra.len() > 16u64 {
+            me.extra.slice(16u64, me.extra.len())
+        } else {
+            []
+        }
+        me.extra = move rem
+        me.native_val = me.native_val | WM_SQ_FLAG_IN_FLIGHT
+        me.flags = next_gid
+        entries.insert(move mk, move me)
+        if !wm_sq_cascade_locked(mut entries, target_q, next_pkt, 0u64, true, mut to_submit) {
+            to_submit.push(next_pkt)
+        }
+        return
+    }
+    if closed {
+        wm_sq_dec_cnt_locked(mut entries)
+    } else {
+        entries.insert(move mk, move me)
+    }
+}
+
+priv fn wm_sq_drain_gate_refs(mut ge: WaveSharedHandleEntry, mut to_release: Vec<(u64, u64)>) {
+    if ge.extra.len() >= 24u64 {
+        let orig_va = wm_sq_rd_u64_le(ge.extra.view_of(), 0u64)
+        let orig_rel = wm_sq_rd_u64_le(ge.extra.view_of(), 8u64)
+        let tok_rel = wm_sq_rd_u64_le(ge.extra.view_of(), 16u64)
+        if orig_va != 0u64 && orig_rel != 0u64 { to_release.push((orig_va, orig_rel)) }
+        if ge.flags != 0u64 && tok_rel != 0u64 { to_release.push((ge.flags, tok_rel)) }
+        ge.extra.clear()
+    }
+}
+
+priv fn wm_sq_flush_actions(
+    ctx: WaveHostCtx,
+    to_submit: [u64],
+    to_release: [(u64, u64)],
+) needs { RunnerHostServices } {
+    if !to_submit.is_empty() {
+        let thunk_va = wm_ensure_async_thunk_q(ctx)
+        for pkt in to_submit {
+            let ok = if thunk_va != 0u64 {
+                let ta: [u64; 3] = [thunk_va, pkt, 0u64]
+                let (trc, tr) = wave_media_call_export(ctx, "kernel32.dll", "TrySubmitThreadpoolCallback", ta)
+                trc == port_wave_abi.WAVE_HOST_OK && tr.r0 != 0u64
+            } else {
+                false
+            }
+            if !ok {
+                let cb_va = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x00u64)
+                let cb_rel = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x10u64)
+                let res_va = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x18u64)
+                let res_rel = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x20u64)
+                let dup_ev = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x28u64)
+                let heap_h = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x48u64)
+                if cb_va != 0u64 && cb_rel != 0u64 { let _ = wave_media_call_va(ctx, cb_rel, [cb_va]) }
+                if res_va != 0u64 && res_rel != 0u64 { let _ = wave_media_call_va(ctx, res_rel, [res_va]) }
+                wave_media_close_h(ctx, dup_ev)
+                if heap_h != 0u64 {
+                    let fa: [u64; 3] = [heap_h, 0u64, pkt]
+                    let _ = wave_media_call_export(ctx, "kernel32.dll", "HeapFree", fa)
+                }
+            }
+        }
+    }
+    for (obj_va, rel_va) in to_release {
+        let _ = wave_media_call_va(ctx, rel_va, [obj_va])
+    }
+}
+
+priv fn wm_sq_enqueue(
+    ctx: WaveHostCtx,
+    qid: u32,
+    pkt_va: u64,
+    is_reply: bool,
+    tok_va: u64,
+    orig_res_va: u64,
+    orig_res_rel: u64,
+    tok_res_rel: u64,
+) -> Result<bool, u64> needs { port_guest_mem.GuestMemSys } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return .Err(WM_HR_E_OUTOFMEMORY) }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .Err(WM_HR_E_OUTOFMEMORY) }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let res: Result<bool, u64> = if value.entries.get_view(wave_media_kv_key("sq:meta:$qid")) is .Some(me) {
+                    if (me.native_val & WM_SQ_FLAG_CLOSED) != 0u64 {
+                        .Err(WM_HR_MF_E_INVALID_WQ)
+                    } else if (me.native_val & WM_SQ_FLAG_IN_FLIGHT) != 0u64 && me.extra.len() + 16u64 > WM_SQ_MAX_EXTRA_BYTES {
+                        .Err(WM_HR_E_OUTOFMEMORY)
+                    } else {
+                        let gid: u64 = 0u64
+                        if is_reply {
+                            let sk = wave_media_kv_key("sq:seq")
+                            let prev = if value.entries.get_view(sk) is .Some(se) { se.native_val } else { 0u64 }
+                            gid = prev + 1u64
+                            value.entries.insert(move sk, WaveSharedHandleEntry { native_val: gid, flags: 0u64, extra: [] })
+                            let gextra: Vec<u8> = Vec.with_capacity(24u64)
+                            wm_sq_push_u64_le(mut gextra, orig_res_va)
+                            wm_sq_push_u64_le(mut gextra, orig_res_rel)
+                            wm_sq_push_u64_le(mut gextra, tok_res_rel)
+                            value.entries.insert(wave_media_kv_key("sq:gate:$gid"), WaveSharedHandleEntry {
+                                native_val: qid.to_u64(), flags: tok_va, extra: move gextra
+                            })
+                            value.entries.insert(wave_media_kv_key("sq:tok:$tok_va"), WaveSharedHandleEntry {
+                                native_val: gid, flags: qid.to_u64(), extra: []
+                            })
+                            let tk = wave_media_kv_key("sq:tcnt")
+                            let tprev = if value.entries.get_view(tk) is .Some(ce) { ce.native_val } else { 0u64 }
+                            value.entries.insert(move tk, WaveSharedHandleEntry { native_val: tprev + 1u64, flags: 0u64, extra: [] })
+                        }
+                        let to_submit: Vec<u64> = []
+                        if !wm_sq_cascade_locked(mut value.entries, qid, pkt_va, gid, false, mut to_submit) {
+                            if gid != 0u64 {
+                                let _ = value.entries.remove(wave_media_kv_key("sq:gate:$gid"))
+                                if value.entries.remove(wave_media_kv_key("sq:tok:$tok_va")).is_some() {
+                                    let tk2 = wave_media_kv_key("sq:tcnt")
+                                    if value.entries.remove(tk2.clone()) is .Some(ce2) && ce2.native_val > 1u64 {
+                                        value.entries.insert(move tk2, WaveSharedHandleEntry { native_val: ce2.native_val - 1u64, flags: 0u64, extra: [] })
+                                    }
+                                }
+                            }
+                            .Err(WM_HR_E_OUTOFMEMORY)
+                        } else {
+                            .Ok(!to_submit.is_empty())
+                        }
+                    }
+                } else {
+                    .Err(WM_HR_MF_E_INVALID_WQ)
+                }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .Err(WM_HR_E_OUTOFMEMORY)
+        }
+    }
+}
+
+priv fn wm_sq_try_reply(ctx: WaveHostCtx, tok_va: u64, expect_q: u32) -> Option<u64> needs { RunnerHostServices } {
+    if tok_va == 0u64 || (wave_media_kv_get(ctx, "sq:tcnt") ?? 0u64) == 0u64 { return .None }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return .None }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
+    defer port_wave_abi.shared_table_release(move sh)
+    let to_submit: Vec<u64> = []
+    let to_release: Vec<(u64, u64)> = []
+    let out: Option<u64> = sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let r: Option<u64> = if value.entries.get_view(wave_media_kv_key("sq:tok:$tok_va")) is .Some(te) {
+                    let gid = te.native_val
+                    let tok_q = te.flags.to_u32()
+                    if expect_q != 0u32 && expect_q != tok_q {
+                        .Some(WM_HR_E_INVALIDARG)
+                    } else if value.entries.remove(wave_media_kv_key("sq:gate:$gid")) is .Some(ge) {
+                        let bits = (ge.native_val >> 32u32) & WM_SQ_GATE_DONE
+                        if (bits & WM_SQ_GATE_REPLIED) != 0u64 {
+                            value.entries.insert(wave_media_kv_key("sq:gate:$gid"), move ge)
+                            .Some(WM_HR_MF_E_INVALIDREQUEST)
+                        } else {
+                            let closed = if value.entries.get_view(wave_media_kv_key("sq:meta:$tok_q")) is .Some(me) {
+                                (me.native_val & WM_SQ_FLAG_CLOSED) != 0u64
+                            } else {
+                                true
+                            }
+                            let nbits = bits | WM_SQ_GATE_REPLIED
+                            ge.native_val = (ge.native_val & 0xFFFF_FFFFu64) | (nbits << 32u32)
+                            let advance = nbits == WM_SQ_GATE_DONE
+                            if advance { wm_sq_drain_gate_refs(mut ge, mut to_release) }
+                            value.entries.insert(wave_media_kv_key("sq:gate:$gid"), move ge)
+                            if advance {
+                                let matches_active = if value.entries.get_view(wave_media_kv_key("sq:meta:$tok_q")) is .Some(me2) {
+                                    me2.flags == gid
+                                } else {
+                                    false
+                                }
+                                if matches_active {
+                                    wm_sq_advance_locked(mut value.entries, tok_q, mut to_submit)
+                                }
+                            }
+                            .Some(if closed { WM_HR_MF_E_INVALID_WQ } else { WM_HR_S_OK })
+                        }
+                    } else {
+                        .Some(WM_HR_MF_E_INVALIDREQUEST)
+                    }
+                } else {
+                    .None
+                }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                r
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+    if out.is_some() { wm_sq_flush_actions(ctx, to_submit.view_of(), to_release.view_of()) }
+    out
+}
+
+priv fn wm_sq_on_invoke_done(ctx: WaveHostCtx, leaf_q: u32) needs { RunnerHostServices } {
+    if leaf_q == 0u32 || !wm_sq_has_any(ctx) { return }
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    defer port_wave_abi.shared_table_release(move sh)
+    let to_submit: Vec<u64> = []
+    let to_release: Vec<(u64, u64)> = []
+    sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            let chain: Vec<u32> = []
+            let cur_q = leaf_q
+            let hops: u64 = 0u64
+            while hops < WM_SQ_MAX_HOPS {
+                let .Some(me) = value.entries.get_view(wave_media_kv_key("sq:meta:$cur_q")) else { break }
+                chain.push(cur_q)
+                cur_q = (me.native_val & 0xFFFF_FFFFu64).to_u32()
+                hops += 1u64
+            }
+            let idx = chain.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                let q = chain[idx]
+                let info: Option<(bool, u64)> = if value.entries.get_view(wave_media_kv_key("sq:meta:$q")) is .Some(me) {
+                    .Some(((me.native_val & WM_SQ_FLAG_IN_FLIGHT) != 0u64, me.flags))
+                } else {
+                    .None
+                }
+                if info is .Some((true, gid)) {
+                    if gid == 0u64 {
+                        wm_sq_advance_locked(mut value.entries, q, mut to_submit)
+                    } else if value.entries.remove(wave_media_kv_key("sq:gate:$gid")) is .Some(ge) {
+                        let bits = (ge.native_val >> 32u32) & WM_SQ_GATE_DONE
+                        let nbits = bits | WM_SQ_GATE_RETURNED
+                        ge.native_val = (ge.native_val & 0xFFFF_FFFFu64) | (nbits << 32u32)
+                        let advance = nbits == WM_SQ_GATE_DONE
+                        if advance { wm_sq_drain_gate_refs(mut ge, mut to_release) }
+                        value.entries.insert(wave_media_kv_key("sq:gate:$gid"), move ge)
+                        if advance { wm_sq_advance_locked(mut value.entries, q, mut to_submit) }
+                    } else {
+                        wm_sq_advance_locked(mut value.entries, q, mut to_submit)
+                    }
+                }
+            }
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+        }
+    }
+    wm_sq_flush_actions(ctx, to_submit.view_of(), to_release.view_of())
+}
+
+priv fn wm_sq_query_params(
+    ctx: WaveHostCtx,
+    cb_va: u64,
+    init_inv: u64,
+    queue_id: u32,
+    from_invoke: bool,
+) -> Option<(u32, u32, u64, bool)> needs { RunnerHostServices } {
+    let eff_queue = queue_id
+    let gp_flags: u32 = 0u32
+    let cb_inv = init_inv
+    let is_serial = queue_id != 0u32 && wm_sq_is_serial(ctx, queue_id)
+    if cb_va == 0u64 || (!is_serial && !(from_invoke && queue_id == 0u32 && wm_sq_has_any(ctx))) {
+        return .Some((eff_queue, gp_flags, cb_inv, is_serial))
+    }
+    let .Some(cvt) = wave_media_probe_u64(ctx.h, cb_va) else { return .None }
+    let .Some(cb_gp) = wave_media_probe_u64(ctx.h, cvt + 24u64) else {
+        return .Some((eff_queue, gp_flags, cb_inv, is_serial))
+    }
+    if !wm_is_exec_va(ctx.h, cb_gp) || wm_is_held_by_caller(ctx, cb_gp) {
+        return .Some((eff_queue, gp_flags, cb_inv, is_serial))
+    }
+    let .Some(gsc) = wave_media_scratch_alloc(16u64) else {
+        return .Some((eff_queue, gp_flags, cb_inv, is_serial))
+    }
+    defer wave_media_scratch_free(gsc)
+    port_guest_mem.GuestMemSys.wr_u32(gsc.0, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(gsc.0 + 4u64, 0u32)
+    let ga: [u64; 3] = [cb_va, gsc.0, gsc.0 + 4u64]
+    let (grc, gr) = wave_media_call_va(ctx, cb_gp, ga)
+    if grc == port_wave_abi.WAVE_HOST_OK && u32_lo(gr.r0).cast_signed() >= 0i32 {
+        gp_flags = port_guest_mem.GuestMemSys.rd_u32(gsc.0)
+        let gq = port_guest_mem.GuestMemSys.rd_u32(gsc.0 + 4u64)
+        if from_invoke && queue_id == 0u32 && gq != 0u32 && wm_sq_is_serial(ctx, gq) {
+            eff_queue = gq
+            is_serial = true
+        }
+    }
+    let .Some(cvt2) = wave_media_probe_u64(ctx.h, cb_va) else { return .None }
+    let .Some(ci2) = wave_media_probe_u64(ctx.h, cvt2 + 32u64) else { return .None }
+    if ci2 == 0u64 || !wm_is_exec_va(ctx.h, ci2) { return .None }
+    .Some((eff_queue, gp_flags, ci2, is_serial))
+}
+
+priv fn wm_sq_alloc_reply_token(ctx: WaveHostCtx) -> Option<(u64, u64)> needs { RunnerHostServices } {
+    let .Ok(tv) = wm_create_mf_async_result(ctx, 0u64, 0u64) else { return .None }
+    let vt = wave_media_probe_u64(ctx.h, tv) ?? 0u64
+    let ta = if vt != 0u64 { wave_media_probe_u64(ctx.h, vt + 8u64) ?? 0u64 } else { 0u64 }
+    let tr = if vt != 0u64 { wave_media_probe_u64(ctx.h, vt + 16u64) ?? 0u64 } else { 0u64 }
+    if ta != 0u64 && tr != 0u64 && wave_media_call_va(ctx, ta, [tv]).0 == port_wave_abi.WAVE_HOST_OK {
+        return .Some((tv, tr))
+    }
+    if tr != 0u64 { let _ = wave_media_call_va(ctx, tr, [tv]) }
+    .None
+}
+
+priv fn wm_sq_clear_gate_orig_rel(ctx: WaveHostCtx, tok_va: u64) needs { port_guest_mem.GuestMemSys } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            if value.entries.get_view(wave_media_kv_key("sq:tok:$tok_va")) is .Some(te) {
+                let gk = wave_media_kv_key("sq:gate:${te.native_val}")
+                if value.entries.remove(gk.clone()) is .Some(ge) {
+                    if ge.extra.len() >= 24u64 {
+                        for i in 8u64..16u64 { ge.extra[i] = 0u8 }
+                    }
+                    value.entries.insert(move gk, move ge)
+                }
+            }
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+        }
+    }
+}

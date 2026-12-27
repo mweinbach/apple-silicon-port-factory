@@ -300,6 +300,15 @@ pub fn sh_change_notify_deregister(mut state: Shell32BState, id: u32) -> i32 nee
     Shell32BHost
 } {
     if state.destroyed || !notify_contains(state, id) { return WIN32_FALSE }
+    let dead_hwnd: u64 = if state.notify_entries.get_view(id) is .Some(sub) {
+        sub.recipient.hwnd
+    } else {
+        0u64
+    }
+    if dead_hwnd != 0u64 && !Shell32BHost.is_window(dead_hwnd) {
+        notify_forget_window(mut state, dead_hwnd)
+        return WIN32_FALSE
+    }
     let none_sub: Option<NotifySubscription> = .None
     notify_queue(mut state, id, move none_sub)
     WIN32_TRUE
@@ -689,7 +698,10 @@ pub fn deliver_change(
     let old_p1: u64 = 0u64
     let old_pair: u64 = 0u64
     for dst in recipients {
-        if !Shell32BHost.is_window(dst.hwnd) { continue }
+        if !Shell32BHost.is_window(dst.hwnd) {
+            notify_forget_window(mut state, dst.hwnd)
+            continue
+        }
         if (dst.sources & SHCNRF_NEW_DELIVERY) != 0u32 {
             if shared == 0u64 {
                 shared = notify_share(event, i0.view_of(), i1.view_of(), pid)

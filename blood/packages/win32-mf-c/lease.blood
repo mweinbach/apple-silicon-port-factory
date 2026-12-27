@@ -180,6 +180,73 @@ priv fn svc_leave_depth_u(tid: u32) needs { MfCStateLease } {
     }
 }
 
+priv fn nsc_leave_depth_u(tid: u32) needs { MfCStateLease } {
+    if MfCStateLease.take() is .Some(st) {
+        nsc_leave_depth(mut st, tid)
+        MfCStateLease.put(move st)
+    }
+}
+
+priv fn mf_create_nsc_byte_stream_plugin_unlocked(
+    riid_va: u64,
+    ppv_va: u64,
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
+    if ppv_va == 0u64 { return .Some(E_INVALIDARG) }
+    let .Some(st) = MfCStateLease.take() else { return .None }
+    let .Some(out_span) = capture_out(st, ppv_va, 8u64) else {
+        MfCStateLease.put(move st)
+        return .Some(E_POINTER)
+    }
+    let iid = match read_guest_guid_checked(st, riid_va) {
+        .Ok(g) => g
+        .Err(hr) => {
+            let _ = publish_u64(st, out_span, 0u64)
+            MfCStateLease.put(move st)
+            return .Some(hr)
+        }
+    }
+    if !publish_u64(st, out_span, 0u64) {
+        MfCStateLease.put(move st)
+        return .Some(E_POINTER)
+    }
+    let .Some(tid) = nsc_enter_depth(mut st) else {
+        MfCStateLease.put(move st)
+        return .Some(E_UNEXPECTED)
+    }
+    MfCStateLease.put(move st)
+    defer nsc_leave_depth_u(tid)
+    let (hr, created) = MfCHost.co_create_instance(
+        CLSID_NSC_BYTE_STREAM_PLUGIN,
+        0u64,
+        CLSCTX_INPROC_SERVER,
+        iid,
+    )
+    if hr < 0i32 {
+        let _ = publish_u64_u(out_span, 0u64)
+        return .Some(hr)
+    }
+    if created == 0u64 {
+        let _ = publish_u64_u(out_span, 0u64)
+        return .Some(E_NOINTERFACE)
+    }
+    if validate_com_slots(created, 3u64) is .Err(err_hr) {
+        let _ = publish_u64_u(out_span, 0u64)
+        return .Some(err_hr)
+    }
+    if iid == IID_IMF_BYTE_STREAM_HANDLER {
+        if validate_com_slots(created, 7u64) is .Err(err_hr) {
+            com_call_release_unlocked(created)
+            let _ = publish_u64_u(out_span, 0u64)
+            return .Some(err_hr)
+        }
+    }
+    if !publish_u64_u(out_span, created) {
+        com_call_release_unlocked(created)
+        return .Some(E_POINTER)
+    }
+    .Some(hr)
+}
+
 priv fn coll_release_unlocked(this_va: u64) -> Option<u32> needs {
     port_guest_mem.GuestMemSys, MfCHost, MfCStateLease
 } {
@@ -599,12 +666,14 @@ pub fn try_dispatch_unlocked(
     a: Win64Args,
 ) -> MfCUnlockedResult needs { port_guest_mem.GuestMemSys, MfCHost, MfCStateLease } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
-        if id != 6u32 && id != 10u32 { return .Fallback }
+        if id != 4u32 && id != 6u32 && id != 10u32 { return .Fallback }
         let .Some(st) = MfCStateLease.take() else { return .StateUnavailable }
         let dead = st.destroyed
         MfCStateLease.put(move st)
         if dead { return .Fallback }
-        let r = if id == 6u32 {
+        let r = if id == 4u32 {
+            mf_create_nsc_byte_stream_plugin_unlocked(a.rcx, a.rdx)
+        } else if id == 6u32 {
             mf_create_sequencer_source_remote_stream_unlocked(a.rcx, a.rdx, a.r8)
         } else {
             mf_get_multiple_service_providers_unlocked(a.rcx, a.rdx, a.r8, a.r9)

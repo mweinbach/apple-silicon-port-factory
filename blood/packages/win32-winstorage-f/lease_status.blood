@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/status182.rs
+// (windows.storage.dll #537 RVA 0x51e9e0, #112 RVA 0x36d7e0; Wine 12.0-rc2
+// dlls/windows.storage/windows.storage.spec; Copyright the Wine project authors).
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unlocked (`WinStorageFStateLease`) dispatchers for `IInfoBarMessage::HandleMenu`
+/// (`vt[6]`, slot `31`), `CFileOperationRecorder` recording callbacks
+/// (`PostRenameItem`/`PostMoveItem`/`PostCopyItem`/`PostNewItem`, slots `38/40/42/46`),
+/// and `IFileOperationRecorder::GetResults` (slot `54`), dropping slot `0x77`
+/// across `IOleCommandTarget::Exec`, `IShellItem`/`IParentAndItem` COM calls,
+/// and `CoTaskMemAlloc`/`CoTaskMemFree` (`IMallocSpy`).
+namespace win32_winstorage_f
+
+priv fn lease_priv_alloc_bytes(data: [u8]) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageFStateLease
+} {
+    let .Some(st) = WinStorageFStateLease.take() else { return 0u64 }
+    let p = if st.destroyed { 0u64 } else { alloc_priv_bytes(mut st, data) }
+    WinStorageFStateLease.put(move st)
+    p
+}
+
+priv fn lease_task_alloc(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    if WinStorageFHost.co_task_mem_alloc(bytes) is .Handled(p) { return p }
+    let .Some(st) = WinStorageFStateLease.take() else { return 0u64 }
+    let p = if st.destroyed {
+        0u64
+    } else {
+        let q = priv_alloc(mut st, bytes)
+        if q != 0u64 { st.task_ptrs.insert(q, bytes) }
+        q
+    }
+    WinStorageFStateLease.put(move st)
+    p
+}
+
+priv fn lease_task_free(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    if ptr == 0u64 { return }
+    let owned = if WinStorageFStateLease.take() is .Some(st) {
+        let was_owned = !st.destroyed && st.task_ptrs.remove(ptr).is_some()
+        if was_owned { priv_free(mut st, ptr) }
+        WinStorageFStateLease.put(move st)
+        was_owned
+    } else {
+        false
+    }
+    if !owned { let _ = WinStorageFHost.co_task_mem_free(ptr) }
+}
+
+priv fn st_com_call_qi_unlocked(obj_va: u64, iid: port_bytes.Guid) -> (i32, u64) needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
+    let scratch = lease_priv_alloc_zero(24u64)
+    if scratch == 0u64 { return (E_OUTOFMEMORY, 0u64) }
+    guest_write_guid_raw(scratch, iid)
+    let hr = com_call_hr_unlocked(obj_va, 0u64, [scratch, scratch + 16u64])
+    let out = if readable_range(scratch, 24u64) {
+        port_guest_mem.GuestMemSys.rd_u64(scratch + 16u64)
+    } else {
+        0u64
+    }
+    lease_priv_free(scratch)
+    (hr, out)
+}
+
+priv fn st_adopt_checked_unlocked(
+    raw: u64,
+    required_slots: [u64],
+    err_if_null: i32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    if raw == 0u64 { return .Err(err_if_null) }
+    if com_method_hr(raw, 2u64) is .Err(hr) { return .Err(hr) }
+    for i in 0u64..required_slots.len() {
+        if com_method_hr(raw, required_slots[i]) is .Err(hr) {
+            com_call_release_unlocked(raw)
+            return .Err(hr)
+        }
+    }
+    .Ok(raw)
+}
+
+priv fn status_handle_menu_unlocked(this: u64, cmd_id: i32) -> WinStorageFUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        WinStorageFStateLease.put(move state)
+        return .Fallback
+    }
+    if !status_pin(mut state, this) {
+        WinStorageFStateLease.put(move state)
+        return .Handled(hr_rax(E_INVALIDARG))
+    }
+    let info: Option<(u64, bool, port_bytes.Guid)> = match state.status_providers.get_view(this) {
+        .Some(o) => .Some((o.pct_va, o.has_guid, o.msg_guid))
+        .None => .None
+    }
+    WinStorageFStateLease.put(move state)
+    defer status_unpin_unlocked(this)
+    let .Some((pct_va, has_guid, msg_guid)) = info else { return .Handled(hr_rax(E_INVALIDARG)) }
+    if pct_va == 0u64 { return .Handled(hr_rax(E_FAIL)) }
+    let g_va: u64 = 0u64
+    if has_guid {
+        g_va = lease_priv_alloc(GUID_SIZE)
+        if g_va == 0u64 { return .Handled(hr_rax(E_OUTOFMEMORY)) }
+        guest_write_guid_raw(g_va, msg_guid)
+    }
+    let hr = com_call_hr_unlocked(pct_va, 4u64, [g_va, cmd_id.cast_unsigned().to_u64(), 0u64, 0u64, 0u64])
+    lease_priv_free(g_va)
+    .Handled(hr_rax(hr))
+}
+
+priv fn rec_unpin_unlocked(base: u64) needs { port_guest_mem.GuestMemSys, WinStorageFStateLease } {
+    if WinStorageFStateLease.take() is .Some(st) {
+        if !st.destroyed { rec_unpin(mut st, base) }
+        WinStorageFStateLease.put(move st)
+    }
+}
+
+priv fn latch_recorder_error_unlocked(base: u64, hr: i32) needs { WinStorageFStateLease } {
+    if WinStorageFStateLease.take() is .Some(st) {
+        if !st.destroyed { latch_recorder_error(mut st, base, hr) }
+        WinStorageFStateLease.put(move st)
+    }
+}
+
+priv fn rec_restore_taken_unlocked(base: u64, move taken: Vec<Vec<u8>>, taken_bytes: u64) needs {
+    WinStorageFStateLease
+} {
+    if WinStorageFStateLease.take() is .Some(st) {
+        if !st.destroyed { rec_restore_taken(mut st, base, move taken, taken_bytes) }
+        WinStorageFStateLease.put(move st)
+    }
+}
+
+priv fn st_get_identity_pidl_unlocked(pidl: [u8]) -> Result<Vec<u8>, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    let p_va = lease_priv_alloc_bytes(pidl)
+    if p_va == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let psi_res = WinStorageFHost.sh_create_item_from_id_list(p_va, IID_ISHELL_ITEM)
+    lease_priv_free(p_va)
+    let psi_raw = match psi_res {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let psi = match st_adopt_checked_unlocked(psi_raw, [3u64], E_FAIL) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let scratch = lease_priv_alloc_zero(40u64)
+    if scratch == 0u64 {
+        com_call_release_unlocked(psi)
+        return .Err(E_OUTOFMEMORY)
+    }
+    guest_write_guid_raw(scratch, BHID_SFOBJECT)
+    guest_write_guid_raw(scratch + 16u64, IID_STATUS_IDENTITY_NAME)
+    let hr_bind = com_call_hr_unlocked(psi, 3u64, [0u64, scratch, scratch + 16u64, scratch + 32u64])
+    let ident_raw = port_guest_mem.GuestMemSys.rd_u64(scratch + 32u64)
+    com_call_release_unlocked(psi)
+    if hr_bind < 0i32 {
+        lease_priv_free(scratch)
+        return .Err(hr_bind)
+    }
+    let ident = match st_adopt_checked_unlocked(ident_raw, [3u64], E_FAIL) {
+        .Ok(p) => p
+        .Err(hr) => {
+            lease_priv_free(scratch)
+            return .Err(hr)
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(scratch, 0u64)
+    let hr_id = com_call_hr_unlocked(ident, 3u64, [scratch])
+    let out_pidl = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    lease_priv_free(scratch)
+    com_call_release_unlocked(ident)
+    if hr_id < 0i32 {
+        lease_task_free(out_pidl)
+        return .Err(hr_id)
+    }
+    let copy = st_copy_pidl_checked(out_pidl)
+    lease_task_free(out_pidl)
+    copy
+}
+
+priv fn st_il_equal_pair_unlocked(a: [u8], b: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    if st_bytes_eq(a, b) { return true }
+    let pa = lease_priv_alloc_bytes(a)
+    let pb = lease_priv_alloc_bytes(b)
+    let eq = if pa != 0u64 && pb != 0u64 {
+        WinStorageFHost.il_is_equal(pa, pb) ?? false
+    } else {
+        false
+    }
+    lease_priv_free(pa)
+    lease_priv_free(pb)
+    eq
+}
+
+priv fn shil_is_equal_by_identity_unlocked(p1: [u8], p2: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease
+} {
+    if st_il_equal_pair_unlocked(p1, p2) { return true }
+    let .Ok(id1) = st_get_identity_pidl_unlocked(p1) else { return false }
+    let .Ok(id2) = st_get_identity_pidl_unlocked(p2) else { return false }
+    st_il_equal_pair_unlocked(id1.view_of(), id2.view_of())
+}
+
+priv fn recorder_record_item_pinned_unlocked(
+    base: u64,
+    psi_item: u64,
+    hr_op: i32,
+    op_flag: u32,
+) needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    if psi_item == 0u64 || hr_op < 0i32 { return }
+    let folder_opt: Option<Vec<u8>> = if WinStorageFStateLease.take() is .Some(st) {
+        let out: Option<Vec<u8>> = if st.destroyed {
+            .None
+        } else if st.recorders.remove(base) is .Some(obj) {
+            if (obj.flags & op_flag) != op_flag || obj.retired || obj.hr_state < 0i32 {
+                st.recorders.insert(base, move obj)
+                .None
+            } else {
+                obj.items_initialized = true
+                let fp = obj.folder_pidl.clone()
+                st.recorders.insert(base, move obj)
+                .Some(move fp)
+            }
+        } else {
+            .None
+        }
+        WinStorageFStateLease.put(move st)
+        move out
+    } else {
+        .None
+    }
+    let .Some(folder_pidl) = folder_opt else { return }
+
+    let (hr_qi, pai_raw) = st_com_call_qi_unlocked(psi_item, IID_IPARENT_AND_ITEM)
+    if hr_qi < 0i32 {
+        latch_recorder_error_unlocked(base, hr_qi)
+        return
+    }
+    let pai = match st_adopt_checked_unlocked(pai_raw, [4u64], E_NOINTERFACE) {
+        .Ok(p) => p
+        .Err(hr) => {
+            latch_recorder_error_unlocked(base, hr)
+            return
+        }
+    }
+    let scratch = lease_priv_alloc_zero(16u64)
+    if scratch == 0u64 {
+        com_call_release_unlocked(pai)
+        latch_recorder_error_unlocked(base, E_OUTOFMEMORY)
+        return
+    }
+    let hr_get = com_call_hr_unlocked(pai, 4u64, [scratch, 0u64, scratch + 8u64])
+    let pidl_parent = port_guest_mem.GuestMemSys.rd_u64(scratch)
+    let pidl_child = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+    lease_priv_free(scratch)
+    com_call_release_unlocked(pai)
+
+    if hr_get < 0i32 {
+        if pidl_child != pidl_parent { lease_task_free(pidl_child) }
+        lease_task_free(pidl_parent)
+        latch_recorder_error_unlocked(base, hr_get)
+        return
+    }
+    let parent_res = st_copy_pidl_checked(pidl_parent)
+    let child_res = st_copy_pidl_checked(pidl_child)
+    if pidl_child != pidl_parent { lease_task_free(pidl_child) }
+    lease_task_free(pidl_parent)
+
+    let parent_bytes = match parent_res {
+        .Ok(b) => move b
+        .Err(hr) => {
+            latch_recorder_error_unlocked(base, hr)
+            return
+        }
+    }
+    if shil_is_equal_by_identity_unlocked(parent_bytes.view_of(), folder_pidl.view_of()) {
+        let child_bytes = match child_res {
+            .Ok(b) => move b
+            .Err(hr) => {
+                latch_recorder_error_unlocked(base, hr)
+                return
+            }
+        }
+        let child_len = child_bytes.len()
+        let .Some(st2) = WinStorageFStateLease.take() else { return }
+        if st2.destroyed {
+            WinStorageFStateLease.put(move st2)
+            return
+        }
+        if st_charge_pidl_bytes(mut st2, child_len) is .Err(hr) {
+            latch_recorder_error(mut st2, base, hr)
+            WinStorageFStateLease.put(move st2)
+            return
+        }
+        let .Some(obj2) = st2.recorders.remove(base) else {
+            st_release_pidl_bytes(mut st2, child_len)
+            WinStorageFStateLease.put(move st2)
+            return
+        }
+        let accepted = false
+        if !obj2.retired && obj2.hr_state >= 0i32 {
+            let .Some(nb) = checked_add64(obj2.recorded_bytes, child_len) else {
+                obj2.hr_state = E_OUTOFMEMORY
+                st2.recorders.insert(base, move obj2)
+                st_release_pidl_bytes(mut st2, child_len)
+                WinStorageFStateLease.put(move st2)
+                return
+            }
+            if obj2.items.len() < ST_MAX_RECORDED_ITEMS && nb <= ST_MAX_RECORDER_PIDL_BYTES {
+                obj2.recorded_bytes = nb
+                obj2.items.push(move child_bytes)
+                accepted = true
+            } else {
+                obj2.hr_state = E_OUTOFMEMORY
+            }
+        }
+        st2.recorders.insert(base, move obj2)
+        if !accepted { st_release_pidl_bytes(mut st2, child_len) }
+        WinStorageFStateLease.put(move st2)
+    }
+}
+
+priv fn recorder_record_item_unlocked(
+    this_sink: u64,
+    psi_item: u64,
+    hr_op: i32,
+    op_flag: u32,
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        WinStorageFStateLease.put(move state)
+        return .Fallback
+    }
+    let base_opt = rec_pin_at(mut state, this_sink, false)
+    WinStorageFStateLease.put(move state)
+    let .Some(base) = base_opt else { return .Handled(hr_rax(E_INVALIDARG)) }
+    recorder_record_item_pinned_unlocked(base, psi_item, hr_op, op_flag)
+    rec_unpin_unlocked(base)
+    .Handled(hr_rax(S_OK))
+}
+
+priv fn rec_get_results_unlocked(
+    this_rec: u64,
+    pc_items: u64,
+    pppidl: u64,
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        WinStorageFStateLease.put(move state)
+        return .Fallback
+    }
+    let base_opt = rec_pin_at(mut state, this_rec, true)
+    WinStorageFStateLease.put(move state)
+    let .Some(base) = base_opt else { return .Handled(hr_rax(E_INVALIDARG)) }
+    defer rec_unpin_unlocked(base)
+
+    if !writable_range(pc_items, 4u64) || !writable_range(pppidl, 8u64) {
+        return .Handled(hr_rax(E_POINTER))
+    }
+    if spans_overlap(pc_items, 4u64, pppidl, 8u64)
+        || spans_overlap(pc_items, 4u64, base, RECORDER_HEADER_BYTES)
+        || spans_overlap(pppidl, 8u64, base, RECORDER_HEADER_BYTES)
+    {
+        return .Handled(hr_rax(E_INVALIDARG))
+    }
+    let .Some(st1) = WinStorageFStateLease.take() else { return .StateUnavailable }
+    if st1.destroyed {
+        WinStorageFStateLease.put(move st1)
+        return .Handled(hr_rax(E_INVALIDARG))
+    }
+    let .Some(obj) = st1.recorders.remove(base) else {
+        WinStorageFStateLease.put(move st1)
+        return .Handled(hr_rax(E_INVALIDARG))
+    }
+    if !obj.items_initialized {
+        st1.recorders.insert(base, move obj)
+        WinStorageFStateLease.put(move st1)
+        return .Handled(hr_rax(E_UNEXPECTED))
+    }
+    if obj.hr_state < 0i32 {
+        let h = obj.hr_state
+        st1.recorders.insert(base, move obj)
+        WinStorageFStateLease.put(move st1)
+        return .Handled(hr_rax(h))
+    }
+    let taken_bytes = obj.recorded_bytes
+    let taken = std.mem.take(mut obj.items)
+    obj.recorded_bytes = 0u64
+    st1.recorders.insert(base, move obj)
+    WinStorageFStateLease.put(move st1)
+
+    if taken.len() > std.u32.MAX.to_u64() {
+        rec_restore_taken_unlocked(base, move taken, taken_bytes)
+        return .Handled(hr_rax(HRESULT_ARITHMETIC_OVERFLOW))
+    }
+    let .Some(arr_bytes) = checked_mul64(taken.len(), 8u64) else {
+        rec_restore_taken_unlocked(base, move taken, taken_bytes)
+        return .Handled(hr_rax(HRESULT_ARITHMETIC_OVERFLOW))
+    }
+    let arr = lease_task_alloc(arr_bytes)
+    if arr == 0u64 {
+        rec_restore_taken_unlocked(base, move taken, taken_bytes)
+        return .Handled(hr_rax(E_OUTOFMEMORY))
+    }
+    let alloc_ptrs: Vec<u64> = Vec.with_capacity(taken.len())
+    let alloc_lens: Vec<u64> = Vec.with_capacity(taken.len())
+    let alloc_ok = for i in 0u64..taken.len() {
+        if taken.get_view(i) is .Some(item) {
+            let ilen = item.len()
+            let dst = lease_task_alloc(ilen)
+            if dst == 0u64 { break false }
+            guest_write_bytes_raw(dst, item.view_of())
+            port_guest_mem.GuestMemSys.wr_u64(arr + i * 8u64, dst)
+            alloc_ptrs.push(dst)
+            alloc_lens.push(ilen)
+        }
+    } else {
+        true
+    }
+    let out_err: i32 = if !alloc_ok {
+        E_OUTOFMEMORY
+    } else if !writable_range(pc_items, 4u64) || !writable_range(pppidl, 8u64) {
+        E_POINTER
+    } else if spans_overlap(pc_items, 4u64, base, RECORDER_HEADER_BYTES)
+        || spans_overlap(pppidl, 8u64, base, RECORDER_HEADER_BYTES)
+        || (arr_bytes > 0u64 && (spans_overlap(pc_items, 4u64, arr, arr_bytes) || spans_overlap(pppidl, 8u64, arr, arr_bytes)))
+    {
+        E_INVALIDARG
+    } else {
+        S_OK
+    }
+    if out_err == S_OK {
+        for i in 0u64..alloc_ptrs.len() {
+            let p = alloc_ptrs[i]
+            let n = alloc_lens[i]
+            if spans_overlap(pc_items, 4u64, p, n) || spans_overlap(pppidl, 8u64, p, n) {
+                out_err = E_INVALIDARG
+                break
+            }
+        }
+    }
+    if out_err != S_OK {
+        for i in 0u64..alloc_ptrs.len() { lease_task_free(alloc_ptrs[i]) }
+        lease_task_free(arr)
+        rec_restore_taken_unlocked(base, move taken, taken_bytes)
+        return .Handled(hr_rax(out_err))
+    }
+    port_guest_mem.GuestMemSys.wr_u32(pc_items, taken.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u64(pppidl, arr)
+    if WinStorageFStateLease.take() is .Some(st2) {
+        if !st2.destroyed { st_release_pidl_bytes(mut st2, taken_bytes) }
+        WinStorageFStateLease.put(move st2)
+    }
+    .Handled(hr_rax(S_OK))
+}

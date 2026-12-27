@@ -14,6 +14,9 @@ namespace win32_winstorage_f
 priv const STATUS_MSG_SLOT_BASE: u64 = 25u64
 priv const STATUS_MSG_SLOT_RELEASE: u64 = STATUS_MSG_SLOT_BASE + 2u64
 priv const STATUS_MSG_SLOT_GET_MESSAGE_ID: u64 = STATUS_MSG_SLOT_BASE + 3u64
+priv const STATUS_MSG_SLOT_HANDLE_MENU: u64 = STATUS_MSG_SLOT_BASE + 6u64
+priv const REC_SINK_SLOT_BASE: u64 = 32u64
+priv const REC_IFACE_SLOT_GET_RESULTS: u64 = 51u64 + 3u64
 
 /// Ownership-transfer lease over `WinStorageFState` (matches
 /// `gen_win32_shards.py` `"lease_service": true` contract).
@@ -278,6 +281,24 @@ pub fn try_dispatch_unlocked(
     if slot == STATUS_MSG_SLOT_RELEASE { return status_release_unlocked(a.rcx) }
     if slot == STATUS_MSG_SLOT_GET_MESSAGE_ID {
         return status_get_message_id_unlocked(a.rcx, a.rdx, a.r8)
+    }
+    if slot == STATUS_MSG_SLOT_HANDLE_MENU {
+        return status_handle_menu_unlocked(a.rcx, a.i32(2u64))
+    }
+    if slot == REC_SINK_SLOT_BASE + 6u64 {
+        return recorder_record_item_unlocked(a.rcx, a.arg(5u64), a.i32(4u64), RECORDER_FLAG_RENAME)
+    }
+    if slot == REC_SINK_SLOT_BASE + 8u64 {
+        return recorder_record_item_unlocked(a.rcx, a.arg(6u64), a.i32(5u64), RECORDER_FLAG_MOVE)
+    }
+    if slot == REC_SINK_SLOT_BASE + 10u64 {
+        return recorder_record_item_unlocked(a.rcx, a.arg(6u64), a.i32(5u64), RECORDER_FLAG_COPY)
+    }
+    if slot == REC_SINK_SLOT_BASE + 14u64 {
+        return recorder_record_item_unlocked(a.rcx, a.arg(7u64), a.i32(6u64), RECORDER_FLAG_NEW)
+    }
+    if slot == REC_IFACE_SLOT_GET_RESULTS {
+        return rec_get_results_unlocked(a.rcx, a.rdx, a.r8)
     }
     if slot == 92u64 {
         return .Handled(hr_rax(cf_make_and_or_unlocked(a.u32(1u64), a.r8, a.i32(3u64), a.arg(4u64))))

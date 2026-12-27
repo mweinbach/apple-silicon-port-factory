@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/shell32.rs, adapted from Wine 12.0-rc2
+// dlls/shell32/changenotify.c.
+// Copyright (C) 1993-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unlocked (`Shell32BStateLease`) dispatchers for `SHChangeNotify`,
+/// `SHChangeNotifyReceive` (`@643`), `SHChangeNotification_Lock` (`@644`),
+/// `SHChangeNotification_Unlock` (`@645`), and `SHChangeRegistrationReceive`
+/// (`@646`), releasing slot `0x1A` across guest `SendMessageA` delivery and
+/// shared-memory host calls so notification handlers can re-enter lock,
+/// unlock, deregister, and registration-receive APIs without `BUSY`.
+namespace win32_shell32_b
+
+priv fn s32b_notify_lock_unlocked(
+    handle: u64,
+    pid: u32,
+    pidls_va: u64,
+    event_va: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32BStateLease.put(move probe)
+    if dead { return .Fallback }
+    if handle == 0u64
+        || pid != Shell32BHost.current_process_id()
+        || (pidls_va != 0u64 && !writable(pidls_va, 8u64))
+        || (event_va != 0u64 && !writable(event_va, 4u64))
+    {
+        return .Handled(0u64)
+    }
+    let max_ext = NOTIFY_SHARED_PREFIX + NOTIFY_HEADER + notify_aligned(NOTIFY_MAX_PIDL) + NOTIFY_MAX_PIDL
+    let .Some((view_va, extent)) = Shell32BHost.sh_lock_shared_checked(handle, pid, max_ext, false) else {
+        return .Handled(0u64)
+    }
+    let .Some((ev, p0, p1)) = validate_notify_view(view_va, extent) else {
+        let _ = Shell32BHost.sh_unlock_shared(view_va)
+        return .Handled(0u64)
+    }
+    let .Some(st) = Shell32BStateLease.take() else {
+        let _ = Shell32BHost.sh_unlock_shared(view_va)
+        return .StateUnavailable
+    }
+    if st.destroyed {
+        Shell32BStateLease.put(move st)
+        let _ = Shell32BHost.sh_unlock_shared(view_va)
+        return .Handled(0u64)
+    }
+    let pair_va = heap_alloc_raw(mut st, 16u64, false)
+    if pair_va == 0u64 {
+        Shell32BStateLease.put(move st)
+        let _ = Shell32BHost.sh_unlock_shared(view_va)
+        return .Handled(0u64)
+    }
+    let _ = wr_u64(pair_va, p0)
+    let _ = wr_u64(pair_va + 8u64, p1)
+    if pidls_va != 0u64 { let _ = wr_u64(pidls_va, pair_va) }
+    if event_va != 0u64 { let _ = wr_i32(event_va, ev) }
+    if st.notify_locks.remove(view_va) is .Some(old_pair) {
+        heap_free_raw(mut st, old_pair)
+    }
+    let _ = st.notify_locks.insert(view_va, pair_va)
+    Shell32BStateLease.put(move st)
+    .Handled(view_va)
+}
+
+priv fn s32b_notify_unlock_unlocked(lock: u64) -> Shell32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Shell32BStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(pair_va) = st.notify_locks.remove(lock) else {
+        Shell32BStateLease.put(move st)
+        return .Handled(i32_to_u64(WIN32_FALSE))
+    }
+    heap_free_raw(mut st, pair_va)
+    Shell32BStateLease.put(move st)
+    .Handled(i32_to_u64(if Shell32BHost.sh_unlock_shared(lock) { WIN32_TRUE } else { WIN32_FALSE }))
+}
+
+priv fn s32b_deliver_change_unlocked(
+    event: i32,
+    flags: u32,
+    item1_va: u64,
+    item2_va: u64,
+    notify_internals: bool,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32BStateLease.put(move probe)
+    if dead { return .Fallback }
+    let kind = event.cast_unsigned() & (SHCNE_INTERRUPT ^ 0xFFFF_FFFFu32)
+    let .Some((i0, i1)) = notify_decode_event(kind, flags & SHCNF_TYPE_MASK, item1_va, item2_va) else {
+        return .Handled(0u64)
+    }
+    if notify_internals && kind == SHCNE_ASSOC_CHANGED {
+        Shell32BHost.shell_invalidate_icon_cache()
+    }
+    let .Some(st) = Shell32BStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Shell32BStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    notify_drain(mut st)
+    let keys = st.notify_entries.keys_view()
+    let recipients: Vec<(u32, NotifyRecipient)> = Vec.new()
+    for k in keys {
+        if st.notify_entries.get_view(k) is .Some(sub) {
+            if sub_wants_event(sub, event.cast_unsigned(), i0.view_of(), i1.view_of()) {
+                recipients.push((k, sub.recipient))
+            }
+        }
+    }
+    Shell32BStateLease.put(move st)
+    if recipients.is_empty() { return .Handled(0u64) }
+    let pid = Shell32BHost.current_process_id()
+    let shared: u64 = 0u64
+    let old_p0: u64 = 0u64
+    let old_p1: u64 = 0u64
+    let old_pair: u64 = 0u64
+    for (id, dst) in recipients {
+        let still_live = if Shell32BStateLease.take() is .Some(chk) {
+            let ok = !chk.destroyed && notify_contains(chk, id)
+            Shell32BStateLease.put(move chk)
+            ok
+        } else {
+            false
+        }
+        if !still_live { continue }
+        if !Shell32BHost.is_window(dst.hwnd) {
+            if Shell32BStateLease.take() is .Some(chk) {
+                notify_forget_window(mut chk, dst.hwnd)
+                Shell32BStateLease.put(move chk)
+            }
+            continue
+        }
+        if (dst.sources & SHCNRF_NEW_DELIVERY) != 0u32 {
+            if shared == 0u64 {
+                shared = notify_share(event, i0.view_of(), i1.view_of(), pid)
+                if shared == 0u64 { continue }
+            }
+            let _ = Shell32BHost.send_message_a(dst.hwnd, dst.msg, shared, pid.to_i64())
+        } else {
+            if old_pair == 0u64 {
+                if !i0.is_empty() && old_p0 == 0u64 {
+                    old_p0 = s32b_alloc_bytes_unlocked(i0.view_of())
+                }
+                if !i1.is_empty() && old_p1 == 0u64 {
+                    old_p1 = s32b_alloc_bytes_unlocked(i1.view_of())
+                }
+                if (!i0.is_empty() && old_p0 == 0u64) || (!i1.is_empty() && old_p1 == 0u64) {
+                    continue
+                }
+                old_pair = s32b_alloc_unlocked(16u64, false)
+                if old_pair == 0u64 { continue }
+                let _ = wr_u64(old_pair, old_p0)
+                let _ = wr_u64(old_pair + 8u64, old_p1)
+            }
+            let _ = Shell32BHost.send_message_a(dst.hwnd, dst.msg, old_pair, event.to_i64())
+        }
+    }
+    if old_pair != 0u64 { s32b_free_unlocked(old_pair) }
+    if old_p0 != 0u64 { s32b_free_unlocked(old_p0) }
+    if old_p1 != 0u64 { s32b_free_unlocked(old_p1) }
+    if shared != 0u64 { let _ = Shell32BHost.sh_free_shared(shared, pid) }
+    .Handled(0u64)
+}
+
+priv fn s32b_notify_receive_unlocked(
+    event: i32,
+    flags: u32,
+    pidl1_va: u64,
+    pidl2_va: u64,
+) -> Shell32BUnlockedResult needs { port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease } {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32BStateLease.put(move probe)
+    if dead { return .Fallback }
+    if event == 0i32 { return .Handled(0u64) }
+    let kind = event.cast_unsigned() & (SHCNE_INTERRUPT ^ 0xFFFF_FFFFu32)
+    if (flags & SHCNF_NO_CLIENTS) != 0u32 {
+        if (flags & SHCNF_NO_INTERNALS) == 0u32 && kind == SHCNE_ASSOC_CHANGED {
+            Shell32BHost.shell_invalidate_icon_cache()
+        }
+        return .Handled(0u64)
+    }
+    let p1: u64 = 0u64
+    let p2: u64 = 0u64
+    if pidl1_va != 0u64 {
+        let .Some(b1) = read_pidl_checked_no_toctou(pidl1_va) else { return .Handled(0u64) }
+        p1 = s32b_alloc_bytes_unlocked(b1.view_of())
+        if p1 == 0u64 { return .Handled(0u64) }
+    }
+    if pidl2_va != 0u64 {
+        let .Some(b2) = read_pidl_checked_no_toctou(pidl2_va) else {
+            if p1 != 0u64 { s32b_free_unlocked(p1) }
+            return .Handled(0u64)
+        }
+        p2 = s32b_alloc_bytes_unlocked(b2.view_of())
+        if p2 == 0u64 {
+            if p1 != 0u64 { s32b_free_unlocked(p1) }
+            return .Handled(0u64)
+        }
+    }
+    let out = s32b_deliver_change_unlocked(
+        event,
+        flags & (SHCNF_TYPE_MASK ^ 0xFFFF_FFFFu32),
+        p1,
+        p2,
+        (flags & SHCNF_NO_INTERNALS) == 0u32,
+    )
+    if p1 != 0u64 { s32b_free_unlocked(p1) }
+    if p2 != 0u64 { s32b_free_unlocked(p2) }
+    out
+}
+
+priv fn s32b_reg_receive_unlocked(handle: u64, pid: u32) -> Shell32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys, Shell32BHost, Shell32BStateLease
+} {
+    let .Some(probe) = Shell32BStateLease.take() else { return .StateUnavailable }
+    let dead = probe.destroyed
+    Shell32BStateLease.put(move probe)
+    if dead { return .Fallback }
+    if handle == 0u64 {
+        set_last_error(ERR_INVALID_HANDLE)
+        return .Handled(i32_to_u64(WIN32_FALSE))
+    }
+    if pid != Shell32BHost.current_process_id() {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return .Handled(i32_to_u64(WIN32_FALSE))
+    }
+    let max_ext = CHANGEREG_MAX_PAYLOAD + NOTIFY_SHARED_PREFIX
+    let .Some((base_va, extent)) = Shell32BHost.sh_lock_shared_checked(handle, pid, max_ext, true) else {
+        set_last_error(ERR_INVALID_HANDLE)
+        return .Handled(i32_to_u64(WIN32_FALSE))
+    }
+    if base_va < NOTIFY_SHARED_PREFIX || extent < NOTIFY_SHARED_PREFIX + CHANGEREG_HEADER_SIZE {
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        set_last_error(ERR_INVALID_DATA)
+        return .Handled(i32_to_u64(WIN32_FALSE))
+    }
+    let payload_len = port_guest_mem.GuestMemSys.rd_u32(base_va - NOTIFY_SHARED_PREFIX).to_u64()
+    if payload_len < CHANGEREG_HEADER_SIZE
+        || payload_len > extent - NOTIFY_SHARED_PREFIX
+        || payload_len > CHANGEREG_MAX_PAYLOAD
+    {
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        set_last_error(ERR_INVALID_DATA)
+        return .Handled(i32_to_u64(WIN32_FALSE))
+    }
+    let .Some(snap) = rd_bytes(base_va, payload_len) else {
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        set_last_error(ERR_INVALID_DATA)
+        return .Handled(i32_to_u64(WIN32_FALSE))
+    }
+    let s = snap.view_of()
+    let u_cmd = slice_u32(s, 0u64) ?? 0u32
+    let ul_id = slice_u32(s, 4u64) ?? 0u32
+    let raw_hwnd = slice_u32(s, 8u64) ?? 0u32
+    let u_msg = slice_u32(s, 12u64) ?? 0u32
+    let f_sources = (slice_u32(s, 16u64) ?? 0u32).cast_signed()
+    let l_events = (slice_u32(s, 20u64) ?? 0u32).cast_signed()
+    let f_recursive = (slice_u32(s, 24u64) ?? 0u32).cast_signed()
+    let uidl = (slice_u32(s, 28u64) ?? 0u32).to_u64()
+    if u_cmd == SHCR_REGISTER {
+        let inline_pidl = match read_inline_changereg_pidl(s, uidl) {
+            .Ok(v) => move v
+            .Err(_) => {
+                let _ = Shell32BHost.sh_unlock_shared(base_va)
+                set_last_error(ERR_INVALID_DATA)
+                return .Handled(i32_to_u64(WIN32_FALSE))
+            }
+        }
+        let .Some(st) = Shell32BStateLease.take() else {
+            let _ = Shell32BHost.sh_unlock_shared(base_va)
+            return .StateUnavailable
+        }
+        let pidl_va: u64 = match inline_pidl {
+            .Some(b) => {
+                let p = alloc_scratch_bytes(mut st, b.view_of())
+                if p == 0u64 {
+                    Shell32BStateLease.put(move st)
+                    let _ = Shell32BHost.sh_unlock_shared(base_va)
+                    set_last_error(ERR_NOT_ENOUGH_MEMORY)
+                    return .Handled(i32_to_u64(WIN32_FALSE))
+                }
+                p
+            }
+            .None => 0u64
+        }
+        let entry_va = heap_alloc_raw(mut st, 16u64, true)
+        if entry_va == 0u64 {
+            if pidl_va != 0u64 { heap_free_raw(mut st, pidl_va) }
+            Shell32BStateLease.put(move st)
+            let _ = Shell32BHost.sh_unlock_shared(base_va)
+            set_last_error(ERR_NOT_ENOUGH_MEMORY)
+            return .Handled(i32_to_u64(WIN32_FALSE))
+        }
+        let _ = wr_u64(entry_va, pidl_va)
+        let _ = wr_i32(entry_va + 8u64, f_recursive)
+        let hwnd = sign_extend_u32_to_u64(raw_hwnd)
+        let new_id = sh_change_notify_register(mut st, hwnd, f_sources, l_events, u_msg, 1i32, entry_va)
+        let reg_err: Option<u32> = if new_id == 0u32 { .Some(get_last_error()) } else { .None }
+        heap_free_raw(mut st, entry_va)
+        if pidl_va != 0u64 { heap_free_raw(mut st, pidl_va) }
+        Shell32BStateLease.put(move st)
+        let _ = wr_u32(base_va + 4u64, new_id)
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        if reg_err is .Some(code) { set_last_error(code) }
+        return .Handled(i32_to_u64(WIN32_TRUE))
+    }
+    if u_cmd == SHCR_DEREGISTER {
+        let .Some(st) = Shell32BStateLease.take() else {
+            let _ = Shell32BHost.sh_unlock_shared(base_va)
+            return .StateUnavailable
+        }
+        let ok = sh_change_notify_deregister(mut st, ul_id)
+        Shell32BStateLease.put(move st)
+        let _ = Shell32BHost.sh_unlock_shared(base_va)
+        return .Handled(i32_to_u64(ok))
+    }
+    let _ = Shell32BHost.sh_unlock_shared(base_va)
+    set_last_error(ERR_INVALID_PARAMETER)
+    .Handled(i32_to_u64(WIN32_FALSE))
+}
