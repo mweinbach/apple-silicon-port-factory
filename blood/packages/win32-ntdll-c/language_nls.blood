@@ -362,32 +362,42 @@ priv fn emit_compressed_map(mut data: Vec<u8>, mapped: [u16]) -> Result<(), u32>
     .Ok(())
 }
 
+priv const NLS_PROJECT_CHUNK_CHARS: u32 = 16_000u32
+
 priv fn project_range(mut mapped: Vec<u16>, flags: u32, lo: u32, hi: u32) -> Result<(), u32> needs { NtdllCHost } {
-    let sep: u16 = if 0x000Au32 >= lo && 0x000Au32 <= hi { 0u16 } else { 0x000Au16 }
-    let src = Vec.with_capacity(((hi - lo) + 1u32).to_u64() * 2u64)
-    let ch = lo
-    while ch <= hi {
-        src.push(ch.to_u16())
-        src.push(sep)
-        ch += 1u32
-    }
-    let .Some(dst) = NtdllCHost.fold_or_map_string_w(flags, src.view_of()) else {
-        return .Err(STATUS_UNSUCCESSFUL)
-    }
-    let pos: u64 = 0u64
-    let dlen = dst.len()
-    let cur = lo
-    while cur <= hi {
-        let start = pos
-        while pos < dlen && dst[pos] != sep { pos += 1u64 }
-        if pos >= dlen { return .Err(STATUS_UNSUCCESSFUL) }
-        if (pos - start) == 1u64 {
-            mapped[cur.to_u64()] = dst[start]
+    if lo > hi { return .Ok(()) }
+    let chunk_lo = lo
+    while chunk_lo <= hi {
+        let rem = hi - chunk_lo
+        let chunk_hi = if rem >= NLS_PROJECT_CHUNK_CHARS { chunk_lo + NLS_PROJECT_CHUNK_CHARS - 1u32 } else { hi }
+        let sep: u16 = if 0x000Au32 >= chunk_lo && 0x000Au32 <= chunk_hi { 0u16 } else { 0x000Au16 }
+        let src = Vec.with_capacity(((chunk_hi - chunk_lo) + 1u32).to_u64() * 2u64)
+        let ch = chunk_lo
+        while ch <= chunk_hi {
+            src.push(ch.to_u16())
+            src.push(sep)
+            ch += 1u32
         }
-        pos += 1u64
-        cur += 1u32
+        let .Some(dst) = NtdllCHost.fold_or_map_string_w(flags, src.view_of()) else {
+            return .Err(STATUS_UNSUCCESSFUL)
+        }
+        let pos: u64 = 0u64
+        let dlen = dst.len()
+        let cur = chunk_lo
+        while cur <= chunk_hi {
+            let start = pos
+            while pos < dlen && dst[pos] != sep { pos += 1u64 }
+            if pos >= dlen { return .Err(STATUS_UNSUCCESSFUL) }
+            if (pos - start) == 1u64 {
+                mapped[cur.to_u64()] = dst[start]
+            }
+            pos += 1u64
+            cur += 1u32
+        }
+        if pos != dlen { return .Err(STATUS_UNSUCCESSFUL) }
+        if chunk_hi == hi { break }
+        chunk_lo = chunk_hi + 1u32
     }
-    if pos != dlen { return .Err(STATUS_UNSUCCESSFUL) }
     .Ok(())
 }
 

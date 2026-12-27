@@ -401,23 +401,39 @@ priv fn wave_op_heap_and_alloc(
             let fl = u32_lo(req.a1)
             match req.op {
                 port_wave_abi.WAVE_OP_HEAP_ALLOC => {
-                    rep.r0 = win32_ntdll.rtl_allocate_heap(mut nt, hh, fl, req.a2)
+                    rep.r0 = if req.subop == 1u64 {
+                        nt.heaps.alloc_process_view(req.a2)
+                    } else {
+                        win32_ntdll.rtl_allocate_heap(mut nt, hh, fl, req.a2)
+                    }
                 }
                 port_wave_abi.WAVE_OP_HEAP_REALLOC => {
                     rep.r0 = win32_ntdll.rtl_re_allocate_heap(mut nt, hh, fl, req.a2, req.a3)
                 }
                 port_wave_abi.WAVE_OP_HEAP_FREE => {
-                    rep.r0 = win32_ntdll.rtl_free_heap(mut nt, hh, fl, req.a2).to_u64()
+                    rep.r0 = if req.subop == 1u64 {
+                        if nt.heaps.free_process_view(req.a2) { 1u64 } else { 0u64 }
+                    } else {
+                        win32_ntdll.rtl_free_heap(mut nt, hh, fl, req.a2).to_u64()
+                    }
                 }
                 port_wave_abi.WAVE_OP_HEAP_SIZE => {
                     rep.r0 = win32_ntdll.rtl_size_heap(nt, hh, fl, req.a2)
                 }
-                _ => {
-                    rep.r0 = if req.subop == 1u64 {
-                        pheap
-                    } else {
-                        win32_ntdll.rtl_validate_heap(nt, hh, fl, req.a2).to_u64()
+                _ => match req.subop {
+                    1u64 => { rep.r0 = pheap }
+                    2u64 => { rep.r0 = nt.heaps.get_or_create_code_heap() }
+                    15u64 => { rep.r0 = if nt.heaps.is_borrowed_view(req.a2) { 1u64 } else { 0u64 } }
+                    16u64 => match nt.heaps.get_user_info(req.a0, req.a1) {
+                        .Some((hv, val, uf)) => {
+                            rep.r0 = 1u64 | (if hv { 2u64 } else { 0u64 }) | (uf.to_u64() << 32u32)
+                            rep.r1 = val
+                        }
+                        .None => { rep.r0 = 0u64 }
                     }
+                    17u64 => { rep.r0 = if nt.heaps.set_user_value(req.a0, req.a1, req.a2) { 1u64 } else { 0u64 } }
+                    18u64 => { rep.r0 = if nt.heaps.set_user_flags(req.a0, req.a1, u32_lo(req.a2), u32_lo(req.a3)) { 1u64 } else { 0u64 } }
+                    _ => { rep.r0 = win32_ntdll.rtl_validate_heap(nt, hh, fl, req.a2).to_u64() }
                 }
             }
             put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
@@ -711,7 +727,7 @@ priv fn wave_dispatch_t4_w25_lo(
         port_wave_abi.WAVE_OP_THREAD_TLS_FLS if s == 10u64 || s == 11u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
         port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO if s == 20u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
         port_wave_abi.WAVE_OP_PROCESS_OP if s >= 20u64 && s <= 23u64 => .Some(wave_op_t4_k32(ctx, req, mut rep))
-        port_wave_abi.WAVE_OP_PROCESS_OP if s >= 24u64 && s <= 27u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
+        port_wave_abi.WAVE_OP_PROCESS_OP if s >= 24u64 && s <= 28u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
         port_wave_abi.WAVE_OP_PROCESS_CREATE if s == 20u64 || s == 21u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
         port_wave_abi.WAVE_OP_QUEUE_USER_APC if s == 10u64 || s == 11u64 => .Some(wave_op_t4_sys(ctx, req, mut rep))
         port_wave_abi.WAVE_OP_LOADER_LOAD_LIBRARY if s == 10u64 => .Some(wave_op_t4_misc(ctx, req, mut rep))
@@ -790,11 +806,15 @@ priv fn dispatch_wave_host_op(
 ) -> i32 needs {
     RunnerHostServices,
     RunnerProcessSpawner,
+    RunnerIcuFfi,
     RunnerMediaFfi,
     RunnerOpenClFfi,
     RunnerNetMibFfi,
     RunnerCupsFfi,
 } {
+    if req.op == port_wave_abi.WAVE_OP_LOCALE_INFO && req.subop == 13u64 {
+        return w25_t4_icu_bmp_op(req, mut rep)
+    }
     let h = ctx.h
     let cat = req.op >> 8u32
     let t4_opt: Option<i32> = if cat <= 0x0Bu32 {

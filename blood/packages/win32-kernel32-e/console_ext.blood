@@ -741,6 +741,162 @@ pub fn console_window_hwnd(
     hwnd
 }
 
+priv fn paint_text_console(
+    state: Kernel32EState,
+    sid: u32,
+    hdc: u64,
+    ensure_bm: bool,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    let .Some(s) = state.console_screens.get_view(sid) else { return }
+    if s.has_graphics || hdc == 0u64 { return }
+    let cw: i32 = if !state.console_fonts.is_empty() && s.font < state.console_fonts.len() {
+        max_i32(state.console_fonts[s.font].cell_w, 1i32)
+    } else {
+        8i32
+    }
+    let ch: i32 = if !state.console_fonts.is_empty() && s.font < state.console_fonts.len() {
+        max_i32(state.console_fonts[s.font].cell_h, 1i32)
+    } else {
+        16i32
+    }
+    let cols = clamp_i32(screen_win_w(s), 1i32, 256i32)
+    let rows = clamp_i32(screen_win_h(s), 1i32, 128i32)
+    let px_w = cols * cw
+    let px_h = rows * ch
+    if px_w <= 0i32 || px_h <= 0i32 { return }
+    let npx = px_w.to_u64() * px_h.to_u64()
+    if npx > 4_194_304u64 { return }
+    let nbytes = npx * 4u64
+    let buf_va = Kernel32EHost.heap_alloc(nbytes, false)
+    if buf_va == 0u64 { return }
+    defer { let _ = Kernel32EHost.heap_free(buf_va) }
+    let pixels: Vec<u8> = Vec.with_capacity(nbytes)
+    for _ in 0u64..nbytes { pixels.push(0u8) }
+    let use_eudc = state.console_vdm_active && state.console_out_cp == 932u32
+    for cy in 0i32..rows {
+        let by = s.win_t + cy
+        for cx in 0i32..cols {
+            let bx = s.win_l + cx
+            let cell = if !s.cells.is_empty() && screen_in_bounds(s, bx, by) {
+                s.cells[screen_cell_index(s, bx, by)]
+            } else {
+                blank_cell()
+            }
+            let fg_idx = (cell.attr & 0x0Fu16).to_u64()
+            let bg_idx = ((cell.attr >> 4u16) & 0x0Fu16).to_u64()
+            let fg_col = s.colors[fg_idx]
+            let bg_col = s.colors[bg_idx]
+            if (cell.attr & 0x4000u16) != 0u16 {
+                let tmp = fg_col
+                fg_col = bg_col
+                bg_col = tmp
+            }
+            let is_lead = (cell.attr & CELL_LEADING) != 0u16
+            let is_trail = (cell.attr & CELL_TRAILING) != 0u16
+            let target_w = if is_lead || is_trail { cw * 2i32 } else { cw }
+            let gx_off = if is_trail { cw } else { 0i32 }
+            let has_glyph = false
+            let gw: i32 = 0i32
+            let gh: i32 = 0i32
+            let gstride: i32 = 0i32
+            let gidx: u64 = 0u64
+            if use_eudc && (is_lead || is_trail) {
+                if state.console_eudc.images.get_view(cell.ch) is .Some(list) && !list.is_empty() {
+                    let chosen: u64 = 0u64
+                    for i in 0u64..list.len() {
+                        if list[i].w == target_w && list[i].h == ch {
+                            chosen = i
+                            break
+                        }
+                    }
+                    let g = list[chosen]
+                    if g.w > 0i32 && g.h > 0i32 {
+                        has_glyph = true
+                        gw = g.w
+                        gh = g.h
+                        gstride = (gw + 7i32) / 8i32
+                        gidx = chosen
+                    }
+                }
+            }
+            let fg_r = (fg_col & 0xFFu32).to_u8()
+            let fg_g = ((fg_col >> 8u32) & 0xFFu32).to_u8()
+            let fg_b = ((fg_col >> 16u32) & 0xFFu32).to_u8()
+            let bg_r = (bg_col & 0xFFu32).to_u8()
+            let bg_g = ((bg_col >> 8u32) & 0xFFu32).to_u8()
+            let bg_b = ((bg_col >> 16u32) & 0xFFu32).to_u8()
+            for py in 0i32..ch {
+                let dst_y = px_h - 1i32 - (cy * ch + py)
+                let row_base = dst_y.to_u64() * px_w.to_u64() * 4u64
+                for px in 0i32..cw {
+                    let on = false
+                    if has_glyph {
+                        let gx = gx_off + px
+                        let sx = (gx * gw) / target_w
+                        let sy = (py * gh) / ch
+                        if state.console_eudc.images.get_view(cell.ch) is .Some(list) {
+                            let bi = (sy * gstride + (sx / 8i32)).to_u64()
+                            let bits_v = list[gidx].bits.view_of()
+                            if bi < bits_v.len() {
+                                let mask = (0x80u32 >> (sx & 7i32).cast_unsigned()).to_u8()
+                                on = (bits_v[bi] & mask) != 0u8
+                            }
+                        }
+                    }
+                    let off = row_base + (cx * cw + px).to_u64() * 4u64
+                    if on {
+                        pixels[off] = fg_b
+                        pixels[off + 1u64] = fg_g
+                        pixels[off + 2u64] = fg_r
+                    } else {
+                        pixels[off] = bg_b
+                        pixels[off + 1u64] = bg_g
+                        pixels[off + 2u64] = bg_r
+                    }
+                    pixels[off + 3u64] = 0u8
+                }
+            }
+        }
+    }
+    port_guest_mem.GuestMemSys.write_from(buf_va, pixels.view_of(), nbytes)
+    let bmi = std.bytes.Bytes.with_capacity(40u64)
+    bmi.push_u32_le(40u32)
+    bmi.push_u32_le(px_w.cast_unsigned())
+    bmi.push_u32_le(px_h.cast_unsigned())
+    bmi.push_u16_le(1u16)
+    bmi.push_u16_le(32u16)
+    bmi.push_u32_le(0u32)
+    bmi.push_u32_le(0u32)
+    bmi.push_u32_le(0u32)
+    bmi.push_u32_le(0u32)
+    bmi.push_u32_le(0u32)
+    bmi.push_u32_le(0u32)
+    let bmi_v = std.bytes.Bytes.into_vec(move bmi)
+    if ensure_bm { Kernel32EHost.gdi_ensure_window_bitmap(hdc, px_w, px_h) }
+    let _ = Kernel32EHost.gdi_set_dibits_to_device(
+        hdc,
+        0i32,
+        0i32,
+        px_w.cast_unsigned(),
+        px_h.cast_unsigned(),
+        0i32,
+        0i32,
+        0u32,
+        px_h.cast_unsigned(),
+        buf_va,
+        bmi_v.view_of(),
+        0u32,
+    )
+}
+
+pub fn k32_vcon_screen_key(state: Kernel32EState, handle: u64) -> u64 needs { Kernel32EHost } {
+    let .Some(obj) = lookup_console_handle(state, handle) else { return 0u64 }
+    if obj.is_input || !is_console_handle_live(state, obj) { return 0u64 }
+    let sid = if obj.screen_id != 0u32 { obj.screen_id } else { state.console_primary_screen }
+    if sid == 0u32 || !state.console_screens.contains(sid) { return 0u64 }
+    ((state.console_session_gen & 0x7FFF_FFFFu64) << 32u32) | sid.to_u64()
+}
+
 priv fn paint_graphics_rect(
     state: Kernel32EState,
     hwnd: u64,
@@ -1093,14 +1249,18 @@ pub fn console_wndproc(
                 if pi.hdc != 0u64 && state.console_attached {
                     let aid = console_active_screen_id(state)
                     if state.console_screens.get_view(aid) is .Some(s) {
-                        if s.has_graphics && pi.rc_paint.right > pi.rc_paint.left && pi.rc_paint.bottom > pi.rc_paint.top {
-                            let upd = [
-                                sat_add_i32(s.win_l, pi.rc_paint.left),
-                                sat_add_i32(s.win_t, pi.rc_paint.top),
-                                sat_add_i32(s.win_l, pi.rc_paint.right - 1i32),
-                                sat_add_i32(s.win_t, pi.rc_paint.bottom - 1i32),
-                            ]
-                            let _ = paint_graphics_rect(state, hwnd, aid, upd, pi.hdc)
+                        if s.has_graphics {
+                            if pi.rc_paint.right > pi.rc_paint.left && pi.rc_paint.bottom > pi.rc_paint.top {
+                                let upd = [
+                                    sat_add_i32(s.win_l, pi.rc_paint.left),
+                                    sat_add_i32(s.win_t, pi.rc_paint.top),
+                                    sat_add_i32(s.win_l, pi.rc_paint.right - 1i32),
+                                    sat_add_i32(s.win_t, pi.rc_paint.bottom - 1i32),
+                                ]
+                                let _ = paint_graphics_rect(state, hwnd, aid, upd, pi.hdc)
+                            }
+                        } else {
+                            paint_text_console(state, aid, pi.hdc, true)
                         }
                     }
                 }
@@ -1114,6 +1274,8 @@ pub fn console_wndproc(
                 if state.console_screens.get_view(aid) is .Some(s) {
                     if s.has_graphics {
                         let _ = paint_graphics_rect(state, hwnd, aid, [s.win_l, s.win_t, s.win_r, s.win_b], wparam)
+                    } else {
+                        paint_text_console(state, aid, wparam, false)
                     }
                 }
             }

@@ -535,6 +535,24 @@ pub fn nt_create_timer(
         .Some(a) => handle_flags_from_obj_attrs(a.attributes)
         .None => 0u32
     }
+    let sync_name: Option<str> = match read_opt_nt_sync_name(oa) {
+        .Err(st) => return st
+        .Ok(.None) => .None
+        .Ok(.Some((nm, icase, open_if))) => {
+            if !guest_write_u64(handle_out_va, 0u64) { return STATUS_ACCESS_VIOLATION }
+            let (lst, lh) = nt_lookup_or_open_named_sync(
+                mut state, nm, .Timer, (flags & win32_rt_base.HANDLE_FLAG_INHERIT) != 0u32, icase, open_if, 0u32,
+            )
+            if lst != 0i32 {
+                if lst == STATUS_OBJECT_NAME_EXISTS && !guest_write_u64(handle_out_va, lh) {
+                    let _ = (try state.handles.close(lh)).is_ok()
+                    return STATUS_ACCESS_VIOLATION
+                }
+                return lst
+            }
+            .Some(move nm)
+        }
+    }
     let timer = TimerObject {
         manual_reset
         armed: false
@@ -551,6 +569,7 @@ pub fn nt_create_timer(
         let _ = (try state.handles.close(handle)).is_ok()
         return STATUS_ACCESS_VIOLATION
     }
+    if sync_name is .Some(nm) { nt_register_named_sync(mut state, nm, .Timer, handle) }
     STATUS_SUCCESS
 }
 
@@ -563,7 +582,7 @@ pub fn nt_set_timer(
     due_time_va: u64,
     apc_routine: u64,
     _apc_context: u64,
-    _resume_timer: u8,
+    resume_timer: u8,
     period_ms: i32,
     prev_state_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
@@ -571,7 +590,7 @@ pub fn nt_set_timer(
         return STATUS_ACCESS_VIOLATION
     }
     if period_ms < 0 {
-        return STATUS_INVALID_PARAMETER
+        return STATUS_INVALID_PARAMETER_6
     }
     if apc_routine != 0 {
         return STATUS_NOT_IMPLEMENTED
@@ -614,7 +633,72 @@ pub fn nt_set_timer(
         return result_code
     }
     guest_write_opt_u8(prev_state_va, prev_sig)
-    STATUS_SUCCESS
+    if resume_timer != 0u8 { 0x4000_0025i32 } else { STATUS_SUCCESS }
+}
+
+/// Query basic state for a Mutant (`kind=1`), Semaphore (`kind=2`), or Timer (`kind=3`).
+/// Returns `(status, r0, r1)` where `status` is `0` (ok), `STATUS_INVALID_HANDLE`,
+/// or `STATUS_OBJECT_TYPE_MISMATCH`.
+@overflow(wrap)
+pub fn nt_query_sync_basic_state(
+    mut state: NtdllState,
+    handle: u64,
+    kind: u32,
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let st: i32 = STATUS_INVALID_HANDLE
+    let r0: u64 = 0u64
+    let r1: u64 = 0u64
+    let _ = state.handles.get_mut(handle) { mut obj =>
+        match obj {
+            .Mutant(m) if kind == 1u32 => {
+                let owner = (try m.owner_tid()).ok() ?? 0u64
+                let abandoned = (try m.is_abandoned()).ok() ?? false
+                let rec = (try m.recursion_count()).ok() ?? 0u32
+                let raw_tid = port_guest_mem.thr_self_id()
+                // `win32-rt-base/sync.blood` uses `std.u64.MAX` as the abandoned-mutex sentinel.
+                let cur_tid = if raw_tid == 0u64 || raw_tid == std.u64.MAX { 1u64 } else { raw_tid }
+                let owned = !abandoned && owner == cur_tid
+                let cur_cnt: i32 = if owner == 0u64 || abandoned { 1i32 } else { 1i32 - rec.cast_signed() }
+                let flags: u64 = (if owned { 1u64 } else { 0u64 }) | (if abandoned { 0x100u64 } else { 0u64 })
+                r0 = cur_cnt.cast_unsigned().to_u64()
+                r1 = flags
+                st = STATUS_SUCCESS
+            }
+            .Semaphore(s) if kind == 2u32 => {
+                let cnt = (try s.count()).ok() ?? 0u32
+                let mx = (try s.max_count()).ok() ?? 0u32
+                r0 = cnt.to_u64()
+                r1 = mx.to_u64()
+                st = STATUS_SUCCESS
+            }
+            .Timer(t) if kind == 3u32 => {
+                let now = port_guest_mem.cntvct_ordered()
+                let freq = port_guest_mem.cntfrq()
+                let tm = t
+                let sig = refresh_timer(mut tm, now)
+                let rem: u64 = if tm.armed && freq != 0u64 {
+                    let diff = tm.deadline_ticks.cast_signed() - now.cast_signed()
+                    if diff > 0i64 {
+                        let du = diff.cast_unsigned()
+                        std.u64.saturating_add(
+                            std.u64.saturating_mul(du / freq, 10_000_000u64),
+                            (std.u64.saturating_mul(du % freq, 10_000_000u64)) / freq,
+                        )
+                    } else {
+                        0u64
+                    }
+                } else {
+                    0u64
+                }
+                obj = .Timer(tm)
+                r0 = rem
+                r1 = if sig { 1u64 } else { 0u64 }
+                st = STATUS_SUCCESS
+            }
+            _ => { st = STATUS_OBJECT_TYPE_MISMATCH }
+        }
+    }
+    (st, r0, r1)
 }
 
 /// `NtCancelTimer(TimerHandle, CurrentState)`.

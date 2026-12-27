@@ -2437,6 +2437,7 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
     let new_traps: Vec<(u64, TrapInfo)> = []
     let new_pdata: Vec<(u64, u64, Vec<pe_image.RuntimeFunction>)> = []
     let new_vm_imgs: Vec<PendingVmImage> = []
+    let new_dataptr_vas: Vec<u64> = []
     let new_snap_mods: Vec<(u64, u32, str, str)> = []
     let next_thunks = prev_thunks
     let next_mods = prev_mods
@@ -2513,6 +2514,11 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                         sections: move secs
                     })
                     new_snap_mods.push((lm.base, lm.size_of_image, lm.name.clone(), lm.full_path.clone()))
+                    if lm.is_builtin && wave_ascii_lower_str(lm.name) == "w32skrnl.dll" {
+                        if mapper.registry.lookup_direct("w32skrnl.dll", .Name("WIN32SYSDLL")) is .Some(.DataPtr(dva)) && dva != 0u64 {
+                            new_dataptr_vas.push(dva)
+                        }
+                    }
                 }
                 vi += 1u64
             }
@@ -2578,6 +2584,12 @@ priv fn sync_mapper_artifacts(h: RunnerHandle) needs { port_guest_mem.GuestMemSy
                     for sec in img.sections {
                         let _ = nt.vm.register_image_section(sec.0, sec.1, sec.2)
                     }
+                }
+                let dhp = nt.vm.host_page_size()
+                let eff_dhp = if dhp == 0u64 { 4096u64 } else { dhp }
+                for dva in new_dataptr_vas.view_of() {
+                    let pg = dva & (std.u64.MAX ^ (eff_dhp - 1u64))
+                    let _ = nt.vm.register_private_rw(pg, eff_dhp, eff_dhp)
                 }
                 slot = .Some(move nt)
                 true
@@ -3952,7 +3964,7 @@ priv fn try_dispatch_child_proc_wshard(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> Option<DispatchAction> needs { port_guest_mem.GuestMemSys } {
+) -> Option<DispatchAction> needs { RunnerHostServices } {
     if sid != WSHARD_KERNEL || !is_k32_child_tag(rcx) {
         return .None
     }
@@ -5584,6 +5596,19 @@ priv layer RunnerGuestCallbackRunner(
         if fn_va == 0u64 {
             return 0u64
         }
+        if arg0 == 0u64 && (arg2 & win32_kernel32.TP_HANDLE_TAG_MASK) == win32_kernel32.TP_HANDLE_TAG {
+            let (pool, finalizer) = com_shared_lookup(W25_SHK_TP_WORK_ENV, arg2) ?? (0u64, 0u64)
+            let flags = (com_shared_lookup(W25_SHK_TP_WORK_FLAGS, arg2) ?? (0u64, 0u64)).0
+            let inst = w25_k32e_internal(0u64, pool, 2u64, arg2, flags & 1u64) ?? 0u64
+            let rv = invoke_guest_callback(h, fn_va, inst, arg1, arg2, 0u64).ok() ?? 0u64
+            if finalizer != 0u64 && !is_process_exiting(h) {
+                let _ = invoke_guest_callback(h, finalizer, inst, arg1, 0u64, 0u64)
+            }
+            if inst != 0u64 {
+                let _ = w25_k32e_internal(1u64, inst, 0u64, 0u64, 0u64)
+            }
+            return rv
+        }
         invoke_guest_callback(h, fn_va, arg0, arg1, arg2, 0u64).ok() ?? 0u64
     }
 }
@@ -5598,12 +5623,12 @@ priv fn fire_dll_notifications(
     dll_base: u64,
     size_of_image: u32,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
-    let subs: Vec<(u64, u64)> = with_nt_slot(h) { mut slot =>
+    let subs: Vec<(u64, u64, u64)> = with_nt_slot(h) { mut slot =>
         if slot is .Some(nt) {
             let snap = nt.dll_notifications.snapshot()
-            let out: Vec<(u64, u64)> = Vec.with_capacity(snap.len())
+            let out: Vec<(u64, u64, u64)> = Vec.with_capacity(snap.len())
             for e in snap {
-                out.push((e.callback, e.context))
+                out.push((e.cookie, e.callback, e.context))
             }
             return out
         }
@@ -5655,9 +5680,32 @@ priv fn fire_dll_notifications(
         port_guest_mem.GuestMemSys.write_from(buf_va + off_base_buf, base_utf16.view_of(), base_max)
     }
 
+    let act_cookie: u64 = 0u64
+    let did_act = false
+    if reason == win32_ntdll.LDR_DLL_NOTIFICATION_REASON_LOADED && dll_base != 0u64 {
+        if acquire_burst_page(h) is .Some(bp) {
+            port_guest_mem.GuestMemSys.wr_u64(bp.0, 0u64)
+            if (w25_ntdll_c_internal(14u64, dll_base, bp.0, 0u64, 0u64, 0u64) ?? 0u64) != 0u64 {
+                act_cookie = port_guest_mem.GuestMemSys.rd_u64(bp.0)
+                did_act = true
+            }
+            release_burst_page(h, bp)
+        }
+    }
+    defer {
+        if did_act {
+            let _ = w25_ntdll_c_internal(15u64, act_cookie, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
+
     for sub in subs {
-        if sub.0 != 0u64 {
-            let _ = invoke_guest_callback(h, sub.0, reason.to_u64(), buf_va, sub.1, 0u64).is_ok()
+        if sub.1 != 0u64 {
+            let live = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { nt.dll_notifications.contains_cookie(sub.0) } else { false }
+            }
+            if live {
+                let _ = invoke_guest_callback(h, sub.1, reason.to_u64(), buf_va, sub.2, 0u64).is_ok()
+            }
         }
     }
 }
@@ -6029,18 +6077,27 @@ priv layer RunnerLoaderHooks(
             .BuiltinFirst { target, .. } => target.clone()
             _ => eff_norm.clone()
         }
-        let existing: Option<(u64, bool)> = with_mapper(h) { mut slot =>
+        let existing: Option<(u64, bool, bool, u32, str, str)> = with_mapper(h) { mut slot =>
             let .Some(m) = std.mem.take(mut slot) else { return .None }
             let idx_opt: Option<u64> = match m.find_module_index(lookup_name) {
                 .Some(i) => .Some(i)
                 .None => m.find_module_index(base_name)
             }
-            let out: Option<(u64, bool)> = if idx_opt is .Some(idx) {
+            let out: Option<(u64, bool, bool, u32, str, str)> = if idx_opt is .Some(idx) {
                 if prefer_df_disk && m.state.modules[idx].is_builtin {
                     .None
                 } else {
+                    let was_unloaded = !m.state.modules[idx].pinned
+                        && m.state.modules[idx].ref_count == 0u32
                     bump_module_ref_count(mut m.state.modules[idx])
-                    .Some((m.state.modules[idx].base, m.state.modules[idx].is_builtin))
+                    .Some((
+                        m.state.modules[idx].base,
+                        m.state.modules[idx].is_builtin,
+                        was_unloaded,
+                        m.state.modules[idx].size_of_image,
+                        m.state.modules[idx].full_path.clone(),
+                        m.state.modules[idx].name.clone(),
+                    ))
                 }
             } else {
                 .None
@@ -6048,11 +6105,29 @@ priv layer RunnerLoaderHooks(
             slot = .Some(move m)
             out
         }
-        if existing is .Some((b, is_bi)) {
+        if existing is .Some((b, is_bi, was_unloaded, sz_img, full_p, mod_n)) {
             if !is_bi {
                 if explicit_host is .Some(hp) {
                     with_meta(h) { mut m => m.loaded_dll_host_paths.insert(b, hp.clone()) }
                 }
+            }
+            if was_unloaded {
+                let is_df = (flags & (
+                    LOAD_LIBRARY_AS_DATAFILE
+                        | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+                        | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+                )) != 0u32
+                if !is_df {
+                    w25_run_manifest_probe(h, b, full_p)
+                }
+                fire_dll_notifications(
+                    h,
+                    win32_ntdll.LDR_DLL_NOTIFICATION_REASON_LOADED,
+                    full_p,
+                    mod_n,
+                    b,
+                    sz_img,
+                )
             }
             return b
         }
@@ -6247,6 +6322,14 @@ priv layer RunnerLoaderHooks(
                 }
             }
         }
+        let is_df_fresh = (flags & (
+            LOAD_LIBRARY_AS_DATAFILE
+                | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+                | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+        )) != 0u32
+        if !is_df_fresh {
+            w25_run_manifest_probe(h, info.0, info.2)
+        }
         fire_dll_notifications(
             h,
             win32_ntdll.LDR_DLL_NOTIFICATION_REASON_LOADED,
@@ -6260,9 +6343,9 @@ priv layer RunnerLoaderHooks(
 
     fn unload_dll(module_handle: u64) fails { win32_ntdll.LoaderError } {
         if w25_unmap_pe_datafile(module_handle) { return }
-        let info_opt: Option<(u64, u32, str, str, bool, u64)> = with_mapper(h) { mut slot =>
+        let info_opt: Option<(u64, u32, str, str, bool, u64, bool)> = with_mapper(h) { mut slot =>
             let .Some(m) = std.mem.take(mut slot) else { return .None }
-            let out: Option<(u64, u32, str, str, bool, u64)> = .None
+            let out: Option<(u64, u32, str, str, bool, u64, bool)> = .None
             for i in 0u64..m.state.modules.len() {
                 if m.state.modules[i].base == module_handle {
                     let base_va = m.state.modules[i].base
@@ -6281,15 +6364,17 @@ priv layer RunnerLoaderHooks(
                         0u64
                     }
                     let should_detach = false
+                    let did_unload = false
                     if !is_fixed {
                         if cur_rc > 1u32 {
                             m.state.modules[i].ref_count = cur_rc - 1u32
                         } else if cur_rc == 1u32 {
                             m.state.modules[i].ref_count = 0u32
                             should_detach = !is_bi
+                            did_unload = true
                         }
                     }
-                    out = .Some((base_va, sz_img, full_p, mod_n, should_detach, entry))
+                    out = .Some((base_va, sz_img, full_p, mod_n, should_detach, entry, did_unload))
                     break
                 }
             }
@@ -6314,6 +6399,10 @@ priv layer RunnerLoaderHooks(
             }
             invalidate_aot_range(h, info.0, info.1.to_u64(), true)
             push_code_invalidation_range(h, info.0, info.1.to_u64())
+        }
+        if info.6 {
+            w25_run_manifest_release(h, info.0)
+            w25_record_unload_event(h, info.0, info.1, info.2)
             fire_dll_notifications(
                 h,
                 win32_ntdll.LDR_DLL_NOTIFICATION_REASON_UNLOADED,
@@ -6902,8 +6991,24 @@ priv fn dispatch_ntdll_call(
     } else {
         args
     }
+    let nt_is_priv_heap = args.rcx != 0u64 && args.rcx != nt.process_heap_handle()
+    let nt_tag_old_sz: u64 = if nt_is_priv_heap && id == win32_ntdll.EXP_RTL_REALLOCATE_HEAP {
+        let s = win32_ntdll.rtl_size_heap(nt, args.rcx, 0u32, args.r8)
+        if s == win32_ntdll.RTL_SIZE_HEAP_FAILED { 0u64 } else { s }
+    } else { 0u64 }
     let outcome = win32_ntdll.dispatch_ntdll_by_id(mut nt, id, eff_args)
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    if nt_is_priv_heap {
+        if id == win32_ntdll.EXP_RTL_ALLOCATE_HEAP && outcome is .Return64(p) && p != 0u64 {
+            w25_notify_tagged_heap(h, 0u64, args.rcx, p, args.r8, args.u32(1u64).to_u64(), 0u64, 0u64)
+        } else if id == win32_ntdll.EXP_RTL_REALLOCATE_HEAP && outcome is .Return64(np) && np != 0u64 {
+            w25_notify_tagged_heap(h, 1u64, args.rcx, args.r8, np, nt_tag_old_sz, args.r9, args.u32(1u64).to_u64())
+        } else if id == win32_ntdll.EXP_RTL_FREE_HEAP && outcome is .Return(ok) && ok != 0u32 {
+            w25_notify_tagged_heap(h, 2u64, args.rcx, args.r8, 0u64, 0u64, 0u64, 0u64)
+        } else if id == win32_ntdll.EXP_RTL_DESTROY_HEAP && outcome is .Return64(0u64) {
+            w25_notify_tagged_heap(h, 3u64, args.rcx, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
     if id == win32_ntdll.EXP_NT_QUERY_INFORMATION_FILE {
         let qcls = args.u32(4u64)
         let qok = match outcome {
@@ -7285,6 +7390,60 @@ priv fn dispatch_k32_tp_and_fiber(
     RunnerBaseLayers,
     win32_kernel32.GuestCallbackRunner,
 } {
+    if id == win32_kernel32.EXP_CREATE_THREADPOOL_TIMER || id == win32_kernel32.EXP_CREATE_THREADPOOL_WAIT {
+        let cb = args.arg(0u64)
+        let ctx = args.arg(1u64)
+        let env_va = args.arg(2u64)
+        let is_timer = id == win32_kernel32.EXP_CREATE_THREADPOOL_TIMER
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return reentrant_busy_action(h, "kernel32 CreateThreadpool")
+        }
+        let th = if is_timer {
+            win32_kernel32.create_threadpool_timer(mut k32, cb, ctx, env_va)
+        } else {
+            win32_kernel32.create_threadpool_wait(mut k32, cb, ctx, env_va)
+        }
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let env_opt: Option<win32_kernel32.TpCallbackEnviron> = if th != 0u64 && env_va != 0u64 { win32_kernel32.parse_tp_callback_environ(k32, env_va) } else { .None }
+        win32_rt_base.tls_set_last_error(saved_le)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        if th != 0u64 && env_opt is .Some(env) {
+            if env.pool != 0u64 || env.finalization_callback != 0u64 {
+                let _ = com_shared_set(W25_SHK_TP_WORK_ENV, th, env.pool, env.finalization_callback)
+            }
+            if env.flags != 0u32 {
+                let _ = com_shared_set(W25_SHK_TP_WORK_FLAGS, th, env.flags.to_u64(), 0u64)
+            }
+        }
+        return .Continue { rax: th }
+    }
+    if id == win32_kernel32.EXP_CLOSE_THREADPOOL_TIMER {
+        let pti = args.arg(0u64)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return reentrant_busy_action(h, "kernel32 CloseThreadpoolTimer")
+        }
+        win32_kernel32.close_threadpool_timer(mut k32, pti)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        com_shared_remove(W25_SHK_TP_WORK_ENV, pti)
+        com_shared_remove(W25_SHK_TP_WORK_FLAGS, pti)
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_CLOSE_THREADPOOL_WAIT {
+        let pwa = args.arg(0u64)
+        let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+            return reentrant_busy_action(h, "kernel32 CloseThreadpoolWait")
+        }
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            return reentrant_busy_action(h, "kernel32 CloseThreadpoolWait nt")
+        }
+        win32_kernel32.close_threadpool_wait(mut k32, mut nt, pwa)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        com_shared_remove(W25_SHK_TP_WORK_ENV, pwa)
+        com_shared_remove(W25_SHK_TP_WORK_FLAGS, pwa)
+        return .Continue { rax: 0u64 }
+    }
     if id == win32_kernel32.EXP_SUBMIT_THREADPOOL_WORK {
         let pwk = args.arg(0u64)
         let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
@@ -7859,6 +8018,26 @@ priv fn dispatch_kernel32_call_body(
             return .Continue { rax: ok.to_u64() }
         }
     }
+    if id == win32_kernel32.EXP_GET_EXIT_CODE_PROCESS && (args.arg(0u64) & W25_PFX_MASK) == W25_PFX_PASSIVE_PROC {
+        let out_va = args.arg(1u64)
+        let .Some(bp) = acquire_burst_page(h) else {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+            return .Continue { rax: 0u64 }
+        }
+        defer release_burst_page(h, bp)
+        port_guest_mem.GuestMemSys.zero(bp.0, 64u64)
+        let st = w25_passive_query_proc(h, args.arg(0u64), 0u32, bp.0, 48u64, bp.0 + 48u64) ?? 0xC000_0008u32
+        if st == 0u32 {
+            let code = port_guest_mem.GuestMemSys.rd_u32(bp.0)
+            if out_va != 0u64 && (try port_guest_mem.wr_u32(out_va, code)).is_err() {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOACCESS)
+                return .Continue { rax: 0u64 }
+            }
+            return .Continue { rax: 1u64 }
+        }
+        win32_rt_base.tls_set_last_error(w25_nt_to_win32_err(st))
+        return .Continue { rax: 0u64 }
+    }
     if id == win32_kernel32.EXP_GET_EXIT_CODE_PROCESS && is_k32_child_tag(args.arg(0u64)) {
         if get_child_exit_code_runner(h, args.arg(0u64), args.arg(1u64), true) is .Some(ok) {
             return .Continue { rax: ok.to_u64() }
@@ -8148,6 +8327,13 @@ priv fn dispatch_kernel32_call_body(
                         return .Continue { rax: 1u64 }
                     }
                 }
+                if src_is_cur && dst_is_cur && is_token_handle(source_handle) {
+                    if w25_dup_token_handle(h, source_handle, args.u32(4u64), args.u32(6u64), target_handle_va, close_source) is .Some(err) {
+                        if err == 0u32 { return .Continue { rax: 1u64 } }
+                        win32_rt_base.tls_set_last_error(err)
+                        return .Continue { rax: 0u64 }
+                    }
+                }
                 win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
                 return .Continue { rax: 0u64 }
             }
@@ -8273,7 +8459,11 @@ priv fn dispatch_kernel32_call_body(
         || id == win32_kernel32.EXP_CLOSE_THREADPOOL_WORK
         || id == win32_kernel32.EXP_SUBMIT_THREADPOOL_WORK
         || id == win32_kernel32.EXP_TRY_SUBMIT_THREADPOOL_CALLBACK
+        || id == win32_kernel32.EXP_CREATE_THREADPOOL_TIMER
         || id == win32_kernel32.EXP_WAIT_FOR_THREADPOOL_TIMER_CALLBACKS
+        || id == win32_kernel32.EXP_CLOSE_THREADPOOL_TIMER
+        || id == win32_kernel32.EXP_CREATE_THREADPOOL_WAIT
+        || id == win32_kernel32.EXP_CLOSE_THREADPOOL_WAIT
         || id == win32_kernel32.EXP_UNHANDLED_EXCEPTION_FILTER
         || id == win32_kernel32.EXP_DELETE_FIBER
         || id == win32_kernel32.EXP_FLS_FREE
@@ -8325,6 +8515,32 @@ priv fn dispatch_kernel32_call_body(
             return .Continue { rax: 0u64 }
         }
     }
+    if id == win32_kernel32.EXP_GLOBAL_FREE && args.arg(0u64) != 0u64 {
+        if com_shared_lookup(W25_SHK_WOW_FREE_RT, 0u64) is .Some((cb, _)) && cb != 0u64 {
+            if !wave_is_exec_va(h, cb) {
+                com_shared_remove(W25_SHK_WOW_FREE_RT, 0u64)
+            } else if invoke_guest_callback(h, cb, args.arg(0u64), 0u64, 0u64, 0u64) is .Ok(rv) && (rv & 0xFFFF_FFFFu64) == 0u64 {
+                return .Continue { rax: 0u64 }
+            }
+        }
+    }
+    if (id == win32_kernel32.EXP_DELETE_FILE_A || id == win32_kernel32.EXP_DELETE_FILE_W)
+        && w25_delete_file_blocked(h, args.arg(0u64), id == win32_kernel32.EXP_DELETE_FILE_W)
+    {
+        win32_rt_base.tls_set_last_error(32u32)
+        return .Continue { rax: 0u64 }
+    }
+    if id == win32_kernel32.EXP_READ_FILE && w25_is_vcon_handle(args.arg(0u64), true) {
+        return .Continue { rax: w25_vcon_file_io(h, args.arg(0u64), args.arg(1u64), args.u32(2u64).to_u64(), args.arg(3u64), args.arg(4u64), false) }
+    }
+    if id == win32_kernel32.EXP_WRITE_FILE && w25_is_vcon_handle(args.arg(0u64), false) {
+        return .Continue { rax: w25_vcon_file_io(h, args.arg(0u64), args.arg(1u64), args.u32(2u64).to_u64(), args.arg(3u64), args.arg(4u64), true) }
+    }
+    if id == win32_kernel32.EXP_SET_FILE_INFORMATION_BY_HANDLE || id == win32_kernel32.EXP_GET_FILE_INFORMATION_BY_HANDLE_EX {
+        if w25_vcon_file_info(h, args.arg(0u64), args.u32(1u64), args.arg(2u64), args.u32(3u64), id == win32_kernel32.EXP_SET_FILE_INFORMATION_BY_HANDLE) is .Some(rv) {
+            return .Continue { rax: rv }
+        }
+    }
     let saved_local_free_le: u32 = if id == win32_kernel32.EXP_LOCAL_FREE {
         win32_rt_base.tls_get_last_error()
     } else {
@@ -8340,6 +8556,10 @@ priv fn dispatch_kernel32_call_body(
         return reentrant_busy_action(h, "kernel32!$name")
     }
     let is_proc_heap = args.rcx != 0u64 && args.rcx == nt.process_heap_handle()
+    let k32_tag_old_sz: u64 = if !is_proc_heap && args.rcx != 0u64 && id == win32_kernel32.EXP_HEAP_RE_ALLOC {
+        let s = win32_ntdll.rtl_size_heap(nt, args.rcx, 0u32, args.r8)
+        if s == win32_ntdll.RTL_SIZE_HEAP_FAILED { 0u64 } else { s }
+    } else { 0u64 }
     let outcome = provide {
         win32_kernel32.IocpExternalHandleHook.None,
         RunnerProcessSpawner.Unavailable,
@@ -8378,6 +8598,14 @@ priv fn dispatch_kernel32_call_body(
             }
         }
     }
+    let sync_env_opt: Option<(u64, u64)> = if (id == win32_kernel32.EXP_SET_ENVIRONMENT_VARIABLE_A
+        || id == win32_kernel32.EXP_SET_ENVIRONMENT_VARIABLE_W)
+        && outcome is .Return64(ok) && ok != 0u64
+    {
+        .Some(w25_write_env_block_to_peb(mut nt, k32.env.view_of(), win32_rt_base.tls_get_teb(), true))
+    } else {
+        .None
+    }
     let sync_job_opt: Option<bool> = if (id == win32_kernel32.EXP_ASSIGN_PROCESS_TO_JOB_OBJECT
         || (id == win32_kernel32.EXP_SET_INFORMATION_JOB_OBJECT && args.u32(1u64) == 4u32))
         && outcome is .Return64(ok) && ok != 0u64
@@ -8389,6 +8617,20 @@ priv fn dispatch_kernel32_call_body(
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     if sync_job_opt is .Some(restricted) { w25_sync_desktop_job_restriction(restricted) }
+    if sync_env_opt is .Some((eva, esz)) && eva != 0u64 {
+        let _ = w25_ntdll_c_internal(18u64, eva, esz, 0u64, 0u64, 0u64)
+    }
+    if !is_proc_heap && args.rcx != 0u64 {
+        if id == win32_kernel32.EXP_HEAP_ALLOC && outcome is .Return64(p) && p != 0u64 {
+            w25_notify_tagged_heap(h, 0u64, args.rcx, p, args.r8, args.u32(1u64).to_u64(), 0u64, 0u64)
+        } else if id == win32_kernel32.EXP_HEAP_RE_ALLOC && outcome is .Return64(np) && np != 0u64 {
+            w25_notify_tagged_heap(h, 1u64, args.rcx, args.r8, np, k32_tag_old_sz, args.r9, args.u32(1u64).to_u64())
+        } else if id == win32_kernel32.EXP_HEAP_FREE && outcome is .Return64(ok) && ok != 0u64 {
+            w25_notify_tagged_heap(h, 2u64, args.rcx, args.r8, 0u64, 0u64, 0u64, 0u64)
+        } else if id == win32_kernel32.EXP_HEAP_DESTROY && outcome is .Return64(ok) && ok != 0u64 {
+            w25_notify_tagged_heap(h, 3u64, args.rcx, 0u64, 0u64, 0u64, 0u64, 0u64)
+        }
+    }
     if (id == win32_kernel32.EXP_READ_FILE || id == win32_kernel32.EXP_WRITE_FILE)
         && outcome is .Return64(ok) && ok != 0u64 && args.arg(4u64) != 0u64
         && com_shared_lookup(W25_SHK_SG_ACTIVE, w25_cur_tid()).is_none()
@@ -10321,22 +10563,30 @@ priv fn dispatch_host_call(
             }
         }
         .Ntdll(id) => {
-            let nt_args = win32_ntdll.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-            provide {
-                RunnerGuestDispatch(h),
-                RunnerLoaderHooks(h),
-            } {
-                dispatch_ntdll_call(h, id, nt_args, mut cpu)
+            if id == win32_ntdll.EXP_NT_CLOSE && w25_try_close_d3d11_nt_handle(ext_v, rcx).is_some() {
+                .Continue { rax: 0u64 }
+            } else {
+                let nt_args = win32_ntdll.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+                provide {
+                    RunnerGuestDispatch(h),
+                    RunnerLoaderHooks(h),
+                } {
+                    dispatch_ntdll_call(h, id, nt_args, mut cpu)
+                }
             }
         }
         .Kernel32(id) => {
-            let k_args = win32_ntdll.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
-            provide {
-                RunnerGuestDispatch(h),
-                RunnerLoaderHooks(h),
-                RunnerGuestCallbackRunner(h),
-            } {
-                dispatch_kernel32_call(h, id, k_args, return_rip, mut cpu)
+            if id == win32_kernel32.EXP_CLOSE_HANDLE && w25_try_close_d3d11_nt_handle(ext_v, rcx).is_some() {
+                .Continue { rax: 1u64 }
+            } else {
+                let k_args = win32_ntdll.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+                provide {
+                    RunnerGuestDispatch(h),
+                    RunnerLoaderHooks(h),
+                    RunnerGuestCallbackRunner(h),
+                } {
+                    dispatch_kernel32_call(h, id, k_args, return_rip, mut cpu)
+                }
             }
         }
         .Crt(id) => {
@@ -10376,8 +10626,49 @@ priv fn dispatch_host_call(
             let .Some(rs) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_REG, ri_h.reg_state) } else {
                 return reentrant_busy_action(h, "registry")
             }
+            let rw_mask: u32 = match exp {
+                .RegCreateKeyExA | .RegCreateKeyExW | .RegDeleteKeyA | .RegDeleteKeyW | .RegDeleteKeyExW => 1u32
+                .RegDeleteTreeW => 5u32
+                .RegSetValueExA | .RegSetValueExW | .RegDeleteValueA | .RegDeleteValueW => 4u32
+                _ => 0u32
+            }
+            let rw_path: str = if rw_mask != 0u32 {
+                match rs.key_full_path(rcx) { .Ok((p, _)) => move p, .Err(_) => "" }
+            } else { "" }
             let rax = win32_registry.dispatch_registry_export(mut rs, exp, r_args)
             put_slot_with(h, SLOT_REG, move rs) { ri_h, sg_h => put_slot_staged(ri_h.reg_state, sg_h) }
+            if rax == 0u64 {
+                if exp == .RegCloseKey {
+                    wave_signal_reg_watch_close(h, rcx)
+                } else if rw_mask != 0u32 && !rw_path.is_empty() {
+                    let fire = true
+                    if exp == .RegCreateKeyExA || exp == .RegCreateKeyExW {
+                        let disp_va = r_args.arg(8u64)
+                        if disp_va != 0u64 {
+                            let dv = (try port_guest_mem.rd_u32(disp_va)).ok() ?? 1u32
+                            fire = dv == 1u32
+                        }
+                    }
+                    if fire {
+                        let eff_p = rw_path.clone()
+                        if rw_mask == 1u32 || rw_mask == 5u32 {
+                            let is_w = exp == .RegCreateKeyExW || exp == .RegDeleteKeyW || exp == .RegDeleteKeyExW || exp == .RegDeleteTreeW
+                            let sub = if rdx == 0u64 {
+                                ""
+                            } else if is_w {
+                                (try win32_rt_base.read_wstr_u16_lossy(rdx, 512u64)).ok() ?? ""
+                            } else {
+                                (try win32_rt_base.read_cstr_u8_lossy(rdx, 512u64)).ok() ?? ""
+                            }
+                            if !sub.is_empty() {
+                                let joined = "$rw_path\\$sub"
+                                eff_p = if rw_mask == 1u32 { w25_reg_parent_of(joined) } else { joined }
+                            }
+                        }
+                        w25_signal_reg_watch_path(h, eff_p, rw_mask)
+                    }
+                }
+            }
             .Continue { rax }
         }
         .ComShell(id) => dispatch_com_shell_entry(h, target, id, rcx, rdx, r8, r9, rsp, mut cpu)
@@ -10392,6 +10683,21 @@ priv fn dispatch_host_call(
         .WShard(sid, va) if sid == WSHARD_NTDLL && (va == W45_NT_RELEASE_KEYED_EVENT_VA || va == W45_NT_WAIT_FOR_KEYED_EVENT_VA) => {
             .Continue { rax: t4_ke_pair_direct(h, rcx, rdx, (r8 & 0xFFu64).to_u8(), r9, va == W45_NT_RELEASE_KEYED_EVENT_VA) }
         }
+        .WShard(sid, va) if sid == WSHARD_KERNEL && va == W45_GET_PROCESS_ID_VA && (rcx & W25_PFX_MASK) == W25_PFX_PASSIVE_PROC => {
+            let .Some(bp) = acquire_burst_page(h) else {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+                return .Continue { rax: 0u64 }
+            }
+            defer release_burst_page(h, bp)
+            port_guest_mem.GuestMemSys.zero(bp.0, 64u64)
+            let st = w25_passive_query_proc(h, rcx, 0u32, bp.0, 48u64, bp.0 + 48u64) ?? 0xC000_0008u32
+            if st == 0u32 {
+                let pid = port_guest_mem.GuestMemSys.rd_u64(bp.0 + 32u64) & 0xFFFF_FFFFu64
+                if pid != 0u64 { return .Continue { rax: pid } }
+            }
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+            .Continue { rax: 0u64 }
+        }
         .WShard(sid, va) => match try_dispatch_thread_ctx_wshard(h, sid, va, rcx, rdx) {
             .Some(act) => act
             .None => match try_dispatch_thread_io_pending_wshard(h, sid, va, rcx, rdx) {
@@ -10400,7 +10706,14 @@ priv fn dispatch_host_call(
                     .Some(act) => act
                     .None => match try_dispatch_child_proc_wshard(h, sid, va, rcx, rdx, r8, r9) {
                         .Some(act) => act
-                        .None => dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+                        .None => {
+                            let act = dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+                            if (va == W25_MSCOREE_GET_EXEC_HEAP_VA || va == W25_MSCORWKS_CLR_GET_EXEC_HEAP_VA) && act is .Continue { rax } {
+                                .Continue { rax: w25_get_or_create_code_heap_if_pheap(h, rax) }
+                            } else {
+                                act
+                            }
+                        }
                     }
                 }
             }
@@ -10409,7 +10722,11 @@ priv fn dispatch_host_call(
             if !ext_v.is_empty() {
                 ensure_dxgi_vendor_seeded(h, ext_v[0])
             }
-            dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+            if target is .Dxgi(dva) && dva == win32_dxgi.export_va(3u64) {
+                .Continue { rax: w25_dxgi_declare_removal_support(h) }
+            } else {
+                dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
+            }
         }
         .SystemMisc(_) => {
             if !ext_v.is_empty() {
@@ -15008,12 +15325,16 @@ priv fn run_config_inner(
     for mi in 0u64..init_mods.len() {
         let lm = init_mods[mi]
         register_loaded_module_in_vm(mut nt_state.vm, lm)
+        if lm.is_builtin {
+            w25_register_builtin_dataptr(mut nt_state.vm, mapper.registry, lm.name)
+        }
         win32_kernel32.register_snapshot_module(mut k32_state, lm.base, lm.size_of_image, lm.name.clone(), lm.full_path.clone())
         if std.mem.take(mut crt_opt) is .Some(cs) {
             win32_crt.crt_register_module_range(mut cs, lm.base, lm.size_of_image.to_u64())
             crt_opt = .Some(move cs)
         }
     }
+    let _ = w25_write_env_block_to_peb(mut nt_state, k32_state.env.view_of(), teb_va, false)
     let main_tid = ((try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD)).ok() ?? 1u64).to_u32()
     let main_pid = ((try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS)).ok() ?? 1u64).to_u32()
     win32_kernel32.register_snapshot_thread(mut k32_state, if main_tid == 0u32 { 1u32 } else { main_tid }, if main_pid == 0u32 { 1u32 } else { main_pid }, 8i32)

@@ -103,6 +103,7 @@ priv layer WaveKernel32EHost(
     }
 
     fn is_valid_heap(heap: u64) -> bool {
+        if heap == 0u64 { return false }
         let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_VALIDATE)
         req.subop = 0u64
         req.a0 = heap
@@ -336,8 +337,15 @@ priv layer WaveKernel32EHost(
     fn tp_is_valid_cleanup_group(group: u64) -> bool { wb_v3_tp_is_valid_cleanup_group(group) }
 
     fn tp_pool_may_run_long(pool: u64) -> i32 {
-        let a: [u64; 1] = [pool]
-        wb_dispatch_nt("ntdll.dll", "TpCallbackMayRunLong", a, WB_STATUS_NOT_SUPPORTED)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO)
+        req.subop = 20u64
+        req.a0 = pool
+        let rep = port_wave_abi.WaveHostRep.zero()
+        if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK {
+            wb_i32_lo(rep.r0)
+        } else {
+            WB_STATUS_NOT_SUPPORTED
+        }
     }
 
     fn tp_default_stack_sizes() -> Option<(u64, u64)> { wb_v2_tp_default_stack_sizes() }
@@ -388,7 +396,7 @@ priv layer WaveKernel32EHost(
     fn safe_write_subpage(addr: u64, data: [u8]) -> Option<bool> { wb_w3f_safe_write_subpage(addr, data) }
 
     fn decode_cp(cp: u32, bytes: [u8], strict: bool) -> Result<Vec<u16>, u32> {
-        provide { WaveKernel32CHost(sh.share()) } {
+        provide { WaveKernel32CHost(sh.share(), 0u8) } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
                     .Claimed { lease, value } => {
@@ -406,7 +414,7 @@ priv layer WaveKernel32EHost(
     }
 
     fn encode_cp(cp: u32, units: [u16]) -> Result<win32_kernel32_e.EncodedCp, u32> {
-        provide { WaveKernel32CHost(sh.share()) } {
+        provide { WaveKernel32CHost(sh.share(), 0u8) } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
                     .Claimed { lease, value } => {
@@ -427,7 +435,7 @@ priv layer WaveKernel32EHost(
     }
 
     fn is_dbcs_lead_byte(cp: u32, byte: u8) -> bool {
-        provide { WaveKernel32CHost(sh.share()) } {
+        provide { WaveKernel32CHost(sh.share(), 0u8) } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
                     .Claimed { lease, value } => {
@@ -583,23 +591,60 @@ priv layer WaveKernel32EHost(
     }
 
     fn user_begin_paint(hwnd: u64, ps_va: u64) -> Option<win32_kernel32_e.PaintBeginInfo> {
-        let a: [u64; 2] = [hwnd, ps_va]
+        let owned_sc: Option<(u64, u64)> = .None
+        let eff_ps = if ps_va == 0u64 {
+            let .Some(sc) = wb_alloc_scratch(72u64) else { return .None }
+            port_guest_mem.GuestMemSys.zero(sc.0, 72u64)
+            owned_sc = .Some(sc)
+            sc.0
+        } else {
+            ps_va
+        }
+        let a: [u64; 2] = [hwnd, eff_ps]
         let hdc = wb_call_fwd_u64(port_wave_abi.WAVE_OP_GDI32_DC_OP, 5u64, a) ?? 0u64
-        if hdc == 0u64 || ps_va == 0u64 || !wb_probe_subpage(ps_va + 12u64, 16u64, false) { return .None }
+        if hdc == 0u64 || eff_ps == 0u64 || !wb_probe_subpage(eff_ps + 12u64, 16u64, false) {
+            if owned_sc is .Some(sc) { wb_free_scratch(sc) }
+            return .None
+        }
+        if owned_sc is .Some(sc) {
+            if wb_sh_get(WB_W25_SHK_PAINT_SCRATCH, hwnd) is .Some((old_va, old_len)) && old_va != 0u64 {
+                wb_free_scratch((old_va, old_len))
+            }
+            let empty: [u8; 0] = []
+            let _ = wb_sh_set(WB_W25_SHK_PAINT_SCRATCH, hwnd, sc.0, sc.1, empty)
+        }
         .Some(win32_kernel32_e.PaintBeginInfo {
             hdc
             rc_paint: win32_kernel32_e.RectI32 {
-                left: port_guest_mem.GuestMemSys.rd_u32(ps_va + 12u64).cast_signed()
-                top: port_guest_mem.GuestMemSys.rd_u32(ps_va + 16u64).cast_signed()
-                right: port_guest_mem.GuestMemSys.rd_u32(ps_va + 20u64).cast_signed()
-                bottom: port_guest_mem.GuestMemSys.rd_u32(ps_va + 24u64).cast_signed()
+                left: port_guest_mem.GuestMemSys.rd_u32(eff_ps + 12u64).cast_signed()
+                top: port_guest_mem.GuestMemSys.rd_u32(eff_ps + 16u64).cast_signed()
+                right: port_guest_mem.GuestMemSys.rd_u32(eff_ps + 20u64).cast_signed()
+                bottom: port_guest_mem.GuestMemSys.rd_u32(eff_ps + 24u64).cast_signed()
             }
         })
     }
 
     fn user_end_paint(hwnd: u64, ps_va: u64) {
-        let a: [u64; 2] = [hwnd, ps_va]
-        let _ = wb_call_fwd_u64(port_wave_abi.WAVE_OP_GDI32_DC_OP, 6u64, a)
+        let owned_sc: Option<(u64, u64)> = if ps_va == 0u64 {
+            match wb_sh_get(WB_W25_SHK_PAINT_SCRATCH, hwnd) {
+                .Some((va, len)) if va != 0u64 => {
+                    let _ = wb_sh_remove(WB_W25_SHK_PAINT_SCRATCH, hwnd)
+                    .Some((va, len))
+                }
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let eff_ps = match owned_sc {
+            .Some((va, _)) => va
+            .None => ps_va
+        }
+        if eff_ps != 0u64 {
+            let a: [u64; 2] = [hwnd, eff_ps]
+            let _ = wb_call_fwd_u64(port_wave_abi.WAVE_OP_GDI32_DC_OP, 6u64, a)
+        }
+        if owned_sc is .Some(sc) { wb_free_scratch(sc) }
     }
 
     fn user_def_window_proc(hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
@@ -1249,7 +1294,7 @@ priv layer WaveKernel32FHost(
     fn loader_has_datafile_tag(base: u64) -> bool { wb_sh_get(WB_SHK_DATAFILE_TAG, base).is_some() }
 
     fn nls_resolve_lcid(lcid: u32) -> Option<win32_kernel32_f.ResolvedLocale> {
-        provide { WaveKernel32CHost(sh.share()) } {
+        provide { WaveKernel32CHost(sh.share(), 0u8) } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
                     .Claimed { lease, value } => {
@@ -1268,7 +1313,7 @@ priv layer WaveKernel32FHost(
     }
 
     fn nls_resolve_tag(tag: str) -> Option<win32_kernel32_f.ResolvedLocale> {
-        provide { WaveKernel32CHost(sh.share()) } {
+        provide { WaveKernel32CHost(sh.share(), 0u8) } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
                     .Claimed { lease, value } => {
@@ -1289,7 +1334,7 @@ priv layer WaveKernel32FHost(
     fn nls_resource_language_order() -> Vec<u16> { wb_v2_nls_lang_order() }
 
     fn nls_installed_ui_languages() -> Vec<str> {
-        provide { WaveKernel32CHost(sh.share()) } {
+        provide { WaveKernel32CHost(sh.share(), 0u8) } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
                     .Claimed { lease, value } => {

@@ -400,6 +400,85 @@ pub fn VmTable.unregister_mapped(mut t: VmTable, base: u64) -> Option<u64> {
     .Some(host_len)
 }
 
+/// Register an externally owned `MEM_PRIVATE` RW data page (e.g. a builtin DLL
+/// `.DataPtr` page) without unmapping it on `VmTable.destroy`.
+pub fn VmTable.register_private_rw(
+    mut t: VmTable,
+    base: u64,
+    size: u64,
+    host_len: u64,
+) -> bool {
+    if base == 0u64 || size == 0u64 || host_len == 0u64 { return false }
+    for i in 0u64..t.allocs.len() {
+        let a = t.allocs[i]
+        if ranges_overlap(base, host_len, a.base, a.host_len) {
+            return a.base == base && a.mem_type == MEM_PRIVATE
+        }
+    }
+    let alloc_gen = take_vm_alloc_gen(mut t)
+    t.allocs.push(VmAllocation {
+        base
+        size
+        host_len
+        alloc_protect: PAGE_READWRITE
+        mem_type: MEM_PRIVATE
+        owns_mapping: false
+        extents: [VmExtent { offset: 0u64, len: size, state: MEM_COMMIT, protect: PAGE_READWRITE }]
+        nt_path: ""
+        alloc_gen
+    })
+    true
+}
+
+/// Return `true` iff `[base, base + size)` lies entirely inside a single `MEM_PRIVATE`
+/// allocation whose covering extents are all `MEM_COMMIT` with `PAGE_READWRITE`.
+pub fn VmTable.is_committed_private_rw(t: VmTable, base: u64, size: u64) -> bool {
+    if base == 0u64 || size == 0u64 { return false }
+    let .Some(idx) = find_alloc_index_containing(t, base) else { return false }
+    let a = t.allocs[idx]
+    if a.mem_type != MEM_PRIVATE { return false }
+    let rel_start = base - a.base
+    let .Some(rel_end) = checked_add64(rel_start, size) else { return false }
+    if rel_end > a.size { return false }
+    let covered = rel_start
+    for e in a.extents {
+        let e_end = e.offset + e.len
+        if e_end <= rel_start { continue }
+        if e.offset >= rel_end { break }
+        if e.offset > covered || e.state != MEM_COMMIT || e.protect != PAGE_READWRITE {
+            return false
+        }
+        covered = e_end
+    }
+    covered >= rel_end
+}
+
+/// Update logical and host protection on a committed range inside a single allocation.
+pub fn VmTable.set_committed_range_protect(
+    mut t: VmTable,
+    base: u64,
+    size: u64,
+    new_protect: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = find_alloc_index_containing(t, base) else { return }
+    let alloc = try { t.allocs.replace(idx, empty_vm_alloc())? } catch { NotFound => return }
+    let rel_start = base - alloc.base
+    let .Some(rel_end) = checked_add64(rel_start, size) else {
+        let _ = try { t.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+        return
+    }
+    if rel_end <= alloc.size {
+        alloc.extents = set_extent_range(alloc.extents, rel_start, rel_end, MEM_COMMIT, new_protect)
+    }
+    let hp = if t.host_page_size == 0u64 { 4096u64 } else { t.host_page_size }
+    let hbase = align_down64(base, hp)
+    let hend = align_up64(base + size, hp) ?? (hbase + hp)
+    if hend > hbase {
+        let _ = (try port_guest_mem.vm_protect(hbase, hend - hbase, effective_host_prot(new_protect))).is_ok()
+    }
+    let _ = try { t.allocs.replace(idx, move alloc)? } catch { NotFound => empty_vm_alloc() }
+}
+
 /// Register an externally mapped guest or builtin PE image as `MEM_IMAGE` /
 /// `MEM_COMMIT` with `allocation_base = base` and `AllocationProtect = PAGE_EXECUTE_WRITECOPY`
 /// (initial extent protection `PAGE_READONLY`; call `register_image_section` to
@@ -1409,6 +1488,21 @@ pub fn nt_protect_virtual_memory(
         return STATUS_INVALID_PARAMETER
     }
     let .Some(idx) = find_alloc_index_containing(state.vm, start) else {
+        if state.heaps.live_page_region(start, GUEST_PAGE_SIZE) is .Some((_, _, old_p)) {
+            let pg = start
+            let end_p = start + span
+            while pg < end_p {
+                state.heaps.set_page_prot_override(pg, new_protect)
+                pg += GUEST_PAGE_SIZE
+            }
+            if is_exec_protect(new_protect) || is_exec_protect(old_p) {
+                state.vm.record_code_invalidation(start, span)
+            }
+            let _ = guest_write_u32(old_protect_va, old_p)
+            let _ = guest_write_u64(base_addr_va, start)
+            let _ = guest_write_u64(region_size_va, span)
+            return STATUS_SUCCESS
+        }
         return STATUS_CONFLICTING_ADDRESSES
     }
     let alloc = try {
@@ -1693,8 +1787,9 @@ pub fn nt_query_virtual_memory(
                 (a.base, a.alloc_protect, found_len, found_state, found_prot, a.mem_type)
             }
             .None => {
-                if state.heaps.live_page_region(page_base, GUEST_PAGE_SIZE) is .Some((hab, hsz)) {
-                    (hab, PAGE_READWRITE, hsz, MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE)
+                if state.heaps.live_page_region(page_base, GUEST_PAGE_SIZE) is .Some((hab, hsz, hprot)) {
+                    let aprot = if hprot == PAGE_EXECUTE_READWRITE { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE }
+                    (hab, aprot, hsz, MEM_COMMIT, hprot, MEM_PRIVATE)
                 } else {
                     let max_user: u64 = 0x0000_7FFF_FFFF_0000
                     let free_span = match find_next_alloc_above(state.vm, page_base) {

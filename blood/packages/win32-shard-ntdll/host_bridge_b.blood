@@ -347,16 +347,25 @@ priv layer WaveNtdllCHost(
         param: u64,
         stack_size: u64,
         suspended: bool,
-        _actctx: u64,
+        actctx: u64,
     ) -> win32_ntdll_c.HostThreadInfo fails { win32_ntdll_c.HostError } {
         let .Some(sc) = wh_scratch_alloc(8u64) else { fail .Win32(WH_ERR_NOT_ENOUGH_MEMORY) }
         defer wh_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
-        let fl: u64 = if suspended { 4u64 } else { 0u64 }
+        let hold_susp = suspended || actctx != 0u64
+        let fl: u64 = if hold_susp { 4u64 } else { 0u64 }
         let a: [u64; 6] = [0u64, stack_size, start, param, fl, sc.0]
         let .Some(h) = wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_SPAWN, 0u64, a) else { fail .Unavailable }
         if h == 0u64 { fail .Win32(wh_last_err_or(WH_ERR_NOT_ENOUGH_MEMORY)) }
-        win32_ntdll_c.HostThreadInfo { handle: h, tid: port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64() }
+        let tid = port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64()
+        if actctx != 0u64 {
+            wh_v2_sh_set_pair(WH_W25_SHK_THREAD_ACTCTX, tid, actctx, 0u64)
+            if !suspended {
+                let ra: [u64; 1] = [h]
+                let _ = wh_call_fwd(port_wave_abi.WAVE_OP_THREAD_OP, 2u64, ra)
+            }
+        }
+        win32_ntdll_c.HostThreadInfo { handle: h, tid }
     }
     fn spawn_context_thread(
         c: [u8], ab: u64, sl: u64, sb: u64, su: bool,
@@ -834,7 +843,11 @@ priv layer WaveNtdllCHost(
         if !wh_stage_bytes(sc.0, raw.view_of()) { return .None }
         let n: i32 = if flags < 0x100u32 {
             let fa: [u64; 5] = [flags.to_u64(), sc.0, units.len(), out_va, cap_u]
-            wh_i32(wh_call_ext_safe(WH_SLOT_NTDLL_C, "kernel32.dll", "FoldStringW", fa) ?? 0u64)
+            let fn_r = wh_i32(wh_call_ext_safe(WH_SLOT_NTDLL_C, "kernel32.dll", "FoldStringW", fa) ?? 0u64)
+            if fn_r <= 0i32 && flags == 0x10u32 {
+                return wh_w25_icu_nfkc(units)
+            }
+            fn_r
         } else {
             let a: [u64; 6] = [0x0409u64, flags.to_u64(), sc.0, units.len(), out_va, cap_u]
             wh_i32(wh_call_fwd(port_wave_abi.WAVE_OP_LOCALE_COMPARE_MAP, 4u64, a) ?? 0u64)
@@ -1096,4 +1109,29 @@ priv layer WaveNtdllCHost(
         if rc == port_wave_abi.WAVE_HOST_OK { r0 } else { 0u64 }
     }
     fn builtin_wndproc_target(w: bool, i: u32) -> u64 { wh_v3_builtin_wndproc_target(w, i) }
+    fn mark_heap_tagged(handle: u64) {
+        if handle != 0u64 { wh_v2_sh_set_pair(WH_W25_SHK_HEAP_TAGGED, handle, 1u64, 0u64) }
+    }
+    fn passive_lock_adjust(path: str, delta: i32) { wh_w25_passive_lock_adjust(path, delta) }
+    fn record_unload_event(base: u64, size: u32, path: str) {
+        wh_w25_record_unload_event(sh.share(), base, size, path)
+    }
+    fn replace_process_env(vars: Vec<win32_ntdll_c.EnvPair>) {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(vars.len().to_u32())
+        for p in vars {
+            let nb = std.bytes.of_str(p.name)
+            let vb = std.bytes.of_str(p.value)
+            b.push_u32_le(nb.len().to_u32())
+            b.push_bytes(nb.view_of())
+            b.push_u32_le(vb.len().to_u32())
+            b.push_bytes(vb.view_of())
+        }
+        let raw = std.bytes.Bytes.into_vec(move b)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_OP)
+        req.subop = 28u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    }
 }

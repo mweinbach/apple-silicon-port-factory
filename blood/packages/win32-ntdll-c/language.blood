@@ -623,3 +623,68 @@ pub fn language_oem_encode(
     }
     out_pos.to_u32()
 }
+
+pub fn language_has_custom_codec(st: NtdllCState, oem: bool) -> bool {
+    if st.language.translations is .Some(t) {
+        if oem { t.oem.is_some() } else { t.ansi.is_some() }
+    } else {
+        false
+    }
+}
+
+pub fn language_decode_slice(
+    st: NtdllCState,
+    oem: bool,
+    src: [u8],
+    max_units: u64,
+    sizing: bool,
+) -> Option<(Vec<u16>, u64)> {
+    let .Some(t) = st.language.translations else { return .None }
+    let cp_opt = if oem { t.oem } else { t.ansi }
+    let .Some(cp) = cp_opt else { return .None }
+    let read_pos: u64 = 0u64
+    let out_pos: u64 = 0u64
+    let total = src.len()
+    let limit = if sizing { (0xFFFF_FFFFu32 / 2u32).to_u64() } else { max_units }
+    let out: Vec<u16> = if sizing { [] } else { Vec.with_capacity(if total < limit { total } else { limit }) }
+    while read_pos < total && out_pos < limit {
+        let b0 = src[read_pos]
+        let has_b1 = (read_pos + 1u64) < total
+        let b1 = if has_b1 { src[read_pos + 1u64] } else { 0u8 }
+        let (val, consumed) = cp_next_byte(cp, b0, b1, has_b1)
+        if !sizing { out.push(val) }
+        read_pos += consumed
+        out_pos += 1u64
+    }
+    .Some((move out, out_pos))
+}
+
+pub fn language_encode_slice(
+    st: NtdllCState,
+    oem: bool,
+    upper: bool,
+    src: [u16],
+    max_bytes: u64,
+    sizing: bool,
+) -> Option<(Vec<u8>, u64)> {
+    let .Some(t) = st.language.translations else { return .None }
+    let cp_opt = if oem { t.oem } else { t.ansi }
+    let .Some(cp) = cp_opt else { return .None }
+    let out_pos: u64 = 0u64
+    let limit = if sizing { 0xFFFF_FFFFu64 } else { max_bytes }
+    let out: Vec<u8> = if sizing { [] } else { Vec.with_capacity(if src.len() < limit { src.len() } else { limit }) }
+    for i in 0u64..src.len() {
+        if out_pos >= limit { break }
+        let raw_u = src[i]
+        let unit = if upper { t.uppercase[raw_u.to_u64()] } else { raw_u }
+        let code = cp.wide[unit.to_u64()]
+        if code > 255u16 {
+            if out_pos + 2u64 > limit { break }
+            if !sizing { out.push((code >> 8u16).to_u8()) }
+            out_pos += 1u64
+        }
+        if !sizing { out.push((code & 0xFFu16).to_u8()) }
+        out_pos += 1u64
+    }
+    .Some((move out, out_pos))
+}

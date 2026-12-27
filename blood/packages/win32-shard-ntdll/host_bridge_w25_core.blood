@@ -222,6 +222,37 @@ priv fn wh_w25_resolve_safe_va(
     if kind != 1u64 || wh_is_slot_va(va, self_slot) { 0u64 } else { va }
 }
 
+priv fn wh_w25_icu_nfkc(
+    units: [u16],
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if units.is_empty() { return .Some([]) }
+    let cap = std.num.max(units.len() * 4u64 + 32u64, 64u64)
+    let src_b = (units.len() + 1u64) * 2u64
+    let dst_off = (src_b + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    let .Some(sc) = wh_scratch_alloc(dst_off + cap * 2u64 + 32u64) else { return .None }
+    defer wh_scratch_free(sc)
+    let src_va = sc.0
+    let dst_va = sc.0 + dst_off
+    let err_va = dst_va + cap * 2u64
+    for i in 0u64..units.len() { port_guest_mem.GuestMemSys.wr_u16(src_va + i * 2u64, units[i]) }
+    port_guest_mem.GuestMemSys.wr_u32(err_va, 0u32)
+    let .Some(nfkc) = wh_v2_peer_call_u64(WH_SLOT_NTDLL_C, "icu.dll", "unorm2_getNFKCInstance", 0x0Cu16, [err_va]) else {
+        return .None
+    }
+    if nfkc == 0u64 || wh_i32(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 { return .None }
+    let .Some(n_raw) = wh_v2_peer_call_u64(
+        WH_SLOT_NTDLL_C, "icu.dll", "unorm2_normalize", 0x0Cu16,
+        [nfkc, src_va, units.len(), dst_va, cap, err_va],
+    ) else { return .None }
+    let n = wh_i32(n_raw)
+    if wh_i32(port_guest_mem.GuestMemSys.rd_u32(err_va).to_u64()) > 0i32 || n <= 0i32 || n.to_u64() > cap {
+        return .None
+    }
+    let out: Vec<u16> = Vec.with_capacity(n.to_u64())
+    for i in 0u64..n.to_u64() { out.push(port_guest_mem.GuestMemSys.rd_u16(dst_va + i * 2u64)) }
+    .Some(move out)
+}
+
 priv fn wh_w25_nls_batch_open() -> win32_ntdll_c.HostNlsBatch needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let .Some(sc) = wh_scratch_alloc(2048u64) else { return win32_ntdll_c.host_nls_batch_empty() }
     win32_ntdll_c.HostNlsBatch {
@@ -544,9 +575,83 @@ priv fn wh_w25_heap_protect(h: u64, make_ro: bool) needs { port_guest_mem.GuestM
     let _ = wh_call_op(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 12u64, 0u16, h, if make_ro { 1u64 } else { 0u64 }, 0u64, 0u64)
 }
 
+priv const WH_W25_SHK_HEAP_TAGGED: u64 = 0x2502_006Eu64
+priv const WH_W25_SHK_PASSIVE_LOCK: u64 = 0x2502_006Fu64
+priv const WH_W25_SHK_THREAD_ACTCTX: u64 = 0x2502_0070u64
+priv const WH_W25_ST_TOO_MANY_THREADS: i32 = -0x3FFF_FED7
+
+priv fn wh_w25_record_unload_event(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    base: u64,
+    size: u32,
+    path: str,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    defer port_wave_abi.shared_table_release(move sh)
+    provide { WaveNtdllBHost(sh.share()) } {
+        sh.with { tbl =>
+            if tbl.claim<Vec<win32_ntdll_b.NtdllBState>>(SLOT_NTDLL_B, 0u64) is .Claimed { lease, value } {
+                if !value.is_empty() {
+                    win32_ntdll_b.record_unload_event(mut value[0u64], base, size, path)
+                }
+                tbl.release<Vec<win32_ntdll_b.NtdllBState>>(SLOT_NTDLL_B, move lease, move value)
+            }
+        }
+    }
+}
+
+priv fn wh_w25_fnv1a_str(s: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let raw = std.bytes.of_str(s)
+    for b in raw.view_of() {
+        h = std.u64.wrapping_mul(h ^ b.to_u64(), 0x100_0000_01B3u64)
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn wh_w25_passive_lock_adjust(
+    path: str,
+    delta: i32,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if path.is_empty() { return }
+    let key = wh_w25_fnv1a_str(path)
+    let cur = match wh_v2_sh_get_pair(WH_W25_SHK_PASSIVE_LOCK, key) { .Some((v, _)) => v, .None => 0u64 }
+    if delta > 0i32 {
+        let next = std.u64.wrapping_add(cur, delta.to_u64())
+        let raw = std.bytes.of_str(path)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+        req.a0 = WH_W25_SHK_PASSIVE_LOCK
+        req.a1 = key
+        req.a2 = next
+        req.a3 = 0u64
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+    } else if delta < 0i32 {
+        let drop_n = (-delta).to_u64()
+        if cur <= drop_n {
+            wh_shared_remove(WH_W25_SHK_PASSIVE_LOCK, key)
+        } else {
+            let raw = std.bytes.of_str(path)
+            let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+            req.a0 = WH_W25_SHK_PASSIVE_LOCK
+            req.a1 = key
+            req.a2 = cur - drop_n
+            req.a3 = 0u64
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let empty: [u8; 0] = []
+            let _ = port_wave_abi.host_call_bufs(mut req, mut rep, raw.view_of(), mut empty)
+        }
+    }
+}
+
 priv fn wh_w25_tp_callback_may_run_long(inst: u64) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_TP_WAIT_TIMER_IO, 20u64, 0u16, inst, 0u64, 0u64, 0u64)
-    if rc == port_wave_abi.WAVE_HOST_OK { wh_i32(rep.r0) } else { WH_ST_NOT_SUPPORTED }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a: [u64; 1] = [inst]
+    let (ok, err) = wh_call_ext_bool(WH_SLOT_NTDLL_CORE, "kernel32.dll", "CallbackMayRunLong", a, 1u32)
+    if ok { return WH_ST_SUCCESS }
+    if err == 565u32 { return WH_W25_ST_TOO_MANY_THREADS }
+    wh_win32_to_nt(err)
 }
 
 priv fn wh_w25_tp_create_native_io(
@@ -790,8 +895,9 @@ priv fn wh_w25_record_guest_backtrace(
 // ---------------------------------------------------------------------------
 
 priv fn wh_w25_heap_zero_check(h: u64, flags: u32) -> Option<bool> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 { return .Some(false) }
     let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 10u64, 0u16, h, flags.to_u64(), 0u64, 0u64)
-    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(rep.r1 != 0u64) } else { .None }
+    if rc == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0 != 0u64) } else { .None }
 }
 
 priv fn wh_w25_has_guest_context_runner() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

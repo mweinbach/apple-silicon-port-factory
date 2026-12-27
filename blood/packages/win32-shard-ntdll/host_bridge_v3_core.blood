@@ -305,52 +305,27 @@ priv fn wh_v3_heap_list() -> Vec<u64> needs { port_guest_mem.GuestMemSys, port_w
     move out
 }
 
-priv fn wh_v3_heap_user_read(handle: u64, ptr: u64) -> (bool, u32, u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let .Some(raw) = wh_v2_sh_get_bytes(WH_SHK_HEAP_USER_META, ptr) else {
-        return (false, 0u32, 0u64)
-    }
-    if raw.len() < 24u64 { return (false, 0u32, 0u64) }
-    let rec_h = wh_rd_u64_le(raw.view_of(), 0u64) ?? 0u64
-    if rec_h != handle { return (false, 0u32, 0u64) }
-    let has_val = (wh_rd_u32_le(raw.view_of(), 8u64) ?? 0u32) != 0u32
-    let flags = wh_rd_u32_le(raw.view_of(), 12u64) ?? 0u32
-    let val = wh_rd_u64_le(raw.view_of(), 16u64) ?? 0u64
-    (has_val, flags, val)
+priv fn wh_v3_heap_user_clear(_ptr: u64) {}
+
+priv fn wh_v3_heap_user_get(h: u64, _flags: u32, ptr: u64) -> Option<win32_ntdll_core.HeapUserInfo> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 || ptr == 0u64 { return .None }
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 16u64, 0u16, h, ptr, 0u64, 0u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let has_value = (rep.r0 & 2u64) != 0u64
+    let uf = (rep.r0 >> 32u32).to_u32() & WH_HEAP_USER_FLAGS_MASK
+    .Some(win32_ntdll_core.HeapUserInfo { has_value, value: rep.r1, flags: uf })
 }
 
-priv fn wh_v3_heap_user_write(handle: u64, ptr: u64, has_val: bool, flags: u32, val: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let b = std.bytes.Bytes.with_capacity(24u64)
-    b.push_u64_le(handle)
-    b.push_u32_le(if has_val { 1u32 } else { 0u32 })
-    b.push_u32_le(flags & WH_HEAP_USER_FLAGS_MASK)
-    b.push_u64_le(val)
-    let v = std.bytes.Bytes.into_vec(move b)
-    wh_v2_sh_set_bytes(WH_SHK_HEAP_USER_META, ptr, v.view_of())
+priv fn wh_v3_heap_user_set_val(h: u64, _flags: u32, ptr: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 || ptr == 0u64 { return false }
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 17u64, 0u16, h, ptr, value, 0u64)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
 }
 
-priv fn wh_v3_heap_user_clear(ptr: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if ptr != 0u64 { wh_shared_remove(WH_SHK_HEAP_USER_META, ptr) }
-}
-
-priv fn wh_v3_heap_user_get(h: u64, flags: u32, ptr: u64) -> Option<win32_ntdll_core.HeapUserInfo> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if h == 0u64 || ptr == 0u64 || !wh_heap_validate(h, flags & 1u32, ptr) { return .None }
-    let (has_value, uf, value) = wh_v3_heap_user_read(h, ptr)
-    .Some(win32_ntdll_core.HeapUserInfo { has_value, value, flags: uf })
-}
-
-priv fn wh_v3_heap_user_set_val(h: u64, flags: u32, ptr: u64, value: u64) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if h == 0u64 || ptr == 0u64 || !wh_heap_validate(h, flags & 1u32, ptr) { return false }
-    let (_, uf, _) = wh_v3_heap_user_read(h, ptr)
-    wh_v3_heap_user_write(h, ptr, true, uf, value)
-    true
-}
-
-priv fn wh_v3_heap_user_set_flags(h: u64, flags: u32, ptr: u64, clear: u32, set: u32) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if h == 0u64 || ptr == 0u64 || !wh_heap_validate(h, flags & 1u32, ptr) { return false }
-    let (has_val, uf, val) = wh_v3_heap_user_read(h, ptr)
-    let next = ((uf & (clear ^ 0xFFFF_FFFFu32)) | set) & WH_HEAP_USER_FLAGS_MASK
-    wh_v3_heap_user_write(h, ptr, has_val, next, val)
-    true
+priv fn wh_v3_heap_user_set_flags(h: u64, _flags: u32, ptr: u64, clear: u32, set: u32) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if h == 0u64 || ptr == 0u64 { return false }
+    let (rc, rep) = wh_call_op(port_wave_abi.WAVE_OP_HEAP_VALIDATE, 18u64, 0u16, h, ptr, clear.to_u64(), set.to_u64())
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
 }
 
 priv fn wh_v3_tp_pool_stack_info(pool: u64, info_va: u64, is_set: bool) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

@@ -192,7 +192,15 @@ pub fn rtl_set_current_environment(mut st: NtdllCState, new_va: u64, old_va: u64
         if !probe_write(old_va, 8u64) || overlaps { return }
     }
     let .Some(vars) = env_decode_block(new_va, bytes) else { return }
-    let prev = st.active_env_va
+    let teb = win32_rt_base.tls_get_teb()
+    let params_va: u64 = if teb != 0u64 {
+        let peb = (try port_guest_mem.rd_u64(teb + win32_abi_core.TEB_PEB)).ok() ?? 0u64
+        if peb != 0u64 { (try port_guest_mem.rd_u64(peb + win32_abi_core.PEB_PROCESS_PARAMETERS)).ok() ?? 0u64 } else { 0u64 }
+    } else { 0u64 }
+    let prev = if params_va != 0u64 {
+        let pe = (try port_guest_mem.rd_u64(params_va + win32_abi_core.PP_ENVIRONMENT)).ok() ?? 0u64
+        if pe != 0u64 { pe } else { st.active_env_va }
+    } else { st.active_env_va }
     if prev == 0u64 && old_va != 0u64 {
         // Synthesize a snapshot of the previous process environment if none was tracked yet.
         let snap = env_process_block_units(st)
@@ -208,11 +216,18 @@ pub fn rtl_set_current_environment(mut st: NtdllCState, new_va: u64, old_va: u64
     } else if prev != 0u64 && prev != new_va {
         let _ = heap_free_bytes(mut st, prev)
     }
+    if params_va != 0u64 {
+        let _ = (try port_guest_mem.wr_u64(params_va + win32_abi_core.PP_ENVIRONMENT, new_va)).is_ok()
+        let _ = (try port_guest_mem.wr_u64(params_va + win32_abi_core.PP_ENVIRONMENT_SIZE, bytes)).is_ok()
+    }
+    let vars_copy: Vec<EnvPair> = Vec.with_capacity(vars.len())
+    for p in vars { vars_copy.push(EnvPair { name: p.name.clone(), value: p.value.clone() }) }
     st.active_env_va = new_va
     st.active_env_size = bytes
     st.owned_envs.insert(new_va, bytes)
     st.local_env = move vars
     st.local_env_initialized = true
+    NtdllCHost.replace_process_env(vars_copy)
 }
 
 pub fn rtl_set_environment_variable(

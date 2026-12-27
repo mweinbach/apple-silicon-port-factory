@@ -611,3 +611,80 @@ pub fn manifest_release_module(base: u64) needs { port_guest_mem.GuestMemSys, Nt
     }
     prober_release_ctx(ctx, rel)
 }
+
+/// Reentrancy-safe step 1 of manifest probing: record `base` in `active_probes`
+/// and return the registered prober callback VA (`0` if none or already probing).
+pub fn manifest_probe_begin(mut st: NtdllCState, base: u64) -> u64 needs { NtdllCHost } {
+    if base == 0u64 { return 0u64 }
+    let cbs = st.prober.callbacks
+    if cbs.prober == 0u64 || !NtdllCHost.is_valid_callback(cbs.prober) { return 0u64 }
+    for b in st.prober.active_probes {
+        if b == base { return 0u64 }
+    }
+    st.prober.active_probes.push(base)
+    cbs.prober
+}
+
+/// Reentrancy-safe step 2 of manifest probing: pop `base`, commit a valid probed
+/// activation context to `LDR_ENTRY + 0x88` and the host table, and if an older
+/// context with a custom release callback was displaced, write `(prev, rel)` to
+/// `out_rel_va` and return `1` so the caller invokes `rel` unlocked.
+pub fn manifest_probe_commit(
+    mut st: NtdllCState,
+    base: u64,
+    rc: u32,
+    actctx: u64,
+    out_rel_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let next: Vec<u64> = []
+    let removed = false
+    for b in st.prober.active_probes {
+        if !removed && b == base {
+            removed = true
+        } else {
+            next.push(b)
+        }
+    }
+    st.prober.active_probes = move next
+    if nt_is_error(rc) || actctx == 0u64 || actctx == INVALID_HANDLE_VAL || !NtdllCHost.is_valid_actctx(actctx) {
+        return 0u64
+    }
+    let cbs = st.prober.callbacks
+    let entry = NtdllCHost.find_ldr_entry(base)
+    if entry != 0u64 {
+        if checked_add64(entry, LDR_ENTRY_ACTCTX_OFFSET) is .Some(addr) {
+            let _ = wr_u64_checked(addr, actctx)
+        }
+    }
+    if NtdllCHost.set_module_actctx(base, actctx, entry, cbs.release_actctx) is .Some((prev, rel)) {
+        if prev != 0u64 && prev != INVALID_HANDLE_VAL {
+            if rel != 0u64 && NtdllCHost.is_valid_callback(rel) && out_rel_va != 0u64 {
+                wr_u64_raw(out_rel_va, prev)
+                wr_u64_raw(out_rel_va + 8u64, rel)
+                return 1u64
+            }
+            NtdllCHost.release_actctx(prev)
+        }
+    }
+    0u64
+}
+
+/// Reentrancy-safe module activation context release on unload: detaches the
+/// context, zeroes `LDR_ENTRY + 0x88`, and either releases via `NtdllCHost`
+/// or writes `(ctx, rel)` to `out_rel_va` and returns `1`.
+pub fn manifest_release_begin(base: u64, out_rel_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some((ctx, ldr_entry, rel)) = NtdllCHost.take_module_actctx(base) else { return 0u64 }
+    if ldr_entry != 0u64 {
+        if checked_add64(ldr_entry, LDR_ENTRY_ACTCTX_OFFSET) is .Some(addr) {
+            let _ = wr_u64_checked(addr, 0u64)
+        }
+    }
+    if ctx == 0u64 || ctx == INVALID_HANDLE_VAL { return 0u64 }
+    if rel != 0u64 && NtdllCHost.is_valid_callback(rel) && out_rel_va != 0u64 {
+        wr_u64_raw(out_rel_va, ctx)
+        wr_u64_raw(out_rel_va + 8u64, rel)
+        return 1u64
+    }
+    NtdllCHost.release_actctx(ctx)
+    0u64
+}

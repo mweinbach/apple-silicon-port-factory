@@ -1198,16 +1198,19 @@ pub fn file_lock_unimpl(
     0
 }
 
-/// `HeapCompact(hHeap, dwFlags)` — validates heap and returns `0` with `ERROR_NOT_SUPPORTED`.
+/// `HeapCompact(hHeap, dwFlags)`.
 pub fn heap_compact(
     nt: win32_ntdll.NtdllState,
     h_heap: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if heap_validate(nt, h_heap, 0, 0) == 0 {
         set_last_error_raw(ERROR_INVALID_HANDLE)
-    } else {
-        set_last_error_raw(ERROR_NOT_SUPPORTED)
+        return 0
     }
+    if nt.heaps.compact_capacity(h_heap) is .Some(cap) {
+        return cap
+    }
+    set_last_error_raw(ERROR_NOT_SUPPORTED)
     0
 }
 

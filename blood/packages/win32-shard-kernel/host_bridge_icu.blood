@@ -671,3 +671,185 @@ priv fn wb_icu_east_asian_width(cp: u32) -> Option<i32> needs { port_guest_mem.G
     let .Some(raw_v) = wb_icu_call(WB_GSLOT_KERNEL32_E, "u_getIntPropertyValue", [cp.to_u64(), 0x1004u64]) else { return .None }
     .Some(wb_i32_lo(raw_v))
 }
+
+priv const WB_ICU_BMP_CB_LEN: u64 = 131_072u64
+
+priv fn wb_icu_u8_to_i8(u: u8) -> i8 {
+    if u >= 128u8 { (u.to_i32() - 256i32).to_i8() } else { u.to_i8() }
+}
+
+priv fn wb_icu_bmp_skip_meta(c: u32) -> bool {
+    (c >= 0x3400u32 && c <= 0x9FFFu32) || (c >= 0xAC00u32 && c <= 0xFAFFu32)
+}
+
+priv fn wb_icu_pack_bmp_arg(mode: u64, count: u64, start: u64) -> u64 {
+    (mode << 40u32) | (count << 20u32) | start
+}
+
+priv fn wb_icu_ensure_bmp_cb(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let have = sh.with { tbl =>
+        match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+            .Claimed { lease, value } => {
+                let ok = !value.is_empty() && value[0].icu_bmp_cb.len() == WB_ICU_BMP_CB_LEN
+                tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                ok
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+    if have { return true }
+    if !wb_icu_is_live(WB_GSLOT_KERNEL32_C) { return false }
+    let cb: Vec<u8> = Vec.with_capacity(WB_ICU_BMP_CB_LEN)
+    for chunk in 0u64..16u64 {
+        let start = chunk * 4096u64
+        let (rc, _, raw) = wb_w25_op_bytes(
+            port_wave_abi.WAVE_OP_LOCALE_INFO, 13u64, wb_icu_pack_bmp_arg(0u64, 4096u64, start), 8192u64, 8192u64,
+        )
+        if rc != port_wave_abi.WAVE_HOST_OK || raw.len() != 8192u64 { return false }
+        for i in 0u64..8192u64 { cb.push(raw[i]) }
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_kernel32_e.Kernel32EState.new()) }
+                value[0].icu_bmp_cb = cb.clone()
+                tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                true
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+}
+
+priv fn wb_icu_ensure_bmp_cache(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let have = sh.with { tbl =>
+        match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+            .Claimed { lease, value } => {
+                let ok = !value.is_empty() && value[0].icu_bmp_loaded && value[0].icu_bmp_cb.len() == WB_ICU_BMP_CB_LEN
+                tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                ok
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+    if have { return true }
+    if !wb_icu_ensure_bmp_cb(sh) { return false }
+    let names: Map<u16, str> = Map.new()
+    let nfkd: Map<u16, (u16, u16)> = Map.new()
+    for chunk in 0u64..64u64 {
+        let start = chunk * 1024u64
+        let end_inc = start + 1023u64
+        if (start >= 0x3400u64 && end_inc <= 0x9FFFu64) || (start >= 0xAC00u64 && end_inc <= 0xFAFFu64) { continue }
+        let (rc, _, raw) = wb_w25_op_bytes(
+            port_wave_abi.WAVE_OP_LOCALE_INFO, 13u64, wb_icu_pack_bmp_arg(1u64, 1024u64, start), 65_536u64, 524_288u64,
+        )
+        if rc != port_wave_abi.WAVE_HOST_OK { return false }
+        let pos: u64 = 0u64
+        let n = raw.len()
+        while pos + 7u64 <= n {
+            let cp = (raw[pos].to_u32() | (raw[pos + 1u64].to_u32() << 8u32)).to_u16()
+            let d0 = (raw[pos + 2u64].to_u32() | (raw[pos + 3u64].to_u32() << 8u32)).to_u16()
+            let d1 = (raw[pos + 4u64].to_u32() | (raw[pos + 5u64].to_u32() << 8u32)).to_u16()
+            let nm_len = raw[pos + 6u64].to_u64()
+            pos += 7u64
+            if pos + nm_len > n { return false }
+            if nm_len > 0u64 {
+                let nm = (try std.text.from_utf8_slice(raw.view_of()[pos..pos + nm_len])).ok() ?? ""
+                if !nm.is_empty() { names.insert(cp, move nm) }
+            }
+            if d0 != 0u16 || d1 != 0u16 { nfkd.insert(cp, (d0, d1)) }
+            pos += nm_len
+        }
+    }
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+            .Claimed { lease, value } => {
+                if value.is_empty() { value.push(win32_kernel32_e.Kernel32EState.new()) }
+                value[0].icu_bmp_names = names.clone()
+                value[0].icu_bmp_nfkd = nfkd.clone()
+                value[0].icu_bmp_loaded = true
+                tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                true
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+}
+
+priv fn wb_icu_char_category_cached(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cp: u32,
+) -> Option<i8> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cp <= 0xFFFFu32 && wb_icu_ensure_bmp_cb(sh) {
+        let hit: Option<i8> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+                .Claimed { lease, value } => {
+                    let out: Option<i8> = if !value.is_empty() && value[0].icu_bmp_cb.len() == WB_ICU_BMP_CB_LEN {
+                        .Some(wb_icu_u8_to_i8(value[0].icu_bmp_cb[cp.to_u64() * 2u64]))
+                    } else { .None }
+                    tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                    out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        if hit.is_some() { return hit }
+    }
+    wb_icu_char_category(WB_GSLOT_KERNEL32_C, cp)
+}
+
+priv fn wb_icu_char_info_cached(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    unit: u16,
+) -> Option<win32_kernel32_c.IcuCharInfo> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wb_icu_ensure_bmp_cache(sh) {
+        let hit: Option<win32_kernel32_c.IcuCharInfo> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+                .Claimed { lease, value } => {
+                    let out: Option<win32_kernel32_c.IcuCharInfo> = if !value.is_empty()
+                        && value[0].icu_bmp_loaded
+                        && value[0].icu_bmp_cb.len() == WB_ICU_BMP_CB_LEN
+                    {
+                        let off = unit.to_u64() * 2u64
+                        let cat = wb_icu_u8_to_i8(value[0].icu_bmp_cb[off])
+                        let bidi = value[0].icu_bmp_cb[off + 1u64].to_i32()
+                        let name = value[0].icu_bmp_names.lookup(unit) ?? ""
+                        let pair = value[0].icu_bmp_nfkd.lookup(unit)
+                        .Some(win32_kernel32_c.IcuCharInfo { category: cat, bidi, name: move name, raw_nfkd_pair: pair })
+                    } else { .None }
+                    tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                    out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        if hit.is_some() { return hit }
+    }
+    wb_icu_char_info(unit)
+}
+
+priv fn wb_icu_char_name_cached(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    cp: u32,
+) -> Option<str> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cp <= 0xFFFFu32 && !wb_icu_bmp_skip_meta(cp) && wb_icu_ensure_bmp_cache(sh) {
+        let hit: Option<str> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
+                .Claimed { lease, value } => {
+                    let out: Option<str> = if !value.is_empty() && value[0].icu_bmp_loaded {
+                        .Some(value[0].icu_bmp_names.lookup(cp.to_u16()) ?? "")
+                    } else { .None }
+                    tbl.release<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, move lease, move value)
+                    out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        if hit.is_some() { return hit }
+    }
+    wb_icu_char_name(cp)
+}

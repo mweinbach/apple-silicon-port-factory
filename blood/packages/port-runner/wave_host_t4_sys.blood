@@ -489,6 +489,9 @@ priv fn wave_op_t4_sys(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep
     {
         return t4_sys_vm_heap_io(ctx, req, mut rep)
     }
+    if op == port_wave_abi.WAVE_OP_PROCESS_OP && req.subop == 28u64 {
+        return w25_t4_replace_process_env(ctx.h, req, mut rep)
+    }
     if op == port_wave_abi.WAVE_OP_THREAD_SPAWN
         || op == port_wave_abi.WAVE_OP_THREAD_OP
         || op == port_wave_abi.WAVE_OP_THREAD_TLS_FLS
@@ -812,13 +815,9 @@ priv fn t4_sys_kernel_state(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
             t4_ok(mut rep, 1u64)
         }
         53u64 => {
-            let total = t4_with_kstate(ctx) { st =>
-                let sum: u64 = 0u64
-                if st.heap_ext_segs.get_view(req.a0) is .Some(segs) {
-                    for i in 0u64..segs.len() { sum = std.u64.saturating_add(sum, segs[i].1) }
-                }
-                sum
-            } ?? 0u64
+            let total: u64 = with_nt_slot(h) { mut slot =>
+                if slot is .Some(nt) { nt.heaps.ext_reserved_bytes(req.a0) } else { 0u64 }
+            }
             t4_ok(mut rep, total)
         }
         _ => port_wave_abi.WAVE_HOST_UNAVAILABLE
@@ -1276,35 +1275,19 @@ priv fn t4_sys_heap_op(
             t4_ok2(mut rep, 1u64, if z { 1u64 } else { 0u64 })
         }
         11u64 => {
-            let hh = req.a0
-            let base = req.a2
-            let size = req.a3
-            if !t4_heap_is_valid(h, hh) { return t4_ok(mut rep, T4_ST_INVALID_HANDLE) }
-            if base == 0u64 || size == 0u64 { return t4_ok(mut rep, T4_ST_INVALID_PARAM) }
-            if !runner_subpage_probe(h, base, size, true) { return t4_ok(mut rep, T4_ST_ACCESS_VIOLATION) }
-            let _ = t4_with_kstate(ctx) { mut st =>
-                let segs = st.heap_ext_segs.remove(hh) ?? []
-                segs.push((base, size))
-                st.heap_ext_segs.insert(hh, move segs)
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_NT, ri.nt) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
             }
-            t4_ok(mut rep, T4_ST_SUCCESS)
+            let st = win32_ntdll.rtl_extend_heap_state(mut nt, req.a0, u32_lo(req.a1), req.a2, req.a3)
+            put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+            t4_ok(mut rep, st.cast_unsigned().to_u64())
         }
         12u64 => {
-            let hh = req.a0
-            let make_ro = req.a1 != 0u64
-            if !t4_heap_is_valid(h, hh) { return t4_ok(mut rep, 0u64) }
-            let segs: Vec<(u64, u64)> = t4_with_kstate(ctx) { mut st =>
-                if make_ro { let _ = st.heap_ro.insert(hh) } else { let _ = st.heap_ro.remove(hh) }
-                st.heap_ext_segs.get_cloned(hh) ?? []
-            } ?? []
-            let ps = host_page_bytes()
-            let prot = if make_ro { port_guest_mem.PROT_READ } else { port_guest_mem.PROT_RW }
-            for i in 0u64..segs.len() {
-                let (sb, sl) = segs[i]
-                if ps > 0u64 && (sb & (ps - 1u64)) == 0u64 && sl >= ps && (sl & (ps - 1u64)) == 0u64 {
-                    let _ = (try port_guest_mem.vm_protect(sb, sl, prot)).is_ok()
-                }
+            let .Some(nt) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_NT, ri.nt) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
             }
+            win32_ntdll.rtl_protect_heap_state(mut nt, req.a0, req.a1 != 0u64)
+            put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
             t4_ok(mut rep, 1u64)
         }
         13u64 => {

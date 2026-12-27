@@ -438,38 +438,48 @@ priv fn wb_v2_console_set_screen_info_ex(
     handle: u64,
     info: win32_kernel32_b.ConsoleScreenInfo,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ext_opt = wb_w3f_console_lookup_ext(handle)
     sh.with { tbl =>
         match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
             .Claimed { lease, value } => {
                 let err: u32 = if value.is_empty() {
                     WB_ERR_INVALID_HANDLE
                 } else {
-                    match value[0].console_handles.lookup(handle) {
-                        .Some(obj) if !obj.is_input && value[0].console_attached
-                            && obj.session_gen == value[0].console_session_gen =>
+                    let obj_opt: Option<(bool, u64, u32, u32)> = match value[0].console_handles.lookup(handle) {
+                        .Some(o) => .Some((o.is_input, o.session_gen, o.screen_id, o.access))
+                        .None => match ext_opt { .Some(e) => .Some((e.is_input, e.session_gen, e.screen_id, e.access)), .None => .None }
+                    }
+                    match obj_opt {
+                        .Some((is_in, sgen, scid, acc)) if !is_in && value[0].console_attached
+                            && sgen == value[0].console_session_gen =>
                         {
-                            if (obj.access & win32_kernel32_e.CONSOLE_WRITE) == 0u32 {
+                            if (acc & win32_kernel32_e.CONSOLE_WRITE) == 0u32 {
                                 WB_ERR_ACCESS_DENIED
                             } else {
-                                let sid = if obj.screen_id != 0u32 { obj.screen_id } else { value[0].console_primary_screen }
+                                let sid = if scid != 0u32 { scid } else { value[0].console_primary_screen }
                                 match value[0].console_screens.remove(sid) {
                                     .Some(scr) => {
-                                        let rerr = match win32_kernel32_e.screen_resize(mut scr, info.width.to_i32(), info.height.to_i32()) {
-                                            .Ok(_) => {
-                                                scr.cur_x = info.cursor_x.to_i32()
-                                                scr.cur_y = info.cursor_y.to_i32()
-                                                scr.attributes = info.attributes
-                                                scr.win_l = info.win_left.to_i32()
-                                                scr.win_t = info.win_top.to_i32()
-                                                scr.win_r = info.win_right.to_i32()
-                                                scr.win_b = info.win_bottom.to_i32()
-                                                scr.max_w = info.max_width.to_i32()
-                                                scr.max_h = info.max_height.to_i32()
-                                                scr.popup = info.popup_attributes
-                                                scr.colors = info.colors
-                                                WB_ERR_SUCCESS
+                                        let pal_diff = scr.host_palette && scr.colors != info.colors
+                                        let rerr = if pal_diff {
+                                            WB_ERR_NOT_SUPPORTED
+                                        } else {
+                                            match win32_kernel32_e.screen_resize(mut scr, info.width.to_i32(), info.height.to_i32()) {
+                                                .Ok(_) => {
+                                                    scr.cur_x = info.cursor_x.to_i32()
+                                                    scr.cur_y = info.cursor_y.to_i32()
+                                                    scr.attributes = info.attributes
+                                                    scr.win_l = info.win_left.to_i32()
+                                                    scr.win_t = info.win_top.to_i32()
+                                                    scr.win_r = info.win_right.to_i32()
+                                                    scr.win_b = info.win_bottom.to_i32()
+                                                    scr.max_w = info.max_width.to_i32()
+                                                    scr.max_h = info.max_height.to_i32()
+                                                    scr.popup = info.popup_attributes
+                                                    scr.colors = info.colors
+                                                    WB_ERR_SUCCESS
+                                                }
+                                                .Err(e) => e
                                             }
-                                            .Err(e) => e
                                         }
                                         value[0].console_screens.insert(sid, move scr)
                                         rerr
@@ -494,17 +504,25 @@ priv fn wb_v2_console_set_font_ex(
     handle: u64,
     info: win32_kernel32_b.ConsoleFontInfo,
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ext_opt = wb_w3f_console_lookup_ext(handle)
     sh.with { tbl =>
         match tbl.claim<Vec<win32_kernel32_e.Kernel32EState>>(SLOT_KERNEL32_E, WB_SIBLING_WAIT_NS) {
             .Claimed { lease, value } => {
                 let err: u32 = if value.is_empty() {
                     WB_ERR_INVALID_HANDLE
                 } else {
-                    match value[0].console_handles.lookup(handle) {
-                        .Some(obj) if !obj.is_input && value[0].console_attached
-                            && obj.session_gen == value[0].console_session_gen =>
+                    let obj_opt: Option<(bool, u64, u32, u32)> = match value[0].console_handles.lookup(handle) {
+                        .Some(obj) => .Some((obj.is_input, obj.session_gen, obj.screen_id, obj.access))
+                        .None => match ext_opt {
+                            .Some(ext) => .Some((ext.is_input, ext.session_gen, ext.screen_id, ext.access))
+                            .None => .None
+                        }
+                    }
+                    match obj_opt {
+                        .Some((is_in, sgen, scid, acc)) if !is_in && value[0].console_attached
+                            && sgen == value[0].console_session_gen =>
                         {
-                            if (obj.access & win32_kernel32_e.CONSOLE_WRITE) == 0u32 {
+                            if (acc & win32_kernel32_e.CONSOLE_WRITE) == 0u32 {
                                 WB_ERR_ACCESS_DENIED
                             } else {
                                 let idx: u64 = if info.font_index == 0u32 { 0u64 } else { 1u64 }
@@ -516,7 +534,7 @@ priv fn wb_v2_console_set_font_ex(
                                     face: info.face_name
                                 }
                                 value[0].console_fonts_loaded = true
-                                let sid = if obj.screen_id != 0u32 { obj.screen_id } else { value[0].console_primary_screen }
+                                let sid = if scid != 0u32 { scid } else { value[0].console_primary_screen }
                                 if value[0].console_screens.remove(sid) is .Some(scr) {
                                     scr.font = idx
                                     value[0].console_screens.insert(sid, move scr)

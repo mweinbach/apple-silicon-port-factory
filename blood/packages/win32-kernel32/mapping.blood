@@ -590,7 +590,6 @@ pub fn map_view_of_file_ex(
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
-    set_last_error_raw(0u32)
     va
 }
 
@@ -651,7 +650,14 @@ pub fn flush_view_of_file(
     }
     let host_ps = nt.vm.host_page_size()
     let aligned = align_down64(base_addr, host_ps)
-    let span = if num_bytes == 0 { host_ps } else { num_bytes + (base_addr - aligned) }
+    let span: u64 = if num_bytes == 0 {
+        host_ps
+    } else if num_bytes > std.u64.MAX - (base_addr - aligned) {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    } else {
+        num_bytes + (base_addr - aligned)
+    }
     match (try port_guest_mem.vm_flush(aligned, span)) {
         .Ok(_) => 1
         .Err(_) => {

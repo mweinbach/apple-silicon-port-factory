@@ -883,12 +883,52 @@ priv layer WaveNtdllBHost(
     }
     fn nls_case_unit(ch: u16, upper: bool) -> Option<u16> { wh_w25_nls_case_unit(ch, upper) }
     fn nls_ansi_char(b0: u8, b1: u8) -> Option<win32_ntdll_b.AnsiCharResult> { wh_w25_nls_ansi_char(b0, b1) }
-    fn nls_has_custom_codec(oem: bool) -> bool { wh_w25_nls_has_custom_codec(oem) }
+    fn nls_has_custom_codec(oem: bool) -> bool {
+        let sib = sh.with { tbl =>
+            match tbl.claim<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, 0u64) {
+                .Claimed { lease, value } => {
+                    let has = !value.is_empty() && win32_ntdll_c.language_has_custom_codec(value[0], oem)
+                    tbl.release<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, move lease, move value)
+                    has
+                }
+                .Reentrant | .Contended | .Invalid => false
+            }
+        }
+        if sib { true } else { wh_w25_nls_has_custom_codec(oem) }
+    }
     fn nls_decode(oem: bool, src: [u8], max_units: u64, sizing: bool) -> Option<win32_ntdll_b.NlsDecodeResult> {
-        wh_w25_nls_decode(oem, src, max_units, sizing)
+        let sib: Option<win32_ntdll_b.NlsDecodeResult> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, 0u64) {
+                .Claimed { lease, value } => {
+                    let out: Option<win32_ntdll_b.NlsDecodeResult> = if value.is_empty() {
+                        .None
+                    } else if win32_ntdll_c.language_decode_slice(value[0], oem, src, max_units, sizing) is .Some((units, total_units)) {
+                        .Some(win32_ntdll_b.NlsDecodeResult { units: move units, total_units })
+                    } else { .None }
+                    tbl.release<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, move lease, move value)
+                    out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        if sib.is_some() { sib } else { wh_w25_nls_decode(oem, src, max_units, sizing) }
     }
     fn nls_encode(oem: bool, upper: bool, src: [u16], max_bytes: u64, sizing: bool) -> Option<win32_ntdll_b.NlsEncodeResult> {
-        wh_w25_nls_encode(oem, upper, src, max_bytes, sizing)
+        let sib: Option<win32_ntdll_b.NlsEncodeResult> = sh.with { tbl =>
+            match tbl.claim<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, 0u64) {
+                .Claimed { lease, value } => {
+                    let out: Option<win32_ntdll_b.NlsEncodeResult> = if value.is_empty() {
+                        .None
+                    } else if win32_ntdll_c.language_encode_slice(value[0], oem, upper, src, max_bytes, sizing) is .Some((bytes, total_bytes)) {
+                        .Some(win32_ntdll_b.NlsEncodeResult { bytes: move bytes, total_bytes })
+                    } else { .None }
+                    tbl.release<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, move lease, move value)
+                    out
+                }
+                .Reentrant | .Contended | .Invalid => .None
+            }
+        }
+        if sib.is_some() { sib } else { wh_w25_nls_encode(oem, upper, src, max_bytes, sizing) }
     }
     fn cp_is_supported(cp: u16) -> Option<bool> {
         let a: [u64; 1] = [cp.to_u64()]

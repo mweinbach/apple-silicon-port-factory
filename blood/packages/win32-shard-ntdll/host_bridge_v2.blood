@@ -269,20 +269,33 @@ priv fn wh_v2_vm_flush(
     base: u64,
     size: u64,
 ) -> win32_ntdll_core.VmRangeResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if base == 0u64 {
-        return win32_ntdll_core.VmRangeResult { status: WH_ST_INVALID_PARAMETER, base: 0u64, size: 0u64 }
+    let inv = win32_ntdll_core.VmRangeResult { status: WH_ST_INVALID_PARAMETER, base: 0u64, size: 0u64 }
+    if base == 0u64 { return inv }
+    let .Some((_, alloc_base, _, state, prot, _)) = wh_vm_query_mbi(base) else { return inv }
+    if state != 0x1000u32 || base < alloc_base { return inv }
+    let view_size: u64 = 0u64
+    let cur = alloc_base
+    for _ in 0u32..4096u32 {
+        let .Some((rb, ab, rlen, rst, _, _)) = wh_vm_query_mbi(cur) else { break }
+        if ab != alloc_base || rst == 0x10000u32 || rlen == 0u64 || rb != cur { break }
+        let .Some(nxt) = wh_add64(view_size, rlen) else { break }
+        view_size = nxt
+        let .Some(ncur) = wh_add64(cur, rlen) else { break }
+        cur = ncur
     }
-    let a: [u64; 2] = [base, size]
+    let off = base - alloc_base
+    if view_size == 0u64 || off >= view_size || size > view_size - off { return inv }
+    let cow = (prot & 0xFFu32) == 0x08u32 || (prot & 0xFFu32) == 0x80u32
+    let rbase = base & 0xFFFF_FFFF_FFFF_F000u64
+    let rsize = if size == 0u64 { view_size } else { size }
+    if cow {
+        return win32_ntdll_core.VmRangeResult { status: -1073741688i32, base: rbase, size: rsize }
+    }
+    let flush_len = if size == 0u64 { view_size - off } else { size }
+    let a: [u64; 2] = [base, flush_len]
     let (ok, err) = wh_call_fwd_bool(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 3u64, a, WH_ERR_INVALID_PARAMETER)
     if !ok {
         return win32_ntdll_core.VmRangeResult { status: wh_win32_to_nt(err), base: 0u64, size: 0u64 }
-    }
-    let rbase = base & 0xFFFF_FFFF_FFFF_F000u64
-    let rsize = if size == 0u64 {
-        if wh_vm_query_mbi(rbase) is .Some((_, _, rlen, _, _, _)) { rlen } else { 0x1000u64 }
-    } else {
-        let end = wh_add64(base, size) ?? base
-        ((end + 0xFFFu64) & 0xFFFF_FFFF_FFFF_F000u64) - rbase
     }
     win32_ntdll_core.VmRangeResult { status: WH_ST_SUCCESS, base: rbase, size: rsize }
 }

@@ -84,7 +84,7 @@ priv fn wb_w3f_is_table_codepage(
     defer wb_free_scratch(sc)
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
-    let ok = provide { WaveKernel32CHost(sh.share()) } {
+    let ok = provide { WaveKernel32CHost(sh.share(), 0u8) } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_kernel32_c.Kernel32CState>>(SLOT_KERNEL32_C, WB_SIBLING_WAIT_NS) {
                 .Claimed { lease, value } => {
@@ -317,17 +317,23 @@ priv fn wb_w3f_generated_locale_table() -> Option<win32_kernelbase_ext.LocaleTab
     let base_va = port_guest_mem.GuestMemSys.rd_u64(sc.0)
     if base_va == 0u64 { return .None }
     let qn = wb_dispatch_u64("kernel32.dll", "VirtualQuery", [base_va, sc.0 + 16u64, 48u64]) ?? 0u64
-    let byte_len = if qn >= 48u64 { port_guest_mem.GuestMemSys.rd_u64(sc.0 + 40u64) } else { 0u64 }
-    if byte_len == 0u64 { return .None }
-    let gen = match wb_sh_get(WB_SHK_ALLOC_GEN, base_va) {
+    let view_len = if qn >= 48u64 { port_guest_mem.GuestMemSys.rd_u64(sc.0 + 40u64) } else { 0u64 }
+    if view_len < 24u64 { return .None }
+    // Slice to the embedded locale table `[u32@16..u32@20]` (matching `ntdll/language.rs:113-116`).
+    let tbl_start = port_guest_mem.GuestMemSys.rd_u32(base_va + 16u64).to_u64()
+    let tbl_end = port_guest_mem.GuestMemSys.rd_u32(base_va + 20u64).to_u64()
+    if tbl_start > tbl_end || tbl_end > view_len { return .None }
+    let table_va = base_va + tbl_start
+    let byte_len = tbl_end - tbl_start
+    let gen = match wb_sh_get(WB_SHK_ALLOC_GEN, table_va) {
         .Some((g, _)) => g
         .None => {
             let empty: [u8; 0] = []
-            let _ = wb_sh_set(WB_SHK_ALLOC_GEN, base_va, 1u64, 0u64, empty)
+            let _ = wb_sh_set(WB_SHK_ALLOC_GEN, table_va, 1u64, 0u64, empty)
             1u64
         }
     }
-    .Some(win32_kernelbase_ext.LocaleTableView { base_va, byte_len, generation: gen })
+    .Some(win32_kernelbase_ext.LocaleTableView { base_va: table_va, byte_len, generation: gen })
 }
 
 priv fn wb_w3f_console_open_ext(

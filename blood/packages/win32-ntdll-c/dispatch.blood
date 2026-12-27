@@ -343,7 +343,10 @@ priv fn dispatch_internal_hook(
         0u32 => {
             let is_port = (a.rcx & HANDLE_KIND_MASK) == HANDLE_PREFIX_PORT
             let closed = try_close_handle(mut st, a.rcx)
-            if closed && is_port { NtdllCHost.notify_port_waiters() }
+            if closed {
+                passive_drain_released_locks(mut st)
+                if is_port { NtdllCHost.notify_port_waiters() }
+            }
             if closed { 1u64 } else { 0u64 }
         }
         1u32 => {
@@ -351,7 +354,7 @@ priv fn dispatch_internal_hook(
             0u64
         }
         2u32 => lpc_port_wait_state(st, a.rcx)
-        3u32 => passive_create_section_from_guest(mut st, a.u32(0u64), a.rdx, a.r8, a.u32(3u64), a.arg(4u64)).to_u64()
+        3u32 => passive_create_section_from_guest_with_path(mut st, a.u32(0u64), a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), a.arg(6u64)).to_u64()
         4u32 => match passive_query(st, a.rcx, a.u32(1u64) != 0u32, a.u32(2u64), a.r9, a.arg(4u64), a.arg(5u64)) {
             .Some(rc) => 0x1_0000_0000u64 | rc.to_u64()
             .None => 0u64
@@ -360,7 +363,11 @@ priv fn dispatch_internal_hook(
             .Some(rc) => 0x1_0000_0000u64 | rc.to_u64()
             .None => 0u64
         }
-        6u32 => passive_duplicate(mut st, a.rcx, a.u32(1u64), a.u32(2u64) != 0u32, a.u32(3u64), a.arg(4u64)).to_u64()
+        6u32 => {
+            let rc = passive_duplicate(mut st, a.rcx, a.u32(1u64), a.u32(2u64) != 0u32, a.u32(3u64), a.arg(4u64)).to_u64()
+            passive_drain_released_locks(mut st)
+            rc
+        }
         7u32 => if set_handle_flags(mut st, a.rcx, a.u32(1u64), a.u32(2u64)) { 1u64 } else { 0u64 }
         8u32 => match passive_read_snapshot(st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)) {
             .Some(rc) => 0x1_0000_0000u64 | rc.to_u64()
@@ -373,6 +380,44 @@ priv fn dispatch_internal_hook(
         10u32 => match try NtdllCHost.file_identity(a.rcx) {
             .Ok(id) => ea_size_for_identity(st, id).to_u64()
             .Err(_) => 0u64
+        }
+        11u32 => manifest_probe_begin(mut st, a.rcx)
+        12u32 => manifest_probe_commit(mut st, a.rcx, a.u32(1u64), a.r8, a.r9)
+        13u32 => manifest_release_begin(a.rcx, a.rdx)
+        14u32 => match NtdllCHost.activate_module_actctx(a.rcx) {
+            .Some(cookie) => {
+                if a.rdx != 0u64 { wr_u64_raw(a.rdx, cookie) }
+                1u64
+            }
+            .None => 0u64
+        }
+        15u32 => {
+            NtdllCHost.deactivate_module_actctx(a.rcx)
+            1u64
+        }
+        16u32 => {
+            if a.r8 != 0u64 && a.r9 > 0u64 && a.r9 <= 4096u64 {
+                if rd_bytes_checked(a.r8, a.r9) is .Some(pb) {
+                    NtdllCHost.record_unload_event(a.rcx, a.u32(1u64), std.text.from_utf8_lossy(pb.view_of()))
+                }
+            }
+            0u64
+        }
+        17u32 => {
+            match a.u32(0u64) {
+                0u32 => heap_ext_on_alloc(mut st, a.rdx, a.r8, a.r9, a.u32(4u64))
+                1u32 => heap_ext_on_realloc(mut st, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.u32(6u64))
+                2u32 => heap_ext_on_free(mut st, a.rdx, a.r8)
+                3u32 => heap_ext_on_destroy(mut st, a.rdx)
+                _ => ()
+            }
+            0u64
+        }
+        18u32 => {
+            st.active_env_va = a.rcx
+            st.active_env_size = a.rdx
+            st.local_env_initialized = false
+            0u64
         }
         _ => 0u64
     }

@@ -343,7 +343,12 @@ priv fn alloc_fixed_process_heap(
     } else {
         0u32
     }
-    heap_alloc(mut nt, nt.process_heap_handle(), heap_flags, u_bytes)
+    let pheap = nt.process_heap_handle()
+    let ptr = heap_alloc(mut nt, pheap, heap_flags, u_bytes)
+    if ptr != 0u64 {
+        nt.heaps.set_user_meta(pheap, ptr, true, ptr, 0x0200u32)
+    }
+    ptr
 }
 
 priv fn free_fixed_process_heap(
@@ -471,6 +476,7 @@ pub fn global_alloc_ex(
     let h = tag_gm_handle(raw)
     if ptr != 0u64 {
         state.global_ptr_to_handle.insert(ptr, h)
+        nt.heaps.set_user_meta(nt.process_heap_handle(), ptr, true, h, 0x0200u32)
     }
     h
 }
@@ -619,11 +625,15 @@ pub fn global_flags(
 
 pub fn global_handle(
     state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
     p_mem: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     if p_mem == 0u64 {
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0u64
+    }
+    if nt.heaps.get_user_info(nt.process_heap_handle(), p_mem) is .Some((true, val, _)) {
+        return val
     }
     match state.global_ptr_to_handle.get_cloned(p_mem) {
         .Some(h) => h
@@ -644,6 +654,23 @@ pub fn global_realloc(
     }
     let .Some(raw) = untag_gm_handle(h_mem) else {
         if (u_flags & GM_MODIFY) != 0u32 {
+            if (u_flags & GM_MOVEABLE) != 0u32 {
+                let pheap = nt.process_heap_handle()
+                let cur_sz = heap_size(nt, pheap, 0u32, h_mem)
+                if cur_sz == std.u64.MAX {
+                    set_last_error_raw(ERROR_INVALID_HANDLE)
+                    return 0u64
+                }
+                let obj = GlobalMemObj { ptr: h_mem, size: cur_sz, lock_count: 0u32, discarded: false }
+                let .Ok(nr) = try state.global_handles.insert(.Other, obj) else {
+                    set_last_error_raw(ERROR_NOT_ENOUGH_MEMORY)
+                    return 0u64
+                }
+                let block = tag_gm_handle(nr)
+                state.global_ptr_to_handle.insert(h_mem, block)
+                nt.heaps.set_user_meta(pheap, h_mem, true, block, 0x0200u32)
+                return block
+            }
             return h_mem
         }
         let hf = if (u_flags & GM_ZEROINIT) != 0u32 { win32_ntdll.HEAP_ZERO_MEMORY } else { 0u32 }
@@ -685,6 +712,7 @@ pub fn global_realloc(
         let _ = state.global_ptr_to_handle.remove(cur.ptr)
     }
     state.global_ptr_to_handle.insert(new_ptr, h_mem)
+    nt.heaps.set_user_meta(nt.process_heap_handle(), new_ptr, true, h_mem, 0x0200u32)
     let _ = state.global_handles.get_mut(raw) { mut obj =>
         obj.ptr = new_ptr
         obj.size = u_bytes

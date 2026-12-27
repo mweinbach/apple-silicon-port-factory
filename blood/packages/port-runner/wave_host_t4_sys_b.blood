@@ -958,7 +958,7 @@ priv fn t4_sys_locale_info_op(
                 (0x70u64, 0x000Bu64), (0x72u64, 0x1011u64), (0x74u64, 0x1012u64), (0xE2u64, 0x0070u64),
             ] {
                 let (off, fld) = pair
-                let ga: [u64; 4] = [lcid.to_u64(), fld, page.0, 64u64]
+                let ga: [u64; 4] = [lcid.to_u64(), fld | 0x8000_0000u64, page.0, 64u64]
                 let n = u32_lo(t4_call_export(ctx, "kernel32.dll", "GetLocaleInfoW", ga) ?? 0u64)
                 if n > 0u32 {
                     let s = t4_read_utf16le_z(page.0, 64u64)
@@ -1267,6 +1267,7 @@ priv fn t4_sys_proc_thr_ldr(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
             let th = provide { OutputSink.Discard } { spawn_guest_thread(h, sreq) }
             if th == 0u64 { return t4_ok2(mut rep, 0u64, win32_rt_base.tls_get_last_error().to_u64()) }
             let tid = port_guest_mem.GuestMemSys.rd_u32(tid_va).to_u64()
+            w25_set_thread_initial_stack(h, th, req.a1, stack_limit, stack_base)
             let cst = set_guest_thread_context_nt(h, th, page.0)
             if cst < 0i32 {
                 let ca: [u64; 2] = [th, 1u64]

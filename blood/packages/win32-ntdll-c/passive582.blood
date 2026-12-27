@@ -34,6 +34,7 @@ priv struct PassiveImage {
     info: Vec<u8>
     handles: u32
     refs: u32
+    host_path: str = ""
 }
 
 priv struct PassiveProc {
@@ -60,6 +61,7 @@ pub struct PassiveState {
     priv procs: Map<u32, PassiveProc>
     priv pid_map: Map<u32, u32>
     pub grants: Map<u64, PassiveGrant>
+    pub released_paths: Vec<str> = []
 }
 
 pub fn passive_state_new() -> PassiveState {
@@ -349,6 +351,44 @@ pub fn passive_duplicate(
     STATUS_SUCCESS
 }
 
+pub fn passive_drain_released_locks(mut st: NtdllCState) needs { NtdllCHost } {
+    if st.passive.released_paths.is_empty() { return }
+    let paths = std.mem.replace(mut st.passive.released_paths, [])
+    for p in move paths {
+        if !p.is_empty() { NtdllCHost.passive_lock_adjust(p, -1i32) }
+    }
+}
+
+pub fn passive_create_section_from_guest_with_path(
+    mut st: NtdllCState,
+    desired: u32,
+    buf_va: u64,
+    buf_len: u64,
+    handle_flags: u32,
+    out_va: u64,
+    path_va: u64,
+    path_len: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let rc = passive_create_section_from_guest(mut st, desired, buf_va, buf_len, handle_flags, out_va)
+    if rc == STATUS_SUCCESS && path_va != 0u64 && path_len > 0u64 && path_len <= 4096u64 {
+        let h = rd_u64_raw(out_va)
+        if rd_bytes_checked(path_va, path_len) is .Some(pb) {
+            let hp = std.text.from_utf8_lossy(pb.view_of())
+            if !hp.is_empty() {
+                if st.passive.grants.lookup(h) is .Some(g) && !g.is_process {
+                    if st.passive.images.remove(g.target_id) is .Some(im_val) {
+                        let im = im_val
+                        im.host_path = hp.clone()
+                        st.passive.images.insert(g.target_id, move im)
+                        NtdllCHost.passive_lock_adjust(hp, 1i32)
+                    }
+                }
+            }
+        }
+    }
+    rc
+}
+
 /// Internal hook: create a passive `SEC_IMAGE` section from guest buffer `(buf_va, buf_len)`
 /// and write the handle into `out_va`.
 pub fn passive_create_section_from_guest(
@@ -487,6 +527,8 @@ pub fn passive_close_handle(mut st: NtdllCState, handle: u64) -> bool {
                     if im.refs > 1u32 {
                         im.refs -= 1u32
                         st.passive.images.insert(img_id, move im)
+                    } else if !im.host_path.is_empty() {
+                        st.passive.released_paths.push(im.host_path.clone())
                     }
                 }
             }
@@ -497,6 +539,8 @@ pub fn passive_close_handle(mut st: NtdllCState, handle: u64) -> bool {
         if im.refs > 1u32 {
             im.refs -= 1u32
             st.passive.images.insert(g.target_id, move im)
+        } else if !im.host_path.is_empty() {
+            st.passive.released_paths.push(im.host_path.clone())
         }
     }
     true

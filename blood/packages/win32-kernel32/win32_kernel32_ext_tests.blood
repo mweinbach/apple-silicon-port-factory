@@ -524,11 +524,14 @@ test "threadpool cleanup groups environ timers waits stale handles and closehand
             assert guest_write_u64(due_va, 0u64)
             set_threadpool_timer(mut state, t2, due_va, 0, 0)
             wait_for_threadpool_timer_callbacks(mut state, t2, 0)
-            assert is_threadpool_timer_set(state, t2) == 0
-            // Disarm via NULL due time & cancel path.
+            // One-shot TpTimer remains set (`IsThreadpoolTimerSet == TRUE`) until cleared via NULL due time.
+            assert is_threadpool_timer_set(state, t2) == 1
+            // Cancel pending callback leaves the timer armed; NULL due time disarms it.
             assert guest_write_u64(due_va, (-600_000_000i64).cast_unsigned())
             set_threadpool_timer(mut state, t2, due_va, 100, 0)
             wait_for_threadpool_timer_callbacks(mut state, t2, 1)
+            assert is_threadpool_timer_set(state, t2) == 1
+            set_threadpool_timer(mut state, t2, 0, 0, 0)
             assert is_threadpool_timer_set(state, t2) == 0
             close_threadpool_timer(mut state, t2)
 
