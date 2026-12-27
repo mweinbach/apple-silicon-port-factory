@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/controls/ and Wine 12.0-rc2
+// dlls/user32/{button,combo,edit,listbox,scroll,static}.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `User32CStateLease` short-lived take/put helpers and a local `Shared<Mutex>`
+/// adapter so control window procedures (`Button`, `Static`, `Edit`, `ListBox`,
+/// `ComboBox`, `ComboLBox`, `ScrollBar`) and `SetScroll*`/`ShowScrollBar` never
+/// hold `User32CState` across `User32CHost` callbacks, while existing `mut s`
+/// entry points remain intact for unit tests and legacy callers.
+namespace win32_user32_c
+
+priv fn drop_local_u32c_box(move m: std.sync.Shared<std.sync.Mutex<Option<User32CState>>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+priv layer LocalU32CLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<User32CState>>>,
+): User32CStateLease {
+    defer drop_local_u32c_box(move slot)
+    fn take() -> Option<User32CState> {
+        std.sync.Shared.with_mutex(slot) { mut opt => std.mem.take(mut opt) }
+    }
+    fn put(move st: User32CState) {
+        std.sync.Shared.with_mutex(slot) { mut opt =>
+            let _ = std.mem.replace(mut opt, .Some(move st))
+        }
+    }
+}
+
+priv fn u32c_box_enter(mut s: User32CState) -> std.sync.Shared<std.sync.Mutex<Option<User32CState>>> {
+    let owned = std.mem.replace(mut s, User32CState.new())
+    std.sync.Shared.new_mutex(Option<User32CState>.Some(move owned))
+}
+
+priv fn u32c_box_exit(move m: std.sync.Shared<std.sync.Mutex<Option<User32CState>>>, mut s: User32CState) {
+    let back = std.sync.Shared.with_mutex(m) { mut opt => std.mem.take(mut opt) }
+    drop_local_u32c_box(move m)
+    if back is .Some(st) {
+        let _ = std.mem.replace(mut s, move st)
+    }
+}
+
+priv fn u32c_is_destroyed() -> bool needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return true }
+    let d = s.destroyed
+    User32CStateLease.put(move s)
+    d
+}
+
+priv fn u32c_alloc_wstr_z(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return 0u64 }
+    let va = alloc_guest_wstr_z(mut s, units)
+    User32CStateLease.put(move s)
+    va
+}
+
+priv fn u32c_alloc_str_wstr_z(text: str) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return 0u64 }
+    let va = alloc_guest_str_as_wstr_z(mut s, text)
+    User32CStateLease.put(move s)
+    va
+}
+
+priv fn u32c_alloc_bytes(data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return 0u64 }
+    let va = alloc_guest_bytes(mut s, data)
+    User32CStateLease.put(move s)
+    va
+}
+
+priv fn u32c_alloc_scroll_info(mask: u32, min: i32, max: i32, page: i32, pos: i32) -> u64 needs { port_guest_mem.GuestMemSys, User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return 0u64 }
+    let va = alloc_scroll_info_guest(mut s, mask, min, max, page, pos)
+    User32CStateLease.put(move s)
+    va
+}
+
+// --- Combo helpers ---
+
+priv fn u32c_combo_get(h: u64) -> Option<ComboState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = s.combos.lookup(h)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_combo_contains(h: u64) -> bool needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return false }
+    let ok = s.combos.contains(h)
+    User32CStateLease.put(move s)
+    ok
+}
+
+priv fn u32c_combo_take(h: u64) -> Option<ComboState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = s.combos.remove(h)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_combo_put(h: u64, c: ComboState) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        s.combos.insert(h, c)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_combo_next_order() -> u64 needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return 0u64 }
+    let order = s.next_combo_drop_order
+    s.next_combo_drop_order = std.u64.wrapping_add(order, 1u64)
+    User32CStateLease.put(move s)
+    order
+}
+
+priv fn u32c_combo_edit_owner(edit: u64) -> Option<(u64, bool)> needs { User32CHost, User32CStateLease } {
+    let w = User32CHost.window_snapshot(edit)?
+    if w.parent == 0u64 { return .None }
+    let c = u32c_combo_get(w.parent)?
+    if c.edit == edit { .Some((w.parent, c.dropped)) } else { .None }
+}
+
+priv fn u32c_get_combo_box_info_u(hwnd: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if !User32CHost.window_exists(hwnd) {
+        set_last_error(ERR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    if out == 0u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_valid(out, 4u64, false) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let size = rd_u32(out) ?? 0u32
+    if size.to_u64() < 64u64 {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    if !guest_valid(out, 64u64, true) {
+        set_last_error(ERR_NOACCESS)
+        return WIN32_FALSE
+    }
+    let .Some(c) = u32c_combo_get(hwnd) else { return WIN32_FALSE }
+    let .Some((w, h)) = User32CHost.client_size(hwnd) else { return WIN32_FALSE }
+    let (item, button, _list) = combo_layout(c, w, h)
+    let state: u32 = if c.pressed { 8u32 } else { 0u32 }
+    if Rect.width(button) <= 0i32 || Rect.height(button) <= 0i32 { state = state | 0x8000u32 }
+    let edit_h = if User32CHost.window_exists(c.edit) { c.edit } else { 0u64 }
+    let list_h = if User32CHost.window_exists(c.list) { c.list } else { 0u64 }
+    let _ = wr_u32(out + 0u64, size)
+    wr_rect(out + 4u64, item)
+    wr_rect(out + 20u64, button)
+    let _ = wr_u32(out + 36u64, state)
+    let _ = wr_u64(out + 40u64, hwnd)
+    let _ = wr_u64(out + 48u64, edit_h)
+    let _ = wr_u64(out + 56u64, list_h)
+    WIN32_TRUE
+}
+
+// --- List helpers ---
+
+priv fn u32c_list_get(h: u64) -> Option<ListState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = list_get(s, h)
+    User32CStateLease.put(move s)
+    move v
+}
+
+priv fn u32c_list_take(h: u64) -> Option<ListState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = s.lists.remove(h)
+    User32CStateLease.put(move s)
+    move v
+}
+
+priv fn u32c_list_put(h: u64, move l: ListState) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        s.lists.insert(h, move l)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_list_combo_hit(h: u64, lp: i64, width: i32, height: i32) -> Option<i32> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = list_combo_hit(s, h, lp, width, height)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_list_combo_content_height(h: u64) -> Option<i32> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = list_combo_content_height(s, h)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_list_selected_text(h: u64) -> Option<Vec<u16>> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = list_selected_text(s, h)
+    User32CStateLease.put(move s)
+    move v
+}
+
+// --- Edit & wordbreak helpers ---
+
+priv fn u32c_edit_get(h: u64) -> Option<EditState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = edit_state_get(s, h)
+    User32CStateLease.put(move s)
+    move v
+}
+
+priv fn u32c_edit_contains(h: u64) -> bool needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return false }
+    let ok = s.edits.contains(h)
+    User32CStateLease.put(move s)
+    ok
+}
+
+priv fn u32c_edit_take(h: u64) -> Option<EditState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = s.edits.remove(h)
+    User32CStateLease.put(move s)
+    move v
+}
+
+priv fn u32c_edit_take_or_default(h: u64) -> EditState needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return EditState {} }
+    let v = edit_state_take_or_default(mut s, h)
+    User32CStateLease.put(move s)
+    move v
+}
+
+priv fn u32c_edit_put(h: u64, move st: EditState) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        s.edits.insert(h, move st)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_edit_remove(h: u64) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = s.edits.remove(h)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_wb_contains(h: u64) -> bool needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return false }
+    let ok = s.wordbreak_active.contains(h)
+    User32CStateLease.put(move s)
+    ok
+}
+
+priv fn u32c_wb_enter(h: u64) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = s.wordbreak_active.insert(h)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_wb_leave(h: u64) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = s.wordbreak_active.remove(h)
+        User32CStateLease.put(move s)
+    }
+}
+
+// --- Button & Static helpers ---
+
+priv fn u32c_btn_get(h: u64) -> Option<ButtonState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = s.buttons.lookup(h)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_btn_contains(h: u64) -> bool needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return false }
+    let ok = s.buttons.contains(h)
+    User32CStateLease.put(move s)
+    ok
+}
+
+priv fn u32c_btn_take(h: u64) -> Option<ButtonState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = s.buttons.remove(h)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_btn_put(h: u64, st: ButtonState) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        s.buttons.insert(h, st)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_btn_remove(h: u64) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = s.buttons.remove(h)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_static_get(h: u64) -> Option<StaticState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = s.statics.lookup(h)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_static_contains(h: u64) -> bool needs { User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return false }
+    let ok = s.statics.contains(h)
+    User32CStateLease.put(move s)
+    ok
+}
+
+priv fn u32c_static_take(h: u64) -> Option<StaticState> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = s.statics.remove(h)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_static_put(h: u64, st: StaticState) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        s.statics.insert(h, st)
+        User32CStateLease.put(move s)
+    }
+}
+
+// --- ScrollBar helpers ---
+
+priv fn u32c_bar_get(hwnd: u64, bar: i32, allocate: bool) -> Option<ScrollBarState> needs { User32CHost, User32CStateLease } {
+    let w = User32CHost.window_snapshot(hwnd)?
+    let styled = (w.style & (WS_HSCROLL | WS_VSCROLL)) != 0u32
+    if !User32CHost.window_exists(hwnd) { return .None }
+    let s = User32CStateLease.take()?
+    let entry = match s.scroll_bars.get_view(hwnd) {
+        .Some(v) => v.to_owned()
+        .None => WindowScrollBars {}
+    }
+    let out: Option<ScrollBarState> = if bar == SB_CTL {
+        if entry.has_control { .Some(entry.control) } else { .None }
+    } else if bar != SB_HORZ && bar != SB_VERT {
+        .None
+    } else if !entry.has_standard {
+        if !allocate && !styled {
+            .None
+        } else {
+            let def_bar = ScrollBarState { max: 100i32 }
+            entry.has_standard = true
+            entry.horz = def_bar
+            entry.vert = def_bar
+            s.scroll_bars.insert(hwnd, entry)
+            .Some(def_bar)
+        }
+    } else if bar == SB_HORZ {
+        .Some(entry.horz)
+    } else {
+        .Some(entry.vert)
+    }
+    User32CStateLease.put(move s)
+    out
+}
+
+priv fn u32c_bar_put(hwnd: u64, bar: i32, b: ScrollBarState) needs { User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        put_bar(mut s, hwnd, bar, b)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_bar_tracked_pos(hwnd: u64, bar: i32, wp: u64) -> Option<i32> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let v = scroll_tracked_position(s, hwnd, bar, wp)
+    User32CStateLease.put(move s)
+    v
+}
+
+priv fn u32c_bar_active_std_track(hwnd: u64) -> Option<i32> needs { User32CStateLease } {
+    let s = User32CStateLease.take()?
+    let out: Option<i32> = if s.scroll_bars.get_view(hwnd) is .Some(entry) && entry.has_standard {
+        if entry.horz.track.active {
+            .Some(SB_HORZ)
+        } else if entry.vert.track.active {
+            .Some(SB_VERT)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    User32CStateLease.put(move s)
+    out
+}
+
+// --- Caret & MDI wrappers (caret calls never invoke guest wndprocs) ---
+
+priv fn u32c_caret_info(tid_in: u64) -> Option<(u64, Rect, bool)> needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let tid = if tid_in == 0u64 {
+        let fg = User32CHost.get_foreground_window()
+        if User32CHost.window_snapshot(fg) is .Some(w) {
+            w.tid
+        } else if User32CHost.window_snapshot(User32CHost.focus_window()) is .Some(w) {
+            w.tid
+        } else {
+            current_tid()
+        }
+    } else {
+        tid_in
+    }
+    let s = User32CStateLease.take()?
+    let out: Option<(u64, Rect, bool)> = if s.carets.lookup(tid) is .Some(c) {
+        .Some((c.hwnd, Rect.new(c.pos.x, c.pos.y, std.i32.wrapping_add(c.pos.x, c.width), std.i32.wrapping_add(c.pos.y, c.height)), c.hidden == 0u32 && c.painting == 0u32))
+    } else {
+        .None
+    }
+    User32CStateLease.put(move s)
+    out
+}
+
+priv fn u32c_caret_create(h: u64, bmp: u64, w: i32, ht: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    let .Some(s) = User32CStateLease.take() else { return WIN32_FALSE }
+    let r = u32_create_caret(mut s, h, bmp, w, ht)
+    User32CStateLease.put(move s)
+    r
+}
+
+priv fn u32c_caret_destroy(h: Option<u64>) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = caret_destroy_impl(mut s, h)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_caret_set_pos(x: i32, y: i32) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = u32_set_caret_pos(mut s, x, y)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_caret_set_edit_pos(h: u64, p: Point, clip: Rect) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        caret_set_edit_pos(mut s, h, p, clip)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_caret_show(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = u32_show_caret(mut s, h)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_caret_hide(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = u32_hide_caret(mut s, h)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_caret_draw(h: u64, dc: u64) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    if User32CStateLease.take() is .Some(s) {
+        let _ = caret_draw(s, h, dc)
+        User32CStateLease.put(move s)
+    }
+}
+
+priv fn u32c_mdi_wndproc_call(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
+    match u32c_mdi_wndproc_unlocked(hwnd, msg, wp, lp) {
+        .Handled(r) => r.cast_signed()
+        .StateUnavailable => 0i64
+        .Fallback => {
+            let .Some(s) = User32CStateLease.take() else { return 0i64 }
+            let r = mdi_wndproc(mut s, hwnd, msg, wp, lp)
+            User32CStateLease.put(move s)
+            r
+        }
+    }
+}
+
+
+// --- Legacy `mut s` forwarding wrappers ---
+
+pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { button_wndproc_u(hwnd, msg, wp, lp) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { edit_wndproc_u(hwnd, msg, wp, lp) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn static_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { static_wndproc_u(hwnd, msg, wp, lp) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn default_control_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { default_control_wndproc_u(hwnd, msg, wp, lp) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { combo_wndproc_u(hwnd, msg, wp, lp) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { list_wndproc_u(hwnd, msg, wp, lp) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn scroll_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { scroll_wndproc_u(hwnd, msg, wp, lp) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_edit_wndproc_ansi(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_edit_wndproc_ansi_u(hwnd, msg, wp, lp) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_show_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, show: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_show_scroll_bar_u(hwnd, bar, show) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_enable_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, flags_in: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_enable_scroll_bar_u(hwnd, bar, flags_in) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_get_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_get_scroll_info_u(hwnd, bar, info) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_set_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_set_scroll_info_u(hwnd, bar, info, redraw) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_get_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_get_scroll_pos_u(hwnd, bar) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_set_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_set_scroll_pos_u(hwnd, bar, pos, redraw) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_get_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_get_scroll_range_u(hwnd, bar, min_ptr, max_ptr) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_set_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min: i32, max: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_set_scroll_range_u(hwnd, bar, min, max, redraw) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+pub fn u32_get_scroll_bar_info(mut s: User32CState, hwnd: u64, id: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { u32_get_scroll_bar_info_u(hwnd, id, out) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+priv fn scroll_set_info_words(mut s: User32CState, hwnd: u64, bar: i32, mask: u32, min: i32, max: i32, page: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { scroll_set_info_words_u(hwnd, bar, mask, min, max, page, pos, redraw) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+priv fn scroll_get_range_pair(mut s: User32CState, hwnd: u64, bar: i32) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { scroll_get_range_pair_u(hwnd, bar) }
+    u32c_box_exit(move m, mut s)
+    r
+}
+
+priv fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    provide { LocalU32CLease(m.share()) } { scroll_original_draw_u(a) }
+    u32c_box_exit(move m, mut s)
+}
+
+priv fn static_forget(mut s: User32CState, h: u64) needs { User32CHost } {
+    let m = u32c_box_enter(mut s)
+    provide { LocalU32CLease(m.share()) } { static_forget_u(h) }
+    u32c_box_exit(move m, mut s)
+}
+
+priv fn button_word(mut s: User32CState, h: u64, replacement: Option<u16>) -> u16 needs { port_guest_mem.GuestMemSys, User32CHost } {
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { button_word_u(h, replacement) }
+    u32c_box_exit(move m, mut s)
+    r
+}

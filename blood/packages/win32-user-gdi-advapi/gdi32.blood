@@ -149,6 +149,7 @@ pub struct Gdi32State {
     priv dib_mappings: Map<u64, (u64, u64)>
     priv external_surfaces: Map<u64, (u64, u64, u64)>
     priv dib_top_down: Set<u64>
+    priv dib_colors: Map<u64, Vec<u32>>
     priv pens: win32_rt_base.HandleTable<PenObj>
     priv brushes: win32_rt_base.HandleTable<BrushObj>
     priv fonts: Set<u64>
@@ -167,6 +168,7 @@ pub fn Gdi32State.new() -> Gdi32State {
         dib_mappings: Map.new()
         external_surfaces: Map.new()
         dib_top_down: Set.new()
+        dib_colors: Map.new()
         pens: win32_rt_base.HandleTable.new()
         brushes: win32_rt_base.HandleTable.new()
         fonts: Set.new()
@@ -187,6 +189,7 @@ pub fn Gdi32State.destroy(mut state: Gdi32State) needs { port_guest_mem.GuestMem
         }
     }
     state.external_surfaces.clear()
+    state.dib_colors.clear()
 }
 
 /// Return `true` iff `h` carries the syntactic `HDC_HANDLE_TAG` bit pattern.
@@ -304,18 +307,7 @@ pub fn get_bitmap_bits(
     }
     let .Some((w, h, bpp)) = meta else { return 0 }
     if state.dib_mappings.lookup(hbm) is .Some((dib_va, dib_len)) {
-        let total = std.num.min(row_stride_32(w, bpp) * h.to_u64(), dib_len)
-        if lpv_bits == 0 {
-            return clamp_u32_to_i32((total & 0xFFFF_FFFFu64).to_u32())
-        }
-        let n = std.num.min(total, cb.cast_unsigned().to_u64())
-        if !checked_va_span(lpv_bits, n) { return 0 }
-        for i in 0u64..n {
-            if (try port_guest_mem.rd_u8(dib_va + i)) is .Ok(b) {
-                let _ = (try port_guest_mem.wr_u8(lpv_bits + i, b)).is_ok()
-            }
-        }
-        return clamp_u32_to_i32((n & 0xFFFF_FFFFu64).to_u32())
+        return w25_get_dib_bitmap_bits(state, hbm, w, h, bpp, dib_va, dib_len, cb, lpv_bits)
     }
     let .Some(bmp) = state.bitmaps.get(raw) else { return 0 }
     let total = bmp.bits.len()
@@ -400,9 +392,8 @@ pub fn create_dib_section(
         return 0u64
     }
     state.dib_mappings.insert(hbm, (buf_va, alloc_len))
-    if bi_h_raw < 0i32 {
-        let _ = state.dib_top_down.insert(hbm)
-    }
+    if bi_h_raw < 0i32 { let _ = state.dib_top_down.insert(hbm) }
+    w25_save_dib_colors(mut state, hbm, pbmi_va, bi_size, bi_bpp)
     if ppv_bits_va != 0u64 && checked_va_span(ppv_bits_va, 8u64) {
         let _ = guest_write_u64(ppv_bits_va, buf_va)
     }
@@ -437,6 +428,7 @@ pub fn delete_object(mut state: Gdi32State, ho: u64) -> i32 {
         return match (try state.bitmaps.close(raw)) {
             .Ok(_) => {
                 let _ = state.dib_top_down.remove(ho)
+                let _ = state.dib_colors.remove(ho)
                 let _ = state.external_surfaces.remove(ho)
                 WIN32_TRUE
             }
@@ -941,6 +933,7 @@ pub fn get_object_gdi(
             let _ = guest_write_u16(pv_va + 46u64, bpp)
             let _ = guest_write_u32(pv_va + 48u64, 0u32) // BI_RGB
             let _ = guest_write_u32(pv_va + 52u64, low_u32(stride * ht.to_u64()))
+            w25_write_dib_clr_used(state, h, pv_va)
         }
         return need.to_i32()
     }
@@ -1019,6 +1012,7 @@ priv fn read_surface_row_bgra(
     y: u32,
 ) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
     let w = surf.width.to_u64()
+    if surf.bpp == 1u16 { return w25_read_row_1bpp(state, surf, y) }
     if surf.bpp != 32u16 && surf.bpp != 24u16 {
         return .None
     }
@@ -1057,6 +1051,7 @@ priv fn write_surface_row_span_bgra(
     x0: u32,
     bgra: [u8],
 ) -> bool needs { port_guest_mem.GuestMemSys } {
+    if surf.bpp == 1u16 { return w25_write_row_1bpp(mut state, surf, y, x0, bgra) }
     if surf.bpp != 32u16 && surf.bpp != 24u16 {
         return false
     }

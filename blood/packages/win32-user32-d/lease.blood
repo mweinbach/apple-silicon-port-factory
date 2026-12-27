@@ -132,8 +132,28 @@ priv fn ord_send_gesture_unlocked(
     )
 }
 
-/// Dispatch synchronous touch/gesture delivery exports without holding
-/// `User32DState` across `send_message_timeout`.
+priv fn change_display_settings_unlocked(
+    device_va: u64,
+    dm_va: u64,
+    hwnd: u64,
+    flags: u32,
+    wide: bool,
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+    let .Some(state) = User32DStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        User32DStateLease.put(move state)
+        return .Fallback
+    }
+    let (rc, bc) = api_change_display_settings_ex_plan(mut state, device_va, dm_va, hwnd, flags, wide)
+    User32DStateLease.put(move state)
+    if bc is .Some((bpp, w, h)) {
+        User32DHost.broadcast_display_change(bpp, w, h)
+    }
+    .Handled(i32_to_rax(rc))
+}
+
+/// Dispatch synchronous touch/gesture delivery and display-change exports without
+/// holding `User32DState` across synchronous `SendMessage` callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     args: Win64Args,
@@ -144,6 +164,11 @@ pub fn try_dispatch_unlocked(
 } {
     let .Some(id) = export_id_from_va(va) else { return .Fallback }
     match id {
+        3u64 => change_display_settings_unlocked(0u64, args.rcx, 0u64, args.u32(1u64), false)
+        4u64 => change_display_settings_unlocked(args.rcx, args.rdx, args.r8, args.u32(3u64), false)
+        5u64 => change_display_settings_unlocked(args.rcx, args.rdx, args.r8, args.u32(3u64), true)
+        6u64 => change_display_settings_unlocked(0u64, args.rcx, 0u64, args.u32(1u64), true)
+        105u64 => .Handled(i32_to_rax(api_update_per_user_system_parameters(args.u32(0u64), args.i32(1u64))))
         114u64 => ord_send_touch_frame_unlocked(args.rcx, args.u32(1u64), args.r8)
         120u64 => ord_send_gesture_unlocked(args.rcx, args.rdx, args.r8)
         _ => .Fallback

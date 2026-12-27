@@ -36,11 +36,16 @@ test "user32_c_lease_fallback_unavailable_and_handled" {
         let lb_info_va = DISPATCH_BASE + (29u64 * DISPATCH_STRIDE)
         let set_si_va = DISPATCH_BASE + (39u64 * DISPATCH_STRIDE)
         let get_range_va = DISPATCH_BASE + (33u64 * DISPATCH_STRIDE)
+        let edit_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_EDIT_WNDPROC * DISPATCH_STRIDE)
+        let scroll_va = DISPATCH_INTERNAL_BASE + (INT_SLOT_SCROLL_WNDPROC * DISPATCH_STRIDE)
         provide { TestUser32CLease(box.share()) } {
             assert try_dispatch_unlocked(other_va, z) is .Fallback
-            // Non-SB_CTL scroll calls fall back to the locked path.
-            assert try_dispatch_unlocked(set_si_va, z) is .Fallback
+            // Non-SB_CTL GetScrollRange falls back to the locked path.
             assert try_dispatch_unlocked(get_range_va, z) is .Fallback
+            // SetScrollInfo (all bars) and control wndprocs are unlocked.
+            assert try_dispatch_unlocked(set_si_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(edit_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(scroll_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(mdi_w_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(end_dwp_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(set_si_va, sb_ctl) is .StateUnavailable
@@ -53,7 +58,10 @@ test "user32_c_lease_fallback_unavailable_and_handled" {
             User32CStateLease.put(move st)
             assert try_dispatch_unlocked(mdi_w_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(end_dwp_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(set_si_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(set_si_va, sb_ctl) == .Handled(0u64)
+            assert try_dispatch_unlocked(edit_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(scroll_va, z) == .Handled(0u64)
         }
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_u32c_lease_box(move box)

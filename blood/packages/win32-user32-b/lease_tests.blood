@@ -34,17 +34,24 @@ test "user32_b_lease_fallback_unavailable_and_handled" {
         let other_va = DISPATCH_BASE
         let draw_bar_va = DISPATCH_BASE + (60u64 * DISPATCH_STRIDE)
         let msgbox_va = DISPATCH_BASE + (168u64 * DISPATCH_STRIDE)
+        let tpm_va = DISPATCH_BASE + (241u64 * DISPATCH_STRIDE)
+        let tpm_ex_va = DISPATCH_BASE + (242u64 * DISPATCH_STRIDE)
+        let tpm_args = Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)
         provide { TestUser32BLease(box.share()) } {
             assert try_dispatch_unlocked(other_va, z) is .Fallback
             assert try_dispatch_unlocked(msgbox_va, z) is .Fallback
             assert try_dispatch_unlocked(draw_bar_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(draw_bar_va, draw_args) is .StateUnavailable
+            assert !(try_dispatch_unlocked(tpm_va, z) is .Fallback)
+            assert !(try_dispatch_unlocked(tpm_ex_va, tpm_args) is .Fallback)
         }
         let st = User32BState.new()
         provide { TestUser32BLease(box.share()) } {
             User32BStateLease.put(move st)
             assert try_dispatch_unlocked(draw_bar_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(draw_bar_va, draw_args) == .Handled(0u64)
+            assert try_dispatch_unlocked(tpm_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(tpm_ex_va, tpm_args) == .Handled(0u64)
         }
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_u32b_lease_box(move box)

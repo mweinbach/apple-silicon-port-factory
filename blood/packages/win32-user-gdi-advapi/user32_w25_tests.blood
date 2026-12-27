@@ -67,3 +67,79 @@ test "user32_w25_spi_highcontrast_metrics_and_get_window" {
         assert (effective_window_style(st, c1) & WS_DISABLED_U32) == 0u32
     }
 }
+
+
+test "user32_w25_a3_focus_iconfont_dlgtext_dib_and_1bpp" {
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, 8192u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, 8192u64)).is_ok()
+            set_last_error(saved_err)
+        }
+        let st = UserGdiAdvapiState.new()
+
+        // 1. ShowWindow(SW_SHOWNORMAL) preserves existing descendant focus.
+        let cls_va = page + 16u64
+        let _ = win32_rt_base.write_wstr_u16(cls_va, 16u64, "Static")?
+        let dlg = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, style: 0u32 })
+        let child = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, style: WS_CHILD_U32, parent: dlg, menu: 101u64 })
+        st.ext.focus_hwnd = child
+        let _ = u32_w25_show_window(mut st, dlg, 1u32)
+        assert st.ext.fg_hwnd == dlg && st.ext.focus_hwnd == child
+
+        // 2. SetDlgItemTextW writes child window title.
+        let txt_va = page + 64u64
+        let _ = win32_rt_base.write_wstr_u16(txt_va, 16u64, "Hello")?
+        assert u32_w25_set_dlg_item_text_w(mut st, dlg, 101i32, txt_va) == 1u64
+        assert u32_w25_set_dlg_item_text_w(mut st, dlg, 999i32, txt_va) == 0u64
+
+        // 3. SPI_GETICONTITLELOGFONT (0x001F) writes LOGFONTW (92) and LOGFONTA (60).
+        let lf_va = page + 128u64
+        assert system_parameters_info_impl(st.display, 0x001Fu32, 92u32, lf_va, 0u32, true) == WIN32_TRUE
+        assert system_parameters_info_impl(st.display, 0x001Fu32, 60u32, lf_va + 128u64, 0u32, false) == WIN32_TRUE
+
+        // 4. CreateDIBSection saves 8bpp bmiColors and GetBitmapBits flips bottom-up rows.
+        let bmi_va = page + 512u64
+        let _ = port_guest_mem.zero(bmi_va, 64u64)?
+        let _ = guest_write_u32(bmi_va + 0u64, 40u32)
+        let _ = guest_write_u32(bmi_va + 4u64, 2u32)
+        let _ = guest_write_u32(bmi_va + 8u64, 2u32)
+        let _ = guest_write_u16(bmi_va + 12u64, 1u16)
+        let _ = guest_write_u16(bmi_va + 14u64, 8u16)
+        let _ = guest_write_u32(bmi_va + 32u64, 2u32)
+        let _ = guest_write_u32(bmi_va + 40u64, 0x0011_2233u32)
+        let _ = guest_write_u32(bmi_va + 44u64, 0x0044_5566u32)
+        let ppv_va = page + 600u64
+        let dib = create_dib_section(mut st.gdi32, 0u64, bmi_va, 0u32, ppv_va, 0u64, 0u32)
+        assert dib != 0u64
+        let bits_va = guest_read_u64(ppv_va) ?? 0u64
+        assert bits_va != 0u64
+        if get_dib_colors(st.gdi32, dib) is .Some(cs) {
+            assert cs.len() == 2u64 && cs[0] == 0x0011_2233u32 && cs[1] == 0x0044_5566u32
+        } else { assert false }
+        // Row 0 in bottom-up DIB is bottom row; GetBitmapBits must return top row first.
+        port_guest_mem.GuestMemSys.wr_u8(bits_va + 0u64, 0xAAu8)
+        port_guest_mem.GuestMemSys.wr_u8(bits_va + 4u64, 0x55u8)
+        let out_va = page + 640u64
+        assert get_bitmap_bits(st.gdi32, dib, 8i32, out_va) == 8i32
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va) == 0x55u8
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va + 4u64) == 0xAAu8
+        let _ = delete_object_gdi(mut st.gdi32, dib)
+        assert get_dib_colors(st.gdi32, dib).is_none()
+
+        // 5. 1bpp PatBlt WHITENESS / BLACKNESS updates monochrome bitmap bits MSB-first.
+        let dc = create_compatible_dc(mut st.gdi32, 0u64)
+        let mono = create_bitmap(mut st.gdi32, 4i32, 4i32, 1u32, 1u32, 0u64)
+        let old = select_object(mut st.gdi32, dc, mono)
+        assert pat_blt(mut st.gdi32, dc, 0i32, 0i32, 4i32, 4i32, WHITENESS) == WIN32_TRUE
+        assert get_bitmap_bits(st.gdi32, mono, 8i32, out_va) == 8i32
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va) == 0xF0u8
+        assert pat_blt(mut st.gdi32, dc, 1i32, 0i32, 2i32, 1i32, BLACKNESS) == WIN32_TRUE
+        assert get_bitmap_bits(st.gdi32, mono, 8i32, out_va) == 8i32
+        assert port_guest_mem.GuestMemSys.rd_u8(out_va) == 0x90u8
+        let _ = select_object(mut st.gdi32, dc, old)
+        let _ = delete_object_gdi(mut st.gdi32, mono)
+        let _ = delete_dc(mut st.gdi32, dc)
+    }
+}

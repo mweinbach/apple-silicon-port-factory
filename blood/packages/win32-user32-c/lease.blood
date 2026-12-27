@@ -54,34 +54,6 @@ priv fn u32c_lease_free_va(va: u64) needs { port_guest_mem.GuestMemSys, User32CS
     }
 }
 
-priv fn u32c_scroll_ctl_set_words_unlocked(
-    hwnd: u64,
-    mask: u32,
-    min: i32,
-    max: i32,
-    page: i32,
-    pos: i32,
-    redraw: i32,
-    as_bool: bool,
-) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
-    let .Some(s) = User32CStateLease.take() else { return .StateUnavailable }
-    if s.destroyed || !scroll_valid(hwnd, SB_CTL, false) {
-        User32CStateLease.put(move s)
-        return .Handled(0u64)
-    }
-    let va = alloc_scroll_info_guest(mut s, mask, min, max, page, pos)
-    User32CStateLease.put(move s)
-    if va == 0u64 { return .Handled(0u64) }
-    let res: i32 = if as_bool {
-        let ok = User32CHost.send_message_checked(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), va.cast_signed()).is_some()
-        if ok { WIN32_TRUE } else { WIN32_FALSE }
-    } else {
-        low_u32(User32CHost.send_message(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), va.cast_signed()).cast_unsigned()).cast_signed()
-    }
-    u32c_lease_free_va(va)
-    .Handled(i32_to_rax(res))
-}
-
 priv fn u32c_create_mdi_unlocked(
     args: MdiCreate,
     parent_h: u64,
@@ -214,103 +186,6 @@ pub fn try_create_mdi_unlocked(
         return .Handled(0u64)
     }
     u32c_create_mdi_unlocked(rd_mdicreate(lpu), parent_h, ansi)
-}
-
-priv fn u32c_owner_draw_unlocked(
-    h: u64,
-    kind: u32,
-    index: u32,
-    state: u32,
-    dc: u64,
-    rect: Rect,
-    data: u64,
-) needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
-    let .Some((parent, id)) = owner_target(h) else { return }
-    let va = u32c_lease_alloc_zero(DRAW_ITEM_SIZE)
-    if va == 0u64 { return }
-    let _ = wr_u32(va + 0u64, kind)
-    let _ = wr_u32(va + 4u64, id)
-    let _ = wr_u32(va + 8u64, index)
-    let _ = wr_u32(va + 12u64, 1u32)
-    let _ = wr_u32(va + 16u64, state)
-    let _ = wr_u64(va + 24u64, h)
-    let _ = wr_u64(va + 32u64, dc)
-    wr_rect(va + 40u64, rect)
-    let _ = wr_u64(va + 56u64, data)
-    let _ = User32CHost.send_message(parent, WM_DRAWITEM, id.to_u64(), va.cast_signed())
-    u32c_lease_free_va(va)
-}
-
-priv fn u32c_paint_control_unlocked(
-    h: u64,
-    msg: u32,
-    wp: u64,
-    is_button: bool,
-) -> User32CUnlockedResult needs { port_guest_mem.GuestMemSys, User32CHost, User32CStateLease } {
-    let live = u32c_lease_check_live()
-    if live < 0i32 { return .StateUnavailable }
-    if live == 0i32 { return .Handled(0u64) }
-    if msg == WM_ERASEBKGND {
-        if is_button {
-            if User32CHost.window_snapshot(h) is .Some(w) && (w.style & BS_TYPEMASK) == BS_OWNERDRAW {
-                if !caret_drawable(wp) { return .Handled(0u64) }
-                let erased = false
-                let c = paint_begin(h, wp)
-                if c.active {
-                    if prepare_paint(h, c, 0u64, WM_CTLCOLORBTN) is .Some(brush) {
-                        erased = User32CHost.fill_rect(c.dc, c.client, brush)
-                    }
-                    paint_end(h, c)
-                }
-                return .Handled(if erased { 1u64 } else { 0u64 })
-            }
-        }
-        return .Handled(1u64)
-    }
-    if wp == 0u64 && msg == WM_PRINTCLIENT { return .Handled(0u64) }
-    let c = paint_begin(h, wp)
-    if c.active {
-        if User32CHost.window_snapshot(h) is .Some(w) {
-            if is_button {
-                let st_opt: Option<ButtonState> = if User32CStateLease.take() is .Some(s) {
-                    let v = s.buttons.lookup(h)
-                    User32CStateLease.put(move s)
-                    v
-                } else { .None }
-                if st_opt is .Some(st) {
-                    let kind = w.style & BS_TYPEMASK
-                    let check = is_check_kind(kind)
-                    let push = kind != BS_GROUPBOX && (!check || (w.style & BS_PUSHLIKE) != 0u32)
-                    if prepare_paint(h, c, st.font, if push { WM_CTLCOLORBTN } else { WM_CTLCOLORSTATIC }) is .Some(brush) {
-                        if kind == BS_OWNERDRAW {
-                            let focused = (st.other_bits & BST_FOCUS.to_u16()) != 0u16
-                            let fl = (if focused { ODS_FOCUS } else { 0u32 }) | (if st.pushed { ODS_SELECTED } else { 0u32 }) | (if w.enabled { 0u32 } else { ODS_DISABLED })
-                            u32c_owner_draw_unlocked(h, ODT_BUTTON, 0u32, fl, c.dc, c.client, 0u64)
-                        } else {
-                            paint_button_non_owner(h, c, w, st, brush)
-                        }
-                    }
-                }
-            } else {
-                let st_opt: Option<StaticState> = if User32CStateLease.take() is .Some(s) {
-                    let v = s.statics.lookup(h)
-                    User32CStateLease.put(move s)
-                    v
-                } else { .None }
-                if st_opt is .Some(st) {
-                    if prepare_paint(h, c, st.font, WM_CTLCOLORSTATIC) is .Some(brush) {
-                        if (w.style & SS_TYPEMASK) == SS_OWNERDRAW {
-                            u32c_owner_draw_unlocked(h, ODT_STATIC, 0u32, if w.enabled { 0u32 } else { ODS_DISABLED }, c.dc, c.client, 0u64)
-                        } else {
-                            paint_static_non_owner(h, c, w, st, brush)
-                        }
-                    }
-                }
-            }
-        }
-        paint_end(h, c)
-    }
-    .Handled(0u64)
 }
 
 priv fn u32c_mdi_get_unlocked(h: u64) -> Option<MdiClient> needs { User32CStateLease } {
@@ -495,9 +370,11 @@ priv fn u32c_mdi_wndproc_unlocked(
         if u32c_mdi_get_unlocked(hwnd) is .Some(c) && c.zoomed != 0u64 {
             let _ = User32CHost.send_message(hwnd, WM_MDIRESTORE, c.zoomed, 0i64)
         }
+        if msg == WM_MDITILE {
+            let _ = u32_show_scroll_bar_u(hwnd, 3i32, WIN32_FALSE)
+        }
         if User32CStateLease.take() is .Some(s) {
             if msg == WM_MDITILE {
-                let _ = u32_show_scroll_bar(mut s, hwnd, 3i32, WIN32_FALSE)
                 let _ = u32_tile_child_windows(mut s, hwnd, low_u32(wp))
             } else {
                 let _ = u32_cascade_child_windows(mut s, hwnd, low_u32(wp))
@@ -671,18 +548,35 @@ pub fn try_dispatch_unlocked(
     if internal_slot_from_va(va) is .Some(slot) {
         if slot == INT_SLOT_ORIGINAL_SCROLL_DRAW {
             if scroll_original_draw_body(a) {
-                if User32CStateLease.take() is .Some(s) {
-                    scroll_update_focus_caret(mut s, a.arg(0u64), false)
-                    User32CStateLease.put(move s)
-                }
+                scroll_update_focus_caret(a.arg(0u64), false)
             }
             return .Handled(0u64)
         }
-        if slot == INT_SLOT_BUTTON_WNDPROC || slot == INT_SLOT_STATIC_WNDPROC {
+        if slot == INT_SLOT_BUTTON_WNDPROC
+            || slot == INT_SLOT_EDIT_WNDPROC
+            || slot == INT_SLOT_STATIC_WNDPROC
+            || slot == INT_SLOT_DEFAULT_CTRL_WNDPROC
+            || slot == INT_SLOT_COMBO_WNDPROC
+            || slot == INT_SLOT_LIST_WNDPROC
+            || slot == INT_SLOT_SCROLL_WNDPROC
+        {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            let hwnd = a.arg(0u64)
             let msg = a.u32(1u64)
-            if msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_ERASEBKGND {
-                return u32c_paint_control_unlocked(a.arg(0u64), msg, a.arg(2u64), slot == INT_SLOT_BUTTON_WNDPROC)
+            let wp = a.arg(2u64)
+            let lp = a.i64(3u64)
+            let r: i64 = match slot {
+                INT_SLOT_BUTTON_WNDPROC => button_wndproc_u(hwnd, msg, wp, lp)
+                INT_SLOT_EDIT_WNDPROC => edit_wndproc_u(hwnd, msg, wp, lp)
+                INT_SLOT_STATIC_WNDPROC => static_wndproc_u(hwnd, msg, wp, lp)
+                INT_SLOT_DEFAULT_CTRL_WNDPROC => default_control_wndproc_u(hwnd, msg, wp, lp)
+                INT_SLOT_COMBO_WNDPROC => combo_wndproc_u(hwnd, msg, wp, lp)
+                INT_SLOT_LIST_WNDPROC => list_wndproc_u(hwnd, msg, wp, lp)
+                _ => scroll_wndproc_u(hwnd, msg, wp, lp)
             }
+            return .Handled(i64_to_rax(r))
         }
         if slot == INT_SLOT_MDI_WNDPROC {
             return u32c_mdi_wndproc_unlocked(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64))
@@ -701,6 +595,18 @@ pub fn try_dispatch_unlocked(
         }
         9u64 | 10u64 => u32c_mdi_frame_unlocked(a.arg(0u64), a.arg(1u64), a.u32(2u64), a.arg(3u64), a.i64(4u64), id == 9u64)
         11u64 | 12u64 => u32c_mdi_child_unlocked(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64), id == 11u64)
+        16u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(i64_to_rax(u32_edit_wndproc_ansi_u(a.arg(0u64), a.u32(1u64), a.arg(2u64), a.i64(3u64))))
+        }
+        17u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(i32_to_rax(u32_enable_scroll_bar_u(a.arg(0u64), a.i32(1u64), a.u32(2u64))))
+        }
         18u64 => u32c_end_dwp_unlocked(a.arg(0u64))
         29u64 => .Handled(u32_get_list_box_info(a.arg(0u64)).to_u64())
         30u64 => {
@@ -728,20 +634,28 @@ pub fn try_dispatch_unlocked(
             .Handled(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
         }
         39u64 => {
-            if a.i32(1u64) != SB_CTL { return .Fallback }
             let live = u32c_lease_check_live()
             if live < 0i32 { return .StateUnavailable }
-            if live == 0i32 || !scroll_valid(a.arg(0u64), SB_CTL, false) { return .Handled(0u64) }
-            let r = User32CHost.send_message(a.arg(0u64), SBM_SETSCROLLINFO, a.i32(3u64).cast_unsigned().to_u64(), a.arg(2u64).cast_signed())
-            .Handled(i32_to_rax(low_u32(r.cast_unsigned()).cast_signed()))
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(i32_to_rax(u32_set_scroll_info_u(a.arg(0u64), a.i32(1u64), a.arg(2u64), a.i32(3u64))))
         }
         40u64 => {
-            if a.i32(1u64) != SB_CTL { return .Fallback }
-            u32c_scroll_ctl_set_words_unlocked(a.arg(0u64), SIF_POS | SIF_RETURNPREV, 0i32, 0i32, 0i32, a.i32(2u64), a.i32(3u64), false)
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(i32_to_rax(u32_set_scroll_pos_u(a.arg(0u64), a.i32(1u64), a.i32(2u64), a.i32(3u64))))
         }
         41u64 => {
-            if a.i32(1u64) != SB_CTL { return .Fallback }
-            u32c_scroll_ctl_set_words_unlocked(a.arg(0u64), SIF_RANGE, a.i32(2u64), a.i32(3u64), 0i32, 0i32, a.i32(4u64), true)
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(i32_to_rax(u32_set_scroll_range_u(a.arg(0u64), a.i32(1u64), a.i32(2u64), a.i32(3u64), a.i32(4u64))))
+        }
+        44u64 => {
+            let live = u32c_lease_check_live()
+            if live < 0i32 { return .StateUnavailable }
+            if live == 0i32 { return .Handled(0u64) }
+            .Handled(i32_to_rax(u32_show_scroll_bar_u(a.arg(0u64), a.i32(1u64), a.i32(2u64))))
         }
         _ => .Fallback
     }

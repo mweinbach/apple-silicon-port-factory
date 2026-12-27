@@ -200,6 +200,64 @@ priv fn build_sanitized_child_envp(
     move out
 }
 
+priv const SYSTEM32_CORE_BUILTINS: str = "kernel32.dll=builtin,kernelbase.dll=builtin,ntdll.dll=builtin,advapi32.dll=builtin,user32.dll=builtin,ucrtbase.dll=builtin"
+
+priv fn contains_ascii_icase_path(haystack: str, needle_lower: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle_lower)
+    if nb.is_empty() || hb.len() < nb.len() { return false }
+    let limit = hb.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        let j: u64 = 0u64
+        while j < nb.len() {
+            let c = hb[i + j]
+            let lc = if c == 0x5Cu8 {
+                0x2Fu8
+            } else if c >= 0x41u8 && c <= 0x5Au8 {
+                c + 32u8
+            } else {
+                c
+            }
+            if lc != nb[j] { ok = false; break }
+            j += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// When launching a PE located under `Windows/System32`, pin the core
+/// materialized OS DLLs to builtin routing so empty placeholder files placed in
+/// the virtual `System32` directory do not shadow native `kernel32`/`ntdll`/CRT
+/// exports (e.g. `C:\Windows\System32\Rundll32.exe`).
+priv fn apply_system32_builtin_overrides(
+    mut envp: Vec<str>,
+    exe_win_path: str,
+    exe_host_path: str,
+) {
+    let in_sys32 = contains_ascii_icase_path(exe_win_path, "/windows/system32/")
+        || contains_ascii_icase_path(exe_host_path, "/windows/system32/")
+    if !in_sys32 { return }
+    let prefix = "PORT_BUILTIN_OVERRIDES="
+    for i in 0u64..envp.len() {
+        let entry = envp[i]
+        if entry.starts_with(prefix) {
+            let rest = entry[prefix.len()..entry.len()]
+            let merged = if rest.is_empty() {
+                SYSTEM32_CORE_BUILTINS.clone()
+            } else {
+                "$rest,$SYSTEM32_CORE_BUILTINS"
+            }
+            envp[i] = "$prefix$merged"
+            return
+        }
+    }
+    envp.push("$prefix$SYSTEM32_CORE_BUILTINS")
+}
+
 priv fn query_self_exe() -> Result<str, i32> needs { CliProcFfi } {
     let buf = Vec.zeroed_u8(4096u64)
     let out_len: u32 = 0u32
@@ -451,6 +509,7 @@ priv fn handle_spawn_pe_async(
 
     let encoded_env = encode_guest_env_hex(env_pairs.view_of())
     let envp = build_sanitized_child_envp(encoded_env, win_dir, windowed)
+    apply_system32_builtin_overrides(mut envp, exe_win_path, exe_host_path)
     let packed_argv = pack_strv(argv.view_of())
     let packed_envp = pack_strv(envp.view_of())
     let self_bytes = std.bytes.of_str(self_exe)
@@ -553,4 +612,19 @@ priv fn handle_async_process_subop(
         }
         _ => fail_spawn_rep(rep_ptr, WIN32_ERR_NOT_SUPPORTED, port_wave_abi.WAVE_HOST_NOT_SUPPORTED)
     }
+}
+
+
+test "async_proc_system32_builtin_overrides" {
+    let e1: Vec<str> = ["FOO=1"]
+    apply_system32_builtin_overrides(mut e1, "C:\\Games\\app.exe", "/tmp/app.exe")
+    assert e1.len() == 1u64
+
+    let e2: Vec<str> = []
+    apply_system32_builtin_overrides(mut e2, "C:\\Windows\\System32\\Rundll32.exe", "/tmp/r.exe")
+    assert e2.len() == 1u64 && e2[0u64].starts_with("PORT_BUILTIN_OVERRIDES=") && e2[0u64].contains("kernel32.dll=builtin")
+
+    let e3: Vec<str> = ["PORT_BUILTIN_OVERRIDES=foo.dll=native"]
+    apply_system32_builtin_overrides(mut e3, "", "/drive_c/windows/system32/cmd.exe")
+    assert e3.len() == 1u64 && e3[0u64].starts_with("PORT_BUILTIN_OVERRIDES=foo.dll=native,")
 }

@@ -172,8 +172,8 @@ priv fn scroll_invalidate(hwnd: u64, bar: i32) needs { User32CHost } {
     }
 }
 
-pub fn u32_show_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, show: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if s.destroyed || !scroll_valid(hwnd, bar, true) { return WIN32_FALSE }
+priv fn u32_show_scroll_bar_u(hwnd: u64, bar: i32, show: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    if u32c_is_destroyed() || !scroll_valid(hwnd, bar, true) { return WIN32_FALSE }
     if bar == SB_CTL {
         let _ = User32CHost.show_window(hwnd, if show != 0i32 { SW_SHOW } else { SW_HIDE })
         return WIN32_TRUE
@@ -181,7 +181,7 @@ pub fn u32_show_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, show: i32) 
     let .Some(w) = User32CHost.window_snapshot(hwnd) else { return WIN32_FALSE }
     let bits = if bar == SB_HORZ { WS_HSCROLL } else if bar == SB_VERT { WS_VSCROLL } else { WS_HSCROLL | WS_VSCROLL }
     if show != 0i32 || (w.style & bits) != 0u32 {
-        let _ = get_bar(mut s, hwnd, if bar == SB_BOTH { SB_HORZ } else { bar }, true)
+        let _ = u32c_bar_get(hwnd, if bar == SB_BOTH { SB_HORZ } else { bar }, true)
     }
     let next_style = if show != 0i32 { w.style | bits } else { w.style & (bits ^ std.u32.MAX) }
     if next_style == w.style { return WIN32_TRUE }
@@ -193,24 +193,24 @@ pub fn u32_show_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, show: i32) 
     if ok { WIN32_TRUE } else { WIN32_FALSE }
 }
 
-priv fn enable_one_bar(mut s: User32CState, hwnd: u64, bar: i32, flags: u32) -> Option<bool> needs { User32CHost } {
-    let .Some(b) = get_bar(mut s, hwnd, bar, true) else { return .None }
+priv fn enable_one_bar(hwnd: u64, bar: i32, flags: u32) -> Option<bool> needs { User32CHost , User32CStateLease } {
+    let .Some(b) = u32c_bar_get(hwnd, bar, true) else { return .None }
     let changed = b.arrows != flags
     b.arrows = flags
-    put_bar(mut s, hwnd, bar, b)
+    u32c_bar_put(hwnd, bar, b)
     .Some(changed)
 }
 
-pub fn u32_enable_scroll_bar(mut s: User32CState, hwnd: u64, bar: i32, flags_in: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if s.destroyed || !scroll_valid(hwnd, bar, true) { return WIN32_FALSE }
+priv fn u32_enable_scroll_bar_u(hwnd: u64, bar: i32, flags_in: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    if u32c_is_destroyed() || !scroll_valid(hwnd, bar, true) { return WIN32_FALSE }
     let flags = flags_in & ESB_DISABLE_BOTH
     let changed = false
     if bar == SB_BOTH {
-        let v = enable_one_bar(mut s, hwnd, SB_VERT, flags) ?? false
-        let h = enable_one_bar(mut s, hwnd, SB_HORZ, flags) ?? false
+        let v = enable_one_bar(hwnd, SB_VERT, flags) ?? false
+        let h = enable_one_bar(hwnd, SB_HORZ, flags) ?? false
         changed = h || v
     } else {
-        let .Some(c) = enable_one_bar(mut s, hwnd, bar, flags) else {
+        let .Some(c) = enable_one_bar(hwnd, bar, flags) else {
             set_last_error(ERR_INVALID_PARAMETER)
             return WIN32_FALSE
         }
@@ -266,13 +266,13 @@ priv fn write_scroll_info(info: u64, size: u32, mask: u32, min: i32, max: i32, p
     if (mask & SIF_ALL) != 0u32 { WIN32_TRUE } else { WIN32_FALSE }
 }
 
-priv fn read_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn read_scroll_info(hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some((size, mask)) = scroll_header(info) else { return WIN32_FALSE }
     if !guest_valid(info, size.to_u64(), true) {
         set_last_error(ERR_NOACCESS)
         return WIN32_FALSE
     }
-    let .Some(b) = get_bar(mut s, hwnd, bar, false) else { return WIN32_FALSE }
+    let .Some(b) = u32c_bar_get(hwnd, bar, false) else { return WIN32_FALSE }
     write_scroll_info(info, size, mask, b.min, b.max, b.page, b.pos, bar_track_pos(b))
 }
 
@@ -317,19 +317,21 @@ pub fn sb_get_parms(mut s: User32CState, hwnd: u64, bar: i32, sb_data: u64, info
 
 pub fn nt_get_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
     if !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
-    read_scroll_info(mut s, hwnd, bar, info)
+    let m = u32c_box_enter(mut s)
+    let r = provide { LocalU32CLease(m.share()) } { read_scroll_info(hwnd, bar, info) }
+    u32c_box_exit(move m, mut s)
+    r
 }
 
-pub fn u32_get_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn u32_get_scroll_info_u(hwnd: u64, bar: i32, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
     if bar == SB_CTL {
         return low_u32(User32CHost.send_message(hwnd, SBM_GETSCROLLINFO, 0u64, info.cast_signed()).cast_unsigned()).cast_signed()
     }
-    read_scroll_info(mut s, hwnd, bar, info)
+    read_scroll_info(hwnd, bar, info)
 }
 
 priv fn scroll_update_words(
-    mut s: User32CState,
     hwnd: u64,
     bar: i32,
     mask: u32,
@@ -338,8 +340,8 @@ priv fn scroll_update_words(
     in_page: i32,
     in_pos: i32,
     redraw: i32,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(b) = get_bar(mut s, hwnd, bar, true) else { return .None }
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(b) = u32c_bar_get(hwnd, bar, true) else { return .None }
     let old_pos = b.pos
     let changed = false
     let vis_opt: Option<i32> = .None
@@ -387,15 +389,15 @@ priv fn scroll_update_words(
         }
     }
     let result = if (mask & SIF_RETURNPREV) != 0u32 { old_pos } else { b.pos }
-    put_bar(mut s, hwnd, bar, b)
+    u32c_bar_put(hwnd, bar, b)
     if vis_opt is .Some(v) {
-        let _ = u32_show_scroll_bar(mut s, hwnd, bar, v)
+        let _ = u32_show_scroll_bar_u(hwnd, bar, v)
     }
     if en_opt is .Some(e) && User32CHost.is_window_visible(hwnd) {
         let _ = User32CHost.enable_window(hwnd, e != 0i32)
     }
     if bar == SB_CTL && User32CHost.focus_window() == hwnd {
-        scroll_update_focus_caret(mut s, hwnd, false)
+        scroll_update_focus_caret(hwnd, false)
     }
     if repaint && User32CHost.window_exists(hwnd) {
         scroll_invalidate(hwnd, bar)
@@ -418,13 +420,13 @@ priv fn scroll_update_words(
     .Some(result)
 }
 
-priv fn scroll_update_from_guest(mut s: User32CState, hwnd: u64, bar: i32, info: u64, redraw: i32) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_update_from_guest(hwnd: u64, bar: i32, info: u64, redraw: i32) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some((_size, mask)) = scroll_header(info) else { return .None }
     let in_min = rd_i32(info + 8u64) ?? 0i32
     let in_max = rd_i32(info + 12u64) ?? 0i32
     let in_page = rd_i32(info + 16u64) ?? 0i32
     let in_pos = rd_i32(info + 20u64) ?? 0i32
-    scroll_update_words(mut s, hwnd, bar, mask, in_min, in_max, in_page, in_pos, redraw)
+    scroll_update_words(hwnd, bar, mask, in_min, in_max, in_page, in_pos, redraw)
 }
 
 priv fn alloc_scroll_info_guest(mut s: User32CState, mask: u32, min: i32, max: i32, page: i32, pos: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -439,31 +441,31 @@ priv fn alloc_scroll_info_guest(mut s: User32CState, mask: u32, min: i32, max: i
     va
 }
 
-pub fn scroll_set_info_words(mut s: User32CState, hwnd: u64, bar: i32, mask: u32, min: i32, max: i32, page: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_set_info_words_u(hwnd: u64, bar: i32, mask: u32, min: i32, max: i32, page: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if !scroll_valid(hwnd, bar, false) { return 0i32 }
     if bar == SB_CTL {
-        let va = alloc_scroll_info_guest(mut s, mask, min, max, page, pos)
+        let va = u32c_alloc_scroll_info(mask, min, max, page, pos)
         if va == 0u64 { return 0i32 }
         let r = User32CHost.send_message(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), va.cast_signed())
-        guest_vm_free(mut s, va)
+        u32c_lease_free_va(va)
         return low_u32(r.cast_unsigned()).cast_signed()
     }
-    scroll_update_words(mut s, hwnd, bar, mask, min, max, page, pos, redraw) ?? 0i32
+    scroll_update_words(hwnd, bar, mask, min, max, page, pos, redraw) ?? 0i32
 }
 
-pub fn u32_set_scroll_info(mut s: User32CState, hwnd: u64, bar: i32, info: u64, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if s.destroyed || !scroll_valid(hwnd, bar, false) { return 0i32 }
+priv fn u32_set_scroll_info_u(hwnd: u64, bar: i32, info: u64, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    if u32c_is_destroyed() || !scroll_valid(hwnd, bar, false) { return 0i32 }
     if bar == SB_CTL {
         return low_u32(User32CHost.send_message(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), info.cast_signed()).cast_unsigned()).cast_signed()
     }
-    scroll_update_from_guest(mut s, hwnd, bar, info, redraw) ?? 0i32
+    scroll_update_from_guest(hwnd, bar, info, redraw) ?? 0i32
 }
 
-pub fn scroll_sync_standard(mut s: User32CState, h: u64, bar: i32, count: i32, page: i32, pos: i32, disable_no_scroll: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let old = get_bar(mut s, h, bar, false)
+priv fn scroll_sync_standard_u(h: u64, bar: i32, count: i32, page: i32, pos: i32, disable_no_scroll: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let old = u32c_bar_get(h, bar, false)
     let mask = if disable_no_scroll { 0x0Fu32 } else { 0x07u32 }
-    let _ = scroll_set_info_words(mut s, h, bar, mask, 0i32, max_i32(sat_sub_i32(count, 1i32), 0i32), page, pos, WIN32_FALSE)
-    let cur = get_bar(mut s, h, bar, false)
+    let _ = scroll_set_info_words_u(h, bar, mask, 0i32, max_i32(sat_sub_i32(count, 1i32), 0i32), page, pos, WIN32_FALSE)
+    let cur = u32c_bar_get(h, bar, false)
     let changed = match (old, cur) {
         (.Some(a), .Some(b)) => a.min != b.min || a.max != b.max || a.page != b.page || a.pos != b.pos
         (.None, .None) => false
@@ -474,25 +476,25 @@ pub fn scroll_sync_standard(mut s: User32CState, h: u64, bar: i32, count: i32, p
     }
 }
 
-pub fn u32_get_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn u32_get_scroll_pos_u(hwnd: u64, bar: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if !scroll_valid(hwnd, bar, false) { return 0i32 }
     if bar == SB_CTL {
         return low_u32(User32CHost.send_message(hwnd, SBM_GETPOS, 0u64, 0i64).cast_unsigned()).cast_signed()
     }
-    if get_bar(mut s, hwnd, bar, false) is .Some(b) { b.pos } else { 0i32 }
+    if u32c_bar_get(hwnd, bar, false) is .Some(b) { b.pos } else { 0i32 }
 }
 
-pub fn u32_set_scroll_pos(mut s: User32CState, hwnd: u64, bar: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if s.destroyed { return 0i32 }
-    scroll_set_info_words(mut s, hwnd, bar, SIF_POS | SIF_RETURNPREV, 0i32, 0i32, 0i32, pos, redraw)
+priv fn u32_set_scroll_pos_u(hwnd: u64, bar: i32, pos: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    if u32c_is_destroyed() { return 0i32 }
+    scroll_set_info_words_u(hwnd, bar, SIF_POS | SIF_RETURNPREV, 0i32, 0i32, 0i32, pos, redraw)
 }
 
-priv fn read_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn read_scroll_range(hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if (min_ptr != 0u64 && !guest_valid(min_ptr, 4u64, true)) || (max_ptr != 0u64 && !guest_valid(max_ptr, 4u64, true)) {
         set_last_error(ERR_NOACCESS)
         return WIN32_FALSE
     }
-    let bounds = get_bar(mut s, hwnd, bar, false)
+    let bounds = u32c_bar_get(hwnd, bar, false)
     if bounds.is_none() && bar == SB_CTL { return WIN32_FALSE }
     let lo = if bounds is .Some(b) { b.min } else { 0i32 }
     let hi = if bounds is .Some(b) { b.max } else { 0i32 }
@@ -501,41 +503,41 @@ priv fn read_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min_ptr: u64
     WIN32_TRUE
 }
 
-pub fn u32_get_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn u32_get_scroll_range_u(hwnd: u64, bar: i32, min_ptr: u64, max_ptr: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
     if bar == SB_CTL {
         return low_u32(User32CHost.send_message(hwnd, SBM_GETRANGE, min_ptr, max_ptr.cast_signed()).cast_unsigned()).cast_signed()
     }
-    read_scroll_range(mut s, hwnd, bar, min_ptr, max_ptr)
+    read_scroll_range(hwnd, bar, min_ptr, max_ptr)
 }
 
-pub fn scroll_get_range_pair(mut s: User32CState, hwnd: u64, bar: i32) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_get_range_pair_u(hwnd: u64, bar: i32) -> Option<(i32, i32)> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if !scroll_valid(hwnd, bar, false) { return .None }
     if bar == SB_CTL {
-        let va = guest_vm_alloc_zero(mut s, 8u64)
+        let va = u32c_lease_alloc_zero(8u64)
         if va == 0u64 { return .None }
         let ok = User32CHost.send_message(hwnd, SBM_GETRANGE, va, (va + 4u64).cast_signed()) != 0i64
         let lo = rd_i32(va) ?? 0i32
         let hi = rd_i32(va + 4u64) ?? 0i32
-        guest_vm_free(mut s, va)
+        u32c_lease_free_va(va)
         return if ok { .Some((lo, hi)) } else { .None }
     }
-    match get_bar(mut s, hwnd, bar, false) {
+    match u32c_bar_get(hwnd, bar, false) {
         .Some(b) => .Some((b.min, b.max))
         .None => .Some((0i32, 0i32))
     }
 }
 
-pub fn u32_set_scroll_range(mut s: User32CState, hwnd: u64, bar: i32, min: i32, max: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if s.destroyed || !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
+priv fn u32_set_scroll_range_u(hwnd: u64, bar: i32, min: i32, max: i32, redraw: i32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    if u32c_is_destroyed() || !scroll_valid(hwnd, bar, false) { return WIN32_FALSE }
     if bar == SB_CTL {
-        let va = alloc_scroll_info_guest(mut s, SIF_RANGE, min, max, 0i32, 0i32)
+        let va = u32c_alloc_scroll_info(SIF_RANGE, min, max, 0i32, 0i32)
         if va == 0u64 { return WIN32_FALSE }
         let ok = User32CHost.send_message_checked(hwnd, SBM_SETSCROLLINFO, redraw.cast_unsigned().to_u64(), va.cast_signed()).is_some()
-        guest_vm_free(mut s, va)
+        u32c_lease_free_va(va)
         return if ok { WIN32_TRUE } else { WIN32_FALSE }
     }
-    if scroll_update_words(mut s, hwnd, bar, SIF_RANGE, min, max, 0i32, 0i32, redraw).is_some() {
+    if scroll_update_words(hwnd, bar, SIF_RANGE, min, max, 0i32, 0i32, redraw).is_some() {
         WIN32_TRUE
     } else {
         WIN32_FALSE
@@ -589,9 +591,9 @@ priv fn scroll_layout_pos(l: ScrollLayout, pt: i32, b: ScrollBarState) -> i32 {
     b.min + scroll_scale(offset, bar_last(b) - b.min, pixels.to_i64())
 }
 
-priv fn scroll_geometry(mut s: User32CState, hwnd: u64, bar: i32) -> Option<ScrollBarInfo> needs { User32CHost } {
+priv fn scroll_geometry(hwnd: u64, bar: i32) -> Option<ScrollBarInfo> needs { User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(hwnd) else { return .None }
-    let .Some(b) = get_bar(mut s, hwnd, bar, true) else { return .None }
+    let .Some(b) = u32c_bar_get(hwnd, bar, true) else { return .None }
     let .Some(origin) = User32CHost.client_origin_screen(hwnd) else { return .None }
     let .Some((width, height)) = User32CHost.client_size(hwnd) else { return .None }
     let r = Rect.new(origin.x, origin.y, sat_add_i32(origin.x, width), sat_add_i32(origin.y, height))
@@ -636,7 +638,7 @@ priv fn scroll_geometry(mut s: User32CState, hwnd: u64, bar: i32) -> Option<Scro
     })
 }
 
-priv fn scroll_bar_info(mut s: User32CState, hwnd: u64, bar: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_bar_info(hwnd: u64, bar: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if out == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -653,7 +655,7 @@ priv fn scroll_bar_info(mut s: User32CState, hwnd: u64, bar: i32, out: u64) -> i
         set_last_error(ERR_NOACCESS)
         return WIN32_FALSE
     }
-    let .Some(info) = scroll_geometry(mut s, hwnd, bar) else { return WIN32_FALSE }
+    let .Some(info) = scroll_geometry(hwnd, bar) else { return WIN32_FALSE }
     let _ = wr_u32(out + 0u64, info.size)
     wr_rect(out + 4u64, info.rect)
     let _ = wr_i32(out + 20u64, info.line)
@@ -666,7 +668,7 @@ priv fn scroll_bar_info(mut s: User32CState, hwnd: u64, bar: i32, out: u64) -> i
     WIN32_TRUE
 }
 
-pub fn u32_get_scroll_bar_info(mut s: User32CState, hwnd: u64, id: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn u32_get_scroll_bar_info_u(hwnd: u64, id: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let bar = if id == OBJID_CLIENT { SB_CTL } else if id == OBJID_HSCROLL { SB_HORZ } else if id == OBJID_VSCROLL { SB_VERT } else {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -675,7 +677,7 @@ pub fn u32_get_scroll_bar_info(mut s: User32CState, hwnd: u64, id: i32, out: u64
     if bar == SB_CTL {
         return low_u32(User32CHost.send_message(hwnd, SBM_GETSCROLLBARINFO, 0u64, out.cast_signed()).cast_unsigned()).cast_signed()
     }
-    scroll_bar_info(mut s, hwnd, bar, out)
+    scroll_bar_info(hwnd, bar, out)
 }
 
 pub fn scroll_tracked_position(s: User32CState, hwnd: u64, bar: i32, wp: u64) -> Option<i32> {
@@ -700,7 +702,7 @@ priv fn scroll_notify(hwnd: u64, bar: i32, code: u32, pos: i32) needs { User32CH
     let _ = User32CHost.send_message(owner, msg, wp, ctrl)
 }
 
-priv fn scroll_repeat(mut s: User32CState, hwnd: u64, bar: i32, part: u64, first: bool) needs { User32CHost } {
+priv fn scroll_repeat(hwnd: u64, bar: i32, part: u64, first: bool) needs { User32CHost , User32CStateLease } {
     let code: u32 = if part == SB_TOP_ARROW { 0u32 }
         else if part == SB_BOTTOM_ARROW { 1u32 }
         else if part == SB_TOP_TRACK { 2u32 }
@@ -708,30 +710,30 @@ priv fn scroll_repeat(mut s: User32CState, hwnd: u64, bar: i32, part: u64, first
         else { return }
     scroll_notify(hwnd, bar, code, 0i32)
     if User32CHost.get_capture() == hwnd {
-        if get_bar(mut s, hwnd, bar, false) is .Some(b) && b.track.active && b.track.part == part && b.track.pressed {
+        if u32c_bar_get(hwnd, bar, false) is .Some(b) && b.track.active && b.track.part == part && b.track.pressed {
             User32CHost.set_system_timer(hwnd, SCROLL_TIMER, if first { 200u32 } else { 50u32 })
         }
     }
 }
 
-priv fn scroll_stop(mut s: User32CState, hwnd: u64, bar: i32) needs { User32CHost } {
+priv fn scroll_stop(hwnd: u64, bar: i32) needs { User32CHost , User32CStateLease } {
     let kill = false
-    if get_bar(mut s, hwnd, bar, false) is .Some(b0) {
+    if u32c_bar_get(hwnd, bar, false) is .Some(b0) {
         let b = b0
         if b.track.active && b.track.part != SB_THUMB { kill = true }
         b.track = ScrollTrack {}
-        put_bar(mut s, hwnd, bar, b)
+        u32c_bar_put(hwnd, bar, b)
     }
     if kill {
         User32CHost.kill_system_timer(hwnd, SCROLL_TIMER)
     }
 }
 
-priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64) needs { User32CHost } {
+priv fn scroll_mouse(hwnd: u64, bar: i32, msg: u32, lp: i64) needs { User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
-    let .Some(b) = get_bar(mut s, hwnd, bar, false) else { return }
+    let .Some(b) = u32c_bar_get(hwnd, bar, false) else { return }
     if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
-        scroll_stop(mut s, hwnd, bar)
+        scroll_stop(hwnd, bar)
         if msg == WM_CANCELMODE && User32CHost.get_capture() == hwnd {
             User32CHost.release_capture()
         }
@@ -739,9 +741,9 @@ priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64
     }
     if msg == WM_SYSTIMER {
         if b.track.active && b.track.pressed && User32CHost.get_capture() == hwnd {
-            scroll_repeat(mut s, hwnd, bar, b.track.part, false)
+            scroll_repeat(hwnd, bar, b.track.part, false)
         } else {
-            scroll_stop(mut s, hwnd, bar)
+            scroll_stop(hwnd, bar)
         }
         return
     }
@@ -755,7 +757,7 @@ priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64
         width = cw
         height = ch
     } else {
-        let .Some(g) = scroll_geometry(mut s, hwnd, bar) else { return }
+        let .Some(g) = scroll_geometry(hwnd, bar) else { return }
         if msg != WM_LBUTTONDOWN {
             let .Some(origin) = User32CHost.client_origin_screen(hwnd) else { return }
             x = sat_add_i32(x, origin.x)
@@ -782,7 +784,7 @@ priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64
         if !User32CHost.window_exists(hwnd) { return }
         let _ = User32CHost.set_capture(hwnd)
         if User32CHost.get_capture() != hwnd { return }
-        if get_bar(mut s, hwnd, bar, false) is .Some(st0) {
+        if u32c_bar_get(hwnd, bar, false) is .Some(st0) {
             let st = st0
             st.track = ScrollTrack {
                 active: true,
@@ -791,9 +793,9 @@ priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64
                 pos: st.pos,
                 pressed: true,
             }
-            put_bar(mut s, hwnd, bar, st)
+            u32c_bar_put(hwnd, bar, st)
         }
-        scroll_repeat(mut s, hwnd, bar, part, true)
+        scroll_repeat(hwnd, bar, part, true)
     } else if msg == WM_MOUSEMOVE && User32CHost.get_capture() == hwnd {
         if !b.track.active { return }
         let t = b.track
@@ -801,23 +803,23 @@ priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64
             let pos = scroll_layout_pos(layout, sat_sub_i32(pt, t.grab_offset), b)
             if pos == t.pos { return }
             t.pos = pos
-            if get_bar(mut s, hwnd, bar, false) is .Some(st0) {
+            if u32c_bar_get(hwnd, bar, false) is .Some(st0) {
                 let st = st0
                 st.track = t
-                put_bar(mut s, hwnd, bar, st)
+                u32c_bar_put(hwnd, bar, st)
             }
             scroll_notify(hwnd, bar, 5u32, pos)
         } else {
             let pressed = inside && scroll_layout_hit(layout, pt) == t.part
             if t.pressed == pressed { return }
             t.pressed = pressed
-            if get_bar(mut s, hwnd, bar, false) is .Some(st0) {
+            if u32c_bar_get(hwnd, bar, false) is .Some(st0) {
                 let st = st0
                 st.track = t
-                put_bar(mut s, hwnd, bar, st)
+                u32c_bar_put(hwnd, bar, st)
             }
             if pressed {
-                scroll_repeat(mut s, hwnd, bar, t.part, false)
+                scroll_repeat(hwnd, bar, t.part, false)
             } else {
                 User32CHost.kill_system_timer(hwnd, SCROLL_TIMER)
             }
@@ -828,7 +830,7 @@ priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64
         if t.part == SB_THUMB {
             scroll_notify(hwnd, bar, 4u32, t.pos)
         }
-        scroll_stop(mut s, hwnd, bar)
+        scroll_stop(hwnd, bar)
         if User32CHost.get_capture() == hwnd {
             User32CHost.release_capture()
         }
@@ -841,7 +843,7 @@ priv fn scroll_mouse(mut s: User32CState, hwnd: u64, bar: i32, msg: u32, lp: i64
     }
 }
 
-pub fn scroll_window_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { User32CHost } {
+priv fn scroll_window_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { User32CHost , User32CStateLease } {
     if msg == WM_NCHITTEST {
         let .Some(w) = User32CHost.window_snapshot(h) else { return .None }
         if (w.style & (WS_HSCROLL | WS_VSCROLL)) == 0u32 { return .None }
@@ -851,12 +853,12 @@ pub fn scroll_window_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp:
         let .Some(wr) = User32CHost.window_rect_screen(h) else { return .None }
         if !Rect.contains(wr, x, y) { return .None }
         if (w.style & WS_HSCROLL) != 0u32 {
-            if scroll_geometry(mut s, h, SB_HORZ) is .Some(g) && Rect.contains(g.rect, x, y) {
+            if scroll_geometry(h, SB_HORZ) is .Some(g) && Rect.contains(g.rect, x, y) {
                 return .Some(HTHSCROLL)
             }
         }
         if (w.style & WS_VSCROLL) != 0u32 {
-            if scroll_geometry(mut s, h, SB_VERT) is .Some(g) && Rect.contains(g.rect, x, y) {
+            if scroll_geometry(h, SB_VERT) is .Some(g) && Rect.contains(g.rect, x, y) {
                 return .Some(HTVSCROLL)
             }
         }
@@ -872,16 +874,14 @@ pub fn scroll_window_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp:
         let bit = if bar == SB_HORZ { WS_HSCROLL } else { WS_VSCROLL }
         let .Some(w) = User32CHost.window_snapshot(h) else { return .None }
         if (w.style & bit) == 0u32 { return .None }
-        if get_bar(mut s, h, bar, true).is_none() { return .None }
-        scroll_mouse(mut s, h, bar, WM_LBUTTONDOWN, lp)
+        if u32c_bar_get(h, bar, true).is_none() { return .None }
+        scroll_mouse(h, bar, WM_LBUTTONDOWN, lp)
         return .Some(0i64)
     }
     if msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP || msg == WM_CANCELMODE || msg == WM_CAPTURECHANGED || msg == WM_SYSTIMER {
         if msg == WM_SYSTIMER && wp != SCROLL_TIMER { return .None }
-        let .Some(entry) = s.scroll_bars.get_view(h) else { return .None }
-        if !entry.has_standard { return .None }
-        let bar = if entry.horz.track.active { SB_HORZ } else if entry.vert.track.active { SB_VERT } else { return .None }
-        scroll_mouse(mut s, h, bar, msg, lp)
+        let .Some(bar) = u32c_bar_active_std_track(h) else { return .None }
+        scroll_mouse(h, bar, msg, lp)
         return .Some(0i64)
     }
     .None
@@ -900,10 +900,10 @@ priv fn scroll_align(hwnd: u64, lp: i64) needs { port_guest_mem.GuestMemSys, Use
     let _ = User32CHost.move_window(hwnd, x, y, width, height, false)
 }
 
-priv fn scroll_update_focus_caret(mut s: User32CState, hwnd: u64, entering: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_update_focus_caret(hwnd: u64, entering: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
     if (w.style & (SBS_SIZEBOX | SBS_SIZEGRIP)) != 0u32 { return }
-    let .Some(b) = get_bar(mut s, hwnd, SB_CTL, false) else { return }
+    let .Some(b) = u32c_bar_get(hwnd, SB_CTL, false) else { return }
     let (width, height) = User32CHost.client_size(hwnd) ?? (0i32, 0i32)
     let vert = (w.style & SBS_VERT) != 0u32
     let layout = scroll_layout_new(hwnd, if vert { height } else { width }, b)
@@ -911,7 +911,7 @@ priv fn scroll_update_focus_caret(mut s: User32CState, hwnd: u64, entering: bool
     let y = if vert { layout.thumb + 1i32 } else { 1i32 }
     let cx = if vert { width - 2i32 } else { layout.size - 2i32 }
     let cy = if vert { layout.size - 2i32 } else { height - 2i32 }
-    let old = caret_info(s, current_tid())
+    let old = u32c_caret_info(current_tid())
     let same_hwnd = false
     let same_size = false
     if old is .Some((oh, or_rect, _vis)) && oh == hwnd {
@@ -920,15 +920,15 @@ priv fn scroll_update_focus_caret(mut s: User32CState, hwnd: u64, entering: bool
     }
     if cx <= 0i32 || cy <= 0i32 {
         if same_hwnd {
-            let _ = caret_destroy_impl(mut s, .Some(hwnd))
+            u32c_caret_destroy(.Some(hwnd))
         }
         return
     }
     let create = entering || !same_hwnd || !same_size
-    if create && u32_create_caret(mut s, hwnd, 1u64, cx, cy) == WIN32_FALSE { return }
-    let _ = u32_set_caret_pos(mut s, x, y)
+    if create && u32c_caret_create(hwnd, 1u64, cx, cy) == WIN32_FALSE { return }
+    u32c_caret_set_pos(x, y)
     if create {
-        let _ = u32_show_caret(mut s, hwnd)
+        u32c_caret_show(hwnd)
     }
 }
 
@@ -979,14 +979,14 @@ priv fn scroll_draw_parts(dc: u64, area: Rect, clip: Rect, vertical: bool, info:
     ok
 }
 
-priv fn scroll_hook_draw(mut s: User32CState, hwnd: u64, dc: u64, bar: i32, area: Rect, vertical: bool, info: ScrollBarInfo) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_hook_draw(hwnd: u64, dc: u64, bar: i32, area: Rect, vertical: bool, info: ScrollBarInfo) -> bool needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(target) = User32CHost.scroll_draw_target() else { return false }
-    let .Some(b) = get_bar(mut s, hwnd, bar, false) else { return false }
-    let track_va = guest_vm_alloc_zero(mut s, 32u64)
+    let .Some(b) = u32c_bar_get(hwnd, bar, false) else { return false }
+    let track_va = u32c_lease_alloc_zero(32u64)
     if track_va == 0u64 { return false }
-    let area_va = guest_vm_alloc_zero(mut s, 16u64)
+    let area_va = u32c_lease_alloc_zero(16u64)
     if area_va == 0u64 {
-        guest_vm_free(mut s, track_va)
+        u32c_lease_free_va(track_va)
         return false
     }
     let hit: u32 = 0u32
@@ -1016,19 +1016,19 @@ priv fn scroll_hook_draw(mut s: User32CState, hwnd: u64, dc: u64, bar: i32, area
         if vertical { 1u64 } else { 0u64 },
     ]
     let ok = User32CHost.call_guest13(target, args).is_some()
-    guest_vm_free(mut s, area_va)
-    guest_vm_free(mut s, track_va)
+    u32c_lease_free_va(area_va)
+    u32c_lease_free_va(track_va)
     ok
 }
 
-priv fn scroll_draw_ctl(mut s: User32CState, hwnd: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_draw_ctl(hwnd: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
     let vert = (w.style & SBS_VERT) != 0u32
     if User32CHost.scroll_draw_target().is_some() {
-        if scroll_geometry(mut s, hwnd, SB_CTL) is .Some(info) {
-            if scroll_hook_draw(mut s, hwnd, c.dc, SB_CTL, c.client, vert, info) {
+        if scroll_geometry(hwnd, SB_CTL) is .Some(info) {
+            if scroll_hook_draw(hwnd, c.dc, SB_CTL, c.client, vert, info) {
                 if User32CHost.window_exists(hwnd) {
-                    let _ = caret_draw(s, hwnd, c.dc)
+                    u32c_caret_draw(hwnd, c.dc)
                 }
                 return
             }
@@ -1043,12 +1043,12 @@ priv fn scroll_draw_ctl(mut s: User32CState, hwnd: u64, c: PaintCanvas) needs { 
         return
     }
     let brush = paint_background(c, hwnd, WM_CTLCOLORSCROLLBAR, 0i32)
-    let .Some(info) = scroll_geometry(mut s, hwnd, SB_CTL) else { return }
+    let .Some(info) = scroll_geometry(hwnd, SB_CTL) else { return }
     let _ = scroll_draw_parts(c.dc, c.client, c.clip, vert, info, brush)
-    let _ = caret_draw(s, hwnd, c.dc)
+    u32c_caret_draw(hwnd, c.dc)
 }
 
-pub fn scroll_draw_nonclient(mut s: User32CState, h: u64, dc: u64, outer: Rect) -> bool needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_draw_nonclient_u(h: u64, dc: u64, outer: Rect) -> bool needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return false }
     if (w.style & (WS_VSCROLL | WS_HSCROLL)) == 0u32 { return true }
     let (kind, clip) = User32CHost.gdi_get_clip_box(dc)
@@ -1059,7 +1059,7 @@ pub fn scroll_draw_nonclient(mut s: User32CState, h: u64, dc: u64, outer: Rect) 
     for bar in bars {
         let flag = if bar == SB_HORZ { WS_HSCROLL } else { WS_VSCROLL }
         if (w.style & flag) == 0u32 { continue }
-        let .Some(info) = scroll_geometry(mut s, h, bar) else { return false }
+        let .Some(info) = scroll_geometry(h, bar) else { return false }
         let area = Rect.new(
             sat_sub_i32(info.rect.left, outer.left),
             sat_sub_i32(info.rect.top, outer.top),
@@ -1067,7 +1067,7 @@ pub fn scroll_draw_nonclient(mut s: User32CState, h: u64, dc: u64, outer: Rect) 
             sat_sub_i32(info.rect.bottom, outer.top),
         )
         let vert = bar == SB_VERT
-        if Rect.intersect(area, clip).is_some() && !scroll_hook_draw(mut s, h, dc, bar, area, vert, info) {
+        if Rect.intersect(area, clip).is_some() && !scroll_hook_draw(h, dc, bar, area, vert, info) {
             ok = ok && scroll_draw_parts(dc, area, clip, vert, info, User32CHost.get_sys_color_brush(0i32))
         }
     }
@@ -1140,49 +1140,49 @@ pub fn scroll_original_draw_body(a: Win64Args) -> bool needs { port_guest_mem.Gu
 }
 
 /// 13-argument Win64 original scrollbar draw callback (`RegisterUserApiHook`).
-pub fn scroll_original_draw(mut s: User32CState, a: Win64Args) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_original_draw_u(a: Win64Args) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if scroll_original_draw_body(a) {
-        scroll_update_focus_caret(mut s, a.arg(0u64), false)
+        scroll_update_focus_caret(a.arg(0u64), false)
     }
 }
 
-pub fn scroll_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn scroll_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if msg == WM_CREATE {
         let .Some(w) = User32CHost.window_snapshot(hwnd) else { return -1i64 }
         let arrows = if w.enabled { 0u32 } else { ESB_DISABLE_BOTH }
-        put_bar(mut s, hwnd, SB_CTL, ScrollBarState { arrows })
+        u32c_bar_put(hwnd, SB_CTL, ScrollBarState { arrows })
         scroll_align(hwnd, lp)
         return 0i64
     }
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT) && (wp != 0u64 || msg == WM_PAINT) {
         let c = paint_begin(hwnd, wp)
         if c.active {
-            scroll_draw_ctl(mut s, hwnd, c)
+            scroll_draw_ctl(hwnd, c)
             paint_end(hwnd, c)
         }
         return 0i64
     }
     if msg == WM_ERASEBKGND { return 1i64 }
     if msg == WM_SETFOCUS {
-        scroll_update_focus_caret(mut s, hwnd, true)
+        scroll_update_focus_caret(hwnd, true)
         return 0i64
     }
     if msg == WM_KILLFOCUS {
-        let _ = caret_destroy_impl(mut s, .Some(hwnd))
+        u32c_caret_destroy(.Some(hwnd))
         return 0i64
     }
     if msg == WM_SIZE {
         if User32CHost.focus_window() == hwnd {
-            scroll_update_focus_caret(mut s, hwnd, false)
+            scroll_update_focus_caret(hwnd, false)
         }
         User32CHost.invalidate_rect(hwnd, false, Rect {}, false)
         return 0i64
     }
     if msg == WM_ENABLE {
-        if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b0) {
+        if u32c_bar_get(hwnd, SB_CTL, false) is .Some(b0) {
             let b = b0
             b.arrows = if wp != 0u64 { 0u32 } else { ESB_DISABLE_BOTH }
-            put_bar(mut s, hwnd, SB_CTL, b)
+            u32c_bar_put(hwnd, SB_CTL, b)
         }
         return 0i64
     }
@@ -1198,20 +1198,20 @@ pub fn scroll_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
             _ => return 0i64
         }
         if (lp & 0x4000_0000i64) == 0i64 && User32CHost.focus_window() == hwnd {
-            let _ = u32_hide_caret(mut s, hwnd)
+            u32c_caret_hide(hwnd)
         }
         scroll_notify(hwnd, SB_CTL, code, 0i32)
         return 0i64
     }
     if msg == WM_KEYUP {
         if User32CHost.focus_window() == hwnd {
-            let _ = u32_show_caret(mut s, hwnd)
+            u32c_caret_show(hwnd)
         }
         return 0i64
     }
     if msg == WM_SYSTIMER && wp == SCROLL_TIMER {
-        if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b) && b.track.active {
-            scroll_mouse(mut s, hwnd, SB_CTL, msg, lp)
+        if u32c_bar_get(hwnd, SB_CTL, false) is .Some(b) && b.track.active {
+            scroll_mouse(hwnd, SB_CTL, msg, lp)
             return 0i64
         }
     }
@@ -1228,23 +1228,23 @@ pub fn scroll_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
                 if (w.style & SBS_SIZEBOX) != 0u32 { return 0i64 }
             }
         }
-        scroll_mouse(mut s, hwnd, SB_CTL, msg, lp)
+        scroll_mouse(hwnd, SB_CTL, msg, lp)
         return 0i64
     }
-    if msg == SBM_GETSCROLLINFO { return read_scroll_info(mut s, hwnd, SB_CTL, lp.cast_unsigned()).to_i64() }
-    if msg == SBM_SETSCROLLINFO { return (scroll_update_from_guest(mut s, hwnd, SB_CTL, lp.cast_unsigned(), low_u32(wp).cast_signed()) ?? 0i32).to_i64() }
-    if msg == SBM_GETSCROLLBARINFO { return scroll_bar_info(mut s, hwnd, SB_CTL, lp.cast_unsigned()).to_i64() }
+    if msg == SBM_GETSCROLLINFO { return read_scroll_info(hwnd, SB_CTL, lp.cast_unsigned()).to_i64() }
+    if msg == SBM_SETSCROLLINFO { return (scroll_update_from_guest(hwnd, SB_CTL, lp.cast_unsigned(), low_u32(wp).cast_signed()) ?? 0i32).to_i64() }
+    if msg == SBM_GETSCROLLBARINFO { return scroll_bar_info(hwnd, SB_CTL, lp.cast_unsigned()).to_i64() }
     if msg == SBM_GETPOS {
-        return if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b) { b.pos.to_i64() } else { 0i64 }
+        return if u32c_bar_get(hwnd, SB_CTL, false) is .Some(b) { b.pos.to_i64() } else { 0i64 }
     }
     if msg == SBM_SETPOS {
-        return (scroll_update_words(mut s, hwnd, SB_CTL, SIF_POS | SIF_RETURNPREV, 0i32, 0i32, 0i32, low_u32(wp).cast_signed(), low_u32(lp.cast_unsigned()).cast_signed()) ?? 0i32).to_i64()
+        return (scroll_update_words(hwnd, SB_CTL, SIF_POS | SIF_RETURNPREV, 0i32, 0i32, 0i32, low_u32(wp).cast_signed(), low_u32(lp.cast_unsigned()).cast_signed()) ?? 0i32).to_i64()
     }
-    if msg == SBM_GETRANGE { return read_scroll_range(mut s, hwnd, SB_CTL, wp, lp.cast_unsigned()).to_i64() }
+    if msg == SBM_GETRANGE { return read_scroll_range(hwnd, SB_CTL, wp, lp.cast_unsigned()).to_i64() }
     if msg == SBM_SETRANGE || msg == SBM_SETRANGEREDRAW {
         let redraw = if msg == SBM_SETRANGEREDRAW { WIN32_TRUE } else { WIN32_FALSE }
-        let old = scroll_update_words(mut s, hwnd, SB_CTL, SIF_RANGE | SIF_RETURNPREV, low_u32(wp).cast_signed(), low_u32(lp.cast_unsigned()).cast_signed(), 0i32, 0i32, redraw)
-        let cur: Option<i32> = if get_bar(mut s, hwnd, SB_CTL, false) is .Some(b) { .Some(b.pos) } else { .None }
+        let old = scroll_update_words(hwnd, SB_CTL, SIF_RANGE | SIF_RETURNPREV, low_u32(wp).cast_signed(), low_u32(lp.cast_unsigned()).cast_signed(), 0i32, 0i32, redraw)
+        let cur: Option<i32> = if u32c_bar_get(hwnd, SB_CTL, false) is .Some(b) { .Some(b.pos) } else { .None }
         let diff = match (old, cur) {
             (.Some(a), .Some(b)) => a != b
             (.None, .None) => false
@@ -1252,6 +1252,6 @@ pub fn scroll_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
         }
         return if diff { (old ?? 0i32).to_i64() } else { 0i64 }
     }
-    if msg == SBM_ENABLE_ARROWS { return u32_enable_scroll_bar(mut s, hwnd, SB_CTL, low_u32(wp)).to_i64() }
+    if msg == SBM_ENABLE_ARROWS { return u32_enable_scroll_bar_u(hwnd, SB_CTL, low_u32(wp)).to_i64() }
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
 }

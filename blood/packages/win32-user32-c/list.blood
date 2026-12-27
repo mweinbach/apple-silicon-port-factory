@@ -518,8 +518,8 @@ pub fn list_selected_text(s: User32CState, h: u64) -> Option<Vec<u16>> {
     .Some(l.rows[sel.cast_unsigned().to_u64()].text.clone())
 }
 
-pub fn list_paint_combo_item(mut s: User32CState, canvas: PaintCanvas, combo_h: u64, list_h: u64, rect: Rect, state: u32) needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(l) = list_get(s, list_h) else { return }
+priv fn list_paint_combo_item_u(canvas: PaintCanvas, combo_h: u64, list_h: u64, rect: Rect, state: u32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(l) = u32c_list_get(list_h) else { return }
     let idx = lb_selection(l)
     let has_text = (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32
     let has_tabs = (l.style & LBS_USETABSTOPS) != 0u32
@@ -530,7 +530,7 @@ pub fn list_paint_combo_item(mut s: User32CState, canvas: PaintCanvas, combo_h: 
         data = r.data
         text = move r.text
     }
-    paint_item(mut s, canvas, combo_h, ODT_COMBOBOX, rect, idx, state, data, PaintItemFlags { has_text, has_tabs }, text.view_of(), l.tabs.view_of())
+    paint_item_u(canvas, combo_h, ODT_COMBOBOX, rect, idx, state, data, PaintItemFlags { has_text, has_tabs }, text.view_of(), l.tabs.view_of())
 }
 
 pub fn list_input_ansi(s: User32CState, hwnd: u64, msg: u32, lp: i64) -> Option<Result<Vec<u16>, ()>> needs { port_guest_mem.GuestMemSys, User32CHost } {
@@ -572,8 +572,8 @@ pub fn list_font_height(font: u64) -> i32 needs { User32CHost } {
     clamp_i32(h, 1i32, 0xFFFFi32)
 }
 
-priv fn list_sync_scroll(mut s: User32CState, h: u64, width: i32, height: i32) needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(l0) = s.lists.remove(h) else { return }
+priv fn list_sync_scroll(h: u64, width: i32, height: i32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(l0) = u32c_list_take(h) else { return }
     let l = move l0
     l.top = min_i32(l.top, lb_max_top(l, width, height))
     let page = lb_visible_page(l, height)
@@ -585,32 +585,32 @@ priv fn list_sync_scroll(mut s: User32CState, h: u64, width: i32, height: i32) n
     let extent = l.extent
     let horiz = l.horizontal
     let col = l.column
-    s.lists.insert(h, move l)
+    u32c_list_put(h, move l)
     let dns = (style & LBS_DISABLENOSCROLL) != 0u32
     if (style & LBS_MULTICOLUMN) != 0u32 {
         if (style & WS_HSCROLL) != 0u32 {
             let total = (cnt / page) + (if (cnt % page) != 0i32 { 1i32 } else { 0i32 })
-            scroll_sync_standard(mut s, h, 0i32, total, max_i32(width / max_i32(col, 1i32), 1i32), top / page, dns)
+            scroll_sync_standard_u(h, 0i32, total, max_i32(width / max_i32(col, 1i32), 1i32), top / page, dns)
         }
     } else {
-        if (style & WS_VSCROLL) != 0u32 { scroll_sync_standard(mut s, h, 1i32, cnt, page, top, dns) }
-        if (style & WS_HSCROLL) != 0u32 { scroll_sync_standard(mut s, h, 0i32, extent, width, horiz, dns) }
+        if (style & WS_VSCROLL) != 0u32 { scroll_sync_standard_u(h, 1i32, cnt, page, top, dns) }
+        if (style & WS_HSCROLL) != 0u32 { scroll_sync_standard_u(h, 0i32, extent, width, horiz, dns) }
     }
 }
 
-priv fn list_sorted_position(mut s: User32CState, h: u64, data: u64, exact: bool) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(l0) = list_get(s, h) else { return .None }
+priv fn list_sorted_position(h: u64, data: u64, exact: bool) -> Option<i32> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(l0) = u32c_list_get(h) else { return .None }
     let hi = lb_count(l0) - 1i32
     let rev = l0.revision
     let locale = l0.locale
     let lo = 0i32
     while lo <= hi {
         let mid = lo + ((hi - lo) / 2i32)
-        let .Some(lm) = list_get(s, h) else { return .None }
+        let .Some(lm) = u32c_list_get(h) else { return .None }
         if mid.cast_unsigned().to_u64() >= lm.rows.len() { return .None }
         let val = lm.rows[mid.cast_unsigned().to_u64()].data
-        let cmp = owner_compare(mut s, h, mid.cast_unsigned(), val, data, locale)
-        let .Some(la) = list_get(s, h) else { return .None }
+        let cmp = owner_compare_u(h, mid.cast_unsigned(), val, data, locale)
+        let .Some(la) = u32c_list_get(h) else { return .None }
         if la.revision != rev { return .None }
         if cmp < 0i32 { lo = mid + 1i32 }
         else if cmp > 0i32 { hi = mid - 1i32 }
@@ -619,45 +619,45 @@ priv fn list_sorted_position(mut s: User32CState, h: u64, data: u64, exact: bool
     if exact { .None } else { .Some(lo) }
 }
 
-priv fn list_insert_one(mut s: User32CState, h: u64, msg_in: u32, idx_in: i32, text: Vec<u16>, data: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(l0) = list_get(s, h) else { return LB_ERR }
+priv fn list_insert_one(h: u64, msg_in: u32, idx_in: i32, text: Vec<u16>, data: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(l0) = u32c_list_get(h) else { return LB_ERR }
     let style = l0.style
     let strings = lb_has_strings(l0)
     let height = l0.height
     let msg = msg_in
     let index = idx_in
     if !strings && msg != LB_INSERTSTRING && (style & LBS_SORT) != 0u32 {
-        let .Some(pos) = list_sorted_position(mut s, h, data, false) else { return LB_ERR }
+        let .Some(pos) = list_sorted_position(h, data, false) else { return LB_ERR }
         msg = LB_INSERTSTRING
         index = pos
     }
-    let .Some(lm0) = s.lists.remove(h) else { return LB_ERR }
+    let .Some(lm0) = u32c_list_take(h) else { return LB_ERR }
     let lm = move lm0
     let res = lb_insert_row(mut lm, msg, index, text, data, height)
     let rev = lm.revision
-    s.lists.insert(h, move lm)
+    u32c_list_put(h, move lm)
     if res < 0i64 { return res }
     if (style & LBS_OWNERDRAWVARIABLE) != 0u32 {
         let val = data
         let alloc_va: u64 = 0u64
         if strings {
-            alloc_va = alloc_guest_wstr_z(mut s, text.view_of())
+            alloc_va = u32c_alloc_wstr_z(text.view_of())
             if alloc_va == 0u64 { return LB_ERR }
             val = alloc_va
         }
-        let actual = owner_measure(mut s, h, ODT_LISTBOX, low_u32(res.cast_unsigned()), height, val)
-        if alloc_va != 0u64 { guest_vm_free(mut s, alloc_va) }
-        if s.lists.remove(h) is .Some(lu0) {
+        let actual = owner_measure_u(h, ODT_LISTBOX, low_u32(res.cast_unsigned()), height, val)
+        if alloc_va != 0u64 { u32c_lease_free_va(alloc_va) }
+        if u32c_list_take(h) is .Some(lu0) {
             let lu = move lu0
             if lu.revision == rev && res.cast_unsigned() < lu.rows.len() {
                 let row = lu.rows[res.cast_unsigned()].clone()
                 row.height = actual
                 lu.rows[res.cast_unsigned()] = move row
             }
-            s.lists.insert(h, move lu)
+            u32c_list_put(h, move lu)
         }
     }
-    if list_get(s, h) is .Some(lc) && lc.revision == rev {
+    if u32c_list_get(h) is .Some(lc) && lc.revision == rev {
         User32CHost.notify_win_event(0x8000u32, h, -4i32, low_u32(res.cast_unsigned()).cast_signed() + 1i32)
     }
     res
@@ -709,8 +709,8 @@ priv fn list_directory(pattern_ptr: u64, flags: u32) -> Result<Vec<Vec<u16>>, ()
     .Ok(move out)
 }
 
-priv fn list_reset(mut s: User32CState, h: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(l0) = s.lists.remove(h) else { return LB_ERR }
+priv fn list_reset(h: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(l0) = u32c_list_take(h) else { return LB_ERR }
     let l = move l0
     let old_rows = l.rows.clone()
     let ownerdraw = (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) != 0u32
@@ -722,12 +722,12 @@ priv fn list_reset(mut s: User32CState, h: u64) -> i64 needs { port_guest_mem.Gu
     l.focus = 0i32
     l.anchor = -1i32
     l.rows = []
-    s.lists.insert(h, move l)
+    u32c_list_put(h, move l)
     let i = old_rows.len()
     while i > 0u64 {
         i -= 1u64
         if ownerdraw || old_rows[i].data != 0u64 {
-            owner_delete(mut s, h, low_u32(i), old_rows[i].data)
+            owner_delete_u(h, low_u32(i), old_rows[i].data)
         }
     }
     0i64
@@ -756,17 +756,17 @@ priv fn lb_move_selection(mut l: ListState, index: i32, width: i32, height: i32,
     true
 }
 
-priv fn list_finish_drag(mut s: User32CState, hwnd: u64, commit: bool) needs { User32CHost } {
-    let .Some(l0) = s.lists.remove(hwnd) else { return }
+priv fn list_finish_drag(hwnd: u64, commit: bool) needs { User32CHost , User32CStateLease } {
+    let .Some(l0) = u32c_list_take(hwnd) else { return }
     let l = move l0
     if !l.drag.active {
-        s.lists.insert(hwnd, move l)
+        u32c_list_put(hwnd, move l)
         return
     }
     let dir = l.drag.direction
     let notify = (l.style & LBS_NOTIFY) != 0u32 && lb_count(l) != 0i32
     l.drag = ListDrag {}
-    s.lists.insert(hwnd, move l)
+    u32c_list_put(hwnd, move l)
     if dir != 0i32 { User32CHost.kill_system_timer(hwnd, LIST_DRAG_TIMER) }
     if User32CHost.get_capture() == hwnd { User32CHost.release_capture() }
     if notify && commit && User32CHost.window_exists(hwnd) {
@@ -774,12 +774,12 @@ priv fn list_finish_drag(mut s: User32CState, hwnd: u64, commit: bool) needs { U
     }
 }
 
-priv fn list_pointer(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64, width: i32, height: i32) needs { User32CHost } {
+priv fn list_pointer(hwnd: u64, msg: u32, wp: u64, lp: i64, width: i32, height: i32) needs { User32CHost , User32CStateLease } {
     if msg == WM_MOUSEMOVE || msg == WM_SYSTIMER {
         if User32CHost.get_capture() != hwnd { return }
-        let .Some(l0) = s.lists.remove(hwnd) else { return }
+        let .Some(l0) = u32c_list_take(hwnd) else { return }
         let l = move l0
-        if !l.drag.active { s.lists.insert(hwnd, move l); return }
+        if !l.drag.active { u32c_list_put(hwnd, move l); return }
         let pt = if msg == WM_SYSTIMER { l.drag.point } else { lp }
         let old_t = l.drag.direction != 0i32
         let u = pt.cast_unsigned()
@@ -819,23 +819,23 @@ priv fn list_pointer(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64,
                 }
             }
         }
-        s.lists.insert(hwnd, move l)
+        u32c_list_put(hwnd, move l)
         let new_t = new_dir != 0i32
         if !old_t && new_t { User32CHost.set_system_timer(hwnd, LIST_DRAG_TIMER, 50u32) }
         else if old_t && !new_t { User32CHost.kill_system_timer(hwnd, LIST_DRAG_TIMER) }
         return
     }
     let focus_h = hwnd
-    if list_get(s, hwnd) is .Some(lc) && (lc.style & LBS_COMBO_LIST) != 0u32 {
+    if u32c_list_get(hwnd) is .Some(lc) && (lc.style & LBS_COMBO_LIST) != 0u32 {
         if User32CHost.window_snapshot(hwnd) is .Some(w) { focus_h = w.parent }
     }
     if User32CHost.focus_window() != focus_h { let _ = User32CHost.set_focus(focus_h) }
-    let .Some(l0) = s.lists.remove(hwnd) else { return }
+    let .Some(l0) = u32c_list_take(hwnd) else { return }
     let l = move l0
     let u = lp.cast_unsigned()
     let (index, inside) = lb_hit(l, sign_ext_i16(low_u16(u)), sign_ext_i16(hi_u16(u)), width, height)
     if !inside || !lb_move_selection(mut l, index, width, height, wp, true) {
-        s.lists.insert(hwnd, move l)
+        u32c_list_put(hwnd, move l)
         return
     }
     if msg == WM_LBUTTONDOWN {
@@ -843,10 +843,10 @@ priv fn list_pointer(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64,
         l.drag = ListDrag { active: true, point: lp, direction: 0i32, select: sel, additive: (wp & 8u64) != 0u64 }
     }
     let notify = (l.style & LBS_NOTIFY) != 0u32
-    s.lists.insert(hwnd, move l)
+    u32c_list_put(hwnd, move l)
     if msg == WM_LBUTTONDOWN {
         let _ = User32CHost.set_capture(hwnd)
-        if User32CHost.get_capture() != hwnd { list_finish_drag(mut s, hwnd, false) }
+        if User32CHost.get_capture() != hwnd { list_finish_drag(hwnd, false) }
     }
     if User32CHost.window_exists(hwnd) {
         User32CHost.notify_win_event(0x8005u32, hwnd, -4i32, index + 1i32)
@@ -855,8 +855,8 @@ priv fn list_pointer(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64,
     if notify && msg == WM_LBUTTONDBLCLK { notify_parent_command(hwnd, 2u64) }
 }
 
-priv fn list_keyboard(mut s: User32CState, h: u64, msg: u32, wp: u64, width: i32, height: i32) needs { User32CHost } {
-    let .Some(lc) = list_get(s, h) else { return }
+priv fn list_keyboard(h: u64, msg: u32, wp: u64, width: i32, height: i32) needs { User32CHost , User32CStateLease } {
+    let .Some(lc) = u32c_list_get(h) else { return }
     let custom = -1i32
     if (lc.style & LBS_WANTKEYBOARDINPUT) != 0u32 {
         let parent = if User32CHost.window_snapshot(h) is .Some(w) { w.parent } else { 0u64 }
@@ -870,7 +870,7 @@ priv fn list_keyboard(mut s: User32CState, h: u64, msg: u32, wp: u64, width: i32
     let mods: u64 = 0u64
     if User32CHost.get_key_state(0x10i32) < 0i16 { mods = mods | 4u64 }
     if User32CHost.get_key_state(0x11i32) < 0i16 { mods = mods | 8u64 }
-    let .Some(l0) = s.lists.remove(h) else { return }
+    let .Some(l0) = u32c_list_take(h) else { return }
     let l = move l0
     let page = lb_visible_page(l, height)
     let mc = (l.style & LBS_MULTICOLUMN) != 0u32
@@ -901,15 +901,15 @@ priv fn list_keyboard(mut s: User32CState, h: u64, msg: u32, wp: u64, width: i32
         target = if !lb_multi(l) && l.current < 0i32 && !mc { l.focus } else { idx }
     }
     let notify = valid_key && lb_move_selection(mut l, target, width, height, mods, msg == WM_KEYDOWN && wp == 0x20u64) && (l.style & LBS_NOTIFY) != 0u32
-    s.lists.insert(h, move l)
+    u32c_list_put(h, move l)
     if notify { notify_parent_command(h, 1u64) }
 }
 
-priv fn list_draw(mut s: User32CState, h: u64, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn list_draw(h: u64, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let width = Rect.width(canvas.client)
     let height = Rect.height(canvas.client)
     let brush = paint_background(canvas, h, WM_CTLCOLORLISTBOX, 5i32)
-    let .Some(l0) = list_get(s, h) else { return }
+    let .Some(l0) = u32c_list_get(h) else { return }
     if !l0.redraw { return }
     let _ = User32CHost.fill_rect(canvas.dc, canvas.client, brush)
     if l0.font != 0u64 { let _ = User32CHost.gdi_select_object(canvas.dc, l0.font) }
@@ -931,7 +931,7 @@ priv fn list_draw(mut s: User32CState, h: u64, canvas: PaintCanvas) needs { port
     let has_text = (l0.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32
     let has_tabs = (l0.style & LBS_USETABSTOPS) != 0u32
     while index < count {
-        let .Some(l) = list_get(s, h) else { break }
+        let .Some(l) = u32c_list_get(h) else { break }
         if l.revision != rev { break }
         let r_opt: Option<Rect> = if var_h {
             if index < 0i32 || index.cast_unsigned().to_u64() >= l.rows.len() { .None }
@@ -955,7 +955,7 @@ priv fn list_draw(mut s: User32CState, h: u64, canvas: PaintCanvas) needs { port
                 data = row.data
                 text = move row.text
             }
-            paint_item(mut s, canvas, h, ODT_LISTBOX, rect, index, st, data, PaintItemFlags { has_text, has_tabs }, text.view_of(), l.tabs.view_of())
+            paint_item_u(canvas, h, ODT_LISTBOX, rect, index, st, data, PaintItemFlags { has_text, has_tabs }, text.view_of(), l.tabs.view_of())
         }
         y = rect.bottom
         if mc && rect.bottom >= clip.bottom {
@@ -1141,11 +1141,11 @@ priv fn list_needs_refresh(msg: u32) -> bool {
         || msg == WM_HSCROLL || msg == WM_VSCROLL
 }
 
-pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn list_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let (width, height) = User32CHost.client_size(hwnd) ?? (0i32, 0i32)
     if msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
-        if scroll_window_message(mut s, hwnd, msg, wp, lp) is .Some(r) { return r }
-        if combo_list_pointer(mut s, hwnd, msg, lp, width, height) is .Some(r) { return r }
+        if scroll_window_message_u(hwnd, msg, wp, lp) is .Some(r) { return r }
+        if combo_list_pointer_u(hwnd, msg, lp, width, height) is .Some(r) { return r }
     }
     if msg == WM_CREATE {
         let .Some(w) = User32CHost.window_snapshot(hwnd) else { return -1i64 }
@@ -1156,31 +1156,31 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
         }
         let fh = list_font_height(0u64)
         let st = ListState { style, height: fh, locale: User32CHost.get_user_default_lcid() }
-        s.lists.insert(hwnd, move st)
+        u32c_list_put(hwnd, move st)
         if (style & LBS_OWNERDRAWFIXED) != 0u32 && (style & LBS_COMBO_LIST) == 0u32 {
-            let mh = owner_measure(mut s, hwnd, ODT_LISTBOX, std.u32.MAX, fh, 0u64)
-            if s.lists.remove(hwnd) is .Some(l0) {
+            let mh = owner_measure_u(hwnd, ODT_LISTBOX, std.u32.MAX, fh, 0u64)
+            if u32c_list_take(hwnd) is .Some(l0) {
                 let lm = move l0
                 lm.height = mh
-                s.lists.insert(hwnd, move lm)
+                u32c_list_put(hwnd, move lm)
             }
         }
         return 0i64
     }
     if msg == WM_DESTROY {
-        list_finish_drag(mut s, hwnd, false)
-        return list_reset(mut s, hwnd)
+        list_finish_drag(hwnd, false)
+        return list_reset(hwnd)
     }
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT) && (wp != 0u64 || msg == WM_PAINT) {
         let canvas = paint_begin(hwnd, wp)
         if canvas.active {
-            list_draw(mut s, hwnd, canvas)
+            list_draw(hwnd, canvas)
             paint_end(hwnd, canvas)
         }
         return 0i64
     }
     if msg == WM_ERASEBKGND {
-        if wp != 0u64 && list_get(s, hwnd) is .Some(l) && l.redraw && (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) != 0u32 {
+        if wp != 0u64 && u32c_list_get(hwnd) is .Some(l) && l.redraw && (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) != 0u32 {
             let canvas = paint_begin(hwnd, wp)
             if canvas.active {
                 let brush = paint_background(canvas, hwnd, WM_CTLCOLORLISTBOX, 5i32)
@@ -1192,14 +1192,14 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
     }
     if msg == WM_SETREDRAW {
         let was = false
-        if s.lists.remove(hwnd) is .Some(l0) {
+        if u32c_list_take(hwnd) is .Some(l0) {
             let lm = move l0
             was = lm.redraw
             lm.redraw = wp != 0u64
-            s.lists.insert(hwnd, move lm)
+            u32c_list_put(hwnd, move lm)
         }
         if !was && wp != 0u64 {
-            list_sync_scroll(mut s, hwnd, width, height)
+            list_sync_scroll(hwnd, width, height)
             User32CHost.invalidate_rect(hwnd, false, Rect {}, true)
         }
         return 0i64
@@ -1207,40 +1207,40 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
     if msg == WM_GETDLGCODE { return DLGC_WANTARROWS | DLGC_WANTCHARS }
     if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
         User32CHost.invalidate_rect(hwnd, false, Rect {}, false)
-        if list_get(s, hwnd) is .Some(l) && (l.style & LBS_NOTIFY) != 0u32 {
+        if u32c_list_get(hwnd) is .Some(l) && (l.style & LBS_NOTIFY) != 0u32 {
             notify_parent_command(hwnd, if msg == WM_SETFOCUS { 4u64 } else { 5u64 })
         }
         return 0i64
     }
     if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
-        list_finish_drag(mut s, hwnd, msg == WM_LBUTTONUP)
+        list_finish_drag(hwnd, msg == WM_LBUTTONUP)
         return 0i64
     }
     if msg == WM_MOUSEMOVE {
-        if !(list_get(s, hwnd) is .Some(l) && l.drag.active) { return 0i64 }
+        if !(u32c_list_get(hwnd) is .Some(l) && l.drag.active) { return 0i64 }
     }
     let result = 0i64
     if msg == WM_SIZE || msg == WM_ENABLE {
         result = 0i64
     } else if msg == WM_SETFONT {
         let fh = list_font_height(wp)
-        if s.lists.remove(hwnd) is .Some(l0) {
+        if u32c_list_take(hwnd) is .Some(l0) {
             let lm = move l0
             lm.font = wp
             if (lm.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32 { lm.height = fh }
-            s.lists.insert(hwnd, move lm)
+            u32c_list_put(hwnd, move lm)
         }
     } else if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_MOUSEMOVE {
-        if User32CHost.is_window_enabled(hwnd) { list_pointer(mut s, hwnd, msg, wp, lp, width, height) }
+        if User32CHost.is_window_enabled(hwnd) { list_pointer(hwnd, msg, wp, lp, width, height) }
     } else if msg == WM_SYSTIMER && wp == LIST_DRAG_TIMER {
-        list_pointer(mut s, hwnd, msg, wp, lp, width, height)
+        list_pointer(hwnd, msg, wp, lp, width, height)
     } else if msg == WM_KEYDOWN || msg == WM_CHAR {
-        if User32CHost.is_window_enabled(hwnd) { list_keyboard(mut s, hwnd, msg, wp, width, height) }
+        if User32CHost.is_window_enabled(hwnd) { list_keyboard(hwnd, msg, wp, width, height) }
     } else if msg == WM_MOUSEWHEEL && (wp & 12u64) == 0u64 {
         let wl = User32CHost.get_wheel_scroll_lines()
         if wl != 0u32 {
             let delta = sign_ext_i16(hi_u16(wp))
-            if s.lists.remove(hwnd) is .Some(l0) {
+            if u32c_list_take(hwnd) is .Some(l0) {
                 let lm = move l0
                 let page = lb_visible_page(lm, height)
                 let mc = (lm.style & LBS_MULTICOLUMN) != 0u32
@@ -1253,11 +1253,11 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
                 let rows = steps * (if mc { page.to_i64() } else { 1i64 })
                 let nt = lm.top.to_i64() - rows
                 lm.top = clamp_i32(sat_i64_to_i32(nt), 0i32, lb_max_top(lm, width, height))
-                s.lists.insert(hwnd, move lm)
+                u32c_list_put(hwnd, move lm)
             }
         }
     } else if msg == LB_SETTABSTOPS {
-        let .Some(lc) = list_get(s, hwnd) else { return 0i64 }
+        let .Some(lc) = u32c_list_get(hwnd) else { return 0i64 }
         if (lc.style & LBS_USETABSTOPS) == 0u32 { set_last_error(ERR_LB_WITHOUT_TABSTOPS); return 0i64 }
         let .Some(tabs) = paint_read_tab_stops(wp, lp) else { return 0i64 }
         let scaled: Vec<i32> = []
@@ -1265,15 +1265,15 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
             let .Some((cw, _ch)) = User32CHost.dialog_font_units(lc.font) else { return 0i64 }
             for st in tabs.view_of() { scaled.push(paint_tab_pixel(st, cw)) }
         }
-        if s.lists.remove(hwnd) is .Some(l0) {
+        if u32c_list_take(hwnd) is .Some(l0) {
             let lm = move l0
             lm.tabs = move scaled
-            s.lists.insert(hwnd, move lm)
+            u32c_list_put(hwnd, move lm)
             return 1i64
         }
         return 0i64
     } else if msg == LB_ADDSTRING || msg == LB_INSERTSTRING || msg == LB_ADDFILE || msg == LB_DIR {
-        let .Some(lc) = list_get(s, hwnd) else { return LB_ERR }
+        let .Some(lc) = u32c_list_get(hwnd) else { return LB_ERR }
         let strings = lb_has_strings(lc)
         if (lc.style & LBS_NODATA) != 0u32 || (!strings && (msg == LB_DIR || msg == LB_ADDFILE)) {
             set_last_error(ERR_INVALID_PARAMETER)
@@ -1284,7 +1284,7 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
                 .Ok(rows) => {
                     let last = LB_ERR
                     for r in rows.view_of() {
-                        let idx = list_insert_one(mut s, hwnd, LB_ADDFILE, -1i32, r, 0u64)
+                        let idx = list_insert_one(hwnd, LB_ADDFILE, -1i32, r, 0u64)
                         if idx < 0i64 { last = idx; break }
                         last = if (last + 1i64) > idx { last + 1i64 } else { idx }
                     }
@@ -1293,34 +1293,34 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
             }
         } else if strings {
             if input_text(lp) is .Some(t) {
-                result = list_insert_one(mut s, hwnd, msg, low_u32(wp).cast_signed(), t, 0u64)
+                result = list_insert_one(hwnd, msg, low_u32(wp).cast_signed(), t, 0u64)
             } else {
                 result = LB_ERR
             }
         } else {
-            result = list_insert_one(mut s, hwnd, msg, low_u32(wp).cast_signed(), [], lp.cast_unsigned())
+            result = list_insert_one(hwnd, msg, low_u32(wp).cast_signed(), [], lp.cast_unsigned())
         }
     } else if msg == LB_DELETESTRING {
         let index = low_u32(wp).cast_signed()
-        let .Some(l0) = s.lists.remove(hwnd) else { return LB_ERR }
+        let .Some(l0) = u32c_list_take(hwnd) else { return LB_ERR }
         let l = move l0
         let del_data: Option<u64> = if index >= 0i32 && index.cast_unsigned().to_u64() < l.rows.len() {
             let r = l.rows[index.cast_unsigned().to_u64()].clone()
             if (l.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) != 0u32 || r.data != 0u64 { .Some(r.data) } else { .None }
         } else { .None }
         result = lb_remove_row(mut l, index, width, height)
-        s.lists.insert(hwnd, move l)
+        u32c_list_put(hwnd, move l)
         if result >= 0i64 {
             User32CHost.notify_win_event(0x8001u32, hwnd, -4i32, index + 1i32)
-            if del_data is .Some(d) { owner_delete(mut s, hwnd, index.cast_unsigned(), d) }
+            if del_data is .Some(d) { owner_delete_u(hwnd, index.cast_unsigned(), d) }
         }
     } else if msg == LB_RESETCONTENT {
-        result = list_reset(mut s, hwnd)
+        result = list_reset(hwnd)
     } else if msg == LB_FINDSTRING || msg == LB_FINDSTRINGEXACT || msg == LB_SELECTSTRING {
-        let .Some(lc) = list_get(s, hwnd) else { return LB_ERR }
+        let .Some(lc) = u32c_list_get(hwnd) else { return LB_ERR }
         let strings = lb_has_strings(lc)
         let found = if (lc.style & LBS_SORT) != 0u32 && !strings {
-            match list_sorted_position(mut s, hwnd, lp.cast_unsigned(), true) {
+            match list_sorted_position(hwnd, lp.cast_unsigned(), true) {
                 .Some(i) => i.to_i64()
                 .None => LB_ERR
             }
@@ -1329,10 +1329,10 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
                 let .Some(t) = input_text(lp) else { return LB_ERR }
                 move t
             } else { [] }
-            if list_get(s, hwnd) is .Some(l2) { lb_find(l2, low_u32(wp).cast_signed(), text.view_of(), lp.cast_unsigned(), msg == LB_FINDSTRINGEXACT) } else { LB_ERR }
+            if u32c_list_get(hwnd) is .Some(l2) { lb_find(l2, low_u32(wp).cast_signed(), text.view_of(), lp.cast_unsigned(), msg == LB_FINDSTRINGEXACT) } else { LB_ERR }
         }
         if msg == LB_SELECTSTRING && found >= 0i64 {
-            if s.lists.remove(hwnd) is .Some(l0) {
+            if u32c_list_take(hwnd) is .Some(l0) {
                 let lm = move l0
                 let fi = low_u32(found.cast_unsigned()).cast_signed()
                 if lb_multi(lm) {
@@ -1342,14 +1342,14 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
                 } else {
                     let _ = lb_choose(mut lm, fi, width, height)
                 }
-                s.lists.insert(hwnd, move lm)
+                u32c_list_put(hwnd, move lm)
             }
         }
         result = found
     } else if msg == WM_HSCROLL || msg == WM_VSCROLL {
         let vert = msg == WM_VSCROLL
-        let thumb = scroll_tracked_position(s, hwnd, if vert { 1i32 } else { 0i32 }, wp) ?? hi_u16(wp).to_i32()
-        if s.lists.remove(hwnd) is .Some(l0) {
+        let thumb = u32c_bar_tracked_pos(hwnd, if vert { 1i32 } else { 0i32 }, wp) ?? hi_u16(wp).to_i32()
+        if u32c_list_take(hwnd) is .Some(l0) {
             let lm = move l0
             let page = lb_visible_page(lm, height)
             let mc = (lm.style & LBS_MULTICOLUMN) != 0u32
@@ -1372,21 +1372,21 @@ pub fn list_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
                     else { lm.horizontal = clamp_i32(val, 0i32, max_i32(lm.extent - width, 0i32)) }
                 }
             }
-            s.lists.insert(hwnd, move lm)
+            u32c_list_put(hwnd, move lm)
         }
     } else if (msg >= LB_ADDSTRING && msg <= LB_GETLISTBOXINFO) || msg == WM_GETFONT {
-        if s.lists.remove(hwnd) is .Some(l0) {
+        if u32c_list_take(hwnd) is .Some(l0) {
             let lm = move l0
             result = list_simple_msg(mut lm, msg, wp, lp, width, height)
-            s.lists.insert(hwnd, move lm)
+            u32c_list_put(hwnd, move lm)
         } else {
             result = LB_ERR
         }
     } else {
         return User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
     }
-    if list_needs_refresh(msg) && User32CHost.window_exists(hwnd) && list_get(s, hwnd) is .Some(lr) && lr.redraw {
-        list_sync_scroll(mut s, hwnd, width, height)
+    if list_needs_refresh(msg) && User32CHost.window_exists(hwnd) && u32c_list_get(hwnd) is .Some(lr) && lr.redraw {
+        list_sync_scroll(hwnd, width, height)
         if msg != WM_SETFONT || lp != 0i64 {
             User32CHost.invalidate_rect(hwnd, false, Rect {}, true)
         }

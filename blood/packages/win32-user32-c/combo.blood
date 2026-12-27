@@ -208,17 +208,17 @@ priv fn combo_resize(h: u64, c: ComboState) needs { User32CHost } {
     combo_place_children(h, c)
 }
 
-priv fn combo_create_child(mut s: User32CState, hwnd: u64, inst: u64, cls_name: str, id: u64, r: Rect, exstyle: u32, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let va = alloc_guest_str_as_wstr_z(mut s, cls_name)
+priv fn combo_create_child(hwnd: u64, inst: u64, cls_name: str, id: u64, r: Rect, exstyle: u32, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let va = u32c_alloc_str_wstr_z(cls_name)
     if va == 0u64 { return 0u64 }
     let ch = User32CHost.create_window_ex_w(exstyle, va, 0u64, flags | WS_CHILD, r.left, r.top, Rect.width(r), Rect.height(r), hwnd, id, inst, 0u64)
-    guest_vm_free(mut s, va)
+    u32c_lease_free_va(va)
     ch
 }
 
-priv fn combo_create(mut s: User32CState, hwnd: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn combo_create(hwnd: u64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(hwnd) else { return -1i64 }
-    if s.combos.contains(hwnd) { return -1i64 }
+    if u32c_combo_contains(hwnd) { return -1i64 }
     let style = w.style
     let width = Rect.width(w.rect)
     let height = Rect.height(w.rect)
@@ -228,10 +228,10 @@ priv fn combo_create(mut s: User32CState, hwnd: u64) -> i64 needs { port_guest_m
     let text_h = list_font_height(0u64) + 4i32
     let item_h = text_h
     if (style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) != 0u32 {
-        item_h = owner_measure(mut s, hwnd, ODT_COMBOBOX, std.u32.MAX, text_h - 2i32, 0u64) + 2i32
+        item_h = owner_measure_u(hwnd, ODT_COMBOBOX, std.u32.MAX, text_h - 2i32, 0u64) + 2i32
     }
     let fixed_h: Option<i32> = if (style & LBS_OWNERDRAWFIXED) != 0u32 {
-        .Some(owner_measure(mut s, hwnd, ODT_COMBOBOX, 0u32, text_h, 0u64))
+        .Some(owner_measure_u(hwnd, ODT_COMBOBOX, 0u32, text_h, 0u64))
     } else {
         .None
     }
@@ -254,7 +254,7 @@ priv fn combo_create(mut s: User32CState, hwnd: u64) -> i64 needs { port_guest_m
         list_style = list_style | WS_BORDER
         WS_EX_TOOLWINDOW
     }
-    c.list = combo_create_child(mut s, hwnd, w.instance, "ComboLBox", 1000u64, list_r, exstyle, list_style)
+    c.list = combo_create_child(hwnd, w.instance, "ComboLBox", 1000u64, list_r, exstyle, list_style)
     if c.list == 0u64 { return -1i64 }
     if fixed_h is .Some(fh) {
         let _ = User32CHost.send_message(c.list, LB_SETITEMHEIGHT, 0u64, fh.to_i64())
@@ -264,29 +264,29 @@ priv fn combo_create(mut s: User32CState, hwnd: u64) -> i64 needs { port_guest_m
         if (style & 0x40u32) != 0u32 { flags = flags | ES_AUTOHSCROLL }
         if (style & CBS_LOWERCASE) != 0u32 { flags = flags | ES_LOWERCASE }
         else if (style & CBS_UPPERCASE) != 0u32 { flags = flags | ES_UPPERCASE }
-        c.edit = combo_create_child(mut s, hwnd, w.instance, "Edit", 1001u64, item_r, 0u32, flags)
+        c.edit = combo_create_child(hwnd, w.instance, "Edit", 1001u64, item_r, 0u32, flags)
         if c.edit == 0u64 { return -1i64 }
     }
     if !User32CHost.window_exists(hwnd) { return -1i64 }
-    s.combos.insert(hwnd, c)
+    u32c_combo_put(hwnd, c)
     let empty: Vec<u16> = []
     User32CHost.set_internal_text(hwnd, empty.view_of())
     combo_resize(hwnd, c)
     0i64
 }
 
-priv fn combo_set_edit(mut s: User32CState, h: u64, c: ComboState, ptr: i64) -> i64 needs { User32CHost } {
+priv fn combo_set_edit(h: u64, c: ComboState, ptr: i64) -> i64 needs { User32CHost , User32CStateLease } {
     if c.edit == 0u64 { return CB_ERR }
-    if s.combos.remove(h) is .Some(st0) {
+    if u32c_combo_take(h) is .Some(st0) {
         let st = st0
         st.editing = st.editing + 1u32
-        s.combos.insert(h, st)
+        u32c_combo_put(h, st)
     }
     let res = User32CHost.send_message(c.edit, WM_SETTEXT, 0u64, ptr)
-    if s.combos.remove(h) is .Some(st0) {
+    if u32c_combo_take(h) is .Some(st0) {
         let st = st0
         if st.editing > 0u32 { st.editing = st.editing - 1u32 }
-        s.combos.insert(h, st)
+        u32c_combo_put(h, st)
     }
     if User32CHost.internal_text(c.edit) is .Some(t) {
         User32CHost.set_internal_text(h, t.view_of())
@@ -294,22 +294,22 @@ priv fn combo_set_edit(mut s: User32CState, h: u64, c: ComboState, ptr: i64) -> 
     res
 }
 
-priv fn combo_sync_edit_selection(mut s: User32CState, h: u64, c: ComboState) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn combo_sync_edit_selection(h: u64, c: ComboState) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if c.edit == 0u64 || !combo_strings(c) { return CB_ERR }
     let .Some(text) = User32CHost.internal_text(c.edit) else { return CB_ERR }
     let index = if text.is_empty() {
         CB_ERR
     } else {
-        let va = alloc_guest_wstr_z(mut s, text.view_of())
+        let va = u32c_alloc_wstr_z(text.view_of())
         if va == 0u64 { return CB_ERR }
         let r = User32CHost.send_message(c.list, LB_FINDSTRING, std.u64.MAX, va.cast_signed())
-        guest_vm_free(mut s, va)
+        u32c_lease_free_va(va)
         r
     }
-    let .Some(st) = s.combos.remove(h) else { return CB_ERR }
+    let .Some(st) = u32c_combo_take(h) else { return CB_ERR }
     st.has_hover_start = false
     let dropped = st.dropped
-    s.combos.insert(h, st)
+    u32c_combo_put(h, st)
     let _ = User32CHost.send_message(c.list, LB_SETCURSEL, if dropped { index.cast_unsigned() } else { std.u64.MAX }, 0i64)
     let focus: u64 = if index > 0i64 { index.cast_unsigned() } else { 0u64 }
     let _ = User32CHost.send_message(c.list, LB_SETCARETINDEX, focus, 0i64)
@@ -317,14 +317,14 @@ priv fn combo_sync_edit_selection(mut s: User32CState, h: u64, c: ComboState) ->
     index
 }
 
-priv fn combo_update_text(mut s: User32CState, h: u64, c: ComboState) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn combo_update_text(h: u64, c: ComboState) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if !combo_strings(c) { return }
-    let text = list_selected_text(s, c.list) ?? []
+    let text = u32c_list_selected_text(c.list) ?? []
     if c.edit != 0u64 {
-        let va = alloc_guest_wstr_z(mut s, text.view_of())
+        let va = u32c_alloc_wstr_z(text.view_of())
         if va != 0u64 {
-            let _ = combo_set_edit(mut s, h, c, va.cast_signed())
-            guest_vm_free(mut s, va)
+            let _ = combo_set_edit(h, c, va.cast_signed())
+            u32c_lease_free_va(va)
         }
         let _ = User32CHost.send_message(c.edit, EM_SETSEL, 0u64, -1i64)
     } else {
@@ -332,12 +332,12 @@ priv fn combo_update_text(mut s: User32CState, h: u64, c: ComboState) needs { po
     }
 }
 
-priv fn combo_position_dropdown(s: User32CState, h: u64, c: ComboState) -> bool needs { User32CHost } {
+priv fn combo_position_dropdown(h: u64, c: ComboState) -> bool needs { User32CHost , User32CStateLease } {
     let .Some(frame) = User32CHost.window_rect_screen(h) else { return false }
     let .Some(origin) = User32CHost.client_origin_screen(h) else { return false }
     let .Some(lw) = User32CHost.window_snapshot(c.list) else { return false }
     let height = max_i32(c.drop_height, Rect.height(lw.rect))
-    if list_combo_content_height(s, c.list) is .Some(content) {
+    if u32c_list_combo_content_height(c.list) is .Some(content) {
         height = min_i32(height, sat_add_i32(content, 2i32))
     }
     let work = User32CHost.work_area_for_window(h)
@@ -346,7 +346,7 @@ priv fn combo_position_dropdown(s: User32CState, h: u64, c: ComboState) -> bool 
         y = max_i32(sat_sub_i32(frame.top, height), work.top)
         height = min_i32(height, max_i32(sat_sub_i32(work.bottom, y), 0i32))
     }
-    if !(s.combos.lookup(h) is .Some(cur) && cur.dropped) { return false }
+    if !(u32c_combo_get(h) is .Some(cur) && cur.dropped) { return false }
     User32CHost.set_window_exstyle(c.list, lw.exstyle | WS_EX_TOPMOST)
     User32CHost.set_window_pos(
         c.list, HWND_TOPMOST,
@@ -356,13 +356,13 @@ priv fn combo_position_dropdown(s: User32CState, h: u64, c: ComboState) -> bool 
     )
 }
 
-priv fn combo_close_dropdown(mut s: User32CState, h: u64, accept: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(old) = s.combos.remove(h) else { return CB_ERR }
+priv fn combo_close_dropdown(h: u64, accept: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(old) = u32c_combo_take(h) else { return CB_ERR }
     let st = old
     st.dropped = false
     st.pressed = false
     st.has_hover_start = false
-    s.combos.insert(h, st)
+    u32c_combo_put(h, st)
     if combo_simple(old) || !old.dropped { return 1i64 }
     let changed = false
     if old.has_hover_start {
@@ -373,7 +373,7 @@ priv fn combo_close_dropdown(mut s: User32CState, h: u64, accept: bool) -> i64 n
         }
     }
     notify_parent_command(h, if accept { 9u64 } else { 10u64 })
-    if !(s.combos.lookup(h) is .Some(cur) && !cur.dropped) { return 1i64 }
+    if !(u32c_combo_get(h) is .Some(cur) && !cur.dropped) { return 1i64 }
     if User32CHost.window_exists(old.list) { let _ = User32CHost.show_window(old.list, SW_HIDE) }
     let cap = User32CHost.get_capture()
     if cap == old.list || cap == h { User32CHost.release_capture() }
@@ -381,85 +381,84 @@ priv fn combo_close_dropdown(mut s: User32CState, h: u64, accept: bool) -> i64 n
         User32CHost.invalidate_rect(h, false, Rect {}, false)
         notify_parent_command(h, 8u64)
     }
-    if changed && (s.combos.lookup(h) is .Some(cur2) && !cur2.dropped) {
-        combo_update_text(mut s, h, old)
+    if changed && (u32c_combo_get(h) is .Some(cur2) && !cur2.dropped) {
+        combo_update_text(h, old)
         notify_parent_command(h, 1u64)
     }
     1i64
 }
 
-priv fn combo_show_dropdown(mut s: User32CState, h: u64, show: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(c) = s.combos.lookup(h) else { return CB_ERR }
+priv fn combo_show_dropdown(h: u64, show: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(c) = u32c_combo_get(h) else { return CB_ERR }
     if combo_simple(c) || c.dropped == show { return 1i64 }
-    if !show { return combo_close_dropdown(mut s, h, false) }
+    if !show { return combo_close_dropdown(h, false) }
     if !User32CHost.window_exists(c.list) { return CB_ERR }
-    let order = s.next_combo_drop_order
-    s.next_combo_drop_order = std.u64.wrapping_add(order, 1u64)
+    let order = u32c_combo_next_order()
     let st = c
     st.dropped = true
     st.drop_order = order
     st.has_hover_start = false
-    s.combos.insert(h, st)
+    u32c_combo_put(h, st)
     notify_parent_command(h, 7u64)
-    let .Some(c2) = s.combos.lookup(h) else { return 1i64 }
+    let .Some(c2) = u32c_combo_get(h) else { return 1i64 }
     if !c2.dropped { return 1i64 }
     if c2.edit != 0u64 && combo_strings(c2) {
-        if combo_sync_edit_selection(mut s, h, c2) >= 0i64 && User32CHost.get_capture() != h {
-            combo_update_text(mut s, h, c2)
+        if combo_sync_edit_selection(h, c2) >= 0i64 && User32CHost.get_capture() != h {
+            combo_update_text(h, c2)
         }
     } else {
         let sel = User32CHost.send_message(c2.list, LB_GETCURSEL, 0u64, 0i64)
         let _ = User32CHost.send_message(c2.list, LB_SETTOPINDEX, if sel > 0i64 { sel.cast_unsigned() } else { 0u64 }, 0i64)
     }
-    let .Some(c3) = s.combos.lookup(h) else { return 1i64 }
+    let .Some(c3) = u32c_combo_get(h) else { return 1i64 }
     if !c3.dropped { return 1i64 }
-    if !combo_position_dropdown(s, h, c3) {
-        if s.combos.remove(h) is .Some(cs0) {
+    if !combo_position_dropdown(h, c3) {
+        if u32c_combo_take(h) is .Some(cs0) {
             let cs = cs0
             cs.dropped = false
-            s.combos.insert(h, cs)
+            u32c_combo_put(h, cs)
         }
         return CB_ERR
     }
-    if (s.combos.lookup(h) is .Some(c4) && c4.dropped) && User32CHost.get_capture() != h {
+    if (u32c_combo_get(h) is .Some(c4) && c4.dropped) && User32CHost.get_capture() != h {
         let _ = User32CHost.set_capture(c3.list)
     }
     1i64
 }
 
-pub fn combo_list_pointer(mut s: User32CState, list: u64, msg: u32, lp: i64, width: i32, height: i32) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn combo_list_pointer_u(list: u64, msg: u32, lp: i64, width: i32, height: i32) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(lw) = User32CHost.window_snapshot(list) else { return .None }
     let h = lw.parent
-    let .Some(c) = s.combos.lookup(h) else { return .None }
+    let .Some(c) = u32c_combo_get(h) else { return .None }
     if c.list != list || !c.dropped { return .None }
     if msg == WM_CANCELMODE {
-        let _ = combo_close_dropdown(mut s, h, false)
+        let _ = combo_close_dropdown(h, false)
         return .Some(0i64)
     }
     if msg == WM_CAPTURECHANGED {
-        if lp.cast_unsigned() != h { let _ = combo_close_dropdown(mut s, h, false) }
+        if lp.cast_unsigned() != h { let _ = combo_close_dropdown(h, false) }
         return .Some(0i64)
     }
     if User32CHost.get_capture() != list { return .None }
-    let .Some(index) = list_combo_hit(s, list, lp, width, height) else {
+    let .Some(index) = u32c_list_combo_hit(list, lp, width, height) else {
         if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK || msg == WM_LBUTTONUP {
-            let _ = combo_close_dropdown(mut s, h, false)
+            let _ = combo_close_dropdown(h, false)
         }
         return .Some(0i64)
     }
     let prior = low_u32(User32CHost.send_message(list, LB_GETCURSEL, 0u64, 0i64).cast_unsigned()).cast_signed()
     if prior != index {
-        if s.combos.remove(h) is .Some(cs0) {
+        if u32c_combo_take(h) is .Some(cs0) {
             let cs = cs0
             if !cs.has_hover_start {
                 cs.has_hover_start = true
                 cs.hover_start = prior
             }
-            s.combos.insert(h, cs)
+            u32c_combo_put(h, cs)
         }
         let _ = User32CHost.send_message(list, LB_SETCURSEL, index.to_i64().cast_unsigned(), 0i64)
     }
-    if msg == WM_LBUTTONUP { let _ = combo_close_dropdown(mut s, h, true) }
+    if msg == WM_LBUTTONUP { let _ = combo_close_dropdown(h, true) }
     .Some(0i64)
 }
 
@@ -493,9 +492,9 @@ priv fn combo_map_list_msg(msg: u32, wp: u64, c: ComboState) -> Option<u32> {
     }
 }
 
-priv fn combo_message(mut s: User32CState, hwnd: u64, c: ComboState, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn combo_message(hwnd: u64, c: ComboState, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let (width, height) = User32CHost.client_size(hwnd) ?? (0i32, 0i32)
-    if msg == CB_GETCOMBOBOXINFO { return u32_get_combo_box_info(s, hwnd, lp.cast_unsigned()).to_i64() }
+    if msg == CB_GETCOMBOBOXINFO { return u32c_get_combo_box_info_u(hwnd, lp.cast_unsigned()).to_i64() }
     if msg == CB_GETEDITSEL && c.edit != 0u64 { return User32CHost.send_message(c.edit, EM_GETSEL, wp, lp) }
     if msg == CB_SETEDITSEL && c.edit != 0u64 {
         let u = lp.cast_unsigned()
@@ -506,9 +505,9 @@ priv fn combo_message(mut s: User32CState, hwnd: u64, c: ComboState, msg: u32, w
     if msg == CB_SETDROPPEDWIDTH {
         let wi = low_u32(wp).cast_signed()
         if combo_simple(c) || wi < 0i32 || wi >= 32768i32 { return CB_ERR }
-        let .Some(st) = s.combos.remove(hwnd) else { return CB_ERR }
+        let .Some(st) = u32c_combo_take(hwnd) else { return CB_ERR }
         if wp != 0u64 { st.drop_width = if wi >= width { wi } else { 0i32 } }
-        s.combos.insert(hwnd, st)
+        u32c_combo_put(hwnd, st)
         combo_place_children(hwnd, st)
         return max_i32(width, st.drop_width).to_i64()
     }
@@ -521,14 +520,14 @@ priv fn combo_message(mut s: User32CState, hwnd: u64, c: ComboState, msg: u32, w
         wr_rect(lpu, Rect.new(rc.left, rc.top, sat_add_i32(rc.left, lr.right), sat_add_i32(rc.top, lr.bottom)))
         return 0i64
     }
-    if msg == CB_SHOWDROPDOWN { return combo_show_dropdown(mut s, hwnd, wp != 0u64) }
+    if msg == CB_SHOWDROPDOWN { return combo_show_dropdown(hwnd, wp != 0u64) }
     if msg == CB_GETDROPPEDSTATE { return if c.dropped { 1i64 } else { 0i64 } }
     if msg == CB_GETEXTENDEDUI { return if c.extended { 1i64 } else { 0i64 } }
     if msg == CB_SETEXTENDEDUI && !combo_simple(c) {
-        if s.combos.remove(hwnd) is .Some(st0) {
+        if u32c_combo_take(hwnd) is .Some(st0) {
             let st = st0
             st.extended = wp != 0u64
-            s.combos.insert(hwnd, st)
+            u32c_combo_put(hwnd, st)
         }
         return 0i64
     }
@@ -538,9 +537,9 @@ priv fn combo_message(mut s: User32CState, hwnd: u64, c: ComboState, msg: u32, w
         if msg == CB_SETITEMHEIGHT {
             let li = low_u32(lp.cast_unsigned()).cast_signed()
             if low_u32(wp).cast_signed() != -1i32 || li < 0i32 || li >= 32768i32 { return CB_ERR }
-            let .Some(st) = s.combos.remove(hwnd) else { return CB_ERR }
+            let .Some(st) = u32c_combo_take(hwnd) else { return CB_ERR }
             st.item_height = li + 2i32
-            s.combos.insert(hwnd, st)
+            u32c_combo_put(hwnd, st)
             combo_resize(hwnd, st)
             return li.to_i64()
         }
@@ -555,25 +554,25 @@ priv fn combo_message(mut s: User32CState, hwnd: u64, c: ComboState, msg: u32, w
         let conv: Vec<u16> = []
         let lower = (c.style & CBS_LOWERCASE) != 0u32
         for u in inp.view_of() { conv.push(if lower { wlower(u) } else { wupper(u) }) }
-        alloc_va = alloc_guest_wstr_z(mut s, conv.view_of())
+        alloc_va = u32c_alloc_wstr_z(conv.view_of())
         if alloc_va == 0u64 { return CB_ERR }
         arg = alloc_va.cast_signed()
     }
     let res = User32CHost.send_message(c.list, list_msg, wp, arg)
-    if alloc_va != 0u64 { guest_vm_free(mut s, alloc_va) }
+    if alloc_va != 0u64 { u32c_lease_free_va(alloc_va) }
     if msg == CB_SETCURSEL && res >= 0i64 { let _ = User32CHost.send_message(c.list, LB_SETTOPINDEX, wp, 0i64) }
     if msg == CB_SETCURSEL || msg == CB_RESETCONTENT || (msg == CB_SELECTSTRING && res >= 0i64) || (msg == CB_DELETESTRING && res >= 0i64) {
-        if s.combos.remove(hwnd) is .Some(st0) {
+        if u32c_combo_take(hwnd) is .Some(st0) {
             let st = st0
             st.has_hover_start = false
-            s.combos.insert(hwnd, st)
+            u32c_combo_put(hwnd, st)
         }
-        combo_update_text(mut s, hwnd, c)
+        combo_update_text(hwnd, c)
     }
     if msg == CB_RESETCONTENT { 1i64 } else { res }
 }
 
-priv fn combo_draw(mut s: User32CState, h: u64, c: ComboState, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn combo_draw(h: u64, c: ComboState, canvas: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if !c.redraw { return }
     let disabled = !User32CHost.is_window_enabled(h)
     let brush = paint_background(canvas, h, if disabled { WM_CTLCOLORSTATIC } else { WM_CTLCOLOREDIT }, if disabled { 15i32 } else { 5i32 })
@@ -596,13 +595,13 @@ priv fn combo_draw(mut s: User32CState, h: u64, c: ComboState, canvas: PaintCanv
         let state = ODS_COMBOBOXEDIT
         if disabled { state = state | ODS_DISABLED }
         else if !c.dropped && User32CHost.focus_window() == h { state = state | ODS_SELECTED | ODS_FOCUS }
-        list_paint_combo_item(mut s, canvas, h, c.list, item, state)
+        list_paint_combo_item_u(canvas, h, c.list, item, state)
     }
 }
 
-pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if msg == WM_CREATE { return combo_create(mut s, hwnd) }
-    let .Some(c) = s.combos.lookup(hwnd) else { return User32CHost.def_window_proc_w(hwnd, msg, wp, lp) }
+priv fn combo_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    if msg == WM_CREATE { return combo_create(hwnd) }
+    let .Some(c) = u32c_combo_get(hwnd) else { return User32CHost.def_window_proc_w(hwnd, msg, wp, lp) }
     if c.redraw && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS || msg == WM_ENABLE || msg == WM_SIZE || msg == WM_COMMAND
         || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED
         || msg == CB_SETCURSEL || msg == CB_SETITEMDATA || msg == CB_SELECTSTRING
@@ -613,7 +612,7 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
     if (msg == WM_PAINT || msg == WM_PRINTCLIENT) && (wp != 0u64 || msg == WM_PAINT) {
         let canvas = paint_begin(hwnd, wp)
         if canvas.active {
-            combo_draw(mut s, hwnd, c, canvas)
+            combo_draw(hwnd, c, canvas)
             paint_end(hwnd, canvas)
         }
         return 0i64
@@ -622,7 +621,7 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
     if msg == WM_SETREDRAW {
         let st = c
         st.redraw = wp != 0u64
-        s.combos.insert(hwnd, st)
+        u32c_combo_put(hwnd, st)
         if !c.redraw && wp != 0u64 { User32CHost.invalidate_rect(hwnd, false, Rect {}, true) }
         return 0i64
     }
@@ -634,7 +633,7 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
         return owner_forward(hwnd, msg, lp)
     }
     if msg >= CB_GETEDITSEL && msg <= CB_GETCOMBOBOXINFO {
-        return combo_message(mut s, hwnd, c, msg, wp, lp)
+        return combo_message(hwnd, c, msg, wp, lp)
     }
     if msg == WM_GETDLGCODE {
         let code = DLGC_WANTARROWS | DLGC_WANTCHARS
@@ -654,7 +653,7 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
             if pos.cy > fixed {
                 let st = c
                 st.drop_height = pos.cy - fixed
-                s.combos.insert(hwnd, st)
+                u32c_combo_put(hwnd, st)
             }
             pos.cy = fixed
             wr_windowpos(lpu, pos)
@@ -667,7 +666,7 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
         let st = c
         st.font = wp
         if (c.style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE)) == 0u32 { st.item_height = nh }
-        s.combos.insert(hwnd, st)
+        u32c_combo_put(hwnd, st)
         if c.edit != 0u64 { let _ = User32CHost.send_message(c.edit, msg, wp, lp) }
         let _ = User32CHost.send_message(c.list, msg, wp, lp)
         combo_resize(hwnd, st)
@@ -675,8 +674,8 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
     }
     if msg == WM_GETFONT { return c.font.cast_signed() }
     if msg == WM_SETTEXT {
-        let r = combo_set_edit(mut s, hwnd, c, lp)
-        if r > 0i64 { let _ = combo_sync_edit_selection(mut s, hwnd, c) }
+        let r = combo_set_edit(hwnd, c, lp)
+        if r > 0i64 { let _ = combo_sync_edit_selection(hwnd, c) }
         return r
     }
     if msg >= WM_CUT && msg <= WM_CLEAR {
@@ -697,8 +696,8 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
             if code == 1u64 {
                 let st = c
                 st.has_hover_start = false
-                s.combos.insert(hwnd, st)
-                combo_update_text(mut s, hwnd, c)
+                u32c_combo_put(hwnd, st)
+                combo_update_text(hwnd, c)
                 notify_parent_command(hwnd, 1u64)
             } else if code == 2u64 {
                 notify_parent_command(hwnd, 2u64)
@@ -706,13 +705,13 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
         } else if c.edit != 0u64 && src == c.edit && c.editing == 0u32 {
             if code == EN_SETFOCUS { notify_parent_command(hwnd, 3u64) }
             else if code == EN_KILLFOCUS {
-                if c.dropped && User32CHost.focus_window() != c.list { let _ = combo_close_dropdown(mut s, hwnd, false) }
+                if c.dropped && User32CHost.focus_window() != c.list { let _ = combo_close_dropdown(hwnd, false) }
                 notify_parent_command(hwnd, 4u64)
             } else if code == EN_UPDATE {
                 notify_parent_command(hwnd, 6u64)
             } else if code == EN_CHANGE {
                 if User32CHost.internal_text(c.edit) is .Some(t) { User32CHost.set_internal_text(hwnd, t.view_of()) }
-                let _ = combo_sync_edit_selection(mut s, hwnd, c)
+                let _ = combo_sync_edit_selection(hwnd, c)
                 notify_parent_command(hwnd, 5u64)
             }
         }
@@ -724,7 +723,7 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
     }
     if msg == WM_KILLFOCUS {
         if wp == 0u64 || (wp != c.edit && wp != c.list) {
-            if c.dropped { let _ = combo_show_dropdown(mut s, hwnd, false) }
+            if c.dropped { let _ = combo_show_dropdown(hwnd, false) }
             notify_parent_command(hwnd, 4u64)
         }
         return 1i64
@@ -737,15 +736,15 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
         if (hit || !combo_editable(c)) && User32CHost.is_window_enabled(hwnd) {
             let _ = User32CHost.set_focus(if c.edit != 0u64 { c.edit } else { hwnd })
             if c.dropped {
-                let _ = combo_close_dropdown(mut s, hwnd, true)
+                let _ = combo_close_dropdown(hwnd, true)
             } else if User32CHost.window_exists(hwnd) {
-                if s.combos.remove(hwnd) is .Some(st0) {
+                if u32c_combo_take(hwnd) is .Some(st0) {
                     let st = st0
                     st.pressed = hit
-                    s.combos.insert(hwnd, st)
+                    u32c_combo_put(hwnd, st)
                 }
                 let _ = User32CHost.set_capture(hwnd)
-                let _ = combo_show_dropdown(mut s, hwnd, true)
+                let _ = combo_show_dropdown(hwnd, true)
             }
         }
         return 0i64
@@ -758,13 +757,13 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
         if c.pressed && !Rect.contains(btn, pt.x, pt.y) {
             let st = c
             st.pressed = false
-            s.combos.insert(hwnd, st)
+            u32c_combo_put(hwnd, st)
             User32CHost.invalidate_rect(hwnd, true, btn, false)
         }
         let (lw, lh) = User32CHost.client_size(c.list) ?? (0i32, 0i32)
         if User32CHost.map_window_points(hwnd, c.list, pt) is .Some(mp) && Rect.contains(Rect.new(0i32, 0i32, lw, lh), mp.x, mp.y) {
             let _ = User32CHost.set_capture(c.list)
-            if User32CHost.get_capture() == c.list && (s.combos.lookup(hwnd) is .Some(cs) && cs.dropped) {
+            if User32CHost.get_capture() == c.list && (u32c_combo_get(hwnd) is .Some(cs) && cs.dropped) {
                 let _ = User32CHost.send_message(c.list, WM_LBUTTONDOWN, wp, make_long(mp.x, mp.y))
             }
         }
@@ -773,7 +772,7 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
     if msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED {
         let st = c
         st.pressed = false
-        s.combos.insert(hwnd, st)
+        u32c_combo_put(hwnd, st)
         if msg == WM_LBUTTONUP && User32CHost.get_capture() == hwnd {
             if c.dropped && User32CHost.window_exists(c.list) {
                 let _ = User32CHost.set_capture(c.list)
@@ -781,23 +780,23 @@ pub fn combo_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64)
                 User32CHost.release_capture()
             }
         } else if msg == WM_CAPTURECHANGED && c.dropped && lp.cast_unsigned() != c.list {
-            let _ = combo_close_dropdown(mut s, hwnd, false)
+            let _ = combo_close_dropdown(hwnd, false)
         }
         return 0i64
     }
-    if msg == WM_CANCELMODE && c.dropped { return combo_close_dropdown(mut s, hwnd, false) }
+    if msg == WM_CANCELMODE && c.dropped { return combo_close_dropdown(hwnd, false) }
     if msg == WM_SYSKEYDOWN && (wp == 0x26u64 || wp == 0x28u64) && (lp & (1i64 << 29i64)) != 0i64 {
-        let _ = combo_show_dropdown(mut s, hwnd, !c.dropped)
+        let _ = combo_show_dropdown(hwnd, !c.dropped)
         return 0i64
     }
-    if msg == WM_KEYDOWN && !c.dropped && c.extended && (wp == 0x26u64 || wp == 0x28u64) { return combo_show_dropdown(mut s, hwnd, true) }
-    if msg == WM_KEYDOWN && wp == 0x73u64 && !c.extended { return combo_show_dropdown(mut s, hwnd, !c.dropped) }
+    if msg == WM_KEYDOWN && !c.dropped && c.extended && (wp == 0x26u64 || wp == 0x28u64) { return combo_show_dropdown(hwnd, true) }
+    if msg == WM_KEYDOWN && wp == 0x73u64 && !c.extended { return combo_show_dropdown(hwnd, !c.dropped) }
     if msg == WM_MOUSEWHEEL && (wp & 0x0Cu64) == 0u64 {
         let delta = sign_ext_i16(hi_u16(wp))
         if delta == 0i32 { return 1i64 }
         return User32CHost.send_message(hwnd, WM_KEYDOWN, if delta > 0i32 { 0x26u64 } else { 0x28u64 }, 0i64)
     }
-    if msg == WM_KEYDOWN && c.dropped && (wp == 13u64 || wp == 27u64) { return combo_close_dropdown(mut s, hwnd, wp == 13u64) }
+    if msg == WM_KEYDOWN && c.dropped && (wp == 13u64 || wp == 27u64) { return combo_close_dropdown(hwnd, wp == 13u64) }
     if msg == WM_CHAR && c.edit != 0u64 { return User32CHost.send_message(c.edit, msg, wp, lp) }
     if msg == WM_CHAR || msg == WM_KEYDOWN { return User32CHost.send_message(c.list, msg, wp, lp) }
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)

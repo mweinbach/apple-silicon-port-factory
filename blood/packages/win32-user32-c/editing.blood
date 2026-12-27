@@ -173,37 +173,36 @@ priv fn edit_undo_remember(u_in: EditUndo, start: u64, deleted: [u16], inserted:
     EditUndo { active: true, start, inserted, removed: move rem }
 }
 
-priv fn edit_changed(mut s: User32CState, h: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let _ = edit_message(mut s, h, EM_SCROLLCARET, 0u64, 0i64)
+priv fn edit_changed(h: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let _ = edit_message_u(h, EM_SCROLLCARET, 0u64, 0i64)
     User32CHost.invalidate_rect(h, false, Rect {}, false)
 }
 
-pub fn edit_select(mut s: User32CState, h: u64, anchor_in: u64, end_in: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn edit_select_u(h: u64, anchor_in: u64, end_in: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(text) = User32CHost.internal_text(h) else { return }
     let len = text.len()
     let anchor = min_u64(anchor_in, len)
     let end = min_u64(end_in, len)
-    let .Some(st0) = s.edits.remove(h) else { return }
+    let .Some(st0) = u32c_edit_take(h) else { return }
     let st = move st0
     st.reversed = anchor > end
     st.sel_start = min_u64(anchor, end)
     st.sel_end = max_u64(anchor, end)
-    s.edits.insert(h, move st)
-    edit_changed(mut s, h)
+    u32c_edit_put(h, move st)
+    edit_changed(h)
 }
 
 priv fn edit_replace(
-    mut s: User32CState,
     h: u64,
     start_in: u64,
     end_in: u64,
     insert: [u16],
     can_undo: bool,
     reversing: bool,
-) needs { port_guest_mem.GuestMemSys, User32CHost } {
+) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     let .Some(text) = User32CHost.internal_text(h) else { return }
-    let .Some(st0) = edit_state_get(s, h) else { return }
+    let .Some(st0) = u32c_edit_get(h) else { return }
     let start = min_u64(start_in, text.len())
     let end = clamp_u64(end_in, start, text.len())
     if start == end && insert.is_empty() { return }
@@ -225,7 +224,7 @@ priv fn edit_replace(
     }
     let cursor = start + len
     let deleted = text.slice(start, end)
-    let .Some(st_cur) = s.edits.remove(h) else { return }
+    let .Some(st_cur) = u32c_edit_take(h) else { return }
     let st = move st_cur
     if reversing || !can_undo {
         st.undo = EditUndo {}
@@ -239,7 +238,7 @@ priv fn edit_replace(
     st.sel_start = min_u64(new_anchor, cursor)
     st.sel_end = max_u64(new_anchor, cursor)
     st.modified = true
-    s.edits.insert(h, move st)
+    u32c_edit_put(h, move st)
 
     let out: Vec<u16> = Vec.with_capacity((text.len() - (end - start)) + len)
     for i in 0u64..start {
@@ -259,7 +258,7 @@ priv fn edit_replace(
         out.push(text[i])
     }
     User32CHost.set_internal_text(h, out.view_of())
-    edit_changed(mut s, h)
+    edit_changed(h)
     if limited {
         notify_parent_command(h, EN_MAXTEXT)
     }
@@ -271,14 +270,14 @@ priv fn edit_replace(
     }
 }
 
-pub fn edit_replace_selection(mut s: User32CState, h: u64, insert: [u16], undoable: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if edit_state_get(s, h) is .Some(st) {
-        edit_replace(mut s, h, st.sel_start, st.sel_end, insert, undoable, false)
+priv fn edit_replace_selection_u(h: u64, insert: [u16], undoable: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    if u32c_edit_get(h) is .Some(st) {
+        edit_replace(h, st.sel_start, st.sel_end, insert, undoable, false)
     }
 }
 
-priv fn edit_delete(mut s: User32CState, h: u64, back: bool) needs { port_guest_mem.GuestMemSys, User32CHost } {
-    let .Some(st) = edit_state_get(s, h) else { return }
+priv fn edit_delete(h: u64, back: bool) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    let .Some(st) = u32c_edit_get(h) else { return }
     let .Some(text) = User32CHost.internal_text(h) else { return }
     let start = st.sel_start
     let end = st.sel_end
@@ -290,21 +289,21 @@ priv fn edit_delete(mut s: User32CState, h: u64, back: bool) needs { port_guest_
         }
     }
     let empty: Vec<u16> = []
-    edit_replace(mut s, h, start, end, empty.view_of(), true, false)
+    edit_replace(h, start, end, empty.view_of(), true, false)
 }
 
-priv fn edit_undo(mut s: User32CState, h: u64, style: u32) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn edit_undo(h: u64, style: u32) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if (style & ES_READONLY) != 0u32 {
         return if (style & ES_MULTILINE) == 0u32 { 1i64 } else { 0i64 }
     }
-    if edit_state_get(s, h) is .Some(st) && st.undo.active {
+    if u32c_edit_get(h) is .Some(st) && st.undo.active {
         let u = st.undo.clone()
-        edit_replace(mut s, h, u.start, u.start + u.inserted, u.removed.view_of(), true, true)
+        edit_replace(h, u.start, u.start + u.inserted, u.removed.view_of(), true, true)
     }
     1i64
 }
 
-priv fn edit_clipboard(mut s: User32CState, h: u64, style: u32, msg: u32) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn edit_clipboard(h: u64, style: u32, msg: u32) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if User32CHost.is_main_thread() { return }
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     if w.tid != current_tid() { return }
@@ -312,14 +311,14 @@ priv fn edit_clipboard(mut s: User32CState, h: u64, style: u32, msg: u32) needs 
     if msg == WM_PASTE {
         let multi = (style & ES_MULTILINE) != 0u32
         if User32CHost.clipboard_read_unicode(h, multi) is .Some(text) {
-            edit_replace_selection(mut s, h, text.view_of(), true)
+            edit_replace_selection_u(h, text.view_of(), true)
         } else if (style & ES_PASSWORD) != 0u32 {
             let empty: Vec<u16> = []
-            edit_replace_selection(mut s, h, empty.view_of(), true)
+            edit_replace_selection_u(h, empty.view_of(), true)
         }
         return
     }
-    let .Some(st) = edit_state_get(s, h) else { return }
+    let .Some(st) = u32c_edit_get(h) else { return }
     if (style & ES_PASSWORD) != 0u32 || st.password_char != 0u16 || st.sel_start >= st.sel_end { return }
     let .Some(text) = User32CHost.internal_text(h) else { return }
     if st.sel_end > text.len() { return }
@@ -327,12 +326,12 @@ priv fn edit_clipboard(mut s: User32CState, h: u64, style: u32, msg: u32) needs 
     if User32CHost.clipboard_write_unicode(h, selected.view_of()) && msg == WM_CUT {
         if User32CHost.internal_text(h) is .Some(cur) && u16_eq(cur.view_of(), text.view_of()) {
             let empty: Vec<u16> = []
-            edit_replace(mut s, h, st.sel_start, st.sel_end, empty.view_of(), true, false)
+            edit_replace(h, st.sel_start, st.sel_end, empty.view_of(), true, false)
         }
     }
 }
 
-pub fn edit_editing_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn edit_editing_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let handled = msg == EM_CANUNDO || msg == EM_UNDO || msg == EM_EMPTYUNDOBUFFER
         || (msg >= WM_CUT && msg <= WM_UNDO)
         || msg == WM_CHAR || msg == EM_REPLACESEL || msg == WM_KEYDOWN
@@ -341,34 +340,34 @@ pub fn edit_editing_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp: 
     let style = w.style
     let readonly = (style & ES_READONLY) != 0u32
     if msg == EM_CANUNDO {
-        let can = if edit_state_get(s, h) is .Some(st) { st.undo.active } else { false }
+        let can = if u32c_edit_get(h) is .Some(st) { st.undo.active } else { false }
         return .Some(if can { 1i64 } else { 0i64 })
     }
     if msg == EM_EMPTYUNDOBUFFER {
-        if s.edits.remove(h) is .Some(st0) {
+        if u32c_edit_take(h) is .Some(st0) {
             let st = move st0
             st.undo = EditUndo {}
-            s.edits.insert(h, move st)
+            u32c_edit_put(h, move st)
         }
         return .Some(0i64)
     }
     if msg == EM_UNDO || msg == WM_UNDO {
-        return .Some(edit_undo(mut s, h, style))
+        return .Some(edit_undo(h, style))
     }
     if msg == WM_CLEAR {
         if !readonly {
             let empty: Vec<u16> = []
-            edit_replace_selection(mut s, h, empty.view_of(), true)
+            edit_replace_selection_u(h, empty.view_of(), true)
         }
         return .Some(0i64)
     }
     if msg == WM_CUT || msg == WM_COPY || msg == WM_PASTE {
-        edit_clipboard(mut s, h, style, msg)
+        edit_clipboard(h, style, msg)
         return .Some(0i64)
     }
     if msg == EM_REPLACESEL {
         let .Some(text) = input_text(lp) else { return .Some(0i64) }
-        edit_replace_selection(mut s, h, text.view_of(), wp != 0u64)
+        edit_replace_selection_u(h, text.view_of(), wp != 0u64)
         return .Some(1i64)
     }
     if msg == WM_KEYDOWN && wp == VK_DELETE {
@@ -376,7 +375,7 @@ pub fn edit_editing_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp: 
             if User32CHost.get_key_state(0x10i32) < 0i16 && (style & ES_PASSWORD) == 0u32 {
                 let _ = User32CHost.send_message(h, WM_CUT, 0u64, 0i64)
             } else {
-                edit_delete(mut s, h, false)
+                edit_delete(h, false)
             }
         }
         return .Some(0i64)
@@ -397,13 +396,13 @@ pub fn edit_editing_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp: 
         }
         if readonly { return .Some(0i64) }
         if c == 8u16 {
-            if User32CHost.get_key_state(0x11i32) >= 0i16 { edit_delete(mut s, h, true) }
+            if User32CHost.get_key_state(0x11i32) >= 0i16 { edit_delete(h, true) }
         } else if c == 9u16 && (style & ES_MULTILINE) != 0u32 {
             let ch: Vec<u16> = [9u16]
-            edit_replace_selection(mut s, h, ch.view_of(), true)
+            edit_replace_selection_u(h, ch.view_of(), true)
         } else if (c == 10u16 || c == 13u16) && (style & ES_MULTILINE) != 0u32 {
             let crlf: Vec<u16> = [13u16, 10u16]
-            edit_replace_selection(mut s, h, crlf.view_of(), true)
+            edit_replace_selection_u(h, crlf.view_of(), true)
         } else if c == 0x16u16 {
             let _ = User32CHost.send_message(h, WM_PASTE, 0u64, 0i64)
         } else if c == 0x18u16 && (style & ES_PASSWORD) == 0u32 {
@@ -414,7 +413,7 @@ pub fn edit_editing_message(mut s: User32CState, h: u64, msg: u32, wp: u64, lp: 
             return .Some(0i64)
         } else if c >= 32u16 && c != 127u16 {
             let ch: Vec<u16> = [c]
-            edit_replace_selection(mut s, h, ch.view_of(), true)
+            edit_replace_selection_u(h, ch.view_of(), true)
         }
         return .Some(1i64)
     }
@@ -475,8 +474,7 @@ pub struct WordBreakFlags {
 
 /// Invoke a validated guest `EDITWORDBREAKPROC` once with `wordbreak_active` guard.
 /// Returns `.Some(utf16_index)` inside `[start, end]` on valid non-splitting result.
-pub fn edit_wordbreak_call(
-    mut s: User32CState,
+priv fn edit_wordbreak_call_u(
     h: u64,
     proc: u64,
     flags: WordBreakFlags,
@@ -485,8 +483,8 @@ pub fn edit_wordbreak_call(
     start: u64,
     index: u64,
     end: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost } {
-    if proc == 0u64 || s.wordbreak_active.contains(h) { return .None }
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
+    if proc == 0u64 || u32c_wb_contains(h) { return .None }
     let .Some(w) = User32CHost.window_snapshot(h) else { return .None }
     if w.tid != current_tid()
         || !User32CHost.can_invoke_guest_hooks()
@@ -498,14 +496,14 @@ pub fn edit_wordbreak_call(
     }
     let eff_ansi = !w.class_unicode || flags.ansi
     let action: u64 = if flags.right { 1u64 } else { 0u64 }
-    let _ = s.wordbreak_active.insert(h)
+    u32c_wb_enter(h)
     let out: Option<u64> = .None
     if !eff_ansi {
-        let va = alloc_guest_wstr_z(mut s, display)
+        let va = u32c_alloc_wstr_z(display)
         if va != 0u64 {
             let ptr = va + (start * 2u64)
             let raw = User32CHost.call_guest8(proc, ptr, index - start, end - start, action, 0u64, 0u64, 0u64, 0u64)
-            guest_vm_free(mut s, va)
+            u32c_lease_free_va(va)
             let ri = low_u32(raw).cast_signed()
             if ri >= 0i32 {
                 let pos = start + ri.cast_unsigned().to_u64()
@@ -516,13 +514,13 @@ pub fn edit_wordbreak_call(
         }
     } else {
         let (bytes, offsets) = build_ansi_wb_map(display)
-        let va = alloc_guest_bytes(mut s, bytes.view_of())
+        let va = u32c_alloc_bytes(bytes.view_of())
         if va != 0u64 {
             let first = offsets[start]
             let at = offsets[index] - first
             let cnt = offsets[end] - first
             let raw = User32CHost.call_guest8(proc, va + first, at, cnt, action, 0u64, 0u64, 0u64, 0u64)
-            guest_vm_free(mut s, va)
+            u32c_lease_free_va(va)
             let ri = low_u32(raw).cast_signed()
             if ri >= 0i32 {
                 let byte = first + ri.cast_unsigned().to_u64()
@@ -536,6 +534,6 @@ pub fn edit_wordbreak_call(
             }
         }
     }
-    let _ = s.wordbreak_active.remove(h)
+    u32c_wb_leave(h)
     out
 }

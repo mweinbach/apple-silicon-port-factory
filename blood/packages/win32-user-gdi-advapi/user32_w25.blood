@@ -369,7 +369,9 @@ priv fn u32_w25_show_window(mut state: UserGdiAdvapiState, hwnd: u64, cmd: u32) 
         }
     } else if u32_w25_show_activates(cmd) && !u32_w25_is_minimize_cmd(cmd) {
         state.ext.fg_hwnd = hwnd
-        state.ext.focus_hwnd = hwnd
+        if state.ext.focus_hwnd != hwnd && !u32_w25_is_child_descendant(state, state.ext.focus_hwnd, hwnd) {
+            state.ext.focus_hwnd = hwnd
+        }
     }
     push_host_win_op(mut state.ext, .ShowWindow { hwnd, cmd, visible: cmd != SW_HIDE })
     if was_vis { 1u64 } else { 0u64 }
@@ -510,4 +512,63 @@ priv fn u32_w25_enable_window(mut state: UserGdiAdvapiState, hwnd: u64, enable: 
     }
     u32_w25_set_style_bit(mut state, hwnd, WS_DISABLED_U32, !enable)
     if was_disabled { 1u64 } else { 0u64 }
+}
+
+priv fn u32_w25_is_child_descendant(state: UserGdiAdvapiState, child: u64, ancestor: u64) -> bool {
+    if child == 0u64 || ancestor == 0u64 || child == ancestor { return false }
+    let cur = child
+    for _ in 0u32..256u32 {
+        let .Some(w) = state.user32.get_window(cur) else { return false }
+        if (effective_window_style(state, cur) & WS_CHILD_U32) == 0u32 { return false }
+        if w.parent == ancestor { return true }
+        if w.parent == 0u64 || w.parent == cur { return false }
+        cur = w.parent
+    }
+    false
+}
+
+priv fn write_icon_title_logfont(
+    ui_param: u32,
+    pv_param: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let need = if wide { LOGFONT_W_SIZE } else { LOGFONT_A_SIZE }
+    if pv_param == 0u64 || (ui_param != 0u32 && ui_param.to_u64() < need) || !checked_va_span(pv_param, need) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let buf = Vec.zeroed_u8(need)
+    let sl = buf.view_of_mut()
+    write_segoe_ui_logfont(mut sl, 0u64, wide)
+    if guest_write_exact(pv_param, buf.view_of()) {
+        WIN32_TRUE
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        WIN32_FALSE
+    }
+}
+
+priv fn u32_w25_set_dlg_item_text_w(
+    mut state: UserGdiAdvapiState,
+    hdlg: u64,
+    item_id: i32,
+    text_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if !state.user32.is_live_window(hdlg) {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return 0u64
+    }
+    let ctrl = u32_w25_get_dlg_item(state, hdlg, item_id)
+    if ctrl == 0u64 {
+        set_last_error(ERROR_CONTROL_ID_NOT_FOUND_U32)
+        return 0u64
+    }
+    let s = if text_va != 0u64 {
+        (try win32_rt_base.read_wstr_u16_lossy(text_va, MAX_WINDOW_TITLE_LEN)).ok() ?? ""
+    } else {
+        ""
+    }
+    push_host_win_op(mut state.ext, .SetWindowText { hwnd: ctrl, title: s.clone() })
+    state.ext.title_ov.insert(ctrl, s)
+    1u64
 }

@@ -244,23 +244,23 @@ priv fn static_image_kind(style: u32, req: u32) -> Option<u32> {
     else { .None }
 }
 
-pub fn static_forget(mut s: User32CState, h: u64) needs { User32CHost } {
-    if s.statics.remove(h) is .Some(st) && st.loaded_bitmap && st.image != 0u64 {
+priv fn static_forget_u(h: u64) needs { User32CHost , User32CStateLease } {
+    if u32c_static_take(h) is .Some(st) && st.loaded_bitmap && st.image != 0u64 {
         let _ = User32CHost.gdi_delete_object(st.image)
     }
 }
 
-pub fn static_image(s: User32CState, h: u64, req: u32) -> i64 needs { User32CHost } {
+priv fn static_image_u(h: u64, req: u32) -> i64 needs { User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return 0i64 }
     let .Some(kind) = static_image_kind(w.style, req) else { return 0i64 }
-    if s.statics.lookup(h) is .Some(st) && st.image_type == kind {
+    if u32c_static_get(h) is .Some(st) && st.image_type == kind {
         st.image.cast_signed()
     } else {
         0i64
     }
 }
 
-pub fn set_static_image(mut s: User32CState, h: u64, req: u32, handle: u64, loaded: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn set_static_image_u(h: u64, req: u32, handle: u64, loaded: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return 0i64 }
     let .Some(kind) = static_image_kind(w.style, req) else { return 0i64 }
     let dims: Option<(i32, i32)> = .None
@@ -282,12 +282,12 @@ pub fn set_static_image(mut s: User32CState, h: u64, req: u32, handle: u64, load
             return 0i64
         }
     }
-    let .Some(st) = s.statics.remove(h) else { return 0i64 }
+    let .Some(st) = u32c_static_take(h) else { return 0i64 }
     let prev = st.image
     st.image_type = kind
     st.loaded_bitmap = loaded && kind == IMAGE_BITMAP && handle != 0u64
     st.image = handle
-    s.statics.insert(h, st)
+    u32c_static_put(h, st)
     if dims is .Some((dw, dh)) && (w.style & (SS_CENTERIMAGE | SS_REALSIZECONTROL)) == 0u32 {
         let _ = User32CHost.set_window_pos(h, 0u64, 0i32, 0i32, dw, dh, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER)
     }
@@ -295,7 +295,7 @@ pub fn set_static_image(mut s: User32CState, h: u64, req: u32, handle: u64, load
     prev.cast_signed()
 }
 
-pub fn load_static_image(mut s: User32CState, h: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn load_static_image_u(h: u64, lp: i64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
     let kind = w.style & SS_TYPEMASK
     if (kind != SS_ICON && kind != SS_BITMAP) || !guest_valid(lp.cast_unsigned(), 80u64, false) { return }
@@ -309,7 +309,7 @@ pub fn load_static_image(mut s: User32CState, h: u64, lp: i64) needs { port_gues
         if text.len() >= 2u64 && text[0] == 0xFFFFu16 {
             res_ptr = text[1].to_u64()
         } else {
-            alloc_va = alloc_guest_wstr_z(mut s, text.view_of())
+            alloc_va = u32c_alloc_wstr_z(text.view_of())
             if alloc_va == 0u64 { return }
             res_ptr = alloc_va
         }
@@ -317,7 +317,7 @@ pub fn load_static_image(mut s: User32CState, h: u64, lp: i64) needs { port_gues
     if kind == SS_BITMAP {
         if w.instance > 0xFFFFu64 {
             let bmp = User32CHost.load_bitmap_w(w.instance, res_ptr)
-            if bmp != 0u64 { let _ = set_static_image(mut s, h, IMAGE_BITMAP, bmp, true) }
+            if bmp != 0u64 { let _ = set_static_image_u(h, IMAGE_BITMAP, bmp, true) }
         }
     } else {
         let icon: u64 = 0u64
@@ -330,9 +330,9 @@ pub fn load_static_image(mut s: User32CState, h: u64, lp: i64) needs { port_gues
             }
         }
         if icon == 0u64 { icon = User32CHost.load_icon_w(0u64, res_ptr) }
-        if icon != 0u64 { let _ = set_static_image(mut s, h, IMAGE_ICON, icon, true) }
+        if icon != 0u64 { let _ = set_static_image_u(h, IMAGE_ICON, icon, true) }
     }
-    if alloc_va != 0u64 { guest_vm_free(mut s, alloc_va) }
+    if alloc_va != 0u64 { u32c_lease_free_va(alloc_va) }
 }
 
 priv fn draw_ctrl_image(dc: u64, area: Rect, kind: u32, image: u64, has_align: bool, flags: u32, corner_bg: bool) -> Option<Rect> needs { User32CHost } {
@@ -379,14 +379,14 @@ priv fn prepare_paint(h: u64, c: PaintCanvas, font: u64, color_msg: u32) -> Opti
     if User32CHost.window_exists(h) && caret_drawable(c.dc) { .Some(brush) } else { .None }
 }
 
-priv fn paint_static(mut s: User32CState, h: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn paint_static(h: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
-    let .Some(st) = s.statics.lookup(h) else { return }
+    let .Some(st) = u32c_static_get(h) else { return }
     let .Some(brush) = prepare_paint(h, c, st.font, WM_CTLCOLORSTATIC) else { return }
     let kind = w.style & SS_TYPEMASK
     let r = c.client
     if kind == SS_OWNERDRAW {
-        owner_draw(mut s, h, ODT_STATIC, 0u32, if w.enabled { 0u32 } else { ODS_DISABLED }, c.dc, r, 0u64)
+        owner_draw_u(h, ODT_STATIC, 0u32, if w.enabled { 0u32 } else { ODS_DISABLED }, c.dc, r, 0u64)
         return
     }
     paint_static_non_owner(h, c, w, st, brush)
@@ -479,9 +479,9 @@ priv fn is_check_kind(k: u32) -> bool {
     k == BS_CHECKBOX || k == BS_AUTOCHECKBOX || k == BS_3STATE || k == BS_AUTO3STATE || k == BS_RADIOBUTTON || k == BS_AUTORADIOBUTTON
 }
 
-priv fn paint_button(mut s: User32CState, h: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn paint_button(h: u64, c: PaintCanvas) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(h) else { return }
-    let .Some(st) = s.buttons.lookup(h) else { return }
+    let .Some(st) = u32c_btn_get(h) else { return }
     let kind = w.style & BS_TYPEMASK
     let check = is_check_kind(kind)
     let group = kind == BS_GROUPBOX
@@ -490,7 +490,7 @@ priv fn paint_button(mut s: User32CState, h: u64, c: PaintCanvas) needs { port_g
     let focused = (st.other_bits & BST_FOCUS.to_u16()) != 0u16
     if kind == BS_OWNERDRAW {
         let fl = (if focused { ODS_FOCUS } else { 0u32 }) | (if st.pushed { ODS_SELECTED } else { 0u32 }) | (if w.enabled { 0u32 } else { ODS_DISABLED })
-        owner_draw(mut s, h, ODT_BUTTON, 0u32, fl, c.dc, c.client, 0u64)
+        owner_draw_u(h, ODT_BUTTON, 0u32, fl, c.dc, c.client, 0u64)
         return
     }
     paint_button_non_owner(h, c, w, st, brush)
@@ -578,7 +578,7 @@ priv fn paint_button_non_owner(h: u64, c: PaintCanvas, w: WindowSnapshot, st: Bu
     }
 }
 
-pub fn paint_control(mut s: User32CState, h: u64, msg: u32, wp: u64, is_button: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn paint_control_u(h: u64, msg: u32, wp: u64, is_button: bool) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if msg == WM_ERASEBKGND {
         if is_button {
             if User32CHost.window_snapshot(h) is .Some(w) && (w.style & BS_TYPEMASK) == BS_OWNERDRAW {
@@ -599,21 +599,21 @@ pub fn paint_control(mut s: User32CState, h: u64, msg: u32, wp: u64, is_button: 
     if wp == 0u64 && msg == WM_PRINTCLIENT { return 0i64 }
     let c = paint_begin(h, wp)
     if c.active {
-        if is_button { paint_button(mut s, h, c) } else { paint_static(mut s, h, c) }
+        if is_button { paint_button(h, c) } else { paint_static(h, c) }
         paint_end(h, c)
     }
     0i64
 }
 
-pub fn button_word(mut s: User32CState, h: u64, replacement: Option<u16>) -> u16 needs { User32CHost } {
-    let st = s.buttons.lookup(h) ?? ButtonState {}
+priv fn button_word_u(h: u64, replacement: Option<u16>) -> u16 needs { User32CHost , User32CStateLease } {
+    let st = u32c_btn_get(h) ?? ButtonState {}
     let old = st.other_bits | (st.check & 3u32).to_u16() | (if st.pushed { BST_PUSHED.to_u16() } else { 0u16 })
     if replacement is .Some(val) {
         st.check = (val & 3u16).to_u32()
         st.pushed = (val & BST_PUSHED.to_u16()) != 0u16
         st.other_bits = val & (7u16 ^ std.u16.MAX)
     }
-    s.buttons.insert(h, st)
+    u32c_btn_put(h, st)
     if replacement is .Some(val) && old != val {
         ctrl_invalidate(h)
     }
@@ -627,7 +627,7 @@ priv fn radio_tab_stop(h: u64, checked: bool) needs { User32CHost } {
     }
 }
 
-priv fn uncheck_sibling_auto_radios(mut s: User32CState, hwnd: u64, parent: u64) needs { User32CHost } {
+priv fn uncheck_sibling_auto_radios(hwnd: u64, parent: u64) needs { User32CHost , User32CStateLease } {
     if parent == 0u64 { return }
     let sibs = User32CHost.children_of(parent)
     let .Some(pos) = vec_u64_index_of(sibs.view_of(), hwnd) else { return }
@@ -645,32 +645,32 @@ priv fn uncheck_sibling_auto_radios(mut s: User32CState, hwnd: u64, parent: u64)
         let sib = sibs[i]
         if sib == hwnd { continue }
         if User32CHost.window_snapshot(sib) is .Some(w) && ascii_eq_ignore_case(w.class_name, "Button") && (w.style & BS_TYPEMASK) == BS_AUTORADIOBUTTON {
-            let st = s.buttons.lookup(sib) ?? ButtonState {}
+            let st = u32c_btn_get(sib) ?? ButtonState {}
             st.check = BST_UNCHECKED
-            s.buttons.insert(sib, st)
+            u32c_btn_put(sib, st)
             radio_tab_stop(sib, false)
             ctrl_invalidate(sib)
         }
     }
 }
 
-priv fn activate_button_click(mut s: User32CState, hwnd: u64) needs { User32CHost } {
+priv fn activate_button_click(hwnd: u64) needs { User32CHost , User32CStateLease } {
     let .Some(w) = User32CHost.window_snapshot(hwnd) else { return }
     let kind = w.style & BS_TYPEMASK
     if kind == BS_AUTOCHECKBOX {
-        let st = s.buttons.lookup(hwnd) ?? ButtonState {}
+        let st = u32c_btn_get(hwnd) ?? ButtonState {}
         st.check = if st.check == BST_CHECKED { BST_UNCHECKED } else { BST_CHECKED }
-        s.buttons.insert(hwnd, st)
+        u32c_btn_put(hwnd, st)
     } else if kind == BS_AUTO3STATE {
-        let st = s.buttons.lookup(hwnd) ?? ButtonState {}
+        let st = u32c_btn_get(hwnd) ?? ButtonState {}
         st.check = (st.check + 1u32) % 3u32
-        s.buttons.insert(hwnd, st)
+        u32c_btn_put(hwnd, st)
     } else if kind == BS_AUTORADIOBUTTON {
-        let st = s.buttons.lookup(hwnd) ?? ButtonState {}
+        let st = u32c_btn_get(hwnd) ?? ButtonState {}
         st.check = BST_CHECKED
-        s.buttons.insert(hwnd, st)
+        u32c_btn_put(hwnd, st)
         radio_tab_stop(hwnd, true)
-        uncheck_sibling_auto_radios(mut s, hwnd, w.parent)
+        uncheck_sibling_auto_radios(hwnd, w.parent)
     }
     ctrl_invalidate(hwnd)
     notify_parent_command(hwnd, 0u64)
@@ -687,21 +687,21 @@ priv fn button_hit(h: u64, lp: i64) -> bool needs { User32CHost } {
     }
 }
 
-priv fn end_button_press(mut s: User32CState, h: u64, release: bool) -> bool needs { User32CHost } {
-    let .Some(st) = s.buttons.remove(h) else { return false }
+priv fn end_button_press(h: u64, release: bool) -> bool needs { User32CHost , User32CStateLease } {
+    let .Some(st) = u32c_btn_take(h) else { return false }
     let armed = st.pointer_down
     let pressed = armed && st.pushed
     st.pointer_down = false
     st.pushed = false
-    s.buttons.insert(h, st)
+    u32c_btn_put(h, st)
     if pressed { ctrl_invalidate(h) }
     if release && armed && User32CHost.get_capture() == h { User32CHost.release_capture() }
     pressed
 }
 
-pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn button_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_ERASEBKGND {
-        return paint_control(mut s, hwnd, msg, wp, true)
+        return paint_control_u(hwnd, msg, wp, true)
     }
     if msg == WM_SETTEXT {
         let r = User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
@@ -709,16 +709,16 @@ pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
         return r
     }
     if msg == WM_ENABLE {
-        if wp == 0u64 { let _ = end_button_press(mut s, hwnd, true) }
+        if wp == 0u64 { let _ = end_button_press(hwnd, true) }
         ctrl_invalidate(hwnd)
         return User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
     }
     if msg == WM_CREATE {
-        if !s.buttons.contains(hwnd) { s.buttons.insert(hwnd, ButtonState {}) }
+        if !u32c_btn_contains(hwnd) { u32c_btn_put(hwnd, ButtonState {}) }
         return User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
     }
     if msg == BM_GETCHECK {
-        return if s.buttons.lookup(hwnd) is .Some(st) { st.check.to_i64() } else { 0i64 }
+        return if u32c_btn_get(hwnd) is .Some(st) { st.check.to_i64() } else { 0i64 }
     }
     if msg == BM_SETCHECK {
         let .Some(w) = User32CHost.window_snapshot(hwnd) else { return 0i64 }
@@ -731,30 +731,30 @@ pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
             low_u32(wp) & 3u32
         }
         if kind == BS_RADIOBUTTON || kind == BS_AUTORADIOBUTTON { radio_tab_stop(hwnd, check != 0u32) }
-        let st = s.buttons.lookup(hwnd) ?? ButtonState {}
+        let st = u32c_btn_get(hwnd) ?? ButtonState {}
         st.check = check
-        s.buttons.insert(hwnd, st)
+        u32c_btn_put(hwnd, st)
         ctrl_invalidate(hwnd)
         return 0i64
     }
-    if msg == BM_GETSTATE { return button_word(mut s, hwnd, .None).to_i64() }
+    if msg == BM_GETSTATE { return button_word_u(hwnd, .None).to_i64() }
     if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
-        if msg == WM_KILLFOCUS { let _ = end_button_press(mut s, hwnd, true) }
+        if msg == WM_KILLFOCUS { let _ = end_button_press(hwnd, true) }
         if !User32CHost.window_exists(hwnd) { return 0i64 }
-        let st = s.buttons.lookup(hwnd) ?? ButtonState {}
+        let st = u32c_btn_get(hwnd) ?? ButtonState {}
         if msg == WM_SETFOCUS {
             st.other_bits = st.other_bits | BST_FOCUS.to_u16()
         } else {
             st.other_bits = st.other_bits & (BST_FOCUS.to_u16() ^ std.u16.MAX)
         }
-        s.buttons.insert(hwnd, st)
+        u32c_btn_put(hwnd, st)
         ctrl_invalidate(hwnd)
         return User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
     }
     if msg == BM_SETSTATE {
-        let st = s.buttons.lookup(hwnd) ?? ButtonState {}
+        let st = u32c_btn_get(hwnd) ?? ButtonState {}
         st.pushed = wp != 0u64
-        s.buttons.insert(hwnd, st)
+        u32c_btn_put(hwnd, st)
         ctrl_invalidate(hwnd)
         return 0i64
     }
@@ -767,21 +767,21 @@ pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
         return 0i64
     }
     if msg == BM_CLICK {
-        activate_button_click(mut s, hwnd)
+        activate_button_click(hwnd)
         return 0i64
     }
     if msg == BM_GETIMAGE {
-        if s.buttons.lookup(hwnd) is .Some(st) && st.image_type == low_u32(wp) {
+        if u32c_btn_get(hwnd) is .Some(st) && st.image_type == low_u32(wp) {
             return st.image.cast_signed()
         }
         return 0i64
     }
     if msg == BM_SETIMAGE {
-        let st = s.buttons.lookup(hwnd) ?? ButtonState {}
+        let st = u32c_btn_get(hwnd) ?? ButtonState {}
         let prev = st.image
         st.image_type = low_u32(wp)
         st.image = lp.cast_unsigned()
-        s.buttons.insert(hwnd, st)
+        u32c_btn_put(hwnd, st)
         ctrl_invalidate(hwnd)
         return prev.cast_signed()
     }
@@ -801,11 +801,11 @@ pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
             if User32CHost.get_capture() == hwnd { User32CHost.release_capture() }
             return 0i64
         }
-        if s.buttons.remove(hwnd) is .Some(st0) {
+        if u32c_btn_take(hwnd) is .Some(st0) {
             let st = st0
             st.pointer_down = true
             st.pushed = true
-            s.buttons.insert(hwnd, st)
+            u32c_btn_put(hwnd, st)
         }
         ctrl_invalidate(hwnd)
         return 0i64
@@ -813,44 +813,44 @@ pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
     if msg == WM_MOUSEMOVE && (wp & 1u64) != 0u64 && User32CHost.get_capture() == hwnd {
         let inside = button_hit(hwnd, lp)
         let changed = false
-        if s.buttons.remove(hwnd) is .Some(st0) {
+        if u32c_btn_take(hwnd) is .Some(st0) {
             let st = st0
             if st.pointer_down && st.pushed != inside {
                 st.pushed = inside
                 changed = true
             }
-            s.buttons.insert(hwnd, st)
+            u32c_btn_put(hwnd, st)
         }
         if changed { ctrl_invalidate(hwnd) }
         return 0i64
     }
     if msg == WM_LBUTTONUP {
-        let released = end_button_press(mut s, hwnd, true)
+        let released = end_button_press(hwnd, true)
         let en = if User32CHost.window_snapshot(hwnd) is .Some(w) { w.enabled } else { false }
         if released && button_hit(hwnd, lp) && en {
-            activate_button_click(mut s, hwnd)
+            activate_button_click(hwnd)
         }
         return 0i64
     }
     if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
-        let _ = end_button_press(mut s, hwnd, msg != WM_CAPTURECHANGED)
+        let _ = end_button_press(hwnd, msg != WM_CAPTURECHANGED)
         return 0i64
     }
     if msg == WM_KEYUP && wp == VK_SPACE {
         if User32CHost.window_snapshot(hwnd) is .Some(w) && w.enabled {
-            activate_button_click(mut s, hwnd)
+            activate_button_click(hwnd)
         }
         return 0i64
     }
     if msg == WM_SETFONT {
-        let st = s.buttons.lookup(hwnd) ?? ButtonState {}
+        let st = u32c_btn_get(hwnd) ?? ButtonState {}
         st.font = wp
-        s.buttons.insert(hwnd, st)
+        u32c_btn_put(hwnd, st)
         if lp != 0i64 { ctrl_invalidate(hwnd) }
         return 0i64
     }
     if msg == WM_GETFONT {
-        return if s.buttons.lookup(hwnd) is .Some(st) { st.font.cast_signed() } else { 0i64 }
+        return if u32c_btn_get(hwnd) is .Some(st) { st.font.cast_signed() } else { 0i64 }
     }
     if msg == WM_GETDLGCODE {
         let kind = if User32CHost.window_snapshot(hwnd) is .Some(w) { w.style & BS_TYPEMASK } else { BS_PUSHBUTTON }
@@ -861,38 +861,38 @@ pub fn button_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
         return DLGC_BUTTON
     }
     if msg == WM_NCDESTROY {
-        let _ = s.buttons.remove(hwnd)
+        u32c_btn_remove(hwnd)
     }
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
 }
 
-pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn edit_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if (msg == WM_CHAR || msg == WM_KEYDOWN) && (wp == VK_RETURN || wp == 0x1Bu64) {
-        if combo_edit_owner(s, hwnd) is .Some((parent, true)) {
+        if u32c_combo_edit_owner(hwnd) is .Some((parent, true)) {
             return User32CHost.send_message(parent, WM_KEYDOWN, wp, lp)
         }
     }
     if msg == WM_SYSKEYDOWN && (wp == 0x26u64 || wp == 0x28u64) && (lp & (1i64 << 29i64)) != 0i64 {
-        if combo_edit_owner(s, hwnd) is .Some((parent, _)) {
+        if u32c_combo_edit_owner(hwnd) is .Some((parent, _)) {
             return User32CHost.send_message(parent, msg, wp, lp)
         }
     }
-    if edit_editing_message(mut s, hwnd, msg, wp, lp) is .Some(r) { return r }
-    if edit_message(mut s, hwnd, msg, wp, lp) is .Some(r) { return r }
+    if edit_editing_message_u(hwnd, msg, wp, lp) is .Some(r) { return r }
+    if edit_message_u(hwnd, msg, wp, lp) is .Some(r) { return r }
     if msg == WM_CREATE {
         let style = if User32CHost.window_snapshot(hwnd) is .Some(w) { w.style } else { 0u32 }
-        let st = edit_state_take_or_default(mut s, hwnd)
+        let st = u32c_edit_take_or_default(hwnd)
         if (style & ES_MULTILINE) == 0u32 && (style & ES_PASSWORD) != 0u32 {
             st.password_char = 0x2Au16 // '*'
         }
-        s.edits.insert(hwnd, move st)
-        if (style & (WS_HSCROLL | WS_VSCROLL)) != 0u32 { edit_sync(mut s, hwnd) }
+        u32c_edit_put(hwnd, move st)
+        if (style & (WS_HSCROLL | WS_VSCROLL)) != 0u32 { edit_sync_u(hwnd) }
         return User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
     }
     if msg == WM_SETTEXT {
         let .Some(text) = input_text(lp) else { return 0i64 }
         User32CHost.set_internal_text(hwnd, text.view_of())
-        let st = edit_state_take_or_default(mut s, hwnd)
+        let st = u32c_edit_take_or_default(hwnd)
         st.sel_start = 0u64
         st.sel_end = 0u64
         st.reversed = false
@@ -901,29 +901,29 @@ pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
         st.modified = false
         st.scroll_x = 0i32
         st.scroll_y = 0i32
-        s.edits.insert(hwnd, move st)
-        edit_sync(mut s, hwnd)
+        u32c_edit_put(hwnd, move st)
+        edit_sync_u(hwnd)
         User32CHost.invalidate_rect(hwnd, false, Rect {}, false)
         notify_parent_command(hwnd, EN_UPDATE)
         notify_parent_command(hwnd, EN_CHANGE)
         return 1i64
     }
     if msg == WM_SETFOCUS {
-        edit_focus(mut s, hwnd)
+        edit_focus_u(hwnd)
         notify_parent_command(hwnd, EN_SETFOCUS)
         return 0i64
     }
     if msg == WM_KILLFOCUS {
-        let _ = caret_destroy_impl(mut s, .Some(hwnd))
+        u32c_caret_destroy(.Some(hwnd))
         notify_parent_command(hwnd, EN_KILLFOCUS)
         return 0i64
     }
     if msg == EM_SETWORDBREAKPROC {
-        edit_set_word_break(mut s, hwnd, lp.cast_unsigned(), false)
+        edit_set_word_break_u(hwnd, lp.cast_unsigned(), false)
         return 0i64
     }
     if msg == EM_GETWORDBREAKPROC {
-        return if edit_state_get(s, hwnd) is .Some(st) { st.word_break_proc.cast_signed() } else { 0i64 }
+        return if u32c_edit_get(hwnd) is .Some(st) { st.word_break_proc.cast_signed() } else { 0i64 }
     }
     if msg == EM_GETSEL {
         let lpu = lp.cast_unsigned()
@@ -934,7 +934,7 @@ pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
         let len = if User32CHost.internal_text(hwnd) is .Some(t) { t.len() } else { 0u64 }
         let start: u64 = 0u64
         let end: u64 = 0u64
-        if edit_state_get(s, hwnd) is .Some(st) {
+        if u32c_edit_get(hwnd) is .Some(st) {
             start = min_u64(st.sel_start, len)
             end = min_u64(st.sel_end, len)
         }
@@ -944,30 +944,30 @@ pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
     }
     if msg == EM_SETSEL {
         if low_u32(wp).cast_signed() == -1i32 {
-            let end = if edit_state_get(s, hwnd) is .Some(st) { edit_active_end(st) } else { 0u64 }
-            edit_select(mut s, hwnd, end, end)
+            let end = if u32c_edit_get(hwnd) is .Some(st) { edit_active_end(st) } else { 0u64 }
+            edit_select_u(hwnd, end, end)
         } else {
-            edit_select(mut s, hwnd, low_u32(wp).to_u64(), low_u32(lp.cast_unsigned()).to_u64())
+            edit_select_u(hwnd, low_u32(wp).to_u64(), low_u32(lp.cast_unsigned()).to_u64())
         }
         return 1i64
     }
     if msg == EM_GETMODIFY {
-        return if edit_state_get(s, hwnd) is .Some(st) && st.modified { 1i64 } else { 0i64 }
+        return if u32c_edit_get(hwnd) is .Some(st) && st.modified { 1i64 } else { 0i64 }
     }
     if msg == EM_SETMODIFY {
-        let st = edit_state_take_or_default(mut s, hwnd)
+        let st = u32c_edit_take_or_default(hwnd)
         st.modified = wp != 0u64
-        s.edits.insert(hwnd, move st)
+        u32c_edit_put(hwnd, move st)
         return 0i64
     }
     if msg == EM_LIMITTEXT {
-        let st = edit_state_take_or_default(mut s, hwnd)
+        let st = u32c_edit_take_or_default(hwnd)
         st.limit = if wp == 0u64 { DEFAULT_EDIT_LIMIT } else { wp }
-        s.edits.insert(hwnd, move st)
+        u32c_edit_put(hwnd, move st)
         return 0i64
     }
     if msg == EM_GETLIMITTEXT {
-        return if edit_state_get(s, hwnd) is .Some(st) { st.limit.cast_signed() } else { DEFAULT_EDIT_LIMIT.cast_signed() }
+        return if u32c_edit_get(hwnd) is .Some(st) { st.limit.cast_signed() } else { DEFAULT_EDIT_LIMIT.cast_signed() }
     }
     if msg == EM_SETREADONLY {
         if User32CHost.window_snapshot(hwnd) is .Some(w) {
@@ -987,34 +987,34 @@ pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
             }
         }
         if !multi {
-            let st = edit_state_take_or_default(mut s, hwnd)
+            let st = u32c_edit_take_or_default(hwnd)
             st.password_char = pw
-            s.edits.insert(hwnd, move st)
-            edit_sync(mut s, hwnd)
+            u32c_edit_put(hwnd, move st)
+            edit_sync_u(hwnd)
         }
         return 0i64
     }
     if msg == EM_GETPASSWORDCHAR {
-        return if edit_state_get(s, hwnd) is .Some(st) { st.password_char.to_i64() } else { 0i64 }
+        return if u32c_edit_get(hwnd) is .Some(st) { st.password_char.to_i64() } else { 0i64 }
     }
     if msg == WM_SETFONT {
-        let st = edit_state_take_or_default(mut s, hwnd)
+        let st = u32c_edit_take_or_default(hwnd)
         st.font = wp
-        s.edits.insert(hwnd, move st)
-        if User32CHost.focus_window() == hwnd { edit_focus(mut s, hwnd) }
-        edit_sync(mut s, hwnd)
+        u32c_edit_put(hwnd, move st)
+        if User32CHost.focus_window() == hwnd { edit_focus_u(hwnd) }
+        edit_sync_u(hwnd)
         if low_u16(lp.cast_unsigned()) != 0u16 { User32CHost.invalidate_rect(hwnd, false, Rect {}, true) }
         return 0i64
     }
     if msg == WM_GETFONT {
-        return if edit_state_get(s, hwnd) is .Some(st) { st.font.cast_signed() } else { 0i64 }
+        return if u32c_edit_get(hwnd) is .Some(st) { st.font.cast_signed() } else { 0i64 }
     }
     if msg == WM_GETDLGCODE {
         let code = DLGC_WANTARROWS | DLGC_WANTCHARS | DLGC_HASSETSEL
         let style = if User32CHost.window_snapshot(hwnd) is .Some(w) { w.style } else { 0u32 }
         if (style & ES_MULTILINE) != 0u32 { code = code | DLGC_WANTMESSAGE }
         let dropped = false
-        if lp != 0i64 && combo_edit_owner(s, hwnd) is .Some((_, true)) { dropped = true }
+        if lp != 0i64 && u32c_combo_edit_owner(hwnd) is .Some((_, true)) { dropped = true }
         if lp != 0i64 && (dropped || (style & ES_WANTRETURN) != 0u32) {
             if !guest_valid(lp.cast_unsigned(), 48u64, false) {
                 set_last_error(ERR_NOACCESS)
@@ -1028,17 +1028,17 @@ pub fn edit_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) 
         return code
     }
     if msg == WM_SIZE {
-        edit_sync(mut s, hwnd)
+        edit_sync_u(hwnd)
     } else if msg == WM_NCDESTROY {
-        let _ = caret_destroy_impl(mut s, .Some(hwnd))
-        let _ = s.edits.remove(hwnd)
+        u32c_caret_destroy(.Some(hwnd))
+        u32c_edit_remove(hwnd)
     }
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
 }
 
-pub fn static_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn static_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if msg == WM_PAINT || msg == WM_PRINTCLIENT || msg == WM_ERASEBKGND {
-        return paint_control(mut s, hwnd, msg, wp, false)
+        return paint_control_u(hwnd, msg, wp, false)
     }
     if msg == WM_SETTEXT {
         let r = User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
@@ -1053,14 +1053,14 @@ pub fn static_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
         return 0i64
     }
     if msg == WM_CREATE {
-        if !s.statics.contains(hwnd) { s.statics.insert(hwnd, StaticState {}) }
-        load_static_image(mut s, hwnd, lp)
+        if !u32c_static_contains(hwnd) { u32c_static_put(hwnd, StaticState {}) }
+        load_static_image_u(hwnd, lp)
         return User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
     }
-    if msg == STM_SETICON { return set_static_image(mut s, hwnd, IMAGE_ICON, wp, false) }
-    if msg == STM_GETICON { return static_image(s, hwnd, IMAGE_ICON) }
-    if msg == STM_SETIMAGE { return set_static_image(mut s, hwnd, low_u32(wp), lp.cast_unsigned(), false) }
-    if msg == STM_GETIMAGE { return static_image(s, hwnd, low_u32(wp)) }
+    if msg == STM_SETICON { return set_static_image_u(hwnd, IMAGE_ICON, wp, false) }
+    if msg == STM_GETICON { return static_image_u(hwnd, IMAGE_ICON) }
+    if msg == STM_SETIMAGE { return set_static_image_u(hwnd, low_u32(wp), lp.cast_unsigned(), false) }
+    if msg == STM_GETIMAGE { return static_image_u(hwnd, low_u32(wp)) }
     if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
         if User32CHost.window_snapshot(hwnd) is .Some(w) && w.enabled && (w.style & SS_NOTIFY) != 0u32 {
             notify_parent_command(hwnd, if msg == WM_LBUTTONDOWN { 0u64 } else { 1u64 })
@@ -1068,35 +1068,35 @@ pub fn static_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64
         return 0i64
     }
     if msg == WM_SETFONT {
-        let st = s.statics.lookup(hwnd) ?? StaticState {}
+        let st = u32c_static_get(hwnd) ?? StaticState {}
         st.font = wp
-        s.statics.insert(hwnd, st)
+        u32c_static_put(hwnd, st)
         if lp != 0i64 { ctrl_invalidate(hwnd) }
         return 0i64
     }
     if msg == WM_GETFONT {
-        return if s.statics.lookup(hwnd) is .Some(st) { st.font.cast_signed() } else { 0i64 }
+        return if u32c_static_get(hwnd) is .Some(st) { st.font.cast_signed() } else { 0i64 }
     }
     if msg == WM_GETDLGCODE { return DLGC_STATIC }
-    if msg == WM_NCDESTROY { static_forget(mut s, hwnd) }
+    if msg == WM_NCDESTROY { static_forget_u(hwnd) }
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)
 }
 
-pub fn default_control_wndproc(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn default_control_wndproc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     if User32CHost.window_snapshot(hwnd) is .Some(w) {
         if ascii_eq_ignore_case(w.class_name, "MDIClient") {
-            return mdi_wndproc(mut s, hwnd, msg, wp, lp)
+            return u32c_mdi_wndproc_call(hwnd, msg, wp, lp)
         }
         if ascii_eq_ignore_case(w.class_name, "ComboBox") {
-            return combo_wndproc(mut s, hwnd, msg, wp, lp)
+            return combo_wndproc_u(hwnd, msg, wp, lp)
         }
         if ascii_eq_ignore_case(w.class_name, "ListBox") || ascii_eq_ignore_case(w.class_name, "ComboLBox") {
-            return list_wndproc(mut s, hwnd, msg, wp, lp)
+            return list_wndproc_u(hwnd, msg, wp, lp)
         }
         if ascii_eq_ignore_case(w.class_name, "ScrollBar") {
             let uni = if User32CHost.is_window_unicode(hwnd) { 1i32 } else { 0i32 }
             if User32CHost.user_api_scroll_proc(hwnd, msg, wp, lp, uni) is .Some(r) { return r }
-            return scroll_wndproc(mut s, hwnd, msg, wp, lp)
+            return scroll_wndproc_u(hwnd, msg, wp, lp)
         }
     }
     User32CHost.def_window_proc_w(hwnd, msg, wp, lp)

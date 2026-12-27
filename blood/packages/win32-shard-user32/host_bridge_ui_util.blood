@@ -292,7 +292,16 @@ priv fn wb_window_hit_ok(hwnd: u64, x: i32, y: i32) -> bool needs { port_guest_m
     let exstyle = wb_lo32(wb_fwd2(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 3u64, hwnd, wb_i32(-20i32)) ?? 0u64)
     if (exstyle & 0x0000_0020u32) != 0u32 { return false }
     let .Some(r) = wb_window_rect(hwnd) else { return false }
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    if !(x >= r.left && x < r.right && y >= r.top && y < r.bottom) { return false }
+    if wb_window_tid_pid(hwnd).0 == wb_w2f_cur_tid() {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let lp = (x.cast_unsigned().to_u64() & 0xFFFFu64) | ((y.cast_unsigned().to_u64() & 0xFFFFu64) << 16u32)
+        if wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, hwnd, 0x0084u64, 0u64, lp) is .Some(ht) {
+            if (ht & 0xFFFF_FFFFu64) == 0xFFFF_FFFFu64 { return false }
+        }
+    }
+    true
 }
 
 priv fn wb_hit_test_descendant(root: u64, x: i32, y: i32) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

@@ -1,0 +1,725 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/menu/tracking.rs and Wine 12.0-rc2
+// dlls/win32u/menu.c.
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Unlocked `User32BStateLease` implementation of `TrackPopupMenu` and
+/// `TrackPopupMenuEx` so re-entrant menu queries (e.g. `GetMenuIndex`,
+/// `GetMenuItemCount`, `EndMenu`, `WM_INITMENUPOPUP`, `WM_MEASUREITEM`,
+/// `WM_DRAWITEM`) inside popup tracking never collide with `BUSY` on slot `0x27`.
+namespace win32_user32_b
+
+priv fn u32b_tracker_ended_u(root: u64) -> bool needs { User32BStateLease } {
+    let .Some(s) = User32BStateLease.take() else { return true }
+    let ended = tracker_ended(s, root)
+    User32BStateLease.put(move s)
+    ended
+}
+
+priv fn u32b_end_menu_u() needs { port_guest_mem.GuestMemSys, User32BStateLease } {
+    if User32BStateLease.take() is .Some(s) {
+        let _ = u32b_end_menu(mut s)
+        User32BStateLease.put(move s)
+    }
+}
+
+priv fn u32b_sys_metric_u(index: i32) -> i32 needs { User32BHost, User32BStateLease } {
+    let .Some(s) = User32BStateLease.take() else { return 0i32 }
+    let v = u32b_get_system_metrics(s, index)
+    User32BStateLease.put(move s)
+    v
+}
+
+priv fn u32b_tracker_uninit_u(tr: PopupTracker, menu: u64) needs { User32BHost, User32BStateLease } {
+    let is_sys = false
+    if User32BStateLease.take() is .Some(s) {
+        if tracker_find_active_idx(s, tr.root) is .Some(si) {
+            let _ = s.active_popups[si].geometry.pop() catch { NotFound { .. } => PopupGeometry { menu: 0u64, bounds: Rect {}, rows: [] } }
+            if s.active_popups[si].drag_boundary is .Some(db) {
+                if db.menu == menu { s.active_popups[si].drag_boundary = .None }
+            }
+        }
+        is_sys = tracker_is_system(s, tr)
+        User32BStateLease.put(move s)
+    }
+    let lp: i64 = if is_sys { 1i64 << 16i64 } else { 0i64 }
+    let _ = tracker_notify(tr, WM_UNINITMENUPOPUP, menu, lp)
+}
+
+priv fn popup_layout_measure_u(owner: u64, menu: u64) -> Option<PopupLayout> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let s = User32BStateLease.take()?
+    if !measuring_enter(mut s, menu) {
+        User32BStateLease.put(move s)
+        return .None
+    }
+    let items: Vec<MenuItem> = if s.menus.get_view(menu) is .Some(m) {
+        clone_menu_items(m.items.view_of())
+    } else {
+        measuring_leave(mut s)
+        User32BStateLease.put(move s)
+        return .None
+    }
+    if items.is_empty() {
+        measuring_leave(mut s)
+        User32BStateLease.put(move s)
+        return .None
+    }
+    let has_def = items_have_default(items.view_of())
+    let raw_dc = User32BHost.gdi_create_compatible_dc(0u64)
+    let mdc_opt = menu_dc_open(s, 0u64, raw_dc, 0u64, has_def)
+    let sm71 = u32b_get_system_metrics(s, 71i32)
+    User32BStateLease.put(move s)
+    let .Some(mdc) = mdc_opt else {
+        if raw_dc != 0u64 { let _ = User32BHost.gdi_delete_dc(raw_dc) }
+        if User32BStateLease.take() is .Some(sl) { measuring_leave(mut sl); User32BStateLease.put(move sl) }
+        return .None
+    }
+    let gutter = max_i32(max_i32(sm71, mdc.char_width), 1i32) + 4i32
+    let width = 0i32
+    let top = 2i32
+    let rows: Vec<Rect> = Vec.with_capacity(items.len())
+    let bitmaps: Vec<Option<MenuBitmap>> = Vec.with_capacity(items.len())
+    let ok = true
+    for i in 0u64..items.len() {
+        let bmp: Option<MenuBitmap> = .None
+        if items[i].bitmap != 0u64 && (items[i].kind & (MF_OWNERDRAW | MF_SEPARATOR)) == 0u32 {
+            if items[i].bitmap == HBMMENU_CALLBACK {
+                let .Some(sz) = measure_owner_item_unlocked(owner, items[i], 0u32) else { ok = false; break }
+                if sz.0 > 0i32 && sz.1 > 0i32 {
+                    bmp = .Some(MenuBitmap { width: sz.0, height: sz.1, art: ART_CALLBACK, handle: items[i].bitmap, param: 0u32 })
+                } else {
+                    ok = false; break
+                }
+            } else {
+                let .Some(sm) = User32BStateLease.take() else { ok = false; break }
+                let b_opt = measure_menu_bitmap(mut sm, owner, items[i])
+                User32BStateLease.put(move sm)
+                let .Some(b) = b_opt else { ok = false; break }
+                bmp = .Some(b)
+            }
+        }
+        let sz_opt: Option<(i32, i32)> = if (items[i].kind & MF_OWNERDRAW) != 0u32 {
+            measure_owner_item_unlocked(owner, items[i], mdc.row.cast_unsigned())
+        } else {
+            let .Some(sm) = User32BStateLease.take() else { ok = false; break }
+            let r_sz = menu_dc_item_size(mut sm, mdc, owner, items[i], bmp)
+            User32BStateLease.put(move sm)
+            r_sz
+        }
+        let .Some(sz) = sz_opt else { ok = false; break }
+        bitmaps.push(bmp)
+        width = max_i32(width, sz.0)
+        let .Some(bot) = checked_add_i32(top, max_i32(sz.1, 1i32)) else { ok = false; break }
+        rows.push(Rect.new(2i32, top, 0i32, bot))
+        top = bot
+    }
+    menu_dc_close(mdc)
+    if raw_dc != 0u64 { let _ = User32BHost.gdi_delete_dc(raw_dc) }
+    if User32BStateLease.take() is .Some(sl) { measuring_leave(mut sl); User32BStateLease.put(move sl) }
+    if !ok { return .None }
+    let tw = checked_add_i32(width, gutter * 2i32 + 4i32)?
+    let th = checked_add_i32(top, 2i32)?
+    if tw > u32b_sys_metric_u(0i32) || th > u32b_sys_metric_u(1i32) { return .None }
+    for elem in mut rows { elem.right = tw - 2i32 }
+    .Some(PopupLayout { bounds: Rect.new(0i32, 0i32, tw, th), rows: move rows, bitmaps: move bitmaps, gutter })
+}
+
+priv fn popup_layout_paint_u(lay: PopupLayout, owner: u64, menu: u64, hwnd: u64) -> bool needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let items: Vec<MenuItem> = match User32BStateLease.take() {
+        .Some(s) => {
+            let v = if s.menus.get_view(menu) is .Some(m) { clone_menu_items(m.items.view_of()) } else { [] }
+            User32BStateLease.put(move s)
+            move v
+        }
+        .None => return false
+    }
+    if items.len() != lay.rows.len() { return false }
+    let hdc = User32BHost.window_get_dc(hwnd)
+    if hdc == 0u64 { return false }
+    let res = false
+    let mdc_opt: Option<MenuDc> = match User32BStateLease.take() {
+        .Some(s) => {
+            let m = menu_dc_open(s, 0u64, hdc, 0u64, items_have_default(items.view_of()))
+            User32BStateLease.put(move s)
+            m
+        }
+        .None => .None
+    }
+    if mdc_opt is .Some(mdc) {
+        let br_menu: u64 = match User32BStateLease.take() {
+            .Some(s) => { let b = u32b_get_sys_color_brush(mut s, 4i32); User32BStateLease.put(move s); b }
+            .None => 0u64
+        }
+        let filled: bool = match User32BStateLease.take() {
+            .Some(s) => { let f = fill_rect(mut s, hdc, lay.bounds, br_menu); User32BStateLease.put(move s); f }
+            .None => false
+        }
+        if filled {
+            let br_sh: u64 = match User32BStateLease.take() {
+                .Some(s) => {
+                    let b = u32b_get_sys_color_brush(mut s, 16i32)
+                    let _ = paint_rect_val(mut s, hdc, lay.bounds, b, true)
+                    User32BStateLease.put(move s)
+                    b
+                }
+                .None => 0u64
+            }
+            res = true
+            for i in 0u64..items.len() {
+                let rect = lay.rows[i]
+                let kind = items[i].kind
+                let state = items[i].state
+                if (kind & MF_SEPARATOR) != 0u32 {
+                    let y = rect.top + rect.height() / 2i32
+                    if User32BStateLease.take() is .Some(s) {
+                        let _ = fill_rect(mut s, hdc, Rect.new(rect.left + lay.gutter, y, rect.right - 2i32, y + 1i32), br_sh)
+                        User32BStateLease.put(move s)
+                    }
+                    continue
+                }
+                if (kind & MF_OWNERDRAW) != 0u32 {
+                    if !draw_owner_item_unlocked(mdc, owner, menu, items[i], rect, .None) {
+                        res = false
+                        break
+                    }
+                    continue
+                }
+                let selected = (state & MF_HILITE) != 0u32
+                if selected {
+                    if User32BStateLease.take() is .Some(s) {
+                        let br_hi = u32b_get_sys_color_brush(mut s, 13i32)
+                        let _ = fill_rect(mut s, hdc, rect, br_hi)
+                        User32BStateLease.put(move s)
+                    }
+                }
+                let cidx = if (state & MF_DISABLED_MASK) != 0u32 { 17i32 } else if selected { 14i32 } else { 7i32 }
+                menu_dc_select_font(mdc, state)
+                let col: u32 = match User32BStateLease.take() {
+                    .Some(s) => { let c = get_sys_color(s, cidx); User32BStateLease.put(move s); c }
+                    .None => 0u32
+                }
+                User32BHost.gdi_set_text_color(hdc, col)
+                User32BHost.gdi_set_bk_mode(hdc, 1i32)
+                let label = Rect.new(rect.left + lay.gutter, rect.top, rect.right - lay.gutter, rect.bottom)
+                if lay.bitmaps[i] is .Some(b) {
+                    let drew_b = if b.art == ART_CALLBACK {
+                        let ltop = (label.height() - b.height) / 2i32
+                        let local = Rect.new(0i32, ltop, b.width, ltop + b.height)
+                        draw_owner_item_unlocked(mdc, owner, menu, items[i], local, .Some(label))
+                    } else {
+                        match User32BStateLease.take() {
+                            .Some(s) => {
+                                let d = draw_menu_bitmap(mut s, b, mdc, owner, menu, items[i], label)
+                                User32BStateLease.put(move s)
+                                d
+                            }
+                            .None => false
+                        }
+                    }
+                    if !drew_b { res = false; break }
+                    label.left = min_i32(std.i32.saturating_add(label.left, b.width + 2i32), label.right)
+                }
+                if items[i].text is .Some(units) {
+                    let tab: Option<u64> = .None
+                    for k in 0u64..units.len() {
+                        if units[k] == 9u16 { tab = .Some(k); break }
+                    }
+                    let main_end = tab ?? units.len()
+                    if main_end > 0u64 {
+                        let main_u = slice_u16(units.view_of(), 0u64, main_end)
+                        let a = label
+                        let _ = draw_text_units(hdc, main_u.view_of(), mut a, DT_SINGLELINE | 4u32)
+                    }
+                    if tab is .Some(ti) && ti + 1u64 < units.len() {
+                        let sc_u = slice_u16(units.view_of(), ti + 1u64, units.len())
+                        let a = label
+                        let _ = draw_text_units(hdc, sc_u.view_of(), mut a, DT_SINGLELINE | 6u32)
+                    }
+                }
+                if (state & MF_CHECKED) != 0u32 {
+                    let chk: [u16; 1] = [0x2713u16]
+                    let a = Rect.new(rect.left, rect.top, rect.left + lay.gutter, rect.bottom)
+                    let _ = draw_text_units(hdc, chk, mut a, DT_SINGLELINE | 5u32)
+                }
+                if items[i].submenu != 0u64 {
+                    let arr: [u16; 1] = [0x25B6u16]
+                    let a = Rect.new(rect.right - lay.gutter, rect.top, rect.right, rect.bottom)
+                    let _ = draw_text_units(hdc, arr, mut a, DT_SINGLELINE | 5u32)
+                }
+            }
+        }
+        menu_dc_close(mdc)
+    }
+    User32BHost.window_release_dc(hwnd, hdc)
+    User32BHost.window_validate_rect(hwnd)
+    res
+}
+
+priv fn u32b_tracker_open_u(mut tr: PopupTracker, menu: u64, pos: u64, x: i32, y: i32, exclude: Option<Rect>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if tr.panes.len() >= MENU_MAX_DEPTH { return .Err(ERR_INVALID_MENU_HANDLE) }
+    let .Some(s) = User32BStateLease.take() else { return .Err(ERR_INVALID_MENU_HANDLE) }
+    for ap in s.active_popups.view_of() {
+        if ap.root == menu && tr.root != menu {
+            User32BStateLease.put(move s)
+            return .Err(ERR_POPUP_ALREADY_ACTIVE)
+        }
+        for g in ap.geometry.view_of() {
+            if g.menu == menu {
+                User32BStateLease.put(move s)
+                return .Err(ERR_POPUP_ALREADY_ACTIVE)
+            }
+        }
+    }
+    let .Some(si) = tracker_find_active_idx(s, tr.root) else {
+        User32BStateLease.put(move s)
+        return .Err(ERR_INVALID_MENU_HANDLE)
+    }
+    s.active_popups[si].geometry.push(PopupGeometry { menu, bounds: Rect {}, rows: [] })
+    let is_sys = tracker_is_system(s, tr)
+    User32BStateLease.put(move s)
+    let lp_bits = (pos & 0xFFFFu64) | (if is_sys { 1u64 << 16u64 } else { 0u64 })
+    let _ = tracker_notify(tr, WM_INITMENUPOPUP, menu, lp_bits.cast_signed())
+    let res = u32b_tracker_show_u(mut tr, menu, x, y, exclude)
+    if res.is_err() { u32b_tracker_uninit_u(tr, menu) }
+    res
+}
+
+priv fn u32b_tracker_show_u(mut tr: PopupTracker, menu: u64, x: i32, y: i32, exclude: Option<Rect>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if u32b_tracker_ended_u(tr.root) { return .Err(0u32) }
+    if !User32BHost.window_exists(tr.owner) { return .Err(ERR_INVALID_WINDOW_HANDLE) }
+    let .Some(lay) = popup_layout_measure_u(tr.owner, menu) else {
+        let code: u32 = match User32BStateLease.take() {
+            .Some(s) => {
+                let c = match s.menus.get_view(menu) {
+                    .Some(m) => if m.items.is_empty() { 0u32 } else { ERR_NOT_SUPPORTED }
+                    .None => ERR_INVALID_MENU_HANDLE
+                }
+                User32BStateLease.put(move s)
+                c
+            }
+            .None => ERR_INVALID_MENU_HANDLE
+        }
+        return .Err(code)
+    }
+    if u32b_tracker_ended_u(tr.root) { return .Err(0u32) }
+    let fl = if tr.panes.is_empty() { tr.flags } else { 0u32 }
+    let bounds = place_popup(lay.bounds, fl, x, y, exclude, u32b_sys_metric_u(0i32), u32b_sys_metric_u(1i32))
+    let parent = if tr.native { tr.owner } else { (-3i64).cast_unsigned() }
+    let hwnd = User32BHost.window_create_popup(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, WS_POPUP, bounds.left, bounds.top, bounds.width(), bounds.height(), parent)
+    if hwnd == 0u64 { return .Err(ERR_NOT_SUPPORTED) }
+    if tr.native {
+        tr.native = if User32BHost.window_snapshot(hwnd) is .Some(w) { w.native } else { false }
+        User32BHost.window_show(hwnd, 4i32)
+        if User32BHost.window_get_rect(hwnd) is .Some(wr) { bounds = wr }
+    }
+    let rows: Vec<Rect> = Vec.with_capacity(lay.rows.len())
+    for r in lay.rows.view_of() { rows.push(r.offset(bounds.left, bounds.top)) }
+    if User32BStateLease.take() is .Some(s) {
+        if tracker_find_active_idx(s, tr.root) is .Some(si) {
+            let glen = s.active_popups[si].geometry.len()
+            if glen > 0u64 {
+                s.active_popups[si].geometry[glen - 1u64].bounds = bounds
+                s.active_popups[si].geometry[glen - 1u64].rows = move rows
+            }
+        }
+        User32BStateLease.put(move s)
+    }
+    if !popup_layout_paint_u(lay, tr.owner, menu, hwnd) && tr.native {
+        let _ = User32BHost.window_destroy(hwnd)
+        return .Err(ERR_NOT_SUPPORTED)
+    }
+    tr.panes.push(PopupPane { menu, hwnd, bounds, layout: move lay, focus: .None })
+    .Ok(())
+}
+
+priv fn u32b_tracker_close_to_u(mut tr: PopupTracker, keep: u64) needs { User32BHost, User32BStateLease } {
+    while tr.panes.len() > keep {
+        let .Ok(pane) = try tr.panes.pop() else { break }
+        if User32BStateLease.take() is .Some(s) {
+            if s.menus.remove(pane.menu) is .Some(m) {
+                for elem in mut m.items { elem.state = elem.state & (MF_HILITE ^ 0xFFFF_FFFFu32) }
+                s.menus.insert(pane.menu, move m)
+            }
+            User32BStateLease.put(move s)
+        }
+        let _ = User32BHost.window_destroy(pane.hwnd)
+        u32b_tracker_uninit_u(tr, pane.menu)
+    }
+}
+
+priv fn u32b_tracker_focus_u(mut tr: PopupTracker, index: Option<u64>, mouse: bool) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let plen = tr.panes.len()
+    if plen == 0u64 { return }
+    let pi = plen - 1u64
+    if tr.panes[pi].focus == index { return }
+    let menu = tr.panes[pi].menu
+    let phwnd = tr.panes[pi].hwnd
+    let selection: Option<u32> = .None
+    let new_focus: Option<u64> = .None
+    let .Some(s) = User32BStateLease.take() else { return }
+    let .Some(m) = s.menus.remove(menu) else {
+        User32BStateLease.put(move s)
+        return
+    }
+    for elem in mut m.items { elem.state = elem.state & (MF_HILITE ^ 0xFFFF_FFFFu32) }
+    if index is .Some(idx) {
+        if idx < m.items.len() && (m.items[idx].kind & MF_SEPARATOR) == 0u32 {
+            new_focus = .Some(idx)
+            m.items[idx].state = m.items[idx].state | MF_HILITE
+            let fl = m.items[idx].kind | m.items[idx].state
+            if mouse { fl = fl | 0x8000u32 }
+            let id = if m.items[idx].submenu != 0u64 {
+                fl = fl | MF_POPUP
+                idx.to_u32()
+            } else {
+                m.items[idx].id
+            }
+            selection = .Some((id & 0xFFFFu32) | (fl << 16u32))
+        }
+    }
+    s.menus.insert(menu, move m)
+    User32BStateLease.put(move s)
+    tr.panes[pi].focus = new_focus
+    let _ = popup_layout_paint_u(tr.panes[pi].layout, tr.owner, menu, phwnd)
+    if selection is .Some(val) {
+        let _ = tracker_notify(tr, WM_MENUSELECT, val.to_u64(), menu.cast_signed())
+    }
+}
+
+priv fn u32b_tracker_step_u(mut tr: PopupTracker, backwards: bool, edge: bool) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if tr.panes.is_empty() { return }
+    let pi = tr.panes.len() - 1u64
+    let menu = tr.panes[pi].menu
+    let cur_focus = tr.panes[pi].focus
+    let .Some(s) = User32BStateLease.take() else { return }
+    let next: Option<u64> = .None
+    if s.menus.get_view(menu) is .Some(m) && !m.items.is_empty() {
+        let n = m.items.len()
+        let start = if edge || cur_focus.is_none() {
+            if backwards { 0u64 } else { n - 1u64 }
+        } else {
+            cur_focus ?? 0u64
+        }
+        for step in 1u64..=n {
+            let idx = if backwards { (start + n - step) % n } else { (start + step) % n }
+            if (m.items[idx].kind & MF_SEPARATOR) == 0u32 {
+                next = .Some(idx)
+                break
+            }
+        }
+    }
+    User32BStateLease.put(move s)
+    u32b_tracker_focus_u(mut tr, next, false)
+}
+
+priv fn u32b_tracker_activate_u(mut tr: PopupTracker, submenu_only: bool, pt: Option<Point>) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if u32b_tracker_ended_u(tr.root) || tr.panes.is_empty() { return .Ok(.None) }
+    let pi = tr.panes.len() - 1u64
+    let .Some(index) = tr.panes[pi].focus else { return .Ok(.None) }
+    let pmenu = tr.panes[pi].menu
+    let .Some(s) = User32BStateLease.take() else { return .Err(ERR_INVALID_MENU_HANDLE) }
+    let .Some(root_m) = s.menus.get_view(tr.root) else {
+        User32BStateLease.put(move s)
+        return .Err(ERR_INVALID_MENU_HANDLE)
+    }
+    let root_style = root_m.style
+    let .Some(menu) = s.menus.get_view(pmenu) else {
+        User32BStateLease.put(move s)
+        return .Err(ERR_INVALID_MENU_HANDLE)
+    }
+    if index >= menu.items.len() {
+        User32BStateLease.put(move s)
+        return .Ok(.None)
+    }
+    let kind = menu.items[index].kind
+    let state = menu.items[index].state
+    let submenu = menu.items[index].submenu
+    let id = menu.items[index].id
+    let data = menu.items[index].data
+    let style = menu.style | root_style
+    let system = tracker_is_system(s, tr)
+    User32BStateLease.put(move s)
+    if (kind & MF_SEPARATOR) != 0u32 || (state & MF_DISABLED_MASK) != 0u32 { return .Ok(.None) }
+    if submenu != 0u64 {
+        if index >= tr.panes[pi].layout.rows.len() { return .Ok(.None) }
+        let b = tr.panes[pi].bounds
+        let area = tr.panes[pi].layout.rows[index].offset(b.left, b.top)
+        if u32b_tracker_open_u(mut tr, submenu, index, b.right, area.top, .Some(area)) is .Err(e) { return .Err(e) }
+        if pt.is_none() { u32b_tracker_step_u(mut tr, false, true) }
+        return .Ok(.None)
+    }
+    if submenu_only { return .Ok(.None) }
+    let p = pt ?? Point {}
+    let msg = WM_COMMAND
+    let wp = id.to_u64()
+    let lp = 0i64
+    if system {
+        msg = WM_SYSCOMMAND
+        lp = make_long(p.x, p.y)
+    } else if (style & MNS_NOTIFYBYPOS) != 0u32 {
+        msg = WM_MENUCOMMAND
+        wp = index
+        lp = pmenu.cast_signed()
+    }
+    .Ok(.Some(PopupCommand { menu: pmenu, data, id, message: msg, wp, lp }))
+}
+
+priv fn u32b_tracker_mnemonic_u(mut tr: PopupTracker, key: u16) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if tr.panes.is_empty() { return .Ok(.None) }
+    let pi = tr.panes.len() - 1u64
+    let menu = tr.panes[pi].menu
+    let cur_focus = tr.panes[pi].focus
+    let .Some(s) = User32BStateLease.take() else { return .Err(ERR_INVALID_MENU_HANDLE) }
+    let .Some(cur) = s.menus.get_view(menu) else {
+        User32BStateLease.put(move s)
+        return .Err(ERR_INVALID_MENU_HANDLE)
+    }
+    let matches: Vec<u64> = []
+    for i in 0u64..cur.items.len() {
+        if item_matches_mnemonic(cur.items[i], key) { matches.push(i) }
+    }
+    User32BStateLease.put(move s)
+    let idx: u64 = 0u64
+    let exec = false
+    if matches.is_empty() {
+        let res = tracker_notify(tr, WM_MENUCHAR, key.to_u64() | (MF_POPUP.to_u64() << 16u64), menu.cast_signed())
+        let action = (res.cast_unsigned() >> 16u64) & 0xFFFFu64
+        if action == 1u64 {
+            u32b_end_menu_u()
+            return .Ok(.None)
+        }
+        if action == 2u64 || action == 3u64 {
+            idx = res.cast_unsigned() & 0xFFFFu64
+            exec = action == 2u64
+        } else {
+            return .Ok(.None)
+        }
+    } else {
+        idx = matches[0u64]
+        if cur_focus is .Some(f) {
+            for m in matches.view_of() {
+                if m > f { idx = m; break }
+            }
+        }
+        exec = matches.len() == 1u64
+    }
+    u32b_tracker_focus_u(mut tr, .Some(idx), false)
+    if exec { u32b_tracker_activate_u(mut tr, false, .None) } else { .Ok(.None) }
+}
+
+priv fn u32b_tracker_mouse_u(mut tr: PopupTracker, m: Msg) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let right = (tr.flags & TPM_RIGHTBUTTON) != 0u32
+    let down = m.message == WM_LBUTTONDOWN || (right && m.message == WM_RBUTTONDOWN)
+    let up = m.message == WM_LBUTTONUP || (right && m.message == WM_RBUTTONUP)
+    if !up && !down && m.message != WM_MOUSEMOVE { return .Ok(.None) }
+    let pt = popup_mouse_point(m)
+    let found: Option<u64> = .None
+    let i = tr.panes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if tr.panes[i].bounds.contains(pt.x, pt.y) { found = .Some(i); break }
+    }
+    let .Some(pos) = found else {
+        if down { u32b_end_menu_u() }
+        return .Ok(.None)
+    }
+    let index: Option<u64> = .None
+    let b = tr.panes[pos].bounds
+    for ri in 0u64..tr.panes[pos].layout.rows.len() {
+        if tr.panes[pos].layout.rows[ri].contains(pt.x - b.left, pt.y - b.top) {
+            index = .Some(ri)
+            break
+        }
+    }
+    if tr.panes[pos].focus == index && tr.panes.len() > pos + 1u64 { return .Ok(.None) }
+    u32b_tracker_close_to_u(mut tr, pos + 1u64)
+    u32b_tracker_focus_u(mut tr, index, true)
+    u32b_tracker_activate_u(mut tr, !up, .Some(pt))
+}
+
+priv fn u32b_tracker_pump_u(mut tr: PopupTracker) -> Result<Option<PopupCommand>, u32> needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let idle = false
+    loop {
+        if u32b_tracker_ended_u(tr.root) { return .Ok(.None) }
+        if tr.panes.is_empty() { return .Ok(.None) }
+        let top_i = tr.panes.len() - 1u64
+        let top_hwnd = tr.panes[top_i].hwnd
+        let top_menu = tr.panes[top_i].menu
+        if !User32BHost.window_exists(tr.owner) || !User32BHost.window_exists(top_hwnd) {
+            return .Err(ERR_INVALID_WINDOW_HANDLE)
+        }
+        let has_menu = match User32BStateLease.take() {
+            .Some(s) => { let ok = s.menus.contains(top_menu); User32BStateLease.put(move s); ok }
+            .None => false
+        }
+        if !has_menu { return .Err(ERR_INVALID_MENU_HANDLE) }
+        let .Some(peek) = User32BHost.peek_message(0u64, 0u32, 0u32, PM_NOREMOVE) else {
+            if u32b_tracker_ended_u(tr.root) { return .Ok(.None) }
+            if !idle {
+                idle = true
+                let _ = tracker_notify(tr, WM_ENTERIDLE, 2u64, top_hwnd.cast_signed())
+            } else if tr.native {
+                User32BHost.wait_message()
+            } else {
+                return .Err(ERR_REQUIRES_INTERACTIVE_WINDOWSTATION)
+            }
+            continue
+        }
+        if u32b_tracker_ended_u(tr.root) || peek.message == WM_QUIT { return .Ok(.None) }
+        if peek.message == WM_LBUTTONDOWN || ((tr.flags & TPM_RIGHTBUTTON) != 0u32 && peek.message == WM_RBUTTONDOWN) {
+            let pt = popup_mouse_point(peek)
+            let inside = false
+            for p in tr.panes.view_of() {
+                if p.bounds.contains(pt.x, pt.y) { inside = true }
+            }
+            if !inside { return .Ok(.None) }
+        }
+        let .Some(m) = User32BHost.peek_message(0u64, 0u32, 0u32, PM_REMOVE) else { continue }
+        if m.message != WM_TIMER { idle = false }
+        let selected: Option<PopupCommand> = .None
+        if m.message == WM_QUIT {
+            User32BHost.post_quit_message((m.wparam & 0xFFFF_FFFFu64).to_u32().cast_signed())
+            return .Ok(.None)
+        } else if m.message == WM_CANCELMODE {
+            return .Ok(.None)
+        } else if m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN {
+            if (m.wparam == 0x1Bu64 || m.wparam == 0x25u64) && tr.panes.len() > 1u64 {
+                u32b_tracker_close_to_u(mut tr, tr.panes.len() - 1u64)
+            } else if m.wparam == 0x1Bu64 || m.wparam == 0x12u64 || m.wparam == 0x79u64 {
+                return .Ok(.None)
+            } else if m.wparam == 0x26u64 || m.wparam == 0x28u64 || m.wparam == 0x24u64 || m.wparam == 0x23u64 {
+                u32b_tracker_step_u(mut tr, m.wparam == 0x26u64 || m.wparam == 0x23u64, m.wparam == 0x23u64 || m.wparam == 0x24u64)
+            } else if m.wparam == 0x27u64 {
+                selected = match u32b_tracker_activate_u(mut tr, true, .None) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            } else if m.wparam == 0x0Du64 || m.wparam == 0x20u64 {
+                selected = match u32b_tracker_activate_u(mut tr, false, .None) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            } else {
+                User32BHost.translate_message(m)
+            }
+        } else if m.message == WM_CHAR || m.message == WM_SYSCHAR {
+            if m.wparam == 0x0Du64 || m.wparam == 0x20u64 {
+                selected = match u32b_tracker_activate_u(mut tr, false, .None) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            } else {
+                selected = match u32b_tracker_mnemonic_u(mut tr, (m.wparam & 0xFFFFu64).to_u16()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            }
+        } else if m.message == WM_KEYUP || m.message == WM_SYSKEYUP {
+            // Consumed.
+        } else if m.message >= WM_MOUSEFIRST && m.message <= WM_MOUSELAST {
+            selected = match u32b_tracker_mouse_u(mut tr, m) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        } else if m.message == WM_PAINT {
+            let painted = for pi in 0u64..tr.panes.len() {
+                if tr.panes[pi].hwnd == m.hwnd {
+                    let _ = popup_layout_paint_u(tr.panes[pi].layout, tr.owner, tr.panes[pi].menu, tr.panes[pi].hwnd)
+                    break true
+                }
+            } else {
+                false
+            }
+            if !painted { User32BHost.dispatch_message(m) }
+        } else {
+            User32BHost.dispatch_message(m)
+        }
+        if selected.is_some() { return .Ok(selected) }
+    }
+}
+
+priv fn track_popup_menu_ex_unlocked(
+    menu: u64,
+    flags: u32,
+    x: i32,
+    y: i32,
+    owner: u64,
+    params_va: u64,
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let exclude: Option<Rect> = if params_va == 0u64 {
+        .None
+    } else if guest_valid(params_va, 20u64, false) && (rd_u32(params_va) ?? 0u32) == 20u32 {
+        rd_rect(params_va + 4u64)
+    } else {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
+    }
+    let .Some(s) = User32BStateLease.take() else { return .StateUnavailable }
+    if s.destroyed {
+        User32BStateLease.put(move s)
+        return .Fallback
+    }
+    if !check_menu_access(s, menu, MENU_ACCESS_QUERY) {
+        User32BStateLease.put(move s)
+        return .Handled(ret_i32(WIN32_FALSE))
+    }
+    User32BStateLease.put(move s)
+    if !User32BHost.window_exists(owner) {
+        return .Handled(ret_i32(fail_bool(ERR_INVALID_WINDOW_HANDLE)))
+    }
+    let root_w = User32BHost.window_get_ancestor(owner, GA_ROOT)
+    let owner_vis = if User32BHost.window_snapshot(owner) is .Some(w) { w.visible } else { false }
+    let root_nat = if User32BHost.window_snapshot(root_w) is .Some(w) { w.native } else { false }
+    let native = !User32BHost.platform_single_surface() && owner_vis && root_nat
+    let tid = current_tid()
+    let .Some(s2) = User32BStateLease.take() else { return .StateUnavailable }
+    for ap in s2.active_popups.view_of() {
+        let dup = ap.root == menu || (ap.tid == tid && (flags & TPM_RECURSE) == 0u32)
+        if dup {
+            User32BStateLease.put(move s2)
+            return .Handled(ret_i32(fail_bool(ERR_POPUP_ALREADY_ACTIVE)))
+        }
+        for g in ap.geometry.view_of() {
+            if g.menu == menu {
+                User32BStateLease.put(move s2)
+                return .Handled(ret_i32(fail_bool(ERR_POPUP_ALREADY_ACTIVE)))
+            }
+        }
+    }
+    s2.active_popups.push(ActivePopup { tid, owner, root: menu, ended: false, geometry: [], drag_boundary: .None })
+    User32BStateLease.put(move s2)
+    let tr = PopupTracker { owner, root: menu, flags, native, panes: [] }
+    let _ = tracker_notify(tr, WM_ENTERMENULOOP, 1u64, 0i64)
+    let _ = tracker_notify(tr, WM_SETCURSOR, owner, 2i64)
+    let _ = tracker_notify(tr, WM_INITMENU, menu, 0i64)
+    let res: Result<Option<PopupCommand>, u32> = match u32b_tracker_open_u(mut tr, menu, 0u64, x, y, exclude) {
+        .Ok(_) => {
+            let popup_h = tr.panes[0u64].hwnd
+            let prev_cap = if tr.native { User32BHost.set_capture(popup_h) } else { 0u64 }
+            let sel = u32b_tracker_pump_u(mut tr)
+            if User32BHost.get_capture() == popup_h {
+                if prev_cap != 0u64 && User32BHost.window_exists(prev_cap) {
+                    let _ = User32BHost.set_capture(prev_cap)
+                } else {
+                    User32BHost.release_capture()
+                }
+            }
+            sel
+        }
+        .Err(e) => if e == 0u32 && u32b_tracker_ended_u(menu) { .Ok(.None) } else { .Err(e) }
+    }
+    u32b_tracker_close_to_u(mut tr, 0u64)
+    let _ = tracker_notify(tr, WM_MENUSELECT, 0xFFFF_0000u64, 0i64)
+    let _ = tracker_notify(tr, WM_EXITMENULOOP, 1u64, 0i64)
+    if User32BStateLease.take() is .Some(s3) {
+        let old_ap = std.mem.replace(mut s3.active_popups, [])
+        let rev: Vec<ActivePopup> = []
+        while !old_ap.is_empty() {
+            if (try old_ap.pop()) is .Ok(ap) && ap.root != menu {
+                rev.push(move ap)
+            }
+        }
+        while !rev.is_empty() {
+            if (try rev.pop()) is .Ok(ap) { s3.active_popups.push(move ap) }
+        }
+        User32BStateLease.put(move s3)
+    }
+    let selection = match res {
+        .Ok(v) => v
+        .Err(code) => return .Handled(ret_i32(fail_bool(code)))
+    }
+    set_last_error(0u32)
+    if (flags & TPM_RETURNCMD) != 0u32 {
+        let code = if selection is .Some(c) { c.id.cast_signed() } else { 0i32 }
+        return .Handled(ret_i32(code))
+    }
+    if selection is .Some(cmd) && (flags & TPM_NONOTIFY) == 0u32 {
+        return .Handled(ret_i32(bool_i32(User32BHost.post_message(owner, cmd.message, cmd.wp, cmd.lp))))
+    }
+    .Handled(ret_i32(WIN32_TRUE))
+}

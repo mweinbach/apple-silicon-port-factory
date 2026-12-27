@@ -589,7 +589,13 @@ priv layer WaveUser32CoreHost(
     }
 
     // Message queue & delivery bridge (24)
-    fn has_external_queue(tid: u32) -> bool { wb_is_thread_alive(tid) == .Some(true) }
+    fn has_external_queue(tid: u32) -> bool {
+        if tid == 0u32 || !(wb_is_thread_alive(tid) ?? false) { return false }
+        for h in wb_top_level_windows() {
+            if wb_window_tid_pid(h).0 == tid { return true }
+        }
+        false
+    }
     fn ensure_external_queue(tid: u32) { wb_w2f_ensure_queue(tid) }
     fn external_queue_status_bits(tid: u32) -> u32 { wb_w2f_queue_status_bits(tid) }
     fn external_queue_is_hung(tid: u32) -> bool { wb3b_external_queue_is_hung(tid) }
@@ -781,6 +787,16 @@ priv layer WaveUser32CoreHost(
         wb_nz(wb_call1(sh, "win32u.dll", "NtUserDestroyPalmRejectionDelayZone", zone_id.to_u64()))
     }
     fn nt_user_register_pointer_input_target(hwnd: u64, pid: u32, ptr_type: u32, register: bool) -> bool {
-        wb_nz(wb_call4(sh, "win32u.dll", "NtUserRegisterPointerInputTarget", hwnd, pid.to_u64(), ptr_type.to_u64(), wb_b(register)))
+        let ok = wb_nz(wb_call4(sh, "win32u.dll", "NtUserRegisterPointerInputTarget", hwnd, pid.to_u64(), ptr_type.to_u64(), wb_b(register)))
+        if ok && pid == 0u32 {
+            let saved = win32_rt_base.tls_get_last_error()
+            defer win32_rt_base.tls_set_last_error(saved)
+            if register {
+                wb3f_comp_void(0xFAu64, 1u16, [ptr_type.to_u64(), hwnd])
+            } else if wb3f_pointer_redirect_target(ptr_type) == .Some(hwnd) {
+                wb3f_comp_void(0xFAu64, 1u16, [ptr_type.to_u64(), 0u64])
+            }
+        }
+        ok
     }
 }

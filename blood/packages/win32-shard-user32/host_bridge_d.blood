@@ -154,7 +154,12 @@ priv layer WaveUser32DHost(
         wb_hit_test_from_point(pt.x, pt.y)
     }
     fn window_has_queue(tid: u32) -> bool { wb_has_gui_thread_info(tid) }
-    fn ensure_gui_thread() -> Option<bool> { wb_w2f_ensure_queue(wb_w2f_cur_tid()); .Some(true) }
+    fn ensure_gui_thread() -> Option<bool> {
+        let tid = wb_w2f_cur_tid()
+        if tid == 0u32 { return .Some(false) }
+        wb_w2f_ensure_queue(tid)
+        .Some(wb_nz(wb_call1(sh, "user32.dll", "IsGUIThread", 1u64)))
+    }
     fn current_thread_desktop() -> u64 {
         let tid = match wb_pid_tid() { .Some((_, t, _)) => t, .None => return 0u64 }
         wb_call1(sh, "user32.dll", "GetThreadDesktop", tid.to_u64()) ?? 0u64
@@ -241,7 +246,8 @@ priv layer WaveUser32DHost(
     fn broadcast_display_change(bpp: u32, width: i32, height: i32) {
         let lp = (width.cast_unsigned().to_u64() & 0xFFFFu64) | ((height.cast_unsigned().to_u64() & 0xFFFFu64) << 16u32)
         for hw in wb_top_level_windows() {
-            let _ = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, hw, 0x007Eu64, bpp.to_u64(), lp)
+            if wb_v2_sh_get_u64(WB_SHK_U32_DISP_SUPPRESS, hw).is_some() { continue }
+            let _ = wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, hw, 0x007Eu64, bpp.to_u64(), lp)
         }
     }
     fn post_pointer_frame(hwnd: u64, _tid: u32, msgs: [win32_user32_d.WinMsg], _frame_id: u64) -> bool {
@@ -255,6 +261,20 @@ priv layer WaveUser32DHost(
             }
         }
         any
+    }
+    fn set_pointer_input_source(tid: u32, kind: u32, injected: bool) {
+        let dev: u32 = if kind == 3u32 { 8u32 } else if kind == 5u32 { 16u32 } else { 4u32 }
+        let org: u32 = if injected { 2u32 } else { 1u32 }
+        if wb3f_slot_is_owned_here(sh, SLOT_USER32_CORE) { return }
+        provide { WaveUser32CoreHost(sh.share()) } {
+            sh.with { tbl =>
+                if tbl.claim<Vec<win32_user32_core.User32CoreState>>(SLOT_USER32_CORE, 0u64) is .Claimed { lease, value } {
+                    if value.is_empty() { value.push(win32_user32_core.User32CoreState.new()) }
+                    let _ = win32_user32_core.set_input_source(mut value[0u64], tid, dev, org)
+                    tbl.release<Vec<win32_user32_core.User32CoreState>>(SLOT_USER32_CORE, move lease, move value)
+                }
+            }
+        }
     }
     fn pointer_redirect_target(kind: u32) -> Option<u64> { wb3f_pointer_redirect_target(kind) }
     fn delegate_holds_frame(tid: u32, hwnd: u64, frame_id: u64) -> bool { wb3f_delegate_holds_frame(tid, hwnd, frame_id) }
@@ -631,6 +651,8 @@ priv layer WaveUser32EHost(
             .PatBlt => wb_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 3u64, a6s) ?? 0u64
             .DcWindowHandle => wb_call1(sh, "user32.dll", "WindowFromDC", a0) ?? 0u64
             .WindowDc => wb_fwd1(port_wave_abi.WAVE_OP_GDI32_DC_OP, 0u64, a0) ?? 0u64
+            .EnsureWindowBitmap => wb_fwd3(port_wave_abi.WAVE_OP_GDI32_DC_OP, 10u64, a0, a1, a2) ?? 0u64
+            .IsOuterDc => if wb_v2_sh_get_u64(WB_SHK_U32_OUTER_DC, a0).is_some() { 1u64 } else { 0u64 }
             _ => 0u64
         }
     }
@@ -770,7 +792,10 @@ priv layer WaveUser32EHost(
     fn host_icon_step(handle: u64, step: u32) -> u64 { wb3f_host_icon_step(handle, step) }
     fn host_release_win32u_cursor(handle: u64) -> bool {
         if (handle >> 56u64) == 0x3Au64 {
-            return wb_nz(wb3b_comp_ok(WBW25A2_T4S_INT_BRIDGE, 3u16, [handle]))
+            if wbw25a2_sh_get_u64(WBW25A3_SHK_RELEASED_ICON, handle).is_some() { return false }
+            let ok = wb_nz(wb3b_comp_ok(WBW25A2_T4S_INT_BRIDGE, 3u16, [handle]))
+            if ok { wbw25a2_sh_set_u64(WBW25A3_SHK_RELEASED_ICON, handle, 1u64) }
+            return ok
         }
         wb3f_host_release_win32u_cursor(handle)
     }

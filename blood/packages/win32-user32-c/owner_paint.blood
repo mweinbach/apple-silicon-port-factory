@@ -30,7 +30,7 @@ priv fn owner_target(h: u64) -> Option<(u64, u32)> needs { User32CHost } {
     if d.parent == 0u64 { .None } else { .Some((d.parent, low_u32(d.id))) }
 }
 
-pub fn owner_measure(mut s: User32CState, h: u64, kind: u32, index: u32, initial: i32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn owner_measure_u(h: u64, kind: u32, index: u32, initial: i32, data: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some((parent, id)) = owner_target(h) else { return initial }
     let width: u32 = if kind == ODT_COMBOBOX {
         let (cw, _ch) = User32CHost.client_size(h) ?? (0i32, 0i32)
@@ -38,7 +38,7 @@ pub fn owner_measure(mut s: User32CState, h: u64, kind: u32, index: u32, initial
     } else {
         0u32
     }
-    let va = guest_vm_alloc_zero(mut s, MEASURE_ITEM_SIZE)
+    let va = u32c_lease_alloc_zero(MEASURE_ITEM_SIZE)
     if va == 0u64 { return initial }
     let _ = wr_u32(va + 0u64, kind)
     let _ = wr_u32(va + 4u64, id)
@@ -48,14 +48,14 @@ pub fn owner_measure(mut s: User32CState, h: u64, kind: u32, index: u32, initial
     let _ = wr_u64(va + 24u64, data)
     let _ = User32CHost.send_message(parent, WM_MEASUREITEM, id.to_u64(), va.cast_signed())
     let out_h = rd_u32(va + 16u64) ?? initial.cast_unsigned()
-    guest_vm_free(mut s, va)
+    u32c_lease_free_va(va)
     let clamped = if out_h < 1u32 { 1u32 } else if out_h > 0xFFFFu32 { 0xFFFFu32 } else { out_h }
     clamped.cast_signed()
 }
 
-pub fn owner_compare(mut s: User32CState, h: u64, first: u32, data1: u64, data2: u64, locale: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn owner_compare_u(h: u64, first: u32, data1: u64, data2: u64, locale: u32) -> i32 needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some((parent, id)) = owner_target(h) else { return 0i32 }
-    let va = guest_vm_alloc_zero(mut s, COMPARE_ITEM_SIZE)
+    let va = u32c_lease_alloc_zero(COMPARE_ITEM_SIZE)
     if va == 0u64 { return 0i32 }
     let _ = wr_u32(va + 0u64, ODT_LISTBOX)
     let _ = wr_u32(va + 4u64, id)
@@ -66,13 +66,13 @@ pub fn owner_compare(mut s: User32CState, h: u64, first: u32, data1: u64, data2:
     let _ = wr_u64(va + 40u64, data2)
     let _ = wr_u32(va + 48u64, locale)
     let res = User32CHost.send_message(parent, WM_COMPAREITEM, id.to_u64(), va.cast_signed())
-    guest_vm_free(mut s, va)
+    u32c_lease_free_va(va)
     low_u32(res.cast_unsigned()).cast_signed()
 }
 
-pub fn owner_delete(mut s: User32CState, h: u64, index: u32, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn owner_delete_u(h: u64, index: u32, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some((parent, id)) = owner_target(h) else { return }
-    let va = guest_vm_alloc_zero(mut s, DELETE_ITEM_SIZE)
+    let va = u32c_lease_alloc_zero(DELETE_ITEM_SIZE)
     if va == 0u64 { return }
     let _ = wr_u32(va + 0u64, ODT_LISTBOX)
     let _ = wr_u32(va + 4u64, id)
@@ -80,12 +80,12 @@ pub fn owner_delete(mut s: User32CState, h: u64, index: u32, data: u64) needs { 
     let _ = wr_u64(va + 16u64, h)
     let _ = wr_u64(va + 24u64, data)
     let _ = User32CHost.send_message(parent, WM_DELETEITEM, id.to_u64(), va.cast_signed())
-    guest_vm_free(mut s, va)
+    u32c_lease_free_va(va)
 }
 
-pub fn owner_draw(mut s: User32CState, h: u64, kind: u32, index: u32, state: u32, dc: u64, rect: Rect, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost } {
+priv fn owner_draw_u(h: u64, kind: u32, index: u32, state: u32, dc: u64, rect: Rect, data: u64) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let .Some((parent, id)) = owner_target(h) else { return }
-    let va = guest_vm_alloc_zero(mut s, DRAW_ITEM_SIZE)
+    let va = u32c_lease_alloc_zero(DRAW_ITEM_SIZE)
     if va == 0u64 { return }
     let _ = wr_u32(va + 0u64, kind)
     let _ = wr_u32(va + 4u64, id)
@@ -97,7 +97,7 @@ pub fn owner_draw(mut s: User32CState, h: u64, kind: u32, index: u32, state: u32
     wr_rect(va + 40u64, rect)
     let _ = wr_u64(va + 56u64, data)
     let _ = User32CHost.send_message(parent, WM_DRAWITEM, id.to_u64(), va.cast_signed())
-    guest_vm_free(mut s, va)
+    u32c_lease_free_va(va)
 }
 
 /// Forward a combo dropdown list's owner-draw message to the combo's parent,
@@ -224,8 +224,7 @@ pub struct PaintItemFlags {
     pub has_tabs: bool = false
 }
 
-pub fn paint_item(
-    mut s: User32CState,
+priv fn paint_item_u(
     c: PaintCanvas,
     h: u64,
     kind: u32,
@@ -236,7 +235,7 @@ pub fn paint_item(
     flags: PaintItemFlags,
     text: [u16],
     tabs: [i32],
-) needs { port_guest_mem.GuestMemSys, User32CHost } {
+) needs { port_guest_mem.GuestMemSys, User32CHost , User32CStateLease } {
     let dc = c.dc
     let saved = User32CHost.gdi_save_dc(dc)
     if saved == 0i32 { return }
@@ -263,7 +262,7 @@ pub fn paint_item(
             User32CHost.draw_focus_rect(dc, r)
         }
     } else {
-        owner_draw(mut s, h, kind, index.cast_unsigned(), state, dc, r, data)
+        owner_draw_u(h, kind, index.cast_unsigned(), state, dc, r, data)
     }
     let _ = User32CHost.gdi_restore_dc(dc, saved)
 }
