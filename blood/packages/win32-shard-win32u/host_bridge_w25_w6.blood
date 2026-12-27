@@ -797,6 +797,87 @@ priv fn wb6_destroy_synth_device(
     wb_call("user32.dll", "DestroySyntheticPointerDevice", [device]) ?? 0u64
 }
 
+priv fn wb6_inputs_have_mouse_move(inputs_va: u64, count: u64, cb_size: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if count == 0u64 || inputs_va == 0u64 || cb_size != 40u64 { return false }
+    let n = std.num.min(count, 64u64)
+    if !wb_probe(inputs_va, n * 40u64, false) { return false }
+    for i in 0u64..n {
+        let base = inputs_va + i * 40u64
+        let ty = (try port_guest_mem.rd_u32(base)).ok() ?? 0xFFFF_FFFFu32
+        if ty == 0u32 {
+            let dx = ((try port_guest_mem.rd_u32(base + 8u64)).ok() ?? 0u32).cast_signed()
+            let dy = ((try port_guest_mem.rd_u32(base + 12u64)).ok() ?? 0u32).cast_signed()
+            let fl = (try port_guest_mem.rd_u32(base + 20u64)).ok() ?? 0u32
+            if (fl & 1u32) != 0u32 && (dx != 0i32 || dy != 0i32 || (fl & 0x8000u32) != 0u32) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn wb6_note_mouse_move_suppress(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let still_sup: bool = sh.with { tbl =>
+        match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+            .Claimed { lease, value } => {
+                let sup = if !value.is_empty() {
+                    win32_win32u_d.on_guest_mouse_move(mut value[0u64])
+                    let s = value[0u64].cursor_suppression_state
+                    s == 1u8 || s == 2u8 || s == 3u8
+                } else {
+                    false
+                }
+                tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                sup
+            }
+            .Invalid | .Reentrant | .Contended => true
+        }
+    }
+    wb_w2f_set_suppress_bit(1u64, still_sup)
+}
+
+priv fn wb6_send_input_checked(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    count: u64,
+    inputs_va: u64,
+    cb_size: u64,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let had_move = wb6_inputs_have_mouse_move(inputs_va, count, cb_size)
+    let masked = false
+    if had_move {
+        let saved = win32_rt_base.tls_get_last_error()
+        let cur = wb_w2f_get_extra_u64(WB_SHK_W2F_CURSOR_SUPPRESS, 0u64) ?? 0u64
+        if (cur & 1u64) != 0u64 {
+            wb_w2f_set_suppress_bit(1u64, false)
+            masked = true
+        }
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    let r = wb_fwd(port_wave_abi.WAVE_OP_USER32_INPUT_KBD, 18u64, [count, inputs_va, cb_size]) ?? 0u64
+    if masked {
+        let saved = win32_rt_base.tls_get_last_error()
+        let sent = r & 0xFFFF_FFFFu64
+        if sent != 0u64 && wb6_inputs_have_mouse_move(inputs_va, sent, cb_size) {
+            wb6_note_mouse_move_suppress(sh)
+        } else {
+            wb_w2f_set_suppress_bit(1u64, true)
+        }
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    r
+}
+
 priv fn wb6_note_touch_or_pen_inject(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     pti_va: u64,

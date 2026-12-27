@@ -499,6 +499,11 @@ priv fn alloc_ro_view(
     let page_len = align_up_page(max_u64(payload_len, 1u64), 0x1000u64)?
     let saved = get_last_error()
     defer set_last_error(saved)
+    if Win32uFHost.alloc_ro_section_view(page_len) is .Some((ro_base, rw_base)) {
+        if ro_base != 0u64 && rw_base != 0u64 {
+            return .Some(RoView { base: ro_base, len: page_len, host_owned: true, write_base: rw_base, mapped: true })
+        }
+    }
     if Win32uFHost.reserve_commit_guest_section(page_len) is .Some((base, _)) {
         if base != 0u64 {
             return .Some(RoView { base, len: page_len, host_owned: true })
@@ -510,9 +515,21 @@ priv fn alloc_ro_view(
     .Some(RoView { base, len: page_len, host_owned: false })
 }
 
-priv fn seal_ro_view(view: RoView, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+priv fn seal_ro_view(mut view: RoView, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Win32uFHost } {
     let saved = get_last_error()
     defer set_last_error(saved)
+    if view.mapped {
+        if view.write_base == 0u64 || !wr_bytes(view.write_base, data) {
+            free_ro_view(view)
+            view.base = 0u64
+            view.write_base = 0u64
+            return false
+        }
+        let wb = view.write_base
+        view.write_base = 0u64
+        Win32uFHost.unmap_ro_section_view(wb)
+        return true
+    }
     if !wr_bytes(view.base, data) {
         free_ro_view(view)
         return false
@@ -532,6 +549,17 @@ priv fn seal_ro_view(view: RoView, data: [u8]) -> bool needs { port_guest_mem.Gu
 }
 
 priv fn free_ro_view(view: RoView) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    if view.mapped {
+        let saved = get_last_error()
+        if view.write_base != 0u64 {
+            Win32uFHost.unmap_ro_section_view(view.write_base)
+        }
+        if view.base != 0u64 {
+            Win32uFHost.unmap_ro_section_view(view.base)
+        }
+        set_last_error(saved)
+        return
+    }
     if view.base == 0u64 || view.len == 0u64 { return }
     if view.host_owned {
         let saved = get_last_error()

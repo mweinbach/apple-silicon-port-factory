@@ -23,6 +23,50 @@ priv fn wb3e_reserve_commit_guest_section(aligned_len: u64) -> Option<(u64, u64)
     .Some((base, gen))
 }
 
+priv fn wb3e_alloc_ro_section_view(aligned_len: u64) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if aligned_len == 0u64 { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let hi = (aligned_len >> 32u32) & 0xFFFF_FFFFu64
+    let lo = aligned_len & 0xFFFF_FFFFu64
+    // `SEC_COMMIT | PAGE_READWRITE` (`0x0800_0004`) pagefile-backed section.
+    let sec_h = wb_fwd(
+        port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN, 0u64,
+        [WB_INVALID_HANDLE, 0u64, 0x0800_0004u64, hi, lo, 0u64],
+    ) ?? 0u64
+    if sec_h == 0u64 { return .None }
+    defer { let _ = wb_close_handle(sec_h) }
+    // Map `FILE_MAP_READ` (`0x0004`) so `VmAllocation.view_max_protect` stays `PAGE_READONLY`.
+    let ro_va = wb_fwd(
+        port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 0u64,
+        [sec_h, 0x0004u64, 0u64, 0u64, 0u64],
+    ) ?? 0u64
+    if ro_va == 0u64 { return .None }
+    // Map temporary `FILE_MAP_WRITE | FILE_MAP_READ` (`0x0006`) alias to stage bytes.
+    let rw_va = wb_fwd(
+        port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 0u64,
+        [sec_h, 0x0006u64, 0u64, 0u64, 0u64],
+    ) ?? 0u64
+    if rw_va == 0u64 {
+        let _ = wb_fwd(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 2u64, [ro_va])
+        return .None
+    }
+    .Some((ro_va, rw_va))
+}
+
+priv fn wb3e_unmap_ro_section_view(base: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if base == 0u64 { return }
+    let saved = win32_rt_base.tls_get_last_error()
+    let _ = wb_fwd(port_wave_abi.WAVE_OP_SECTION_MAP_UNMAP, 2u64, [base])
+    win32_rt_base.tls_set_last_error(saved)
+}
+
 priv fn wb3e_section_gen_matches(base: u64, gen: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,

@@ -202,6 +202,8 @@ priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
     fn reserve_commit_guest_section(_aligned_len: u64) -> Option<(u64, u64)> { .None }
     fn release_guest_section(_base: u64, _len: u64) {}
     fn protect_guest_ro(_base: u64, _len: u64) -> bool { false }
+    fn alloc_ro_section_view(_aligned_len: u64) -> Option<(u64, u64)> { .None }
+    fn unmap_ro_section_view(_base: u64) {}
     fn section_gen_matches(_base: u64, gen: u64) -> bool { gen == 0u64 }
     fn ntstatus_to_dos_error(status: i32) -> u32 { fallback_ntstatus_to_dos(status) }
 
@@ -1456,10 +1458,11 @@ test "batch132 visual graph, deletion tags, rollback, and cross-device children"
             if rv_opt is .Some(rv) {
                 assert !rv.host_owned
                 let payload: [u8; 4] = [0x44u8, 0x43u8, 0x4Fu8, 0x4Du8]
-                assert seal_ro_view(rv, payload)
-                assert port_guest_mem.GuestMemSys.rd_u8(rv.base) == 0x44u8
+                let v = rv
+                assert seal_ro_view(mut v, payload)
+                assert port_guest_mem.GuestMemSys.rd_u8(v.base) == 0x44u8
                 assert get_last_error() == 0x1234u32
-                free_ro_view(rv)
+                free_ro_view(v)
             }
             assert get_last_error() == 0x1234u32
 

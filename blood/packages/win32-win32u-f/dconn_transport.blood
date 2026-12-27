@@ -125,7 +125,7 @@ priv fn make_header_view(
     if kind == 8u32 {
         buf.push_u64_le(value)
     }
-    if !seal_ro_view(view, buf.view_of()) { return .None }
+    if !seal_ro_view(mut view, buf.view_of()) { return .None }
     .Some(view)
 }
 
@@ -145,7 +145,7 @@ priv fn make_command_view(
     buf.push_u64_le(view.base + 40u64)
     buf.push_u64_le(0u64)
     buf.push_bytes(data)
-    if !seal_ro_view(view, buf.view_of()) { return .None }
+    if !seal_ro_view(mut view, buf.view_of()) { return .None }
     .Some(view)
 }
 
@@ -260,7 +260,19 @@ priv fn open_application_channel(
         return .Err(ST_NO_MEMORY)
     }
     let (ev_h, ev_id): (u64, u64) = match Win32uFHost.create_notification_event(true, false) {
-        .Some((h, oid)) => (h, oid)
+        .Some((h, oid)) => {
+            let saved_ev = get_last_error()
+            let res_h = if Win32uFHost.duplicate_object_with_access(h, 0x0002u32) is .Ok(mod_h)
+                && mod_h != 0u64 && mod_h != h
+            {
+                Win32uFHost.close_kernel_handle(h)
+                mod_h
+            } else {
+                h
+            }
+            set_last_error(saved_ev)
+            (res_h, oid)
+        }
         .None => {
             let .Some(lh) = alloc_tracked_handle(mut state, .DCompEvent, 0u64) else {
                 return .Err(ST_NO_MEMORY)
