@@ -106,29 +106,29 @@ priv layer WaveCombaseCHost(
     fn current_apartment() -> win32_combase_c.ApartmentInfo {
         let tid = wb_current_tid()
         let host_apt = wb_co_query_apt_ex()
-        if wb_core_apt_for_tid(sh, SLOT_COMBASE_C, tid) is .Some(a) {
-            let (refs, ole_refs) = match host_apt {
-                .Some((true, _, r, o, _)) if r > 0u32 => (r, o)
-                .Some((true, _, _, o, _)) => (1u32, o)
-                _ => (1u32, 0u32)
+        let core_apt = wb_core_apt_for_tid(sh, SLOT_COMBASE_C, tid)
+        if host_apt is .Some((true, is_mta, refs, ole_refs, apt_seq)) {
+            let sta_id = if apt_seq != 0u32 { apt_seq.to_u64() } else { tid.to_u64() }
+            let id = match core_apt {
+                .Some(a) if a.is_mta == is_mta => a.id
+                _ => if is_mta { 1u64 } else { sta_id }
             }
             return win32_combase_c.ApartmentInfo {
-                kind: if a.is_mta { .Mta } else { .Sta }
-                id: a.id
-                com_refs: refs
+                kind: if is_mta { .Mta } else { .Sta }
+                id
+                com_refs: if refs > 0u32 { refs } else { 1u32 }
                 ole_refs
-                model: if a.is_mta { WB_OLETLS_MULTITHREADED } else { WB_OLETLS_APARTMENTTHREADED }
+                model: if is_mta { WB_OLETLS_MULTITHREADED } else { WB_OLETLS_APARTMENTTHREADED }
                 closing: false
             }
         }
-        if host_apt is .Some((true, is_mta, refs, ole_refs, apt_seq)) {
-            let sta_id = if apt_seq != 0u32 { apt_seq.to_u64() } else { tid.to_u64() }
+        if core_apt is .Some(a) {
             return win32_combase_c.ApartmentInfo {
-                kind: if is_mta { .Mta } else { .Sta }
-                id: if is_mta { 1u64 } else { sta_id }
-                com_refs: refs
-                ole_refs
-                model: if is_mta { WB_OLETLS_MULTITHREADED } else { WB_OLETLS_APARTMENTTHREADED }
+                kind: if a.is_mta { .Mta } else { .Sta }
+                id: a.id
+                com_refs: 1u32
+                ole_refs: 0u32
+                model: if a.is_mta { WB_OLETLS_MULTITHREADED } else { WB_OLETLS_APARTMENTTHREADED }
                 closing: false
             }
         }

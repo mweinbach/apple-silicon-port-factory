@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/inetcomm/transports326/ras629.rs.
+// Upstream Wine 12.0-rc2 include/imnxport.idl:
+// Copyright 2006 Robert Shearman for CodeWeavers
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `InetCommCoreStateLease` and `try_dispatch_unlocked`.
+namespace win32_inetcomm_core
+
+priv fn lt_icc_vt(iface: u32, slot: u32) -> u64 {
+    COM_VTABLE_BASE + (iface.to_u64() << 12u64) + (slot.to_u64() << 4u64)
+}
+
+priv fn lt_icc_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<InetCommCoreState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestIccLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<InetCommCoreState>>>,
+): InetCommCoreStateLease {
+    defer lt_icc_release_slot(move slot)
+
+    fn take() -> Option<InetCommCoreState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: InetCommCoreState) {
+        let staged = std.sync.Mutex.new<Vec<InetCommCoreState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "inetcomm_core_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, InetCommCoreHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<InetCommCoreState>>([]))
+        let z = Win64Args.default()
+        let ras_add = lt_icc_vt(VT_RAS, 1u32)
+        let ras_rel = lt_icc_vt(VT_RAS, 2u32)
+        let ras_handoff = lt_icc_vt(VT_RAS, 8u32)
+        let ras_init = lt_icc_vt(VT_RAS, 12u32)
+        let ras_combo = lt_icc_vt(VT_RAS, 15u32)
+        provide { TestIccLease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(ras_add, z) is .Fallback
+            assert try_dispatch_unlocked(ras_rel, z) is .StateUnavailable
+            assert try_dispatch_unlocked(ras_handoff, z) is .StateUnavailable
+            assert try_dispatch_unlocked(ras_init, z) is .StateUnavailable
+            assert try_dispatch_unlocked(ras_combo, z) is .StateUnavailable
+        }
+        let .Ok(st) = try InetCommCoreState.new() else {
+            std.sync.Shared.release_mutex(move slot)
+            assert false
+            return
+        }
+        provide { TestIccLease(slot.share()) } {
+            InetCommCoreStateLease.put(move st)
+            assert try_dispatch_unlocked(ras_rel, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(ras_handoff, z) == .Handled(hr_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(ras_init, z) == .Handled(hr_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(ras_combo, z) == .Handled(hr_to_rax(E_INVALIDARG))
+            let .Some(back) = InetCommCoreStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            InetCommCoreStateLease.put(move back)
+            assert try_dispatch_unlocked(ras_rel, z) == .Handled(hr_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(ras_handoff, z) == .Handled(hr_to_rax(E_INVALIDARG))
+            assert InetCommCoreStateLease.take() is .Some(_)
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

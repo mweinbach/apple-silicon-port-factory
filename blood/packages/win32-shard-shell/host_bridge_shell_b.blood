@@ -112,7 +112,20 @@ priv layer WaveShell32BHost(
     fn co_task_mem_free(ptr: u64) -> bool { wb_cotask_free(ptr) }
     fn co_task_mem_did_alloc(ptr: u64) -> i32 {
         if ptr == 0u64 { return -1i32 }
-        if wb_heap_size(ptr).is_some() { 1i32 } else { -1i32 }
+        let .Some(sc) = wb_scratch_alloc(8u64) else { return -1i32 }
+        defer wb_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va, 0u64)
+        let hr = wb_i32(wb_exp2("ole32.dll", "CoGetMalloc", 1u64, sc.va, 0x8000_4001u64))
+        let imalloc = port_guest_mem.GuestMemSys.rd_u64(sc.va)
+        if hr < 0i32 || imalloc == 0u64 { return -1i32 }
+        let da_args: [u64; 1] = [ptr]
+        let out = match wb_call_com_slot(imalloc, 7u32, da_args) {
+            .Some(v) => wb_i32(v)
+            .None => -1i32
+        }
+        let no_args: [u64; 0] = []
+        let _ = wb_call_com_slot(imalloc, 2u32, no_args)
+        out
     }
     fn local_alloc(flags: u32, bytes: u64) -> win32_shell32_b.HostPtrResult {
         match wb_lg_alloc(flags, bytes) { .Some(p) => .Handled(p), .None => .Unavailable }

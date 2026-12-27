@@ -543,6 +543,8 @@ priv fn wb_wnet_user_for(name: str) -> (str, str) needs {
 priv fn wb_mpr_enum_connected(only_local: Option<str>) -> Vec<win32_t3_net_ras_5.MprMapping> needs {
     port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
 } {
+    let saved = wb_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
     let .Some(sc) = wb_scratch_alloc(16384u64) else { return [] }
     defer wb_scratch_free(sc)
     let h_va = sc.0
@@ -560,7 +562,7 @@ priv fn wb_mpr_enum_connected(only_local: Option<str>) -> Vec<win32_t3_net_ras_5
         port_guest_mem.GuestMemSys.wr_u32(cnt_va, 0xFFFF_FFFFu32)
         port_guest_mem.GuestMemSys.wr_u32(sz_va, 16368u32)
         let ea: [u64; 4] = [he, cnt_va, buf_va, sz_va]
-        let .Some(er) = wb_peer_call(0xA8u64, "mpr.dll", "WNetEnumResourceW", ea, false) else { break }
+        let .Some(er) = wb_peer_call(0xA8u64, "mpr.dll", "WNetEnumResourceW", ea, true) else { break }
         let st = wb_u32(er)
         if st != 0u32 { break }
         let cnt = port_guest_mem.GuestMemSys.rd_u32(cnt_va).to_u64()

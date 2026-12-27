@@ -85,13 +85,23 @@ priv layer WaveWinStorageFHost(
 
     // Allocators
     fn co_task_mem_alloc(bytes: u64) -> win32_winstorage_f.HostPtrResult {
-        match ws_cotask_alloc(bytes) {
+        match ws_call_export("ole32.dll", "CoTaskMemAlloc", [bytes]) {
             .Some(p) => .Handled(p)
-            .None => .Unavailable
+            .None => match ws_cotask_alloc(bytes) {
+                .Some(p) => .Handled(p)
+                .None => .Unavailable
+            }
         }
     }
 
-    fn co_task_mem_free(ptr: u64) -> bool { ws_cotask_free(ptr) }
+    fn co_task_mem_free(ptr: u64) -> bool {
+        if ptr == 0u64 { return true }
+        if ws_call_export("ole32.dll", "CoTaskMemFree", [ptr]).is_some() {
+            true
+        } else {
+            ws_cotask_free(ptr)
+        }
+    }
     fn process_heap_size(ptr: u64) -> Option<u64> { ws_heap_size(ptr) }
     fn sys_free_string(bstr_va: u64) -> bool { ws_bstr_free(bstr_va) }
 

@@ -711,6 +711,8 @@ priv fn runner_drain_xthread_send_msgs(
     if cur_tid == 0u64 { return false }
     let .Some((_, _, raw)) = w2d_shared_take(W25_SHK_XMSG_QUEUE, cur_tid) else { return false }
     let n = raw.len() / 8u64
+    let pg_opt = acquire_burst_page(h)
+    defer { if pg_opt is .Some(pg) { release_burst_page(h, pg) } }
     for i in 0u64..n {
         let req_id = std.bytes.load_u64_le(raw.view_of(), i * 8u64)
         if w2d_shared_take(W25_SHK_XMSG_SLOT, req_id) is .Some((_, _, payload)) && payload.len() >= 40u64 {
@@ -718,8 +720,24 @@ priv fn runner_drain_xthread_send_msgs(
             let msg = (std.bytes.load_u64_le(payload.view_of(), 8u64) & 0xFFFF_FFFFu64).to_u32()
             let wp = std.bytes.load_u64_le(payload.view_of(), 16u64)
             let lp = std.bytes.load_u64_le(payload.view_of(), 24u64)
-            let wide = std.bytes.load_u64_le(payload.view_of(), 32u64) != 0u64
-            let rv = uga_w25_send_message(h, hwnd, msg, wp, lp, wide)
+            let wide_u64 = std.bytes.load_u64_le(payload.view_of(), 32u64)
+            let wide = wide_u64 != 0u64
+            let slot_rv: Option<u64> = if pg_opt is .Some(pg) {
+                port_guest_mem.GuestMemSys.wr_u64(pg.0, cur_tid)
+                port_guest_mem.GuestMemSys.wr_u64(pg.0 + 8u64, req_id)
+                port_guest_mem.GuestMemSys.wr_u64(pg.0 + 16u64, hwnd)
+                port_guest_mem.GuestMemSys.wr_u64(pg.0 + 24u64, msg.to_u64())
+                port_guest_mem.GuestMemSys.wr_u64(pg.0 + 32u64, wp)
+                port_guest_mem.GuestMemSys.wr_u64(pg.0 + 40u64, lp)
+                port_guest_mem.GuestMemSys.wr_u64(pg.0 + 48u64, wide_u64)
+                w25_call_u32(28u64, pg.0, 0u64, 0u64, 0u64, 0u64)
+            } else {
+                .None
+            }
+            let rv = match slot_rv {
+                .Some(v) => v
+                .None => uga_w25_send_message(h, hwnd, msg, wp, lp, wide)
+            }
             w2d_shared_set(W25_SHK_XMSG_REPLY, req_id, rv, 1u64)
         }
     }

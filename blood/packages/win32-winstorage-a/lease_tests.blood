@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/storage_arrays.rs.
+// Upstream Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec:
+// Copyright (C) 2022-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Focused unit tests for `WinstorageAStateLease` and `try_dispatch_unlocked`.
+namespace win32_winstorage_a
+
+priv fn lt_wsa_vt(iface: u32, slot: u32) -> u64 {
+    COM_VTABLE_BASE + (iface.to_u64() << 12u64) + (slot.to_u64() << 4u64)
+}
+
+priv fn lt_wsa_release_slot(move s: std.sync.Shared<std.sync.Mutex<Vec<WinstorageAState>>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer TestWsaLease(
+    move slot: std.sync.Shared<std.sync.Mutex<Vec<WinstorageAState>>>,
+): WinstorageAStateLease {
+    defer lt_wsa_release_slot(move slot)
+
+    fn take() -> Option<WinstorageAState> {
+        slot.with { m => m.with { mut v => (try v.pop()).ok() } }
+    }
+
+    fn put(move st: WinstorageAState) {
+        let staged = std.sync.Mutex.new<Vec<WinstorageAState>>([move st])
+        slot.with { m =>
+            m.with { mut v =>
+                if staged.with({ mut s => (try s.pop()).ok() }) is .Some(item) {
+                    v.push(move item)
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move staged)
+    }
+}
+
+test "winstorage_a_lease_fallback_unavailable_and_handled" {
+    provide { port_guest_mem.GuestMemSys, WinstorageAHost.Unavailable } {
+        let slot = std.sync.Shared.new(std.sync.Mutex.new<Vec<WinstorageAState>>([]))
+        let z = Win64Args.default()
+        let create_va = DISPATCH_BASE + 3u64 * DISPATCH_STRIDE
+        let ftc_qi = lt_wsa_vt(VT_FTC_CONTAINER, 0u32)
+        let ftc_add = lt_wsa_vt(VT_FTC_CONTAINER, 1u32)
+        let ftc_rel = lt_wsa_vt(VT_FTC_CONTAINER, 2u32)
+        let enum_rel = lt_wsa_vt(VT_FULL_ENUM, 2u32)
+        let site_set = lt_wsa_vt(VT_FULL_ENUM_SITE, 3u32)
+        let site_get = lt_wsa_vt(VT_FULL_ENUM_SITE, 4u32)
+        provide { TestWsaLease(slot.share()) } {
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(ftc_add, z) is .Fallback
+            assert try_dispatch_unlocked(create_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(ftc_qi, z) is .StateUnavailable
+            assert try_dispatch_unlocked(ftc_rel, z) is .StateUnavailable
+            assert try_dispatch_unlocked(enum_rel, z) is .StateUnavailable
+            assert try_dispatch_unlocked(site_set, z) is .StateUnavailable
+            assert try_dispatch_unlocked(site_get, z) is .StateUnavailable
+        }
+        let .Ok(st) = try WinstorageAState.new() else {
+            std.sync.Shared.release_mutex(move slot)
+            assert false
+            return
+        }
+        provide { TestWsaLease(slot.share()) } {
+            WinstorageAStateLease.put(move st)
+            assert try_dispatch_unlocked(create_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(ftc_qi, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(ftc_rel, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(enum_rel, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(site_set, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(site_get, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            let .Some(back) = WinstorageAStateLease.take() else {
+                assert false
+                return
+            }
+            back.destroy()
+            WinstorageAStateLease.put(move back)
+            assert try_dispatch_unlocked(create_va, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert try_dispatch_unlocked(ftc_qi, z) == .Handled(i32_to_rax(E_INVALIDARG))
+            assert WinstorageAStateLease.take() is .Some(_)
+        }
+        if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
+            rem.destroy()
+        }
+        std.sync.Shared.release_mutex(move slot)
+    }
+}

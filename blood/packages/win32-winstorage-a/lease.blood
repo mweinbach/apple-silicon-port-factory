@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/windows_storage/storage_arrays.rs.
+// Upstream Wine 12.0-rc2 dlls/windows.storage/windows.storage.spec and
+// include/shobjidl.idl:
+// Copyright (C) 2022-2026 the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_winstorage_a` (slot `0x72`), releasing `WinstorageAState` across
+/// outbound COM calls in `CFreeThreadedItemContainer` (notably `ftc_qi` for
+/// `IID_IMarshal` where the aggregated FTM calls `outer->AddRef()`) and
+/// `FullIdListEnumObj` (`IObjectWithSite::SetSite`/`GetSite`, `Release`).
+namespace win32_winstorage_a
+
+/// Ownership-transfer lease over `WinstorageAState` (matches
+/// `gen_win32_shards.py` `"lease_service": true` `SlotLease_winstorage_a`).
+pub service WinstorageAStateLease {
+    fn take() -> Option<WinstorageAState>
+    fn put(move st: WinstorageAState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum WinstorageAUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn wsa_call_com_raw_u(
+    obj: u64,
+    slot: u32,
+    args: [u64],
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    let .Ok(fn_va) = validated_com_method(obj, slot) else { return .None }
+    let full = Vec.with_capacity<u64>(args.len() + 1u64)
+    full.push(obj)
+    for i in 0u64..args.len() { full.push(args[i]) }
+    if decode_vtable_va(fn_va) is .Some(target) {
+        let a0 = if full.len() > 0u64 { full[0u64] } else { 0u64 }
+        let a1 = if full.len() > 1u64 { full[1u64] } else { 0u64 }
+        let a2 = if full.len() > 2u64 { full[2u64] } else { 0u64 }
+        let a3 = if full.len() > 3u64 { full[3u64] } else { 0u64 }
+        let stack_va: u64 = 0u64
+        if full.len() > 4u64 {
+            let extra = full.len() - 4u64
+            let .Some(st0) = WinstorageAStateLease.take() else { return .None }
+            let sva = scratch_alloc(mut st0, extra * 8u64)
+            WinstorageAStateLease.put(move st0)
+            let .Some(v) = sva else { return .None }
+            for i in 0u64..extra { let _ = guest_wr_u64(v + i * 8u64, full[4u64 + i]) }
+            stack_va = v
+        }
+        let call_args = Win64Args.from_regs(a0, a1, a2, a3, stack_va)
+        let out: Option<u64> = match try_dispatch_unlocked(fn_va, call_args) {
+            .Handled(r) => .Some(r)
+            .StateUnavailable => .None
+            .Fallback => {
+                if WinstorageAStateLease.take() is .Some(st1) {
+                    let r = dispatch_com_vtable(mut st1, target.iface, target.slot, call_args)
+                    WinstorageAStateLease.put(move st1)
+                    .Some(r)
+                } else {
+                    .None
+                }
+            }
+        }
+        if stack_va != 0u64 {
+            if WinstorageAStateLease.take() is .Some(stf) {
+                scratch_free(mut stf, stack_va)
+                WinstorageAStateLease.put(move stf)
+            }
+        }
+        return out
+    }
+    WinstorageAHost.call_guest(fn_va, full.view_of())
+}
+
+priv fn wsa_com_add_ref_u(obj: u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if obj != 0u64 {
+        let _ = wsa_call_com_raw_u(obj, 1u32, [])
+    }
+}
+
+priv fn wsa_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if obj != 0u64 {
+        let _ = wsa_call_com_raw_u(obj, 2u32, [])
+    }
+}
+
+priv fn wsa_com_qi_u(
+    obj: u64,
+    iid: port_bytes.Guid,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if obj == 0u64 { return .Err(E_POINTER) }
+    let .Some(st0) = WinstorageAStateLease.take() else { return .Err(E_OUTOFMEMORY) }
+    let buf_opt = scratch_alloc(mut st0, 24u64)
+    WinstorageAStateLease.put(move st0)
+    let .Some(buf) = buf_opt else { return .Err(E_OUTOFMEMORY) }
+    let _ = write_guid(buf, iid)
+    let _ = guest_wr_u64(buf + 16u64, 0u64)
+    let raw_res = wsa_call_com_raw_u(obj, 0u32, [buf, buf + 16u64])
+    let out = guest_rd_u64(buf + 16u64) ?? 0u64
+    if WinstorageAStateLease.take() is .Some(st1) {
+        scratch_free(mut st1, buf)
+        WinstorageAStateLease.put(move st1)
+    }
+    let .Some(rax) = raw_res else { return .Err(E_POINTER) }
+    let hr = (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
+    if hr < 0i32 { .Err(hr) }
+    else if out == 0u64 { .Err(E_NOINTERFACE) }
+    else { .Ok(out) }
+}
+
+priv fn wsa_ftc_qi_u(
+    e: ComEntry,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    let .Some(st0) = WinstorageAStateLease.take() else { return E_FAIL }
+    let phr = prepare_out_ptr(st0, ppv_va)
+    if phr < 0i32 {
+        WinstorageAStateLease.put(move st0)
+        return phr
+    }
+    let .Some(iid) = read_guest_guid(riid_va) else {
+        WinstorageAStateLease.put(move st0)
+        return E_POINTER
+    }
+    if iid == IID_IUNKNOWN || iid == IID_IFREE_THREADED_ITEM_CONTAINER {
+        let _ = ftc_add_ref(mut st0, e.id)
+        let _ = guest_wr_u64(ppv_va, e.base)
+        WinstorageAStateLease.put(move st0)
+        return S_OK
+    }
+    if iid == IID_IINITIALIZE_WITH_ITEM {
+        let _ = ftc_add_ref(mut st0, e.id)
+        let _ = guest_wr_u64(ppv_va, e.base + 8u64)
+        WinstorageAStateLease.put(move st0)
+        return S_OK
+    }
+    if iid == IID_IPERSIST || iid == IID_IPERSIST_ID_LIST {
+        let _ = ftc_add_ref(mut st0, e.id)
+        let _ = guest_wr_u64(ppv_va, e.base + 16u64)
+        WinstorageAStateLease.put(move st0)
+        return S_OK
+    }
+    if iid != IID_IMARSHAL {
+        WinstorageAStateLease.put(move st0)
+        return E_NOINTERFACE
+    }
+    let marsh = match st0.ft_containers.get_view(e.id) {
+        .Some(f) => f.marshaler
+        .None => {
+            WinstorageAStateLease.put(move st0)
+            return E_INVALIDARG
+        }
+    }
+    WinstorageAStateLease.put(move st0)
+    if marsh == 0u64 {
+        match WinstorageAHost.co_create_free_threaded_marshaler(e.base) {
+            .Handled { hr, ptr } => {
+                if hr < 0i32 { return hr }
+                if ptr == 0u64 { return E_NOINTERFACE }
+                let .Some(st1) = WinstorageAStateLease.take() else {
+                    wsa_com_release_u(ptr)
+                    return E_FAIL
+                }
+                let drop_ptr: u64 = 0u64
+                if st1.ft_containers.remove(e.id) is .Some(f) {
+                    if f.marshaler == 0u64 {
+                        f.marshaler = ptr
+                        marsh = ptr
+                    } else {
+                        marsh = f.marshaler
+                        drop_ptr = ptr
+                    }
+                    st1.ft_containers.insert(e.id, move f)
+                    WinstorageAStateLease.put(move st1)
+                    if drop_ptr != 0u64 { wsa_com_release_u(drop_ptr) }
+                } else {
+                    WinstorageAStateLease.put(move st1)
+                    wsa_com_release_u(ptr)
+                    return E_INVALIDARG
+                }
+            }
+            .Unavailable => return E_NOINTERFACE
+        }
+    }
+    match wsa_com_qi_u(marsh, iid) {
+        .Ok(p) => { let _ = guest_wr_u64(ppv_va, p); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn wsa_ftc_release_u(
+    e: ComEntry,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    let .Some(st) = WinstorageAStateLease.take() else { return 0u32 }
+    let .Some(f) = st.ft_containers.remove(e.id) else {
+        WinstorageAStateLease.put(move st)
+        return 0u32
+    }
+    if f.refs <= 1u32 {
+        let it = f.item
+        let m = f.marshaler
+        free_com_header(mut st, e.base, e.num_views)
+        WinstorageAStateLease.put(move st)
+        wsa_com_release_u(it)
+        wsa_com_release_u(m)
+        0u32
+    } else {
+        f.refs -= 1u32
+        let r = f.refs
+        st.ft_containers.insert(e.id, move f)
+        WinstorageAStateLease.put(move st)
+        r
+    }
+}
+
+priv fn wsa_full_enum_release_u(
+    e: ComEntry,
+) -> u32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    let .Some(st) = WinstorageAStateLease.take() else { return 0u32 }
+    let .Some(fe) = st.full_enums.remove(e.id) else {
+        WinstorageAStateLease.put(move st)
+        return 0u32
+    }
+    if fe.refs <= 1u32 {
+        let inner = fe.inner_enum
+        let site = fe.site
+        free_com_header(mut st, e.base, e.num_views)
+        WinstorageAStateLease.put(move st)
+        wsa_com_release_u(inner)
+        wsa_com_release_u(site)
+        0u32
+    } else {
+        fe.refs -= 1u32
+        let r = fe.refs
+        st.full_enums.insert(e.id, move fe)
+        WinstorageAStateLease.put(move st)
+        r
+    }
+}
+
+priv fn wsa_full_enum_set_site_u(
+    e: ComEntry,
+    site: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if site != 0u64 && !readable_iface(site, 3u64) { return E_INVALIDARG }
+    if site != 0u64 { wsa_com_add_ref_u(site) }
+    let .Some(st) = WinstorageAStateLease.take() else {
+        wsa_com_release_u(site)
+        return E_FAIL
+    }
+    let .Some(fe) = st.full_enums.remove(e.id) else {
+        WinstorageAStateLease.put(move st)
+        wsa_com_release_u(site)
+        return E_INVALIDARG
+    }
+    let old = fe.site
+    fe.site = site
+    st.full_enums.insert(e.id, move fe)
+    WinstorageAStateLease.put(move st)
+    wsa_com_release_u(old)
+    S_OK
+}
+
+priv fn wsa_full_enum_get_site_u(
+    e: ComEntry,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    let .Some(st) = WinstorageAStateLease.take() else { return E_FAIL }
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 {
+        WinstorageAStateLease.put(move st)
+        return phr
+    }
+    let .Some(iid) = read_guest_guid(riid_va) else {
+        WinstorageAStateLease.put(move st)
+        return E_POINTER
+    }
+    let site = match st.full_enums.get_view(e.id) {
+        .Some(fe) => fe.site
+        .None => {
+            WinstorageAStateLease.put(move st)
+            return E_INVALIDARG
+        }
+    }
+    WinstorageAStateLease.put(move st)
+    if site == 0u64 { return E_FAIL }
+    match wsa_com_qi_u(site, iid) {
+        .Ok(p) => { let _ = guest_wr_u64(ppv_va, p); S_OK }
+        .Err(hr) => hr
+    }
+}
+
+priv fn wsa_ftc_create_instance_u(
+    riid_va: u64,
+    ppv_va: u64,
+) -> WinstorageAUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    let .Some(st) = WinstorageAStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinstorageAStateLease.put(move st)
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    let phr = prepare_out_ptr(st, ppv_va)
+    if phr < 0i32 {
+        WinstorageAStateLease.put(move st)
+        return .Handled(i32_to_rax(phr))
+    }
+    let .Some(id) = alloc_obj_id(mut st) else {
+        WinstorageAStateLease.put(move st)
+        return .Handled(i32_to_rax(E_OUTOFMEMORY))
+    }
+    let .Some(base) = alloc_com_header(mut st, KIND_FTC, id, [VT_FTC_CONTAINER, VT_FTC_INIT, VT_FTC_PERSIST]) else {
+        WinstorageAStateLease.put(move st)
+        return .Handled(i32_to_rax(E_OUTOFMEMORY))
+    }
+    st.ft_containers.insert(id, FreeThreadedObj { refs: 1u32, item: 0u64, pidl: .None, marshaler: 0u64 })
+    let e_opt = lookup_com(st, base, KIND_FTC)
+    WinstorageAStateLease.put(move st)
+    let .Some(e) = e_opt else { return .Handled(i32_to_rax(E_FAIL)) }
+    let hr = wsa_ftc_qi_u(e, riid_va, ppv_va)
+    let _ = wsa_ftc_release_u(e)
+    .Handled(i32_to_rax(hr))
+}
+
+priv fn wsa_lookup_com_u(
+    this_va: u64,
+    expected_kind: u32,
+) -> Option<Option<ComEntry>> needs { WinstorageAStateLease } {
+    let .Some(st) = WinstorageAStateLease.take() else { return .None }
+    let res: Option<ComEntry> = if st.destroyed { .None } else { lookup_com(st, this_va, expected_kind) }
+    WinstorageAStateLease.put(move st)
+    .Some(res)
+}
+
+/// Dispatch `CFreeThreadedItemContainer` and `FullIdListEnumObj` methods that
+/// invoke outbound COM interfaces without holding `WinstorageAState`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WinstorageAUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageAHost, WinstorageAStateLease } {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(3u32) {
+        return wsa_ftc_create_instance_u(a.rdx, a.r8)
+    }
+    let .Some(target) = decode_vtable_va(va) else { return .Fallback }
+    match target.iface {
+        VT_FTC_CONTAINER | VT_FTC_INIT | VT_FTC_PERSIST => match target.slot {
+            0u32 => {
+                let .Some(e_opt) = wsa_lookup_com_u(a.rcx, KIND_FTC) else { return .StateUnavailable }
+                let .Some(e) = e_opt else { return .Handled(i32_to_rax(E_INVALIDARG)) }
+                .Handled(i32_to_rax(wsa_ftc_qi_u(e, a.rdx, a.r8)))
+            }
+            2u32 => {
+                let .Some(e_opt) = wsa_lookup_com_u(a.rcx, KIND_FTC) else { return .StateUnavailable }
+                let .Some(e) = e_opt else { return .Handled(i32_to_rax(E_INVALIDARG)) }
+                .Handled(wsa_ftc_release_u(e).to_u64())
+            }
+            _ => .Fallback
+        }
+        VT_FULL_ENUM => match target.slot {
+            2u32 => {
+                let .Some(e_opt) = wsa_lookup_com_u(a.rcx, KIND_FULL_ENUM) else { return .StateUnavailable }
+                let .Some(e) = e_opt else { return .Handled(i32_to_rax(E_INVALIDARG)) }
+                .Handled(wsa_full_enum_release_u(e).to_u64())
+            }
+            _ => .Fallback
+        }
+        VT_FULL_ENUM_SITE => match target.slot {
+            2u32 => {
+                let .Some(e_opt) = wsa_lookup_com_u(a.rcx, KIND_FULL_ENUM) else { return .StateUnavailable }
+                let .Some(e) = e_opt else { return .Handled(i32_to_rax(E_INVALIDARG)) }
+                .Handled(wsa_full_enum_release_u(e).to_u64())
+            }
+            3u32 => {
+                let .Some(e_opt) = wsa_lookup_com_u(a.rcx, KIND_FULL_ENUM) else { return .StateUnavailable }
+                let .Some(e) = e_opt else { return .Handled(i32_to_rax(E_INVALIDARG)) }
+                .Handled(i32_to_rax(wsa_full_enum_set_site_u(e, a.rdx)))
+            }
+            4u32 => {
+                let .Some(e_opt) = wsa_lookup_com_u(a.rcx, KIND_FULL_ENUM) else { return .StateUnavailable }
+                let .Some(e) = e_opt else { return .Handled(i32_to_rax(E_INVALIDARG)) }
+                .Handled(i32_to_rax(wsa_full_enum_get_site_u(e, a.rdx, a.r8)))
+            }
+            _ => .Fallback
+        }
+        _ => .Fallback
+    }
+}

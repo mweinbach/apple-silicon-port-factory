@@ -483,10 +483,12 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     }
     fn cidl_data_create_from_id_array(pidl_bytes: [u8]) -> Result<u64, i32> {
         if pidl_bytes.is_empty() { return .Err(WB_E_INVALIDARG) }
-        let .Some(sc) = wb_scratch_alloc(8u64 + pidl_bytes.len()) else { return .Err(WB_E_OUTOFMEMORY) }
+        let .Some(sc) = wb_scratch_alloc(16u64 + pidl_bytes.len()) else { return .Err(WB_E_OUTOFMEMORY) }
         defer wb_scratch_free(sc)
-        let _ = wb_stage_bytes(sc.va + 8u64, pidl_bytes)
-        let hr = wb_i32(wb_exp4("shell32.dll", "CIDLData_CreateFromIDArray", sc.va + 8u64, 0u64, 0u64, sc.va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
+        port_guest_mem.GuestMemSys.wr_u64(sc.va, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 8u64, sc.va + 16u64)
+        let _ = wb_stage_bytes(sc.va + 16u64, pidl_bytes)
+        let hr = wb_i32(wb_exp4("shell32.dll", "CIDLData_CreateFromIDArray", 0u64, 1u64, sc.va + 8u64, sc.va, WB_E_NOTIMPL.cast_unsigned().to_u64()))
         if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u64(sc.va)) } else { .Err(hr) }
     }
     fn sh_get_special_folder_path(csidl: i32) -> Option<str> { wb_sh_get_folder_path_w(csidl).1 }
