@@ -186,19 +186,20 @@ priv fn wh_v2_loader_datafile_mapping(
     let is_tagged = (h & 3u64) != 0u64
     let sz = if wh_v2_sh_get_pair(WH_SHK_DATAFILE_TAG, base) is .Some((v, _)) && v > 0u64 {
         v
+    } else if wh_mod_by_addr(base) is .Some((b, img_sz, _)) && b == base && img_sz > 0u32 {
+        img_sz.to_u64()
     } else if wh_vm_query_mbi(base) is .Some((_, _, rlen, 0x1000u32, _, _)) {
         rlen
     } else {
         return .None
     }
+    let _ = is_tagged
     let pin_id: u64 = 0u64
-    if !is_tagged {
-        if wh_scratch_alloc(8u64) is .Some(sc) {
-            defer wh_scratch_free(sc)
-            let a: [u64; 3] = [4u64, base, sc.0]
-            if (wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 0u64, a) ?? 0u64) != 0u64 {
-                pin_id = base | 1u64
-            }
+    if wh_scratch_alloc(8u64) is .Some(sc) {
+        defer wh_scratch_free(sc)
+        let a: [u64; 3] = [4u64, base, sc.0]
+        if (wh_call_fwd(port_wave_abi.WAVE_OP_LOADER_GET_MODULE, 0u64, a) ?? 0u64) != 0u64 {
+            pin_id = base | 1u64
         }
     }
     .Some(win32_ntdll_d.DatafileMapping { base, size: sz, pin_id })

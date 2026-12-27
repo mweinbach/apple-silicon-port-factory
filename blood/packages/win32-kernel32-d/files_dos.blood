@@ -520,6 +520,7 @@ priv fn op_set_volume_mount_point(
         return fail_bool(win32_abi_core.ERROR_INVALID_NAME)
     }
     let is_folder = name.len() > 2u64
+    let drive_letter_b: u8 = if !is_folder && name.len() == 2u64 { name.byte(0u64) } else { 0u8 }
     if is_folder {
         if dos_mount_status(st, name).is_some() {
             return fail_bool(win32_abi_core.ERROR_DIR_NOT_EMPTY)
@@ -546,6 +547,8 @@ priv fn op_set_volume_mount_point(
     }
     if is_folder {
         Kernel32DHost.notify_folder_mount(dir_notify, VOLUME_ROOT, true)
+    } else if drive_letter_b != 0u8 {
+        Kernel32DHost.notify_drive_alias(drive_letter_b, VOLUME_ROOT, true)
     }
     win32_abi_core.TRUE
 }
@@ -560,12 +563,15 @@ priv fn op_delete_volume_mount_point(
         .Err(e) => return fail_bool(e)
     }
     let is_folder = name.len() > 2u64
+    let drive_letter_b: u8 = if !is_folder && name.len() == 2u64 { name.byte(0u64) } else { 0u8 }
     let dir_notify = if is_folder { "$name\\" } else { "" }
     if dos_remove_link(mut st, name, true, "", false) is .Err(e) {
         return fail_bool(e)
     }
     if is_folder {
         Kernel32DHost.notify_folder_mount(dir_notify, VOLUME_ROOT, false)
+    } else if drive_letter_b != 0u8 {
+        Kernel32DHost.notify_drive_alias(drive_letter_b, VOLUME_ROOT, false)
     }
     win32_abi_core.TRUE
 }

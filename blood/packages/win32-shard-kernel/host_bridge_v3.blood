@@ -25,6 +25,8 @@ priv const WB_GSLOT_DIAG_WMI_1: u64 = 0xB0u64
 // Reserved `wkernel` shared-handle kind keys (`0x574B_0010..=0x574B_00FF`).
 priv const WB_SHK_TP_GROUP_IO: u64 = 0x574B_0010u64
 priv const WB_SHK_MOUNT_PTS: u64 = 0x574B_0011u64
+priv const WB_W26_SHK_VOLUME_DRIVES: u64 = 0x2602_0002u64
+priv const WB_W26_SHK_MOUNTMGR_CASE: u64 = 0x2602_0003u64
 
 priv const WB_MEM_COMMIT: u32 = 0x1000u32
 priv const WB_MEM_PRIVATE: u32 = 0x0002_0000u32
@@ -558,12 +560,89 @@ priv fn wb_v3_load_mounts() -> Vec<str> needs {
     move out
 }
 
+priv fn wb_v3_display_mount_nt(src_nt: str) -> str {
+    let start: u64 = if src_nt.len() >= 4u64
+        && src_nt.byte(0u64) == 92u8
+        && src_nt.byte(1u64) == 63u8
+        && src_nt.byte(2u64) == 63u8
+        && src_nt.byte(3u64) == 92u8
+    {
+        4u64
+    } else {
+        0u64
+    }
+    let end = src_nt.len()
+    while end > start + 1u64 && (src_nt.byte(end - 1u64) == 92u8 || src_nt.byte(end - 1u64) == 47u8) {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        let b = src_nt.byte(i)
+        if i == start && b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(if b == 47u8 { 92u8 } else { b })
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out).view_of())
+}
+
+priv fn wb_v3_sync_case_mounts(key: str, display: str, adding: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let cur: Vec<str> = []
+    if wb_sh_get_bytes(WB_W26_SHK_MOUNTMGR_CASE, 0u64) is .Some((_, _, raw)) {
+        let start: u64 = 0u64
+        for i in 0u64..raw.len() {
+            if raw[i] == 0u8 {
+                if i > start {
+                    let seg = std.bytes.Bytes.with_capacity(i - start)
+                    for j in start..i { seg.push_byte(raw[j]) }
+                    cur.push(std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move seg).view_of()))
+                }
+                start = i + 1u64
+            }
+        }
+    }
+    let next: Vec<str> = []
+    for i in 0u64..cur.len() {
+        if wb_v3_ascii_upper(cur[i]) != key { next.push(cur[i].clone()) }
+    }
+    if adding && !display.is_empty() {
+        let inserted = false
+        let sorted: Vec<str> = Vec.with_capacity(next.len() + 1u64)
+        for i in 0u64..next.len() {
+            if !inserted && key < wb_v3_ascii_upper(next[i]) {
+                sorted.push(display.clone())
+                inserted = true
+            }
+            sorted.push(next[i].clone())
+        }
+        if !inserted { sorted.push(display.clone()) }
+        next = move sorted
+    }
+    if next.is_empty() {
+        let _ = wb_sh_remove(WB_W26_SHK_MOUNTMGR_CASE, 0u64)
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..next.len() {
+        if buf.len() + next[i].len() + 1u64 > WB_MAX_MOUNT_LIST_BYTES { break }
+        buf.push_str(next[i])
+        buf.push_byte(0u8)
+    }
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    let _ = wb_sh_set(WB_W26_SHK_MOUNTMGR_CASE, 0u64, next.len(), 0u64, raw.view_of())
+}
+
 priv fn wb_v3_notify_mount_point(
     src_nt: str,
     adding: bool,
 ) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let key = wb_v3_norm_mount_nt(src_nt)
     if key.is_empty() { return }
+    wb_v3_sync_case_mounts(key, wb_v3_display_mount_nt(src_nt), adding)
     let cur = wb_v3_load_mounts()
     let next: Vec<str> = []
     let seen = false

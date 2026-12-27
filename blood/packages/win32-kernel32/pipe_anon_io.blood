@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Pending overlapped `ReadFile` queue helpers for anonymous `CreatePipe` channels.
+
+namespace win32_kernel32
+
+priv fn pipe_queue_pending_read(
+    mut ch: PipeChannel,
+    h_file: u64,
+    lp_buffer: u64,
+    want: u64,
+    lp_overlapped: u64,
+    raw_ev: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_write_u64(lp_overlapped, win32_abi_core.STATUS_PENDING.cast_unsigned().to_u64())
+    let _ = guest_write_u64(lp_overlapped + 8u64, 0u64)
+    ch.pending_reads.push(PendingPipeRead {
+        h_file
+        buf_va: lp_buffer
+        want
+        ov_va: lp_overlapped
+        h_event: raw_ev & 0xFFFF_FFFF_FFFF_FFFEu64
+        skip_iocp: (raw_ev & 1u64) != 0u64
+        msg_mode: false
+    })
+}
+
+priv fn pipe_drain_pending_reads(mut ch: PipeChannel) -> Vec<(PendingPipeRead, u64)> needs { port_guest_mem.GuestMemSys } {
+    if ch.pending_reads.is_empty() { return [] }
+    let prev = std.mem.replace(mut ch.pending_reads, [])
+    let done: Vec<(PendingPipeRead, u64)> = []
+    for pr in prev {
+        let avail = ch.buf.len() - ch.read_pos
+        if avail == 0u64 {
+            ch.pending_reads.push(pr)
+            continue
+        }
+        let take = std.num.min(avail, pr.want)
+        let copied: u64 = 0u64
+        while copied < take {
+            let chunk = std.num.min(take - copied, PIPE_IO_CHUNK_BYTES)
+            let start = ch.read_pos + copied
+            port_guest_mem.GuestMemSys.write_from(pr.buf_va + copied, ch.buf.view_of()[start..start + chunk], chunk)
+            copied += chunk
+        }
+        ch.read_pos += take
+        done.push((pr, take))
+    }
+    compact_pipe_buf(mut ch)
+    move done
+}
+
+priv fn pipe_finish_pending_reads(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    done: [(PendingPipeRead, u64)],
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..done.len() {
+        let (pr, take) = done[i]
+        complete_overlapped_io(nt, pr.ov_va, pr.h_event, 0i32, take)
+        if !pr.skip_iocp && pr.h_file != 0u64 {
+            iocp_notify_handle_completion(state, pr.h_file, take.to_u32(), pr.ov_va)
+        }
+    }
+}
+
+priv fn pipe_abort_pending_reads(mut ch: PipeChannel, status: i32) needs { port_guest_mem.GuestMemSys } {
+    if ch.pending_reads.is_empty() { return }
+    let prev = std.mem.replace(mut ch.pending_reads, [])
+    for pr in prev {
+        let _ = guest_write_u64(pr.ov_va, status.cast_unsigned().to_u64())
+    }
+}
+
+priv fn pipe_cancel_io(
+    mut state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    ov_filter: u64,
+) -> Option<bool> needs { port_guest_mem.GuestMemSys } {
+    let .Some(pe) = lookup_pipe_end(state, h_file) else { return .None }
+    if pe.is_write { return .Some(false) }
+    let .Some(ch) = state.pipes.remove(pe.pipe_id) else { return .Some(false) }
+    let any = np_cancel_pending_reads(nt, mut ch.pending_reads, ov_filter)
+    state.pipes.insert(pe.pipe_id, move ch)
+    .Some(any)
+}

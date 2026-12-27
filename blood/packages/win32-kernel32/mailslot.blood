@@ -673,6 +673,14 @@ pub fn mailslot_has_pending_io(state: Kernel32State, tid: u32) -> bool {
     for p in state.pending_file_locks.view_of() {
         if p.tid == tid { return true }
     }
+    let skeys = state.named_pipes.servers.keys()
+    for sid in skeys {
+        if state.named_pipes.servers.get_view(sid) is .Some(srv)
+            && srv.pending_ov != 0u64 && srv.pending_tid == tid
+        {
+            return true
+        }
+    }
     if state.mailslots.slots.is_empty() { return false }
     let keys = state.mailslots.slots.keys()
     for id in keys {
@@ -683,4 +691,13 @@ pub fn mailslot_has_pending_io(state: Kernel32State, tid: u32) -> bool {
         }
     }
     false
+}
+
+/// Return the configured read timeout (ms) for a live mailslot reader handle.
+pub fn mailslot_read_timeout_ms(state: Kernel32State, handle: u64) -> Option<u32> {
+    let .Some(me) = lookup_mailslot_end(state, handle) else { return .None }
+    if !me.reader { return .None }
+    let .Some(slot) = state.mailslots.slots.get_view(me.slot_id) else { return .None }
+    if slot.closed { return .None }
+    .Some(slot.timeout)
 }

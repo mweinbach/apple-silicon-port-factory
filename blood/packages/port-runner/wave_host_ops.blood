@@ -328,6 +328,20 @@ priv fn wave_op_mem_and_vm(
         }
         port_wave_abi.WAVE_OP_MEM_ATOMIC_SLOW => wave_op_mem_atomic_slow(req, mut rep)
         port_wave_abi.WAVE_OP_VM_ALLOC => {
+            if req.subop == 1u64 {
+                let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                    return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                }
+                let (st, base, sz) = win32_ntdll.nt_allocate_virtual_memory_bounded(
+                    mut nt, req.a0, req.a1, u32_lo(req.a2), u32_lo(req.a3), req.a4, req.a5, req.a6,
+                )
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                drain_smc_invalidations(h)
+                rep.ntstatus = st
+                rep.r0 = base
+                rep.r1 = sz
+                return port_wave_abi.WAVE_HOST_OK
+            }
             let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
                 return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
             }

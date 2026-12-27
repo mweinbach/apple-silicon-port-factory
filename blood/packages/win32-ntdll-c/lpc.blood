@@ -667,6 +667,66 @@ pub fn lpc_close_handle(mut st: NtdllCState, handle: u64) -> bool {
     true
 }
 
+/// Duplicate an LPC/ALPC port handle without widening `PortGrant.access`.
+/// Returns `STATUS_SUCCESS` (0) or an NTSTATUS error; writes `0` to `out_va` on denial.
+pub fn lpc_duplicate(
+    mut st: NtdllCState,
+    handle: u64,
+    desired: u32,
+    inherit: bool,
+    options: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let .Some(g) = st.lpc.handles.lookup(handle) else { return STATUS_INVALID_HANDLE }
+    let same_access = (options & 2u32) != 0u32
+    let same_attrs = (options & 4u32) != 0u32
+    let close_src = (options & 1u32) != 0u32
+    let new_access: u32 = if same_access || (desired & 0x0200_0000u32) != 0u32 {
+        g.access
+    } else if (desired & 0x1000_0000u32) != 0u32 {
+        PORT_ALL_ACCESS
+    } else {
+        let m = desired & PORT_ALL_ACCESS
+        if (desired & 0xE000_0000u32) != 0u32 { m | 0x0002_0001u32 } else { m }
+    }
+    if !same_access && (desired & 0x0200_0000u32) == 0u32 && (new_access & (g.access ^ 0xFFFF_FFFFu32)) != 0u32 {
+        if out_va != 0u64 { let _ = wr_u64_checked(out_va, 0u64) }
+        return STATUS_ACCESS_DENIED
+    }
+    if out_va == 0u64 {
+        if close_src {
+            let _ = lpc_close_handle(mut st, handle)
+            NtdllCHost.notify_port_waiters()
+        }
+        return STATUS_SUCCESS
+    }
+    if !probe_write(out_va, 8u64) { return STATUS_ACCESS_VIOLATION }
+    let hflags: u32 = if same_attrs {
+        st.handle_flags.lookup(handle) ?? 0u32
+    } else if inherit {
+        1u32
+    } else {
+        0u32
+    }
+    let .Some(p_val) = st.lpc.ports.remove(g.port_id) else { return STATUS_INVALID_HANDLE }
+    let p = p_val
+    p.open_handles += 1u32
+    st.lpc.ports.insert(g.port_id, move p)
+    let nh = alloc_handle(mut st, HANDLE_PREFIX_PORT, hflags)
+    st.lpc.handles.insert(nh, PortGrant { port_id: g.port_id, access: new_access })
+    wr_u64_raw(out_va, nh)
+    if close_src {
+        let _ = lpc_close_handle(mut st, handle)
+        NtdllCHost.notify_port_waiters()
+    }
+    STATUS_SUCCESS
+}
+
+/// Return the stable internal `port_id` for a live LPC/ALPC port handle.
+pub fn lpc_port_id(st: NtdllCState, handle: u64) -> Option<u64> {
+    if st.lpc.handles.lookup(handle) is .Some(g) { .Some(g.port_id) } else { .None }
+}
+
 pub fn lpc_query_object(st: NtdllCState, handle: u64, flags: u32) -> Option<OwnedObjectInfo> {
     let .Some(g) = st.lpc.handles.lookup(handle) else { return .None }
     let .Some(p) = st.lpc.ports.get_view(g.port_id) else { return .None }

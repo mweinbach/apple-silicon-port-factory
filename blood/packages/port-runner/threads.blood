@@ -1892,6 +1892,11 @@ priv fn try_wait_single_borrowed(
             (WaitProbe.SlotBusy, false)
         }
     }
+    if res is .NtError(_) {
+        if w26_dir_watch_poll(h, target_h) is .Some(wp) {
+            return wp
+        }
+    }
     if tid_needed {
         let tid = ensure_nt_tid(mut cached_tid)
         return with_nt_slot(h) { mut slot =>
@@ -3378,6 +3383,32 @@ priv fn open_guest_thread(h: RunnerHandle, tid: u32) -> u64 needs { RunnerHostSe
                 break
             }
         }
+        if hit == 0u64 {
+            let main_raw = if m.teb_va != 0u64 {
+                port_guest_mem.GuestMemSys.rd_u64(m.teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD).to_u32()
+            } else {
+                1u32
+            }
+            let eff_main = if main_raw == 0u32 { 1u32 } else { main_raw }
+            if tid == eff_main {
+                let seq = m.next_thread_seq
+                m.next_thread_seq += 1u64
+                let mh = THREAD_HANDLE_TAG | (seq & THREAD_HANDLE_PAYLOAD_MASK)
+                m.threads.insert(mh, GuestThreadInfo {
+                    done_event: 0u64
+                    resume_event: 0u64
+                    tid: eff_main
+                    suspend_count: 0u32
+                    refcount: 1u32
+                    exited: false
+                    exit_code: STILL_ACTIVE_U32
+                    closed: false
+                    sync_done: 0u8
+                })
+                hit = mh
+                hit_tid = eff_main
+            }
+        }
         (hit, hit_tid)
     }
     if found == 0u64 {
@@ -4298,6 +4329,14 @@ priv fn run_worker_body(
                 w25_run_bind_io_cb(h, ext_v, mut cpu, pwk)
                 return
             }
+            if cb == 0u64 && w26_is_tp_wait_tag(pwk) {
+                w26_run_tp_wait_worker(h, ext_v, mut cpu, pwk)
+                return
+            }
+            if cb == 0u64 && w26_is_dir_watch_tag(pwk) {
+                w26_run_dir_watch_worker(h, pwk)
+                return
+            }
             defer {
                 with_meta(h) { mut m =>
                     dec_inflight(mut m.tp_work_inflight, pwk)
@@ -4606,6 +4645,10 @@ priv fn w25_wait_lpc_port_unlocked(
         if !(abort is .None) { return wait_abort_result(abort) }
         match w25_ntdll_c_internal(2u64, raw_h, 0u64, 0u64, 0u64, 0u64) {
             .Some(1u64) => return .Done(0u32)
+            .Some(4u64) => {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
+                return .Done(WAIT_FAILED_U32)
+            }
             .Some(2u64) | .Some(3u64) | .None => {
                 win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
                 return .Done(WAIT_FAILED_U32)
@@ -5579,6 +5622,61 @@ priv fn t4_mui_find_rc_config(base: u64) -> Option<u64> needs { port_guest_mem.G
     let e_lfanew = ((try port_guest_mem.probe_ld32(base + 0x3Cu64)).ok() ?? 0u32).to_u64()
     if e_lfanew == 0u64 || e_lfanew > 0x10_0000u64 { return .None }
     if ((try port_guest_mem.probe_ld32(base + e_lfanew)).ok() ?? 0u32) != 0x0000_4550u32 { return .None }
+    // First walk PE32+ DataDirectory[2] (Resource Table) -> L"MUI" / ID 1, since
+    // resource payload RVAs can live in another section (e.g. `.rdata`).
+    let opt_va = base + e_lfanew + 24u64
+    let magic = (try port_guest_mem.probe_ld16(opt_va)).ok() ?? 0u16
+    if magic == 0x020Bu16 {
+        let num_dd = (try port_guest_mem.probe_ld32(opt_va + 108u64)).ok() ?? 0u32
+        if num_dd > 2u32 {
+            let rsrc_rva = ((try port_guest_mem.probe_ld32(opt_va + 128u64)).ok() ?? 0u32).to_u64()
+            let rsrc_sz = ((try port_guest_mem.probe_ld32(opt_va + 132u64)).ok() ?? 0u32).to_u64()
+            if rsrc_rva != 0u64 && rsrc_sz >= 16u64 {
+                let rv = base + rsrc_rva
+                let n_named = std.num.min(((try port_guest_mem.probe_ld16(rv + 12u64)).ok() ?? 0u16).to_u64(), 256u64)
+                for i in 0u64..n_named {
+                    let e0 = rv + 16u64 + i * 8u64
+                    let noff = (try port_guest_mem.probe_ld32(e0)).ok() ?? 0u32
+                    let doff = (try port_guest_mem.probe_ld32(e0 + 4u64)).ok() ?? 0u32
+                    if (noff & 0x8000_0000u32) == 0u32 || (doff & 0x8000_0000u32) == 0u32 { continue }
+                    let sv = rv + (noff & 0x7FFF_FFFFu32).to_u64()
+                    let slen = (try port_guest_mem.probe_ld16(sv)).ok() ?? 0u16
+                    if slen != 3u16 { continue }
+                    let c0 = ((try port_guest_mem.probe_ld16(sv + 2u64)).ok() ?? 0u16) & 0xFFDFu16
+                    let c1 = ((try port_guest_mem.probe_ld16(sv + 4u64)).ok() ?? 0u16) & 0xFFDFu16
+                    let c2 = ((try port_guest_mem.probe_ld16(sv + 6u64)).ok() ?? 0u16) & 0xFFDFu16
+                    if c0 != 77u16 || c1 != 85u16 || c2 != 73u16 { continue }
+                    let d1 = rv + (doff & 0x7FFF_FFFFu32).to_u64()
+                    let n1n = ((try port_guest_mem.probe_ld16(d1 + 12u64)).ok() ?? 0u16).to_u64()
+                    let n1i = std.num.min(((try port_guest_mem.probe_ld16(d1 + 14u64)).ok() ?? 0u16).to_u64(), 256u64)
+                    for j in 0u64..n1i {
+                        let e1 = d1 + 16u64 + (n1n + j) * 8u64
+                        let id1 = (try port_guest_mem.probe_ld32(e1)).ok() ?? 0u32
+                        let off1 = (try port_guest_mem.probe_ld32(e1 + 4u64)).ok() ?? 0u32
+                        if id1 != 1u32 || (off1 & 0x8000_0000u32) == 0u32 { continue }
+                        let d2 = rv + (off1 & 0x7FFF_FFFFu32).to_u64()
+                        let n2 = std.num.min(
+                            ((try port_guest_mem.probe_ld16(d2 + 12u64)).ok() ?? 0u16).to_u64()
+                                + ((try port_guest_mem.probe_ld16(d2 + 14u64)).ok() ?? 0u16).to_u64(),
+                            64u64,
+                        )
+                        for k in 0u64..n2 {
+                            let off2 = (try port_guest_mem.probe_ld32(d2 + 20u64 + k * 8u64)).ok() ?? 0u32
+                            if (off2 & 0x8000_0000u32) != 0u32 { continue }
+                            let de = rv + off2.to_u64()
+                            let prva = ((try port_guest_mem.probe_ld32(de)).ok() ?? 0u32).to_u64()
+                            let psz = ((try port_guest_mem.probe_ld32(de + 4u64)).ok() ?? 0u32).to_u64()
+                            if prva != 0u64 && psz >= 132u64
+                                && ((try port_guest_mem.probe_ld32(base + prva)).ok() ?? 0u32) == 0xFECD_FECDu32
+                            {
+                                return .Some(base + prva)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let nsec = std.num.min(((try port_guest_mem.probe_ld16(base + e_lfanew + 6u64)).ok() ?? 0u16).to_u64(), 64u64)
     let opt_sz = ((try port_guest_mem.probe_ld16(base + e_lfanew + 20u64)).ok() ?? 0u16).to_u64()
     let sec_va = base + e_lfanew + 24u64 + opt_sz
@@ -6780,4 +6878,1999 @@ priv fn w25_t1_device_io_fsctl(
             .Some(port_wave_abi.WAVE_HOST_OK)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 26 Slice 5 (`k32-ntdll-ktm-5`) helpers
+// ---------------------------------------------------------------------------
+
+// Owned reserved `kind` IDs (`0x2602_0001..=0x2602_00FF`, bit 63 = 0).
+priv const W26_SHK_REMOVABLE_DRIVES: u64 = 0x2602_0001u64
+priv const W26_SHK_VOLUME_DRIVES: u64 = 0x2602_0002u64
+priv const W26_SHK_MOUNTMGR_CASE: u64 = 0x2602_0003u64
+// Existing / peer-owned `kind` IDs (named `const`, bit 63 = 0).
+priv const W26_SHK_MOUNT_PTS_UP: u64 = 0x574B_0011u64
+priv const W26_SHK_W32U_FLIP_ENTRY: u64 = 0x5732_2007u64
+priv const W26_SHK_W32U_FLIP_TOKEN: u64 = 0x5732_2008u64
+priv const W26_SHK_W32U_TOKEN_SEC_HANDLE: u64 = 0x2604_0002u64
+priv const W26_SHK_W32U_TOKEN_SEC_MAPS: u64 = 0x2604_0003u64
+priv const W26_SHK_U32_WOW_ACTIVE: u64 = 0x2605_0001u64
+priv const W26_SHK_U32_WOW_REENTER: u64 = 0x2605_0002u64
+priv const W26_SHK_SHELL_OPLOCK_COUNT: u64 = 0x2606_0001u64
+// Paired internal shard VAs (always guarded by `call_w2_shard_contains`).
+priv const W26_VA_W32U_FLIP_CLOSE: u64 = 0xFFFF_4000_5402_0020u64
+priv const W26_VA_SHELL_OPLOCK_NOTIFY: u64 = 0xFFFF_4000_6302_0010u64
+// Synchronous KTM export VAs on `WSHARD_SYSADMIN` (`0xFFFF_4000_B400_0000`, stride 16).
+priv const W26_VA_KTM_COMMIT: u64 = 0xFFFF_4000_B400_0000u64 + 31u64 * 16u64
+priv const W26_VA_KTM_GET_NOTIF: u64 = 0xFFFF_4000_B400_0000u64 + 40u64 * 16u64
+priv const W26_VA_KTM_ROLLBACK: u64 = 0xFFFF_4000_B400_0000u64 + 63u64 * 16u64
+// Sentinel tag prefixes for async `.TpWork` jobs and `MountPointManager` handles.
+priv const W26_PFX_TP_WAIT: u64 = 0x0026_0001_0000_0000u64
+priv const W26_PFX_DIR_WATCH: u64 = 0x0026_0002_0000_0000u64
+priv const W26_PFX_MOUNTMGR: u64 = 0x0026_0003_0000_0000u64
+
+@derive(Copy, Eq)
+priv struct W26CsLockStats {
+    entry_count: u32 = 0u32
+    contention_count: u32 = 0u32
+    waiting_exclusive: u32 = 0u32
+}
+
+@derive(Copy, Eq)
+priv struct W26TpWaitCfg {
+    pwa: u64
+    gen: u64
+    cb: u64
+    ctx: u64
+    wait_h: u64
+    timeout_ms: u32
+    group: u64
+}
+
+priv struct W26DirWatch {
+    id: u64
+    fh: u64
+    tid: u32
+    ev: u64
+    apc: u64
+    apc_ctx: u64
+    iosb: u64
+    buf: u64
+    bsz: u32
+    filter: u32
+    watch_tree: bool
+    host_path: str
+    kq: i32 = -1i32
+    vfd: i32 = -1i32
+    before: Map<str, (u64, u64)> = Map.new()
+    cancelled: bool = false
+    done: bool = false
+}
+
+priv fn w26_is_tp_wait_tag(v: u64) -> bool { (v & W25_PFX_MASK) == W26_PFX_TP_WAIT }
+priv fn w26_is_dir_watch_tag(v: u64) -> bool { (v & W25_PFX_MASK) == W26_PFX_DIR_WATCH }
+priv fn w26_is_mountmgr_handle(v: u64) -> bool { (v & W25_PFX_MASK) == W26_PFX_MOUNTMGR }
+
+priv fn w26_ascii_upper_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b).view_of())
+}
+
+priv fn w26_strip_prefix_ci(s: str, pfx: str) -> Option<str> {
+    if s.len() < pfx.len() { return .None }
+    for i in 0u64..pfx.len() {
+        let a = s.byte(i)
+        let b = pfx.byte(i)
+        let ua = if a >= 97u8 && a <= 122u8 { a - 32u8 } else { a }
+        let ub = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        if ua != ub { return .None }
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() - pfx.len())
+    for i in pfx.len()..s.len() { out.push_byte(s.byte(i)) }
+    .Some(std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out).view_of()))
+}
+
+priv fn w26_read_guest_str(va: u64, wide: bool, max_chars: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+    if va == 0u64 { return .None }
+    if wide {
+        (try win32_rt_base.read_wstr_u16_lossy(va, max_chars)).ok()
+    } else {
+        (try win32_rt_base.read_cstr_u8_lossy(va, max_chars)).ok()
+    }
+}
+
+priv fn w26_encode_utf16le(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(s.len() * 2u64)
+    for cp in s.chars() {
+        if cp <= 0xFFFFu32 {
+            b.push_u16_le(cp.to_u16())
+        } else {
+            let v = cp - 0x1_0000u32
+            b.push_u16_le((0xD800u32 | (v >> 10u32)).to_u16())
+            b.push_u16_le((0xDC00u32 | (v & 0x3FFu32)).to_u16())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w26_decode_utf16le_no_nul(raw: [u8]) -> Option<str> {
+    if raw.is_empty() || (raw.len() % 2u64) != 0u64 { return .None }
+    let units: Vec<u16> = Vec.with_capacity(raw.len() / 2u64)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let u = std.bytes.load_u16_le(raw, i)
+        if u == 0u16 { return .None }
+        units.push(u)
+        i += 2u64
+    }
+    // Validate surrogates and encode to UTF-8.
+    let out = std.bytes.Bytes.with_capacity(units.len())
+    let j: u64 = 0u64
+    while j < units.len() {
+        let u = units[j]
+        let cp: u32 = if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if j + 1u64 >= units.len() { return .None }
+            let lo = units[j + 1u64]
+            if lo < 0xDC00u16 || lo > 0xDFFFu16 { return .None }
+            j += 1u64
+            0x1_0000u32 + (((u.to_u32() - 0xD800u32) << 10u32) | (lo.to_u32() - 0xDC00u32))
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            return .None
+        } else {
+            u.to_u32()
+        }
+        if cp < 0x80u32 {
+            out.push_byte(cp.to_u8())
+        } else if cp < 0x800u32 {
+            out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else if cp < 0x1_0000u32 {
+            out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        } else {
+            out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        j += 1u64
+    }
+    (try std.text.from_utf8(std.bytes.Bytes.into_vec(move out))).ok()
+}
+
+// --- Paired hook: `zero_flip110` / `zero_flip472` ---
+
+priv fn w26_call_shard_va4(
+    sid: u8, va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if !W2Dispatch.call_w2_shard_contains(sid, va) { return .None }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    match W2Dispatch.call_w2_shard(
+        sid, host_ctx, va, rcx, rdx, r8, r9, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) {
+        .Continue(rax) => .Some(rax)
+        _ => .None
+    }
+}
+
+priv fn w26_flip_on_event_destroyed(ev_oid: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if ev_oid == 0u64 { return }
+    if com_shared_lookup(W26_SHK_W32U_FLIP_ENTRY, ev_oid) is .Some((id, _)) {
+        com_shared_remove(W26_SHK_W32U_FLIP_ENTRY, ev_oid)
+        let _ = w26_call_shard_va4(WSHARD_WIN32U, W26_VA_W32U_FLIP_CLOSE, id, 0u64, 0u64, ev_oid)
+    }
+    if com_shared_lookup(W26_SHK_W32U_FLIP_TOKEN, ev_oid) is .Some((id, _)) {
+        com_shared_remove(W26_SHK_W32U_FLIP_TOKEN, ev_oid)
+        let _ = w26_call_shard_va4(WSHARD_WIN32U, W26_VA_W32U_FLIP_CLOSE, id, 1u64, 0u64, ev_oid)
+    }
+}
+
+// --- Paired hook: `zero_transport651` ---
+
+priv fn w26_token_sec_on_map(h: RunnerHandle, sec_h: u64, base: u64) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if sec_h == 0u64 || base == 0u64 { return }
+    let .Some((sid, _)) = com_shared_lookup(W26_SHK_W32U_TOKEN_SEC_HANDLE, sec_h) else { return }
+    if sid == 0u64 { return }
+    with_meta(h) { mut m => m.token_sec_views.insert(base, sid) }
+    let cur = match com_shared_lookup(W26_SHK_W32U_TOKEN_SEC_MAPS, sid) {
+        .Some((c, _)) => c
+        .None => 0u64
+    }
+    let _ = com_shared_set(W26_SHK_W32U_TOKEN_SEC_MAPS, sid, std.u64.saturating_add(cur, 1u64), 0u64)
+}
+
+priv fn w26_token_sec_on_unmap(h: RunnerHandle, base: u64) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if base == 0u64 { return }
+    let sid_opt = with_meta(h) { mut m => m.token_sec_views.remove(base) }
+    let .Some(sid) = sid_opt else { return }
+    let cur = match com_shared_lookup(W26_SHK_W32U_TOKEN_SEC_MAPS, sid) {
+        .Some((c, _)) => c
+        .None => 0u64
+    }
+    if cur <= 1u64 {
+        com_shared_remove(W26_SHK_W32U_TOKEN_SEC_MAPS, sid)
+    } else {
+        let _ = com_shared_set(W26_SHK_W32U_TOKEN_SEC_MAPS, sid, cur - 1u64, 0u64)
+    }
+}
+
+priv fn w26_token_sec_on_dup(src_h: u64, dst_h: u64, close_src: bool) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if src_h == 0u64 { return }
+    if com_shared_lookup(W26_SHK_W32U_TOKEN_SEC_HANDLE, src_h) is .Some((sid, fl)) {
+        if dst_h != 0u64 { let _ = com_shared_set(W26_SHK_W32U_TOKEN_SEC_HANDLE, dst_h, sid, fl) }
+        if close_src { com_shared_remove(W26_SHK_W32U_TOKEN_SEC_HANDLE, src_h) }
+    }
+}
+
+priv fn w26_token_sec_on_close(sec_h: u64) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if sec_h != 0u64 { com_shared_remove(W26_SHK_W32U_TOKEN_SEC_HANDLE, sec_h) }
+}
+
+// --- Paired hook: `zero_factory137` (oplock break before file open) ---
+
+priv fn w26_vol_serial(dev: u64) -> u64 {
+    let lo = dev & 0xFFFF_FFFFu64
+    if lo != 0u64 { lo } else { 1u64 }
+}
+
+priv fn w26_break_oplocks_for_host_path(
+    host_path: str, access: u32, share: u32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if host_path.is_empty() { return }
+    if !W2Dispatch.call_w2_shard_contains(WSHARD_SHELL, W26_VA_SHELL_OPLOCK_NOTIFY) { return }
+    let dev_lo: u64 = 0u64
+    let ino: u64 = 0u64
+    if (try std.sys.Fs.stat(host_path)) is .Ok(st) {
+        dev_lo = w26_vol_serial(st.dev)
+        ino = st.inode
+    }
+    let pdev_lo: u64 = 0u64
+    let pino: u64 = 0u64
+    if (access & 0xD011_0116u32) != 0u32 {
+        if (try std.path.parent(host_path)) is .Ok(par) && !par.is_empty() {
+            if (try std.sys.Fs.stat(par)) is .Ok(pst) {
+                pdev_lo = w26_vol_serial(pst.dev)
+                pino = pst.inode
+            }
+        }
+    }
+    if ino == 0u64 && pino == 0u64 { return }
+    let rcx = dev_lo | (pdev_lo << 32u32)
+    let r9 = access.to_u64() | (share.to_u64() << 32u32)
+    for _ in 0u32..16u32 {
+        let broken = w26_call_shard_va4(WSHARD_SHELL, W26_VA_SHELL_OPLOCK_NOTIFY, rcx, ino, pino, r9) ?? 0u64
+        if broken == 0u64 { break }
+    }
+}
+
+priv fn w26_break_oplocks_for_create(
+    h: RunnerHandle, name_va: u64, wide: bool, access: u32, share: u32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some((cnt, _)) = com_shared_lookup(W26_SHK_SHELL_OPLOCK_COUNT, 0u64) else { return }
+    if cnt == 0u64 { return }
+    let .Some(wp) = w26_read_guest_str(name_va, wide, 2048u64) else { return }
+    let hp_opt: Option<str> = with_nt_slot(h) { mut slot =>
+        let .Some(nt) = slot else { return .None }
+        let rw = nt.rewrite_win_path(wp)
+        match (try nt.vfs.resolve_case_insensitive(rw)) {
+            .Ok(p) => .Some(p)
+            .Err(_) => (try nt.vfs.resolve(rw)).ok()
+        }
+    }
+    if hp_opt is .Some(hp) { w26_break_oplocks_for_host_path(hp, access, share) }
+}
+
+priv fn w26_break_oplocks_for_nt_oa(
+    h: RunnerHandle, oa_va: u64, access: u32, share: u32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some((cnt, _)) = com_shared_lookup(W26_SHK_SHELL_OPLOCK_COUNT, 0u64) else { return }
+    if cnt == 0u64 || oa_va == 0u64 { return }
+    let .Some(root_h) = (try port_guest_mem.rd_u64(oa_va + 8u64)).ok() else { return }
+    let .Some(us_va) = (try port_guest_mem.rd_u64(oa_va + 16u64)).ok() else { return }
+    if us_va == 0u64 { return }
+    let .Some(ulen) = (try port_guest_mem.rd_u16(us_va)).ok() else { return }
+    let .Some(ubuf) = (try port_guest_mem.rd_u64(us_va + 8u64)).ok() else { return }
+    if ulen == 0u16 || ubuf == 0u64 || ulen > 4096u16 { return }
+    let raw = Vec.zeroed_u8(ulen.to_u64())
+    if !runner_subpage_read(h, ubuf, mut raw.view_of_mut()) { return }
+    let .Some(mut_name) = w26_decode_utf16le_no_nul(raw.view_of()) else { return }
+    let win_p = mut_name
+    if w26_strip_prefix_ci(win_p, "\\??\\") is .Some(r) {
+        win_p = r
+    } else if w26_strip_prefix_ci(win_p, "\\\\?\\") is .Some(r) {
+        win_p = r
+    }
+    let hp_opt: Option<str> = with_nt_slot(h) { mut slot =>
+        let .Some(nt) = slot else { return .None }
+        let full = if root_h != 0u64 {
+            if nt.handles.get(root_h) is .Some(.File(f)) && !f.win_path.is_empty() {
+                "${f.win_path}\\$win_p"
+            } else {
+                win_p.clone()
+            }
+        } else {
+            win_p.clone()
+        }
+        let rw = nt.rewrite_win_path(full)
+        match (try nt.vfs.resolve_case_insensitive(rw)) {
+            .Ok(p) => .Some(p)
+            .Err(_) => (try nt.vfs.resolve(rw)).ok()
+        }
+    }
+    if hp_opt is .Some(hp) { w26_break_oplocks_for_host_path(hp, access, share) }
+}
+
+// --- `kernel_mui`: refresh unloaded datafile mapping bytes on reload ---
+
+priv fn w26_refresh_unloaded_datafile(
+    base: u64, sz_img: u64, data: [u8],
+) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || sz_img == 0u64 || data.len() < 0x100u64 { return }
+    if std.bytes.load_u16_le(data, 0u64) != 0x5A4Du16 { return }
+    let e_lfanew = std.bytes.load_u32_le(data, 0x3Cu64).to_u64()
+    if e_lfanew == 0u64 || e_lfanew > data.len() - 0xA0u64 { return }
+    if std.bytes.load_u32_le(data, e_lfanew) != 0x0000_4550u32 { return }
+    let nsec = std.bytes.load_u16_le(data, e_lfanew + 6u64).to_u64()
+    let opt_sz = std.bytes.load_u16_le(data, e_lfanew + 20u64).to_u64()
+    if std.bytes.load_u16_le(data, e_lfanew + 24u64) != 0x020Bu16 { return }
+    let img_sz = std.bytes.load_u32_le(data, e_lfanew + 80u64).to_u64()
+    let hdr_sz = std.bytes.load_u32_le(data, e_lfanew + 84u64).to_u64()
+    if img_sz == 0u64 || img_sz > sz_img { return }
+    let ps = host_page_bytes()
+    let eff_ps = if ps == 0u64 { 0x4000u64 } else { ps }
+    let aligned = ((sz_img + eff_ps - 1u64) / eff_ps) * eff_ps
+    if (try port_guest_mem.vm_protect(base, aligned, port_guest_mem.PROT_RW)).is_err() { return }
+    port_guest_mem.GuestMemSys.zero(base, sz_img)
+    let copy_hdr = std.num.min(std.num.min(hdr_sz, data.len()), sz_img)
+    if copy_hdr > 0u64 {
+        let _ = (try port_guest_mem.write_from(base, data[0u64..copy_hdr])).is_ok()
+    }
+    let sec_off = e_lfanew + 24u64 + opt_sz
+    for i in 0u64..nsec {
+        let sh = sec_off + i * 40u64
+        if sh + 40u64 > data.len() { break }
+        let va = std.bytes.load_u32_le(data, sh + 12u64).to_u64()
+        let raw_sz = std.bytes.load_u32_le(data, sh + 16u64).to_u64()
+        let raw_ptr = std.bytes.load_u32_le(data, sh + 20u64).to_u64()
+        if raw_sz == 0u64 || raw_ptr >= data.len() || va >= sz_img { continue }
+        let take = std.num.min(std.num.min(raw_sz, data.len() - raw_ptr), sz_img - va)
+        if take > 0u64 {
+            let _ = (try port_guest_mem.write_from(base + va, data[raw_ptr..(raw_ptr + take)])).is_ok()
+        }
+    }
+    let _ = (try port_guest_mem.vm_protect(base, aligned, port_guest_mem.PROT_READ)).is_ok()
+}
+
+// --- `zero_passive582`: open passive PID handle ---
+
+priv fn w26_open_passive_process(
+    h: RunnerHandle, pid: u64, desired: u32, inherit: bool,
+) -> Option<(u32, u64)> needs { RunnerHostServices, RunnerBaseLayers } {
+    if pid == 0u64 || pid > 0xFFFF_FFFFu64 { return .None }
+    let .Some(bp) = acquire_burst_page(h) else { return .None }
+    defer release_burst_page(h, bp)
+    port_guest_mem.GuestMemSys.wr_u64(bp.0, 0u64)
+    let r = w25_ntdll_c_internal(
+        19u64, pid, desired.to_u64(), if inherit { 1u64 } else { 0u64 }, bp.0, 0u64,
+    )?
+    if (r >> 32u32) == 0u64 { return .None }
+    let st = (r & 0xFFFF_FFFFu64).to_u32()
+    let hv = port_guest_mem.GuestMemSys.rd_u64(bp.0)
+    .Some((st, hv))
+}
+
+// --- `nt`: CRITICAL_SECTION lock registry & debug snapshot ---
+
+priv fn w26_cs_register(h: RunnerHandle, va: u64, flags: u32) {
+    if va == 0u64 { return }
+    with_meta(h) { mut m =>
+        if (flags & 0x0100_0000u32) != 0u32 {
+            let _ = m.cs_locks.remove(va)
+        } else {
+            m.cs_locks.insert(va, W26CsLockStats {})
+        }
+    }
+}
+
+priv fn w26_cs_unregister(h: RunnerHandle, va: u64) {
+    if va == 0u64 { return }
+    with_meta(h) { mut m => let _ = m.cs_locks.remove(va) }
+}
+
+priv fn w26_cs_note_contend(h: RunnerHandle, va: u64, enter: bool) {
+    if va == 0u64 { return }
+    with_meta(h) { mut m =>
+        if m.cs_locks.lookup(va) is .Some(st) {
+            let ns = st
+            if enter {
+                ns.entry_count = std.u32.saturating_add(ns.entry_count, 1u32)
+                ns.contention_count = std.u32.saturating_add(ns.contention_count, 1u32)
+                ns.waiting_exclusive = std.u32.saturating_add(ns.waiting_exclusive, 1u32)
+            } else if ns.waiting_exclusive > 0u32 {
+                ns.waiting_exclusive -= 1u32
+            }
+            m.cs_locks.insert(va, ns)
+        }
+    }
+}
+
+priv fn w26_t4_snapshot_locks(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let (entries, tid_map): (Vec<(u64, W26CsLockStats)>, Map<u64, u64>) = with_meta(h) { m =>
+        let ks = m.cs_locks.keys_view()
+        let out: Vec<(u64, W26CsLockStats)> = Vec.with_capacity(ks.len())
+        for i in 0u64..ks.len() {
+            let k = ks[i]
+            if m.cs_locks.lookup(k) is .Some(v) { out.push((k, v)) }
+        }
+        let tm: Map<u64, u64> = Map.new()
+        let fks = m.thread_frames.keys_view()
+        for i in 0u64..fks.len() {
+            let fk = fks[i]
+            if m.thread_frames.get_view(fk) is .Some(tf) && tf.teb_va != 0u64 {
+                let gtid = port_guest_mem.GuestMemSys.rd_u64(tf.teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD) & 0xFFFF_FFFFu64
+                if gtid != 0u64 { tm.insert(fk, gtid) }
+            }
+        }
+        if m.main_os_tid != 0u64 && m.teb_va != 0u64 {
+            let mtid = port_guest_mem.GuestMemSys.rd_u64(m.teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD) & 0xFFFF_FFFFu64
+            tm.insert(m.main_os_tid, if mtid != 0u64 { mtid } else { 1u64 })
+        }
+        (move out, move tm)
+    }
+    if entries.is_empty() {
+        rep.r0 = 0u64
+        rep.out_len = 0u32
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let b = std.bytes.Bytes.with_capacity(entries.len() * 48u64)
+    let cnt: u64 = 0u64
+    let raw_cs: [u8; 40] = [0u8; 40]
+    for i in 0u64..entries.len() {
+        let (va, st) = entries[i]
+        if !runner_subpage_read(h, va, mut raw_cs) { continue }
+        let rec = std.bytes.load_u32_le(raw_cs, 12u64).cast_signed()
+        let raw_owner = std.bytes.load_u64_le(raw_cs, 16u64)
+        let eff_owner = if raw_owner != 0u64 { tid_map.lookup(raw_owner) ?? raw_owner } else { 0u64 }
+        let eff_rec = if eff_owner != 0u64 { rec } else { 0i32 }
+        let held: u32 = if eff_owner != 0u64 { 1u32 } else { 0u32 }
+        let lock_cnt = std.u32.saturating_add(held, st.waiting_exclusive)
+        b.push_u64_le(va)
+        b.push_u16_le(0u16) // RTL_CRITSECT_TYPE
+        b.push_u16_le(0u16) // creator_backtrace_index
+        b.push_u32_le(0u32) // pad
+        b.push_u64_le(eff_owner)
+        b.push_u32_le(lock_cnt)
+        b.push_u32_le(st.contention_count)
+        b.push_u32_le(st.entry_count)
+        b.push_u32_le(eff_rec.cast_unsigned())
+        b.push_u32_le(0u32) // waiting_shared
+        b.push_u32_le(st.waiting_exclusive)
+        cnt += 1u64
+    }
+    let packed = std.bytes.Bytes.into_vec(move b)
+    rep.r0 = cnt
+    wave_write_host_bytes(req, mut rep, packed.view_of())
+}
+
+// --- `transactions`: unlocked KTM sync wrappers ---
+
+priv fn w26_ktm_sync_dispatch(
+    h: RunnerHandle,
+    va: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    ret_len_va: u64,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    if va == W26_VA_KTM_GET_NOTIF {
+        let timeout_ms = (r9 & 0xFFFF_FFFFu64).to_u32()
+        let has_dl = timeout_ms != INFINITE_MS
+        let start_ns = if has_dl && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
+        let dl_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+        loop {
+            let ep = t4_wake_epoch(h, T4_WAKE_TAG_KTM)
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let qa: [u64; 5] = [rcx, rdx, r8, 0u64, ret_len_va]
+            let rc = wave_call_export(h, "ktmw32.dll", "GetNotificationResourceManager", qa, mut rep)
+            if rc != port_wave_abi.WAVE_HOST_OK {
+                win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+                return 0u64
+            }
+            if (rep.r0 & 0xFFFF_FFFFu64) != 0u64 { return 1u64 }
+            let err = win32_rt_base.tls_get_last_error()
+            if err != 258u32 { return 0u64 }
+            if timeout_ms == 0u32 || !(check_wait_abort(h) is .None) {
+                win32_rt_base.tls_set_last_error(258u32)
+                return 0u64
+            }
+            let slice_ns: u64 = if has_dl {
+                let now = std.sys.Clock.now()
+                if now >= dl_ns {
+                    win32_rt_base.tls_set_last_error(258u32)
+                    return 0u64
+                }
+                let rem = dl_ns - now
+                if rem > 2_000_000u64 { 2_000_000u64 } else { rem }
+            } else {
+                2_000_000u64
+            }
+            t4_wake_wait(h, T4_WAKE_TAG_KTM, ep, slice_ns)
+        }
+    }
+    let want_commit = va == W26_VA_KTM_COMMIT
+    let async_sym = if want_commit { "CommitTransactionAsync" } else { "RollbackTransactionAsync" }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wave_call_export(h, "ktmw32.dll", async_sym, [rcx], mut rep)
+    if rc != port_wave_abi.WAVE_HOST_OK || (rep.r0 & 0xFFFF_FFFFu64) == 0u64 {
+        return 0u64
+    }
+    let .Some(bp) = acquire_burst_page(h) else {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+        return 0u64
+    }
+    defer release_burst_page(h, bp)
+    loop {
+        let ep = t4_wake_epoch(h, T4_WAKE_TAG_KTM)
+        if t4_ktm_query_signaled(rcx) == .Some(false) {
+            if !(check_wait_abort(h) is .None) {
+                win32_rt_base.tls_set_last_error(258u32)
+                return 0u64
+            }
+            t4_wake_wait(h, T4_WAKE_TAG_KTM, ep, 2_000_000u64)
+            continue
+        }
+        port_guest_mem.GuestMemSys.wr_u32(bp.0, 0u32)
+        let qrep = port_wave_abi.WaveHostRep.zero()
+        let qa: [u64; 7] = [rcx, bp.0, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let qrc = wave_call_export(h, "ktmw32.dll", "GetTransactionInformation", qa, mut qrep)
+        if qrc != port_wave_abi.WAVE_HOST_OK || (qrep.r0 & 0xFFFF_FFFFu64) == 0u64 {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+            return 0u64
+        }
+        let outcome = port_guest_mem.GuestMemSys.rd_u32(bp.0)
+        if outcome == 2u32 || outcome == 3u32 {
+            let err: u32 = if want_commit {
+                if outcome == 2u32 { 0u32 } else { 6704u32 }
+            } else {
+                if outcome == 3u32 { 0u32 } else { 6705u32 }
+            }
+            if err == 0u32 { return 1u64 }
+            win32_rt_base.tls_set_last_error(err)
+            return 0u64
+        }
+        if !(check_wait_abort(h) is .None) {
+            win32_rt_base.tls_set_last_error(258u32)
+            return 0u64
+        }
+        t4_wake_wait(h, T4_WAKE_TAG_KTM, ep, 2_000_000u64)
+    }
+}
+
+// --- `ntdll_tp`: async `SetThreadpoolWait` / `WaitForThreadpoolWaitCallbacks` ---
+
+priv fn w26_tp_wait_bump_gen(h: RunnerHandle, pwa: u64) -> u64 {
+    with_meta(h) { mut m =>
+        let g = std.u64.wrapping_add(m.tp_wait_gen.lookup(pwa) ?? 0u64, 1u64)
+        let ng = if g == 0u64 { 1u64 } else { g }
+        m.tp_wait_gen.insert(pwa, ng)
+        let _ = m.tp_wait_group.remove(pwa)
+        ng
+    }
+}
+
+priv fn w26_wait_tp_group_inflight(h: RunnerHandle, group: u64, cancel_pending: u32) {
+    if group == 0u64 { return }
+    if cancel_pending != 0u32 {
+        let cancelled = with_meta(h) { mut m =>
+            let keys: Vec<u64> = []
+            for pwa in m.tp_wait_group.keys_view() {
+                if (m.tp_wait_group.lookup(pwa) ?? 0u64) == group {
+                    keys.push(pwa)
+                }
+            }
+            let n = keys.len()
+            for pwa in keys {
+                let g = std.u64.wrapping_add(m.tp_wait_gen.lookup(pwa) ?? 0u64, 1u64)
+                m.tp_wait_gen.insert(pwa, if g == 0u64 { 1u64 } else { g })
+                let _ = m.tp_wait_group.remove(pwa)
+            }
+            n > 0u64
+        }
+        if cancelled {
+            notify_sync_change(h)
+        }
+    }
+    wait_tp_group_inflight(h, group)
+}
+
+priv fn w26_set_threadpool_wait(
+    h: RunnerHandle, pwa: u64, wait_h: u64, timeout_va: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if pwa == 0u64 { return }
+    let timeout_ms = if wait_h == 0u64 {
+        0u32
+    } else {
+        win32_kernel32.parse_tp_wait_timeout_ms(timeout_va)
+    }
+    let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else { return }
+    let item = win32_kernel32.peek_wait_item_for_async(k32, pwa)
+    let _ = win32_kernel32.set_threadpool_wait_armed(mut k32, pwa, wait_h, wait_h != 0u64)
+    put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    let gen = w26_tp_wait_bump_gen(h, pwa)
+    if wait_h == 0u64 { return }
+    let .Some((cb, ctx, _pool, group)) = item else { return }
+    if cb == 0u64 { return }
+    let tag = with_meta(h) { mut m =>
+        let id = m.next_tp_wait_tag
+        m.next_tp_wait_tag = std.u64.wrapping_add(id, 1u64)
+        let t = W26_PFX_TP_WAIT | (id & 0xFFFF_FFFFu64)
+        m.tp_wait_cfg.insert(t, W26TpWaitCfg { pwa, gen, cb, ctx, wait_h, timeout_ms, group })
+        if group != 0u64 { m.tp_wait_group.insert(pwa, group) }
+        inc_inflight(mut m.tp_wait_pending, pwa)
+        inc_inflight(mut m.tp_group_inflight, group)
+        t
+    }
+    if !runner_try_send_spawn(h, .TpWork { cb: 0u64, ctx: 0u64, pwk: tag, group: 0u64 }) {
+        with_meta(h) { mut m =>
+            let _ = m.tp_wait_cfg.remove(tag)
+            let _ = m.tp_wait_group.remove(pwa)
+            dec_inflight(mut m.tp_wait_pending, pwa)
+            dec_inflight(mut m.tp_group_inflight, group)
+        }
+    }
+}
+
+priv fn w26_wait_tp_wait_callbacks(
+    h: RunnerHandle, pwa: u64, cancel_pending: u32,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if pwa == 0u64 { return }
+    if cancel_pending != 0u32 {
+        let _ = w26_tp_wait_bump_gen(h, pwa)
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let _ = win32_kernel32.set_threadpool_wait_armed(mut k32, pwa, 0u64, false)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        }
+    }
+    loop {
+        if is_process_exiting(h) { return }
+        let (pend, run) = with_meta(h) { m =>
+            (m.tp_wait_pending.lookup(pwa) ?? 0u64, m.tp_wait_running.lookup(pwa) ?? 0u64)
+        }
+        let dis = w25_k32e_internal(2u64, 5u64, pwa, 0u64, 0u64) ?? 0u64
+        let eff_run = if run > dis { run - dis } else { 0u64 }
+        if cancel_pending != 0u32 {
+            if eff_run == 0u64 { return }
+        } else if pend == 0u64 && eff_run == 0u64 {
+            return
+        }
+        sleep_brief_ns(150_000u64)
+    }
+}
+
+priv fn w26_run_tp_wait_worker(
+    h: RunnerHandle,
+    ext_v: Vec<ExtHandle>,
+    mut cpu: x86_cpu.Cpu,
+    tag: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let cfg_opt = with_meta(h) { mut m => m.tp_wait_cfg.remove(tag) }
+    let .Some(cfg) = cfg_opt else { return }
+    let has_dl = cfg.timeout_ms != INFINITE_MS
+    let start_ns = if has_dl && cfg.timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
+    let dl_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(cfg.timeout_ms.to_u64(), 1_000_000u64))
+    let fired_res: Option<u64> = .None
+    loop {
+        if is_process_exiting(h) { break }
+        let cur_gen = with_meta(h) { m => m.tp_wait_gen.lookup(cfg.pwa) ?? 0u64 }
+        if cur_gen != cfg.gen { break }
+        let slice: u32 = if cfg.timeout_ms == 0u32 {
+            0u32
+        } else if has_dl {
+            let now = std.sys.Clock.now()
+            if now >= dl_ns {
+                fired_res = .Some(258u64)
+                break
+            }
+            let rem = ((dl_ns - now) + 999_999u64) / 1_000_000u64
+            if rem > 5u64 { 5u32 } else { rem.to_u32() }
+        } else {
+            5u32
+        }
+        match wait_single_unlocked(h, cfg.wait_h, slice, 0u32) {
+            .Done(0u32) => {
+                fired_res = .Some(0u64)
+                break
+            }
+            .Done(rc) if rc == WAIT_ABANDONED_0_U32 => {
+                fired_res = .Some(0x80u64)
+                break
+            }
+            .Done(rc) if rc == WAIT_TIMEOUT_U32 => {
+                if cfg.timeout_ms == 0u32 || (has_dl && std.sys.Clock.now() >= dl_ns) {
+                    fired_res = .Some(258u64)
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    let .Some(wait_res) = fired_res else {
+        with_meta(h) { mut m =>
+            dec_inflight(mut m.tp_wait_pending, cfg.pwa)
+            dec_inflight(mut m.tp_group_inflight, cfg.group)
+        }
+        return
+    }
+    let claimed = with_meta(h) { mut m =>
+        dec_inflight(mut m.tp_wait_pending, cfg.pwa)
+        let still_cur = (m.tp_wait_gen.lookup(cfg.pwa) ?? 0u64) == cfg.gen
+        if still_cur {
+            inc_inflight(mut m.tp_wait_running, cfg.pwa)
+            true
+        } else {
+            dec_inflight(mut m.tp_group_inflight, cfg.group)
+            false
+        }
+    }
+    if !claimed { return }
+    defer {
+        with_meta(h) { mut m =>
+            dec_inflight(mut m.tp_wait_running, cfg.pwa)
+            dec_inflight(mut m.tp_group_inflight, cfg.group)
+            if (m.tp_wait_gen.lookup(cfg.pwa) ?? 0u64) == cfg.gen {
+                let _ = m.tp_wait_group.remove(cfg.pwa)
+            }
+        }
+    }
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+        let _ = win32_kernel32.set_threadpool_wait_armed(mut k32, cfg.pwa, 0u64, false)
+        put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+    }
+    if is_process_exiting(h) { return }
+    let (pool, finalizer) = com_shared_lookup(W25_SHK_TP_WORK_ENV, cfg.pwa) ?? (0u64, 0u64)
+    let flags = (com_shared_lookup(W25_SHK_TP_WORK_FLAGS, cfg.pwa) ?? (0u64, 0u64)).0
+    let held_pool = pool != 0u64 && w25_tp_pool_acquire(h, pool)
+    if pool != 0u64 && !held_pool { return }
+    defer { if held_pool { w25_tp_pool_release(pool) } }
+    let inst = w25_k32e_internal(0u64, pool, 5u64, cfg.pwa, flags & 1u64) ?? 0u64
+    let args = x86_exec.GuestArgs.regs(inst, cfg.ctx, cfg.pwa, wait_res)
+    let _ = run_guest_call_ext(h, ext_v, mut cpu, cfg.cb, move args)
+    if finalizer != 0u64 && !is_process_exiting(h) {
+        let fargs = x86_exec.GuestArgs.regs(inst, cfg.ctx, 0u64, 0u64)
+        let _ = run_guest_call_ext(h, ext_v, mut cpu, finalizer, move fargs)
+    }
+    if inst != 0u64 {
+        let _ = w25_k32e_internal(1u64, inst, 0u64, 0u64, 0u64)
+    }
+}
+
+// --- `nt_user_process`: PE child spawn via `execute_child_spawn_req` + pending suspend/resume ---
+
+priv fn w26_t3_process_create(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let n = req.in_len.to_u64()
+    if n > 0u64 && n <= WAVE_MAX_STR_IO && req.in_ptr != 0u64 {
+        if wave_read_host_bytes(req.in_ptr, n) is .Some(raw) {
+            if wave_unpack_spawn_req(raw.view_of()) is .Some(parsed) {
+                let first_tok = if !parsed.exe_win.is_empty() {
+                    parsed.exe_win.clone()
+                } else {
+                    let pfx = extract_unquoted_cmdline_prefixes(parsed.cmdline)
+                    if pfx.is_empty() { "" } else { pfx[0].clone() }
+                }
+                if first_tok.is_empty() || !is_posix_native_target(first_tok) {
+                    let clean_req = parsed
+                    if w26_strip_prefix_ci(clean_req.exe_win, "\\??\\") is .Some(r) {
+                        clean_req.exe_win = r
+                    } else if w26_strip_prefix_ci(clean_req.exe_win, "\\\\?\\") is .Some(r) {
+                        clean_req.exe_win = r
+                    }
+                    if clean_req.cwd is .Some(cw) {
+                        if w26_strip_prefix_ci(cw, "\\??\\") is .Some(r) {
+                            clean_req.cwd = .Some(r)
+                        } else if w26_strip_prefix_ci(cw, "\\\\?\\") is .Some(r) {
+                            clean_req.cwd = .Some(r)
+                        }
+                    }
+                    let has_app = !clean_req.exe_win.is_empty()
+                    let init_susp = req.a0.to_u32()
+                    let proc_inh = (req.a1 & 1u64) != 0u64 || clean_req.inherit_handles
+                    let thr_inh = ((req.a1 >> 32u32) & 1u64) != 0u64 || clean_req.inherit_handles
+                    let .Some(ctx) = snapshot_child_spawn_ctx(
+                        h, has_app, false, !has_app, clean_req.inherit_handles, false, 0u64, 0u64, 0u64,
+                    ) else {
+                        win32_rt_base.tls_set_last_error(CP_ERR_GEN_FAILURE)
+                        return port_wave_abi.WAVE_HOST_INVALID_ARG
+                    }
+                    let res = execute_child_spawn_req(h, mut ctx, clean_req, 2u32)
+                    close_fd_pair_best_effort(ctx.stdin_fd, ctx.stdout_fd, ctx.stderr_fd)
+                    match res {
+                        .Ok(ci) => {
+                            if init_susp > 1u32 {
+                                with_meta(h) { mut m =>
+                                    if m.child_procs.remove(ci.host_handle_id) is .Some(ent) {
+                                        ent.suspend_count = init_susp
+                                        ent.suspended = true
+                                        m.child_procs.insert(ci.host_handle_id, move ent)
+                                    }
+                                }
+                            }
+                            let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
+                                abort_unreturned_child_proc(h, ci.host_handle_id)
+                                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                            }
+                            let ph_opt = k32.alloc_child_process_handle(ci, proc_inh)
+                            let th_opt = k32.alloc_child_thread_handle(ci, thr_inh)
+                            if ph_opt is .Some(ph) && th_opt is .Some(th) {
+                                put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                                rep.r0 = ph
+                                rep.r1 = th
+                                rep.r2 = ci.pid.to_u64()
+                                rep.r3 = ci.tid.to_u64()
+                                return port_wave_abi.WAVE_HOST_OK
+                            }
+                            if ph_opt is .Some(ph) { let _ = win32_kernel32.close_k32_handle(mut k32, ph) }
+                            if th_opt is .Some(th) { let _ = win32_kernel32.close_k32_handle(mut k32, th) }
+                            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+                            abort_unreturned_child_proc(h, ci.host_handle_id)
+                            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_NOT_ENOUGH_MEMORY)
+                            return port_wave_abi.WAVE_HOST_INVALID_ARG
+                        }
+                        .Err(e) => {
+                            let code = if e.code != 0u32 { e.code } else { CP_ERR_GEN_FAILURE }
+                            win32_rt_base.tls_set_last_error(code)
+                            rep.win32_err = code
+                            return port_wave_abi.WAVE_HOST_INVALID_ARG
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let fwd_rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.proc_spawn_call(req, mut fwd_rep)
+    rep.r0 = fwd_rep.r0
+    rep.r1 = fwd_rep.r1
+    rep.r2 = fwd_rep.r2
+    rep.r3 = fwd_rep.r3
+    rep.out_len = fwd_rep.out_len
+    rep.ntstatus = fwd_rep.ntstatus
+    rep.status_flags = fwd_rep.status_flags
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        let err = if fwd_rep.win32_err != 0u32 {
+            fwd_rep.win32_err
+        } else if rc == port_wave_abi.WAVE_HOST_NOT_SUPPORTED {
+            WAVE_ERR_NOT_SUPPORTED
+        } else {
+            WAVE_ERR_INVALID_PARAMETER
+        }
+        win32_rt_base.tls_set_last_error(err)
+    }
+    rc
+}
+
+priv fn w26_t4_suspend_resume_pending_child(
+    h: RunnerHandle, host_handle_id: u64, is_susp: bool, mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let (has_pending, spec_opt): (bool, Option<ChildPendingSpawn>) = with_meta(h) { mut m =>
+        if m.child_procs.remove(host_handle_id) is .Some(ent) {
+            if ent.pending.is_some() {
+                if is_susp {
+                    ent.suspended = true
+                    ent.suspend_count = std.u32.saturating_add(ent.suspend_count, 1u32)
+                    m.child_procs.insert(host_handle_id, move ent)
+                    (true, .None)
+                } else if ent.suspend_count > 1u32 {
+                    ent.suspend_count -= 1u32
+                    m.child_procs.insert(host_handle_id, move ent)
+                    (true, .None)
+                } else {
+                    let sp = std.mem.take(mut ent.pending)
+                    ent.suspend_count = 0u32
+                    ent.suspended = false
+                    m.child_procs.insert(host_handle_id, move ent)
+                    (true, move sp)
+                }
+            } else {
+                m.child_procs.insert(host_handle_id, move ent)
+                (false, .None)
+            }
+        } else {
+            (false, .None)
+        }
+    }
+    if !has_pending { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+    if spec_opt is .Some(spec) {
+        let s_in = spec.stdin_fd
+        let s_out = spec.stdout_fd
+        let s_err = spec.stderr_fd
+        let sres = host_spawn_pe_async(spec)
+        close_fd_pair_best_effort(s_in, s_out, s_err)
+        if sres is .Ok((os_pid, exit_file)) {
+            let kill_now = with_meta(h) { mut m =>
+                if m.child_procs.remove(host_handle_id) is .Some(ent) {
+                    if ent.exited {
+                        m.child_procs.insert(host_handle_id, move ent)
+                        true
+                    } else {
+                        ent.os_pid = os_pid
+                        ent.exit_file = exit_file.clone()
+                        m.child_procs.insert(host_handle_id, move ent)
+                        false
+                    }
+                } else { true }
+            }
+            if kill_now {
+                host_kill_child(os_pid)
+                if !exit_file.is_empty() { let _ = (try std.sys.Fs.remove(exit_file)).is_ok() }
+            }
+        }
+    }
+    t4_ok(mut rep, 0u64)
+}
+
+// --- `nt_io_cancel`: kqueue EVFILT_VNODE directory watcher + cancellation ---
+
+priv fn w26_dir_watch_poll(h: RunnerHandle, fh: u64) -> Option<WaitProbe> {
+    with_meta(h) { m =>
+        if !m.dir_watch_tracked.contains(fh) { return .None }
+        if m.dir_watch_signaled.contains(fh) { .Some(.Ready(0u32)) } else { .Some(.Busy) }
+    }
+}
+
+priv fn w26_snapshot_dir_entries(host_path: str) -> Map<str, (u64, u64)> needs { std.sys.Fs } {
+    let out: Map<str, (u64, u64)> = Map.new()
+    let .Ok(entries) = (try std.sys.Fs.list(host_path)) else { return move out }
+    for e in entries {
+        let name = e.name.clone()
+        if name == "." || name == ".." { continue }
+        let full = std.path.join(host_path, name)
+        let meta_sig = if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+            (st.len, st.inode)
+        } else {
+            (0u64, 0u64)
+        }
+        out.insert(move name, meta_sig)
+    }
+    move out
+}
+
+priv fn w26_t4_notify_change_dir(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let fh = req.a0
+    let ev = req.a1
+    let apc = req.a2
+    let apc_ctx = req.a3
+    let iosb = req.a4
+    let buf = req.a5
+    let bsz = u32_lo(req.a6)
+    let filter = u32_lo(req.a7)
+    let watch_tree = (req.a7 >> 32u32) != 0u64
+    let dir_info: Option<(bool, str)> = with_nt_slot(h) { mut slot =>
+        let .Some(nt) = slot else { return .None }
+        if nt.handles.get(fh) is .Some(.File(f)) {
+            .Some((f.is_dir, f.host_path.clone()))
+        } else {
+            .None
+        }
+    }
+    let .Some((is_dir, host_path)) = dir_info else { return t4_ok(mut rep, T4_ST_INVALID_HANDLE) }
+    if !is_dir || host_path.is_empty() { return t4_ok(mut rep, T4_ST_INVALID_PARAM) }
+    let tid = win32_kernel32.get_current_thread_id()
+    let before = w26_snapshot_dir_entries(host_path)
+    let kq = port_guest_mem.GuestMemSys.file_kqueue_create()
+    let vfd = if kq >= 0i32 {
+        let pb = std.bytes.of_str(host_path)
+        port_guest_mem.GuestMemSys.file_kqueue_watch_vnode(kq, pb.view_of(), pb.len())
+    } else {
+        -1i32
+    }
+    let before_cell = std.sync.Mutex.new(move before)
+    let tag = with_meta(h) { mut m =>
+        let _ = m.dir_watch_tracked.insert(fh)
+        if ev == 0u64 { let _ = m.dir_watch_signaled.remove(fh) }
+        let id = m.next_dir_watch_id
+        m.next_dir_watch_id = std.u64.wrapping_add(id, 1u64)
+        let t = W26_PFX_DIR_WATCH | (id & 0xFFFF_FFFFu64)
+        let bm = before_cell.with { mut b => std.mem.replace(mut b, Map.new()) }
+        m.dir_watches.insert(t, W26DirWatch {
+            id: t, fh, tid, ev, apc, apc_ctx, iosb, buf, bsz, filter, watch_tree,
+            host_path: host_path.clone(), kq, vfd, before: move bm,
+        })
+        t
+    }
+    let _ = std.sync.Mutex.into_inner(move before_cell)
+    if !runner_try_send_spawn(h, .TpWork { cb: 0u64, ctx: 0u64, pwk: tag, group: 0u64 }) {
+        with_meta(h) { mut m => let _ = m.dir_watches.remove(tag) }
+        if vfd >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(vfd) }
+        if kq >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(kq) }
+        return t4_ok(mut rep, T4_ST_NOT_SUPPORTED)
+    }
+    t4_ok(mut rep, 0x103u64) // STATUS_PENDING
+}
+
+priv fn w26_complete_dir_watch(
+    h: RunnerHandle, fh: u64, tid: u32, ev: u64, apc: u64, apc_ctx: u64, iosb: u64, status: u32, info: u64,
+) needs { RunnerHostServices } {
+    if iosb != 0u64 {
+        let ib = std.bytes.Bytes.with_capacity(16u64)
+        ib.push_u32_le(status)
+        ib.push_u32_le(0u32)
+        ib.push_u64_le(info)
+        let iv = std.bytes.Bytes.into_vec(move ib)
+        let _ = runner_subpage_write(h, iosb, iv.view_of())
+    }
+    if apc != 0u64 && tid != 0u32 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let _ = win32_kernel32.queue_user_apc_for_tid_ex(mut k32, apc, tid, apc_ctx, iosb, 0u64)
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+        }
+        notify_sync_change(h)
+    }
+    if ev != 0u64 {
+        if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+            let _ = win32_kernel32.set_event(nt, ev)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        }
+        notify_sync_handle(h, ev)
+    } else if status != 0xC000_0120u32 {
+        with_meta(h) { mut m =>
+            if m.dir_watch_tracked.contains(fh) { let _ = m.dir_watch_signaled.insert(fh) }
+        }
+        notify_sync_handle(h, fh)
+    }
+}
+
+priv fn w26_run_dir_watch_worker(
+    h: RunnerHandle, tag: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let info_opt: Option<(str, i32, i32, Map<str, (u64, u64)>)> = with_meta(h) { mut m =>
+        if m.dir_watches.remove(tag) is .Some(w) {
+            if !w.cancelled && !w.done {
+                let hp = w.host_path.clone()
+                let wkq = w.kq
+                let wvfd = w.vfd
+                let wb = std.mem.replace(mut w.before, Map.new())
+                w.kq = -1i32
+                w.vfd = -1i32
+                m.dir_watches.insert(tag, move w)
+                Option<(str, i32, i32, Map<str, (u64, u64)>)>.Some((move hp, wkq, wvfd, move wb))
+            } else {
+                Option<(str, i32, i32, Map<str, (u64, u64)>)>.None
+            }
+        } else {
+            Option<(str, i32, i32, Map<str, (u64, u64)>)>.None
+        }
+    }
+    let .Some((host_path, kq, vfd, before)) = info_opt else { return }
+    defer {
+        if vfd >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(vfd) }
+        if kq >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(kq) }
+    }
+    let changes: Vec<(u32, str)> = []
+    loop {
+        if is_process_exiting(h) { break }
+        let alive = with_meta(h) { m =>
+            if m.dir_watches.get_view(tag) is .Some(w) { !w.cancelled && !w.done } else { false }
+        }
+        if !alive { break }
+        let triggered = if kq >= 0i32 && vfd >= 0i32 {
+            port_guest_mem.GuestMemSys.file_kqueue_poll(kq, 5u32) > 0i32
+        } else {
+            sleep_brief_ns(5_000_000u64)
+            true
+        }
+        if !triggered { continue }
+        let after = w26_snapshot_dir_entries(host_path)
+        let akeys = after.keys_view()
+        for i in 0u64..akeys.len() {
+            let k = akeys[i]
+            match before.lookup(k) {
+                .None => changes.push((1u32, k.clone())) // FILE_ACTION_ADDED
+                .Some(prev) => {
+                    if after.lookup(k) is .Some(cur) && (cur.0 != prev.0 || cur.1 != prev.1) {
+                        changes.push((3u32, k.clone())) // FILE_ACTION_MODIFIED
+                    }
+                }
+            }
+        }
+        let bkeys = before.keys_view()
+        for i in 0u64..bkeys.len() {
+            let k = bkeys[i]
+            if !after.contains(k) {
+                changes.push((2u32, k.clone())) // FILE_ACTION_REMOVED
+            }
+        }
+        if !changes.is_empty() { break }
+        // Keep looping if metadata touched without observable entry diff (e.g. directory removed).
+        if (try std.sys.Fs.lstat(host_path)).is_err() {
+            changes.push((2u32, "."))
+            break
+        }
+    }
+    let taken: Option<W26DirWatch> = with_meta(h) { mut m =>
+        if m.dir_watches.remove(tag) is .Some(w) && !w.cancelled && !w.done {
+            Option<W26DirWatch>.Some(move w)
+        } else {
+            Option<W26DirWatch>.None
+        }
+    }
+    let .Some(w) = taken else { return }
+    if changes.is_empty() || is_process_exiting(h) { return }
+    let status: u32 = 0u32
+    let out_info: u64 = 0u64
+    if w.buf == 0u64 || w.bsz == 0u32 {
+        status = 0x10Cu32 // STATUS_NOTIFY_ENUM_DIR
+    } else {
+        let out = std.bytes.Bytes.new()
+        let overflow = false
+        for i in 0u64..changes.len() {
+            let (act, nm) = changes[i]
+            let wbytes = w26_encode_utf16le(nm)
+            let is_last = i + 1u64 == changes.len()
+            let rec_len = 12u64 + wbytes.len()
+            let pad = if is_last { 0u64 } else { (4u64 - (rec_len % 4u64)) % 4u64 }
+            if out.len() + rec_len + pad > w.bsz.to_u64() {
+                overflow = true
+                break
+            }
+            out.push_u32_le(if is_last { 0u32 } else { (rec_len + pad).to_u32() })
+            out.push_u32_le(act)
+            out.push_u32_le(wbytes.len().to_u32())
+            out.push_bytes(wbytes.view_of())
+            for _ in 0u64..pad { out.push_byte(0u8) }
+        }
+        if overflow {
+            status = 0x10Cu32
+            out_info = 0u64
+        } else {
+            let ov = std.bytes.Bytes.into_vec(move out)
+            if runner_subpage_write(h, w.buf, ov.view_of()) {
+                out_info = ov.len()
+            } else {
+                status = 0xC000_0005u32
+            }
+        }
+    }
+    w26_complete_dir_watch(h, w.fh, w.tid, w.ev, w.apc, w.apc_ctx, w.iosb, status, out_info)
+}
+
+priv fn w26_try_cancel_dir_watches(
+    h: RunnerHandle, fh: u64, iosb_tag: u64, is_ex: bool,
+) -> Option<u32> needs { RunnerHostServices } {
+    let cur_tid = win32_kernel32.get_current_thread_id()
+    let (tracked, to_cancel): (bool, Vec<(u64, u32, u64, u64, u64, u64)>) = with_meta(h) { mut m =>
+        if !m.dir_watch_tracked.contains(fh) { return (false, []) }
+        let ks = m.dir_watches.keys_view()
+        let match_keys: Vec<u64> = []
+        for i in 0u64..ks.len() {
+            let k = ks[i]
+            if m.dir_watches.get_view(k) is .Some(w) && w.fh == fh && !w.cancelled && !w.done {
+                let ok = if is_ex { iosb_tag == 0u64 || w.iosb == iosb_tag } else { w.tid == cur_tid }
+                if ok { match_keys.push(k) }
+            }
+        }
+        let batch: Vec<(u64, u32, u64, u64, u64, u64)> = []
+        for k in match_keys {
+            if m.dir_watches.remove(k) is .Some(w) {
+                if w.vfd >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(w.vfd) }
+                if w.kq >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(w.kq) }
+                batch.push((w.fh, w.tid, w.ev, w.apc, w.apc_ctx, w.iosb))
+            }
+        }
+        (true, move batch)
+    }
+    if !tracked { return .None }
+    for item in to_cancel {
+        w26_complete_dir_watch(h, item.0, item.1, item.2, item.3, item.4, item.5, 0xC000_0120u32, 0u64)
+    }
+    if is_ex && to_cancel.is_empty() {
+        win32_rt_base.tls_set_last_error(1168u32) // ERROR_NOT_FOUND
+        return .Some(0u32)
+    }
+    .Some(1u32)
+}
+
+priv fn w26_dir_watch_on_close(h: RunnerHandle, fh: u64) needs { RunnerHostServices } {
+    let to_cancel: Vec<(u64, u32, u64, u64, u64, u64)> = with_meta(h) { mut m =>
+        let was = m.dir_watch_tracked.remove(fh)
+        let _ = m.dir_watch_signaled.remove(fh)
+        if !was { return [] }
+        let ks = m.dir_watches.keys_view()
+        let match_keys: Vec<u64> = []
+        for i in 0u64..ks.len() {
+            let k = ks[i]
+            if m.dir_watches.get_view(k) is .Some(w) && w.fh == fh { match_keys.push(k) }
+        }
+        let batch: Vec<(u64, u32, u64, u64, u64, u64)> = []
+        for k in match_keys {
+            if m.dir_watches.remove(k) is .Some(w) {
+                if w.vfd >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(w.vfd) }
+                if w.kq >= 0i32 { let _ = port_guest_mem.GuestMemSys.file_kqueue_close(w.kq) }
+                if !w.cancelled && !w.done {
+                    batch.push((w.fh, w.tid, w.ev, w.apc, w.apc_ctx, w.iosb))
+                }
+            }
+        }
+        move batch
+    }
+    for item in to_cancel {
+        w26_complete_dir_watch(h, item.0, item.1, item.2, item.3, item.4, item.5, 0xC000_0120u32, 0u64)
+    }
+}
+
+// --- `zero_mountmgr`: `\\.\MountPointManager` device handles & IOCTLs ---
+
+priv const W26_MM_VOL_BODY: str = "Volume{00000000-0000-0000-0000-000000000001}"
+
+priv fn w26_mm_replace_slashes(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c == 47u8 { 92u8 } else { c })
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move b).view_of())
+}
+
+priv fn w26_mm_strip_any_dos_pfx(s: str) -> Option<str> {
+    if w26_strip_prefix_ci(s, "\\??\\") is .Some(r) { return .Some(r) }
+    if w26_strip_prefix_ci(s, "\\\\?\\") is .Some(r) { return .Some(r) }
+    if w26_strip_prefix_ci(s, "\\\\.\\") is .Some(r) { return .Some(r) }
+    w26_strip_prefix_ci(s, "\\DosDevices\\")
+}
+
+priv fn w26_mm_parse_device(name: str) -> Option<u32> {
+    if name.is_empty() || (name.byte(0u64) != 92u8 && name.byte(0u64) != 47u8) { return .None }
+    let norm = w26_mm_replace_slashes(name)
+    let tail_opt: Option<str> = match w26_mm_strip_any_dos_pfx(norm) {
+        .Some(r) => .Some(r)
+        .None => w26_strip_prefix_ci(norm, "\\Device\\")
+    }
+    let .Some(tail) = tail_opt else { return .None }
+    let .Some(rest) = w26_strip_prefix_ci(tail, "MountPointManager") else { return .None }
+    if rest.is_empty() {
+        .Some(0u32)
+    } else if rest.byte(0u64) == 92u8 {
+        .Some(123u32) // ERROR_INVALID_NAME
+    } else {
+        .None
+    }
+}
+
+priv fn w26_mm_try_open(
+    h: RunnerHandle, name_va: u64, wide: bool, access: u32, disp: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(name) = w26_read_guest_str(name_va, wide, 512u64) else { return .None }
+    let .Some(pe) = w26_mm_parse_device(name) else { return .None }
+    if pe != 0u32 {
+        win32_rt_base.tls_set_last_error(pe)
+        return .Some(std.u64.MAX)
+    }
+    if disp != 3u32 {
+        win32_rt_base.tls_set_last_error(5u32) // ERROR_ACCESS_DENIED
+        return .Some(std.u64.MAX)
+    }
+    let mh = with_meta(h) { mut m =>
+        let id = m.next_mountmgr_id
+        m.next_mountmgr_id = std.u64.wrapping_add(id, 1u64)
+        let hv = W26_PFX_MOUNTMGR | (id & 0xFFFF_FFFFu64)
+        m.mountmgr_handles.insert(hv, access)
+        hv
+    }
+    .Some(mh)
+}
+
+priv fn w26_mm_expand_access(a: u32) -> u32 {
+    let out = a & 0x0FFF_FFFFu32
+    if (a & 0x1000_0000u32) != 0u32 { out = out | 0x001F_01FFu32 }
+    if (a & 0x8000_0000u32) != 0u32 { out = out | 0x0012_0089u32 }
+    if (a & 0x4000_0000u32) != 0u32 { out = out | 0x0012_0116u32 }
+    if (a & 0x2000_0000u32) != 0u32 { out = out | 0x0012_00A0u32 }
+    out
+}
+
+priv fn w26_mm_duplicate(
+    h: RunnerHandle, src_h: u64, desired: u32, options: u32, dst_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let src_opt = with_meta(h) { m => m.mountmgr_handles.lookup(src_h) }
+    let .Some(src_acc) = src_opt else { return 6u32 }
+    let close_src = (options & 1u32) != 0u32
+    let same = (options & 2u32) != 0u32
+    let new_acc = if same || desired == 0x0200_0000u32 {
+        src_acc
+    } else {
+        let sn = w26_mm_expand_access(src_acc)
+        let wn = w26_mm_expand_access(desired)
+        if (wn & sn) != wn { return 5u32 }
+        desired
+    }
+    if dst_va != 0u64 {
+        let nh = with_meta(h) { mut m =>
+            let id = m.next_mountmgr_id
+            m.next_mountmgr_id = std.u64.wrapping_add(id, 1u64)
+            let hv = W26_PFX_MOUNTMGR | (id & 0xFFFF_FFFFu64)
+            m.mountmgr_handles.insert(hv, new_acc)
+            hv
+        }
+        if !runner_subpage_write(h, dst_va, w25_u64_le(nh)) {
+            with_meta(h) { mut m => let _ = m.mountmgr_handles.remove(nh) }
+            return 998u32
+        }
+    }
+    if close_src {
+        with_meta(h) { mut m => let _ = m.mountmgr_handles.remove(src_h) }
+    }
+    0u32
+}
+
+priv fn w26_mm_close(h: RunnerHandle, mh: u64) -> bool {
+    with_meta(h) { mut m => m.mountmgr_handles.remove(mh).is_some() }
+}
+
+priv fn w26_mm_live_drives_mask(h: RunnerHandle) -> u32 needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let mask: u32 = with_nt_slot(h) { mut slot =>
+        let m: u32 = 1u32 << 2u32 // C:
+        if slot is .Some(nt) {
+            for mt in nt.vfs.mounts() {
+                if mt.win_prefix.len() >= 2u64 && mt.win_prefix.byte(1u64) == 58u8 {
+                    let c = mt.win_prefix.byte(0u64)
+                    let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+                    if up >= 65u8 && up <= 90u8 { m = m | (1u32 << (up - 65u8).to_u32()) }
+                }
+            }
+        }
+        m
+    }
+    if com_shared_lookup(W26_SHK_VOLUME_DRIVES, 0u64) is .Some((vm, _)) {
+        mask = mask | (vm & 0x03FF_FFFFu64).to_u32()
+    }
+    mask
+}
+
+priv fn w26_mm_is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn w26_mm_is_valid_guid_body(body: str) -> bool {
+    if body.len() != 44u64 { return false }
+    if w26_strip_prefix_ci(body, "Volume{").is_none() || body.byte(43u64) != 125u8 { return false }
+    for i in 0u64..36u64 {
+        let b = body.byte(7u64 + i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 { return false }
+        } else if !w26_mm_is_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn w26_mm_harddisk_vol_drive(digits: str) -> Option<u8> {
+    if digits.is_empty() || digits.len() > 2u64 { return .None }
+    let n: u32 = 0u32
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        n = n * 10u32 + (b - 48u8).to_u32()
+    }
+    if n == 1u32 { return .Some(67u8) } // C
+    if n == 2u32 { return .Some(90u8) } // Z
+    if n >= 3u32 && n <= 28u32 { return .Some((65u32 + (n - 3u32)).to_u8()) }
+    .None
+}
+
+priv fn w26_mm_check_target_vol(raw: str, drive_mask: u32) -> u32 {
+    if raw.is_empty() || raw.contains("/") || str_contains_nul(raw) { return 87u32 }
+    let rest_opt = w26_mm_strip_any_dos_pfx(raw)
+    if rest_opt is .Some(rest) {
+        let end = if !rest.is_empty() && rest.byte(rest.len() - 1u64) == 92u8 { rest.len() - 1u64 } else { rest.len() }
+        if end > 0u64 && rest.byte(end - 1u64) == 92u8 { return 87u32 }
+        let trimmed = rest[0u64..end].clone()
+        if w26_ascii_upper_str(trimmed) == w26_ascii_upper_str(W26_MM_VOL_BODY) { return 0u32 }
+        return if w26_mm_is_valid_guid_body(trimmed) { 2u32 } else { 87u32 }
+    }
+    if w26_strip_prefix_ci(raw, "\\Device\\HarddiskVolume") is .Some(digits) {
+        if digits.is_empty() { return 87u32 }
+        for i in 0u64..digits.len() {
+            let b = digits.byte(i)
+            if b < 48u8 || b > 57u8 { return 87u32 }
+        }
+        let .Some(drv) = w26_mm_harddisk_vol_drive(digits) else { return 2u32 }
+        return if (drive_mask & (1u32 << (drv - 65u8).to_u32())) != 0u32 { 0u32 } else { 2u32 }
+    }
+    87u32
+}
+
+priv fn w26_mm_parse_folder_body(body: str) -> Result<(u8, str, str), u32> {
+    if body.contains("/") || str_contains_nul(body) || body.len() < 4u64 { return .Err(123u32) }
+    let d0 = body.byte(0u64)
+    let up = if d0 >= 97u8 && d0 <= 122u8 { d0 - 32u8 } else { d0 }
+    if up < 65u8 || up > 90u8 || body.byte(1u64) != 58u8 || body.byte(2u64) != 92u8 { return .Err(123u32) }
+    let end = if body.byte(body.len() - 1u64) == 92u8 { body.len() - 1u64 } else { body.len() }
+    if end <= 3u64 || body.byte(end - 1u64) == 92u8 { return .Err(123u32) }
+    let sub = body[3u64..end].clone()
+    let parts = sub.split("\\")
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." { return .Err(123u32) }
+        for i in 0u64..p.len() {
+            let c = p.byte(i)
+            if c < 32u8 || c == 58u8 || c == 42u8 || c == 63u8 || c == 37u8
+                || c == 60u8 || c == 62u8 || c == 34u8 || c == 124u8
+            {
+                return .Err(123u32)
+            }
+        }
+    }
+    let db = std.bytes.Bytes.with_capacity(3u64 + sub.len())
+    db.push_byte(up)
+    db.push_byte(58u8)
+    db.push_byte(92u8)
+    db.push_str(sub)
+    let display = std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move db).view_of())
+    let key = w26_ascii_upper_str(display)
+    .Ok((up, move display, move key))
+}
+
+priv fn w26_mm_parse_nt_folder(raw: str) -> Result<(u8, str, str), u32> {
+    if raw.is_empty() || raw.contains("/") || str_contains_nul(raw) { return .Err(123u32) }
+    let body_opt = w26_mm_strip_any_dos_pfx(raw)
+    if body_opt is .Some(body) { return w26_mm_parse_folder_body(body) }
+    if w26_strip_prefix_ci(raw, "\\Device\\HarddiskVolume") is .Some(tail) {
+        let sep: u64 = 0u64
+        while sep < tail.len() && tail.byte(sep) >= 48u8 && tail.byte(sep) <= 57u8 { sep += 1u64 }
+        if sep == 0u64 { return .Err(3u32) }
+        let digits = tail[0u64..sep].clone()
+        let .Some(drv) = w26_mm_harddisk_vol_drive(digits) else { return .Err(3u32) }
+        if sep >= tail.len() { return .Err(123u32) }
+        let db = std.bytes.Bytes.with_capacity(2u64 + (tail.len() - sep))
+        db.push_byte(drv)
+        db.push_byte(58u8)
+        db.push_str(tail[sep..tail.len()])
+        return w26_mm_parse_folder_body(std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move db).view_of()))
+    }
+    .Err(123u32)
+}
+
+priv fn w26_mm_load_list(kind: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let key = wave_shared_handle_key(kind, 0u64)
+    let raw_opt: Option<Vec<u8>> = com_with_shared({ tbl =>
+        if tbl.entries.get_view(key) is .Some(e) { Option<Vec<u8>>.Some(e.extra.clone()) } else { Option<Vec<u8>>.None }
+    }) ?? .None
+    let .Some(raw) = raw_opt else { return [] }
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            if i > start {
+                let seg = std.bytes.Bytes.with_capacity(i - start)
+                for j in start..i { seg.push_byte(raw[j]) }
+                out.push(std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move seg).view_of()))
+            }
+            start = i + 1u64
+        }
+    }
+    move out
+}
+
+priv fn w26_mm_save_list(kind: u64, items: [str]) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if items.is_empty() {
+        com_shared_remove(kind, 0u64)
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        if buf.len() + items[i].len() + 1u64 > 65536u64 { break }
+        buf.push_str(items[i])
+        buf.push_byte(0u8)
+    }
+    let extra = std.bytes.Bytes.into_vec(move buf)
+    let key = wave_shared_handle_key(kind, 0u64)
+    let _ = com_with_shared { mut tbl =>
+        tbl.entries.insert(key.clone(), WaveSharedHandleEntry {
+            native_val: items.len(), flags: 0u64, extra: extra.clone(),
+        })
+    }
+}
+
+priv fn w26_mm_sync_entry(key: str, display: str, adding: bool) -> u32 needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let cur = w26_mm_load_list(W26_SHK_MOUNTMGR_CASE)
+    let existed = false
+    let next: Vec<str> = []
+    for i in 0u64..cur.len() {
+        if w26_ascii_upper_str(cur[i]) == key {
+            existed = true
+        } else {
+            next.push(cur[i].clone())
+        }
+    }
+    if !adding {
+        if !existed { return 2u32 } // ERROR_FILE_NOT_FOUND
+    } else {
+        if !existed && next.len() >= 256u64 { return 8u32 }
+        let sorted: Vec<str> = Vec.with_capacity(next.len() + 1u64)
+        let ins = false
+        for i in 0u64..next.len() {
+            if !ins && key < w26_ascii_upper_str(next[i]) {
+                sorted.push(display.clone())
+                ins = true
+            }
+            sorted.push(next[i].clone())
+        }
+        if !ins { sorted.push(display.clone()) }
+        next = move sorted
+    }
+    let up_list: Vec<str> = Vec.with_capacity(next.len())
+    for i in 0u64..next.len() { up_list.push(w26_ascii_upper_str(next[i])) }
+    w26_mm_save_list(W26_SHK_MOUNTMGR_CASE, next.view_of())
+    w26_mm_save_list(W26_SHK_MOUNT_PTS_UP, up_list.view_of())
+    0u32
+}
+
+priv fn w26_mm_complete_ov(h: RunnerHandle, ov: u64, status: u32, info: u64) needs { RunnerHostServices } {
+    if ov == 0u64 { return }
+    let _ = runner_subpage_write(h, ov, w25_u64_le(status.to_u64()))
+    let _ = runner_subpage_write(h, ov + 8u64, w25_u64_le(info))
+    let eb: [u8; 8] = [0u8; 8]
+    if runner_subpage_read(h, ov + 24u64, mut eb) {
+        let ev = std.bytes.load_u64_le(eb, 0u64) & (std.u64.MAX ^ 1u64)
+        if ev != 0u64 {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let _ = win32_kernel32.set_event(nt, ev)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            }
+            notify_sync_handle(h, ev)
+        }
+    }
+}
+
+priv fn w26_mm_ioctl(
+    h: RunnerHandle, mh: u64, code: u32, inp: u64, in_len: u32, out: u64, out_len: u32, ret_va: u64, ov_va: u64,
+) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let acc_opt = with_meta(h) { m => m.mountmgr_handles.lookup(mh) }
+    let .Some(acc) = acc_opt else {
+        win32_rt_base.tls_set_last_error(6u32)
+        return 0u32
+    }
+    if ret_va == 0u64 && ov_va == 0u64 {
+        win32_rt_base.tls_set_last_error(87u32)
+        return 0u32
+    }
+    if ret_va != 0u64 && !runner_subpage_write(h, ret_va, w25_u32_le(0u32)) {
+        win32_rt_base.tls_set_last_error(998u32)
+        return 0u32
+    }
+    if ov_va != 0u64 && !runner_subpage_probe(h, ov_va, 32u64, true) {
+        win32_rt_base.tls_set_last_error(998u32)
+        return 0u32
+    }
+    if code == 0x006D_C018u32 || code == 0x006D_C01Cu32 {
+        let has_r = (acc & 0x9000_0001u32) != 0u32
+        let has_w = (acc & 0x5000_0002u32) != 0u32
+        if !has_r || !has_w {
+            win32_rt_base.tls_set_last_error(5u32)
+            return 0u32
+        }
+        if in_len < 8u32 || in_len > 16384u32 || inp == 0u64 {
+            win32_rt_base.tls_set_last_error(87u32)
+            return 0u32
+        }
+        let ib = Vec.zeroed_u8(in_len.to_u64())
+        if !runner_subpage_read(h, inp, mut ib.view_of_mut()) {
+            win32_rt_base.tls_set_last_error(998u32)
+            return 0u32
+        }
+        let iv = ib.view_of()
+        let so = std.bytes.load_u16_le(iv, 0u64).to_u64()
+        let sl = std.bytes.load_u16_le(iv, 2u64).to_u64()
+        let to = std.bytes.load_u16_le(iv, 4u64).to_u64()
+        let tl = std.bytes.load_u16_le(iv, 6u64).to_u64()
+        if so < 8u64 || to < 8u64 || sl < 2u64 || tl < 2u64 || (sl % 2u64) != 0u64 || (tl % 2u64) != 0u64
+            || sl > 2048u64 || tl > 2048u64 || so + sl > iv.len() || to + tl > iv.len()
+        {
+            win32_rt_base.tls_set_last_error(87u32)
+            return 0u32
+        }
+        let .Some(raw_src) = w26_decode_utf16le_no_nul(iv[so..(so + sl)]) else {
+            win32_rt_base.tls_set_last_error(87u32)
+            return 0u32
+        }
+        let .Some(raw_tgt) = w26_decode_utf16le_no_nul(iv[to..(to + tl)]) else {
+            win32_rt_base.tls_set_last_error(87u32)
+            return 0u32
+        }
+        let dmask = w26_mm_live_drives_mask(h)
+        let te = w26_mm_check_target_vol(raw_tgt, dmask)
+        if te != 0u32 { win32_rt_base.tls_set_last_error(te); return 0u32 }
+        let (drive, display, key) = match w26_mm_parse_nt_folder(raw_src) {
+            .Ok(t) => t
+            .Err(fe) => { win32_rt_base.tls_set_last_error(fe); return 0u32 }
+        }
+        let adding = code == 0x006D_C018u32
+        if adding {
+            if (dmask & (1u32 << (drive - 65u8).to_u32())) == 0u32 {
+                win32_rt_base.tls_set_last_error(3u32)
+                return 0u32
+            }
+            let hp_opt: Option<str> = with_nt_slot(h) { mut slot =>
+                let .Some(nt) = slot else { return .None }
+                let rw = nt.rewrite_win_path(display)
+                (try nt.vfs.resolve_case_insensitive(rw)).ok()
+            }
+            let .Some(hp) = hp_opt else { win32_rt_base.tls_set_last_error(3u32); return 0u32 }
+            let .Ok(st) = (try std.sys.Fs.lstat(hp)) else { win32_rt_base.tls_set_last_error(3u32); return 0u32 }
+            if st.kind == .Symlink { win32_rt_base.tls_set_last_error(5u32); return 0u32 }
+            if st.kind != .Dir { win32_rt_base.tls_set_last_error(87u32); return 0u32 }
+        }
+        let se = w26_mm_sync_entry(key, display, adding)
+        if se != 0u32 { win32_rt_base.tls_set_last_error(se); return 0u32 }
+        w26_mm_complete_ov(h, ov_va, 0u32, 0u64)
+        return 1u32
+    }
+    if code == 0x006D_0030u32 || code == 0x006D_0034u32 {
+        if in_len < 4u32 || in_len > 16384u32 || inp == 0u64 {
+            win32_rt_base.tls_set_last_error(87u32)
+            return 0u32
+        }
+        let ib = Vec.zeroed_u8(in_len.to_u64())
+        if !runner_subpage_read(h, inp, mut ib.view_of_mut()) {
+            win32_rt_base.tls_set_last_error(998u32)
+            return 0u32
+        }
+        let iv = ib.view_of()
+        let dlen = std.bytes.load_u16_le(iv, 0u64).to_u64()
+        if dlen < 2u64 || (dlen % 2u64) != 0u64 || dlen > 2048u64 || 2u64 + dlen > iv.len() {
+            win32_rt_base.tls_set_last_error(87u32)
+            return 0u32
+        }
+        let .Some(raw_tgt) = w26_decode_utf16le_no_nul(iv[2u64..(2u64 + dlen)]) else {
+            win32_rt_base.tls_set_last_error(87u32)
+            return 0u32
+        }
+        let dmask = w26_mm_live_drives_mask(h)
+        let te = w26_mm_check_target_vol(raw_tgt, dmask)
+        if te != 0u32 { win32_rt_base.tls_set_last_error(te); return 0u32 }
+        let single = code == 0x006D_0030u32
+        let paths: Vec<str> = []
+        for i in 0u32..26u32 {
+            if (dmask & (1u32 << i)) != 0u32 {
+                let db = std.bytes.Bytes.with_capacity(2u64)
+                db.push_byte((65u32 + i).to_u8())
+                db.push_byte(58u8)
+                paths.push(std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move db).view_of()))
+                if single { break }
+            }
+        }
+        if !single {
+            let folders = w26_mm_load_list(W26_SHK_MOUNTMGR_CASE)
+            for f in folders {
+                if f.len() >= 2u64 && f.byte(1u64) == 58u8 {
+                    let c = f.byte(0u64)
+                    let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+                    if up >= 65u8 && up <= 90u8 && (dmask & (1u32 << (up - 65u8).to_u32())) != 0u32 {
+                        paths.push(f.clone())
+                    }
+                }
+            }
+        }
+        let mb = std.bytes.Bytes.new()
+        for p in paths {
+            let wb = w26_encode_utf16le(p)
+            mb.push_bytes(wb.view_of())
+            mb.push_u16_le(0u16)
+        }
+        if paths.is_empty() { mb.push_u16_le(0u16) }
+        mb.push_u16_le(0u16)
+        let mv = std.bytes.Bytes.into_vec(move mb)
+        if out == 0u64 || out_len < 4u32 {
+            win32_rt_base.tls_set_last_error(87u32)
+            return 0u32
+        }
+        let total = 4u64 + mv.len()
+        if out_len.to_u64() < total {
+            if !runner_subpage_write(h, out, w25_u32_le(mv.len().to_u32())) {
+                win32_rt_base.tls_set_last_error(998u32)
+                return 0u32
+            }
+            if ret_va != 0u64 && !runner_subpage_write(h, ret_va, w25_u32_le(4u32)) {
+                win32_rt_base.tls_set_last_error(998u32)
+                return 0u32
+            }
+            w26_mm_complete_ov(h, ov_va, 0x8000_0005u32, 4u64)
+            win32_rt_base.tls_set_last_error(234u32) // ERROR_MORE_DATA
+            return 0u32
+        }
+        let pb = std.bytes.Bytes.with_capacity(total)
+        pb.push_u32_le(mv.len().to_u32())
+        pb.push_bytes(mv.view_of())
+        let pv = std.bytes.Bytes.into_vec(move pb)
+        if !runner_subpage_write(h, out, pv.view_of()) {
+            win32_rt_base.tls_set_last_error(998u32)
+            return 0u32
+        }
+        if ret_va != 0u64 && !runner_subpage_write(h, ret_va, w25_u32_le(total.to_u32())) {
+            win32_rt_base.tls_set_last_error(998u32)
+            return 0u32
+        }
+        w26_mm_complete_ov(h, ov_va, 0u32, total)
+        return 1u32
+    }
+    win32_rt_base.tls_set_last_error(1u32) // ERROR_INVALID_FUNCTION
+    0u32
+}
+
+// --- `nt_io_cancel` + `zero_passive582`: sync I/O cancellation & passive wait ---
+
+priv fn w26_cancel_sync_io(h: RunnerHandle, tid: u32, has_tag: bool, tag: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let hit = with_meta(h) { mut m =>
+        match m.sync_io_waiters.lookup(tid) {
+            .Some(active_tag) if !has_tag || active_tag == tag => {
+                let _ = m.sync_io_cancelled.insert(tid)
+                true
+            }
+            _ => false
+        }
+    }
+    if hit { notify_sync_change(h) }
+    hit
+}
+
+priv fn w26_is_sync_file_handle(h: RunnerHandle, h_file: u64) -> bool {
+    with_nt_slot(h) { mut slot =>
+        match slot {
+            .Some(nt) => match nt.handles.get(h_file) {
+                .Some(.File(f)) => (f.options & 0x0000_0030u32) != 0u32
+                _ => false
+            }
+            .None => false
+        }
+    }
+}
+
+priv fn w26_wait_sync_lock_file(
+    h: RunnerHandle, h_file: u64, flags: u32, reserved: u32, len_lo: u32, len_hi: u32, ov_va: u64,
+) -> WaitResult needs { RunnerHostServices, std.sys.Fs } {
+    let tid = win32_kernel32.get_current_thread_id()
+    with_meta(h) { mut m =>
+        let _ = m.sync_io_cancelled.remove(tid)
+        m.sync_io_waiters.insert(tid, ov_va)
+    }
+    defer {
+        with_meta(h) { mut m =>
+            let _ = m.sync_io_waiters.remove(tid)
+            let _ = m.sync_io_cancelled.remove(tid)
+        }
+    }
+    loop {
+        let abort = check_wait_abort(h)
+        if !(abort is .None) { return wait_abort_result(abort) }
+        let cancelled = with_meta(h) { mut m => m.sync_io_cancelled.remove(tid) }
+        if cancelled {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_OPERATION_ABORTED)
+            return .Done(0u32)
+        }
+        let seen = load_sync_global_epoch(h)
+        let rv_opt: Option<u32> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let r: Option<u32> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let v = win32_kernel32.lock_file_ex(mut k32, nt, h_file, flags, reserved, len_lo, len_hi, ov_va)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                .Some(v)
+            } else { .None }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            r
+        } else { .None }
+        if rv_opt is .Some(rv) {
+            if rv != 0u32 { return .Done(1u32) }
+            if win32_rt_base.tls_get_last_error() != 33u32 { return .Done(0u32) }
+        }
+        if load_sync_global_epoch(h) == seen { sleep_brief_ns(250_000u64) }
+    }
+}
+
+priv fn w26_wait_sync_mailslot_read(
+    h: RunnerHandle, h_file: u64, buf_va: u64, n_bytes: u32, read_va: u64, timeout_ms: u32,
+) -> WaitResult needs { RunnerHostServices, std.sys.Fs } {
+    let tid = win32_kernel32.get_current_thread_id()
+    let has_dl = timeout_ms != 0xFFFF_FFFFu32
+    let start_ns = if has_dl { std.sys.Clock.now() } else { 0u64 }
+    let dl_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
+    with_meta(h) { mut m =>
+        let _ = m.sync_io_cancelled.remove(tid)
+        m.sync_io_waiters.insert(tid, 0u64)
+    }
+    defer {
+        with_meta(h) { mut m =>
+            let _ = m.sync_io_waiters.remove(tid)
+            let _ = m.sync_io_cancelled.remove(tid)
+        }
+    }
+    loop {
+        let abort = check_wait_abort(h)
+        if !(abort is .None) { return wait_abort_result(abort) }
+        let cancelled = with_meta(h) { mut m => m.sync_io_cancelled.remove(tid) }
+        if cancelled {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_OPERATION_ABORTED)
+            return .Done(0u32)
+        }
+        if has_dl && std.sys.Clock.now() >= dl_ns {
+            win32_rt_base.tls_set_last_error(121u32) // ERROR_SEM_TIMEOUT
+            return .Done(0u32)
+        }
+        let seen = load_sync_global_epoch(h)
+        let rv_opt: Option<u32> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
+            let r: Option<u32> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let v = win32_kernel32.read_file(mut k32, mut nt, h_file, buf_va, n_bytes, read_va, 0u64)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                .Some(v)
+            } else { .None }
+            put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
+            r
+        } else { .None }
+        if rv_opt is .Some(rv) {
+            if rv != 0u32 { return .Done(1u32) }
+            if win32_rt_base.tls_get_last_error() != 121u32 { return .Done(0u32) }
+        }
+        if load_sync_global_epoch(h) == seen { sleep_brief_ns(250_000u64) }
+    }
+}
+
+priv fn w26_signal_and_wait_passive(
+    h: RunnerHandle, h_sig: u64, h_wait: u64, timeout_ms: u32, alertable: u32,
+) -> WaitResult needs { RunnerHostServices, RunnerBaseLayers } {
+    match w25_ntdll_c_internal(2u64, h_wait, 0u64, 0u64, 0u64, 0u64) {
+        .Some(4u64) => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
+            return .Done(WAIT_FAILED_U32)
+        }
+        .Some(0u64) | .Some(1u64) => {}
+        _ => {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+            return .Done(WAIT_FAILED_U32)
+        }
+    }
+    let sig_err: u32 = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+        let e: u32 = match nt.handles.kind_of(h_sig) {
+            .Some(.Event) => {
+                let st = win32_ntdll.nt_set_event(nt, h_sig, 0u64)
+                if st < 0i32 { w25_nt_to_win32_err(st.cast_unsigned()) } else { 0u32 }
+            }
+            .Some(.Mutex) => {
+                let st = win32_ntdll.nt_release_mutant(nt, h_sig, 0u64)
+                if st < 0i32 { w25_nt_to_win32_err(st.cast_unsigned()) } else { 0u32 }
+            }
+            .Some(.Semaphore) => {
+                let st = win32_ntdll.nt_release_semaphore(nt, h_sig, 1i32, 0u64)
+                if st < 0i32 { w25_nt_to_win32_err(st.cast_unsigned()) } else { 0u32 }
+            }
+            _ => win32_abi_core.ERROR_INVALID_HANDLE
+        }
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        e
+    } else { win32_abi_core.ERROR_INVALID_HANDLE }
+    if sig_err != 0u32 {
+        win32_rt_base.tls_set_last_error(sig_err)
+        return .Done(WAIT_FAILED_U32)
+    }
+    notify_sync_handle(h, h_sig)
+    w25_wait_lpc_port_unlocked(h, h_wait, timeout_ms, alertable)
+}
+
+priv fn w26_k32_should_notify_sync(id: u32, ok_nonzero: bool) -> bool {
+    if id == win32_kernel32.EXP_QUEUE_USER_APC
+        || id == win32_kernel32.EXP_CANCEL_IO
+        || id == win32_kernel32.EXP_CANCEL_IO_EX
+    {
+        return true
+    }
+    if !ok_nonzero { return false }
+    id == win32_kernel32.EXP_UNLOCK_FILE
+        || id == win32_kernel32.EXP_UNLOCK_FILE_EX
+        || id == win32_kernel32.EXP_WRITE_FILE
+}
+
+priv fn w26_check_msg_wait_passive(
+    h: RunnerHandle, count: u32, handles_va: u64,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    for pi in 0u64..count.to_u64() {
+        let phb: [u8; 8] = [0u8; 8]
+        let .Some(sva) = (try std.u64.checked_add(handles_va, pi * 8u64)).ok() else { break }
+        if !runner_subpage_read(h, sva, mut phb) { break }
+        let ph = std.bytes.load_u64_le(phb, 0u64)
+        if w25_is_passive_handle(ph) {
+            match w25_ntdll_c_internal(2u64, ph, 0u64, 0u64, 0u64, 0u64) {
+                .Some(4u64) => {
+                    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
+                    return false
+                }
+                .Some(0u64) | .Some(1u64) => {}
+                _ => {
+                    win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE)
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn w26_k32_pre_signal_passive(
+    h: RunnerHandle, h_sig: u64, h_wait: u64, timeout_ms: u32, alertable: u32,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    match w26_signal_and_wait_passive(h, h_sig, h_wait, timeout_ms, alertable) {
+        .Done(rc) => {
+            if rc == win32_kernel32.WAIT_IO_COMPLETION { let _ = deliver_pending_apcs(h) }
+            .Continue { rax: rc.to_u64() }
+        }
+        .Timeout => .Stop(.Fault { exit_code: EXIT_TIMEOUT, reason: "timeout in SignalObjectAndWait" })
+        .Exiting => .Stop(.ThreadExit { code: 0u32 })
+    }
+}
+
+priv fn w26_k32_post_hooks(
+    h: RunnerHandle, id: u32, args: win32_ntdll.Win64Args, rv: u64, is_ret: bool,
+) -> Option<WaitResult> needs { RunnerHostServices, RunnerThreadLocal } {
+    if is_ret && w26_k32_should_notify_sync(id, rv != 0u64) {
+        notify_sync_change(h)
+    }
+    if id == win32_kernel32.EXP_INIT_CRITSEC {
+        w26_cs_register(h, args.arg(0u64), 0u32)
+    } else if id == win32_kernel32.EXP_INIT_CRITSEC_SPIN && is_ret && rv != 0u64 {
+        w26_cs_register(h, args.arg(0u64), 0u32)
+    } else if id == win32_kernel32.EXP_INIT_CRITSEC_EX && is_ret && rv != 0u64 {
+        w26_cs_register(h, args.arg(0u64), args.u32(2u64))
+    } else if id == win32_kernel32.EXP_DELETE_CRITSEC {
+        w26_cs_unregister(h, args.arg(0u64))
+    } else if (id == win32_kernel32.EXP_MAP_VIEW_OF_FILE || id == win32_kernel32.EXP_MAP_VIEW_OF_FILE_EX)
+        && is_ret && rv != 0u64
+    {
+        w26_token_sec_on_map(h, args.arg(0u64), rv)
+    } else if id == win32_kernel32.EXP_UNMAP_VIEW_OF_FILE && is_ret && rv != 0u64 {
+        w26_token_sec_on_unmap(h, args.arg(0u64))
+    } else if is_ret && rv != 0u64
+        && (id == win32_kernel32.EXP_FIND_RESOURCE_W
+            || id == win32_kernel32.EXP_FIND_RESOURCE_A
+            || id == win32_kernel32.EXP_FIND_RESOURCE_EX_W
+            || id == win32_kernel32.EXP_FIND_RESOURCE_EX_A)
+        && args.arg(0u64) != 0u64
+        && runner_is_unloaded_module_addr(h, args.arg(0u64) & (std.u64.MAX ^ 3u64), 0u64)
+    {
+        win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_RESOURCE_DATA_NOT_FOUND)
+        return .Some(.Done(0u32))
+    } else if id == win32_kernel32.EXP_LOCK_FILE_EX && is_ret && rv == 0u64
+        && args.arg(5u64) != 0u64 && (args.u32(1u64) & 1u32) == 0u32
+        && win32_rt_base.tls_get_last_error() == 33u32
+        && w26_is_sync_file_handle(h, args.arg(0u64))
+    {
+        return .Some(w26_wait_sync_lock_file(
+            h, args.arg(0u64), args.u32(1u64), args.u32(2u64), args.u32(3u64), args.u32(4u64), args.arg(5u64),
+        ))
+    } else if id == win32_kernel32.EXP_READ_FILE && is_ret && rv == 0u64
+        && args.arg(4u64) == 0u64 && win32_rt_base.tls_get_last_error() == 121u32
+    {
+        let ms_tmo: Option<u32> = with_k32_slot(h) { mut slot =>
+            if slot is .Some(k32) { win32_kernel32.mailslot_read_timeout_ms(k32, args.arg(0u64)) } else { .None }
+        }
+        if ms_tmo is .Some(tmo) && tmo != 0u32 {
+            return .Some(w26_wait_sync_mailslot_read(
+                h, args.arg(0u64), args.arg(1u64), args.u32(2u64), args.arg(3u64), tmo,
+            ))
+        }
+    }
+    .None
 }

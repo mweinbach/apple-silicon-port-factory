@@ -102,7 +102,31 @@ priv fn wave_op_vfs(
             10u64 => wave_call_export_op(h, "kernel32.dll", "SetEndOfFile", req, mut rep)
             11u64 => wave_call_export_op(h, "kernel32.dll", "GetFileInformationByHandle", req, mut rep)
             12u64 => wave_call_export_op(h, "kernel32.dll", "GetFileType", req, mut rep)
-            13u64 => wave_call_export_op(h, "kernel32.dll", "GetFinalPathNameByHandleW", req, mut rep)
+            13u64 => {
+                // Shard VFS bridges (`wb_vfs_final_path`, `wh_file_final_path`,
+                // `get_file_win_path`, `wb_v2_final_path_w`) call subop 13 with
+                // `flags == 0` expecting the unprefixed canonical `f.win_path`
+                // (`C:\...`), whereas Win32 `GetFinalPathNameByHandleW` adds the
+                // `\\?\` prefix for `VOLUME_NAME_DOS` (`0`).
+                let .Some(args) = wave_collect_op_args(req, 4u32) else {
+                    return port_wave_abi.WAVE_HOST_INVALID_ARG
+                }
+                let flags = if args.len() > 3u64 { args[3] } else { 0u64 }
+                if flags == 0u64 {
+                    let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+                        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+                    }
+                    let fh = if args.len() > 0u64 { args[0] } else { 0u64 }
+                    let dst = if args.len() > 1u64 { args[1] } else { 0u64 }
+                    let cap = if args.len() > 2u64 { (args[2] & 0xFFFF_FFFFu64).to_u32() } else { 0u32 }
+                    let n = win32_kernel32.get_final_path_name_by_handle_w(nt, fh, dst, cap)
+                    put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                    rep.r0 = n.to_u64()
+                    port_wave_abi.WAVE_HOST_OK
+                } else {
+                    wave_call_export_op(h, "kernel32.dll", "GetFinalPathNameByHandleW", req, mut rep)
+                }
+            }
             14u64 => wave_call_export_op(h, "ntdll.dll", "NtQueryInformationFile", req, mut rep)
             15u64 => wave_call_export_op(h, "ntdll.dll", "NtSetInformationFile", req, mut rep)
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
@@ -312,6 +336,9 @@ priv fn wave_op_handles_sync(
                     let ring_opt = win32_kernel32.iocp_acquire_ring(k32, req.a0)
                     let is_job = ring_opt.is_none() && win32_kernel32.is_job_handle(k32, req.a0)
                     let is_ms = ring_opt.is_none() && !is_job && win32_kernel32.is_mailslot_handle(k32, req.a0)
+                    let pipe_meta: Option<(u32, u32)> = if ring_opt.is_none() && !is_job && !is_ms {
+                        win32_kernel32.pipe_handle_access_flags(k32, req.a0)
+                    } else { Option<(u32, u32)>.None }
                     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
                     if ring_opt is .Some(rv) {
                         win32_kernel32.iocp_release_ring(rv)
@@ -326,6 +353,11 @@ priv fn wave_op_handles_sync(
                         rep.r0 = 1u64
                         rep.r1 = wave_handle_kind_code(.File)
                         rep.r2 = 0u64
+                        rep.r3 = 1u64
+                    } else if pipe_meta is .Some((pacc, _)) {
+                        rep.r0 = 1u64
+                        rep.r1 = wave_handle_kind_code(.File)
+                        rep.r2 = pacc.to_u64()
                         rep.r3 = 1u64
                     } else {
                         rep.r0 = 0u64

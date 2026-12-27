@@ -256,7 +256,9 @@ priv fn read_console_impl(
     if state.console_input.pending.is_empty() && !state.console_input.records.is_empty() {
         let line_mode = (state.console_in_mode & CON_ENABLE_LINE_INPUT) != 0u32
         let processed = (state.console_in_mode & CON_ENABLE_PROCESSED_INPUT) != 0u32
+        let insert = (state.console_in_mode & 0x20u32) != 0u32
         let line: Vec<u16> = Vec.new()
+        let cursor: u64 = 0u64
         let consumed: u64 = 0u64
         let total = state.console_input.records.len()
         while consumed < total {
@@ -264,11 +266,13 @@ priv fn read_console_impl(
             consumed += 1u64
             if !rec_is_down(rec) { continue }
             let ch = rec.words[7]
-            if ch == 0u16 { continue }
+            let vk = rec.words[5]
+            let ctrl = (rec.words[8] & 12u16) != 0u16
+            if ch == 0u16 && !line_mode { continue }
             let rep = if rec.words[4] == 0u16 { 1u16 } else { rec.words[4] }
             let done_line = for _ in 0u16..rep {
                 if line_mode {
-                    if ch == 13u16 {
+                    if ch == 13u16 || (ch == 0u16 && vk == 13u16) {
                         let exe = current_input_exe(state)
                         if !line.is_empty() {
                             console_push_history_line(mut state, exe.view_of(), line.view_of())
@@ -279,9 +283,53 @@ priv fn read_console_impl(
                         if processed { state.console_input.pending.push(10u16) }
                         break true
                     } else if ch == 8u16 && processed {
-                        let _ = (try line.pop()).is_ok()
+                        if cursor > 0u64 {
+                            cursor -= 1u64
+                            let _ = (try line.remove(cursor)).is_ok()
+                        }
+                    } else if ch == 27u16 {
+                        line.clear()
+                        cursor = 0u64
+                    } else if ch == 0u16 {
+                        match vk {
+                            0x1Bu16 => { line.clear(); cursor = 0u64 }
+                            0x23u16 => {
+                                if ctrl {
+                                    line = line.slice(0u64, cursor)
+                                } else {
+                                    cursor = line.len()
+                                }
+                            }
+                            0x24u16 => {
+                                if ctrl && cursor > 0u64 {
+                                    line = line.slice(cursor, line.len())
+                                }
+                                cursor = 0u64
+                            }
+                            0x25u16 => {
+                                if cursor > 0u64 { cursor -= 1u64 }
+                            }
+                            0x27u16 => {
+                                if cursor < line.len() { cursor += 1u64 }
+                            }
+                            0x2Du16 => { insert = !insert }
+                            0x2Eu16 => {
+                                if cursor < line.len() {
+                                    let _ = (try line.remove(cursor)).is_ok()
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if !insert && cursor < line.len() {
+                        line[cursor] = ch
+                        cursor += 1u64
                     } else {
-                        line.push(ch)
+                        let next_line: Vec<u16> = Vec.with_capacity(line.len() + 1u64)
+                        for li in 0u64..cursor { next_line.push(line[li]) }
+                        next_line.push(ch)
+                        for li in cursor..line.len() { next_line.push(line[li]) }
+                        line = move next_line
+                        cursor += 1u64
                     }
                 } else {
                     state.console_input.pending.push(ch)

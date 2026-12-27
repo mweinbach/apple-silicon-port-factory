@@ -351,6 +351,45 @@ pub fn passive_duplicate(
     STATUS_SUCCESS
 }
 
+/// Open a new handle to a passive process registered in `st.passive.pid_map`.
+/// Returns `.None` when `pid` is not a live passive process, or `.Some(ntstatus)`.
+pub fn passive_open_process(
+    mut st: NtdllCState,
+    pid: u32,
+    desired: u32,
+    inherit: bool,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, NtdllCHost } {
+    let proc_id = st.passive.pid_map.lookup(pid)?
+    if out_va == 0u64 || !probe_write(out_va, 8u64) { return .Some(STATUS_ACCESS_VIOLATION) }
+    let access: u32 = if (desired & 0x1200_0000u32) != 0u32 {
+        0x001F_FFFFu32
+    } else {
+        let m = desired & 0x001F_FFFFu32
+        if (desired & 0x8000_0000u32) != 0u32 { m = m | 0x0002_0410u32 }
+        if (desired & 0x4000_0000u32) != 0u32 { m = m | 0x0002_0028u32 }
+        if (desired & 0x2000_0000u32) != 0u32 { m = m | 0x0012_0000u32 }
+        if (m & 0x0400u32) != 0u32 { m = m | 0x1000u32 }
+        m
+    }
+    let .Some(p_val) = st.passive.procs.remove(proc_id) else { return .None }
+    let p = p_val
+    p.handles += 1u32
+    st.passive.procs.insert(proc_id, move p)
+    let hflags: u32 = if inherit { 1u32 } else { 0u32 }
+    let nh = alloc_handle(mut st, HANDLE_PREFIX_PASSIVE_PROC, hflags)
+    st.passive.grants.insert(nh, PassiveGrant { is_process: true, target_id: proc_id, access })
+    wr_u64_raw(out_va, nh)
+    .Some(STATUS_SUCCESS)
+}
+
+/// Return a stable identity token for a live passive section or process handle.
+pub fn passive_object_id(st: NtdllCState, handle: u64) -> Option<u64> {
+    let g = st.passive.grants.lookup(handle)?
+    let tag: u64 = if g.is_process { 2u64 } else { 3u64 }
+    .Some((tag << 48u32) | g.target_id.to_u64())
+}
+
 pub fn passive_drain_released_locks(mut st: NtdllCState) needs { NtdllCHost } {
     if st.passive.released_paths.is_empty() { return }
     let paths = std.mem.replace(mut st.passive.released_paths, [])
@@ -571,6 +610,17 @@ pub fn passive_query_object(st: NtdllCState, handle: u64, flags: u32) -> Option<
     }
 }
 
+/// Probe wait state of a passive process handle:
+/// `0` = not signaled, `1` = signaled (terminated), `2` = invalid handle,
+/// `3` = not a process handle, `4` = missing `SYNCHRONIZE` (`0x0010_0000`).
+pub fn passive_proc_wait_state(st: NtdllCState, handle: u64) -> u64 {
+    let .Some(g) = st.passive.grants.lookup(handle) else { return 2u64 }
+    if !g.is_process { return 3u64 }
+    if (g.access & 0x0010_0000u32) == 0u32 { return 4u64 }
+    let .Some(p) = st.passive.procs.get_view(g.target_id) else { return 2u64 }
+    if p.exit_code.is_some() { 1u64 } else { 0u64 }
+}
+
 pub fn passive_terminate(mut st: NtdllCState, handle: u64, code: u32) -> Option<u32> {
     let .Some(g) = st.passive.grants.lookup(handle) else { return .None }
     if !g.is_process { return .None }
@@ -620,7 +670,7 @@ pub fn passive_query(
             return .Some(STATUS_INVALID_INFO_CLASS)
         }
     } else if g.is_process && !is_section_query {
-        if (g.access & PASSIVE_QUERY) == 0u32 { return .Some(STATUS_ACCESS_DENIED) }
+        if (g.access & (PASSIVE_QUERY | 0x0400u32)) == 0u32 { return .Some(STATUS_ACCESS_DENIED) }
         let .Some(p) = st.passive.procs.get_view(g.target_id) else { return .Some(STATUS_INVALID_HANDLE) }
         if class == 0u32 {
             vec_put_u32_le(mut data, 0u64, p.exit_code ?? 0x103u32)

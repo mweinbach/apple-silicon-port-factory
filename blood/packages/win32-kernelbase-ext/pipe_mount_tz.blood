@@ -231,6 +231,8 @@ priv fn op_notify_mount_mgr(
     vol_va: u64,
     adding: i32,
 ) needs { port_guest_mem.GuestMemSys, KernelbaseExtHost, win32_rt_base.GuestIo } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     let .Ok(dir) = read_guest_wide_str(dir_va, MAX_MOUNT_NAME_CHARS + 1u64) else { return }
     let .Ok(vol) = read_guest_wide_str(vol_va, MAX_MOUNT_NAME_CHARS + 1u64) else { return }
     let drive_mask = KernelbaseExtHost.configured_drives_mask()
@@ -254,8 +256,8 @@ priv fn op_notify_mount_mgr(
         }
         if matches {
             let _ = st.mount_points.remove(folder.key)
-            KernelbaseExtHost.notify_mount_point(src_nt, tgt_nt, false)
         }
+        KernelbaseExtHost.notify_mount_point(src_nt, tgt_nt, false)
     }
 }
 

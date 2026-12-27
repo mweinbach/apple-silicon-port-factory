@@ -159,6 +159,27 @@ priv fn wh_w25_read_ntdll_c_ui(
     }
 }
 
+priv fn wh_w25_ntdll_c_object_id(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    handle: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    defer port_wave_abi.shared_table_release(move sh)
+    sh.with { tbl =>
+        match tbl.claim<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, 0u64) {
+            .Claimed { lease, value } => {
+                let out: Option<u64> = if value.is_empty() {
+                    .None
+                } else {
+                    win32_ntdll_c.object_identity(value[0], handle)
+                }
+                tbl.release<Vec<win32_ntdll_c.NtdllCState>>(SLOT_NTDLL_C, move lease, move value)
+                out
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
 priv fn wh_w25_query_ntdll_c_object(
     move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     handle: u64,
@@ -961,9 +982,27 @@ priv fn wh_w25_query_backtraces(
 
 priv fn wh_w25_snapshot_locks() -> Vec<win32_ntdll_c.HostLockSnapshot> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let empty: [u8; 0] = []
-    let (rc, _rep, _raw) = wh_call_bufs_auto(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 22u64, 0u16, 0u64, 0u64, 0u64, empty, 256u64)
-    if rc != port_wave_abi.WAVE_HOST_OK { return [] }
-    []
+    let (rc, rep, raw) = wh_call_bufs_auto(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 22u64, 0u16, 0u64, 0u64, 0u64, empty, 512u64)
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return [] }
+    let n = std.num.min(rep.r0, raw.len() / 48u64)
+    let out: Vec<win32_ntdll_c.HostLockSnapshot> = Vec.with_capacity(n)
+    let rv = raw.view_of()
+    for i in 0u64..n {
+        let off = i * 48u64
+        out.push(win32_ntdll_c.HostLockSnapshot {
+            address: std.bytes.load_u64_le(rv, off + 0u64)
+            lock_type: std.bytes.load_u16_le(rv, off + 8u64)
+            creator_backtrace_index: std.bytes.load_u16_le(rv, off + 10u64)
+            owning_thread: std.bytes.load_u64_le(rv, off + 16u64)
+            lock_count: std.bytes.load_u32_le(rv, off + 24u64).cast_signed()
+            contention_count: std.bytes.load_u32_le(rv, off + 28u64)
+            entry_count: std.bytes.load_u32_le(rv, off + 32u64)
+            recursion_count: std.bytes.load_u32_le(rv, off + 36u64).cast_signed()
+            waiting_shared: std.bytes.load_u32_le(rv, off + 40u64)
+            waiting_exclusive: std.bytes.load_u32_le(rv, off + 44u64)
+        })
+    }
+    move out
 }
 
 priv fn wh_w25_process_granted_access(h: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

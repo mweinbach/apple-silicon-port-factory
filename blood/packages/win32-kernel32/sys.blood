@@ -408,6 +408,44 @@ priv fn win_path_to_native_nt(raw: str) -> str {
     "\\Device\\HarddiskVolume1\\$p"
 }
 
+pub fn get_final_path_name_by_handle_w_ex(
+    nt: win32_ntdll.NtdllState,
+    h_file: u64,
+    dst_va: u64,
+    cap: u32,
+    flags: u32,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    let vol = flags & 0x7u32
+    let valid_vol = vol == 0u32 || vol == 1u32 || vol == 2u32 || vol == 4u32
+    if (flags & (std.u32.MAX ^ 0xFu32)) != 0u32 || !valid_vol {
+        set_last_error_raw(ERROR_INVALID_PARAMETER)
+        return 0
+    }
+    match nt.handles.get(h_file) {
+        .Some(.File(f)) => {
+            let wp = f.win_path
+            let formatted: str = if vol == 0u32 {
+                if wp.starts_with("\\\\?\\") { wp.clone() } else { "\\\\?\\$wp" }
+            } else if vol == 1u32 {
+                let rs: u64 = if wp.len() >= 2u64 { 2u64 } else { wp.len() }
+                while rs < wp.len() && wp.byte(rs) == '\\' { rs += 1u64 }
+                "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\${wp[rs..wp.len()]}"
+            } else if vol == 2u32 {
+                win_path_to_native_nt(wp)
+            } else if wp.len() <= 2u64 {
+                "\\"
+            } else {
+                wp[2u64..wp.len()].clone()
+            }
+            write_sized_wstr(dst_va, cap, formatted, false)
+        }
+        _ => {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            0
+        }
+    }
+}
+
 /// `GetSystemInfo(lpSystemInfo)`. Strictly unaligned-safe 48-byte Win64 `SYSTEM_INFO`.
 pub fn get_system_info(
     nt: win32_ntdll.NtdllState,

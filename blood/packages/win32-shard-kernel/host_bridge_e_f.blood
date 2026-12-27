@@ -1046,12 +1046,27 @@ priv layer WaveKernel32FHost(
     fn vm_alloc_extended(
         addr: u64, size: u64, ty: u32, prot: u32, low: u64, high: u64, align: u64,
     ) -> u64 fails { win32_kernel32_f.HostWin32Error } {
-        if low != 0u64 || high != 0u64 || align != 0u64 {
-            fail win32_kernel32_f.HostWin32Error { code: WB_ERR_NOT_SUPPORTED }
+        if low == 0u64 && high == 0u64 && align == 0u64 {
+            let base = wb_vm_alloc(addr, size, ty, prot)
+            if base == 0u64 { fail win32_kernel32_f.HostWin32Error { code: wb_last_err_or(WB_ERR_NOT_ENOUGH_MEMORY) } }
+            return base
         }
-        let base = wb_vm_alloc(addr, size, ty, prot)
-        if base == 0u64 { fail win32_kernel32_f.HostWin32Error { code: wb_last_err_or(WB_ERR_NOT_ENOUGH_MEMORY) } }
-        base
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_VM_ALLOC)
+        req.subop = 1u64
+        req.a0 = addr
+        req.a1 = size
+        req.a2 = ty.to_u64()
+        req.a3 = prot.to_u64()
+        req.a4 = low
+        req.a5 = high
+        req.a6 = align
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let rc = port_wave_abi.host_call(mut req, mut rep)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 {
+            let code = wb_ntstatus_to_dos(rep.ntstatus, true) ?? wb_last_err_or(WB_ERR_NOT_ENOUGH_MEMORY)
+            fail win32_kernel32_f.HostWin32Error { code }
+        }
+        rep.r0
     }
 
     fn vm_free(addr: u64, size: u64, ty: u32) fails { win32_kernel32_f.HostWin32Error } {

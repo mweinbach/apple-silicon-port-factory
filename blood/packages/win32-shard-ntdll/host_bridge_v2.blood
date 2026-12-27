@@ -239,6 +239,22 @@ priv fn wh_v2_vm_lock_unlock(
     }
 }
 
+priv fn wh_v2_read_subpage(
+    va: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if len == 0u64 { return .Some([]) }
+    if va == 0u64 { return .None }
+    let empty: [u8; 0] = []
+    let out = Vec.zeroed_u8(len)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_READ_SUBPAGE)
+    req.a0 = va
+    req.a1 = len
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == len { .Some(move out) } else { .None }
+}
+
 priv fn wh_v2_vm_alloc_extended(
     proc_h: u64,
     base: u64,
@@ -248,14 +264,71 @@ priv fn wh_v2_vm_alloc_extended(
     ext_params: u64,
     ext_count: u32,
 ) -> win32_ntdll_core.VmRangeResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let fail_res = win32_ntdll_core.VmRangeResult { status: WH_ST_INVALID_PARAMETER, base: 0u64, size: 0u64 }
     if !wh_v2_is_self_process(proc_h) {
         return win32_ntdll_core.VmRangeResult { status: WH_ST_INVALID_HANDLE, base: 0u64, size: 0u64 }
     }
-    if ext_count != 0u32 && ext_params == 0u64 {
-        return win32_ntdll_core.VmRangeResult { status: WH_ST_INVALID_PARAMETER, base: 0u64, size: 0u64 }
+    if ext_count != 0u32 && (ext_params == 0u64 || ext_count > 6u32) {
+        return fail_res
     }
+    let low: u64 = 0u64
+    let high: u64 = 0u64
+    let align: u64 = 0u64
     if ext_count != 0u32 {
-        return win32_ntdll_core.VmRangeResult { status: WH_ST_NOT_SUPPORTED, base: 0u64, size: 0u64 }
+        let .Some(raw) = wh_v2_read_subpage(ext_params, ext_count.to_u64() * 16u64) else {
+            return win32_ntdll_core.VmRangeResult { status: WH_ST_ACCESS_VIOLATION, base: 0u64, size: 0u64 }
+        }
+        let rv = raw.view_of()
+        let seen: u32 = 0u32
+        let max_user: u64 = 0x0000_7FFF_FFFE_FFFFu64
+        for i in 0u64..ext_count.to_u64() {
+            let ty_flags = std.bytes.load_u64_le(rv, i * 16u64)
+            let value = std.bytes.load_u64_le(rv, i * 16u64 + 8u64)
+            let ty = wh_u32(ty_flags) & 0xFFu32
+            if ty < 1u32 || ty > 6u32 || (seen & (1u32 << ty)) != 0u32 {
+                return fail_res
+            }
+            seen = seen | (1u32 << ty)
+            if ty == 1u32 {
+                if value == 0u64 { return fail_res }
+                let .Some(rb) = wh_v2_read_subpage(value, 24u64) else {
+                    return win32_ntdll_core.VmRangeResult { status: WH_ST_ACCESS_VIOLATION, base: 0u64, size: 0u64 }
+                }
+                let rbv = rb.view_of()
+                let lo = std.bytes.load_u64_le(rbv, 0u64)
+                let hi = std.bytes.load_u64_le(rbv, 8u64)
+                let al = std.bytes.load_u64_le(rbv, 16u64)
+                if (al != 0u64 && ((al & (al - 1u64)) != 0u64 || al < 0x10000u64))
+                    || lo > max_user
+                    || (lo % 0x10000u64) != 0u64
+                    || hi > max_user
+                    || (hi != 0u64 && (hi <= lo || ((hi + 1u64) % 0x1000u64) != 0u64))
+                {
+                    return fail_res
+                }
+                low = lo
+                high = hi
+                align = al
+            } else if ty == 2u32 {
+            } else if ty == 5u32 && wh_u32(value) == 0u32 {
+            } else {
+                return fail_res
+            }
+        }
+    }
+    if base != 0u64 && (low != 0u64 || high != 0u64 || align != 0u64) {
+        return fail_res
+    }
+    if low != 0u64 || high != 0u64 || align != 0u64 {
+        let (rc, rep) = wh_w25_op_a8(
+            port_wave_abi.WAVE_OP_VM_ALLOC, 1u64,
+            base, size, alloc_type.to_u64(), page_prot.to_u64(), low, high, align, 0u64,
+        )
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.ntstatus == 0i32 && rep.r0 != 0u64 {
+            return win32_ntdll_core.VmRangeResult { status: WH_ST_SUCCESS, base: rep.r0, size: rep.r1 }
+        }
+        let st = if rep.ntstatus != 0i32 { rep.ntstatus } else { WH_ST_NO_MEMORY }
+        return win32_ntdll_core.VmRangeResult { status: st, base: 0u64, size: 0u64 }
     }
     let got = wh_vm_alloc(base, size, alloc_type, page_prot)
     if got == 0u64 {
@@ -513,6 +586,8 @@ priv fn wh_v2_spawn_native_child(
     let packed = std.bytes.Bytes.into_vec(move b)
     let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_PROCESS_CREATE)
     req.subop = 0u64
+    req.a0 = sreq.initial_suspend_count.to_u64()
+    req.a1 = sreq.process_handle_flags.to_u64() | (sreq.thread_handle_flags.to_u64() << 32u32)
     let rep = port_wave_abi.WaveHostRep.zero()
     let empty: [u8; 0] = []
     let rc = port_wave_abi.host_call_bufs(mut req, mut rep, packed.view_of(), mut empty)

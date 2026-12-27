@@ -165,8 +165,10 @@ priv layer WaveNtdllCoreHost(
         // which delegates straight back into `ntdll!NtCompareObjects`.
         let id1_opt: Option<(u64, u64)> = match wh_handle_identity(WH_SLOT_NTDLL_CORE, first) {
             .Some(v) => .Some(v)
-            .None => if win32_ntdll_c.is_owned_handle(first) && wh_w25_query_ntdll_c_object(sh.share(), first).is_some() {
-                .Some((0x200u64, first))
+            .None => if win32_ntdll_c.is_owned_handle(first) {
+                if wh_w25_ntdll_c_object_id(sh.share(), first) is .Some(cid) {
+                    .Some((0x200u64, cid))
+                } else { .None }
             } else { .None }
         }
         let .Some((k1, oid1)) = id1_opt else {
@@ -174,8 +176,10 @@ priv layer WaveNtdllCoreHost(
         }
         let id2_opt: Option<(u64, u64)> = match wh_handle_identity(WH_SLOT_NTDLL_CORE, second) {
             .Some(v) => .Some(v)
-            .None => if win32_ntdll_c.is_owned_handle(second) && wh_w25_query_ntdll_c_object(sh.share(), second).is_some() {
-                .Some((0x200u64, second))
+            .None => if win32_ntdll_c.is_owned_handle(second) {
+                if wh_w25_ntdll_c_object_id(sh.share(), second) is .Some(cid) {
+                    .Some((0x200u64, cid))
+                } else { .None }
             } else { .None }
         }
         let .Some((k2, oid2)) = id2_opt else {
@@ -377,6 +381,7 @@ priv layer WaveNtdllCoreHost(
             }
             return .None
         }
+        let extra_refs: u32 = 0u32
         if k == 2u64 {
             if wh_event_oid(handle) is .Some(oid) {
                 if wh_v2_sh_get_pair(WH_WIN32U_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
@@ -426,6 +431,11 @@ priv layer WaveNtdllCoreHost(
                         })
                     }
                 }
+                if wh_v2_sh_get_pair(WH_WIN32U_SHK_SHARED_RES_HANDLE, oid) is .Some((sres_id, _)) && sres_id != 0u64 {
+                    if wh_v2_sh_get_pair(WH_WIN32U_SHK_W26_SHARED_EXTRA_REFS, sres_id) is .Some((er, _)) {
+                        extra_refs = wh_u32(er)
+                    }
+                }
             }
         }
         if k == 13u64 {
@@ -448,7 +458,7 @@ priv layer WaveNtdllCoreHost(
             flags
             granted_access: access
             handle_count: hc
-            pointer_count: hc
+            pointer_count: std.u32.saturating_add(hc, extra_refs)
             has_type_mapping: false
             pool_type: 0u32
             generic_mapping: [0u32; 4]

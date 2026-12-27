@@ -645,6 +645,62 @@ pub fn peek_work_item_full_for_async(
     }
 }
 
+pub fn peek_wait_item_for_async(
+    state: Kernel32State,
+    pwa: u64,
+) -> Option<(u64, u64, u64, u64)> {
+    let raw = untag_tp_handle(pwa)?
+    match state.tp_objects.get(raw) {
+        .Some(.Wait(wt)) => .Some((wt.callback_va, wt.context, wt.pool, wt.cleanup_group))
+        _ => .None
+    }
+}
+
+pub fn set_threadpool_wait_armed(
+    mut state: Kernel32State,
+    pwa: u64,
+    h: u64,
+    armed: bool,
+) -> bool {
+    let .Some(raw) = untag_tp_handle(pwa) else { return false }
+    let ok = false
+    let _ = state.tp_objects.get_mut(raw) { mut obj =>
+        if obj is .Wait(wt) {
+            obj = .Wait(TpWaitEntry {
+                callback_va: wt.callback_va
+                context: wt.context
+                pool: wt.pool
+                cleanup_group: wt.cleanup_group
+                cancel_callback: wt.cancel_callback
+                armed
+                wait_handle: if armed { h } else { 0u64 }
+                deadline: .Unset
+            })
+            ok = true
+        }
+    }
+    ok
+}
+
+@overflow(wrap)
+pub fn parse_tp_wait_timeout_ms(
+    timeout_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, std.sys.Clock, win32_abi_core.RuntimeClock } {
+    if timeout_va == 0u64 { return 0xFFFF_FFFFu32 }
+    let .Some(raw) = guest_read_u64(timeout_va) else { return 0xFFFF_FFFFu32 }
+    let signed = raw.cast_signed()
+    if signed == 0i64 { return 0u32 }
+    let hns: u64 = if signed < 0i64 {
+        tp_neg_i64_mag(signed)
+    } else {
+        let now_ft = win32_ntdll.current_system_filetime()
+        if raw <= now_ft { return 0u32 }
+        raw - now_ft
+    }
+    let ms = std.u64.saturating_add(hns, 9_999u64) / 10_000u64
+    if ms >= 0xFFFF_FFFEu64 { 0xFFFF_FFFEu32 } else { ms.to_u32() }
+}
+
 /// Validate an optional `TP_CALLBACK_ENVIRON` pointer and return its cleanup group
 /// handle (`0` when absent or no cleanup group is attached).
 pub fn parse_tp_env_cleanup_group(

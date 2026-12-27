@@ -41,8 +41,10 @@
 #include <crt_externs.h>
 #include <mach/mach_vm.h>
 #endif
+#include <sys/event.h>
 #include <sys/sysctl.h>
 #include <sys/ucontext.h>
+#include <time.h>
 #endif
 
 #if !defined(MAP_ANON) && defined(MAP_ANONYMOUS)
@@ -1915,6 +1917,102 @@ int32_t aspf_file_statvfs(
     *out_blocks = (uint64_t)sv.f_blocks;
     *out_bfree = (uint64_t)sv.f_bfree;
     *out_bavail = (uint64_t)sv.f_bavail;
+    return 0;
+}
+
+int32_t aspf_file_kqueue_create(void) {
+#if defined(__APPLE__)
+    int kq = kqueue();
+    if (kq < 0) {
+        return -errno;
+    }
+    int flags = fcntl(kq, F_GETFD, 0);
+    if (flags >= 0) {
+        (void)fcntl(kq, F_SETFD, flags | FD_CLOEXEC);
+    }
+    return (int32_t)kq;
+#else
+    return -ENOSYS;
+#endif
+}
+
+int32_t aspf_file_kqueue_watch_vnode(int32_t kq, const uint8_t *path, uint64_t path_len) {
+#if defined(__APPLE__)
+    if (kq < 0 || path == NULL || path_len == 0) {
+        return -EINVAL;
+    }
+    char buf[4096];
+    if (path_len >= sizeof(buf)) {
+        return -ENAMETOOLONG;
+    }
+    if (memchr(path, '\0', (size_t)path_len) != NULL) {
+        return -EINVAL;
+    }
+    memcpy(buf, path, (size_t)path_len);
+    buf[path_len] = '\0';
+    int oflags = O_RDONLY | O_CLOEXEC;
+#ifdef O_EVTONLY
+    oflags = O_EVTONLY | O_CLOEXEC;
+#endif
+    int fd;
+    do {
+        fd = open(buf, oflags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return -errno;
+    }
+    struct kevent ev;
+    uint32_t fflags = NOTE_WRITE | NOTE_DELETE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_RENAME | NOTE_REVOKE;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0, NULL);
+    int rc;
+    do {
+        rc = kevent((int)kq, &ev, 1, NULL, 0, NULL);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    return (int32_t)fd;
+#else
+    (void)kq;
+    (void)path;
+    (void)path_len;
+    return -ENOSYS;
+#endif
+}
+
+int32_t aspf_file_kqueue_poll(int32_t kq, uint32_t timeout_ms) {
+#if defined(__APPLE__)
+    if (kq < 0) {
+        return -EBADF;
+    }
+    struct timespec ts;
+    ts.tv_sec = (time_t)(timeout_ms / 1000u);
+    ts.tv_nsec = (long)((timeout_ms % 1000u) * 1000000u);
+    struct kevent out;
+    int rc;
+    do {
+        rc = kevent((int)kq, NULL, 0, &out, 1, &ts);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        return -errno;
+    }
+    return rc > 0 ? 1 : 0;
+#else
+    (void)kq;
+    (void)timeout_ms;
+    return -ENOSYS;
+#endif
+}
+
+int32_t aspf_file_kqueue_close(int32_t fd) {
+    if (fd < 0) {
+        return 0;
+    }
+    if (close((int)fd) != 0) {
+        return -errno;
+    }
     return 0;
 }
 

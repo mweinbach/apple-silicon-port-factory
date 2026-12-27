@@ -34,7 +34,7 @@ pub const NTUSER_THUNK_END: u64 = NTUSER_THUNK_BASE + (NTUSER_THUNK_COUNT * DISP
 /// Non-exported internal host-bridge hook VA band (`0xFFFF_4000_1E02_0000`, stride 16).
 pub const INTERNAL_HOOK_BASE: u64 = DISPATCH_BASE + 0x0002_0000u64
 /// Number of internal non-exported hook slots (not registered in `DllRegistry`).
-pub const INTERNAL_HOOK_COUNT: u64 = 19u64
+pub const INTERNAL_HOOK_COUNT: u64 = 20u64
 
 /// Offset from `rsp` to the 5th Win64 argument (`x86_interp.HostCall`).
 pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
@@ -441,6 +441,22 @@ pub fn query_object_info(st: NtdllCState, handle: u64) -> Option<OwnedObjectInfo
         return passive_query_object(st, handle, flags)
     }
     .None
+}
+
+/// Return a stable underlying object identity for `NtCompareObjects` on live
+/// `win32_ntdll_c`-owned handles (so duplicated ALPC port and passive handles
+/// compare equal to their source handle and unequal to distinct objects).
+pub fn object_identity(st: NtdllCState, handle: u64) -> Option<u64> {
+    if st.destroyed { return .None }
+    let prefix = handle & HANDLE_KIND_MASK
+    if prefix == HANDLE_PREFIX_PORT {
+        let pid = lpc_port_id(st, handle)?
+        return .Some((1u64 << 48u32) | (pid & 0x0000_FFFF_FFFF_FFFFu64))
+    }
+    if prefix == HANDLE_PREFIX_PASSIVE_SEC || prefix == HANDLE_PREFIX_PASSIVE_PROC {
+        return passive_object_id(st, handle)
+    }
+    if has_live_handle(st, handle) { .Some(handle) } else { .None }
 }
 
 /// Update `HANDLE_FLAG_*` bits for a live `win32_ntdll_c`-owned handle.

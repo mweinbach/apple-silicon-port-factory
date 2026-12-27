@@ -154,6 +154,7 @@ priv struct NamedPipeServer {
     pending_event: u64
     pending_skip_iocp: bool
     pending_handle: u64
+    pending_tid: u32 = 0u32
 }
 
 priv struct NamedPipeClient {
@@ -548,6 +549,7 @@ priv fn try_open_named_pipe(
     srv.pending_event = 0u64
     srv.pending_skip_iocp = false
     srv.pending_handle = 0u64
+    srv.pending_tid = 0u32
     state.named_pipes.servers.insert(chosen_sid, move srv)
     state.named_pipes.conns.insert(conn_id, NamedPipeConn {
         s2c: NamedPipeBuf.new()
@@ -591,6 +593,7 @@ priv fn np_cancel_pending_connect(
     srv.pending_event = 0u64
     srv.pending_skip_iocp = false
     srv.pending_handle = 0u64
+    srv.pending_tid = 0u32
     complete_overlapped_io(nt, ov, ev, STATUS_CANCELLED_NP, 0u64)
     true
 }
@@ -688,6 +691,7 @@ pub fn connect_named_pipe_with_iosb(
         srv.pending_event = h_ev
         srv.pending_skip_iocp = (raw_ev & 1u64) != 0u64
         srv.pending_handle = h_pipe
+        srv.pending_tid = get_current_thread_id()
         state.named_pipes.servers.insert(sid, move srv)
         set_last_error_raw(win32_abi_core.ERROR_IO_PENDING)
         return 0u32
@@ -1383,6 +1387,9 @@ pub fn cancel_io_with_state(
         set_last_error_raw(ERROR_INVALID_HANDLE)
         return 0u32
     }
+    if pipe_cancel_io(mut state, nt, h_file, 0u64).is_some() {
+        return 1u32
+    }
     if np_cancel_io(mut state, nt, h_file, 0u64).is_some() {
         return 1u32
     }
@@ -1402,6 +1409,11 @@ pub fn cancel_io_ex_with_state(
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if h_file == 0u64 {
         set_last_error_raw(ERROR_INVALID_HANDLE)
+        return 0u32
+    }
+    if pipe_cancel_io(mut state, nt, h_file, lp_overlapped) is .Some(any) {
+        if any { return 1u32 }
+        set_last_error_raw(1168u32)
         return 0u32
     }
     if np_cancel_io(mut state, nt, h_file, lp_overlapped) is .Some(true) {

@@ -641,7 +641,7 @@ priv fn t4_sys_kernel_state(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
             rep.r0 = out_cnt
             wave_write_host_bytes(req, mut rep, out_packed.view_of())
         }
-        22u64 => t4_ok(mut rep, 0u64)
+        22u64 => w26_t4_snapshot_locks(h, req, mut rep)
         23u64 => {
             let own = t4_with_kstate(ctx) { st => st.debug_buf_owners.lookup(req.a0) } ?? .None
             if own is .Some(v) {
@@ -691,15 +691,9 @@ priv fn t4_sys_kernel_state(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mu
         31u64 => {
             let tid = u32_lo(req.a0)
             if tid == 0u32 { return t4_ok(mut rep, 0u64) }
-            let _ = t4_with_kstate(ctx) { mut st =>
-                st.sync_io_seq = std.u64.wrapping_add(st.sync_io_seq, 1u64)
-                let sq = st.sync_io_seq
-                st.sync_io_cancel_tid.insert(tid, sq)
-                st.alerts.insert(tid, true)
-            }
-            t4_wake_notify_all(h, T4_WAKE_TAG_ALERT | tid.to_u64())
-            notify_sync_change(h)
-            t4_ok(mut rep, 1u64)
+            let hit = w26_cancel_sync_io(h, tid, req.a1 != 0u64, req.a2)
+            if hit { t4_wake_notify_all(h, T4_WAKE_TAG_ALERT | tid.to_u64()) }
+            t4_ok(mut rep, if hit { 1u64 } else { 0u64 })
         }
         32u64 => t4_kstate_wait_debug(ctx, h, req.a0, req.a1 != 0u64, req.a2 != 0u64, req.a3.cast_signed(), mut rep)
         33u64 => {
@@ -1221,8 +1215,7 @@ priv fn t4_sys_vm_heap_io(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut 
             if filter == 0u32 { return t4_ok(mut rep, T4_ST_INVALID_PARAM) }
             if iosb == 0u64 || !runner_subpage_probe(h, iosb, 16u64, true) { return t4_ok(mut rep, T4_ST_ACCESS_VIOLATION) }
             if buf != 0u64 && bsz > 0u64 && !runner_subpage_probe(h, buf, bsz, true) { return t4_ok(mut rep, T4_ST_ACCESS_VIOLATION) }
-            // `port-guest-mem` does not expose Darwin kqueue EVFILT_VNODE; fail honestly.
-            t4_ok(mut rep, T4_ST_NOT_SUPPORTED)
+            w26_t4_notify_change_dir(h, req, mut rep)
         }
         port_wave_abi.WAVE_OP_IOCP_OP => {
             if req.subop != 10u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }

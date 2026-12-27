@@ -1285,6 +1285,216 @@ pub fn nt_allocate_virtual_memory(
     STATUS_SUCCESS
 }
 
+/// Helper: slice and rebase `extents` (covering `[0, orig_size)`) onto `[sub_start, sub_end)`.
+priv fn slice_vm_extents(extents: [VmExtent], sub_start: u64, sub_end: u64) -> Vec<VmExtent> {
+    let out: Vec<VmExtent> = Vec.with_capacity(4)
+    for e in extents {
+        let e_end = e.offset + e.len
+        let lo = std.num.max(e.offset, sub_start)
+        let hi = std.num.min(e_end, sub_end)
+        if hi > lo {
+            out.push(VmExtent {
+                offset: lo - sub_start
+                len: hi - lo
+                state: e.state
+                protect: e.protect
+            })
+        }
+    }
+    move out
+}
+
+priv fn slice_vm_dirty_pages(dirty: Set<u64>, sub_start: u64, sub_end: u64, hp: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if dirty.is_empty() || hp == 0u64 { return move out }
+    let first_pg = sub_start / hp
+    let last_pg = (sub_end - 1u64) / hp
+    let items = dirty.items_view()
+    for i in 0u64..items.len() {
+        let pg = items[i]
+        if pg >= first_pg && pg <= last_pg {
+            let _ = out.insert(pg - first_pg)
+        }
+    }
+    move out
+}
+
+/// Allocate a private virtual-memory region within `[low, high]` aligned to
+/// `max(align, AllocationGranularity)` (scanning descending when `MEM_TOP_DOWN`
+/// is set). Used by `NtAllocateVirtualMemoryEx` and `VirtualAlloc2`.
+pub fn nt_allocate_virtual_memory_bounded(
+    mut state: NtdllState,
+    req_base: u64,
+    req_size: u64,
+    alloc_type: u32,
+    protect: u32,
+    low: u64,
+    high: u64,
+    align: u64,
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys } {
+    let has_req = low != 0u64 || high != 0u64 || align != 0u64
+    if req_base != 0u64 && has_req {
+        return (STATUS_INVALID_PARAMETER, 0u64, 0u64)
+    }
+    if req_size == 0u64 || (alloc_type & (std.u32.MAX ^ WIN_ALLOC_TYPE_MASK)) != 0u32 {
+        return (STATUS_INVALID_PARAMETER, 0u64, 0u64)
+    }
+    let want_commit = (alloc_type & MEM_COMMIT) != 0u32
+    let want_reserve = (alloc_type & MEM_RESERVE) != 0u32
+    let want_write_watch = (alloc_type & MEM_WRITE_WATCH) != 0u32
+    let want_top_down = (alloc_type & MEM_TOP_DOWN) != 0u32
+    if (!want_reserve && !want_commit) || (want_write_watch && !want_reserve) || (alloc_type & (MEM_RESET | MEM_RESET_UNDO | MEM_LARGE_PAGES)) != 0u32 {
+        return (STATUS_INVALID_PARAMETER, 0u64, 0u64)
+    }
+    if !is_valid_page_protect(protect) || is_writecopy_protect(protect) {
+        return (STATUS_INVALID_PAGE_PROTECTION, 0u64, 0u64)
+    }
+    let hp = state.vm.host_page_size
+    let gran = std.num.max(ALLOCATION_GRANULARITY, hp)
+    let eff_align = if align == 0u64 { gran } else { std.num.max(align, gran) }
+    if (eff_align & (eff_align - 1u64)) != 0u64 {
+        return (STATUS_INVALID_PARAMETER, 0u64, 0u64)
+    }
+    let .Some(lsize) = align_up64(req_size, GUEST_PAGE_SIZE) else {
+        return (STATUS_INVALID_PARAMETER, 0u64, 0u64)
+    }
+    let .Some(hlen) = align_up64(lsize, gran) else {
+        return (STATUS_NO_MEMORY, 0u64, 0u64)
+    }
+    let max_user: u64 = 0x0000_7FFF_FFFE_FFFFu64
+    let lo_bound = if low == 0u64 { gran } else { low }
+    let hi_bound = if high == 0u64 { max_user } else { high }
+    if lo_bound > hi_bound || hi_bound > max_user || (hi_bound - lo_bound) < lsize - 1u64 {
+        return (STATUS_NO_MEMORY, 0u64, 0u64)
+    }
+    let hi_excl = if hi_bound < std.u64.MAX { hi_bound + 1u64 } else { std.u64.MAX }
+    let chosen: Option<u64> = .None
+    if want_top_down {
+        let max_cand = align_down64(hi_excl - lsize, eff_align)
+        let cand = max_cand
+        for _ in 0u32..4096u32 {
+            if cand < lo_bound { break }
+            let blocked = false
+            for i in 0u64..state.vm.allocs.len() {
+                let ex = state.vm.allocs[i]
+                if ranges_overlap(cand, hlen, ex.base, ex.host_len) {
+                    blocked = true
+                    if ex.base < hlen {
+                        cand = 0u64
+                    } else {
+                        let jump = align_down64(ex.base - hlen, eff_align)
+                        cand = if jump < cand { jump } else if cand >= eff_align { cand - eff_align } else { 0u64 }
+                    }
+                    break
+                }
+            }
+            if !blocked {
+                if guest_vm_alloc_none(cand, hlen) is .Some(got) {
+                    if got == cand {
+                        chosen = .Some(cand)
+                        break
+                    }
+                    let _ = guest_vm_free(got, hlen)
+                }
+                if cand < eff_align { break }
+                cand -= eff_align
+            }
+            if cand == 0u64 { break }
+        }
+    } else {
+        let .Some(first_cand) = align_up64(lo_bound, eff_align) else {
+            return (STATUS_NO_MEMORY, 0u64, 0u64)
+        }
+        let cand = first_cand
+        for _ in 0u32..4096u32 {
+            let .Some(cend) = checked_add64(cand, lsize) else { break }
+            if cend > hi_excl { break }
+            let blocked = false
+            for i in 0u64..state.vm.allocs.len() {
+                let ex = state.vm.allocs[i]
+                if ranges_overlap(cand, hlen, ex.base, ex.host_len) {
+                    blocked = true
+                    let .Some(ex_end) = checked_add64(ex.base, ex.host_len) else {
+                        return (STATUS_NO_MEMORY, 0u64, 0u64)
+                    }
+                    let .Some(nxt) = align_up64(ex_end, eff_align) else {
+                        return (STATUS_NO_MEMORY, 0u64, 0u64)
+                    }
+                    cand = if nxt > cand { nxt } else { cand + eff_align }
+                    break
+                }
+            }
+            if !blocked {
+                if guest_vm_alloc_none(cand, hlen) is .Some(got) {
+                    if got == cand {
+                        chosen = .Some(cand)
+                        break
+                    }
+                    let _ = guest_vm_free(got, hlen)
+                }
+                let .Some(nxt) = checked_add64(cand, eff_align) else { break }
+                cand = nxt
+            }
+        }
+    }
+    let .Some(chosen_base) = chosen else {
+        return (STATUS_NO_MEMORY, 0u64, 0u64)
+    }
+    let init_state = if want_commit { MEM_COMMIT } else { MEM_RESERVE }
+    let init_prot = if want_commit { protect } else { 0u32 }
+    if want_commit {
+        let base_host_p = effective_host_prot(protect)
+        let host_p = if want_write_watch && (base_host_p & port_guest_mem.PROT_WRITE) != 0 {
+            port_guest_mem.PROT_READ
+        } else {
+            base_host_p
+        }
+        if host_p != port_guest_mem.PROT_NONE {
+            let .Some(commit_hp_len) = align_up64(lsize, hp) else {
+                let _ = guest_vm_free(chosen_base, hlen)
+                return (STATUS_NO_MEMORY, 0u64, 0u64)
+            }
+            if (try port_guest_mem.vm_protect(chosen_base, commit_hp_len, host_p)).is_err() {
+                let _ = guest_vm_free(chosen_base, hlen)
+                return (STATUS_NO_MEMORY, 0u64, 0u64)
+            }
+        }
+    }
+    let extents: Vec<VmExtent> = Vec.with_capacity(4)
+    extents.push(VmExtent { offset: 0u64, len: lsize, state: init_state, protect: init_prot })
+    let alloc_gen = take_vm_alloc_gen(mut state.vm)
+    insert_alloc_sorted(mut state.vm, VmAllocation {
+        base: chosen_base
+        size: lsize
+        host_len: hlen
+        alloc_protect: protect
+        mem_type: MEM_PRIVATE
+        extents: move extents
+        is_write_watch: want_write_watch
+        dirty_pages: Set.new()
+        alloc_gen
+    })
+    let added_restricted: u64 = if want_commit && is_noaccess_or_guard_prot(protect) {
+        (align_up64(lsize, hp) ?? lsize) / hp
+    } else {
+        0u64
+    }
+    if want_write_watch {
+        state.vm.write_watch_alloc_count = std.u64.saturating_add(state.vm.write_watch_alloc_count, 1u64)
+    }
+    if added_restricted > 0u64 {
+        state.vm.restricted_hpage_count = std.u64.saturating_add(state.vm.restricted_hpage_count, added_restricted)
+        note_hpage_prot_change_range(chosen_base, lsize, hp)
+    }
+    if want_write_watch || added_restricted > 0u64 {
+        sync_subpage_flag(state.vm)
+    }
+    if want_commit {
+        add_committed(mut state.vm, lsize)
+    }
+    (STATUS_SUCCESS, chosen_base, lsize)
+}
+
 /// `NtFreeVirtualMemory(ProcessHandle, BaseAddress, RegionSize, FreeType)`.
 /// Per the Windows specification, `MEM_RELEASE` requires `*RegionSize == 0` and
 /// `*BaseAddress` equal to the exact allocation base.
@@ -1305,7 +1515,125 @@ pub fn nt_free_virtual_memory(
     }
     if free_type == MEM_RELEASE {
         if req_size != 0 {
-            return STATUS_FREE_VM_NOT_AT_BASE
+            let .Some((start, span)) = round_guest_range(req_base, req_size) else {
+                return STATUS_INVALID_PARAMETER
+            }
+            let .Some(end) = checked_add64(start, span) else {
+                return STATUS_INVALID_PARAMETER
+            }
+            let .Some(idx) = find_alloc_index_containing(state.vm, start) else {
+                return STATUS_MEMORY_NOT_ALLOCATED
+            }
+            let alloc_base = state.vm.allocs[idx].base
+            let alloc_size = state.vm.allocs[idx].size
+            let alloc_end = alloc_base + alloc_size
+            let hp = state.vm.host_page_size
+            let gran = std.num.max(ALLOCATION_GRANULARITY, hp)
+            if state.vm.allocs[idx].mem_type == MEM_IMAGE || state.vm.allocs[idx].mem_type == MEM_MAPPED {
+                return STATUS_UNABLE_TO_FREE_VM
+            }
+            if start < alloc_base || end > alloc_end {
+                return STATUS_FREE_VM_NOT_AT_BASE
+            }
+            if (start % gran) != 0u64 || (end < alloc_end && (end % gran) != 0u64) {
+                return STATUS_FREE_VM_NOT_AT_BASE
+            }
+            let free_host_len = if end == alloc_end {
+                (alloc_base + state.vm.allocs[idx].host_len) - start
+            } else {
+                end - start
+            }
+            if ptr_overlaps_range(base_addr_va, 8, start, free_host_len) || ptr_overlaps_range(region_size_va, 8, start, free_host_len) {
+                return STATUS_ACCESS_VIOLATION
+            }
+            let rel_start = start - alloc_base
+            let rel_end = end - alloc_base
+            let freed_committed: u64 = 0u64
+            let had_exec = false
+            for e in state.vm.allocs[idx].extents {
+                if e.state == MEM_COMMIT {
+                    let lo = std.num.max(e.offset, rel_start)
+                    let hi = std.num.min(e.offset + e.len, rel_end)
+                    if hi > lo {
+                        freed_committed += hi - lo
+                        if is_exec_protect(e.protect) { had_exec = true }
+                    }
+                }
+            }
+            let old_restricted = count_alloc_restricted_hpages(
+                state.vm.allocs[idx].extents, alloc_size, hp, state.vm.restrictive_subpage,
+            )
+            if !guest_vm_free(start, free_host_len) {
+                return STATUS_UNABLE_TO_FREE_VM
+            }
+            let alloc = try { state.vm.allocs.remove(idx)? } catch { NotFound => empty_vm_alloc() }
+            let new_restricted: u64 = 0u64
+            let kept_ww: u64 = 0u64
+            if start > alloc_base {
+                let l_size = start - alloc_base
+                let l_ext = slice_vm_extents(alloc.extents.view_of(), 0u64, l_size)
+                let l_dirty = slice_vm_dirty_pages(alloc.dirty_pages, 0u64, l_size, hp)
+                new_restricted += count_alloc_restricted_hpages(l_ext, l_size, hp, state.vm.restrictive_subpage)
+                if alloc.is_write_watch { kept_ww += 1u64 }
+                insert_alloc_sorted(mut state.vm, VmAllocation {
+                    base: alloc_base
+                    size: l_size
+                    host_len: l_size
+                    alloc_protect: alloc.alloc_protect
+                    mem_type: alloc.mem_type
+                    extents: move l_ext
+                    nt_path: alloc.nt_path.clone()
+                    owns_mapping: alloc.owns_mapping
+                    is_write_watch: alloc.is_write_watch
+                    dirty_pages: move l_dirty
+                    alloc_gen: alloc.alloc_gen
+                    view_max_protect: alloc.view_max_protect
+                })
+            }
+            if end < alloc_end {
+                let r_size = alloc_end - end
+                let r_hlen = (alloc_base + alloc.host_len) - end
+                let r_ext = slice_vm_extents(alloc.extents.view_of(), rel_end, alloc_size)
+                let r_dirty = slice_vm_dirty_pages(alloc.dirty_pages, rel_end, alloc_size, hp)
+                new_restricted += count_alloc_restricted_hpages(r_ext, r_size, hp, state.vm.restrictive_subpage)
+                if alloc.is_write_watch { kept_ww += 1u64 }
+                let r_gen = take_vm_alloc_gen(mut state.vm)
+                insert_alloc_sorted(mut state.vm, VmAllocation {
+                    base: end
+                    size: r_size
+                    host_len: r_hlen
+                    alloc_protect: alloc.alloc_protect
+                    mem_type: alloc.mem_type
+                    extents: move r_ext
+                    nt_path: alloc.nt_path.clone()
+                    owns_mapping: alloc.owns_mapping
+                    is_write_watch: alloc.is_write_watch
+                    dirty_pages: move r_dirty
+                    alloc_gen: r_gen
+                    view_max_protect: alloc.view_max_protect
+                })
+            }
+            if alloc.is_write_watch {
+                if kept_ww == 0u64 && state.vm.write_watch_alloc_count > 0u64 {
+                    state.vm.write_watch_alloc_count -= 1u64
+                } else if kept_ww == 2u64 {
+                    state.vm.write_watch_alloc_count = std.u64.saturating_add(state.vm.write_watch_alloc_count, 1u64)
+                }
+            }
+            if old_restricted > 0u64 {
+                note_hpage_prot_change_range(start, span, hp)
+            }
+            apply_restricted_delta(mut state.vm, old_restricted, new_restricted)
+            if alloc.is_write_watch && old_restricted == new_restricted {
+                sync_subpage_flag(state.vm)
+            }
+            sub_committed(mut state.vm, freed_committed)
+            if had_exec {
+                state.vm.record_code_invalidation(start, span)
+            }
+            let _ = guest_write_u64(base_addr_va, start)
+            let _ = guest_write_u64(region_size_va, span)
+            return STATUS_SUCCESS
         }
         let .Some(idx) = find_alloc_index_at_base(state.vm, req_base) else {
             if find_alloc_index_containing(state.vm, req_base).is_some() {

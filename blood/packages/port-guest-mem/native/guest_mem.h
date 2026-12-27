@@ -282,6 +282,11 @@ int32_t  aspf_file_statvfs(
     uint64_t *out_bsize, uint64_t *out_frsize,
     uint64_t *out_blocks, uint64_t *out_bfree, uint64_t *out_bavail
 );
+// Darwin-safe (macOS + iOS) kqueue EVFILT_VNODE directory watcher helpers.
+int32_t  aspf_file_kqueue_create(void);
+int32_t  aspf_file_kqueue_watch_vnode(int32_t kq, const uint8_t *path, uint64_t path_len);
+int32_t  aspf_file_kqueue_poll(int32_t kq, uint32_t timeout_ms);
+int32_t  aspf_file_kqueue_close(int32_t fd);
 
 // ---------------------------------------------------------------------------
 // 4. Thread-local storage & mutable process-global slots.

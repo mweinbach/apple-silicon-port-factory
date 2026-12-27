@@ -61,7 +61,7 @@ pub fn virtual_free(
     dw_size: u64,
     dw_free_type: u32,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
-    if lp_address == 0 {
+    if lp_address == 0 || (dw_free_type == win32_ntdll.MEM_RELEASE && dw_size != 0) {
         set_last_error_raw(ERROR_INVALID_PARAMETER)
         return 0
     }
@@ -621,6 +621,25 @@ pub fn global_flags(
             GM_INVALID_HANDLE
         }
     }
+}
+
+pub fn global_flags_nt(
+    state: Kernel32State,
+    nt: win32_ntdll.NtdllState,
+    h_mem: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if h_mem == 0u64 {
+        set_last_error_raw(ERROR_INVALID_HANDLE)
+        return GM_INVALID_HANDLE
+    }
+    if untag_gm_handle(h_mem).is_none() {
+        if heap_size(nt, nt.process_heap_handle(), 0u32, h_mem) == std.u64.MAX {
+            set_last_error_raw(ERROR_INVALID_HANDLE)
+            return GM_INVALID_HANDLE
+        }
+        return 0u32
+    }
+    global_flags(state, h_mem)
 }
 
 pub fn global_handle(

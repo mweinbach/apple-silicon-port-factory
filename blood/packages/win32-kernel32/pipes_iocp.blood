@@ -83,6 +83,7 @@ priv struct PipeChannel {
     mode: u32
     read_open: bool
     write_open: bool
+    pending_reads: Vec<PendingPipeRead> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -178,8 +179,10 @@ priv fn finalize_k32_ext_obj(
             if state.pipes.remove(pe.pipe_id) is .Some(ch) {
                 if pe.is_write {
                     ch.write_open = false
+                    pipe_abort_pending_reads(mut ch, STATUS_PIPE_BROKEN)
                 } else {
                     ch.read_open = false
+                    pipe_abort_pending_reads(mut ch, STATUS_CANCELLED_NP)
                 }
                 if ch.read_open || ch.write_open {
                     state.pipes.insert(pe.pipe_id, move ch)
@@ -565,6 +568,12 @@ priv fn pipe_read_file(
         return 1
     }
     if avail == 0 {
+        if lp_overlapped != 0 {
+            pipe_queue_pending_read(mut ch, h_file, lp_buffer, want, lp_overlapped, raw_ev)
+            state.pipes.insert(pe.pipe_id, move ch)
+            set_last_error_raw(win32_abi_core.ERROR_IO_PENDING)
+            return 0
+        }
         state.pipes.insert(pe.pipe_id, move ch)
         // Honest non-blocking failure rather than deadlocking the exclusive `Kernel32State` lock.
         set_last_error_raw(ERROR_NO_DATA)
@@ -670,7 +679,9 @@ priv fn pipe_write_file(
             copied += chunk
         }
     }
+    let drained = pipe_drain_pending_reads(mut ch)
     state.pipes.insert(pe.pipe_id, move ch)
+    if !drained.is_empty() { pipe_finish_pending_reads(state, nt, drained.view_of()) }
     guest_write_opt_u32(bytes_written_va, n_bytes)
     if lp_overlapped != 0 {
         complete_overlapped_io(nt, lp_overlapped, h_event, 0i32, want)
