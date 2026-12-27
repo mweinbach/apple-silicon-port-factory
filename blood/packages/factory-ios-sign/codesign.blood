@@ -522,6 +522,21 @@ priv fn parse_dev_mode_in_device(v: std.json.DocNode) -> str {
     pick_str2(j_str2(v, "deviceProperties", "developerModeStatus"), .None)
 }
 
+priv fn has_connect_device_capability(v: std.json.DocNode) -> bool {
+    let .Some(caps) = v.get("capabilities") else { return false }
+    if !caps.is_array() { return false }
+    let it = caps.elems()
+    loop {
+        let .Some(c) = it.next(caps) else { break }
+        if j_str1(c, "featureIdentifier") is .Some(fid)
+            && fid == "com.apple.coredevice.feature.connectdevice"
+        {
+            return true
+        }
+    }
+    false
+}
+
 /// Strictly parse `xcrun devicectl list devices --json-output -` JSON via `std.json`.
 /// Supports both current CoreDevice `properties.*` and legacy `*Properties` schemas.
 pub fn parse_devicectl_devices_json(json: str) -> Vec<IosDevice> fails { IosSignError } {
@@ -561,7 +576,7 @@ pub fn parse_devicectl_devices_json(json: str) -> Vec<IosDevice> fails { IosSign
             j_str3(v, "properties", "hardware", "fidelity"),
             j_str2(v, "hardwareProperties", "reality"),
         )
-        let state = pick_str2(
+        let raw_state = pick_str2(
             j_str3(v, "properties", "connection", "state"),
             j_str2(v, "connectionProperties", "tunnelState"),
         )
@@ -573,6 +588,26 @@ pub fn parse_devicectl_devices_json(json: str) -> Vec<IosDevice> fails { IosSign
             j_str3(v, "properties", "connection", "pairingState"),
             j_str2(v, "connectionProperties", "pairingState"),
         )
+        let boot_state = pick_str2(
+            j_str3(v, "properties", "state", "bootState"),
+            j_str2(v, "deviceProperties", "bootState"),
+        )
+        // CoreDevice reports `connection.state = "disconnected"` in JSON while idle
+        // for paired physical devices shown as `available (paired)` in text output,
+        // because it opens the CoreDevice tunnel lazily on install/info/launch.
+        // Promote only when the paired physical device is booted and advertises
+        // `com.apple.coredevice.feature.connectdevice`, preserving `"disconnected"`
+        // on simulators, offline/shutdown devices, and the separate raw `tunnel` field.
+        let state = if raw_state == "disconnected"
+            && fidelity == "physical"
+            && pairing == "paired"
+            && boot_state == "booted"
+            && has_connect_device_capability(v)
+        {
+            "available"
+        } else {
+            move raw_state
+        }
         let developer_mode = parse_dev_mode_in_device(v)
         let os_new: Option<str> = match j_str3(v, "properties", "software", "osVersionNumber") {
             .Some(s) if !s.is_empty() => Option.Some(s)

@@ -541,6 +541,51 @@ test "devicectl json parser handles both coredevice schemas and preflight" {
     // Invalid JSON rejected.
     assert (try parse_devicectl_devices_json("{}")).is_err()
     assert (try parse_devicectl_devices_json("{\"result\":{\"devices\":\"nope\"}}")).is_err()
+
+    // CoreDevice idle paired physical device: JSON reports `disconnected` while
+    // text output reports `available (paired)` because the tunnel opens on demand.
+    let idle_json = std.text.join([
+        "{\"result\":{\"devices\":[",
+        "{\"identifier\":\"00000000-0000-4000-8000-000000000003\",",
+        "\"capabilities\":[{\"featureIdentifier\":\"com.apple.coredevice.feature.connectdevice\",\"name\":\"Connect to Device\"}],",
+        "\"properties\":{",
+        "\"hardware\":{\"fidelity\":\"physical\",\"osPlatform\":\"iOS\",\"marketingName\":\"Example Phone\",\"productType\":\"iPhone17,1\",\"udid\":\"00000000-000000000000003C\"},",
+        "\"connection\":{\"pairingState\":\"paired\",\"state\":\"disconnected\",\"transportType\":\"localNetwork\"},",
+        "\"software\":{\"osVersionNumber\":{\"stringValue\":\"26.2\"}},",
+        "\"state\":{\"name\":\"WiFi Phone\",\"bootState\":\"booted\",\"developerModeStatus\":{\"enabled\":{\"mode\":1}}}}},",
+        "{\"identifier\":\"00000000-0000-4000-8000-000000000004\",",
+        "\"capabilities\":[],",
+        "\"properties\":{",
+        "\"hardware\":{\"fidelity\":\"physical\",\"osPlatform\":\"iOS\",\"marketingName\":\"Example Phone\",\"productType\":\"iPhone17,1\",\"udid\":\"00000000-000000000000004D\"},",
+        "\"connection\":{\"pairingState\":\"paired\",\"state\":\"disconnected\",\"transportType\":\"localNetwork\"},",
+        "\"software\":{\"osVersionNumber\":{\"stringValue\":\"26.2\"}},",
+        "\"state\":{\"name\":\"No Cap Phone\",\"bootState\":\"booted\",\"developerModeStatus\":{\"enabled\":{\"mode\":1}}}}},",
+        "{\"identifier\":\"00000000-0000-4000-8000-000000000005\",",
+        "\"capabilities\":[{\"featureIdentifier\":\"com.apple.coredevice.feature.connectdevice\",\"name\":\"Connect to Device\"}],",
+        "\"properties\":{",
+        "\"hardware\":{\"fidelity\":\"physical\",\"osPlatform\":\"iOS\",\"marketingName\":\"Example Phone\",\"productType\":\"iPhone17,1\",\"udid\":\"00000000-000000000000005E\"},",
+        "\"connection\":{\"pairingState\":\"paired\",\"state\":\"disconnected\",\"transportType\":\"wired\"},",
+        "\"software\":{\"osVersionNumber\":{\"stringValue\":\"26.2\"}},",
+        "\"state\":{\"name\":\"Shutdown Phone\",\"bootState\":\"shutdown\",\"developerModeStatus\":{\"enabled\":{\"mode\":1}}}}},",
+        "{\"identifier\":\"00000000-0000-4000-8000-000000000006\",",
+        "\"capabilities\":[{\"featureIdentifier\":\"com.apple.coredevice.feature.connectdevice\",\"name\":\"Connect to Device\"}],",
+        "\"properties\":{",
+        "\"hardware\":{\"fidelity\":\"simulated\",\"osPlatform\":\"iOS\",\"marketingName\":\"Example Sim\",\"productType\":\"iPhone17,1\",\"udid\":\"00000000-0000-0000-0000-00000000006F\"},",
+        "\"connection\":{\"pairingState\":\"paired\",\"state\":\"disconnected\",\"transportType\":\"sameMachine\"},",
+        "\"software\":{\"osVersionNumber\":{\"stringValue\":\"26.2\"}},",
+        "\"state\":{\"name\":\"Sim Phone\",\"bootState\":\"booted\",\"developerModeStatus\":{\"enabled\":{\"mode\":1}}}}}",
+        "]}}",
+    ], "")
+    let idle = parse_devicectl_devices_json(idle_json)?
+    assert idle.len() == 4
+    assert idle[0].state == "available"
+    assert (try idle[0].validate_for_install("26.0", 0u64)).is_ok()
+    assert idle[1].state == "disconnected"
+    assert (try idle[1].validate_for_install("26.0", 0u64)) is .Err(.DeviceRejected { .. })
+    assert idle[2].state == "disconnected"
+    assert (try idle[2].validate_for_install("26.0", 0u64)) is .Err(.DeviceRejected { .. })
+    assert idle[3].state == "disconnected"
+    assert (try idle[3].validate_for_install("26.0", 0u64)) is .Err(.DeviceRejected { .. })
 }
 
 test "mobileprovision extraction wildcard matching udid check and unverified cms flag" {
