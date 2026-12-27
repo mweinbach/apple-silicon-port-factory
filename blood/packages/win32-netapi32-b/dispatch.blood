@@ -152,9 +152,12 @@ pub fn export_id_from_va(base_va: u64, stride: u64, va: u64) -> Option<u64> {
     .Some(id)
 }
 
-/// Return `true` iff `va` maps to one of the `101` default dispatch tokens.
+/// Internal unregistered dispatch VA for `netapi32.dll!Netbios` (unshadowing `win32_system_misc`).
+pub const INTERNAL_NETBIOS_VA: u64 = 0xFFFF_4000_5CF0_0000u64
+
+/// Return `true` iff `va` maps to one of the `101` default dispatch tokens or the internal `Netbios` VA.
 pub fn is_dispatch_va(va: u64) -> bool {
-    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+    export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() || va == INTERNAL_NETBIOS_VA
 }
 
 priv fn has_direct_concrete(reg: win32_abi_core.DllRegistry, name: str) -> bool {
@@ -358,6 +361,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    if !st.destroyed && va == INTERNAL_NETBIOS_VA {
+        return .Some(netbios(mut st, a.rcx).to_u64())
+    }
     dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 

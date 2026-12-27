@@ -240,7 +240,7 @@ pub fn api_net_share_check(
     NERR_DEVICE_NOT_SHARED
 }
 
-pub fn api_net_share_enum_sticky(
+priv fn enumerate_shares(
     mut state: NetApi32CoreState,
     server_va: u64,
     level: u32,
@@ -249,6 +249,7 @@ pub fn api_net_share_enum_sticky(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
+    sticky: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
     if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
@@ -268,7 +269,7 @@ pub fn api_net_share_enum_sticky(
     let rows: Vec<ShareRecord> = Vec.new()
     let seen: u64 = 0u64
     for i in 0u64..state.shares.len() {
-        if !state.shares[i].persistent { continue }
+        if sticky && !state.shares[i].persistent { continue }
         if seen >= start { rows.push(clone_share(state.shares[i])) }
         seen += 1u64
     }
@@ -284,6 +285,32 @@ pub fn api_net_share_enum_sticky(
         let _ = guest_write_u32(resume_va, if count < total { low_u32(start) + count } else { 0u32 })
     }
     if count < total { ERROR_MORE_DATA } else { NERR_SUCCESS }
+}
+
+pub fn api_net_share_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    enumerate_shares(mut state, server_va, level, buf_va, prefmaxlen, entries_va, total_va, resume_va, false)
+}
+
+pub fn api_net_share_enum_sticky(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    enumerate_shares(mut state, server_va, level, buf_va, prefmaxlen, entries_va, total_va, resume_va, true)
 }
 
 pub fn api_net_share_del_sticky(
@@ -1022,4 +1049,132 @@ pub fn api_net_wksta_user_enum(
         if resume_va != 0u64 { let _ = guest_write_u32(resume_va, 0u32) }
     }
     status
+}
+
+pub fn api_net_get_join_information(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    name_buf_va: u64,
+    buf_type_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if name_buf_va == 0u64 || buf_type_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    let group = NetApi32CoreHost.workgroup()
+    let wg = if group.is_empty() { "WORKGROUP" } else { group }
+    let enc = win32_rt_base.utf8_to_utf16le_z(wg)
+    let ptr = match alloc_bytes_buf(mut state, enc.view_of()) {
+        .Ok(p) => p
+        .Err(e) => return e
+    }
+    let _ = guest_write_u64(name_buf_va, ptr)
+    let _ = guest_write_u32(buf_type_va, 2u32) // NetSetupWorkgroupName
+    NERR_SUCCESS
+}
+
+pub fn api_net_wksta_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return ERROR_INVALID_LEVEL
+        .Err(e) => return e
+    }
+    if level == 502u32 {
+        if !NetApi32CoreHost.can_write() { return ERROR_ACCESS_DENIED }
+        let p = match NetBufPacker.alloc(mut state, 140u64, 140u64) {
+            .Ok(pk) => pk
+            .Err(e) => return e
+        }
+        p.w_u32(12u64, state.wksta_cfg.keep)
+        p.w_u32(16u64, state.wksta_cfg.commands)
+        p.w_u32(20u64, state.wksta_cfg.timeout)
+        return p.publish(mut state, buf_va)
+    }
+    let header: u64 = match level {
+        100u32 => 32u64
+        101u32 => 40u64
+        102u32 => 48u64
+        _ => return ERROR_INVALID_LEVEL
+    }
+    let comp = host_computer_name()
+    let raw_g = NetApi32CoreHost.workgroup()
+    let group = if raw_g.is_empty() { "WORKGROUP" } else { raw_g }
+    let lanroot = "C:\\Windows"
+    let bytes = header + wstr_bytes(comp) + wstr_bytes(group)
+    if level != 100u32 { bytes += wstr_bytes(lanroot) }
+    let p = match NetBufPacker.alloc(mut state, bytes, header) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    let cp = p.push_wstr(comp)
+    let gp = p.push_wstr(group)
+    p.w_u32(0u64, PLATFORM_ID_NT)
+    p.w_u64(8u64, cp)
+    p.w_u64(16u64, gp)
+    p.w_u32(24u64, 10u32)
+    p.w_u32(28u64, 0u32)
+    if level != 100u32 {
+        let lp = p.push_wstr(lanroot)
+        p.w_u64(32u64, lp)
+    }
+    if level == 102u32 {
+        p.w_u32(40u64, 1u32)
+    }
+    p.publish(mut state, buf_va)
+}
+
+pub fn api_net_wksta_user_get_info(
+    mut state: NetApi32CoreState,
+    reserved_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if reserved_va != 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let header: u64 = match level {
+        0u32 | 1101u32 => 8u64
+        1u32 => 32u64
+        _ => return ERROR_INVALID_LEVEL
+    }
+    let name = match sam_current_user_name() {
+        .Ok(n) => n
+        .Err(e) => return e
+    }
+    let computer = host_computer_name()
+    let domains = state.oth_domains.clone()
+    let size = header + match level {
+        0u32 => wstr_bytes(name)
+        1u32 => wstr_bytes(name) + 2u64 * wstr_bytes(computer) + wstr_bytes(domains)
+        _ => wstr_bytes(domains)
+    }
+    let p = match NetBufPacker.alloc(mut state, size, header) {
+        .Ok(pk) => pk
+        .Err(e) => return e
+    }
+    if level == 0u32 {
+        let un = p.push_wstr(name)
+        p.w_u64(0u64, un)
+    } else if level == 1u32 {
+        let un = p.push_wstr(name)
+        let ld = p.push_wstr(computer)
+        let od = p.push_wstr(domains)
+        let ls = p.push_wstr(computer)
+        p.w_u64(0u64, un)
+        p.w_u64(8u64, ld)
+        p.w_u64(16u64, od)
+        p.w_u64(24u64, ls)
+    } else {
+        let od = p.push_wstr(domains)
+        p.w_u64(0u64, od)
+    }
+    p.publish(mut state, buf_va)
 }

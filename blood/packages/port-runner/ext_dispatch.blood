@@ -3198,6 +3198,7 @@ priv fn dispatch_ext_inline(
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     match target {
         .ShellMisc(va) => {
+            if try_dispatch_shell_misc_unshadow_w25(h, va, rcx, rdx, r8, r9, rsp) is .Some(act) { return act }
             if va == win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_IUNKNOWN_ATOMIC_RELEASE.to_u64() * BAND_STRIDE {
                 if rcx != 0u64 && rcx <= std.u64.MAX - 8u64 {
                     if (try port_guest_mem.rd_u64(rcx)) is .Ok(old) {
@@ -3644,6 +3645,7 @@ priv fn dispatch_ext_core_sys(
             if try_dispatch_system_misc_urlmon_w25(h, va, rcx, rdx, r8, r9, rsp) is .Some(act) {
                 return act
             }
+            if try_dispatch_system_misc_netapi_w25(h, va, rcx, rdx, r8, r9, rsp) is .Some(act) { return act }
             let ism_base = win32_system_misc.VTBL_IINETSECMGR_BASE
             let ism_count = win32_system_misc.IINTERNETSECURITYMANAGER_VTABLE_SLOTS.to_u64()
             if va >= ism_base && va < ism_base + ism_count * BAND_STRIDE
@@ -3847,6 +3849,7 @@ priv fn dispatch_ext_media_input(
             if w3c_usp10_pre_dispatch(va, rcx, rdx, r8, r9, rsp) is .Some(usp_rax) {
                 return .Continue { rax: usp_rax }
             }
+            if try_dispatch_media_extra_unshadow_w25(h, va, rcx, rsp) is .Some(act) { return act }
             let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.media_extra) }) {
                 .Ready(s) => move s
                 .Init => win32_media_extra.MediaExtraState.new()
@@ -4863,8 +4866,8 @@ priv fn dispatch_ext_gpu(
 ) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
     match target {
         .Dxgi(va) => dispatch_ext_dxgi(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
-        .D3d12(va) => dispatch_ext_d3d12(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
-        .D3d11(va) => dispatch_ext_d3d11(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
+        .D3d12(va) => if try_dispatch_d3d12_behavior_w25(h, ext, va, rcx, rdx) is .Some(act) { act } else { dispatch_ext_d3d12(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu) }
+        .D3d11(va) => if try_dispatch_d3d11_layered_w25(h, ext, va, rcx, rdx, r8, r9, rsp) is .Some(act) { act } else { dispatch_ext_d3d11(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu) }
         .D3d10(va) => dispatch_ext_d3d10_w25(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, cpu)
         .Vulkan(va) => dispatch_ext_vulkan(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)
         .D3d9(va) => dispatch_ext_d3d9(h, ext, target, va, rcx, rdx, r8, r9, rsp, x0, x1, x2, x3, mut cpu)

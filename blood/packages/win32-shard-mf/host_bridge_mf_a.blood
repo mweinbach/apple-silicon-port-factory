@@ -515,11 +515,36 @@ priv layer WaveMfBHost(
             .Ok(v) => v
             .Err(e) => { wmf_file_close(h); return .Err(wmf_hr_nz(e, WMF_E_FAIL)) }
         }
+        let bps: u32 = 512u32
+        if wmf_alloc_scratch(64u64) is .Some(sc) {
+            defer wmf_free_scratch(sc)
+            let root_va: u64 = 0u64
+            if resolved_path.len() >= 2u64 && resolved_path.byte(1u64) == 0x3Au8 {
+                let b0 = resolved_path.byte(0u64)
+                let drv = if b0 >= 0x61u8 && b0 <= 0x7Au8 { b0 - 0x20u8 } else { b0 }
+                if drv >= 0x41u8 && drv <= 0x5Au8 {
+                    port_guest_mem.GuestMemSys.wr_u16(sc.0, drv.to_u16())
+                    port_guest_mem.GuestMemSys.wr_u16(sc.0 + 2u64, 0x003Au16)
+                    port_guest_mem.GuestMemSys.wr_u16(sc.0 + 4u64, 0x005Cu16)
+                    port_guest_mem.GuestMemSys.wr_u16(sc.0 + 6u64, 0u16)
+                    root_va = sc.0
+                }
+            }
+            port_guest_mem.GuestMemSys.wr_u32(sc.0 + 16u64, 0u32)
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let da: [u64; 5] = [root_va, 0u64, sc.0 + 16u64, 0u64, 0u64]
+            if wmf_call_export(sh, WMF_BAND_MF_B, "kernel32.dll", "GetDiskFreeSpaceW", da, mut rep)
+                == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+            {
+                let q = port_guest_mem.GuestMemSys.rd_u32(sc.0 + 16u64)
+                if q > 0u32 { bps = q }
+            }
+        }
         .Ok(win32_mf_b.BlockFileInfo {
             handle: h
             win_path: resolved_path.clone()
             file_size: sz
-            bytes_per_sector: 4096u32
+            bytes_per_sector: bps
             granted_access: desired_access
         })
     }

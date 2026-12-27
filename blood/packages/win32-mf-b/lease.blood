@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mf/plugin124.rs, adapted from Wine
+// 11.23 / 12.0-rc2 dlls/mf/ and dlls/mfplat/.
+// Copyright (C) The Wine project authors.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatchers for
+/// `win32_mf_b` (slot `0x34`), releasing `MfBState` across `IMFSchemeHandler`
+/// file-scheme plugin guest callbacks and `mf_begin_create_file` /
+/// `mf_end_create_file` / `mf_cancel_create_file` (`zero_plugin124`).
+namespace win32_mf_b
+
+/// Ownership-transfer lease over `MfBState`.
+pub service MfBStateLease {
+    fn take() -> Option<MfBState>
+    fn put(move st: MfBState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy)
+pub enum MfBUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn mfb_invoke_u(fn_va: u64, args: [u64]) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease
+} {
+    if is_com_vtable_va(fn_va) {
+        let a0 = if args.len() > 0u64 { args[0u64] } else { 0u64 }
+        let a1 = if args.len() > 1u64 { args[1u64] } else { 0u64 }
+        let a2 = if args.len() > 2u64 { args[2u64] } else { 0u64 }
+        let a3 = if args.len() > 3u64 { args[3u64] } else { 0u64 }
+        let .Some(st) = MfBStateLease.take() else { return .None }
+        let r = dispatch_com_vtable(mut st, (fn_va - COM_VTABLE_BASE) / DISPATCH_STRIDE, Win64Args.from_host_call(a0, a1, a2, a3, 0u64))
+        MfBStateLease.put(move st)
+        return r
+    }
+    MfBHost.call_guest_xmm(fn_va, args, 0u64, 0u64)
+}
+
+priv fn mfb_safe_release_u(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease
+} {
+    if ptr == 0u64 { return }
+    let .Some(st) = MfBStateLease.take() else { return }
+    let dead = st.destroyed
+    let fn_opt: Option<u64> = if dead { .None } else { validate_com_method(ptr, 2u64).ok() }
+    MfBStateLease.put(move st)
+    if fn_opt is .Some(fn_va) {
+        let _ = mfb_invoke_u(fn_va, [ptr])
+    }
+}
+
+priv fn mfb_com_add_ref_u(obj: u64) -> Option<u32> needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease
+} {
+    if obj == 0u64 { return .None }
+    let .Ok(fn_va) = validate_com_method(obj, 1u64) else { return .None }
+    let v = mfb_invoke_u(fn_va, [obj])?
+    .Some(low_u32(v))
+}
+
+priv fn mfb_retain_callback_u(ptr: u64, null_hr: i32) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease
+} {
+    let .Some(st) = MfBStateLease.take() else { return .Err(E_UNEXPECTED) }
+    let add_res = validate_async_callback(st, ptr, null_hr)
+    MfBStateLease.put(move st)
+    let add_fn = match add_res {
+        .Ok(f) => f
+        .Err(hr) => return .Err(hr)
+    }
+    let _ = mfb_invoke_u(add_fn, [ptr])
+    let .Some(st2) = MfBStateLease.take() else { return .Err(E_UNEXPECTED) }
+    let chk = validate_async_callback(st2, ptr, null_hr)
+    MfBStateLease.put(move st2)
+    if chk is .Err(hr) {
+        mfb_safe_release_u(ptr)
+        return .Err(hr)
+    }
+    .Ok(ptr)
+}
+
+priv fn mfb_retain_unknown_u(ptr: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease
+} {
+    let add_fn = match validate_unknown_slots(ptr) {
+        .Ok(f) => f
+        .Err(hr) => return .Err(hr)
+    }
+    let _ = mfb_invoke_u(add_fn, [ptr])
+    if validate_unknown_slots(ptr) is .Err(hr) {
+        mfb_safe_release_u(ptr)
+        return .Err(hr)
+    }
+    .Ok(ptr)
+}
+
+priv fn mfb_unpin_file_scheme_u(idx: u64) needs { port_guest_mem.GuestMemSys, MfBStateLease } {
+    if MfBStateLease.take() is .Some(st) {
+        if idx < st.file_schemes.len() {
+            st.file_schemes[idx].pin_count = sat_sub32(st.file_schemes[idx].pin_count, 1u32)
+            drop_file_scheme_if_dead(mut st, idx)
+        }
+        MfBStateLease.put(move st)
+    }
+}
+
+priv fn file_scheme_begin_u(a: Win64Args) -> MfBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease
+} {
+    let .Some(state) = MfBStateLease.take() else { return .StateUnavailable }
+    if state.destroyed { MfBStateLease.put(move state); return .Fallback }
+    let .Some(idx) = pin_file_scheme(state, a.rcx) else {
+        MfBStateLease.put(move state)
+        return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    let owner_id = state.file_schemes[idx].owner_id
+    let url_va = a.rdx
+    let flags = low_u32(a.r8)
+    let props_va = a.r9
+    let pp_cookie = a.arg(4u64)
+    let cb_va = a.arg(5u64)
+    let st_va = a.arg(6u64)
+    let has_cookie = pp_cookie != 0u64
+    let g_cookie: u64 = 0u64
+    if has_cookie {
+        let .Some(g) = capture_span_gen(state, pp_cookie, 8u64) else {
+            MfBStateLease.put(move state)
+            return .Handled(hresult_to_rax(E_POINTER))
+        }
+        g_cookie = g
+        if (cb_va != 0u64 && spans_overlap(pp_cookie, 8u64, cb_va, 8u64))
+            || (st_va != 0u64 && spans_overlap(pp_cookie, 8u64, st_va, 8u64))
+            || (props_va != 0u64 && spans_overlap(pp_cookie, 8u64, props_va, 8u64))
+        {
+            MfBStateLease.put(move state)
+            return .Handled(hresult_to_rax(E_INVALIDARG))
+        }
+    }
+    if url_va == 0u64 || cb_va == 0u64 {
+        if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
+            port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+        }
+        MfBStateLease.put(move state)
+        return .Handled(hresult_to_rax(E_POINTER))
+    }
+    if validate_async_callback(state, cb_va, E_POINTER) is .Err(hr) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr))
+    }
+    if validate_optional_unknown(st_va) is .Err(hr) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr))
+    }
+    if validate_optional_unknown(props_va) is .Err(hr) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr))
+    }
+    let url_units = match read_guest_wide_units(url_va, MAX_URL_CHARS) {
+        .Ok(u) => move u
+        .Err(hr) => {
+            if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
+                port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+            }
+            MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr))
+        }
+    }
+    if has_cookie && spans_overlap(pp_cookie, 8u64, url_va, sat_add64(url_units.len(), 1u64) * 2u64) {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    let url_str = match decode_utf16_strict(url_units.view_of()) {
+        .Ok(s) => move s
+        .Err(hr) => {
+            if has_cookie && span_still_valid(state, pp_cookie, 8u64, g_cookie) {
+                port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+            }
+            MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr))
+        }
+    }
+    if has_cookie {
+        if !span_still_valid(state, pp_cookie, 8u64, g_cookie) {
+            MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_POINTER))
+        }
+        port_guest_mem.GuestMemSys.wr_u64(pp_cookie, 0u64)
+    }
+    let resolved = match validate_and_decode_file_url(url_str) {
+        .Ok(p) => move p
+        .Err(hr) => { MfBStateLease.put(move state); return .Handled(hresult_to_rax(hr)) }
+    }
+    state.file_schemes[idx].pin_count = sat_add32(state.file_schemes[idx].pin_count, 1u32)
+    MfBStateLease.put(move state)
+
+    let ret_cb = match mfb_retain_callback_u(cb_va, E_POINTER) {
+        .Ok(p) => p
+        .Err(hr) => { mfb_unpin_file_scheme_u(idx); return .Handled(hresult_to_rax(hr)) }
+    }
+    let ret_st: u64 = 0u64
+    if st_va != 0u64 {
+        match mfb_retain_unknown_u(st_va) {
+            .Ok(p) => ret_st = p
+            .Err(hr) => {
+                mfb_safe_release_u(ret_cb)
+                mfb_unpin_file_scheme_u(idx)
+                return .Handled(hresult_to_rax(hr))
+            }
+        }
+        let .Some(sc) = MfBStateLease.take() else {
+            mfb_safe_release_u(ret_st); mfb_safe_release_u(ret_cb)
+            return .StateUnavailable
+        }
+        let chk = validate_async_callback(sc, ret_cb, E_POINTER)
+        MfBStateLease.put(move sc)
+        if chk is .Err(hr) {
+            mfb_safe_release_u(ret_st); mfb_safe_release_u(ret_cb)
+            mfb_unpin_file_scheme_u(idx)
+            return .Handled(hresult_to_rax(hr))
+        }
+    }
+    let .Some(s2) = MfBStateLease.take() else {
+        if ret_st != 0u64 { mfb_safe_release_u(ret_st) }
+        mfb_safe_release_u(ret_cb)
+        return .StateUnavailable
+    }
+    let still_live = idx < s2.file_schemes.len() && s2.file_schemes[idx].alive
+        && s2.file_schemes[idx].owner_id == owner_id
+        && header_vtbl_intact(a.rcx, s2.vtables.file_scheme)
+    if idx < s2.file_schemes.len() {
+        s2.file_schemes[idx].pin_count = sat_sub32(s2.file_schemes[idx].pin_count, 1u32)
+        drop_file_scheme_if_dead(mut s2, idx)
+    }
+    MfBStateLease.put(move s2)
+    if !still_live {
+        if ret_st != 0u64 { mfb_safe_release_u(ret_st) }
+        mfb_safe_release_u(ret_cb)
+        return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    let access_mode = if (flags & MF_RESOLUTION_WRITE) != 0u32 {
+        MF_ACCESSMODE_READWRITE
+    } else {
+        MF_ACCESSMODE_READ
+    }
+    let (hr, cookie) = MfBHost.mf_begin_create_file(
+        access_mode, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_ALLOW_WRITE_SHARING,
+        resolved, ret_cb, ret_st, has_cookie,
+    )
+    if ret_st != 0u64 { mfb_safe_release_u(ret_st) }
+    mfb_safe_release_u(ret_cb)
+    if hr < 0i32 {
+        if cookie != 0u64 {
+            let _ = MfBHost.mf_cancel_create_file(cookie)
+            mfb_safe_release_u(cookie)
+        }
+        return .Handled(hresult_to_rax(hr))
+    }
+    if has_cookie {
+        let .Some(s3) = MfBStateLease.take() else {
+            if cookie != 0u64 { let _ = MfBHost.mf_cancel_create_file(cookie); mfb_safe_release_u(cookie) }
+            return .StateUnavailable
+        }
+        let ok = span_still_valid(s3, pp_cookie, 8u64, g_cookie)
+        MfBStateLease.put(move s3)
+        if !ok {
+            if cookie != 0u64 { let _ = MfBHost.mf_cancel_create_file(cookie); mfb_safe_release_u(cookie) }
+            return .Handled(hresult_to_rax(E_POINTER))
+        }
+        port_guest_mem.GuestMemSys.wr_u64(pp_cookie, cookie)
+    }
+    .Handled(hresult_to_rax(S_OK))
+}
+
+priv fn file_scheme_end_u(a: Win64Args) -> MfBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease
+} {
+    let .Some(state) = MfBStateLease.take() else { return .StateUnavailable }
+    if state.destroyed { MfBStateLease.put(move state); return .Fallback }
+    if pin_file_scheme(state, a.rcx).is_none() {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    let p_res = a.rdx
+    let p_ty = a.r8
+    let pp_obj = a.r9
+    if p_ty == 0u64 || pp_obj == 0u64 {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let .Some(g_ty) = capture_span_gen(state, p_ty, 4u64) else {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_POINTER))
+    }
+    let .Some(g_obj) = capture_span_gen(state, pp_obj, 8u64) else {
+        MfBStateLease.put(move state); return .Handled(hresult_to_rax(E_POINTER))
+    }
+    MfBStateLease.put(move state)
+    if spans_overlap(p_ty, 4u64, pp_obj, 8u64)
+        || (p_res != 0u64 && (spans_overlap(p_ty, 4u64, p_res, 8u64) || spans_overlap(pp_obj, 8u64, p_res, 8u64)))
+    {
+        return .Handled(hresult_to_rax(E_INVALIDARG))
+    }
+    port_guest_mem.GuestMemSys.wr_u64(pp_obj, 0u64)
+    if p_res == 0u64 || !MfBHost.mf_is_live_native_async_result(p_res) {
+        return .Handled(hresult_to_rax(MF_E_UNEXPECTED))
+    }
+    if mfb_com_add_ref_u(p_res).is_none() { return .Handled(hresult_to_rax(MF_E_UNEXPECTED)) }
+    if !MfBHost.mf_is_live_native_async_result(p_res) {
+        mfb_safe_release_u(p_res)
+        return .Handled(hresult_to_rax(MF_E_UNEXPECTED))
+    }
+    let (hr, obj) = MfBHost.mf_end_create_file(p_res)
+    mfb_safe_release_u(p_res)
+    if hr < 0i32 { return .Handled(hresult_to_rax(hr)) }
+    let .Some(s2) = MfBStateLease.take() else { mfb_safe_release_u(obj); return .StateUnavailable }
+    let ok = span_still_valid(s2, p_ty, 4u64, g_ty) && span_still_valid(s2, pp_obj, 8u64, g_obj)
+    MfBStateLease.put(move s2)
+    if !ok { mfb_safe_release_u(obj); return .Handled(hresult_to_rax(E_POINTER)) }
+    port_guest_mem.GuestMemSys.wr_u32(p_ty, MF_OBJECT_BYTESTREAM)
+    port_guest_mem.GuestMemSys.wr_u64(pp_obj, obj)
+    .Handled(hresult_to_rax(S_OK))
+}
+
+priv fn file_scheme_cancel_u(a: Win64Args) -> MfBUnlockedResult needs {
+    port_guest_mem.GuestMemSys, MfBHost, MfBStateLease
+} {
+    let .Some(state) = MfBStateLease.take() else { return .StateUnavailable }
+    if state.destroyed { MfBStateLease.put(move state); return .Fallback }
+    let ok_pin = pin_file_scheme(state, a.rcx).is_some()
+    MfBStateLease.put(move state)
+    if !ok_pin { return .Handled(hresult_to_rax(E_INVALIDARG)) }
+    if a.rdx == 0u64 { return .Handled(hresult_to_rax(E_POINTER)) }
+    if !MfBHost.mf_is_live_native_async_result(a.rdx) { return .Handled(hresult_to_rax(MF_E_UNEXPECTED)) }
+    if mfb_com_add_ref_u(a.rdx).is_none() { return .Handled(hresult_to_rax(MF_E_UNEXPECTED)) }
+    let hr = if MfBHost.mf_is_live_native_async_result(a.rdx) {
+        MfBHost.mf_cancel_create_file(a.rdx)
+    } else {
+        MF_E_UNEXPECTED
+    }
+    mfb_safe_release_u(a.rdx)
+    .Handled(hresult_to_rax(hr))
+}
+
+/// Dispatch `MFCreateFileSchemePlugin` `IMFSchemeHandler` async operations
+/// without holding `MfBState` across guest callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfBUnlockedResult needs { port_guest_mem.GuestMemSys, MfBHost, MfBStateLease } {
+    if !is_com_vtable_va(va) { return .Fallback }
+    let s = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+    if s == VT_FILE_SCHEME_BASE + 3u64 { return file_scheme_begin_u(a) }
+    if s == VT_FILE_SCHEME_BASE + 4u64 { return file_scheme_end_u(a) }
+    if s == VT_FILE_SCHEME_BASE + 5u64 { return file_scheme_cancel_u(a) }
+    .Fallback
+}

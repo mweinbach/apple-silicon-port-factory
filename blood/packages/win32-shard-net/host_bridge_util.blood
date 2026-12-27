@@ -568,21 +568,16 @@ priv fn nb_computer_name() -> Option<str> needs {
     nb_str_op(port_wave_abi.WAVE_OP_SYS_NAMES, 2u64, 128u64)
 }
 
+priv const NB_SHK_WORKGROUP: u64 = 0x2506_0011u64
+
 priv fn nb_netapi_alloc(bytes: u32) -> Option<u64> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let out_va = nb_scratch_alloc(8u64)
-    if out_va == 0u64 { return .None }
-    defer nb_scratch_free(out_va)
-    let .Some(st) = nb_call_dll("netapi32.dll", "NetApiBufferAllocate", [bytes.to_u64(), out_va]) else {
-        return .None
-    }
-    if nb_lo32(st) == 0u32 {
-        .Some(port_guest_mem.GuestMemSys.rd_u64(out_va))
-    } else {
-        .Some(0u64)
-    }
+    // Allocate directly from the Win32 process heap (matching
+    // `NetApiBufferAllocate`) so calls running on the `ExtCold` worker thread
+    // never bounce through `ExtDispatchEmpty` or re-enter slot `0x5B`.
+    nb_heap_alloc_raw(0u64, 0u64, bytes.to_u64())
 }
 
 priv fn nb_netapi_free(ptr: u64) -> bool needs {
@@ -590,28 +585,30 @@ priv fn nb_netapi_free(ptr: u64) -> bool needs {
     port_wave_abi.WaveHostSys,
 } {
     if ptr == 0u64 { return true }
-    let .Some(st) = nb_call_dll("netapi32.dll", "NetApiBufferFree", [ptr]) else { return false }
-    nb_lo32(st) == 0u32
+    nb_heap_free_raw(0u64, 0u64, ptr)
 }
 
 priv fn nb_workgroup() -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let out_va = nb_scratch_alloc(8u64)
-    if out_va == 0u64 { return .None }
-    defer nb_scratch_free(out_va)
-    let .Some(st) = nb_call_dll("netapi32.dll", "NetWkstaGetInfo", [0u64, 100u64, out_va]) else {
-        return .None
+    // Query process-shared workgroup override instead of re-entering
+    // `netapi32.dll!NetWkstaGetInfo` while slot `0x5B` is claimed.
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = NB_SHK_WORKGROUP
+    req.a1 = 0u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let buf: [u8; 256] = [0u8; 256]
+    if port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf) == port_wave_abi.WAVE_HOST_OK {
+        let n = std.num.min(rep.out_len.to_u64(), 256u64)
+        if n > 0u64 {
+            if (try std.text.from_utf8_slice(buf[0u64..n])) is .Ok(s) && !s.is_empty() {
+                return .Some(move s)
+            }
+        }
     }
-    if nb_lo32(st) != 0u32 { return .None }
-    let info_va = port_guest_mem.GuestMemSys.rd_u64(out_va)
-    if info_va == 0u64 { return .None }
-    defer { let _ = nb_netapi_free(info_va) }
-    // WKSTA_INFO_100: +0 platform_id, +8 computername, +16 langroup
-    let lg_va = port_guest_mem.GuestMemSys.rd_u64(info_va + 16u64)
-    let name = nb_read_wstr(lg_va, 256u64)
-    if name.is_empty() { .None } else { .Some(name) }
+    .Some("WORKGROUP")
 }
 
 priv fn nb_is_admin() -> bool needs {

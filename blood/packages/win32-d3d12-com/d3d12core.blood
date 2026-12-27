@@ -178,6 +178,107 @@ pub fn d3d12_get_behavior_value(
     0u32
 }
 
+priv fn d3d12_probe_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    if len - 1u64 > std.u64.MAX - addr { return false }
+    let last = addr + (len - 1u64)
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 { return false }
+        if cur >= last { return true }
+        let next = (cur & 0xFFFF_FFFF_FFFF_F000u64) + 0x1000u64
+        cur = if next > last { last } else { next }
+    }
+}
+
+priv fn d3d12_read_cstr_checked(addr: u64, max_len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .None }
+    let out: Vec<u8> = []
+    for i in 0u64..max_len {
+        let cur = addr + i
+        if cur >= 0xFFFF_0000_0000_0000u64 { return .None }
+        let .Ok(b) = try port_guest_mem.probe_ld8(cur) else { return .None }
+        if b == 0u8 { return .Some(move out) }
+        out.push(b)
+    }
+    .None
+}
+
+priv fn d3d12_parse_atoi_i32_sext(raw: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 0x20u8 || (b >= 0x09u8 && b <= 0x0Du8) { i += 1u64 } else { break }
+    }
+    let neg = false
+    if i < raw.len() {
+        if raw[i] == 0x2Du8 { neg = true; i += 1u64 }
+        else if raw[i] == 0x2Bu8 { i += 1u64 }
+    }
+    let acc: i64 = 0i64
+    let min_v: i64 = -2147483648i64
+    let max_v: i64 = 2147483647i64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 0x30u8 || b > 0x39u8 { break }
+        let d = (b - 0x30u8).to_i64()
+        if neg {
+            acc = if acc < (min_v + d) / 10i64 { min_v } else { acc * 10i64 - d }
+        } else {
+            acc = if acc > (max_v - d) / 10i64 { max_v } else { acc * 10i64 + d }
+        }
+        i += 1u64
+    }
+    if acc < min_v { acc = min_v }
+    if acc > max_v { acc = max_v }
+    acc.cast_unsigned()
+}
+
+/// Retail `GetBehaviorValue` lookup over a cached `D3DBehaviors` registry snapshot:
+/// case-sensitive first `Key=Value` in `;`-separated tokens, `Value.len() <= 99`,
+/// signed 32-bit decimal C `atoi` sign-extended to `u64`, with guard-page probes.
+pub fn d3d12_lookup_behavior_snapshot(
+    snapshot: str,
+    name_va: u64,
+    out_val_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    if name_va == 0u64 { return 0u32 }
+    if out_val_va != 0u64 && !d3d12_probe_span(out_val_va, 8u64, true) { return 0u32 }
+    let .Some(q) = d3d12_read_cstr_checked(name_va, 4096u64) else { return 0u32 }
+    if q.is_empty() || snapshot.is_empty() { return 0u32 }
+    let qv = q.view_of()
+    let table = std.bytes.of_str(snapshot)
+    let tv = table.view_of()
+    let pos: u64 = 0u64
+    while pos < tv.len() {
+        let end = pos
+        while end < tv.len() && tv[end] != 0x3Bu8 { end += 1u64 }
+        let eq = pos
+        while eq < end && tv[eq] != 0x3Du8 { eq += 1u64 }
+        if eq < end && (eq - pos) == qv.len() {
+            let same = true
+            for k in 0u64..qv.len() {
+                if tv[pos + k] != qv[k] { same = false; break }
+            }
+            if same {
+                let vlen = end - (eq + 1u64)
+                if vlen > 99u64 { return 0u32 }
+                let val = d3d12_parse_atoi_i32_sext(tv[(eq + 1u64)..end])
+                if out_val_va != 0u64 {
+                    if !d3d12_probe_span(out_val_va, 8u64, true) { return 0u32 }
+                    let _ = write_guest_u64(out_val_va, val)
+                }
+                return 1u32
+            }
+        }
+        pos = if end < tv.len() { end + 1u64 } else { tv.len() }
+    }
+    0u32
+}
+
 priv fn alloc_device_factory_object(
     mut st: D3d12ComState,
     sdk_version: u32,

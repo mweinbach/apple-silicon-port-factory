@@ -582,9 +582,9 @@ priv layer RunnerMiddleware1Host(
     }
 
     fn virtual_alloc(size: u64) -> u64 { wdh_vm_alloc(h, size) }
-    fn cab_dir_open_check(_win_dir: str) -> Result<u64, u32> { .Err(WDH_ERR_NOT_SUPPORTED) }
-    fn cab_extract_write(_dt: u64, _rp: str, _d: [u8], _cp: [str]) -> Result<u64, u32> { .Err(WDH_ERR_ACCESS_DENIED) }
-    fn cab_extract_delete(_wd: str, _rp: str, _id: u64) -> Result<(), u32> { .Err(WDH_ERR_ACCESS_DENIED) }
+    fn cab_dir_open_check(win_dir: str) -> Result<u64, u32> { wdh_cab_dir_open_check(h, win_dir) }
+    fn cab_extract_write(dt: u64, rp: str, d: [u8], cp: [str]) -> Result<u64, u32> { wdh_cab_extract_write(h, dt, rp, d, cp) }
+    fn cab_extract_delete(wd: str, rp: str, id: u64) -> Result<(), u32> { wdh_cab_extract_delete(h, wd, rp, id) }
 
     fn cab_heap_alloc(size: u64) -> Option<u64> {
         let p = wdh_heap_alloc(h, size, false)
@@ -612,6 +612,166 @@ priv layer RunnerMiddleware1Host(
     fn icu_brk_set_text(_handle: u64, _t: [u16]) -> i32 { WDH_U_UNSUPPORTED }
     fn icu_brk_op(_handle: u64, _op: u32, _arg: i32) -> Option<i32> { .None }
     fn icu_brk_rule_status_vec(_handle: u64, _cap: i32) -> Option<win32_t3_middleware_1.IcuRuleStatusVecResult> { .None }
+}
+
+priv const WDH_SHK_CAB_DIR: u64 = 0x2506_0010u64
+
+@overflow(wrap)
+priv fn wdh_cab_fnv1a64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let lb = if b >= 0x41u8 && b <= 0x5Au8 { b + 0x20u8 } else { b }
+        h = (h ^ lb.to_u64()) * 0x0000_0100_0000_01B3u64
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn wdh_cab_trim_seps(s: str) -> str {
+    let n = s.len()
+    while n > 0u64 && (s.byte(n - 1u64) == 0x5Cu8 || s.byte(n - 1u64) == 0x2Fu8) { n -= 1u64 }
+    s[0u64..n].clone()
+}
+
+priv fn wdh_cab_get_attrs(h: RunnerHandle, win_path: str) -> Option<u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(page) = acquire_burst_page(h) else { return .None }
+    defer release_burst_page(h, page)
+    if wave_stage_utf16z(page.0, 4096u64, win_path).is_none() { return .None }
+    let a = u32_lo(wdh_call_u64(h, "kernel32.dll", "GetFileAttributesW", [page.0]) ?? 0xFFFF_FFFFu64)
+    if a == 0xFFFF_FFFFu32 { .None } else { .Some(a) }
+}
+
+@overflow(wrap)
+priv fn wdh_cab_file_id(h: RunnerHandle, win_path: str) -> Option<(u32, u64)> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(page) = acquire_burst_page(h) else { return .None }
+    defer release_burst_page(h, page)
+    if wave_stage_utf16z(page.0, 4096u64, win_path).is_none() { return .None }
+    let hf = wdh_call_u64(h, "kernel32.dll", "CreateFileW", [page.0, 0x80u64, 7u64, 0u64, 3u64, 0x0200_0000u64, 0u64]) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    if hf == 0xFFFF_FFFF_FFFF_FFFFu64 || hf == 0u64 { return .None }
+    defer { let _ = wdh_call_u64(h, "kernel32.dll", "CloseHandle", [hf]) }
+    let info_va = page.0 + 4096u64
+    port_guest_mem.GuestMemSys.zero(info_va, 64u64)
+    if u32_lo(wdh_call_u64(h, "kernel32.dll", "GetFileInformationByHandle", [hf, info_va]) ?? 0u64) == 0u32 {
+        return .None
+    }
+    let attrs = port_guest_mem.GuestMemSys.rd_u32(info_va)
+    let vol = port_guest_mem.GuestMemSys.rd_u32(info_va + 28u64).to_u64()
+    let hi = port_guest_mem.GuestMemSys.rd_u32(info_va + 44u64).to_u64()
+    let lo = port_guest_mem.GuestMemSys.rd_u32(info_va + 48u64).to_u64()
+    let id = ((vol ^ (hi << 13u32)) * 0x0000_0100_0000_01B3u64) ^ (lo | (hi << 32u32))
+    .Some((attrs, if id == 0u64 { 1u64 } else { id }))
+}
+
+priv fn wdh_cab_put_dir(tok: u64, win_dir: str) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let dh = rhc_direct_handle()
+    if dh == 0u64 { return false }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return false }
+    defer port_wave_abi.shared_table_release(move sh)
+    let key = wave_shared_handle_key(WDH_SHK_CAB_DIR, tok)
+    let raw = std.bytes.of_str(win_dir)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                value.entries.insert(key.clone(), WaveSharedHandleEntry { native_val: tok, flags: 0u64, extra: raw.clone() })
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                true
+            }
+            .Reentrant | .Contended | .Invalid => false
+        }
+    }
+}
+
+priv fn wdh_cab_get_dir(tok: u64) -> Option<str> needs { RunnerHostServices, RunnerBaseLayers } {
+    let dh = rhc_direct_handle()
+    if dh == 0u64 { return .None }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
+    defer port_wave_abi.shared_table_release(move sh)
+    let key = wave_shared_handle_key(WDH_SHK_CAB_DIR, tok)
+    sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let res = if value.entries.get_view(key) is .Some(ev) {
+                    (try std.text.from_utf8_slice(ev.extra.view_of())).ok()
+                } else { .None }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                res
+            }
+            .Reentrant | .Contended | .Invalid => .None
+        }
+    }
+}
+
+priv fn wdh_cab_dir_open_check(h: RunnerHandle, win_dir: str) -> Result<u64, u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let trimmed = wdh_cab_trim_seps(win_dir)
+    if trimmed.is_empty() { return .Err(3u32) }
+    let host = wdh_vfs_resolve(h, trimmed)?
+    let attrs = match wdh_cab_get_attrs(h, trimmed) {
+        .Some(a) => a
+        .None => return .Err(3u32)
+    }
+    if (attrs & 0x10u32) == 0u32 || (attrs & 0x400u32) != 0u32 { return .Err(WDH_ERR_ACCESS_DENIED) }
+    let hb = std.bytes.of_str(host)
+    let tok = if wdh_cab_file_id(h, trimmed) is .Some((_, id)) { id } else { wdh_cab_fnv1a64(hb.view_of()) }
+    if !wdh_cab_put_dir(tok, trimmed) { return .Err(WDH_ERR_NOT_ENOUGH_MEMORY) }
+    .Ok(tok)
+}
+
+priv fn wdh_cab_extract_write(
+    h: RunnerHandle, dt: u64, rp: str, d: [u8], cp: [str],
+) -> Result<u64, u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(win_dir) = wdh_cab_get_dir(dt) else { return .Err(WDH_ERR_INVALID_HANDLE) }
+    if rp.is_empty() || rp.starts_with("\\") || rp.starts_with("/") || rp.contains(":") { return .Err(123u32) }
+    let norm_rp = rp.replace("/", "\\")
+    let parts = norm_rp.split("\\")
+    for i in 0u64..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return .Err(123u32) }
+    }
+    let dir_host = wdh_vfs_resolve(h, win_dir)?
+    let target_win = "${win_dir}\\${norm_rp}"
+    let target_host = wdh_vfs_resolve(h, target_win)?
+    if !std.text.eq_ignore_ascii_case(target_host, dir_host) {
+        let prefix = if dir_host.ends_with("/") { dir_host.clone() } else { "${dir_host}/" }
+        if target_host.len() <= prefix.len() || !std.text.eq_ignore_ascii_case(target_host[0u64..prefix.len()].clone(), prefix) {
+            return .Err(WDH_ERR_ACCESS_DENIED)
+        }
+    } else { return .Err(WDH_ERR_ACCESS_DENIED) }
+    for i in 0u64..cp.len() {
+        if wdh_vfs_resolve(h, cp[i]) is .Ok(ch) {
+            if std.text.eq_ignore_ascii_case(ch, target_host) { return .Err(WDH_ERR_ACCESS_DENIED) }
+        }
+    }
+    if parts.len() > 1u64 {
+        let cur = win_dir.clone()
+        for i in 0u64..(parts.len() - 1u64) {
+            cur = "${cur}\\${parts[i]}"
+            if wdh_vfs_resolve(h, cur) is .Ok(ch) {
+                let _ = (try std.sys.Fs.make_dir_all(ch)).is_ok()
+            }
+        }
+    }
+    if wdh_cab_get_attrs(h, target_win) is .Some(a) {
+        if (a & (0x10u32 | 0x400u32)) != 0u32 { return .Err(WDH_ERR_ACCESS_DENIED) }
+    }
+    wdh_vfs_write_file(h, target_win, d)?
+    let tb = std.bytes.of_str(target_host)
+    let id = if wdh_cab_file_id(h, target_win) is .Some((_, fid)) { fid } else { wdh_cab_fnv1a64(tb.view_of()) }
+    .Ok(id)
+}
+
+priv fn wdh_cab_extract_delete(
+    h: RunnerHandle, wd: str, rp: str, id: u64,
+) -> Result<(), u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if id == 0u64 { return .Ok(()) }
+    let trimmed = wdh_cab_trim_seps(wd)
+    let target_win = "${trimmed}\\${rp.replace("/", "\\")}"
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let .Some(a) = wdh_cab_get_attrs(h, target_win) else { return .Ok(()) }
+    if (a & (0x10u32 | 0x400u32)) != 0u32 { return .Err(WDH_ERR_ACCESS_DENIED) }
+    if wdh_cab_file_id(h, target_win) is .Some((_, cur_id)) {
+        if cur_id != id { return .Err(WDH_ERR_ACCESS_DENIED) }
+    }
+    w1_k32_delete_file_str(h, target_win)
 }
 
 // ---------------------------------------------------------------------------

@@ -111,6 +111,14 @@ pub struct PinnedSnapshot {
     pub mtime_nsec: i64
 }
 
+/// Queued cross-shard `desktop.ini` record/invalidate event from `shell32`.
+@derive(Eq, Show)
+pub struct ProfilePendingOp {
+    pub path: str
+    pub invalidate: bool
+    pub section: Vec<u16>
+}
+
 /// Host hook service for `win32_winstorage_d`. Defaults to `WinstorageDHost.Unavailable`.
 pub service WinstorageDHost default WinstorageDHost.Unavailable {
     // 1. Guest memory safety, generations & Win64 callback invocation (up to 11 args)
@@ -222,6 +230,7 @@ pub service WinstorageDHost default WinstorageDHost.Unavailable {
         parent_dev: u64,
         parent_ino: u64,
     ) -> Option<PinnedSnapshot>
+    fn profile_drain_pending() -> Vec<ProfilePendingOp>
     fn monotonic_nanos() -> u64
     fn system_time_as_filetime() -> u64
 }
@@ -381,6 +390,7 @@ pub layer WinstorageDHost.Unavailable: WinstorageDHost needs { port_guest_mem.Gu
         _parent_dev: u64,
         _parent_ino: u64,
     ) -> Option<PinnedSnapshot> { .None }
+    fn profile_drain_pending() -> Vec<ProfilePendingOp> { [] }
     fn monotonic_nanos() -> u64 { 0u64 }
     fn system_time_as_filetime() -> u64 { 0u64 }
 }

@@ -6,6 +6,8 @@ priv const WSD_ERR_INSUFFICIENT_BUFFER: u32 = 122u32
 priv const WSD_URL_UNESCAPE_INPLACE: u64 = 0x0010_0000u64
 priv const WSD_POLICY_SENTINEL: u32 = 0xFFFF_FFFFu32
 priv const WSD_TOKEN_MAX_CLASS: u32 = 64u32
+priv const WSD_SHK_PROFILE498: u64 = 0x2506_0003u64
+priv const WSD_SHK_PROFILE_REG_CLASS: u64 = 0x2506_0012u64
 
 priv fn wsd_call_ord_or_hash(dll: str, ord: u16, hash_name: str, args: [u64]) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if ws_call_export_ord(dll, ord, args) is .Some(v) { return .Some(v) }
@@ -147,10 +149,47 @@ priv layer WaveWinstorageDHost(
     }
 
     fn find_registered_class_object_inproc(clsid: win32_winstorage_d.Guid) -> Option<win32_winstorage_d.RegisteredClassObj> {
-        ws_find_reg_class_inproc(clsid.d1, clsid.d2, clsid.d3, clsid.d4)
+        let saved = ws_get_last_error()
+        defer ws_set_last_error(saved)
+        let sc = wsd_stage_guid(clsid)
+        if sc == 0u64 { return .None }
+        defer ws_scratch_free(sc)
+        let a: [u64; 2] = [sc, WS_CLSCTX_INPROC]
+        let (rc, rep) = ws_op_fwd(port_wave_abi.WAVE_OP_CO_GET_CLASS_OBJECT, 1u64, a)
+        if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 || rep.r1 == 0u64 { return .None }
+        let cookie = rep.r0
+        let ptr = rep.r1
+        let empty_a: [u64; 0] = []
+        let _ = ws_call_com_slot(ptr, 1u64, empty_a)
+        let prev = match ws_w25_shared_lookup(WSD_SHK_PROFILE_REG_CLASS, cookie, 0u64) {
+            .Some((_, n, _)) => n
+            .None => 0u64
+        }
+        let empty_b: [u8; 0] = []
+        if !ws_w25_shared_reg(WSD_SHK_PROFILE_REG_CLASS, cookie, ptr, prev + 1u64, empty_b) {
+            let _ = ws_call_com_slot(ptr, 2u64, empty_a)
+            return .None
+        }
+        .Some(win32_winstorage_d.RegisteredClassObj { token_id: cookie, ptr })
     }
 
-    fn release_registered_class_object(token_id: u64) { ws_release_reg_class(token_id) }
+    fn release_registered_class_object(token_id: u64) {
+        if token_id == 0u64 { return }
+        let saved = ws_get_last_error()
+        defer ws_set_last_error(saved)
+        if ws_w25_shared_lookup(WSD_SHK_PROFILE_REG_CLASS, token_id, 0u64) is .Some((ptr, refs, _)) {
+            if refs > 1u64 {
+                let empty_b: [u8; 0] = []
+                let _ = ws_w25_shared_reg(WSD_SHK_PROFILE_REG_CLASS, token_id, ptr, refs - 1u64, empty_b)
+            } else {
+                let _ = ws_w25_shared_remove(WSD_SHK_PROFILE_REG_CLASS, token_id)
+            }
+            if ptr != 0u64 {
+                let empty_a: [u64; 0] = []
+                let _ = ws_call_com_slot(ptr, 2u64, empty_a)
+            }
+        }
+    }
 
     // 4. Sibling windows_storage (0x72)
     fn explorer_server_mode() -> bool {
@@ -806,6 +845,40 @@ priv layer WaveWinstorageDHost(
             parent_dev,
             parent_ino,
         })
+    }
+
+    fn profile_drain_pending() -> Vec<win32_winstorage_d.ProfilePendingOp> {
+        let out: Vec<win32_winstorage_d.ProfilePendingOp> = []
+        let kind: u64 = WSD_SHK_PROFILE498
+        let .Some((_, _, idx_raw)) = ws_w25_shared_lookup(kind, 0u64, 1024u64) else { return out }
+        let _ = ws_w25_shared_remove(kind, 0u64)
+        let iv = idx_raw.view_of()
+        let n = iv.len() / 9u64
+        for i in 0u64..n {
+            let off = i * 9u64
+            let key = ws_w25_u64_le(iv, off)
+            let op_code = iv[off + 8u64]
+            if key == 0u64 { continue }
+            let rec_opt = ws_w25_shared_lookup(kind, key, 4096u64)
+            let _ = ws_w25_shared_remove(kind, key)
+            let .Some((_, _, rec)) = rec_opt else { continue }
+            let rv = rec.view_of()
+            if rv.len() < 12u64 || ws_w25_u32_le(rv, 0u64) != 0x5034_3938u32 { continue }
+            let plen = ws_w25_u32_le(rv, 4u64).to_u64()
+            if plen == 0u64 || 12u64 + plen > rv.len() { continue }
+            let .Ok(pstr) = (try std.text.from_utf8_slice(rv[8u64..(8u64 + plen)])) else { continue }
+            let ucnt = ws_w25_u32_le(rv, 8u64 + plen).to_u64()
+            let uoff = 12u64 + plen
+            if ucnt * 2u64 > rv.len() - uoff { continue }
+            let units: Vec<u16> = Vec.with_capacity(ucnt)
+            for j in 0u64..ucnt { units.push(ws_w25_u16_le(rv, uoff + j * 2u64)) }
+            out.push(win32_winstorage_d.ProfilePendingOp {
+                path: move pstr
+                invalidate: op_code == 2u8
+                section: move units
+            })
+        }
+        move out
     }
 
     fn monotonic_nanos() -> u64 {

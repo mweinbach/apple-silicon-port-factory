@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 direct-vs-shard unshadowing hooks (`SHCreateStreamOnFileEx`,
+/// `netapi32.dll` 11-export unshadowing, `wintypes.dll!RoGetBufferMarshaler`),
+/// `d3d12.dll!GetBehaviorValue` lazy registry snapshot (outside `ext.d3d12`),
+/// `d3d11.dll!D3D11CoreCreateLayeredDevice` external `IDXGIAdapter` retention,
+/// and `cabinet.dll` `Extract` / `DeleteExtractedFiles` host helpers.
+/// Strictly `.Process`-free; all guest memory reads/writes are unaligned-safe.
+namespace port_runner
+
+priv const W25_SHCORE_MANAGED_STREAM_VA: u64 = 0xFFFF_4000_6300_0000u64 + 60u64 * BAND_STRIDE
+priv const W25_NETAPI_CORE_UNSHADOW_VA: u64 = 0xFFFF_4000_5BF0_0000u64
+priv const W25_NETAPI_NETBIOS_VA: u64 = 0xFFFF_4000_5CF0_0000u64
+priv const W25_COMBASE_RO_BUF_MARSHALER_VA: u64 = 0xFFFF_4000_17F0_0000u64
+priv const W25_MEDIA_EXTRA_RO_BUF_IDX: u64 = 51u64
+
+priv fn w25_unshadow_bind_call(
+    h: RunnerHandle,
+    rsp: u64,
+    va: u64,
+    args: [u64],
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    let saved_rsp = w25_bind_rsp(h, rsp)
+    defer { if saved_rsp is .Some(p) { set_thread_active_rsp(h, p) } }
+    w25_call_va(h, va, args)
+}
+
+/// Forward `shcore.dll!SHCreateStreamOnFileEx` to `win32-shcore-ext` `#100`
+/// `SHManagedCreateStreamOnFile` with `mflags = 0`.
+priv fn try_dispatch_shell_misc_unshadow_w25(
+    h: RunnerHandle, va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if va != win32_shell_misc.DISPATCH_BASE + win32_shell_misc.EXP_SH_CREATE_STREAM_ON_FILE_EX.to_u64() * BAND_STRIDE {
+        return .None
+    }
+    let args: [u64; 7] = [
+        rcx, rdx & 0xFFFF_FFFFu64, r8 & 0xFFFF_FFFFu64, r9 & 0xFFFF_FFFFu64,
+        w25_rd_stack_arg(rsp, 0u64), 0u64, w25_rd_stack_arg(rsp, 1u64),
+    ]
+    let .Some(rax) = w25_unshadow_bind_call(h, rsp, W25_SHCORE_MANAGED_STREAM_VA, args) else { return .None }
+    .Some(.Continue { rax })
+}
+
+/// Forward `wintypes.dll!RoGetBufferMarshaler` to `win32-combase-b`.
+priv fn try_dispatch_media_extra_unshadow_w25(
+    h: RunnerHandle, va: u64, rcx: u64, rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if va != win32_media_extra.DISPATCH_BASE + W25_MEDIA_EXTRA_RO_BUF_IDX * BAND_STRIDE { return .None }
+    let .Some(rax) = w25_unshadow_bind_call(h, rsp, W25_COMBASE_RO_BUF_MARSHALER_VA, [rcx]) else { return .None }
+    .Some(.Continue { rax })
+}
+
+/// Unshadow the 11 `netapi32.dll` exports (`0..11`) from `win32-system-misc`:
+/// - `0..=3` (`NetApiBuffer*`) route directly to the Win32 process heap (avoiding
+///   slot `0x5B` re-entrancy when `win32-shard-net` allocates return buffers).
+/// - `4..=9` route to `win32-netapi32-core` internal slots `0..6`.
+/// - `10` (`Netbios`) routes to `win32-netapi32-b` internal slot `0`.
+/// Falls through to `win32-system-misc` if `wnet` is absent (e.g. `minimal`).
+priv fn try_dispatch_system_misc_netapi_w25(
+    h: RunnerHandle, va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let base = win32_system_misc.DISPATCH_BASE
+    if va < base || ((va - base) % BAND_STRIDE) != 0u64 { return .None }
+    let idx = (va - base) / BAND_STRIDE
+    if idx >= win32_system_misc.NETAPI32_EXPORT_COUNT { return .None }
+    if idx == 0u64 { // NetApiBufferAllocate(byte_count, buffer)
+        if rdx == 0u64 || !runner_subpage_probe(h, rdx, 8u64, true) { return .Some(.Continue { rax: 87u64 }) }
+        let p = wdh_heap_alloc(h, rcx & 0xFFFF_FFFFu64, false)
+        port_guest_mem.GuestMemSys.wr_u64(rdx, p)
+        return .Some(.Continue { rax: if p == 0u64 { 8u64 } else { 0u64 } })
+    }
+    if idx == 1u64 { // NetApiBufferReallocate(old_buf, new_count, new_buf)
+        if r8 == 0u64 || !runner_subpage_probe(h, r8, 8u64, true) { return .Some(.Continue { rax: 87u64 }) }
+        let n = rdx & 0xFFFF_FFFFu64
+        if n == 0u64 {
+            if rcx != 0u64 && !wdh_heap_free(h, rcx) { return .Some(.Continue { rax: 87u64 }) }
+            port_guest_mem.GuestMemSys.wr_u64(r8, 0u64)
+            return .Some(.Continue { rax: 0u64 })
+        }
+        let p: u64 = if rcx == 0u64 {
+            wdh_heap_alloc(h, n, false)
+        } else {
+            let empty: [u64; 0] = []
+            let heap_h = wdh_call_u64(h, "kernel32.dll", "GetProcessHeap", empty) ?? 0u64
+            if heap_h == 0u64 { 0u64 } else {
+                wdh_call_u64(h, "kernel32.dll", "HeapReAlloc", [heap_h, 0u64, rcx, n]) ?? 0u64
+            }
+        }
+        port_guest_mem.GuestMemSys.wr_u64(r8, p)
+        return .Some(.Continue { rax: if p == 0u64 { 8u64 } else { 0u64 } })
+    }
+    if idx == 2u64 { // NetApiBufferSize(buf, byte_count)
+        if rcx == 0u64 || rdx == 0u64 || !runner_subpage_probe(h, rdx, 4u64, true) {
+            return .Some(.Continue { rax: 87u64 })
+        }
+        let sz = wdh_heap_size(h, rcx) ?? 0u64
+        let out_sz: u32 = if sz >= 0xFFFF_FFFFu64 { 0u32 } else { u32_lo(sz) }
+        port_guest_mem.GuestMemSys.wr_u32(rdx, out_sz)
+        return .Some(.Continue { rax: 0u64 })
+    }
+    if idx == 3u64 { // NetApiBufferFree(buf)
+        if rcx != 0u64 { let _ = wdh_heap_free(h, rcx) }
+        return .Some(.Continue { rax: 0u64 })
+    }
+    let res: Option<u64> = match idx {
+        4u64 => w25_unshadow_bind_call(h, rsp, W25_NETAPI_CORE_UNSHADOW_VA, [rcx, rdx, r8])
+        5u64 => w25_unshadow_bind_call(h, rsp, W25_NETAPI_CORE_UNSHADOW_VA + 16u64, [rcx, rdx, r8])
+        6u64 => w25_unshadow_bind_call(h, rsp, W25_NETAPI_CORE_UNSHADOW_VA + 32u64, [rcx, rdx, r8])
+        7u64 => w25_unshadow_bind_call(h, rsp, W25_NETAPI_CORE_UNSHADOW_VA + 48u64, [rcx, rdx, r8, r9])
+        8u64 => w25_unshadow_bind_call(h, rsp, W25_NETAPI_CORE_UNSHADOW_VA + 64u64, [rcx, rdx, r8, r9, w25_rd_stack_arg(rsp, 0u64), w25_rd_stack_arg(rsp, 1u64), w25_rd_stack_arg(rsp, 2u64), w25_rd_stack_arg(rsp, 3u64)])
+        9u64 => w25_unshadow_bind_call(h, rsp, W25_NETAPI_CORE_UNSHADOW_VA + 80u64, [rcx, rdx, r8, r9, w25_rd_stack_arg(rsp, 0u64), w25_rd_stack_arg(rsp, 1u64), w25_rd_stack_arg(rsp, 2u64)])
+        10u64 => w25_unshadow_bind_call(h, rsp, W25_NETAPI_NETBIOS_VA, [rcx])
+        _ => .None
+    }
+    if res is .Some(rax) { .Some(.Continue { rax }) } else { .None }
+}
+
+priv fn w25_stage_cstr(dst: u64, cap: u64, s: str) -> bool needs { port_guest_mem.GuestMemSys } {
+    if s.len() + 1u64 > cap { return false }
+    let raw = std.bytes.of_str(s)
+    if (try port_guest_mem.write_from(dst, raw.view_of())).is_err() { return false }
+    port_guest_mem.GuestMemSys.wr_u8(dst + raw.len(), 0u8)
+    true
+}
+
+priv fn w25_read_reg_sz_bytes(va: u64, cb: u64) -> str needs { port_guest_mem.GuestMemSys } {
+    let n = cb
+    while n > 0u64 && port_guest_mem.GuestMemSys.rd_u8(va + n - 1u64) == 0u8 { n -= 1u64 }
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n { b.push_byte(port_guest_mem.GuestMemSys.rd_u8(va + i)) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn w25_ascii_starts_ci_str(hay: str, needle: str) -> bool {
+    if needle.len() > hay.len() { return false }
+    std.text.eq_ignore_ascii_case(hay[0u64..needle.len()].clone(), needle)
+}
+
+priv fn w25_snapshot_d3d12_behaviors(h: RunnerHandle) -> str needs { RunnerHostServices, RunnerBaseLayers } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let .Some(sc) = wdh_alloc_scratch(8192u64) else { return "" }
+    defer wdh_free_scratch(sc)
+    let base = sc.0
+    let exe_buf = base + 0u64
+    let sub_buf = base + 512u64
+    let key_buf = base + 1024u64
+    let vname_buf = base + 1536u64
+    let meta_va = base + 1600u64 // +0 hroot, +8 hsub, +16 namelen, +20 type, +24 cb
+    let val_buf = base + 2048u64 // 6144 bytes
+    let exe_len = u32_lo(wdh_call_u64(h, "kernel32.dll", "GetModuleFileNameA", [0u64, exe_buf, 260u64]) ?? 0u64)
+    if exe_len == 0u32 || exe_len >= 260u32 { return "" }
+    let exe_path = w25_read_reg_sz_bytes(exe_buf, exe_len.to_u64())
+    let exe_base = exe_path.clone()
+    let bs_pos: Option<u64> = .None
+    for i in 0u64..exe_path.len() {
+        if exe_path.byte(i) == 0x5Cu8 { bs_pos = .Some(i) }
+    }
+    if bs_pos is .Some(bp) && bp + 1u64 < exe_path.len() {
+        exe_base = exe_path[(bp + 1u64)..exe_path.len()].clone()
+    }
+    let has_size = false
+    let exe_size: u32 = 0u32
+    let hf = wdh_call_u64(h, "kernel32.dll", "CreateFileA", [exe_buf, 0x8000_0000u64, 7u64, 0u64, 3u64, 0x80u64, 0u64]) ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    if hf != 0xFFFF_FFFF_FFFF_FFFFu64 && hf != 0u64 {
+        let fsz = u32_lo(wdh_call_u64(h, "kernel32.dll", "GetFileSize", [hf, 0u64]) ?? 0xFFFF_FFFFu64)
+        let _ = wdh_call_u64(h, "kernel32.dll", "CloseHandle", [hf])
+        if fsz != 0xFFFF_FFFFu32 { has_size = true; exe_size = fsz }
+    }
+    if !w25_stage_cstr(key_buf, 256u64, "Software\\Microsoft\\Direct3D\\Direct3D12") { return "" }
+    let best_rank: u32 = 0u32
+    let best_plen: u64 = 0u64
+    let best_beh = ""
+    let roots: [u64; 2] = [0x8000_0001u64, 0x8000_0002u64] // HKCU, HKLM
+    for ri in 0u64..2u64 {
+        port_guest_mem.GuestMemSys.wr_u64(meta_va, 0u64)
+        let orc = wdh_call_u64(h, "advapi32.dll", "RegOpenKeyExA", [roots[ri], key_buf, 0u64, 0x20019u64, meta_va]) ?? 1u64
+        if u32_lo(orc) != 0u32 { continue }
+        let hroot = port_guest_mem.GuestMemSys.rd_u64(meta_va)
+        if hroot == 0u64 { continue }
+        defer { let _ = wdh_call_u64(h, "advapi32.dll", "RegCloseKey", [hroot]) }
+        for idx in 0u64..512u64 {
+            port_guest_mem.GuestMemSys.wr_u32(meta_va + 16u64, 260u32)
+            let erc = wdh_call_u64(h, "advapi32.dll", "RegEnumKeyExA", [
+                hroot, idx, sub_buf, meta_va + 16u64, 0u64, 0u64, 0u64, 0u64,
+            ]) ?? 259u64
+            if u32_lo(erc) != 0u32 { break }
+            let nlen = port_guest_mem.GuestMemSys.rd_u32(meta_va + 16u64).to_u64()
+            let sub_name = w25_read_reg_sz_bytes(sub_buf, std.num.min(nlen, 260u64))
+            if sub_name.is_empty() || std.text.eq_ignore_ascii_case(sub_name, "MostRecentApplication") { continue }
+            port_guest_mem.GuestMemSys.wr_u64(meta_va + 8u64, 0u64)
+            let src = wdh_call_u64(h, "advapi32.dll", "RegOpenKeyExA", [hroot, sub_buf, 0u64, 0x20019u64, meta_va + 8u64]) ?? 1u64
+            if u32_lo(src) != 0u32 { continue }
+            let hsub = port_guest_mem.GuestMemSys.rd_u64(meta_va + 8u64)
+            if hsub == 0u64 { continue }
+            let skip = false
+            if w25_stage_cstr(vname_buf, 64u64, "Name") {
+                port_guest_mem.GuestMemSys.wr_u32(meta_va + 20u64, 0u32)
+                port_guest_mem.GuestMemSys.wr_u32(meta_va + 24u64, 520u32)
+                let qn = wdh_call_u64(h, "advapi32.dll", "RegQueryValueExA", [hsub, vname_buf, 0u64, meta_va + 20u64, val_buf, meta_va + 24u64]) ?? 1u64
+                let ty = port_guest_mem.GuestMemSys.rd_u32(meta_va + 20u64)
+                let cb = port_guest_mem.GuestMemSys.rd_u32(meta_va + 24u64).to_u64()
+                if u32_lo(qn) != 0u32 || ty != 1u32 || cb == 0u64 || cb > 520u64 {
+                    skip = true
+                } else {
+                    let cand = w25_read_reg_sz_bytes(val_buf, cb)
+                    let rank: u32 = 0u32
+                    let plen: u64 = 0u64
+                    if std.text.eq_ignore_ascii_case(cand, exe_path) { rank = 3u32 }
+                    else if std.text.eq_ignore_ascii_case(cand, exe_base) { rank = 2u32 }
+                    else if cand.len() < exe_path.len() && w25_ascii_starts_ci_str(exe_path, cand) {
+                        let bcnt: u32 = 0u32
+                        for ci in 0u64..cand.len() { if cand.byte(ci) == 0x5Cu8 { bcnt += 1u32 } }
+                        if bcnt >= 2u32 { rank = 1u32; plen = cand.len() }
+                    }
+                    let better = rank > best_rank || (rank == 1u32 && best_rank == 1u32 && plen > best_plen)
+                    if rank == 0u32 || !better { skip = true }
+                    if !skip && w25_stage_cstr(vname_buf, 64u64, "Size") {
+                        port_guest_mem.GuestMemSys.wr_u32(meta_va + 20u64, 0u32)
+                        port_guest_mem.GuestMemSys.wr_u32(meta_va + 24u64, 4u32)
+                        let qs = wdh_call_u64(h, "advapi32.dll", "RegQueryValueExA", [hsub, vname_buf, 0u64, meta_va + 20u64, val_buf, meta_va + 24u64]) ?? 2u64
+                        if u32_lo(qs) == 0u32 {
+                            let sty = port_guest_mem.GuestMemSys.rd_u32(meta_va + 20u64)
+                            let scb = port_guest_mem.GuestMemSys.rd_u32(meta_va + 24u64)
+                            let sv = port_guest_mem.GuestMemSys.rd_u32(val_buf)
+                            if sty != 4u32 || scb != 4u32 || (sv != 0u32 && (!has_size || sv != exe_size)) {
+                                skip = true
+                            }
+                        }
+                    }
+                    if !skip && w25_stage_cstr(vname_buf, 64u64, "D3DBehaviors") {
+                        port_guest_mem.GuestMemSys.wr_u32(meta_va + 20u64, 0u32)
+                        port_guest_mem.GuestMemSys.wr_u32(meta_va + 24u64, 6000u32)
+                        let qb = wdh_call_u64(h, "advapi32.dll", "RegQueryValueExA", [hsub, vname_buf, 0u64, meta_va + 20u64, val_buf, meta_va + 24u64]) ?? 1u64
+                        let bty = port_guest_mem.GuestMemSys.rd_u32(meta_va + 20u64)
+                        let bcb = port_guest_mem.GuestMemSys.rd_u32(meta_va + 24u64).to_u64()
+                        if u32_lo(qb) == 0u32 && bty == 1u32 && bcb <= 6000u64 {
+                            best_rank = rank
+                            best_plen = plen
+                            best_beh = w25_read_reg_sz_bytes(val_buf, bcb)
+                        }
+                    }
+                }
+            }
+            let _ = wdh_call_u64(h, "advapi32.dll", "RegCloseKey", [hsub])
+        }
+    }
+    best_beh
+}
+
+/// Dispatch `d3d12.dll!GetBehaviorValue` (export `11`, ord `#100`) reading the
+/// process-wide `D3DBehaviors` snapshot strictly outside the `ext.d3d12` lock.
+priv fn try_dispatch_d3d12_behavior_w25(
+    h: RunnerHandle, ext: ExtHandle, va: u64, rcx: u64, rdx: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if va != win32_d3d12_com.DISPATCH_BASE + 11u64 * win32_d3d12_com.DISPATCH_STRIDE { return .None }
+    if rcx == 0u64 || (rdx != 0u64 && !runner_subpage_probe(h, rdx, 8u64, true)) {
+        return .Some(.Continue { rax: 0u64 })
+    }
+    let was_busy = false
+    let .Some(st) = take_or_init_d3d12_com_flagged(h, ext, mut was_busy) else {
+        return if was_busy { .Some(.Continue { rax: 0u64 }) } else { .None }
+    }
+    if !st.behaviors.is_empty() {
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        return .None
+    }
+    let loaded = st.behavior_snap_loaded
+    let snap = st.behavior_snap.clone()
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    if !loaded {
+        let fresh = w25_snapshot_d3d12_behaviors(h)
+        let b2 = false
+        if take_or_init_d3d12_com_flagged(h, ext, mut b2) is .Some(st2) {
+            if !st2.behavior_snap_loaded {
+                st2.behavior_snap = fresh.clone()
+                st2.behavior_snap_loaded = true
+            }
+            snap = st2.behavior_snap.clone()
+            put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        } else {
+            snap = move fresh
+        }
+    }
+    let r = win32_d3d12_com.d3d12_lookup_behavior_snapshot(snap, rcx, rdx)
+    .Some(.Continue { rax: r.to_u64() })
+}
+
+priv fn w25_dxgi_retain_adapter(
+    h: RunnerHandle, ext: ExtHandle, adapter_va: u64,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(sc) = wdh_alloc_scratch(24u64) else { return false }
+    defer wdh_free_scratch(sc)
+    let _ = win32_dxgi.iid_idxgi_adapter().write_guest(sc.0)
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.dxgi) }) {
+        .Ready(dx) => {
+            let hr = win32_dxgi.com_query_interface(mut dx, adapter_va, sc.0, sc.0 + 16u64)
+            let q = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
+            put_ext_lazy_with(ext, move dx) { ex_h, sg_h => put_lazy_staged(ex_h.dxgi, sg_h) }
+            hr == 0u32 && q != 0u64
+        }
+        .Init => {
+            std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.dxgi) }
+            false
+        }
+        .Busy => false
+    }
+}
+
+priv fn w25_dxgi_release_adapter(h: RunnerHandle, adapter_va: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if (try port_guest_mem.rd_u64(adapter_va)) is .Ok(vt) && vt != 0u64 {
+        if (try port_guest_mem.rd_u64(vt + 16u64)) is .Ok(fn_va) && fn_va != 0u64 {
+            let _ = w25_call_va(h, fn_va, [adapter_va])
+        }
+    }
+}
+
+priv fn try_dispatch_d3d11_layered_w25(
+    h: RunnerHandle, ext: ExtHandle, va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    if va == win32_d3d11.export_va(5u64) {
+        let out_va = w25_rd_stack_arg(rsp, 0u64)
+        let (largs, _) = match win32_d3d11.d3d11_core_validate_layered_args(rcx, rdx, r8, r9, out_va) {
+            .Ok(v) => v
+            .Err(hr) => return .Some(.Continue { rax: hr.to_u64() })
+        }
+        let retained = false
+        if largs.adapter != 0u64 {
+            if !w25_dxgi_retain_adapter(h, ext, largs.adapter) { return .Some(.Continue { rax: 0x8000_4002u64 }) }
+            retained = true
+        }
+        let st = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d11) }) {
+            .Ready(s) => move s
+            .Init => {
+                let .Ok(s) = try win32_d3d11.D3d11State.new_shared() else {
+                    std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3d11) }
+                    if retained { w25_dxgi_release_adapter(h, largs.adapter) }
+                    return .Some(.Continue { rax: 0x8000_4005u64 })
+                }
+                attach_d3d11_caches(h, ext, mut s)
+                std.sync.Shared.with(ext.inner) { ex => ex.d11_initialized.store(1u32, .Release) }
+                move s
+            }
+            .Busy => {
+                if retained { w25_dxgi_release_adapter(h, largs.adapter) }
+                return .Some(reentrant_busy_action(h, "win32-d3d11 layered"))
+            }
+        }
+        let hr = win32_d3d11.d3d11_core_create_layered_device_with_adapter(mut st, rcx, rdx, r8, r9, out_va, retained)
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d11, sg_h) }
+        if hr != 0u32 && retained { w25_dxgi_release_adapter(h, largs.adapter) }
+        return .Some(.Continue { rax: hr.to_u64() })
+    }
+    if va == win32_d3d11.com_slot_va(.DxgiDevice, 7u64) && rdx != 0u64 && runner_subpage_probe(h, rdx, 8u64, true) {
+        let ca: u64 = match std.sync.Shared.with(ext.inner, { ex_h => take_lazy(ex_h.d3d11) }) {
+            .Ready(s) => {
+                let v = if s.is_live_kind(rcx, .DxgiDevice) { s.core_adapter_va } else { 0u64 }
+                put_ext_lazy_with(ext, move s) { ex_h, sg_h => put_lazy_staged(ex_h.d3d11, sg_h) }
+                v
+            }
+            .Init => { std.sync.Shared.with(ext.inner) { ex_h => release_lazy_uninit(ex_h.d3d11) }; 0u64 }
+            .Busy => 0u64
+        }
+        if ca != 0u64 && w25_dxgi_retain_adapter(h, ext, ca) {
+            port_guest_mem.GuestMemSys.wr_u64(rdx, ca)
+            return .Some(.Continue { rax: 0u64 })
+        }
+    }
+    .None
+}
+
+/// `WAVE_OP_CO_GET_CLASS_OBJECT` subop `1`: return monotonic `ClassReg.cookie`
+/// (`rep.r0`) and `IUnknown*` (`rep.r1`) for `rclsid = req.a0`, `clsctx = a1`.
+priv fn w25_co_lookup_reg_cookie(
+    h: RunnerHandle, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(clsid) = read_guest_guid_va(req.a0) else { return port_wave_abi.WAVE_HOST_INVALID_ARG }
+    let reg_opt = match com_lookup_registered(h, clsid, u32_lo(req.a1)) {
+        .Ok(r) => r
+        .Err(_) => return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    let .Some(entry) = reg_opt else { return port_wave_abi.WAVE_HOST_NOT_FOUND }
+    rep.r0 = entry.cookie.to_u64()
+    rep.r1 = entry.unk_va
+    port_wave_abi.WAVE_HOST_OK
+}

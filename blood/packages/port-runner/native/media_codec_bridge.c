@@ -2583,7 +2583,8 @@ static int32_t op_mp4_sample(uint64_t h, uint64_t tidx, uint64_t flags, int64_t 
         // Fragmented: moof + mdat
         s->frag_seq += 1u;
         uint64_t base_dt =
-            use_dts > 0 ? (uint64_t)(((__uint128_t)(uint64_t)use_dts * t->timescale) / 10000000u)
+            use_dts > 0 ? (uint64_t)(((__uint128_t)(uint64_t)use_dts * t->timescale + 5000000u) /
+                                     10000000u)
                         : t->total_ticks;
         AspfBuf frag = {0};
         size_t moof = box_begin(&frag, "moof");
@@ -3102,6 +3103,235 @@ static void parse_mp4_trak(const uint8_t *p, size_t len, AspfDemuxMovie *mv) {
     mv->tracks[mv->track_count++] = tr;
 }
 
+typedef struct {
+    uint32_t track_id;
+    uint32_t def_dur;
+    uint32_t def_size;
+    uint32_t def_flags;
+} Mp4Trex;
+
+static bool mp4_append_frag_samples(size_t buf_len, size_t moof_off,
+                                    const uint8_t *moof_body, size_t moof_len,
+                                    const Mp4Trex *trexs, size_t trex_count, AspfDemuxMovie *mv) {
+    size_t pos = 0u, bo = 0u, bl = 0u, np = 0u;
+    uint32_t ty = 0u;
+    while (mp4_next_box(moof_body, moof_len, pos, &ty, &bo, &bl, &np)) {
+        if (ty != aspf_fcc('t', 'r', 'a', 'f')) {
+            pos = np;
+            continue;
+        }
+        const uint8_t *tp = moof_body + bo;
+        size_t tl = bl;
+        bool has_tfhd = false;
+        uint32_t track_id = 0u;
+        uint32_t def_dur = 0u, def_size = 0u, def_flags = 0u;
+        bool has_base_data_off = false, base_is_moof = false, empty_dur = false;
+        uint64_t base_data_off = (uint64_t)moof_off;
+        bool has_tfdt = false;
+        uint64_t base_dt = 0u;
+        size_t tpos = 0u, tbo = 0u, tbl = 0u, tnp = 0u;
+        uint32_t tty = 0u;
+        while (mp4_next_box(tp, tl, tpos, &tty, &tbo, &tbl, &tnp)) {
+            if (tty == aspf_fcc('t', 'f', 'h', 'd') && tbl >= 8u) {
+                uint32_t vf = aspf_rd32_be(tp + tbo);
+                uint32_t fl = vf & 0x00FFFFFFu;
+                track_id = aspf_rd32_be(tp + tbo + 4u);
+                size_t cur = tbo + 8u;
+                for (size_t k = 0u; k < trex_count; k++) {
+                    if (trexs[k].track_id == track_id) {
+                        def_dur = trexs[k].def_dur;
+                        def_size = trexs[k].def_size;
+                        def_flags = trexs[k].def_flags;
+                        break;
+                    }
+                }
+                if ((fl & 0x000001u) != 0u && cur + 8u <= tbo + tbl) {
+                    base_data_off = aspf_rd64_be(tp + cur);
+                    has_base_data_off = true;
+                    cur += 8u;
+                }
+                if ((fl & 0x000002u) != 0u && cur + 4u <= tbo + tbl) {
+                    cur += 4u;
+                }
+                if ((fl & 0x000008u) != 0u && cur + 4u <= tbo + tbl) {
+                    def_dur = aspf_rd32_be(tp + cur);
+                    cur += 4u;
+                }
+                if ((fl & 0x000010u) != 0u && cur + 4u <= tbo + tbl) {
+                    def_size = aspf_rd32_be(tp + cur);
+                    cur += 4u;
+                }
+                if ((fl & 0x000020u) != 0u && cur + 4u <= tbo + tbl) {
+                    def_flags = aspf_rd32_be(tp + cur);
+                    cur += 4u;
+                }
+                empty_dur = (fl & 0x010000u) != 0u;
+                base_is_moof = (fl & 0x020000u) != 0u;
+                has_tfhd = true;
+            } else if (tty == aspf_fcc('t', 'f', 'd', 't') && tbl >= 8u) {
+                uint8_t ver = tp[tbo];
+                if (ver == 0u && tbl >= 8u) {
+                    base_dt = aspf_rd32_be(tp + tbo + 4u);
+                    has_tfdt = true;
+                } else if (ver == 1u && tbl >= 12u) {
+                    base_dt = aspf_rd64_be(tp + tbo + 4u);
+                    has_tfdt = true;
+                }
+            }
+            tpos = tnp;
+        }
+        if (!has_tfhd) {
+            pos = np;
+            continue;
+        }
+        AspfDemuxTrack *tr = NULL;
+        for (uint32_t ti = 0u; ti < mv->track_count; ti++) {
+            if (mv->tracks[ti].id == track_id) {
+                tr = &mv->tracks[ti];
+                break;
+            }
+        }
+        if (tr == NULL || tr->timescale == 0u) {
+            pos = np;
+            continue;
+        }
+        uint64_t cur_dts = base_dt;
+        if (!has_tfdt && tr->sample_count > 0u) {
+            const AspfDemuxSample *prev = &tr->samples[tr->sample_count - 1u];
+            int64_t end_100 = prev->dts_100ns + prev->dur_100ns;
+            if (end_100 > 0) {
+                cur_dts = (uint64_t)(((__uint128_t)(uint64_t)end_100 * tr->timescale + 5000000u) /
+                                     10000000u);
+            }
+        }
+        uint64_t run_base = has_base_data_off ? base_data_off
+                                              : (base_is_moof ? (uint64_t)moof_off : (uint64_t)moof_off);
+        uint64_t prev_run_end = run_base;
+        tpos = 0u;
+        while (mp4_next_box(tp, tl, tpos, &tty, &tbo, &tbl, &tnp)) {
+            if (tty != aspf_fcc('t', 'r', 'u', 'n') || tbl < 8u) {
+                tpos = tnp;
+                continue;
+            }
+            uint32_t vf = aspf_rd32_be(tp + tbo);
+            uint8_t ver = (uint8_t)(vf >> 24u);
+            uint32_t fl = vf & 0x00FFFFFFu;
+            uint32_t scnt = aspf_rd32_be(tp + tbo + 4u);
+            size_t cur = tbo + 8u;
+            size_t end = tbo + tbl;
+            int32_t data_off = 0;
+            bool has_data_off = (fl & 0x000001u) != 0u;
+            if (has_data_off) {
+                if (end - cur < 4u) {
+                    return false;
+                }
+                data_off = (int32_t)aspf_rd32_be(tp + cur);
+                cur += 4u;
+            }
+            bool has_first_fl = (fl & 0x000004u) != 0u;
+            uint32_t first_fl = def_flags;
+            if (has_first_fl) {
+                if (end - cur < 4u) {
+                    return false;
+                }
+                first_fl = aspf_rd32_be(tp + cur);
+                cur += 4u;
+            }
+            size_t row_bytes = 0u;
+            if ((fl & 0x000100u) != 0u) row_bytes += 4u;
+            if ((fl & 0x000200u) != 0u) row_bytes += 4u;
+            if ((fl & 0x000400u) != 0u) row_bytes += 4u;
+            if ((fl & 0x000800u) != 0u) row_bytes += 4u;
+            if (scnt > ASPF_MAX_SAMPLES || (size_t)scnt > ASPF_MAX_SAMPLES - tr->sample_count) {
+                return false;
+            }
+            if (row_bytes > 0u && (size_t)scnt > (end - cur) / row_bytes) {
+                return false;
+            }
+            uint64_t data_pos = prev_run_end;
+            if (has_data_off) {
+                if (data_off < 0) {
+                    uint64_t neg = (uint64_t)(-(int64_t)data_off);
+                    if (neg > run_base) {
+                        return false;
+                    }
+                    data_pos = run_base - neg;
+                } else {
+                    if ((uint64_t)data_off > UINT64_MAX - run_base) {
+                        return false;
+                    }
+                    data_pos = run_base + (uint64_t)data_off;
+                }
+            }
+            if (scnt > 0u) {
+                size_t new_cnt = tr->sample_count + (size_t)scnt;
+                AspfDemuxSample *ns =
+                    (AspfDemuxSample *)realloc(tr->samples, new_cnt * sizeof(*ns));
+                if (ns == NULL) {
+                    return false;
+                }
+                tr->samples = ns;
+            }
+            for (uint32_t i = 0u; i < scnt; i++) {
+                uint32_t sdur = empty_dur ? 0u : def_dur;
+                uint32_t ssz = def_size;
+                uint32_t sfl = (i == 0u && has_first_fl) ? first_fl : def_flags;
+                int64_t cto = 0;
+                if ((fl & 0x000100u) != 0u) {
+                    sdur = aspf_rd32_be(tp + cur);
+                    cur += 4u;
+                }
+                if ((fl & 0x000200u) != 0u) {
+                    ssz = aspf_rd32_be(tp + cur);
+                    cur += 4u;
+                }
+                if ((fl & 0x000400u) != 0u) {
+                    sfl = aspf_rd32_be(tp + cur);
+                    cur += 4u;
+                }
+                if ((fl & 0x000800u) != 0u) {
+                    uint32_t raw_cto = aspf_rd32_be(tp + cur);
+                    cto = (ver == 0u) ? (int64_t)raw_cto : (int64_t)(int32_t)raw_cto;
+                    cur += 4u;
+                }
+                if (data_pos > (uint64_t)buf_len || (uint64_t)ssz > (uint64_t)buf_len - data_pos) {
+                    return false;
+                }
+                int64_t dts_100 = (int64_t)(((__uint128_t)cur_dts * 10000000u) / tr->timescale);
+                int64_t dur_100 = (int64_t)(((__uint128_t)sdur * 10000000u) / tr->timescale);
+                int64_t pts_ticks = (int64_t)cur_dts + cto;
+                int64_t pts_100 =
+                    pts_ticks >= 0
+                        ? (int64_t)(((__uint128_t)(uint64_t)pts_ticks * 10000000u) / tr->timescale)
+                        : -(int64_t)(((__uint128_t)(uint64_t)(-pts_ticks) * 10000000u) /
+                                     tr->timescale);
+                bool clean = (tr->kind >= 3u) ? true : (((sfl >> 16u) & 1u) == 0u);
+                AspfDemuxSample *dst = &tr->samples[tr->sample_count++];
+                dst->offset = data_pos;
+                dst->size = ssz;
+                dst->clean = clean;
+                dst->pts_100ns = pts_100;
+                dst->dts_100ns = dts_100;
+                dst->dur_100ns = dur_100;
+                if ((tr->kind == 1u || tr->kind == 2u) && tr->fps_num == 0u && sdur > 0u) {
+                    tr->fps_num = tr->timescale;
+                    tr->fps_den = sdur;
+                }
+                data_pos += (uint64_t)ssz;
+                cur_dts += (uint64_t)sdur;
+                double tdur = (double)cur_dts / (double)tr->timescale;
+                if (tdur > mv->duration_secs) {
+                    mv->duration_secs = tdur;
+                }
+            }
+            prev_run_end = data_pos;
+            tpos = tnp;
+        }
+        pos = np;
+    }
+    return true;
+}
+
 static bool parse_mp4_moov(const uint8_t *buf, size_t buf_len, const uint8_t *moov_buf,
                            size_t moov_len, AspfDemuxMovie *mv) {
     memset(mv, 0, sizeof(*mv));
@@ -3134,6 +3364,8 @@ static bool parse_mp4_moov(const uint8_t *buf, size_t buf_len, const uint8_t *mo
     if (moov_body == NULL) {
         return false;
     }
+    Mp4Trex trexs[ASPF_MAX_TRACKS];
+    size_t trex_count = 0u;
     pos = 0u;
     while (mp4_next_box(moov_body, moov_body_len, pos, &ty, &bo, &bl, &np)) {
         if (ty == aspf_fcc('m', 'v', 'h', 'd') && bl >= 20u) {
@@ -3153,6 +3385,30 @@ static bool parse_mp4_moov(const uint8_t *buf, size_t buf_len, const uint8_t *mo
             }
         } else if (ty == aspf_fcc('t', 'r', 'a', 'k')) {
             parse_mp4_trak(moov_body + bo, bl, mv);
+        } else if (ty == aspf_fcc('m', 'v', 'e', 'x')) {
+            size_t mpos = 0u, mbo = 0u, mbl = 0u, mnp = 0u;
+            uint32_t mty = 0u;
+            while (mp4_next_box(moov_body + bo, bl, mpos, &mty, &mbo, &mbl, &mnp)) {
+                if (mty == aspf_fcc('t', 'r', 'e', 'x') && mbl >= 24u &&
+                    trex_count < ASPF_MAX_TRACKS) {
+                    const uint8_t *xp = moov_body + bo + mbo;
+                    trexs[trex_count].track_id = aspf_rd32_be(xp + 4u);
+                    trexs[trex_count].def_dur = aspf_rd32_be(xp + 12u);
+                    trexs[trex_count].def_size = aspf_rd32_be(xp + 16u);
+                    trexs[trex_count].def_flags = aspf_rd32_be(xp + 20u);
+                    trex_count++;
+                }
+                mpos = mnp;
+            }
+        }
+        pos = np;
+    }
+    pos = 0u;
+    while (mp4_next_box(buf, buf_len, pos, &ty, &bo, &bl, &np)) {
+        if (ty == aspf_fcc('m', 'o', 'o', 'f')) {
+            if (!mp4_append_frag_samples(buf_len, pos, buf + bo, bl, trexs, trex_count, mv)) {
+                break;
+            }
         }
         pos = np;
     }

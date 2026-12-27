@@ -789,9 +789,27 @@ priv layer WaveNetApi32BHost(
         if rc != port_wave_abi.WAVE_HOST_OK { return .Err(NB_ERR_CALL_NOT_IMPLEMENTED) }
         if rep.r0 == 0u64 { .Err(if rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err }) } else { .Ok(nb_read_ssp(va)) }
     }
-    fn scm_start_service(hsvc: u64, _args: Vec<str>) -> Result<(), u32> {
+    fn scm_start_service(hsvc: u64, args: Vec<str>) -> Result<(), u32> {
         let rep = port_wave_abi.WaveHostRep.zero()
-        let rc = nb_call_dll_rep("advapi32.dll", "StartServiceW", [hsvc, 0u64, 0u64], mut rep)
+        let argc = args.len()
+        let ptrs: Vec<u64> = Vec.with_capacity(argc)
+        let argv_va: u64 = 0u64
+        defer {
+            if argv_va != 0u64 { nb_scratch_free(argv_va) }
+            for i in 0u64..ptrs.len() {
+                if ptrs[i] != 0u64 { nb_scratch_free(ptrs[i]) }
+            }
+        }
+        if argc > 0u64 {
+            for i in 0u64..argc {
+                let sv = nb_stage_wstr(args[i])
+                if sv == 0u64 { return .Err(NB_ERR_NOT_ENOUGH_MEMORY) }
+                ptrs.push(sv)
+            }
+            argv_va = nb_stage_u64s(ptrs.view_of())
+            if argv_va == 0u64 { return .Err(NB_ERR_NOT_ENOUGH_MEMORY) }
+        }
+        let rc = nb_call_dll_rep("advapi32.dll", "StartServiceW", [hsvc, argc, argv_va], mut rep)
         if rc != port_wave_abi.WAVE_HOST_OK { return .Err(NB_ERR_CALL_NOT_IMPLEMENTED) }
         if rep.r0 == 0u64 { .Err(if rep.win32_err == 0u32 { NB_ERR_INVALID_HANDLE } else { rep.win32_err }) } else { .Ok(()) }
     }

@@ -370,18 +370,59 @@ priv fn wb3a_canon_key_str(filename: str) -> str needs {
     full.replace("/", "\\")
 }
 
+priv const WB3A_PROFILE498_MAGIC: u32 = 0x5034_3938u32
+
+priv fn wb3a_profile498_key(canon: str) -> u64 {
+    let k = wb3a_fnv1a64_ci(canon)
+    if k == 0u64 { 1u64 } else { k }
+}
+
+priv fn wb3a_profile498_index_upsert(key: u64, is_inv: u8) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let keys: Vec<(u64, u8)> = []
+    if wbc_shared_lookup_extra(WB3A_SHK_PROFILE498, 0u64) is .Some((_, raw)) {
+        let rv = raw.view_of()
+        let n = rv.len() / 9u64
+        for i in 0u64..n {
+            let off = i * 9u64
+            let ek = std.bytes.load_u64_le(rv[off..(off + 8u64)], 0u64)
+            let op = rv[off + 8u64]
+            if ek != 0u64 && ek != key { keys.push((ek, op)) }
+        }
+    }
+    let start: u64 = if keys.len() >= 64u64 { keys.len() - 63u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity((keys.len() - start + 1u64) * 9u64)
+    for i in start..keys.len() {
+        out.push_u64_le(keys[i].0)
+        out.push_byte(keys[i].1)
+    }
+    out.push_u64_le(key)
+    out.push_byte(is_inv)
+    let _ = wbc_shared_reg(WB3A_SHK_PROFILE498, 0u64, (keys.len() - start + 1u64), out.view_of())
+}
+
 priv fn wb3a_profile498_record(filename: str, units: [u16]) needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
     if filename.is_empty() { return }
-    let key = wb3a_fnv1a64_ci(wb3a_canon_key_str(filename))
+    let canon = wb3a_canon_key_str(filename)
+    let key = wb3a_profile498_key(canon)
     let digest = wb3a_fnv1a64_u16(units)
-    let keep = std.num.min(units.len(), 2046u64)
-    let buf = std.bytes.Bytes.with_capacity(4u64 + keep * 2u64)
-    buf.push_u32_le(units.len().to_u32())
+    let pbytes = std.bytes.of_str(canon)
+    if pbytes.len() > 1024u64 { return }
+    let max_units = (4096u64 - 12u64 - pbytes.len()) / 2u64
+    let keep = std.num.min(units.len(), max_units)
+    let buf = std.bytes.Bytes.with_capacity(12u64 + pbytes.len() + keep * 2u64)
+    buf.push_u32_le(WB3A_PROFILE498_MAGIC)
+    buf.push_u32_le(pbytes.len().to_u32())
+    buf.push_bytes(pbytes.view_of())
+    buf.push_u32_le(keep.to_u32())
     for i in 0u64..keep { buf.push_u16_le(units[i]) }
     let _ = wbc_shared_reg(WB3A_SHK_PROFILE498, key, digest, buf.view_of())
+    wb3a_profile498_index_upsert(key, 1u8)
 }
 
 priv fn wb3a_profile498_invalidate(filename: str) needs {
@@ -389,8 +430,17 @@ priv fn wb3a_profile498_invalidate(filename: str) needs {
     port_wave_abi.WaveHostSys,
 } {
     if filename.is_empty() { return }
-    let key = wb3a_fnv1a64_ci(wb3a_canon_key_str(filename))
-    wbc_shared_remove(WB3A_SHK_PROFILE498, key)
+    let canon = wb3a_canon_key_str(filename)
+    let key = wb3a_profile498_key(canon)
+    let pbytes = std.bytes.of_str(canon)
+    if pbytes.len() > 1024u64 { return }
+    let buf = std.bytes.Bytes.with_capacity(12u64 + pbytes.len())
+    buf.push_u32_le(WB3A_PROFILE498_MAGIC)
+    buf.push_u32_le(pbytes.len().to_u32())
+    buf.push_bytes(pbytes.view_of())
+    buf.push_u32_le(0u32)
+    let _ = wbc_shared_reg(WB3A_SHK_PROFILE498, key, 0u64, buf.view_of())
+    wb3a_profile498_index_upsert(key, 2u8)
 }
 
 priv fn wb3a_bytes_eq(a: [u8], b: [u8]) -> bool {

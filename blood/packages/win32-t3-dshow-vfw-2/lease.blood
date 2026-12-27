@@ -381,15 +381,246 @@ priv fn save_vector_unlocked(
     }
 }
 
-/// Dispatch `AVISave{,A,W,V,VA,VW}` without holding `DshowVfw2State` across
-/// guest progress callbacks or VFS file commits.
+priv fn dshow_scratch_alloc_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+    let .Some(st) = DshowVfw2StateLease.take() else { return 0u64 }
+    let p = scratch_alloc(mut st, bytes)
+    DshowVfw2StateLease.put(move st)
+    p
+}
+
+priv fn dshow_scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+    if va == 0u64 { return }
+    if DshowVfw2StateLease.take() is .Some(st) {
+        scratch_free(mut st, va)
+        DshowVfw2StateLease.put(move st)
+    }
+}
+
+priv fn dshow_com_call_u(
+    obj: u64, slot: u64, a1: u64, a2: u64, a3: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+    if obj == 0u64 { return E_NOTIMPL }
+    let .Some(vtbl) = safe_read_u64(obj) else { return E_NOTIMPL }
+    if vtbl == 0u64 { return E_NOTIMPL }
+    let .Some(fn_va) = safe_read_u64(wrap_add_u64(vtbl, slot * 8u64)) else { return E_NOTIMPL }
+    if fn_va == 0u64 { return E_NOTIMPL }
+    if decode_subband_slot(DISPATCH_BASE, COM_AVI_BASE_OFFSET, DISPATCH_STRIDE, COM_AVI_SLOT_COUNT, fn_va) is .Some(cs) {
+        let .Some(st) = DshowVfw2StateLease.take() else { return E_NOTIMPL }
+        let wa = Win64Args.from_host_call(obj, a1, a2, a3, 0u64)
+        let r = dispatch_avi_com_slot(mut st, cs, wa)
+        DshowVfw2StateLease.put(move st)
+        return low_i32(r ?? i32_to_rax(E_NOTIMPL))
+    }
+    low_i32(DshowVfw2Host.call_guest8(fn_va, obj, a1, a2, a3, 0u64, 0u64, 0u64, 0u64) ?? i32_to_rax(E_NOTIMPL))
+}
+
+priv fn dshow_custom_lookup_u(file: u64) -> Option<u64> needs { DshowVfw2StateLease } {
+    let .Some(st) = DshowVfw2StateLease.take() else { return .None }
+    let res = if st.destroyed || avi_file_for(st.avi, file).is_some() { .None } else { custom_file_get(st.avi, file) }
+    DshowVfw2StateLease.put(move st)
+    res
+}
+
+priv fn custom_file_stream_u(file: u64, out: u64, kind: u32, ordinal: i32) -> DshowVfw2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+} {
+    let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
+    if out == 0u64 { return .Handled(i32_to_rax(AVIERR_BADPARAM)) }
+    wr_null_out(out)
+    let rva = dshow_scratch_alloc_u(8u64)
+    if rva == 0u64 { return .Handled(i32_to_rax(AVIERR_MEMORY)) }
+    wr_null_out(rva)
+    let _ = dshow_com_call_u(h, 1u64, 0u64, 0u64, 0u64)
+    let hr = dshow_com_call_u(h, 4u64, rva, kind.to_u64(), i32_sext_u64(ordinal))
+    let _ = dshow_com_call_u(h, 2u64, 0u64, 0u64, 0u64)
+    let raw = rd_u64_raw(rva)
+    dshow_scratch_free_u(rva)
+    if hr < 0i32 { return .Handled(i32_to_rax(hr)) }
+    if raw == 0u64 { return .Handled(i32_to_rax(AVIERR_NODATA)) }
+    let .Some(st) = DshowVfw2StateLease.take() else { return .StateUnavailable }
+    let wrapped = handler_wrap_stream(mut st, raw)
+    DshowVfw2StateLease.put(move st)
+    wr_u64_raw(out, wrapped)
+    .Handled(i32_to_rax(hr))
+}
+
+priv fn custom_file_create_stream_u(file: u64, out: u64, info: u64, wide: bool) -> DshowVfw2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+} {
+    let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
+    if out == 0u64 || info == 0u64 { return .Handled(i32_to_rax(AVIERR_BADPARAM)) }
+    wr_null_out(out)
+    let conv_va: u64 = 0u64
+    let input = if wide {
+        info
+    } else {
+        let .Some(fields) = safe_read_vec(info, 140u64) else { return .Handled(i32_to_rax(AVIERR_BADPARAM)) }
+        conv_va = dshow_scratch_alloc_u(204u64)
+        if conv_va == 0u64 { return .Handled(i32_to_rax(AVIERR_MEMORY)) }
+        let words: [u32; 19] = [0u32; 19]
+        for i in 0u64..19u64 { words[i] = slice_u32_le(fields.view_of(), i * 4u64) ?? 0u32 }
+        let nb = fields.slice(76u64, 140u64)
+        let whr = write_avi_info(conv_va, 204i32, true, words, nb.view_of())
+        if whr < 0i32 { dshow_scratch_free_u(conv_va); return .Handled(i32_to_rax(whr)) }
+        conv_va
+    }
+    let rva = dshow_scratch_alloc_u(8u64)
+    if rva == 0u64 { dshow_scratch_free_u(conv_va); return .Handled(i32_to_rax(AVIERR_MEMORY)) }
+    wr_null_out(rva)
+    let _ = dshow_com_call_u(h, 1u64, 0u64, 0u64, 0u64)
+    let hr = dshow_com_call_u(h, 5u64, rva, input, 0u64)
+    let _ = dshow_com_call_u(h, 2u64, 0u64, 0u64, 0u64)
+    let raw = rd_u64_raw(rva)
+    dshow_scratch_free_u(rva)
+    dshow_scratch_free_u(conv_va)
+    if hr < 0i32 { return .Handled(i32_to_rax(hr)) }
+    if raw == 0u64 { return .Handled(i32_to_rax(AVIERR_NODATA)) }
+    let .Some(st) = DshowVfw2StateLease.take() else { return .StateUnavailable }
+    let wrapped = handler_wrap_stream(mut st, raw)
+    DshowVfw2StateLease.put(move st)
+    wr_u64_raw(out, wrapped)
+    .Handled(i32_to_rax(hr))
+}
+
+priv fn custom_file_invoke_u(file: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> DshowVfw2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+} {
+    let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
+    let _ = dshow_com_call_u(h, 1u64, 0u64, 0u64, 0u64)
+    let r = dshow_com_call_u(h, slot, a1, a2, a3)
+    let _ = dshow_com_call_u(h, 2u64, 0u64, 0u64, 0u64)
+    .Handled(i32_to_rax(r))
+}
+
+priv fn custom_file_info_u(file: u64, out: u64, cap: i32, wide: bool) -> DshowVfw2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+} {
+    let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
+    if wide {
+        let _ = dshow_com_call_u(h, 1u64, 0u64, 0u64, 0u64)
+        let r = dshow_com_call_u(h, 3u64, out, i32_sext_u64(cap), 0u64)
+        let _ = dshow_com_call_u(h, 2u64, 0u64, 0u64, 0u64)
+        return .Handled(i32_to_rax(r))
+    }
+    if out == 0u64 { return .Handled(i32_to_rax(AVIERR_BADPARAM)) }
+    if cap < 108i32 { return .Handled(i32_to_rax(AVIERR_BADSIZE)) }
+    let buf = dshow_scratch_alloc_u(172u64)
+    if buf == 0u64 { return .Handled(i32_to_rax(AVIERR_MEMORY)) }
+    let _ = dshow_com_call_u(h, 1u64, 0u64, 0u64, 0u64)
+    let hr = dshow_com_call_u(h, 3u64, buf, 172u64, 0u64)
+    let _ = dshow_com_call_u(h, 2u64, 0u64, 0u64, 0u64)
+    let raw = guest_read_vec(buf, 172u64)
+    dshow_scratch_free_u(buf)
+    if hr < 0i32 { return .Handled(i32_to_rax(hr)) }
+    let words: [u32; 11] = [0u32; 11]
+    for i in 0u64..11u64 { words[i] = slice_u32_le(raw.view_of(), i * 4u64) ?? 0u32 }
+    let nm = read_wide_z_slice(raw.view_of(), 44u64, 64u64)
+    let nb = std.bytes.of_str(nm)
+    let w = write_avi_info(out, cap, false, words, nb.view_of())
+    .Handled(i32_to_rax(if w < 0i32 { w } else { hr }))
+}
+
+priv fn custom_file_persist_u(file: u64, slot: u64, a1: u64, a2: u64) -> DshowVfw2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+} {
+    let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
+    let sc = dshow_scratch_alloc_u(24u64)
+    if sc == 0u64 { return .Handled(i32_to_rax(AVIERR_MEMORY)) }
+    write_guid(sc, iid_ipersist_file())
+    wr_null_out(sc + 16u64)
+    let _ = dshow_com_call_u(h, 1u64, 0u64, 0u64, 0u64)
+    let qhr = dshow_com_call_u(h, 0u64, sc, sc + 16u64, 0u64)
+    let _ = dshow_com_call_u(h, 2u64, 0u64, 0u64, 0u64)
+    let p = rd_u64_raw(sc + 16u64)
+    dshow_scratch_free_u(sc)
+    if qhr < 0i32 { return .Handled(i32_to_rax(qhr)) }
+    if p == 0u64 { return .Handled(i32_to_rax(E_NOINTERFACE)) }
+    let r = dshow_com_call_u(p, slot, a1, a2, 0u64)
+    let _ = dshow_com_call_u(p, 2u64, 0u64, 0u64, 0u64)
+    .Handled(i32_to_rax(r))
+}
+
+priv fn custom_file_release_u(pfile: u64) -> DshowVfw2UnlockedResult needs {
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+} {
+    let .Some(st) = DshowVfw2StateLease.take() else { return .StateUnavailable }
+    if st.destroyed { DshowVfw2StateLease.put(move st); return .Fallback }
+    let .Some(e) = st.avi.files.lookup(pfile) else {
+        DshowVfw2StateLease.put(move st); return .Fallback
+    }
+    let obj = match e.target {
+        .Handler(h) => h
+        .Native(_) => { DshowVfw2StateLease.put(move st); return .Fallback }
+    }
+    e.refs = sat_sub32(e.refs, 1u32)
+    if e.refs > 0u32 {
+        let r = e.refs.to_u64()
+        st.avi.files.insert(pfile, e)
+        DshowVfw2StateLease.put(move st)
+        return .Handled(r)
+    }
+    let _ = st.avi.files.remove(pfile)
+    scratch_free(mut st, pfile)
+    DshowVfw2StateLease.put(move st)
+    let _ = dshow_com_call_u(obj, 2u64, 0u64, 0u64, 0u64)
+    .Handled(0u64)
+}
+
+/// Dispatch `AVISave{,A,W,V,VA,VW}` and custom `IAVIFile` callbacks without
+/// holding `DshowVfw2State` across guest re-entry or VFS file commits.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> DshowVfw2UnlockedResult needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+    if decode_subband_slot(DISPATCH_BASE, COM_AVI_BASE_OFFSET, DISPATCH_STRIDE, COM_AVI_SLOT_COUNT, va) is .Some(slot) {
+        let s = slot.to_u64()
+        if s < COM_AVI_PERSIST_OFF {
+            return match slot {
+                2u32 => custom_file_release_u(a.rcx)
+                3u32 => custom_file_info_u(a.rcx, a.rdx, a.i32(2u64), true)
+                4u32 => custom_file_stream_u(a.rcx, a.rdx, a.u32(2u64), a.i32(3u64))
+                5u32 => custom_file_create_stream_u(a.rcx, a.rdx, a.r8, true)
+                6u32 => custom_file_invoke_u(a.rcx, 6u64, a.u32(1u64).to_u64(), a.r8, i32_sext_u64(a.i32(3u64)))
+                7u32 => custom_file_invoke_u(a.rcx, 7u64, a.u32(1u64).to_u64(), a.r8, a.r9)
+                8u32 => custom_file_invoke_u(a.rcx, 8u64, 0u64, 0u64, 0u64)
+                9u32 => custom_file_invoke_u(a.rcx, 9u64, a.u32(1u64).to_u64(), i32_sext_u64(a.i32(2u64)), 0u64)
+                _ => .Fallback
+            }
+        }
+        if s < COM_AVI_STREAM_OFF {
+            let local = (s - COM_AVI_PERSIST_OFF).to_u32()
+            let base = wrap_sub_u64(a.rcx, AVI_PERSIST_OFF)
+            return match local {
+                2u32 => custom_file_release_u(base)
+                3u32 => if a.rdx == 0u64 { .Fallback } else { custom_file_persist_u(base, 3u64, a.rdx, 0u64) }
+                4u32 => custom_file_persist_u(base, 4u64, 0u64, 0u64)
+                5u32 => if a.rdx == 0u64 { .Fallback } else { custom_file_persist_u(base, 5u64, a.rdx, a.u32(2u64).to_u64()) }
+                6u32 => custom_file_persist_u(base, 6u64, a.rdx, a.i32(2u64).cast_unsigned().to_u64())
+                7u32 => custom_file_persist_u(base, 7u64, a.rdx, 0u64)
+                8u32 => if a.rdx == 0u64 { .Fallback } else { custom_file_persist_u(base, 8u64, a.rdx, 0u64) }
+                _ => .Fallback
+            }
+        }
+        return .Fallback
+    }
+    if decode_subband_slot(DISPATCH_BASE, AVI_SHADOW_BASE_OFFSET, DISPATCH_STRIDE, AVI_SHADOW_COUNT, va) is .Some(sh) {
+        return match sh {
+            3u32 => custom_file_create_stream_u(a.rcx, a.rdx, a.r8, false)
+            4u32 => custom_file_release_u(a.rcx)
+            _ => .Fallback
+        }
+    }
     let .Some(id) = decode_subband_slot(DISPATCH_BASE, 0u64, DISPATCH_STRIDE, EXPORT_COUNT, va) else {
         return .Fallback
     }
+    if id == 5u32 { return custom_file_create_stream_u(a.rcx, a.rdx, a.r8, false) }
+    if id == 6u32 { return custom_file_create_stream_u(a.rcx, a.rdx, a.r8, true) }
+    if id == 7u32 { return custom_file_invoke_u(a.rcx, 8u64, 0u64, 0u64, 0u64) }
+    if id == 8u32 { return custom_file_stream_u(a.rcx, a.rdx, a.u32(2u64), a.i32(3u64)) }
+    if id == 9u32 || id == 10u32 { return custom_file_info_u(a.rcx, a.rdx, a.i32(2u64), false) }
+    if id == 11u32 { return custom_file_info_u(a.rcx, a.rdx, a.i32(2u64), true) }
+    if id == 14u32 { return custom_file_invoke_u(a.rcx, 7u64, a.u32(1u64).to_u64(), a.r8, a.r9) }
+    if id == 15u32 { return custom_file_invoke_u(a.rcx, 6u64, a.u32(1u64).to_u64(), a.r8, i32_sext_u64(a.i32(3u64))) }
     if id < 20u32 || id > 25u32 { return .Fallback }
     let .Some(st) = DshowVfw2StateLease.take() else { return .StateUnavailable }
     let dead = st.destroyed

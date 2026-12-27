@@ -105,6 +105,50 @@ priv fn bridge_mfreadwrite_ext(
     }
 }
 
+priv fn try_bridge_unlocked_mf_core(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_mf_core.MfCoreStateLease,
+} {
+    let a = win32_mf_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    a.xmm0 = req.xmm0_lo
+    a.xmm1 = req.xmm1_lo
+    a.xmm2 = req.xmm2_lo
+    a.xmm3 = req.xmm3_lo
+    let h = sh.share()
+    let res = provide { WaveMfCoreHost(move h) } {
+        win32_mf_core.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
+priv fn try_bridge_unlocked_mf_b(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_mf_b.MfBStateLease,
+} {
+    let a = win32_mf_b.Win64Args.from_host_call_xmm(req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm1_lo, req.xmm2_lo)
+    let h = sh.share()
+    let res = provide { WaveMfBHost(move h, true) } {
+        win32_mf_b.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
+    }
+}
+
 priv fn try_bridge_unlocked_mf_c(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     req: port_wave_abi.WaveCallReq,

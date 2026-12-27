@@ -691,8 +691,36 @@ priv fn wb_s32b_create_shell_link(
     port_wave_abi.WaveHostSys,
 } {
     let cb = wb_s32b_guid_bytes(clsid)
-    if !wbc_arr16_eq(cb, win32_shell32_c.CLSID_SHELL_LINK) { return .None }
+    let is_link = wbc_arr16_eq(cb, win32_shell32_c.CLSID_SHELL_LINK)
+    let si = win32_shell32_core.CLSID_SHELL_ITEM
+    let is_item = !is_link && clsid.d1 == si.data1 && clsid.d2 == si.data2 && clsid.d3 == si.data3
+        && clsid.d4[0] == si.data4[0] && clsid.d4[1] == si.data4[1]
+        && clsid.d4[2] == si.data4[2] && clsid.d4[3] == si.data4[3]
+        && clsid.d4[4] == si.data4[4] && clsid.d4[5] == si.data4[5]
+        && clsid.d4[6] == si.data4[6] && clsid.d4[7] == si.data4[7]
+    if !is_link && !is_item { return .None }
     let ib = wb_s32b_guid_bytes(iid)
+    if is_item {
+        if outer_va != 0u64 { return .Some((0x8004_0110u32.cast_signed(), 0u64)) }
+        let .Some(sc) = wb_scratch_alloc(24u64) else { return .Some((WB_E_OUTOFMEMORY, 0u64)) }
+        defer wb_scratch_free(sc)
+        for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u8(sc.va + i, ib[i]) }
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 16u64, 0u64)
+        return provide { WaveShell32CoreHost } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, 0u64) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_shell32_core.Shell32CoreState.new()) }
+                        let hr = win32_shell32_core.create_shell_item_for_pidl(mut value[0u64], [], "", sc.va, sc.va + 16u64)
+                        let ptr = port_guest_mem.GuestMemSys.rd_u64(sc.va + 16u64)
+                        tbl.release<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, move lease, move value)
+                        .Some((hr, ptr))
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+        }
+    }
     let .Some(sc) = wb_scratch_alloc(8u64) else { return .Some((WB_E_OUTOFMEMORY, 0u64)) }
     defer wb_scratch_free(sc)
     provide { WaveShell32CHost } {

@@ -1,0 +1,439 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/netapi32.rs and netapi32/users.rs.
+// USER_INFO layouts follow Wine 12.0-rc2 include/lmaccess.h and the Win64 SDK.
+// Copyright 2002 Andriy Palamarchuk and the Wine project authors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// `NetUserGetInfo` and `NetUserEnum` (`USER_INFO_{0,1,2,3,4,10,11,20,23,24}`).
+/// Projections never include password or authentication material.
+namespace win32_netapi32_core
+
+priv struct UserView {
+    name: str
+    full_name: str
+    comment: str
+    usr_comment: str
+    home_dir: str
+    script_path: str
+    profile: str
+    home_drive: str
+    priv_level: u32
+    flags: u32
+    password_age: u32
+    rid: u32
+    primary_group: u32
+}
+
+priv fn clone_user_view(u: UserView) -> UserView {
+    UserView {
+        name: u.name.clone()
+        full_name: u.full_name.clone()
+        comment: u.comment.clone()
+        usr_comment: u.usr_comment.clone()
+        home_dir: u.home_dir.clone()
+        script_path: u.script_path.clone()
+        profile: u.profile.clone()
+        home_drive: u.home_drive.clone()
+        priv_level: u.priv_level
+        flags: u.flags
+        password_age: u.password_age
+        rid: u.rid
+        primary_group: u.primary_group
+    }
+}
+
+priv fn user_view_from_record(r: UserRecord) -> UserView {
+    UserView {
+        name: r.name.clone()
+        full_name: r.full_name.clone()
+        comment: r.comment.clone()
+        usr_comment: r.usr_comment.clone()
+        home_dir: r.home_dir.clone()
+        script_path: r.script_path.clone()
+        profile: r.profile.clone()
+        home_drive: r.home_drive.clone()
+        priv_level: r.priv_level
+        flags: r.flags
+        password_age: r.password_age
+        rid: r.rid
+        primary_group: r.primary_group
+    }
+}
+
+priv const U_RID_ADMIN: u32 = 500u32
+priv const U_RID_GUEST: u32 = 501u32
+priv const U_GROUP_RID_USERS: u32 = 513u32
+priv const U_PRIV_GUEST: u32 = 0u32
+priv const U_PRIV_USER: u32 = 1u32
+priv const U_PRIV_ADMIN: u32 = 2u32
+
+priv fn user_view_from_sam(move u: HostSamUser) -> UserView {
+    let priv_level: u32 = if u.rid == U_RID_ADMIN {
+        U_PRIV_ADMIN
+    } else if u.rid == U_RID_GUEST {
+        U_PRIV_GUEST
+    } else {
+        U_PRIV_USER
+    }
+    let pg = if u.primary_group_id == 0u32 { U_GROUP_RID_USERS } else { u.primary_group_id }
+    UserView {
+        name: u.name
+        full_name: u.full_name
+        comment: u.admin_comment
+        usr_comment: u.user_comment
+        home_dir: u.home_dir
+        script_path: u.script_path
+        profile: u.profile
+        home_drive: u.home_drive
+        priv_level
+        flags: sam_display_flags(u.user_account_control)
+        password_age: 0u32
+        rid: u.rid
+        primary_group: pg
+    }
+}
+
+priv fn user_header_size(level: u32, single: bool) -> Result<u64, u32> {
+    match level {
+        0u32 => .Ok(8u64)
+        1u32 => .Ok(56u64)
+        2u32 => .Ok(152u64)
+        3u32 => .Ok(184u64)
+        4u32 => if single { .Ok(192u64) } else { .Err(ERROR_INVALID_LEVEL) }
+        10u32 => .Ok(32u64)
+        11u32 => .Ok(128u64)
+        20u32 => .Ok(32u64)
+        23u32 => if single { .Ok(40u64) } else { .Err(ERROR_INVALID_LEVEL) }
+        24u32 => if single { .Ok(32u64) } else { .Err(ERROR_INVALID_LEVEL) }
+        _ => .Err(ERROR_INVALID_LEVEL)
+    }
+}
+
+priv fn user_string_bytes(u: UserView, level: u32, server: str) -> u64 {
+    let empty_w = wstr_bytes("")
+    match level {
+        0u32 => wstr_bytes(u.name)
+        1u32 => wstr_bytes(u.name) + wstr_bytes(u.home_dir) + wstr_bytes(u.comment) + wstr_bytes(u.script_path)
+        2u32 => wstr_bytes(u.name) + wstr_bytes(u.home_dir) + wstr_bytes(u.comment)
+            + wstr_bytes(u.script_path) + wstr_bytes(u.full_name) + wstr_bytes(u.usr_comment)
+            + empty_w + empty_w + wstr_bytes(server)
+        3u32 | 4u32 => wstr_bytes(u.name) + wstr_bytes(u.home_dir) + wstr_bytes(u.comment)
+            + wstr_bytes(u.script_path) + wstr_bytes(u.full_name) + wstr_bytes(u.usr_comment)
+            + empty_w + empty_w + wstr_bytes(server) + wstr_bytes(u.profile) + wstr_bytes(u.home_drive)
+        10u32 => wstr_bytes(u.name) + wstr_bytes(u.comment) + wstr_bytes(u.usr_comment) + wstr_bytes(u.full_name)
+        11u32 => wstr_bytes(u.name) + wstr_bytes(u.comment) + wstr_bytes(u.usr_comment)
+            + wstr_bytes(u.full_name) + wstr_bytes(u.home_dir) + empty_w + wstr_bytes(server) + empty_w
+        20u32 | 23u32 => wstr_bytes(u.name) + wstr_bytes(u.full_name) + wstr_bytes(u.comment)
+        _ => 0u64
+    }
+}
+
+priv fn write_user_info2(
+    u: UserView,
+    off: u64,
+    server: str,
+    mut p: NetBufPacker,
+) needs { port_guest_mem.GuestMemSys } {
+    let nm = p.push_wstr(u.name)
+    let hd = p.push_wstr(u.home_dir)
+    let cm = p.push_wstr(u.comment)
+    let sp = p.push_wstr(u.script_path)
+    let fnm = p.push_wstr(u.full_name)
+    let ucm = p.push_wstr(u.usr_comment)
+    let prm = p.push_wstr("")
+    let wks = p.push_wstr("")
+    let ls = p.push_wstr(server)
+    p.w_u64(off + 0u64, nm)
+    p.w_u32(off + 16u64, u.password_age)
+    p.w_u32(off + 20u64, u.priv_level)
+    p.w_u64(off + 24u64, hd)
+    p.w_u64(off + 32u64, cm)
+    p.w_u32(off + 40u64, u.flags)
+    p.w_u64(off + 48u64, sp)
+    p.w_u64(off + 64u64, fnm)
+    p.w_u64(off + 72u64, ucm)
+    p.w_u64(off + 80u64, prm)
+    p.w_u64(off + 88u64, wks)
+    p.w_u32(off + 104u64, std.u32.MAX)
+    p.w_u32(off + 108u64, std.u32.MAX)
+    p.w_u32(off + 112u64, 168u32)
+    p.w_u32(off + 128u64, std.u32.MAX)
+    p.w_u32(off + 132u64, std.u32.MAX)
+    p.w_u64(off + 136u64, ls)
+}
+
+priv fn write_user_entry(
+    u: UserView,
+    level: u32,
+    off: u64,
+    sid_va: u64,
+    server: str,
+    mut p: NetBufPacker,
+) needs { port_guest_mem.GuestMemSys } {
+    match level {
+        0u32 => {
+            let nm = p.push_wstr(u.name)
+            p.w_u64(off, nm)
+        }
+        1u32 => {
+            let nm = p.push_wstr(u.name)
+            let hd = p.push_wstr(u.home_dir)
+            let cm = p.push_wstr(u.comment)
+            let sp = p.push_wstr(u.script_path)
+            p.w_u64(off + 0u64, nm)
+            p.w_u32(off + 16u64, u.password_age)
+            p.w_u32(off + 20u64, u.priv_level)
+            p.w_u64(off + 24u64, hd)
+            p.w_u64(off + 32u64, cm)
+            p.w_u32(off + 40u64, u.flags)
+            p.w_u64(off + 48u64, sp)
+        }
+        2u32 => write_user_info2(u, off, server, mut p)
+        3u32 => {
+            write_user_info2(u, off, server, mut p)
+            let prof = p.push_wstr(u.profile)
+            let hdrv = p.push_wstr(u.home_drive)
+            p.w_u32(off + 152u64, u.rid)
+            p.w_u32(off + 156u64, u.primary_group)
+            p.w_u64(off + 160u64, prof)
+            p.w_u64(off + 168u64, hdrv)
+        }
+        4u32 => {
+            write_user_info2(u, off, server, mut p)
+            let prof = p.push_wstr(u.profile)
+            let hdrv = p.push_wstr(u.home_drive)
+            p.w_u64(off + 152u64, sid_va)
+            p.w_u32(off + 160u64, u.primary_group)
+            p.w_u64(off + 168u64, prof)
+            p.w_u64(off + 176u64, hdrv)
+        }
+        10u32 => {
+            let nm = p.push_wstr(u.name)
+            let cm = p.push_wstr(u.comment)
+            let ucm = p.push_wstr(u.usr_comment)
+            let fnm = p.push_wstr(u.full_name)
+            p.w_u64(off + 0u64, nm)
+            p.w_u64(off + 8u64, cm)
+            p.w_u64(off + 16u64, ucm)
+            p.w_u64(off + 24u64, fnm)
+        }
+        11u32 => {
+            let nm = p.push_wstr(u.name)
+            let cm = p.push_wstr(u.comment)
+            let ucm = p.push_wstr(u.usr_comment)
+            let fnm = p.push_wstr(u.full_name)
+            let hd = p.push_wstr(u.home_dir)
+            let prm = p.push_wstr("")
+            let ls = p.push_wstr(server)
+            let wks = p.push_wstr("")
+            p.w_u64(off + 0u64, nm)
+            p.w_u64(off + 8u64, cm)
+            p.w_u64(off + 16u64, ucm)
+            p.w_u64(off + 24u64, fnm)
+            p.w_u32(off + 32u64, u.priv_level)
+            p.w_u32(off + 40u64, u.password_age)
+            p.w_u64(off + 48u64, hd)
+            p.w_u64(off + 56u64, prm)
+            p.w_u32(off + 72u64, std.u32.MAX)
+            p.w_u32(off + 76u64, std.u32.MAX)
+            p.w_u64(off + 80u64, ls)
+            p.w_u64(off + 96u64, wks)
+            p.w_u32(off + 104u64, std.u32.MAX)
+            p.w_u32(off + 108u64, 168u32)
+        }
+        20u32 => {
+            let nm = p.push_wstr(u.name)
+            let fnm = p.push_wstr(u.full_name)
+            let cm = p.push_wstr(u.comment)
+            p.w_u64(off + 0u64, nm)
+            p.w_u64(off + 8u64, fnm)
+            p.w_u64(off + 16u64, cm)
+            p.w_u32(off + 24u64, u.flags)
+            p.w_u32(off + 28u64, u.rid)
+        }
+        23u32 => {
+            let nm = p.push_wstr(u.name)
+            let fnm = p.push_wstr(u.full_name)
+            let cm = p.push_wstr(u.comment)
+            p.w_u64(off + 0u64, nm)
+            p.w_u64(off + 8u64, fnm)
+            p.w_u64(off + 16u64, cm)
+            p.w_u32(off + 24u64, u.flags)
+            p.w_u64(off + 32u64, sid_va)
+        }
+        24u32 => {
+            p.w_u64(off + 24u64, sid_va)
+        }
+        _ => {}
+    }
+}
+
+priv fn pack_user_views(
+    mut state: NetApi32CoreState,
+    rows: [UserView],
+    start: u64,
+    level: u32,
+    max_bytes: u32,
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    let rec_sz = user_header_size(level, true)?
+    let sid_sz: u64 = if level == 4u32 || level == 23u32 || level == 24u32 { 28u64 } else { 0u64 }
+    let comp = host_computer_name()
+    let server = "\\\\${comp}"
+    let lim = max_bytes.to_u64()
+    let bytes: u64 = 0u64
+    let count: u64 = 0u64
+    for i in start..rows.len() {
+        let sz = rec_sz + sid_sz + user_string_bytes(rows[i], level, server)
+        if sz > lim - bytes { break }
+        bytes += sz
+        count += 1u64
+    }
+    if count == 0u64 { return .Ok((0u64, 0u64)) }
+    let headers = count * rec_sz
+    let p = NetBufPacker.alloc(mut state, bytes, headers + count * sid_sz)?
+    for i in 0u64..count {
+        let r = start + i
+        let sid_va: u64 = if sid_sz != 0u64 {
+            let addr = p.base + headers + i * sid_sz
+            let sid = make_user_sid(rows[r].rid)
+            let _ = guest_write_exact(addr, sid)
+            addr
+        } else {
+            0u64
+        }
+        write_user_entry(rows[r], level, i * rec_sz, sid_va, server, mut p)
+    }
+    let ptr = p.finish(mut state)?
+    .Ok((ptr, count))
+}
+
+priv fn collect_user_views(
+    state: NetApi32CoreState,
+    level: u32,
+    only_name: Option<str>,
+) -> Result<Vec<UserView>, u32> needs { NetApi32CoreHost } {
+    let include_detail = level == 1u32 || level == 2u32 || level == 3u32 || level == 4u32 || level == 11u32
+    let sam_list = match (try NetApi32CoreHost.sam_enum_users()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e.code)
+    }
+    let rows: Vec<UserView> = Vec.new()
+    if only_name is .Some(target) {
+        if find_rid_by_name(sam_list.view_of(), target) is .Some(rid) {
+            match (try NetApi32CoreHost.sam_query_user(rid, include_detail)) {
+                .Ok(u) => {
+                    rows.push(user_view_from_sam(move u))
+                    return .Ok(move rows)
+                }
+                .Err(e) => {
+                    if e.code != NERR_USER_NOT_FOUND { return .Err(e.code) }
+                }
+            }
+        }
+        for i in 0u64..state.added_users.len() {
+            if eq_wupper(state.added_users[i].name, target) {
+                rows.push(user_view_from_record(state.added_users[i]))
+                return .Ok(move rows)
+            }
+        }
+        return .Ok(move rows)
+    }
+    for i in 0u64..sam_list.len() {
+        match (try NetApi32CoreHost.sam_query_user(sam_list[i].rid, include_detail)) {
+            .Ok(u) => rows.push(user_view_from_sam(move u))
+            .Err(e) => {
+                if e.code == NERR_USER_NOT_FOUND { continue }
+                return .Err(e.code)
+            }
+        }
+    }
+    for i in 0u64..state.added_users.len() {
+        let dup = for k in 0u64..rows.len() {
+            if eq_wupper(rows[k].name, state.added_users[i].name) { break true }
+        } else { false }
+        if !dup {
+            rows.push(user_view_from_record(state.added_users[i]))
+        }
+    }
+    .Ok(move rows)
+}
+
+pub fn api_net_user_get_info(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    username_va: u64,
+    level: u32,
+    buf_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if username_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    if user_header_size(level, true) is .Err(e) { return e }
+    let name = read_wide_z_lossy(username_va, DEFAULT_MAX_STR_LEN)
+    let rows = match collect_user_views(state, level, .Some(name)) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    if rows.is_empty() { return NERR_USER_NOT_FOUND }
+    match pack_user_views(mut state, rows.view_of(), 0u64, level, MAX_PREFERRED_LENGTH) {
+        .Ok((ptr, 1u64)) => {
+            let _ = guest_write_u64(buf_va, ptr)
+            NERR_SUCCESS
+        }
+        .Ok(_) => ERROR_NOT_ENOUGH_MEMORY
+        .Err(e) => e
+    }
+}
+
+pub fn api_net_user_enum(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    level: u32,
+    filter: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    let _ = guest_write_u64(buf_va, 0u64)
+    let _ = guest_write_u32(entries_va, 0u32)
+    let _ = guest_write_u32(total_va, 0u32)
+    match validate_servername(server_va) {
+        .Ok(true) => {}
+        .Ok(false) => return NERR_INVALID_COMPUTER
+        .Err(e) => return e
+    }
+    if user_header_size(level, false) is .Err(e) { return e }
+    let all = match collect_user_views(state, level, .None) {
+        .Ok(v) => move v
+        .Err(e) => return e
+    }
+    let filtered: Vec<UserView> = Vec.new()
+    let mask = (filter & 0x3Bu32) << 8u32
+    for i in 0u64..all.len() {
+        if filter == 0u32 || (all[i].flags & mask) != 0u32 {
+            filtered.push(clone_user_view(all[i]))
+        }
+    }
+    if filtered.len() > std.u32.MAX.to_u64() { return ERROR_NOT_ENOUGH_MEMORY }
+    let start: u64 = if resume_va == 0u64 { 0u64 } else { (guest_read_u32(resume_va) ?? 0u32).to_u64() }
+    let rem: u64 = if start >= filtered.len() { 0u64 } else { filtered.len() - start }
+    let _ = guest_write_u32(total_va, low_u32(rem))
+    let (ptr, count) = match pack_user_views(mut state, filtered.view_of(), start, level, prefmaxlen) {
+        .Ok(pair) => pair
+        .Err(e) => return e
+    }
+    let _ = guest_write_u64(buf_va, ptr)
+    let _ = guest_write_u32(entries_va, low_u32(count))
+    let more = count < rem
+    if resume_va != 0u64 {
+        let _ = guest_write_u32(resume_va, if more { low_u32(start + count) } else { 0u32 })
+    }
+    if !more { NERR_SUCCESS } else if count == 0u64 { NERR_BUF_TOO_SMALL } else { ERROR_MORE_DATA }
+}

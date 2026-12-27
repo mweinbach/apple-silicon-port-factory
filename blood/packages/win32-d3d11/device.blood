@@ -454,6 +454,7 @@ pub fn d3d11_create_device(
     }
     st.feature_level = chosen
     st.creation_flags = flags
+    st.core_adapter_va = 0u64
     let dev_va: u64 = if pp_device_va != 0u64 {
         let .Some((_, va)) = com_alloc_object(mut st, .Device) else { return E_OUTOFMEMORY }
         st.primary_device_va = va
@@ -623,23 +624,193 @@ pub fn d3d11_core_create_device(
     )
 }
 
+priv const LAYERED_CREATION_ARGS_SIZE: u64 = 0x38u64
+priv const LAYERED_SIZE_ERROR: u64 = std.u64.MAX
+priv const LAYERED_E_UNEXPECTED: u32 = 0x8000_FFFFu32
+priv const LAYER_ID_OUTERMOST: u32 = 0x0000_0000u32
+priv const LAYER_ID_DXGI: u32 = 0x0000_0040u32
+priv const LAYER_ID_CORE: u32 = 0xFFFF_FFFFu32
+priv const LAYER_SZ_OUTERMOST: u64 = 0x50u64
+priv const LAYER_SZ_DXGI: u64 = 0x7B0u64
+priv const LAYER_SZ_CORE: u64 = 0x1240u64
+
+@derive(Copy, Eq)
+pub struct LayeredCreationArgs {
+    pub layer_memory: u64
+    pub layer_memory_size: u64
+    pub adapter: u64
+    pub creation_flags: u32
+    pub feature_level: u32
+    pub max_feature_level: u32
+    pub total_bytes: u64
+}
+
+priv fn layered_probe_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    if len - 1u64 > std.u64.MAX - addr { return false }
+    let last = addr + (len - 1u64)
+    if last >= 0xFFFF_0000_0000_0000u64 { return false }
+    let cur = addr
+    loop {
+        let .Ok(orig) = try port_guest_mem.probe_ld8(cur) else { return false }
+        if write && port_guest_mem.GuestMemSys.probe_st8(cur, orig) != 0i32 { return false }
+        if cur >= last { return true }
+        let next = (cur & 0xFFFF_FFFF_FFFF_F000u64) + 0x1000u64
+        cur = if next > last { last } else { next }
+    }
+}
+
+priv fn layered_rd_u32(base: u64, off: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || off > std.u64.MAX - base { return .None }
+    let addr = base + off
+    if !layered_probe_span(addr, 4u64, false) { return .None }
+    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+}
+
+priv fn checked_layered_chain(p: u64, size: u64) -> Option<LayeredCreationArgs> needs { port_guest_mem.GuestMemSys } {
+    if size != LAYERED_CREATION_ARGS_SIZE || p == 0u64 || !layered_probe_span(p, size, false) {
+        return .None
+    }
+    let layer_memory = port_guest_mem.GuestMemSys.rd_u64(p + 0u64)
+    let layer_memory_size = port_guest_mem.GuestMemSys.rd_u64(p + 8u64)
+    let layer_ids = port_guest_mem.GuestMemSys.rd_u64(p + 16u64)
+    let layer_indices = port_guest_mem.GuestMemSys.rd_u64(p + 24u64)
+    let adapter = port_guest_mem.GuestMemSys.rd_u64(p + 32u64)
+    let creation_flags = port_guest_mem.GuestMemSys.rd_u32(p + 40u64)
+    let feature_level = port_guest_mem.GuestMemSys.rd_u32(p + 44u64)
+    let max_feature_level = port_guest_mem.GuestMemSys.rd_u32(p + 48u64)
+    let ids: [u32; 3] = [LAYER_ID_OUTERMOST, LAYER_ID_DXGI, LAYER_ID_CORE]
+    let sizes: [u64; 3] = [LAYER_SZ_OUTERMOST, LAYER_SZ_DXGI, LAYER_SZ_CORE]
+    let start = (layered_rd_u32(layer_indices, 0u64)?).to_u64()
+    if start >= 3u64 { return .None }
+    let bytes: u64 = 0u64
+    let count = 3u64 - start
+    for i in 0u64..count {
+        let k = start + i
+        if layered_rd_u32(layer_ids, i * 4u64)? != ids[k] { return .None }
+        if layered_rd_u32(layer_indices, i * 4u64)? != k.to_u32() { return .None }
+        bytes += sizes[k]
+    }
+    if bytes == 0u64 { return .None }
+    .Some(LayeredCreationArgs {
+        layer_memory, layer_memory_size, adapter, creation_flags,
+        feature_level, max_feature_level, total_bytes: bytes,
+    })
+}
+
+/// Validate `D3D11CoreCreateLayeredDevice` arguments and zero `*ppvDevice`.
+/// On `.Ok((args, chosen_level))`, the caller must verify/retain `args.adapter` if nonzero.
+pub fn d3d11_core_validate_layered_args(
+    p: u64,
+    size: u64,
+    outer: u64,
+    iid_va: u64,
+    out_va: u64,
+) -> Result<(LayeredCreationArgs, u32), u32> needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 || !layered_probe_span(out_va, 8u64, true) { return .Err(LAYERED_E_UNEXPECTED) }
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let .Some(args) = checked_layered_chain(p, size) else { return .Err(E_INVALIDARG) }
+    if iid_va == 0u64 || !layered_probe_span(iid_va, 16u64, false) { return .Err(E_INVALIDARG) }
+    if args.total_bytes != LAYER_SZ_OUTERMOST + LAYER_SZ_DXGI + LAYER_SZ_CORE {
+        return .Err(LAYERED_E_UNEXPECTED)
+    }
+    if args.layer_memory != 0u64 || args.layer_memory_size != 0u64 || outer != 0u64 {
+        return .Err(E_INVALIDARG)
+    }
+    let level = if args.feature_level != 0u32 {
+        args.feature_level
+    } else if args.max_feature_level != 0u32 {
+        args.max_feature_level
+    } else {
+        D3D_FEATURE_LEVEL_11_1
+    }
+    if !is_supported_feature_level(level) { return .Err(E_INVALIDARG) }
+    .Ok((args, level))
+}
+
 /// `D3D11CoreGetLayeredDeviceSize(pUnknowns, NumUnknowns)`.
-/// Returns `0` because raw binary D3D11 core layer chains are not allocated in `win32_d3d11`.
-pub fn d3d11_core_get_layered_device_size(_p_unknowns: u64, _num_unknowns: u64) -> u64 {
-    0u64
+pub fn d3d11_core_get_layered_device_size(
+    p_unknowns: u64,
+    num_unknowns: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    match checked_layered_chain(p_unknowns, num_unknowns) {
+        .Some(a) => a.total_bytes
+        .None => LAYERED_SIZE_ERROR
+    }
+}
+
+/// `D3D11CoreCreateLayeredDevice` after optional external adapter validation.
+pub fn d3d11_core_create_layered_device_with_adapter(
+    mut st: D3d11State,
+    p_unknowns: u64,
+    num_unknowns: u64,
+    p_outer: u64,
+    riid_va: u64,
+    ppv_device_va: u64,
+    adapter_verified: bool,
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let (args, level) = match d3d11_core_validate_layered_args(
+        p_unknowns, num_unknowns, p_outer, riid_va, ppv_device_va,
+    ) {
+        .Ok(v) => v
+        .Err(hr) => return hr
+    }
+    if args.adapter != 0u64 && !adapter_verified { return E_NOINTERFACE }
+    let drv = if args.adapter != 0u64 { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE }
+    let .Some(sp) = st.scratch_page else {
+        if st.live_objects == 0u64 {
+            let rhr = reset_for_new_device(mut st)
+            if rhr != S_OK { return rhr }
+        }
+        return E_OUTOFMEMORY
+    }
+    let fl_va = sp.base + 0u64
+    let dev_out = sp.base + 8u64
+    let qi_out = sp.base + 16u64
+    port_guest_mem.GuestMemSys.wr_u32(fl_va, level)
+    port_guest_mem.GuestMemSys.wr_u64(dev_out, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(qi_out, 0u64)
+    let hr = d3d11_create_device(
+        mut st, args.adapter, drv, 0u64, args.creation_flags,
+        fl_va, 1u32, D3D11_SDK_VERSION, dev_out, 0u64, 0u64,
+    )
+    if hr != S_OK { return hr }
+    let dev_va = port_guest_mem.GuestMemSys.rd_u64(dev_out)
+    if dev_va == 0u64 { return E_FAIL }
+    st.core_adapter_va = args.adapter
+    let qhr = com_query_interface(mut st, dev_va, riid_va, qi_out)
+    let queried = port_guest_mem.GuestMemSys.rd_u64(qi_out)
+    let _ = com_release(mut st, dev_va)
+    if qhr != S_OK {
+        if st.live_objects == 0u64 { st.core_adapter_va = 0u64 }
+        return qhr
+    }
+    if queried == 0u64 {
+        if st.live_objects == 0u64 { st.core_adapter_va = 0u64 }
+        return E_FAIL
+    }
+    if !layered_probe_span(ppv_device_va, 8u64, true) {
+        let _ = com_release(mut st, queried)
+        if st.live_objects == 0u64 { st.core_adapter_va = 0u64 }
+        return LAYERED_E_UNEXPECTED
+    }
+    port_guest_mem.GuestMemSys.wr_u64(ppv_device_va, queried)
+    S_OK
 }
 
 /// `D3D11CoreCreateLayeredDevice(pUnknowns, NumUnknowns, pOuter, riid, ppvDevice)`.
-/// Honest `E_NOTIMPL` after zeroing `*ppvDevice`.
 pub fn d3d11_core_create_layered_device(
-    _p_unknowns: u64,
-    _num_unknowns: u64,
-    _p_outer: u64,
-    _riid_va: u64,
+    mut st: D3d11State,
+    p_unknowns: u64,
+    num_unknowns: u64,
+    p_outer: u64,
+    riid_va: u64,
     ppv_device_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
-    if ppv_device_va == 0u64 || !guest_wr_u64(ppv_device_va, 0u64) { return E_POINTER }
-    E_NOTIMPL
+) -> u32 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    d3d11_core_create_layered_device_with_adapter(
+        mut st, p_unknowns, num_unknowns, p_outer, riid_va, ppv_device_va, false,
+    )
 }
 
 /// `D3D11CoreRegisterLayers()`.

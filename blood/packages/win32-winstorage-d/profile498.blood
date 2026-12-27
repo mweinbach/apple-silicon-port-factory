@@ -1073,11 +1073,25 @@ priv fn profile_save_entries(mut state: WinstorageDState, entries: [ProfileEntry
     hr
 }
 
+priv fn profile_apply_pending(mut state: WinstorageDState) needs {
+    port_guest_mem.GuestMemSys, WinstorageDHost
+} {
+    let ops = WinstorageDHost.profile_drain_pending()
+    for i in 0u64..ops.len() {
+        if ops[i].invalidate {
+            profile_cache_invalidate_with_host(mut state, ops[i].path.clone())
+        } else {
+            profile_cache_record_with_host(mut state, ops[i].path.clone(), ops[i].section.view_of())
+        }
+    }
+}
+
 priv fn cprivate_profile_cache_save(mut state: WinstorageDState) needs {
     port_guest_mem.GuestMemSys, WinstorageDHost
 } {
     if !WinstorageDHost.explorer_server_mode() || state.profile_saving { return }
     state.profile_saving = true
+    profile_apply_pending(mut state)
     let entries = disk_snapshots(mut state)
     if !entries.is_empty() {
         let _ = profile_save_entries(mut state, entries.view_of())

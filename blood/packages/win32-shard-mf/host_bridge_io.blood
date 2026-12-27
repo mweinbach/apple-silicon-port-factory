@@ -573,15 +573,31 @@ priv fn wmf_is_offline() -> bool needs { port_guest_mem.GuestMemSys, port_wave_a
     rc == port_wave_abi.WAVE_HOST_OK && rep.r0 == 0u64
 }
 
+priv fn wmf_read_u32_le_opt(buf: [u8], mut pos: u64) -> Option<u32> {
+    if buf.len() < pos || buf.len() - pos < 4u64 { return .None }
+    let v = buf[pos].to_u32()
+        | (buf[pos + 1u64].to_u32() << 8u32)
+        | (buf[pos + 2u64].to_u32() << 16u32)
+        | (buf[pos + 3u64].to_u32() << 24u32)
+    pos += 4u64
+    .Some(v)
+}
+
 priv fn wmf_http_fetch_loopback(
     r: win32_mf_core.HostHttpRequest,
 ) -> win32_mf_core.HostHttpResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if r.ssl_cert_manager_va != 0u64 { return .Unavailable }
-    let hdrs_in = if r.user_agent.is_empty() { "" } else { "User-Agent: ${r.user_agent}\r\n" }
-    let payload = std.bytes.Bytes.with_capacity(32u64 + r.effective_url.len() + hdrs_in.len())
+    let hdr_buf = std.bytes.Bytes.new()
+    if !r.user_agent.is_empty() {
+        wmf_push_lp_str(mut hdr_buf, "User-Agent")
+        wmf_push_lp_str(mut hdr_buf, r.user_agent)
+    }
+    let hdr_vec = std.bytes.Bytes.into_vec(move hdr_buf)
+    let payload = std.bytes.Bytes.with_capacity(32u64 + r.effective_url.len() + hdr_vec.len())
     wmf_push_lp_str(mut payload, "GET")
     wmf_push_lp_str(mut payload, r.effective_url)
-    wmf_push_lp_str(mut payload, hdrs_in)
+    payload.push_u32_le(hdr_vec.len().to_u32())
+    if !hdr_vec.is_empty() { payload.push_bytes(hdr_vec.view_of()) }
     let in_vec = std.bytes.Bytes.into_vec(move payload)
     let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HTTP_REQUEST)
     req.subop = 0u64
@@ -619,23 +635,26 @@ priv fn wmf_http_fetch_loopback(
     let n = crep.out_len.to_u64()
     if n > out.len() { return .Err(WMF_NS_E_CONN_FAIL) }
     let slice = out.slice(0u64, n)
+    let sview = slice.view_of()
     let pos: u64 = 0u64
-    let eff_url = wmf_read_lp_str(slice.view_of(), mut pos) ?? ""
-    let hdr_text = wmf_read_lp_str(slice.view_of(), mut pos) ?? ""
-    let body = if pos <= slice.len() { slice.slice(pos, slice.len()) } else { [] }
+    let eff_url = wmf_read_lp_str(sview, mut pos) ?? ""
+    let hblob_len = (wmf_read_u32_le_opt(sview, mut pos) ?? 0u32).to_u64()
+    let hblob_end = if hblob_len <= sview.len() - pos { pos + hblob_len } else { sview.len() }
     let ct = ""
     let lm = ""
     let loc = ""
-    for line in hdr_text.lines() {
-        let trimmed = line.trim()
-        if (try trimmed.find(":")) is .Ok(colon) {
-            let k = wmf_ascii_upper_str(trimmed[0u64..colon].trim())
-            let v = trimmed[(colon + 1u64)..trimmed.len()].trim()
-            if k == "CONTENT-TYPE" && ct.is_empty() { ct = v }
-            else if k == "LAST-MODIFIED" && lm.is_empty() { lm = v }
-            else if k == "LOCATION" && loc.is_empty() { loc = v }
-        }
+    let hpos = pos
+    while hpos < hblob_end {
+        let .Some(k) = wmf_read_lp_str(sview, mut hpos) else { break }
+        if hpos > hblob_end { break }
+        let .Some(v) = wmf_read_lp_str(sview, mut hpos) else { break }
+        let ku = wmf_ascii_upper_str(k.trim())
+        let vt = v.trim()
+        if ku == "CONTENT-TYPE" && ct.is_empty() { ct = vt }
+        else if ku == "LAST-MODIFIED" && lm.is_empty() { lm = vt }
+        else if ku == "LOCATION" && loc.is_empty() { loc = vt }
     }
+    let body = if hblob_end <= slice.len() { slice.slice(hblob_end, slice.len()) } else { [] }
     .Ok(win32_mf_core.HostHttpResponse {
         status
         effective_url: eff_url

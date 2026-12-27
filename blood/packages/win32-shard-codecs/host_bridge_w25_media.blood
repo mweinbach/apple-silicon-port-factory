@@ -668,9 +668,23 @@ priv fn wc_bs_read_entire(slot: u64, stream_va: u64) -> Result<(u64, Vec<u8>), i
     if wc_hr(r1) < 0i32 { return .Err(wc_hr(r1)) }
     let len = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 8u64)
     if len > WC_MAX_MEDIA_IO { return .Err(WC_E_OUTOFMEMORY) }
+    port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
+    let gp: [u64; 1] = [sc.0 + 16u64]
+    let has_saved = if wc_call_com_no_self(slot, stream_va, 6u32, gp, 0u32, 0u64) is .Some(gr) {
+        wc_hr(gr) >= 0i32
+    } else {
+        false
+    }
+    let saved_pos = port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64)
     let sa: [u64; 1] = [0u64]
     let .Some(sr) = wc_call_com_no_self(slot, stream_va, 7u32, sa, 0u32, 0u64) else { return .Err(WC_E_FAIL) }
     if wc_hr(sr) < 0i32 { return .Err(wc_hr(sr)) }
+    defer {
+        if has_saved {
+            let ra: [u64; 1] = [saved_pos]
+            let _ = wc_call_com_no_self(slot, stream_va, 7u32, ra, 0u32, 0u64)
+        }
+    }
     let out = Vec.with_capacity<u8>(len)
     let cap = std.num.min(if len == 0u64 { 1u64 } else { len }, 65536u64)
     let .Some(bsc) = wc_scratch_alloc(16u64 + cap) else { return .Err(WC_E_OUTOFMEMORY) }
