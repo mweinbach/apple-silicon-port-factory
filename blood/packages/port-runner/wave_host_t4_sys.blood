@@ -1226,6 +1226,9 @@ priv fn t4_sys_vm_heap_io(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut 
         }
         port_wave_abi.WAVE_OP_IOCP_OP => {
             if req.subop != 10u64 { return port_wave_abi.WAVE_HOST_UNAVAILABLE }
+            if req.flags == 1u16 {
+                return runner_wave_ws2_post_iocp_status_w25(ctx, req, mut rep)
+            }
             let ih = req.a0
             let .Some(k32) = std.sync.Shared.with(h.inner) { ri => take_slot_mt(h, SLOT_K32, ri.k32) } else {
                 return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
@@ -1257,6 +1260,82 @@ priv fn t4_heap_is_valid(h: RunnerHandle, heap_h: u64) -> bool needs { port_gues
     let ok = win32_ntdll.rtl_validate_heap(nt, heap_h, 0u32, 0u64) != 0u8
     put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
     ok
+}
+
+priv const T4_KTM_CLOSE_VA: u64 = 0xFFFF_4000_B402_0060u64
+priv const T4_KTM_CANCEL_IO_VA: u64 = 0xFFFF_4000_B402_0070u64
+priv const T4_WIN32U_SHK_NT_OBJ: u64 = 0x5732_100Cu64
+priv const T4_WIN32U_SHK_NT_HANDLES: u64 = 0x5732_200Cu64
+
+priv fn t4_ktm_try_cancel_io(ktm_h: u64, ov_va: u64, is_ex: bool) -> Option<u32> needs { RunnerHostServices, RunnerBaseLayers } {
+    if !t4_ktm_is_live(ktm_h) { return .None }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    if host_ctx == 0u64 || !W2Dispatch.call_w2_shard_contains(WSHARD_SYSADMIN, T4_KTM_CANCEL_IO_VA) {
+        return .None
+    }
+    match W2Dispatch.call_w2_shard(
+        WSHARD_SYSADMIN, host_ctx, T4_KTM_CANCEL_IO_VA,
+        ktm_h, ov_va, if is_ex { 1u64 } else { 0u64 }, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ) {
+        .Continue(2u64) => .Some(1u32)
+        .Continue(1u64) => {
+            win32_rt_base.tls_set_last_error(1168u32)
+            .Some(0u32)
+        }
+        _ => .None
+    }
+}
+
+priv fn t4_ktm_close_dispatch(ktm_h: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let closed = t4_ktm_close(ktm_h)
+    if !closed { return false }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    if host_ctx != 0u64 && W2Dispatch.call_w2_shard_contains(WSHARD_SYSADMIN, T4_KTM_CLOSE_VA) {
+        let saved = win32_rt_base.tls_get_last_error()
+        defer win32_rt_base.tls_set_last_error(saved)
+        let _ = W2Dispatch.call_w2_shard(
+            WSHARD_SYSADMIN, host_ctx, T4_KTM_CLOSE_VA,
+            ktm_h, 0u64, 0u64, 0u64, 0u64,
+            0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+        )
+    }
+    true
+}
+
+priv fn t4_track_dup_win32u_nt_obj(dst_h: u64, oid: u64) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    if dst_h == 0u64 || oid == 0u64 { return }
+    let .Some((obj_id, fl)) = com_shared_lookup(T4_WIN32U_SHK_NT_OBJ, oid) else { return }
+    let tag = (fl >> 32u32) & 0xFFu64
+    if tag == 0u64 || obj_id == 0u64 { return }
+    let hk = (tag << 56u32) | (obj_id & 0x00FF_FFFF_FFFF_FFFFu64)
+    let key = wave_shared_handle_key(T4_WIN32U_SHK_NT_HANDLES, hk)
+    let _ = com_with_shared { mut tbl =>
+        let packed = std.bytes.Bytes.new()
+        let cnt: u64 = 0u64
+        if tbl.entries.get_view(key) is .Some(ev) {
+            let n = ev.extra.len() / 16u64
+            let i: u64 = 0u64
+            while i < n && cnt < 255u64 {
+                let eh = w25b_rd_u64_le(ev.extra.view_of(), i * 16u64)
+                let eoid = w25b_rd_u64_le(ev.extra.view_of(), i * 16u64 + 8u64)
+                if eh != 0u64 && eoid != 0u64 && eh != dst_h {
+                    packed.push_u64_le(eh)
+                    packed.push_u64_le(eoid)
+                    cnt += 1u64
+                }
+                i += 1u64
+            }
+        }
+        packed.push_u64_le(dst_h)
+        packed.push_u64_le(oid)
+        cnt += 1u64
+        tbl.entries.insert(key.clone(), WaveSharedHandleEntry {
+            native_val: cnt
+            flags: tag
+            extra: std.bytes.Bytes.into_vec(move packed)
+        })
+    }
 }
 
 priv fn t4_sys_heap_op(

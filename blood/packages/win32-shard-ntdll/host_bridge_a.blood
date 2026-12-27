@@ -382,12 +382,29 @@ priv layer WaveNtdllCoreHost(
                 if wh_v2_sh_get_pair(WH_WIN32U_SHK_NT_OBJ, oid) is .Some((obj_id, fl)) {
                     if ((fl >> 32u32) & 0xFFu64) == 5u64 {
                         let hk = (5u64 << 56u32) | (obj_id & 0x00FF_FFFF_FFFF_FFFFu64)
-                        let tracked = if wh_v2_sh_get_pair(WH_WIN32U_SHK_NT_HANDLES, hk) is .Some((cnt, _)) {
-                            wh_u32(cnt)
-                        } else {
-                            0u32
+                        let live_cnt: u32 = 0u32
+                        let saw_self = false
+                        if wh_v2_sh_get_bytes(WH_WIN32U_SHK_NT_HANDLES, hk) is .Some(raw_h) && raw_h.len() >= 16u64 {
+                            let n_pairs = std.num.min(raw_h.len() / 16u64, 256u64)
+                            let seen_h: Vec<u64> = []
+                            for pi in 0u64..n_pairs {
+                                let eh = wh_rd_u64_le(raw_h.view_of(), pi * 16u64) ?? 0u64
+                                let eoid = wh_rd_u64_le(raw_h.view_of(), pi * 16u64 + 8u64) ?? 0u64
+                                if eh == 0u64 || eoid == 0u64 { continue }
+                                let dup = false
+                                for si in 0u64..seen_h.len() {
+                                    if seen_h[si] == eh { dup = true; break }
+                                }
+                                if dup { continue }
+                                if wh_handle_kind(eh) == .Some(2u64) && wh_event_oid(eh) == .Some(eoid) {
+                                    seen_h.push(eh)
+                                    live_cnt += 1u32
+                                    if eh == handle { saw_self = true }
+                                }
+                            }
                         }
-                        let eff_hc = std.num.max(hc, std.num.max(tracked, 1u32))
+                        if !saw_self { live_cnt += 1u32 }
+                        let eff_hc = std.num.max(hc, std.num.max(live_cnt, 1u32))
                         let eff_acc = if access != 0x001F_0003u32 { access & wh_u32(fl) } else { wh_u32(fl) }
                         let obj_name: Option<str> = if wh_v2_sh_get_bytes(WH_WIN32U_SHK_NT_NAMED_REV, hk) is .Some(raw) && !raw.is_empty() {
                             let nm = std.text.from_utf8_lossy(raw.view_of())

@@ -425,6 +425,7 @@ priv fn wb_v3_vm_discard(
     let .Ok(end) = try std.u64.checked_add(addr, size) else { return WB_ERR_INVALID_PARAMETER }
     let cur = addr
     let root_base: u64 = 0u64
+    let invalid_param = false
     let guard: u64 = 0u64
     while cur < end {
         guard += 1u64
@@ -436,17 +437,17 @@ priv fn wb_v3_vm_discard(
             return WB_ERR_INVALID_ADDRESS
         }
         if mtype != WB_MEM_PRIVATE || !wb_v3_prot_writable(prot) {
-            return WB_ERR_INVALID_PARAMETER
+            invalid_param = true
         }
         if root_base == 0u64 {
             root_base = ab
         } else if ab != root_base {
-            return WB_ERR_INVALID_PARAMETER
+            invalid_param = true
         }
         let step = std.num.min(rem, end - cur)
         cur += step
     }
-    WB_ERR_SUCCESS
+    if invalid_param { WB_ERR_INVALID_PARAMETER } else { WB_ERR_SUCCESS }
 }
 
 // ---------------------------------------------------------------------------

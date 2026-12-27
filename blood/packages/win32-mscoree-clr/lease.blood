@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Derived from crates/win32-rt/src/misc/mscoree/contexts369.rs.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+/// `win32_mscoree_clr` (slot `0x83`), releasing `MscoreeClrState` across
+/// `GetPrivateContextsPerfCounters` (`MscoreeClrHost.mscoree_bind()` may invoke
+/// guest `LockClrVersion` `lock_setup_cb`, which re-enters `GetPrivateContextsPerfCounters`).
+namespace win32_mscoree_clr
+
+priv const EXPORT_ID_GET_PRIVATE_CONTEXTS_PERF_COUNTERS: u32 = 17u32
+
+/// Ownership-transfer lease over `MscoreeClrState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_mscoree_clr` contract).
+pub service MscoreeClrStateLease {
+    fn take() -> Option<MscoreeClrState>
+    fn put(move st: MscoreeClrState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum MscoreeClrUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv fn get_private_contexts_perf_counters_unlocked() -> MscoreeClrUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    MscoreeClrHost,
+    MscoreeClrStateLease,
+} {
+    let .Some(st0) = MscoreeClrStateLease.take() else { return .StateUnavailable }
+    let dead0 = st0.destroyed
+    MscoreeClrStateLease.put(move st0)
+    if dead0 { return .Fallback }
+    if MscoreeClrHost.mscoree_bind() != HR_OK {
+        return .Handled(0u64)
+    }
+    let .Some(st) = MscoreeClrStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        MscoreeClrStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let va = perf_ensure_block(mut st)
+    MscoreeClrStateLease.put(move st)
+    .Handled(va)
+}
+
+/// Dispatch unlocked `win32_mscoree_clr` exports without holding `MscoreeClrState`
+/// across shim bind callbacks.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    _a: Win64Args,
+) -> MscoreeClrUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    MscoreeClrHost,
+    MscoreeClrStateLease,
+} {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(EXPORT_ID_GET_PRIVATE_CONTEXTS_PERF_COUNTERS) {
+        return get_private_contexts_perf_counters_unlocked()
+    }
+    .Fallback
+}

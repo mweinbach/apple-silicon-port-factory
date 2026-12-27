@@ -1237,6 +1237,7 @@ priv fn write_psapi_string_a(
     buf_va: u64,
     n_size: u32,
     set_err_on_trunc: bool,
+    zero_on_trunc: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if buf_va == 0 || n_size == 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -1244,8 +1245,9 @@ priv fn write_psapi_string_a(
     }
     match (try win32_rt_base.write_cstr_u8_trunc(buf_va, n_size.to_u64(), text)) {
         .Ok(outcome) => {
-            if outcome.truncated && set_err_on_trunc {
-                set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            if outcome.truncated {
+                if set_err_on_trunc { set_last_error(ERROR_INSUFFICIENT_BUFFER) }
+                if zero_on_trunc { return 0u32 }
             }
             saturating_u32(outcome.written)
         }
@@ -1261,6 +1263,7 @@ priv fn write_psapi_string_w(
     buf_va: u64,
     n_size: u32,
     set_err_on_trunc: bool,
+    zero_on_trunc: bool,
 ) -> u32 needs { port_guest_mem.GuestMemSys } {
     if buf_va == 0 || n_size == 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -1268,8 +1271,9 @@ priv fn write_psapi_string_w(
     }
     match (try win32_rt_base.write_wstr_u16_trunc(buf_va, n_size.to_u64(), text)) {
         .Ok(outcome) => {
-            if outcome.truncated && set_err_on_trunc {
-                set_last_error(ERROR_INSUFFICIENT_BUFFER)
+            if outcome.truncated {
+                if set_err_on_trunc { set_last_error(ERROR_INSUFFICIENT_BUFFER) }
+                if zero_on_trunc { return 0u32 }
             }
             saturating_u32(outcome.written)
         }
@@ -1296,7 +1300,7 @@ pub fn get_module_base_name_a(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u32
     }
-    write_psapi_string_a(m.base_name, buf_va, n_size, false)
+    write_psapi_string_a(m.base_name, buf_va, n_size, false, false)
 }
 
 /// `GetModuleBaseNameW(hProcess, hModule, lpBaseName, nSize) -> DWORD`.
@@ -1315,7 +1319,7 @@ pub fn get_module_base_name_w(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u32
     }
-    write_psapi_string_w(m.base_name, buf_va, n_size, false)
+    write_psapi_string_w(m.base_name, buf_va, n_size, false, false)
 }
 
 /// `GetModuleFileNameExA(hProcess, hModule, lpFilename, nSize) -> DWORD`.
@@ -1334,7 +1338,7 @@ pub fn get_module_file_name_ex_a(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u32
     }
-    write_psapi_string_a(m.file_name, buf_va, n_size, true)
+    write_psapi_string_a(m.file_name, buf_va, n_size, true, false)
 }
 
 /// `GetModuleFileNameExW(hProcess, hModule, lpFilename, nSize) -> DWORD`.
@@ -1353,7 +1357,7 @@ pub fn get_module_file_name_ex_w(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u32
     }
-    write_psapi_string_w(m.file_name, buf_va, n_size, true)
+    write_psapi_string_w(m.file_name, buf_va, n_size, true, false)
 }
 
 /// `GetProcessImageFileNameA(hProcess, lpImageFileName, nSize) -> DWORD`.
@@ -1371,7 +1375,7 @@ pub fn get_process_image_file_name_a(
         .Some(m) => if !m.nt_image_path.is_empty() { m.nt_image_path } else { DEFAULT_MODULE_NT_PATH }
         .None => DEFAULT_MODULE_NT_PATH
     }
-    write_psapi_string_a(path, buf_va, n_size, true)
+    write_psapi_string_a(path, buf_va, n_size, true, true)
 }
 
 /// `GetProcessImageFileNameW(hProcess, lpImageFileName, nSize) -> DWORD`.
@@ -1389,7 +1393,7 @@ pub fn get_process_image_file_name_w(
         .Some(m) => if !m.nt_image_path.is_empty() { m.nt_image_path } else { DEFAULT_MODULE_NT_PATH }
         .None => DEFAULT_MODULE_NT_PATH
     }
-    write_psapi_string_w(path, buf_va, n_size, true)
+    write_psapi_string_w(path, buf_va, n_size, true, true)
 }
 
 /// `QueryWorkingSetEx(hProcess, pv, cb) -> BOOL` without a VM query hook

@@ -6272,6 +6272,9 @@ priv layer RunnerLoaderHooks(
         log_verbose(verbose || trace_gpu, "load_dll($base_name) -> ${win32_abi_core.format_hex_u64(info.0)} (builtin=${info.4})")
         // Syncs thunks, `.pdata`, and `nt_state.vm.register_mapped_image` + `register_image_section`.
         sync_mapper_artifacts(h)
+        if info.4 && wave_ascii_lower_str(base_name) == "gdi32.dll" {
+            w25b_init_gdi32_palette_exports(h, info.0)
+        }
         if pspc_verified && !info.4 {
             install_pspc_hooks_for_module(h, info.0, verbose || trace_gpu)
         }
@@ -6461,6 +6464,9 @@ priv layer RunnerLoaderHooks(
         }
         if mapper_changed {
             sync_mapper_artifacts(h)
+        }
+        if key == .Name("pfnSelectPalette") || key == .Name("pfnRealizePalette") {
+            w25b_init_gdi32_palette_exports(h, module_handle)
         }
         if found is .Some(va) && va != 0u64 {
             return va
@@ -6852,7 +6858,7 @@ priv fn dispatch_ntdll_call(
         return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
     }
     if id == win32_ntdll.EXP_NT_CLOSE && t4_ktm_is_live(args.arg(0u64)) {
-        let closed = t4_ktm_close(args.arg(0u64))
+        let closed = t4_ktm_close_dispatch(args.arg(0u64))
         return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
     }
     if id == win32_ntdll.EXP_NT_CLOSE {
@@ -7007,6 +7013,14 @@ priv fn dispatch_ntdll_call(
         let s = win32_ntdll.rtl_size_heap(nt, args.rcx, 0u32, args.r8)
         if s == win32_ntdll.RTL_SIZE_HEAP_FAILED { 0u64 } else { s }
     } else { 0u64 }
+    let dup_src_ev_oid: u64 = if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT
+        && win32_ntdll.is_current_process_handle(nt, args.arg(0u64))
+        && win32_ntdll.is_current_process_handle(nt, args.arg(2u64))
+    {
+        if nt.handles.get(args.arg(1u64)) is .Some(.Event(ev)) { ev.addr } else { 0u64 }
+    } else {
+        0u64
+    }
     let outcome = win32_ntdll.dispatch_ntdll_by_id(mut nt, id, eff_args)
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     if nt_is_priv_heap {
@@ -7057,6 +7071,16 @@ priv fn dispatch_ntdll_call(
             let val = port_guest_mem.GuestMemSys.rd_u64(bp.0)
             let _ = runner_subpage_write(h, dup_orig_dst, w25_u64_le(val))
         }
+    }
+    if dup_src_ev_oid != 0u64 && outcome is .Return(0u32) {
+        let dst_h: u64 = if dup_bpage is .Some(bp) {
+            port_guest_mem.GuestMemSys.rd_u64(bp.0)
+        } else if args.arg(3u64) != 0u64 {
+            (try port_guest_mem.rd_u64(args.arg(3u64))).ok() ?? 0u64
+        } else {
+            0u64
+        }
+        t4_track_dup_win32u_nt_obj(dst_h, dup_src_ev_oid)
     }
     if nt_sync_meta.2 {
         invalidate_sync_cache(h)
@@ -7670,6 +7694,21 @@ priv fn dispatch_kernel32_call_body(
         }
         return .Continue { rax: 0x0409u64 }
     }
+    if id == win32_kernel32.EXP_IS_VALID_LOCALE {
+        let lcid = args.u32(0u64)
+        let ok = if lcid == 0x0409u32 || lcid == 0x007Fu32 || lcid == 0x0400u32 || lcid == 0x0800u32 || lcid == 0x1000u32 || lcid == 0x1400u32 {
+            true
+        } else if lcid == 0u32 {
+            false
+        } else {
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let rc = wave_call_export(h, "kernel32.dll", "LCIDToLocaleName", [lcid.to_u64(), 0u64, 0u64, 0x0800_0000u64], mut rep)
+            win32_rt_base.tls_set_last_error(saved_le)
+            rc == port_wave_abi.WAVE_HOST_OK && (rep.r0 & 0xFFFF_FFFFu64) != 0u64
+        }
+        return .Continue { rax: if ok { 1u64 } else { 0u64 } }
+    }
     if id == win32_kernel32.EXP_LOAD_LIBRARY_A {
         if check_explicit_load_library_wrong_arch(h, args.arg(0u64), false) {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_BAD_EXE_FORMAT)
@@ -8187,7 +8226,7 @@ priv fn dispatch_kernel32_call_body(
         return .Continue { rax: if closed { 1u64 } else { 0u64 } }
     }
     if id == win32_kernel32.EXP_CLOSE_HANDLE && t4_ktm_is_live(args.arg(0u64)) {
-        let closed = t4_ktm_close(args.arg(0u64))
+        let closed = t4_ktm_close_dispatch(args.arg(0u64))
         if !closed { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE) }
         return .Continue { rax: if closed { 1u64 } else { 0u64 } }
     }
@@ -8233,6 +8272,9 @@ priv fn dispatch_kernel32_call_body(
     if id == win32_kernel32.EXP_CANCEL_IO || id == win32_kernel32.EXP_CANCEL_IO_EX {
         let is_ex = id == win32_kernel32.EXP_CANCEL_IO_EX
         let ov_arg = if is_ex { args.arg(1u64) } else { 0u64 }
+        if t4_ktm_try_cancel_io(args.arg(0u64), ov_arg, is_ex) is .Some(ok) {
+            return .Continue { rax: ok.to_u64() }
+        }
         if try_cancel_ws2_or_nsi_io_w25(h, args.arg(0u64), ov_arg, is_ex) is .Some(ok) {
             return .Continue { rax: ok.to_u64() }
         }
@@ -8280,6 +8322,7 @@ priv fn dispatch_kernel32_call_body(
         } else {
             .None
         }
+        let dh_src_ev_oid: u64 = if nt.handles.get(args.arg(1u64)) is .Some(.Event(ev)) { ev.addr } else { 0u64 }
         let dup_res = win32_kernel32.duplicate_handle_checked(
             mut k32, mut nt,
             args.arg(0u64), args.arg(1u64), args.arg(2u64), dh_dst_va,
@@ -8301,6 +8344,10 @@ priv fn dispatch_kernel32_call_body(
                             win32_rt_base.tls_set_last_error(998u32)
                             return .Continue { rax: 0u64 }
                         }
+                    }
+                    if dh_src_ev_oid != 0u64 && src_is_cur && dst_is_cur && dh_dst_va != 0u64 {
+                        let dh_new = (try port_guest_mem.rd_u64(dh_dst_va)).ok() ?? 0u64
+                        t4_track_dup_win32u_nt_obj(dh_new, dh_src_ev_oid)
                     }
                     if dup_child_info is .Some(ci) {
                         let dst_va = args.arg(3u64)
@@ -10782,6 +10829,13 @@ priv fn dispatch_host_call(
                 win32_crt.CrtCallbackRunner.FromGuestDispatch,
             } {
                 dispatch_runner_synth(h, slot, rcx, rdx, r8, r9, mut cpu)
+            }
+        }
+        .WShard(sid, va) if sid == WSHARD_USER32 && va == W25B_VA_SET_WLP_A && (rdx & 0xFFFF_FFFFu64) == W25B_DWLP_DLGPROC && rcx != 0u64 => {
+            if w25b_try_set_wlp_a_dlgproc(h, rcx, rdx, r8) is .Some(rv) {
+                .Continue { rax: rv }
+            } else {
+                dispatch_ext_target(h, ext_v, target, target_va, rcx, rdx, r8, r9, rsp, mut cpu)
             }
         }
         .WShard(sid, va) if sid == WSHARD_NTDLL && (va == W45_NT_RELEASE_KEYED_EVENT_VA || va == W45_NT_WAIT_FOR_KEYED_EVENT_VA) => {

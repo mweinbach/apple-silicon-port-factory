@@ -142,6 +142,9 @@ pub service DevStor2Host default DevStor2Host.Unavailable {
     // --- Memory, identity & guest callbacks ---
     /// Return `true` iff guest span `[addr, addr + len)` is accessible.
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool
+    /// Read `len` bytes from guest `addr` safely across 4 KiB subpage splits
+    /// without faulting (`SIGBUS`) on `PROT_NONE` 16 KiB host pages.
+    fn read_bytes_subpage(addr: u64, len: u64) -> Option<Vec<u8>>
     /// Allocate via `LocalAlloc(flags, bytes)` (`0` when unavailable/failed).
     fn local_alloc(flags: u32, bytes: u64) -> u64
     /// Current Win32 thread ID (`GetCurrentThreadId`, used by KTM `CancelIo`).
@@ -267,6 +270,10 @@ priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_
 pub layer DevStor2Host.Unavailable: DevStor2Host needs { port_guest_mem.GuestMemSys } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
         probe_guest_span(addr, len, write)
+    }
+    fn read_bytes_subpage(addr: u64, len: u64) -> Option<Vec<u8>> {
+        if !probe_guest_span(addr, len, false) { return .None }
+        guest_read_vec(addr, len)
     }
     fn local_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
     fn current_thread_id() -> u32 { 1u32 }

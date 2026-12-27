@@ -91,12 +91,17 @@ priv fn release_kp_mock(move s: std.sync.Shared<std.sync.Mutex<KpMockData>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
-priv layer KpMockHost(move shared: std.sync.Shared<std.sync.Mutex<KpMockData>>): DevStor2Host {
+priv layer KpMockHost(move shared: std.sync.Shared<std.sync.Mutex<KpMockData>>): DevStor2Host needs { port_guest_mem.GuestMemSys } {
     defer release_kp_mock(move shared)
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn read_bytes_subpage(addr: u64, len: u64) -> Option<Vec<u8>> {
+        if len == 0u64 { return .Some([]) }
+        if addr <= 0xFFFFu64 || checked_add_u64(addr, len).is_none() { return .None }
+        guest_read_vec(addr, len)
     }
     fn local_alloc(_flags: u32, _bytes: u64) -> u64 {
         std.sync.Shared.with_mutex(shared) { g => g.local_buf_va }

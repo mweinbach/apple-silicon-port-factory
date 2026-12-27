@@ -28,6 +28,8 @@ priv const W25B_PROC_ALIAS_FIRST: u64 = 0xFFFF_FFFF_FFFF_0100u64
 priv const W25B_PROC_ALIAS_LAST: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
 priv const W25B_CURRENT_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 priv const W25B_DWLP_DLGPROC: u64 = 8u64
+priv const W25B_VA_SET_WLP_A: u64 = 0xFFFF_4000_2600_0000u64 + 137u64 * 16u64
+priv const W25B_VA_GDI32A_INIT_PALETTE: u64 = 0xFFFF_4000_0401_0000u64 + 14u64 * 16u64
 priv const W25B_VA_GDI32A_SET_DRAWING_LOCKED: u64 = 0xFFFF_4000_0401_00D0u64
 priv const W25B_VA_WIN32U_SPI_GET_PTP: u64 = 0xFFFF_4000_5402_0000u64
 priv const W25B_VA_WIN32U_SPI_SET_PTP: u64 = 0xFFFF_4000_5402_0010u64
@@ -297,6 +299,56 @@ priv fn w25b_clamp_shell_clip(x: i32, y: i32) -> Option<(i32, i32)> needs { Runn
     }
     if seen < total { return .None }
     if has_best { .Some((best_x, best_y)) } else { .None }
+}
+
+priv fn w25b_try_set_wlp_a_dlgproc(
+    h: RunnerHandle,
+    hwnd: u64,
+    idx: u64,
+    val: u64,
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+    if (idx & 0xFFFF_FFFFu64) != W25B_DWLP_DLGPROC || hwnd == 0u64 { return .None }
+    let .Some(pg) = acquire_burst_page(h) else { return .None }
+    defer release_burst_page(h, pg)
+    let out = pg.0 + 0x100u64
+    port_guest_mem.GuestMemSys.wr_u64(out, 0u64)
+    let _ = w25_call_u32_5(h, 31u64, 1u64, hwnd, 3u64, val, out)
+    if port_guest_mem.GuestMemSys.rd_u64(out) == 1u64 {
+        .Some(port_guest_mem.GuestMemSys.rd_u64(out + 8u64))
+    } else {
+        .None
+    }
+}
+
+priv fn w25b_init_gdi32_palette_exports(
+    h: RunnerHandle,
+    gdi_base: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    if gdi_base == 0u64 { return }
+    let (sel_va, rel_va, changed): (u64, u64, bool) = with_mapper(h) { mut slot =>
+        let .Some(m) = std.mem.take(mut slot) else { return (0u64, 0u64, false) }
+        let bt = m.thunk_table().len()
+        let bm = m.modules().len()
+        let bu = m.unresolved_imports().len()
+        let sv = ((try m.resolve_export(gdi_base, .Name("SelectPalette"))).ok() ?? .None) ?? 0u64
+        let rv = ((try m.resolve_export(gdi_base, .Name("RealizePalette"))).ok() ?? .None) ?? 0u64
+        let ch = m.thunk_table().len() != bt || m.modules().len() != bm || m.unresolved_imports().len() != bu
+        slot = .Some(move m)
+        (sv, rv, ch)
+    }
+    if changed { sync_mapper_artifacts(h) }
+    if sel_va == 0u64 && rel_va == 0u64 { return }
+    let host_ctx = RunnerThreadLocal.get_wave_ctx()
+    if host_ctx == 0u64 || !W2Dispatch.call_w2_shard_contains(WSHARD_WIN32U, W25B_VA_GDI32A_INIT_PALETTE) {
+        return
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let _ = W2Dispatch.call_w2_shard(
+        WSHARD_WIN32U, host_ctx, W25B_VA_GDI32A_INIT_PALETTE,
+        sel_va, rel_va, 0u64, 0u64, 0u64,
+        0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+    )
 }
 
 priv fn w25b_pre_dispatch(

@@ -68,12 +68,17 @@ priv fn release_dev_mock(move s: std.sync.Shared<std.sync.Mutex<DevMockData>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
-priv layer DevMockHost(move shared: std.sync.Shared<std.sync.Mutex<DevMockData>>): DevStor2Host {
+priv layer DevMockHost(move shared: std.sync.Shared<std.sync.Mutex<DevMockData>>): DevStor2Host needs { port_guest_mem.GuestMemSys } {
     defer release_dev_mock(move shared)
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn read_bytes_subpage(addr: u64, len: u64) -> Option<Vec<u8>> {
+        if len == 0u64 { return .Some([]) }
+        if addr <= 0xFFFFu64 || checked_add_u64(addr, len).is_none() { return .None }
+        guest_read_vec(addr, len)
     }
     fn local_alloc(_flags: u32, _bytes: u64) -> u64 { 0u64 }
     fn current_thread_id() -> u32 { 7u32 }

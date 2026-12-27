@@ -884,6 +884,30 @@ priv layer WaveDevStor2Host: win32_t3_dev_stor_2.DevStor2Host needs {
     port_wave_abi.WaveHostSys,
 } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { ws_probe(addr, len, write) }
+    fn read_bytes_subpage(addr: u64, len: u64) -> Option<Vec<u8>> {
+        if len == 0u64 { return .Some([]) }
+        if addr == 0u64 || len > 65_536u64 { return .None }
+        let out = Vec.zeroed_u8(len)
+        if !port_wave_abi.host_has_subpage_flag() {
+            if !ws_probe(addr, len, false) { return .None }
+            return if (try port_guest_mem.read_into(addr, mut out.view_of_mut())).is_ok() {
+                .Some(move out)
+            } else {
+                .None
+            }
+        }
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_MEM_READ_SUBPAGE)
+        req.a0 = addr
+        req.a1 = len
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let empty: [u8; 0] = []
+        let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut out.view_of_mut())
+        if rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == len {
+            .Some(move out)
+        } else {
+            .None
+        }
+    }
     fn local_alloc(flags: u32, bytes: u64) -> u64 {
         let a: [u64; 2] = [flags.to_u64(), bytes]
         if ws_op(port_wave_abi.WAVE_OP_LOCAL_GLOBAL_ALLOC, 0u64, a) is .Some(r) { r.r0 } else { 0u64 }
@@ -925,7 +949,20 @@ priv layer WaveDevStor2Host: win32_t3_dev_stor_2.DevStor2Host needs {
     fn reset_event(h_event: u64) -> bool { ws_event_op(1u64, h_event) }
     fn set_event(h_event: u64) -> bool { ws_event_op(0u64, h_event) }
     fn is_valid_iocp(h_port: u64) -> bool { ws_is_valid_iocp(h_port) }
-    fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, _status: u64) -> bool {
+    fn post_iocp(h_port: u64, bytes: u32, key: u64, overlapped: u64, status: u64) -> bool {
+        let st32 = status & 0xFFFF_FFFFu64
+        if st32 != 0u64 {
+            let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_IOCP_OP)
+            req.subop = 10u64
+            req.flags = 1u16
+            req.a0 = h_port
+            req.a1 = bytes.to_u64() | (st32 << 32u64)
+            req.a2 = key
+            req.a3 = overlapped
+            let rep = port_wave_abi.WaveHostRep.zero()
+            let rc = port_wave_abi.host_call(mut req, mut rep)
+            return rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+        }
         let a: [u64; 4] = [h_port, bytes.to_u64(), key, overlapped]
         if ws_op(port_wave_abi.WAVE_OP_IOCP_OP, 1u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
     }

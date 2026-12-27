@@ -377,6 +377,19 @@ priv fn try_bridge_unlocked_mscoree_core(
     }
 }
 
+// Reserved `wdotnet` kind ID (`0x2510_0012..=0x2510_0017`): live `ICorRuntimeHost` default-domain (id 1) COM wrappers.
+priv const WDN_KIND_W25_DEFAULT_DOMAIN: u64 = 0x2510_0012u64
+priv const WDN_VA_CLR_HOST_UNLOAD_DOMAIN: u64 =
+    win32_mscoree_core.INTERNAL_BASE + (win32_mscoree_core.SLOT_CLR_RUNTIME_HOST_BASE + 7u64) * win32_mscoree_core.DISPATCH_STRIDE
+priv const WDN_VA_COR_HOST_GET_DEFAULT_DOMAIN: u64 =
+    win32_mscoree_core.INTERNAL_BASE + (win32_mscoree_core.SLOT_COR_RUNTIME_HOST_BASE + 13u64) * win32_mscoree_core.DISPATCH_STRIDE
+priv const WDN_VA_COR_HOST_CURRENT_DOMAIN: u64 =
+    win32_mscoree_core.INTERNAL_BASE + (win32_mscoree_core.SLOT_COR_RUNTIME_HOST_BASE + 21u64) * win32_mscoree_core.DISPATCH_STRIDE
+priv const WDN_VA_COR_HOST_UNLOAD_DOMAIN: u64 =
+    win32_mscoree_core.INTERNAL_BASE + (win32_mscoree_core.SLOT_COR_RUNTIME_HOST_BASE + 20u64) * win32_mscoree_core.DISPATCH_STRIDE
+priv const WDN_VA_APP_DOMAIN_RELEASE: u64 =
+    win32_mscoree_core.INTERNAL_BASE + (win32_mscoree_core.SLOT_APP_DOMAIN_BASE + 2u64) * win32_mscoree_core.DISPATCH_STRIDE
+
 priv fn bridge_mscoree_core(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_mscoree_core.MscoreeCoreState,
@@ -385,9 +398,57 @@ priv fn bridge_mscoree_core(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    if req.va == WDN_VA_CLR_HOST_UNLOAD_DOMAIN && (req.rdx & 0xFFFF_FFFFu64) == 1u64 {
+        return port_wave_abi.WaveCallReply.continue_rax(win32_mscoree_core.COR_E_CANNOTUNLOADAPPDOMAIN.cast_unsigned().to_u64())
+    }
+    if req.va == WDN_VA_COR_HOST_UNLOAD_DOMAIN && req.rdx != 0u64
+        && wdn_shared_lookup(WDN_KIND_W25_DEFAULT_DOMAIN, req.rdx).is_some()
+    {
+        return port_wave_abi.WaveCallReply.continue_rax(win32_mscoree_core.COR_E_CANNOTUNLOADAPPDOMAIN.cast_unsigned().to_u64())
+    }
     let h = sh.share()
-    provide { WaveMscoreeCoreHost(move h) } {
+    let reply = provide { WaveMscoreeCoreHost(move h) } {
         dispatch_body_mscoree_core(mut st, req)
+    }
+    if (req.va == WDN_VA_COR_HOST_GET_DEFAULT_DOMAIN || req.va == WDN_VA_COR_HOST_CURRENT_DOMAIN)
+        && reply.rax == 0u64 && req.rdx != 0u64
+    {
+        if (try port_guest_mem.probe_ld64(req.rdx)) is .Ok(obj) && obj != 0u64 {
+            let _ = wdn_shared_reg(WDN_KIND_W25_DEFAULT_DOMAIN, obj, 1u64, 0u64)
+        }
+    } else if req.va == WDN_VA_APP_DOMAIN_RELEASE && reply.rax == 0u64 && req.rcx != 0u64 {
+        let _ = wdn_shared_remove(WDN_KIND_W25_DEFAULT_DOMAIN, req.rcx)
+    }
+    reply
+}
+
+priv fn try_bridge_unlocked_mscoree_clr(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    req: port_wave_abi.WaveCallReq,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_mscoree_clr.MscoreeClrStateLease,
+} {
+    let perf_va = win32_mscoree_clr.DISPATCH_BASE + 17u64 * win32_mscoree_clr.DISPATCH_STRIDE
+    if req.va == perf_va {
+        let .Some(st) = win32_mscoree_clr.MscoreeClrStateLease.take() else {
+            return .StateUnavailable
+        }
+        if !st.destroyed && st.perf_page_va == 0u64 {
+            let _ = w25n_seed_perf_contexts(mut st)
+        }
+        win32_mscoree_clr.MscoreeClrStateLease.put(move st)
+    }
+    let a = win32_mscoree_clr.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let h = sh.share()
+    let res = provide { WaveMscoreeClrHost(move h) } {
+        win32_mscoree_clr.try_dispatch_unlocked(req.va, a)
+    }
+    match res {
+        .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
+        .StateUnavailable => .StateUnavailable
+        .Fallback => .Fallback
     }
 }
 

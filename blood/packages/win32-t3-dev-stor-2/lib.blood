@@ -581,7 +581,9 @@ pub fn read_wide_z_raw_checked(
         let .Some(off) = checked_mul_u64(i, 2u64) else { return .Err(ERROR_NOACCESS) }
         let .Some(p) = checked_add_u64(addr, off) else { return .Err(ERROR_NOACCESS) }
         if !host_accessible(p, 2u64, false) { return .Err(ERROR_NOACCESS) }
-        let .Some(u) = guest_rd_u16(p) else { return .Err(ERROR_NOACCESS) }
+        let .Some(pair) = DevStor2Host.read_bytes_subpage(p, 2u64) else { return .Err(ERROR_NOACCESS) }
+        if pair.len() != 2u64 { return .Err(ERROR_NOACCESS) }
+        let u = pair[0u64].to_u16() | (pair[1u64].to_u16() << 8u16)
         out.push_u16_le(u)
         if u == 0u16 {
             return .Ok(std.bytes.Bytes.into_vec(move out))

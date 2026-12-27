@@ -487,8 +487,15 @@ priv layer WaveKernelbaseExtHost(
     fn get_acp() -> u32 { wb_get_acp() }
 
     fn get_user_default_lcid() -> u32 {
-        let empty: [u64; 0] = []
-        wb_u32_lo(wb_dispatch_u64("kernel32.dll", "GetUserDefaultLCID", empty) ?? 0u64)
+        let .Some(sc) = wb_alloc_scratch(16u64) else { return 0u32 }
+        defer wb_free_scratch(sc)
+        let a: [u64; 2] = [1u64, sc.0]
+        if wb_dispatch_nt("ntdll.dll", "NtQueryDefaultLocale", a, WB_STATUS_NOT_SUPPORTED) == WB_STATUS_SUCCESS {
+            port_guest_mem.GuestMemSys.rd_u32(sc.0)
+        } else {
+            let empty: [u64; 0] = []
+            wb_u32_lo(wb_dispatch_u64("kernel32.dll", "GetUserDefaultLCID", empty) ?? 0u64)
+        }
     }
 
     fn get_system_default_lcid() -> u32 {
