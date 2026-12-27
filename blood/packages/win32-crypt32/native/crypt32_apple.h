@@ -417,6 +417,44 @@ int32_t aspf_c32_keychain_get_or_create_dpapi_key(
     uint32_t *out_len
 );
 
+/*
+ * Return `1` when the strong Apple `CryptoKit` bridge (`libaspf_cryptokit.a`)
+ * is linked, or `0` when the fail-closed weak stub is active.
+ */
+int32_t aspf_c32_ck_available(void);
+
+/* RFC 8439 ChaCha20-Poly1305 seal/open via `CryptoKit.ChaChaPoly` (fail-closed
+ * `ASPF_C32_ERR_UNSUPPORTED` when `libaspf_cryptokit.a` is not linked). */
+int32_t aspf_c32_chachapoly_seal(
+    const uint8_t *key,
+    uint32_t key_len,
+    const uint8_t *nonce,
+    uint32_t nonce_len,
+    const uint8_t *aad,
+    uint32_t aad_len,
+    const uint8_t *plain,
+    uint32_t plain_len,
+    uint8_t *out,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
+int32_t aspf_c32_chachapoly_open(
+    const uint8_t *key,
+    uint32_t key_len,
+    const uint8_t *nonce,
+    uint32_t nonce_len,
+    const uint8_t *aad,
+    uint32_t aad_len,
+    const uint8_t *ct,
+    uint32_t ct_len,
+    const uint8_t *tag,
+    uint32_t tag_len,
+    uint8_t *out,
+    uint32_t out_cap,
+    uint32_t *out_len
+);
+
 #ifdef __cplusplus
 }
 #endif

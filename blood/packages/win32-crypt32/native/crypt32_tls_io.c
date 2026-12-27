@@ -258,6 +258,11 @@ int32_t aspf_c32_tls_handshake(
         return ASPF_C32_TLS_ERR_HANDLE;
     }
 
+    if (ctx->ck_handle != 0u) {
+        int32_t rc = aspf_ck_tls_handshake(ctx->ck_handle, in_buf, in_len, out_consumed, out_missing, out_buf, out_cap, out_len);
+        aspf_c32_priv_tls_release(ctx);
+        return rc;
+    }
     if (ctx->out_wire.len > 0u) {
         int32_t drc = tls_drain_out(ctx, out_buf, out_cap, out_len);
         int32_t rc = (drc != ASPF_C32_TLS_OK)
@@ -380,6 +385,11 @@ int32_t aspf_c32_tls_shutdown(
     if (ctx == NULL) {
         return ASPF_C32_TLS_ERR_HANDLE;
     }
+    if (ctx->ck_handle != 0u) {
+        int32_t rc = aspf_ck_tls_shutdown(ctx->ck_handle, out_buf, out_cap, out_len);
+        aspf_c32_priv_tls_release(ctx);
+        return rc;
+    }
     if (ctx->out_wire.len > 0u) {
         int32_t drc = tls_drain_out(ctx, out_buf, out_cap, out_len);
         aspf_c32_priv_tls_release(ctx);
@@ -452,6 +462,11 @@ int32_t aspf_c32_tls_encrypt(
     c32_tls_t *ctx = aspf_c32_priv_tls_acquire(handle);
     if (ctx == NULL) {
         return ASPF_C32_TLS_ERR_HANDLE;
+    }
+    if (ctx->ck_handle != 0u) {
+        int32_t rc = aspf_ck_tls_encrypt(ctx->ck_handle, plain, plain_len, out_buf, out_cap, out_len);
+        aspf_c32_priv_tls_release(ctx);
+        return rc;
     }
     if (ctx->handshake_done == 0u || ctx->closed != 0u) {
         aspf_c32_priv_tls_release(ctx);
@@ -559,6 +574,11 @@ int32_t aspf_c32_tls_decrypt(
     if (ctx == NULL) {
         return ASPF_C32_TLS_ERR_HANDLE;
     }
+    if (ctx->ck_handle != 0u) {
+        int32_t rc = aspf_ck_tls_decrypt(ctx->ck_handle, in_buf, in_len, out_consumed, out_missing, out_buf, out_cap, out_len);
+        aspf_c32_priv_tls_release(ctx);
+        return rc;
+    }
     if (ctx->handshake_done == 0u) {
         aspf_c32_priv_tls_release(ctx);
         return ASPF_C32_TLS_ERR_HANDSHAKE;
@@ -652,6 +672,11 @@ int32_t aspf_c32_tls_get_info(
     if (ctx == NULL) {
         return ASPF_C32_TLS_ERR_HANDLE;
     }
+    if (ctx->ck_handle != 0u) {
+        int32_t rc = aspf_ck_tls_get_info(ctx->ck_handle, out_protocol, out_cipher_suite, out_ready);
+        aspf_c32_priv_tls_release(ctx);
+        return rc;
+    }
     pthread_mutex_lock(&ctx->mu);
     uint32_t ready = (ctx->handshake_done != 0u || ctx->conn_ready != 0u) ? 1u : 0u;
     if (out_ready != NULL) { *out_ready = ready; }
@@ -677,6 +702,11 @@ int32_t aspf_c32_tls_get_alpn(
     c32_tls_t *ctx = aspf_c32_priv_tls_acquire(handle);
     if (ctx == NULL) {
         return ASPF_C32_ERR_NOT_FOUND;
+    }
+    if (ctx->ck_handle != 0u) {
+        int32_t rc = aspf_ck_tls_get_alpn(ctx->ck_handle, out_buf, out_cap, out_len);
+        aspf_c32_priv_tls_release(ctx);
+        return rc;
     }
     int32_t rc = ASPF_C32_ERR_NOT_FOUND;
     pthread_mutex_lock(&ctx->mu);
@@ -708,6 +738,11 @@ int32_t aspf_c32_tls_copy_peer_cert(
     c32_tls_t *ctx = aspf_c32_priv_tls_acquire(handle);
     if (ctx == NULL) {
         return ASPF_C32_ERR_NOT_FOUND;
+    }
+    if (ctx->ck_handle != 0u) {
+        int32_t rc = aspf_ck_tls_copy_peer_cert(ctx->ck_handle, index, out_buf, out_cap, out_len);
+        aspf_c32_priv_tls_release(ctx);
+        return rc;
     }
     CFDataRef cdata = NULL;
     pthread_mutex_lock(&ctx->mu);

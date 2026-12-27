@@ -685,6 +685,53 @@ priv fn bridge_cb_invoke_u(this_va: u64, inner_res: u64) -> MfCoreUnlockedResult
     .Handled(hr_to_rax(ihr))
 }
 
+priv fn mfc_extract_ssl_cert_manager_u(props_va: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
+} {
+    if props_va == 0u64 { return 0u64 }
+    let ps = match mfc_com_qi_u(props_va, IID_IPROPERTYSTORE) {
+        .Ok(p) => p
+        .Err(_) => return 0u64
+    }
+    defer mfc_com_release_u(ps)
+    if validated_com_method(ps, 5u32).is_err() { return 0u64 }
+    let .Some(sc) = mfc_scratch_alloc_u(PROPERTYKEY_SIZE + PROPVARIANT_SIZE) else { return 0u64 }
+    defer mfc_scratch_free_u(sc)
+    let _ = write_guid(sc, MFNETSOURCE_SSLCERTIFICATE_MANAGER)
+    let _ = guest_wr_u32(sc + 16u64, 0u32)
+    let pv_va = sc + PROPERTYKEY_SIZE
+    let hr = mfc_com_call_hr_u(ps, 5u32, [sc, pv_va])
+    let mgr: u64 = 0u64
+    if hr >= 0 {
+        let vt = guest_rd_u16(pv_va) ?? VT_EMPTY
+        if vt == VT_UNKNOWN {
+            let punk = guest_rd_u64(pv_va + 8u64) ?? 0u64
+            if punk != 0u64 {
+                if mfc_com_qi_u(punk, IID_IMFSSLCERTIFICATEMANAGER) is .Ok(m) {
+                    if validated_com_method(m, 6u32).is_ok() && validated_com_method(m, 7u32).is_ok() {
+                        mgr = m
+                    } else {
+                        mfc_com_release_u(m)
+                    }
+                }
+            }
+        }
+    }
+    match MfCoreHost.prop_variant_clear(pv_va) {
+        .Handled(_) => {}
+        .Unavailable => {
+            let vt = guest_rd_u16(pv_va) ?? VT_EMPTY
+            if vt == VT_UNKNOWN {
+                let punk = guest_rd_u64(pv_va + 8u64) ?? 0u64
+                if punk != 0u64 { mfc_com_release_u(punk) }
+            }
+            let _ = guest_wr_u16(pv_va, VT_EMPTY)
+            let _ = guest_wr_u64(pv_va + 8u64, 0u64)
+        }
+    }
+    mgr
+}
+
 priv fn http_work_invoke_u(this_va: u64) -> MfCoreUnlockedResult needs {
     port_guest_mem.GuestMemSys, MfCoreHost, MfCoreStateLease
 } {
@@ -711,6 +758,7 @@ priv fn http_work_invoke_u(this_va: u64) -> MfCoreUnlockedResult needs {
     let out_obj: u64 = 0u64
     let out_hr = MF_E_OPERATION_CANCELLED
     if !cancelled {
+        let ssl_mgr = if secure { mfc_extract_ssl_cert_manager_u(props) } else { 0u64 }
         let fetched_url: str = ""
         let fetched_ct: str = ""
         let fetched_lm: str = ""
@@ -728,7 +776,7 @@ priv fn http_work_invoke_u(this_va: u64) -> MfCoreUnlockedResult needs {
                 secure: current.secure, host: current.host.clone(), connect_ip: current.connect_ip.clone(),
                 port: current.port, authority: current.authority.clone(),
                 request_target: current.request_target.clone(), effective_url: current.effective_url.clone(),
-                user_agent: MF_HTTP_USER_AGENT, ssl_cert_manager_va: 0u64,
+                user_agent: MF_HTTP_USER_AGENT, ssl_cert_manager_va: ssl_mgr,
                 cancel_id: prog_id, max_body_bytes: MAX_BODY_BYTES,
             }
             match MfCoreHost.http_fetch_loopback(req) {
@@ -758,6 +806,7 @@ priv fn http_work_invoke_u(this_va: u64) -> MfCoreUnlockedResult needs {
                 }
             }
         }
+        if ssl_mgr != 0u64 { mfc_com_release_u(ssl_mgr) }
         if !got_ok {
             out_hr = err_hr
         } else {

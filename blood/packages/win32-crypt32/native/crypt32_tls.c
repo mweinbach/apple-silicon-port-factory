@@ -141,6 +141,10 @@ static void tls_free_ctx(c32_tls_t *ctx) {
     if (ctx == NULL) {
         return;
     }
+    if (ctx->ck_handle != 0u) {
+        (void)aspf_ck_tls_destroy(ctx->ck_handle);
+        ctx->ck_handle = 0u;
+    }
     if (ctx->conn != NULL) {
         nw_release(ctx->conn);
         ctx->conn = NULL;
@@ -1177,6 +1181,30 @@ static int32_t tls_start_server_loopback(c32_tls_t *ctx, nw_parameters_t params)
     return attached ? ASPF_C32_TLS_OK : ASPF_C32_TLS_ERR_HANDSHAKE;
 }
 
+static int32_t tls_wrap_ck_handle(uint64_t ck_h, bool is_server, uint64_t *out_handle) {
+    c32_tls_t *ctx = (c32_tls_t *)calloc(1u, sizeof(c32_tls_t));
+    if (ctx == NULL) {
+        (void)aspf_ck_tls_destroy(ck_h);
+        return ASPF_C32_TLS_ERR_NOMEM;
+    }
+    ctx->peer_fd = -1;
+    ctx->ck_handle = ck_h;
+    ctx->refs = 1u;
+    ctx->is_server = is_server ? 1u : 0u;
+    if (pthread_mutex_init(&ctx->io_mu, NULL) != 0) {
+        (void)aspf_ck_tls_destroy(ck_h); free(ctx); return ASPF_C32_TLS_ERR_NOMEM;
+    }
+    if (pthread_mutex_init(&ctx->mu, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->io_mu); (void)aspf_ck_tls_destroy(ck_h); free(ctx); return ASPF_C32_TLS_ERR_NOMEM;
+    }
+    if (pthread_cond_init(&ctx->cond, NULL) != 0) {
+        pthread_mutex_destroy(&ctx->mu); pthread_mutex_destroy(&ctx->io_mu); (void)aspf_ck_tls_destroy(ck_h); free(ctx); return ASPF_C32_TLS_ERR_NOMEM;
+    }
+    int32_t rc = tls_insert_ctx(ctx, out_handle);
+    if (rc != ASPF_C32_TLS_OK) { aspf_c32_priv_tls_unref(ctx); }
+    return rc;
+}
+
 int32_t aspf_c32_tls_create_ex(
     const char *server_name,
     uint32_t server_name_len,
@@ -1250,11 +1278,39 @@ int32_t aspf_c32_tls_create_ex(
         return ASPF_C32_TLS_ERR_INVALID;
     }
 
+    if (!is_server && min_v == 0x0304u && max_v == 0x0304u && identity_pfx_len == 0u && aspf_ck_available() != 0) {
+        uint64_t ck_h = 0u;
+        int32_t crc = aspf_ck_tls_client_create(
+            server_name, server_name_len,
+            ((flags & ASPF_C32_TLS_FLAG_MANUAL_VERIFY) != 0u) ? 1u : 0u,
+            alpn_wire, alpn_wire_len, anchors_blob, anchors_blob_len, anchor_lens, anchor_count,
+            ((flags & ASPF_C32_TLS_FLAG_ANCHORS_ONLY) != 0u) ? 1u : 0u, &ck_h
+        );
+        if (anchors != NULL) { CFRelease(anchors); }
+        return (crc == ASPF_C32_TLS_OK) ? tls_wrap_ck_handle(ck_h, false, out_handle) : crc;
+    }
+
     sec_identity_t local_ident = NULL;
     if (identity_pfx_len > 0u) {
         int32_t irc = tls_load_pfx_identity(
             identity_pfx, identity_pfx_len, identity_pass, identity_pass_len, &local_ident
         );
+        if (irc != ASPF_C32_TLS_OK && is_server && identity_pass_len == 0u &&
+            (flags & ASPF_C32_TLS_FLAG_REQUIRE_CLIENT_CERT) == 0u &&
+            max_v >= 0x0304u && aspf_ck_available() != 0) {
+            uint8_t *cblob = NULL; uint32_t cblob_len = 0u; uint32_t *clens = NULL; uint32_t ccount = 0u;
+            uint8_t seed[32];
+            if (aspf_c32_priv_parse_ed25519_pfx(identity_pfx, identity_pfx_len, &cblob, &cblob_len, &clens, &ccount, seed)) {
+                uint64_t ck_h = 0u;
+                int32_t src = aspf_ck_tls_server_create(cblob, cblob_len, clens, ccount, seed, 32u, alpn_wire, alpn_wire_len, &ck_h);
+                aspf_c32_priv_secure_zero(seed, sizeof(seed));
+                free(cblob); free(clens);
+                if (src == ASPF_C32_TLS_OK) {
+                    if (anchors != NULL) { CFRelease(anchors); }
+                    return tls_wrap_ck_handle(ck_h, true, out_handle);
+                }
+            }
+        }
         if (irc != ASPF_C32_TLS_OK) {
             if (anchors != NULL) { CFRelease(anchors); }
             return irc;

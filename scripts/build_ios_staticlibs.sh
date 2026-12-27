@@ -37,6 +37,7 @@ DB_DIR=""
 SHADOW_TMP=""
 STUB_TMP=""
 PLAN_TMP=""
+CK_TMP=""
 
 cleanup() {
     if [ -n "$SHADOW_TMP" ] && [ -d "$SHADOW_TMP" ]; then
@@ -47,6 +48,9 @@ cleanup() {
     fi
     if [ -n "$PLAN_TMP" ] && [ -d "$PLAN_TMP" ]; then
         rm -rf "$PLAN_TMP" || true
+    fi
+    if [ -n "$CK_TMP" ] && [ -d "$CK_TMP" ]; then
+        rm -rf "$CK_TMP" || true
     fi
 }
 trap cleanup EXIT INT TERM
@@ -712,6 +716,7 @@ SHARD_LIBS = {
     "wkernel", "wntdll", "wuser32", "wwin32u", "wgdid2d", "wshell", "wole",
     "wcombase", "wwinstor", "wmf", "wcodecs", "waudio", "wgfx", "wnet",
     "wnetras", "wdotnet", "wdata", "wdiag", "wsysadmin",
+    "aspf_cryptokit",
 }
 
 def skip_ws_and_comments(src, idx):
@@ -1012,7 +1017,7 @@ preferred_fw_order = [
     "Network", "Metal", "MetalFX", "QuartzCore", "CoreGraphics", "CoreText", "UIKit",
     "Foundation", "CoreFoundation", "AudioToolbox", "CoreAudio", "AVFoundation",
     "AVFAudio", "VideoToolbox", "CoreVideo", "CoreMedia", "GameController",
-    "CoreHaptics", "Security", "Accelerate",
+    "CoreHaptics", "Security", "CryptoKit", "Accelerate",
 ]
 ordered_fw = [fw for fw in preferred_fw_order if fw in all_fw]
 ordered_fw.extend(sorted(all_fw - set(ordered_fw)))
@@ -1065,9 +1070,38 @@ PY
     echo "[build_ios_staticlibs] built lib${core_ident}_ios.a (${bytes} bytes)" >&2
 }
 
+build_cryptokit_staticlib() {
+    local ck_dir="$BLOOD_DIR/native/cryptokit"
+    local tmp_root="${TMPDIR:-/tmp}"
+    tmp_root="${tmp_root%/}"
+    CK_TMP="$(mktemp -d "${tmp_root}/aspf-ios-ck.XXXXXX")"
+    local obj="$CK_TMP/aspf_cryptokit.o"
+    local out_a="$OUT_DIR/libaspf_cryptokit.a"
+    local triple="arm64-apple-ios${MINOS}"
+    if [ "$SDK_NAME" = "iphonesimulator" ]; then
+        triple="arm64-apple-ios${MINOS}-simulator"
+    fi
+    local sdk_path
+    sdk_path="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
+    xcrun swiftc -parse-as-library -whole-module-optimization -O \
+        -module-name AspfCryptoKit \
+        -target "$triple" -sdk "$sdk_path" \
+        "$ck_dir/aspf_cryptokit.swift" "$ck_dir/aspf_tls13.swift" \
+        -emit-object -o "$obj"
+    rm -f "$out_a" "$OUT_DIR/libaspf_cryptokit.dylib"
+    xcrun ar rcs "$out_a" "$obj"
+    local bytes
+    bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
+    echo "[build_ios_staticlibs] built libaspf_cryptokit.a (${bytes} bytes, ${triple})" >&2
+}
+
 if [ "$RUN_SHARDS" -eq 1 ]; then
     build_real_shards
     compile_shard_stubs
+fi
+
+if [ "$STRIP_ONLY" -eq 0 ]; then
+    build_cryptokit_staticlib
 fi
 
 if [ "$BUILD_CORE" -eq 1 ]; then

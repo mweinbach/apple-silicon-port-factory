@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Loopback HTTPS/1.1 client for `MFCreateSecureHttpSchemePlugin` backed by
+/// non-blocking `ws2_32.dll` loopback sockets (`WSAPoll(0)` + `Sleep(1)` so
+/// `SLOT_WS2` is never held across waits) and `secur32.dll` Schannel TLS 1.3,
+/// honoring `IMFSSLCertificateManager::{GetCertificatePolicy,OnServerCertificate}`.
+namespace win32_shard_mf
+
+priv const WMF_HTTPS_HR_INVALID_CA: i32 = -0x7FF8_D0F3i32   // 0x8007_2F0D
+priv const WMF_HTTPS_HR_CERT_CN: i32 = -0x7FF8_D0FAi32      // 0x8007_2F06
+priv const WMF_HTTPS_HR_CERT_DATE: i32 = -0x7FF8_D0FBi32    // 0x8007_2F05
+priv const WMF_HTTPS_HR_SECURE_FAIL: i32 = -0x7FF8_D071i32  // 0x8007_2F8F
+
+priv const WMF_SEC_E_OK: u32 = 0x0000_0000u32
+priv const WMF_SEC_I_CONTINUE_NEEDED: u32 = 0x0009_0312u32
+priv const WMF_SEC_I_CONTEXT_EXPIRED: u32 = 0x0009_0317u32
+priv const WMF_SEC_E_INCOMPLETE_MESSAGE: u32 = 0x8009_0318u32
+priv const WMF_SEC_E_WRONG_PRINCIPAL: u32 = 0x8009_0322u32
+priv const WMF_SEC_E_UNTRUSTED_ROOT: u32 = 0x8009_0325u32
+priv const WMF_SEC_E_CERT_UNKNOWN: u32 = 0x8009_0327u32
+priv const WMF_SEC_E_CERT_EXPIRED: u32 = 0x8009_0328u32
+
+priv const WMF_HTTPS_FIONBIO: u64 = 0x8004_667Eu64
+priv const WMF_HTTPS_TIMEOUT_100NS: i64 = 100_000_000i64 // 10 s
+priv const WMF_HTTPS_MAX_HDR_BYTES: u64 = 65_536u64
+priv const WMF_HTTPS_MAX_CERT_BYTES: u64 = 1_048_576u64
+priv const WMF_HTTPS_IO_BUF: u64 = 32_768u64
+
+priv fn wmf_https_map_sec_hr(st: u32) -> i32 {
+    if st == WMF_SEC_E_UNTRUSTED_ROOT || st == WMF_SEC_E_CERT_UNKNOWN {
+        WMF_HTTPS_HR_INVALID_CA
+    } else if st == WMF_SEC_E_WRONG_PRINCIPAL {
+        WMF_HTTPS_HR_CERT_CN
+    } else if st == WMF_SEC_E_CERT_EXPIRED {
+        WMF_HTTPS_HR_CERT_DATE
+    } else {
+        WMF_HTTPS_HR_SECURE_FAIL
+    }
+}
+
+priv fn wmf_https_past_deadline(deadline: i64) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    match wmf_now_mono_100ns() {
+        .Some(now) => now >= deadline
+        .None => false
+    }
+}
+
+priv fn wmf_https_poll(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    pfd_va: u64,
+    events: u16,
+    deadline: i64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    loop {
+        if wmf_https_past_deadline(deadline) { return false }
+        port_guest_mem.GuestMemSys.wr_u64(pfd_va, sock)
+        port_guest_mem.GuestMemSys.wr_u16(pfd_va + 8u64, events)
+        port_guest_mem.GuestMemSys.wr_u16(pfd_va + 10u64, 0u16)
+        let a: [u64; 3] = [pfd_va, 1u64, 0u64]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 9u64, a) else { return false }
+        let n = wmf_i32_lo(r0)
+        if n > 0i32 { return true }
+        if n < 0i32 {
+            let err = wmf_wsa_last_err()
+            if err != WMF_WSAEINTR { return false }
+        }
+        wmf_sock_sleep_ms(sh, 1u64)
+    }
+}
+
+priv fn wmf_https_send_all(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    pfd_va: u64,
+    buf_va: u64,
+    len: u64,
+    deadline: i64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sent: u64 = 0u64
+    while sent < len {
+        if !wmf_https_poll(sh, sock, pfd_va, WMF_WIN_POLLOUT, deadline) { return false }
+        let a: [u64; 4] = [sock, buf_va + sent, len - sent, 0u64]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 4u64, a) else { return false }
+        let n = wmf_i32_lo(r0)
+        if n > 0i32 {
+            sent += n.cast_unsigned().to_u64()
+        } else if n < 0i32 {
+            let err = wmf_wsa_last_err()
+            if err != WMF_WSAEWOULDBLOCK && err != WMF_WSAEINTR { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn wmf_https_recv_some(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    pfd_va: u64,
+    buf_va: u64,
+    cap: u64,
+    deadline: i64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if cap == 0u64 { return -1i32 }
+    loop {
+        if !wmf_https_poll(sh, sock, pfd_va, WMF_WIN_POLLIN, deadline) { return -1i32 }
+        let a: [u64; 4] = [sock, buf_va, cap, 0u64]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 5u64, a) else { return -1i32 }
+        let n = wmf_i32_lo(r0)
+        if n >= 0i32 { return n }
+        let err = wmf_wsa_last_err()
+        if err != WMF_WSAEWOULDBLOCK && err != WMF_WSAEINTR { return -1i32 }
+    }
+}
+
+priv fn wmf_https_parse_ipv4_loopback(ip: str) -> Option<[u8; 4]> {
+    let parts = ip.split(".")
+    if parts.len() != 4u64 { return .None }
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0u64..4u64 {
+        let vo: Option<u64> = try std.num.parse_u64(parts[i])
+        let .Some(v) = vo else { return .None }
+        if v > 255u64 { return .None }
+        out[i] = v.to_u8()
+    }
+    if out[0] != 127u8 { return .None }
+    .Some(out)
+}
+
+priv fn wmf_https_stage_loopback_addr(sa_va: u64, ip: str, port: u16) -> Option<(u64, u64)> needs {
+    port_guest_mem.GuestMemSys,
+} {
+    for i in 0u64..4u64 { port_guest_mem.GuestMemSys.wr_u64(sa_va + i * 8u64, 0u64) }
+    let port_be = ((port & 0xFFu16) << 8u16) | (port >> 8u16)
+    if ip == "::1" {
+        port_guest_mem.GuestMemSys.wr_u16(sa_va, 23u16)
+        port_guest_mem.GuestMemSys.wr_u16(sa_va + 2u64, port_be)
+        port_guest_mem.GuestMemSys.wr_u8(sa_va + 23u64, 1u8)
+        return .Some((23u64, 28u64))
+    }
+    let v4 = wmf_https_parse_ipv4_loopback(ip)?
+    port_guest_mem.GuestMemSys.wr_u16(sa_va, 2u16)
+    port_guest_mem.GuestMemSys.wr_u16(sa_va + 2u64, port_be)
+    for i in 0u64..4u64 { port_guest_mem.GuestMemSys.wr_u8(sa_va + 4u64 + i, v4[i]) }
+    .Some((2u64, 16u64))
+}
+
+priv fn wmf_https_wr_secbuf(va: u64, cb: u32, btype: u32, pv: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, cb)
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, btype)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, pv)
+}
+
+priv fn wmf_https_wr_desc(va: u64, count: u32, pbufs: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u32(va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, count)
+    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, pbufs)
+}
+
+priv fn wmf_https_sec_call(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sym: str,
+    args: [u64],
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if wmf_call_export(sh, WMF_BAND_MF_CORE, "secur32.dll", sym, args, mut rep) == port_wave_abi.WAVE_HOST_OK {
+        .Some(wmf_u32_lo(rep.r0))
+    } else {
+        .None
+    }
+}
+
+priv fn wmf_https_check_mgr_policy(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mgr_va: u64,
+    url_w_va: u64,
+    tmp_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if mgr_va == 0u64 { return false }
+    port_guest_mem.GuestMemSys.wr_u32(tmp_va, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(tmp_va + 4u64, 0u32)
+    let a: [u64; 3] = [url_w_va, tmp_va, tmp_va + 4u64]
+    let .Some(r0) = wmf_call_com_slot(sh, WMF_BAND_MF_CORE, mgr_va, 6u32, a) else { return false }
+    wmf_i32_lo(r0) >= 0i32 && port_guest_mem.GuestMemSys.rd_u32(tmp_va) != 0u32
+}
+
+priv fn wmf_https_check_mgr_cert(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mgr_va: u64,
+    url_w_va: u64,
+    ctx_va: u64,
+    tmp_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    port_guest_mem.GuestMemSys.wr_u64(tmp_va, 0u64)
+    let qa: [u64; 3] = [ctx_va, 0x53u64, tmp_va] // SECPKG_ATTR_REMOTE_CERT_CONTEXT
+    let .Some(st) = wmf_https_sec_call(sh, "QueryContextAttributesW", qa) else { return false }
+    if st != WMF_SEC_E_OK { return false }
+    let cert_ctx = port_guest_mem.GuestMemSys.rd_u64(tmp_va)
+    if cert_ctx == 0u64 { return false }
+    defer {
+        let fa: [u64; 1] = [cert_ctx]
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let _ = wmf_call_export(sh, WMF_BAND_MF_CORE, "crypt32.dll", "CertFreeCertificateContext", fa, mut rep)
+    }
+    let .Some(pb_va) = wmf_read_guest_u64(cert_ctx + 8u64) else { return false }
+    let cb_bytes: [u8; 4] = [0u8; 4]
+    if !wmf_read_guest_into(cert_ctx + 16u64, mut cb_bytes) { return false }
+    let cb = std.bytes.load_u32_le(cb_bytes, 0u64).to_u64()
+    if pb_va == 0u64 || cb == 0u64 || cb > WMF_HTTPS_MAX_CERT_BYTES { return false }
+    let der = Vec.zeroed_u8(cb)
+    if !wmf_read_guest_into(pb_va, mut der.view_of_mut()) { return false }
+    let .Some(csc) = wmf_alloc_scratch(cb + 16u64) else { return false }
+    defer wmf_free_scratch(csc)
+    port_guest_mem.GuestMemSys.write_from(csc.0, der.view_of(), cb)
+    let good_va = csc.0 + cb + (8u64 - (cb % 8u64))
+    port_guest_mem.GuestMemSys.wr_u32(good_va, 0u32)
+    let ca: [u64; 4] = [url_w_va, csc.0, cb, good_va]
+    let .Some(r0) = wmf_call_com_slot(sh, WMF_BAND_MF_CORE, mgr_va, 7u32, ca) else { return false }
+    wmf_i32_lo(r0) >= 0i32 && port_guest_mem.GuestMemSys.rd_u32(good_va) != 0u32
+}
+
+priv fn wmf_https_find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let limit = buf.len() - 3u64
+    for i in 0u64..limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn wmf_https_decode_chunked(raw: [u8], max_bytes: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let crlf: Option<u64> = .None
+        let j = pos
+        while j + 1u64 < raw.len() {
+            if raw[j] == 13u8 && raw[j + 1u64] == 10u8 { crlf = .Some(j); break }
+            j += 1u64
+        }
+        let .Some(end_line) = crlf else { return .None }
+        let sz_str = (try std.text.from_utf8_slice(raw[pos..end_line])).ok()?
+        let semi = sz_str.split(";")
+        let hex_tok = semi[0].trim()
+        if hex_tok.is_empty() { return .None }
+        let chunk_len: u64 = 0u64
+        for k in 0u64..hex_tok.len() {
+            let c = hex_tok.byte(k)
+            let d: u64 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() }
+                else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u64() }
+                else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() }
+                else { return .None }
+            if chunk_len > (max_bytes / 16u64) + 1u64 { return .None }
+            chunk_len = chunk_len * 16u64 + d
+        }
+        pos = end_line + 2u64
+        if chunk_len == 0u64 { return .Some(move out) }
+        if chunk_len > max_bytes || out.len() > max_bytes - chunk_len { return .None }
+        if raw.len() - pos < chunk_len + 2u64 { return .None }
+        for k in 0u64..chunk_len { out.push(raw[pos + k]) }
+        if raw[pos + chunk_len] != 13u8 || raw[pos + chunk_len + 1u64] != 10u8 { return .None }
+        pos += chunk_len + 2u64
+    }
+    .None
+}
+
+priv fn wmf_https_parse_response(
+    raw: [u8],
+    hdr_end: u64,
+    effective_url: str,
+    max_body: u64,
+) -> Option<win32_mf_core.HostHttpResponse> {
+    let hdr_text = (try std.text.from_utf8_slice(raw[0u64..hdr_end])).ok()?
+    let lines = hdr_text.split("\r\n")
+    if lines.is_empty() { return .None }
+    let sl = lines[0]
+    if (!sl.starts_with("HTTP/1.1 ") && !sl.starts_with("HTTP/1.0 ")) || sl.len() < 12u64 {
+        return .None
+    }
+    let st_opt: Option<u64> = try std.num.parse_u64(sl[9u64..12u64])
+    let .Some(st_u) = st_opt else { return .None }
+    if st_u < 100u64 || st_u > 599u64 { return .None }
+    let ct = ""
+    let lm = ""
+    let loc = ""
+    let cl_opt: Option<u64> = .None
+    let chunked = false
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        let .Ok(colon) = try line.find(":") else { continue }
+        let ku = wmf_ascii_upper_str(line[0u64..colon].trim())
+        let vt = line[(colon + 1u64)..line.len()].trim()
+        if ku == "CONTENT-TYPE" && ct.is_empty() { ct = vt }
+        else if ku == "LAST-MODIFIED" && lm.is_empty() { lm = vt }
+        else if ku == "LOCATION" && loc.is_empty() { loc = vt }
+        else if ku == "CONTENT-LENGTH" && cl_opt.is_none() {
+            let clo: Option<u64> = try std.num.parse_u64(vt)
+            if clo is .Some(v) { cl_opt = .Some(v) }
+        } else if ku == "TRANSFER-ENCODING" {
+            if wmf_ascii_upper_str(vt).contains("CHUNKED") { chunked = true }
+        }
+    }
+    let body_raw = raw[(hdr_end + 4u64)..raw.len()]
+    let body: Vec<u8> = if chunked {
+        wmf_https_decode_chunked(body_raw, max_body)?
+    } else if cl_opt is .Some(cl) {
+        if cl > max_body || body_raw.len() < cl { return .None }
+        let b: Vec<u8> = Vec.with_capacity(cl)
+        for i in 0u64..cl { b.push(body_raw[i]) }
+        move b
+    } else {
+        if body_raw.len() > max_body { return .None }
+        let b: Vec<u8> = Vec.with_capacity(body_raw.len())
+        for i in 0u64..body_raw.len() { b.push(body_raw[i]) }
+        move b
+    }
+    .Some(win32_mf_core.HostHttpResponse {
+        status: st_u.to_u16()
+        effective_url: effective_url.clone()
+        content_type: ct
+        last_modified: lm
+        location: loc
+        body: move body
+    })
+}
+
+priv fn wmf_https_memmove_guest(va: u64, src_off: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 || src_off == 0u64 { return }
+    let tmp = Vec.zeroed_u8(len)
+    port_guest_mem.GuestMemSys.read_into(va + src_off, mut tmp.view_of_mut(), len)
+    port_guest_mem.GuestMemSys.write_from(va, tmp.view_of(), len)
+}
+
+priv fn wmf_https_fetch_schannel(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    r: win32_mf_core.HostHttpRequest,
+) -> win32_mf_core.HostHttpResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let now = wmf_now_mono_100ns() ?? 0i64
+    let deadline = now + WMF_HTTPS_TIMEOUT_100NS
+    let .Some(sc) = wmf_alloc_scratch(98_304u64) else { return .Err(WMF_E_OUTOFMEMORY) }
+    defer wmf_free_scratch(sc)
+    let base = sc.0
+    // Scratch layout: [0..4096) control structs, [4096..16384) UTF-16 strings,
+    // [16384..49152) RX wire buffer, [49152..81920) TX wire buffer.
+    let wsa_va = base + 0x000u64       // 512 B
+    let sa_va = base + 0x200u64        // 32 B
+    let pfd_va = base + 0x220u64       // 16 B
+    let fion_va = base + 0x230u64      // 4 B
+    let cred_va = base + 0x240u64      // 16 B
+    let ctx_va = base + 0x250u64       // 16 B
+    let sch_va = base + 0x260u64       // 80 B
+    let in_desc_va = base + 0x2C0u64   // 16 B
+    let out_desc_va = base + 0x2D0u64  // 16 B
+    let in_bufs_va = base + 0x2E0u64   // 64 B (4 x SecBuffer)
+    let out_bufs_va = base + 0x320u64  // 64 B (4 x SecBuffer)
+    let attr_va = base + 0x360u64      // 8 B
+    let ss_va = base + 0x370u64        // 24 B
+    let tmp_va = base + 0x390u64       // 32 B
+    let pkg_w_va = base + 0x1000u64    // 256 B
+    let host_w_va = base + 0x1100u64   // 2048 B
+    let url_w_va = base + 0x1900u64    // 8192 B
+    let rx_va = base + 0x4000u64       // 32 KiB
+    let tx_va = base + 0xC000u64       // 32 KiB
+
+    if wmf_stage_utf16z(pkg_w_va, 256u64, "Microsoft Unified Security Protocol Provider").is_none()
+        || wmf_stage_utf16z(host_w_va, 2048u64, r.host).is_none()
+        || wmf_stage_utf16z(url_w_va, 8192u64, r.effective_url).is_none()
+    {
+        return .Err(WMF_E_INVALIDARG)
+    }
+    let override_auto = wmf_https_check_mgr_policy(sh, r.ssl_cert_manager_va, url_w_va, tmp_va)
+
+    let .Some((af, sa_len)) = wmf_https_stage_loopback_addr(sa_va, r.connect_ip, r.port) else {
+        return .Err(win32_mf_core.MF_E_UNSUPPORTED_SCHEME)
+    }
+    let wsa_args: [u64; 2] = [0x0202u64, wsa_va]
+    let wsa_started = (wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 7u64, wsa_args) ?? 1u64) == 0u64
+    defer {
+        if wsa_started {
+            let ea: [u64; 0] = []
+            let _ = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 8u64, ea)
+        }
+    }
+    let sa_args: [u64; 3] = [af, 1u64, 6u64]
+    let sock = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 0u64, sa_args) ?? win32_mfplat_b.INVALID_SOCKET
+    if sock == 0u64 || sock == win32_mfplat_b.INVALID_SOCKET {
+        return .Err(WMF_NS_E_CONN_FAIL)
+    }
+    defer wmf_sock_close_raw(sock)
+
+    port_guest_mem.GuestMemSys.wr_u32(fion_va, 1u32)
+    let io_args: [u64; 3] = [sock, WMF_HTTPS_FIONBIO, fion_va]
+    let _ = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 4u64, io_args)
+
+    let ca: [u64; 3] = [sock, sa_va, sa_len]
+    let .Some(cr0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 3u64, ca) else {
+        return .Err(WMF_NS_E_CONN_FAIL)
+    }
+    if wmf_i32_lo(cr0) != 0i32 {
+        let err = wmf_wsa_last_err()
+        if err != WMF_WSAEISCONN {
+            if err != WMF_WSAEWOULDBLOCK && err != WMF_WSAEINPROGRESS && err != WMF_WSAEALREADY {
+                return .Err(win32_mf_core.NS_E_SERVER_NOT_FOUND)
+            }
+            if !wmf_https_poll(sh, sock, pfd_va, WMF_WIN_POLLOUT, deadline) {
+                return .Err(WMF_NS_E_CONN_FAIL)
+            }
+            if wmf_sock_get_so_error(sock) != 0u32 {
+                return .Err(win32_mf_core.NS_E_SERVER_NOT_FOUND)
+            }
+        }
+    }
+
+    for i in 0u64..10u64 { port_guest_mem.GuestMemSys.wr_u64(sch_va + i * 8u64, 0u64) }
+    port_guest_mem.GuestMemSys.wr_u32(sch_va + 0x00u64, 4u32)       // SCHANNEL_CRED_VERSION
+    port_guest_mem.GuestMemSys.wr_u32(sch_va + 0x38u64, 0x2000u32)  // SP_PROT_TLS1_3_CLIENT
+    if override_auto {
+        port_guest_mem.GuestMemSys.wr_u32(sch_va + 0x48u64, 0x08u32) // SCH_CRED_MANUAL_CRED_VALIDATION
+    }
+    port_guest_mem.GuestMemSys.wr_u64(cred_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(cred_va + 8u64, 0u64)
+    let acq_args: [u64; 9] = [0u64, pkg_w_va, 2u64, 0u64, sch_va, 0u64, 0u64, cred_va, 0u64]
+    let .Some(acq_st) = wmf_https_sec_call(sh, "AcquireCredentialsHandleW", acq_args) else {
+        return .Err(WMF_HTTPS_HR_SECURE_FAIL)
+    }
+    if acq_st != WMF_SEC_E_OK { return .Err(WMF_HTTPS_HR_SECURE_FAIL) }
+    defer {
+        let fa: [u64; 1] = [cred_va]
+        let _ = wmf_https_sec_call(sh, "FreeCredentialsHandle", fa)
+    }
+
+    let req_flags: u64 = 0x0000_801Cu64 | (if override_auto { 0x0008_0000u64 } else { 0u64 })
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(ctx_va + 8u64, 0u64)
+    let ctx_started = false
+    defer {
+        if ctx_started {
+            let da: [u64; 1] = [ctx_va]
+            let _ = wmf_https_sec_call(sh, "DeleteSecurityContext", da)
+        }
+    }
+
+    let rx_len: u64 = 0u64
+    let need_recv = false
+    loop {
+        if need_recv {
+            let n = wmf_https_recv_some(sh, sock, pfd_va, rx_va + rx_len, WMF_HTTPS_IO_BUF - rx_len, deadline)
+            if n <= 0i32 { return .Err(WMF_HTTPS_HR_SECURE_FAIL) }
+            rx_len += n.cast_unsigned().to_u64()
+            need_recv = false
+        }
+        let in_desc_arg: u64 = if ctx_started {
+            wmf_https_wr_secbuf(in_bufs_va, rx_len.to_u32(), 2u32, rx_va)
+            wmf_https_wr_secbuf(in_bufs_va + 16u64, 0u32, 0u32, 0u64)
+            wmf_https_wr_desc(in_desc_va, 2u32, in_bufs_va)
+            in_desc_va
+        } else {
+            0u64
+        }
+        wmf_https_wr_secbuf(out_bufs_va, WMF_HTTPS_IO_BUF.to_u32(), 2u32, tx_va)
+        wmf_https_wr_desc(out_desc_va, 1u32, out_bufs_va)
+        let isc_args: [u64; 12] = [
+            cred_va,
+            if ctx_started { ctx_va } else { 0u64 },
+            host_w_va,
+            req_flags,
+            0u64,
+            0x10u64,
+            in_desc_arg,
+            0u64,
+            ctx_va,
+            out_desc_va,
+            attr_va,
+            0u64,
+        ]
+        let .Some(st) = wmf_https_sec_call(sh, "InitializeSecurityContextW", isc_args) else {
+            return .Err(WMF_HTTPS_HR_SECURE_FAIL)
+        }
+        if st == WMF_SEC_E_INCOMPLETE_MESSAGE {
+            need_recv = true
+            continue
+        }
+        if st != WMF_SEC_E_OK && st != WMF_SEC_I_CONTINUE_NEEDED {
+            return .Err(wmf_https_map_sec_hr(st))
+        }
+        ctx_started = true
+        let out_cb = port_guest_mem.GuestMemSys.rd_u32(out_bufs_va).to_u64()
+        if out_cb > 0u64 {
+            if !wmf_https_send_all(sh, sock, pfd_va, tx_va, out_cb, deadline) {
+                return .Err(WMF_NS_E_CONN_FAIL)
+            }
+        }
+        if in_desc_arg != 0u64 {
+            let b1_ty = port_guest_mem.GuestMemSys.rd_u32(in_bufs_va + 20u64)
+            let b1_cb = port_guest_mem.GuestMemSys.rd_u32(in_bufs_va + 16u64).to_u64()
+            if b1_ty == 5u32 && b1_cb > 0u64 && b1_cb <= rx_len {
+                wmf_https_memmove_guest(rx_va, rx_len - b1_cb, b1_cb)
+                rx_len = b1_cb
+            } else {
+                rx_len = 0u64
+            }
+        }
+        if st == WMF_SEC_E_OK { break }
+        if rx_len == 0u64 { need_recv = true }
+    }
+
+    if override_auto {
+        if !wmf_https_check_mgr_cert(sh, r.ssl_cert_manager_va, url_w_va, ctx_va, tmp_va) {
+            return .Err(WMF_HTTPS_HR_INVALID_CA)
+        }
+    }
+
+    let qss: [u64; 3] = [ctx_va, 4u64, ss_va]
+    let _ = wmf_https_sec_call(sh, "QueryContextAttributesW", qss)
+    let cb_hdr = port_guest_mem.GuestMemSys.rd_u32(ss_va).to_u64()
+    let cb_trl = port_guest_mem.GuestMemSys.rd_u32(ss_va + 4u64).to_u64()
+    let hdr_sz = if cb_hdr == 0u64 { 5u64 } else { cb_hdr }
+    let trl_sz = if cb_trl == 0u64 { 256u64 } else { cb_trl }
+
+    let req_b = std.bytes.Bytes.new()
+    req_b.push_str("GET ")
+    req_b.push_str(r.request_target)
+    req_b.push_str(" HTTP/1.1\r\nHost: ")
+    req_b.push_str(r.authority)
+    if !r.user_agent.is_empty() {
+        req_b.push_str("\r\nUser-Agent: ")
+        req_b.push_str(r.user_agent)
+    }
+    req_b.push_str("\r\nConnection: close\r\n\r\n")
+    let req_v = std.bytes.Bytes.into_vec(move req_b)
+    if hdr_sz + req_v.len() + trl_sz > WMF_HTTPS_IO_BUF || req_v.len() > 16_384u64 {
+        return .Err(WMF_E_INVALIDARG)
+    }
+    port_guest_mem.GuestMemSys.write_from(tx_va + hdr_sz, req_v.view_of(), req_v.len())
+    wmf_https_wr_secbuf(out_bufs_va, hdr_sz.to_u32(), 7u32, tx_va)
+    wmf_https_wr_secbuf(out_bufs_va + 16u64, req_v.len().to_u32(), 1u32, tx_va + hdr_sz)
+    wmf_https_wr_secbuf(out_bufs_va + 32u64, trl_sz.to_u32(), 6u32, tx_va + hdr_sz + req_v.len())
+    wmf_https_wr_secbuf(out_bufs_va + 48u64, 0u32, 0u32, 0u64)
+    wmf_https_wr_desc(out_desc_va, 4u32, out_bufs_va)
+    let enc_args: [u64; 4] = [ctx_va, 0u64, out_desc_va, 0u64]
+    let .Some(enc_st) = wmf_https_sec_call(sh, "EncryptMessage", enc_args) else {
+        return .Err(WMF_HTTPS_HR_SECURE_FAIL)
+    }
+    if enc_st != WMF_SEC_E_OK { return .Err(wmf_https_map_sec_hr(enc_st)) }
+    let wire_len = port_guest_mem.GuestMemSys.rd_u32(out_bufs_va).to_u64()
+        + port_guest_mem.GuestMemSys.rd_u32(out_bufs_va + 16u64).to_u64()
+        + port_guest_mem.GuestMemSys.rd_u32(out_bufs_va + 32u64).to_u64()
+    if !wmf_https_send_all(sh, sock, pfd_va, tx_va, wire_len, deadline) {
+        return .Err(WMF_NS_E_CONN_FAIL)
+    }
+
+    let max_total = r.max_body_bytes + WMF_HTTPS_MAX_HDR_BYTES
+    let plain: Vec<u8> = []
+    let hdr_end_opt: Option<u64> = .None
+    let dec_need_recv = rx_len == 0u64
+    loop {
+        if dec_need_recv {
+            let n = wmf_https_recv_some(sh, sock, pfd_va, rx_va + rx_len, WMF_HTTPS_IO_BUF - rx_len, deadline)
+            if n == 0i32 { break }
+            if n < 0i32 { return .Err(WMF_NS_E_CONN_FAIL) }
+            rx_len += n.cast_unsigned().to_u64()
+            dec_need_recv = false
+        }
+        wmf_https_wr_secbuf(in_bufs_va, rx_len.to_u32(), 1u32, rx_va)
+        wmf_https_wr_secbuf(in_bufs_va + 16u64, 0u32, 0u32, 0u64)
+        wmf_https_wr_secbuf(in_bufs_va + 32u64, 0u32, 0u32, 0u64)
+        wmf_https_wr_secbuf(in_bufs_va + 48u64, 0u32, 0u32, 0u64)
+        wmf_https_wr_desc(in_desc_va, 4u32, in_bufs_va)
+        let dec_args: [u64; 4] = [ctx_va, in_desc_va, 0u64, 0u64]
+        let .Some(ds) = wmf_https_sec_call(sh, "DecryptMessage", dec_args) else {
+            return .Err(WMF_HTTPS_HR_SECURE_FAIL)
+        }
+        if ds == WMF_SEC_E_INCOMPLETE_MESSAGE {
+            dec_need_recv = true
+            continue
+        }
+        if ds == WMF_SEC_I_CONTEXT_EXPIRED { break }
+        if ds != WMF_SEC_E_OK { return .Err(wmf_https_map_sec_hr(ds)) }
+        let extra_va: u64 = 0u64
+        let extra_cb: u64 = 0u64
+        for b in 0u64..4u64 {
+            let slot_va = in_bufs_va + b * 16u64
+            let cb = port_guest_mem.GuestMemSys.rd_u32(slot_va).to_u64()
+            let ty = port_guest_mem.GuestMemSys.rd_u32(slot_va + 4u64)
+            let pv = port_guest_mem.GuestMemSys.rd_u64(slot_va + 8u64)
+            if ty == 1u32 && cb > 0u64 && pv != 0u64 {
+                if cb > max_total || plain.len() > max_total - cb {
+                    return .Err(WMF_E_OUTOFMEMORY)
+                }
+                let chunk = Vec.zeroed_u8(cb)
+                port_guest_mem.GuestMemSys.read_into(pv, mut chunk.view_of_mut(), cb)
+                for k in 0u64..cb { plain.push(chunk[k]) }
+            } else if ty == 5u32 && cb > 0u64 && pv != 0u64 {
+                extra_va = pv
+                extra_cb = cb
+            }
+        }
+        if extra_va >= rx_va && extra_cb > 0u64 && (extra_va - rx_va) + extra_cb <= rx_len {
+            wmf_https_memmove_guest(rx_va, extra_va - rx_va, extra_cb)
+            rx_len = extra_cb
+        } else {
+            rx_len = 0u64
+        }
+        if hdr_end_opt.is_none() {
+            hdr_end_opt = wmf_https_find_crlfcrlf(plain.view_of())
+            if hdr_end_opt.is_none() && plain.len() > WMF_HTTPS_MAX_HDR_BYTES {
+                return .Err(WMF_NS_E_CONN_FAIL)
+            }
+        }
+        if rx_len == 0u64 { dec_need_recv = true }
+    }
+
+    let .Some(he) = hdr_end_opt else { return .Err(WMF_NS_E_CONN_FAIL) }
+    match wmf_https_parse_response(plain.view_of(), he, r.effective_url, r.max_body_bytes) {
+        .Some(resp) => .Ok(move resp)
+        .None => .Err(WMF_NS_E_CONN_FAIL)
+    }
+}

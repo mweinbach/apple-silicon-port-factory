@@ -786,8 +786,59 @@ priv layer RunnerNcryptExtHost(
             .Err(e) => if e == win32_bcrypt.STATUS_AUTH_TAG_MISMATCH { .AuthFailed } else { .Err(e) }
         }
     }
-    fn chacha20_poly1305_seal(_k: [u8], _n: [u8], _aad: [u8], _p: [u8]) -> win32_ncrypt_ext.HostAeadResult { .Unavailable }
-    fn chacha20_poly1305_open(_k: [u8], _n: [u8], _aad: [u8], _c: [u8], _t: [u8]) -> win32_ncrypt_ext.HostAeadResult { .Unavailable }
+    fn chacha20_poly1305_seal(k: [u8], n: [u8], aad: [u8], p: [u8]) -> win32_ncrypt_ext.HostAeadResult {
+        if k.len() != 32u64 || n.len() != 12u64 || aad.len() > 0x0400_0000u64 || p.len() > 0x0400_0000u64 {
+            return .Err(-0x7FF6_FFD9i32)
+        }
+        let dummy: [u8; 1] = [0u8]
+        let aad_sl: [u8] = if aad.is_empty() { dummy } else { aad }
+        let p_sl: [u8] = if p.is_empty() { dummy } else { p }
+        let out_cap = p.len() + 16u64
+        let out = Vec.zeroed_u8(out_cap)
+        let out_len: u32 = 0u32
+        let rc = win32_crypt32.Crypt32AppleFfi.chachapoly_seal(
+            k, k.len().to_u32(), n, n.len().to_u32(),
+            aad_sl, aad.len().to_u32(), p_sl, p.len().to_u32(),
+            mut out.view_of_mut(), out_cap.to_u32(), mut out_len,
+        )
+        if rc == win32_crypt32.C32_OK && out_len.to_u64() == p.len() + 16u64 {
+            .Ok(move out)
+        } else if rc == win32_crypt32.C32_ERR_UNSUPPORTED {
+            .Unavailable
+        } else if rc == win32_crypt32.C32_ERR_INVALID {
+            .Err(-0x7FF6_FFD9i32)
+        } else {
+            .Err(-0x7FF6_FFE0i32)
+        }
+    }
+
+    fn chacha20_poly1305_open(k: [u8], n: [u8], aad: [u8], c: [u8], t: [u8]) -> win32_ncrypt_ext.HostAeadResult {
+        if k.len() != 32u64 || n.len() != 12u64 || t.len() != 16u64 || aad.len() > 0x0400_0000u64 || c.len() > 0x0400_0000u64 {
+            return .Err(-0x7FF6_FFD9i32)
+        }
+        let dummy: [u8; 1] = [0u8]
+        let aad_sl: [u8] = if aad.is_empty() { dummy } else { aad }
+        let c_sl: [u8] = if c.is_empty() { dummy } else { c }
+        let out = Vec.zeroed_u8(std.num.max(c.len(), 1u64))
+        let out_len: u32 = 0u32
+        let rc = win32_crypt32.Crypt32AppleFfi.chachapoly_open(
+            k, k.len().to_u32(), n, n.len().to_u32(),
+            aad_sl, aad.len().to_u32(), c_sl, c.len().to_u32(),
+            t, t.len().to_u32(),
+            mut out.view_of_mut(), c.len().to_u32(), mut out_len,
+        )
+        if rc == win32_crypt32.C32_OK && out_len.to_u64() == c.len() {
+            .Ok(if c.is_empty() { [] } else { move out })
+        } else if rc == win32_crypt32.C32_ERR_AUTH {
+            .AuthFailed
+        } else if rc == win32_crypt32.C32_ERR_UNSUPPORTED {
+            .Unavailable
+        } else if rc == win32_crypt32.C32_ERR_INVALID {
+            .Err(-0x7FF6_FFD9i32)
+        } else {
+            .Err(-0x7FF6_FFE0i32)
+        }
+    }
 
     fn capi_get_prov_param(h_prov: u64, param: u32, data_va: u64, len_va: u64, flags: u32) -> win32_ncrypt_ext.HostCapiStatus {
         let a: [u64; 5] = [h_prov, param.to_u64(), data_va, len_va, flags.to_u64()]
@@ -919,5 +970,26 @@ priv layer RunnerNcryptExtHost(
         if hmod == 0u64 || addr == 0u64 { return false }
         let same = win32_kernel32.ModuleInfoHooks.module_from_address(addr) == .Some(hmod)
         same && wave_is_exec_va(h, addr)
+    }
+}
+
+test "w26 cryptokit strong link active and chachapoly" {
+    provide { win32_crypt32.Crypt32AppleFfi } {
+        assert win32_crypt32.Crypt32AppleFfi.ck_available() == 1i32
+        let key: [u8; 32] = [0x42u8; 32]
+        let nonce: [u8; 12] = [0x07u8; 12]
+        let aad: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let plain: [u8; 5] = [104u8, 101u8, 108u8, 108u8, 111u8]
+        let sealed: [u8; 21] = [0u8; 21]
+        let slen: u32 = 0u32
+        assert win32_crypt32.Crypt32AppleFfi.chachapoly_seal(key, 32u32, nonce, 12u32, aad, 4u32, plain, 5u32, mut sealed, 21u32, mut slen) == win32_crypt32.C32_OK
+        assert slen == 21u32
+        let dec: [u8; 5] = [0u8; 5]
+        let dlen: u32 = 0u32
+        assert win32_crypt32.Crypt32AppleFfi.chachapoly_open(key, 32u32, nonce, 12u32, aad, 4u32, sealed[0u64..5u64], 5u32, sealed[5u64..21u64], 16u32, mut dec, 5u32, mut dlen) == win32_crypt32.C32_OK
+        assert dlen == 5u32
+        for i in 0u64..5u64 { assert dec[i] == plain[i] }
+        sealed[20u64] = sealed[20u64] ^ 1u8
+        assert win32_crypt32.Crypt32AppleFfi.chachapoly_open(key, 32u32, nonce, 12u32, aad, 4u32, sealed[0u64..5u64], 5u32, sealed[5u64..21u64], 16u32, mut dec, 5u32, mut dlen) == win32_crypt32.C32_ERR_AUTH
     }
 }

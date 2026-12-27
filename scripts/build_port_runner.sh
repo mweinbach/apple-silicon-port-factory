@@ -155,6 +155,36 @@ EOF
     rm -f "$stub_o"
 }
 
+build_cryptokit_staticlib() {
+    local out_dir="$1"
+    local out_a="$out_dir/libaspf_cryptokit.a"
+    local ck_dir="$BLOOD_DIR/native/cryptokit"
+    local tmp_dir="$WORK_TMP/cryptokit"
+    mkdir -p "$tmp_dir"
+    local obj="$tmp_dir/aspf_cryptokit.o"
+    local sdk_name="macosx"
+    local triple="arm64-apple-macos15.0"
+    if [ "$TARGET" = "ios-arm64" ]; then
+        sdk_name="iphoneos"
+        triple="arm64-apple-ios17.4"
+    fi
+    local sdk_path
+    sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path)"
+    local t0 t1 bytes
+    t0="$(now_ms)"
+    xcrun swiftc -parse-as-library -whole-module-optimization -O \
+        -module-name AspfCryptoKit \
+        -target "$triple" -sdk "$sdk_path" \
+        "$ck_dir/aspf_cryptokit.swift" "$ck_dir/aspf_tls13.swift" \
+        -emit-object -o "$obj"
+    rm -f "$out_a" "$out_dir/libaspf_cryptokit.dylib"
+    xcrun ar rcs "$out_a" "$obj"
+    rm -f "$obj"
+    t1="$(now_ms)"
+    bytes="$(wc -c < "$out_a" | tr -d '[:space:]')"
+    echo "[build_port_runner] built libaspf_cryptokit.a (${bytes} bytes, ${triple}) in $(fmt_elapsed "$((t1 - t0))")" >&2
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --dev)
@@ -677,6 +707,7 @@ PY
             echo "[build_port_runner] stubbed lib${pfx}.a (${bytes} bytes)" >&2
         done
     fi
+    build_cryptokit_staticlib "$SHARDS_OUT_DIR"
 else
     echo "error: legacy 4-shard mode has been removed; use the default 19 domain shards (--dll-profile / --shards-spec)" >&2
     exit 2

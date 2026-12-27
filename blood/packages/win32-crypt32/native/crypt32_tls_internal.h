@@ -2,6 +2,7 @@
 #define ASPF_CRYPT32_TLS_INTERNAL_H
 
 #include "crypt32_internal.h"
+#include "crypt32_ck_bridge.h"
 
 #if defined(__APPLE__) && !defined(ASPF_C32_FORCE_STUB)
 
@@ -44,6 +45,8 @@ typedef struct {
 
     /* Owned by handle until `tls_free_ctx` (fd is never closed while `refs > 0`). */
     int peer_fd;
+    /* Non-zero when backed by `libaspf_cryptokit.a` RFC 8446 TLS 1.3 (Ed25519). */
+    uint64_t ck_handle;
 
     /* Protected by `io_mu`. */
     c32_buf_t out_wire;
@@ -91,6 +94,15 @@ ASPF_C32_HIDDEN c32_tls_t *aspf_c32_priv_tls_acquire(uint64_t handle);
 ASPF_C32_HIDDEN void aspf_c32_priv_tls_release(c32_tls_t *ctx);
 ASPF_C32_HIDDEN int32_t aspf_c32_priv_map_nw_error(nw_error_t err, int32_t verify_osstatus);
 ASPF_C32_HIDDEN void aspf_c32_priv_tls_arm_receive(c32_tls_t *ctx);
+ASPF_C32_HIDDEN bool aspf_c32_priv_parse_ed25519_pfx(
+    const uint8_t *pfx,
+    uint32_t pfx_len,
+    uint8_t **out_certs_blob,
+    uint32_t *out_certs_blob_len,
+    uint32_t **out_cert_lens,
+    uint32_t *out_cert_count,
+    uint8_t out_seed[32]
+);
 
 #endif /* defined(__APPLE__) && !defined(ASPF_C32_FORCE_STUB) */
 

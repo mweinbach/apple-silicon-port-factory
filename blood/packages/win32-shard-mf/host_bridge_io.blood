@@ -622,9 +622,24 @@ priv fn wmf_read_u32_le_opt(buf: [u8], mut pos: u64) -> Option<u32> {
     .Some(v)
 }
 
+priv fn wmf_map_net_err_hr(net_rc: i32) -> i32 {
+    match net_rc {
+        -10i32 | -11i32 => 0x8007_2F0Du32.cast_signed() // ASPF_NET_ERR_CERT_{CA,INVALID}
+        -9i32 => 0x8007_2F06u32.cast_signed()           // ASPF_NET_ERR_CERT_CN
+        -8i32 => 0x8007_2F05u32.cast_signed()           // ASPF_NET_ERR_CERT_DATE
+        -7i32 => 0x8007_2F8Fu32.cast_signed()           // ASPF_NET_ERR_SECURE
+        -4i32 => win32_mf_core.NS_E_SERVER_NOT_FOUND
+        _ => WMF_NS_E_CONN_FAIL
+    }
+}
+
 priv fn wmf_http_fetch_loopback(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     r: win32_mf_core.HostHttpRequest,
 ) -> win32_mf_core.HostHttpResult needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if r.secure {
+        return wmf_https_fetch_schannel(sh, r)
+    }
     if r.ssl_cert_manager_va != 0u64 { return .Unavailable }
     let hdr_buf = std.bytes.Bytes.new()
     if !r.user_agent.is_empty() {
@@ -651,7 +666,7 @@ priv fn wmf_http_fetch_loopback(
         return .Unavailable
     }
     if rc != port_wave_abi.WAVE_HOST_OK {
-        return .Err(WMF_NS_E_CONN_FAIL)
+        return .Err(wmf_map_net_err_hr(rep.ntstatus))
     }
     let resp_id = rep.r0
     let status = (rep.r1 & 0xFFFFu64).to_u16()
