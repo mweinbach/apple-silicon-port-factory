@@ -143,3 +143,47 @@ test "user32_w25_a3_focus_iconfont_dlgtext_dib_and_1bpp" {
         let _ = delete_dc(mut st.gdi32, dc)
     }
 }
+
+test "user32_w25_rgu32_metrics_show_hittest_and_wheel" {
+    provide { port_guest_mem.GuestMemSys, GuestWndProc.Zero } {
+        let saved_err = get_last_error()
+        let page = port_guest_mem.vm_alloc(0, 4096u64, port_guest_mem.PROT_RW, false)?
+        defer {
+            let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok()
+            set_last_error(saved_err)
+        }
+        let st = UserGdiAdvapiState.new()
+        assert get_system_metrics(st.display, 68i32) == 4i32
+        assert get_system_metrics(st.display, 69i32) == 4i32
+
+        let cls_va = page + 16u64
+        let _ = win32_rt_base.write_wstr_u16(cls_va, 16u64, "Static")?
+        let w1 = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, style: WS_VISIBLE, x: 0i32, y: 0i32, width: 100i32, height: 100i32 })
+        let w2 = create_window_ex_w(mut st.user32, CreateWindowExArgs { class_name: cls_va, style: WS_VISIBLE, ex_style: 0x0008_0000u32, x: 10i32, y: 10i32, width: 50i32, height: 50i32 })
+        let _ = u32_w25_show_window(mut st, w1, 3u32)
+        assert (effective_window_style(st, w1) & 0x0100_0000u32) != 0u32
+        let _ = u32_w25_show_window(mut st, w1, 4u32)
+        assert (effective_window_style(st, w1) & 0x0100_0000u32) == 0u32
+        assert t4_is_window_visible(st, w2) && t4_window_show_snap(st, w2).is_some()
+        let cands = t4_hit_test_candidates(st, 20i32, 20i32)
+        assert cands.len() == 2u64 && cands[0].0 == w2 && cands[0].1 == 0x0008_0000u32 && cands[1].0 == w1
+
+        // Wheel hover routes to w2 under cursor even while w1 is focused, carrying MK_SHIFT | MK_CONTROL.
+        st.ext.fg_hwnd = w1
+        st.ext.focus_hwnd = w1
+        st.ext.cursor_x = 20i32
+        st.ext.cursor_y = 20i32
+        st.ext.key_state[0x10u64] = 0x80u8
+        st.ext.key_state[0x11u64] = 0x80u8
+        let inp = page + 128u64
+        let _ = port_guest_mem.zero(inp, 40u64)?
+        let _ = guest_write_u32(inp + 16u64, 120u32)
+        let _ = guest_write_u32(inp + 20u64, 0x0800u32) // MOUSEEVENTF_WHEEL
+        assert send_input_with_wheel_mode(mut st, 1u32, inp, 40i32, true) == 1u64
+        let msg = page + 256u64
+        assert peek_message_w(mut st.user32, msg, 0u64, 0u32, 0u32, PM_REMOVE) == 1i32
+        assert guest_read_u64(msg) == .Some(w2)
+        assert guest_read_u32(msg + 8u64) == .Some(0x020Au32)
+        assert guest_read_u64(msg + 16u64) == .Some(0x000Cu64 | (120u64 << 16u32))
+    }
+}

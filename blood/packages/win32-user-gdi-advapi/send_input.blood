@@ -36,6 +36,8 @@ priv const WM_MOUSEHWHEEL_U32: u32 = 0x020Eu32
 
 priv const MK_LBUTTON: u32 = 0x0001u32
 priv const MK_RBUTTON: u32 = 0x0002u32
+priv const MK_SHIFT: u32 = 0x0004u32
+priv const MK_CONTROL: u32 = 0x0008u32
 priv const MK_MBUTTON: u32 = 0x0010u32
 
 priv const MAXIMUM_WAIT_OBJECTS_MSG: u32 = 63u32
@@ -54,6 +56,8 @@ priv fn current_mouse_wparam(ext: UgaBootExt) -> u32 {
     let wp = 0u32
     if (ext.key_state[0x01u64] & 0x80u8) != 0u8 { wp |= MK_LBUTTON }
     if (ext.key_state[0x02u64] & 0x80u8) != 0u8 { wp |= MK_RBUTTON }
+    if (ext.key_state[0x10u64] & 0x80u8) != 0u8 { wp |= MK_SHIFT }
+    if (ext.key_state[0x11u64] & 0x80u8) != 0u8 { wp |= MK_CONTROL }
     if (ext.key_state[0x04u64] & 0x80u8) != 0u8 { wp |= MK_MBUTTON }
     wp
 }
@@ -101,6 +105,7 @@ priv fn dispatch_mouse_input(
     mouse_data: u32,
     flags: u32,
     time_in: u32,
+    wheel_hover: bool,
 ) needs { port_guest_mem.GuestMemSys } {
     let ts = if time_in != 0u32 { time_in } else { monotonic_time_ms() }
     if (flags & MOUSEEVENTF_MOVE) != 0u32 {
@@ -166,13 +171,22 @@ priv fn dispatch_mouse_input(
         record_key_event(mut state, 0x04u8, false)
         post_mouse_msg(mut state, tid, hwnd, WM_MBUTTONUP_U32, current_mouse_wparam(state.ext).to_u64(), client_lp, ts)
     }
-    if (flags & MOUSEEVENTF_WHEEL) != 0u32 {
+    if (flags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL)) != 0u32 {
+        let wheel_hwnd = if wheel_hover {
+            match t4_hit_test_window_at(state, state.ext.cursor_x, state.ext.cursor_y) {
+                .Some((h, _)) => h
+                .None => hwnd
+            }
+        } else {
+            hwnd
+        }
         let wp = current_mouse_wparam(state.ext).to_u64() | ((mouse_data & 0xFFFFu32).to_u64() << 16u32)
-        post_mouse_msg(mut state, tid, hwnd, WM_MOUSEWHEEL_U32, wp, screen_lp, ts)
-    }
-    if (flags & MOUSEEVENTF_HWHEEL) != 0u32 {
-        let wp = current_mouse_wparam(state.ext).to_u64() | ((mouse_data & 0xFFFFu32).to_u64() << 16u32)
-        post_mouse_msg(mut state, tid, hwnd, WM_MOUSEHWHEEL_U32, wp, screen_lp, ts)
+        if (flags & MOUSEEVENTF_WHEEL) != 0u32 {
+            post_mouse_msg(mut state, tid, wheel_hwnd, WM_MOUSEWHEEL_U32, wp, screen_lp, ts)
+        }
+        if (flags & MOUSEEVENTF_HWHEEL) != 0u32 {
+            post_mouse_msg(mut state, tid, wheel_hwnd, WM_MOUSEHWHEEL_U32, wp, screen_lp, ts)
+        }
     }
 }
 
@@ -213,6 +227,17 @@ pub fn send_input_impl(
     inputs_va: u64,
     cb_size: i32,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
+    send_input_with_wheel_mode(mut state, count, inputs_va, cb_size, false)
+}
+
+/// `SendInput` with explicit cursor-hover routing for mouse wheel events.
+pub fn send_input_with_wheel_mode(
+    mut state: UserGdiAdvapiState,
+    count: u32,
+    inputs_va: u64,
+    cb_size: i32,
+    wheel_hover: bool,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
     if cb_size != WIN64_INPUT_SIZE {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -245,7 +270,7 @@ pub fn send_input_impl(
             let .Some(mdata) = guest_read_u32(base + 16u64) else { break }
             let .Some(flags) = guest_read_u32(base + 20u64) else { break }
             let .Some(ts) = guest_read_u32(base + 24u64) else { break }
-            dispatch_mouse_input(mut state, tid, dx_u.cast_signed(), dy_u.cast_signed(), mdata, flags, ts)
+            dispatch_mouse_input(mut state, tid, dx_u.cast_signed(), dy_u.cast_signed(), mdata, flags, ts, wheel_hover)
             injected += 1u64
         } else if kind == INPUT_TYPE_KEYBOARD {
             let .Some(vk_scan) = guest_read_u32(base + 8u64) else { break }

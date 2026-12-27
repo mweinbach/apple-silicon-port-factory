@@ -602,14 +602,23 @@ priv fn wb_v2_decode_png(
     .Some(win32_user32_e.DecodedImage { width: w, height: h, bgra: move bgra })
 }
 
-priv fn wb_v2_effective_integrity() -> win32_user32_b.EffectiveIntegrity needs {
+priv fn wb_v2_effective_integrity(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> win32_user32_b.EffectiveIntegrity needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if wb_token_info(25u32, 128u64) is .Some(buf) && buf.len() >= 24u64 {
+    let tok_buf = if wbw25a2_open_thread_token(sh, 0x0008u32) is .Some(ht) {
+        let b = wb_token_info_handle(ht, 25u32, 128u64)
+        let _ = wb_fwd1(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ht)
+        move b
+    } else {
+        wb_token_info(25u32, 128u64)
+    }
+    if tok_buf is .Some(buf) && buf.len() >= 28u64 {
         let cnt = buf[17u64].to_u64()
-        if buf[16u64] == 1u8 && cnt >= 1u64 && 24u64 + (cnt - 1u64) * 4u64 <= buf.len() {
-            let rid = wb_v2_rd_u32_le(buf.view_of(), 20u64 + (cnt - 1u64) * 4u64) ?? 0x2000u32
+        if buf[16u64] == 1u8 && cnt >= 1u64 && 24u64 + cnt * 4u64 <= buf.len() {
+            let rid = wb_v2_rd_u32_le(buf.view_of(), 24u64 + (cnt - 1u64) * 4u64) ?? 0x2000u32
             return win32_user32_b.EffectiveIntegrity { valid: true, rid, policy: 1u32 }
         }
     }
@@ -618,6 +627,7 @@ priv fn wb_v2_effective_integrity() -> win32_user32_b.EffectiveIntegrity needs {
 }
 
 priv fn wb_v2_user_object_check(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     sd: [u8],
     desired: u32,
     mapping: [u32; 4],
@@ -635,7 +645,9 @@ priv fn wb_v2_user_object_check(
     if rc != port_wave_abi.WAVE_HOST_OK {
         return .Err(if rc == port_wave_abi.WAVE_HOST_INVALID_ARG { 1338u32 } else { WB_ERR_ACCESS_DENIED })
     }
-    if rep.r0 != 0u64 { .Ok(wb_lo32(rep.r1)) } else { .Err(WB_ERR_ACCESS_DENIED) }
+    if rep.r0 != 0u64 { return .Ok(wb_lo32(rep.r1)) }
+    if wbw25a2_thread_token_is_anonymous(sh) { return .Err(1347u32) }
+    .Err(WB_ERR_ACCESS_DENIED)
 }
 
 priv fn wb_v2_is_local_system() -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

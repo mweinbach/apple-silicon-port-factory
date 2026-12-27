@@ -152,7 +152,64 @@ priv fn change_display_settings_unlocked(
     .Handled(i32_to_rax(rc))
 }
 
-/// Dispatch synchronous touch/gesture delivery and display-change exports without
+priv fn paint_now_unlocked(
+    hwnd: u64,
+    flags: u32,
+    depth: u64,
+) needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+    if depth >= 64u64 { return }
+    let .Some(w) = User32DHost.window_info(hwnd) else { return }
+    if !w.visible || w.message_only { return }
+    let .Some(s) = User32DStateLease.take() else { return }
+    let ps = get_paint(s, w.hwnd)
+    let pending = paint_pending(ps)
+    let descend = include_children(w, flags)
+    let send_paint = false
+    if pending && (flags & RDW_UPDATENOW) != 0u32 {
+        let p2 = take_paint(mut s, w.hwnd)
+        let had_int = p2.internal
+        p2.internal = false
+        put_paint(mut s, w.hwnd, move p2)
+        if had_int { sync_paint_queue(s, w) }
+        send_paint = true
+    } else if pending {
+        let _ = paint_region_query(mut s, w, true)
+    }
+    User32DStateLease.put(move s)
+    if send_paint {
+        let _ = User32DHost.send_message(w.hwnd, WM_PAINT, 0u64, 0u64)
+    }
+    if descend {
+        for ch in User32DHost.children_of(w.hwnd) {
+            paint_now_unlocked(ch, flags, depth + 1u64)
+        }
+    }
+}
+
+priv fn redraw_window_unlocked(
+    hwnd: u64,
+    rect_va: u64,
+    hrgn: u64,
+    flags: u32,
+) -> User32DUnlockedResult needs { port_guest_mem.GuestMemSys, User32DHost, User32DStateLease } {
+    let mut_flags = flags & (0xFFFF_FFFFu32 ^ (RDW_UPDATENOW | RDW_ERASENOW))
+    let .Some(s) = User32DStateLease.take() else { return .StateUnavailable }
+    let ok = api_redraw_window(mut s, hwnd, rect_va, hrgn, mut_flags)
+    User32DStateLease.put(move s)
+    if ok == WIN32_FALSE { return .Handled(i32_to_rax(WIN32_FALSE)) }
+    if hwnd == 0u64 || hwnd == User32DHost.desktop_hwnd() {
+        if (flags & RDW_NOCHILDREN) == 0u32 {
+            for root in User32DHost.top_level_windows() {
+                if User32DHost.is_window_visible(root) { paint_now_unlocked(root, flags, 0u64) }
+            }
+        }
+    } else if User32DHost.is_window_visible(hwnd) {
+        paint_now_unlocked(hwnd, flags, 0u64)
+    }
+    .Handled(i32_to_rax(WIN32_TRUE))
+}
+
+/// Dispatch synchronous touch/gesture delivery, paint, and display-change exports without
 /// holding `User32DState` across synchronous `SendMessage` callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -168,7 +225,19 @@ pub fn try_dispatch_unlocked(
         4u64 => change_display_settings_unlocked(args.rcx, args.rdx, args.r8, args.u32(3u64), false)
         5u64 => change_display_settings_unlocked(args.rcx, args.rdx, args.r8, args.u32(3u64), true)
         6u64 => change_display_settings_unlocked(0u64, args.rcx, 0u64, args.u32(1u64), true)
+        88u64 => {
+            let fl = args.u32(3u64)
+            if (fl & (RDW_UPDATENOW | RDW_ERASENOW)) != 0u32 {
+                redraw_window_unlocked(args.rcx, args.rdx, args.r8, fl)
+            } else {
+                .Fallback
+            }
+        }
         105u64 => .Handled(i32_to_rax(api_update_per_user_system_parameters(args.u32(0u64), args.i32(1u64))))
+        106u64 => {
+            if args.rcx == 0u64 { return .Handled(i32_to_rax(fail_bool(ERR_INVALID_WINDOW_HANDLE))) }
+            redraw_window_unlocked(args.rcx, 0u64, 0u64, RDW_UPDATENOW | RDW_ALLCHILDREN)
+        }
         114u64 => ord_send_touch_frame_unlocked(args.rcx, args.u32(1u64), args.r8)
         120u64 => ord_send_gesture_unlocked(args.rcx, args.rdx, args.r8)
         _ => .Fallback

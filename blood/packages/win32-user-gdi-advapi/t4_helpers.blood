@@ -78,6 +78,38 @@ pub fn t4_hit_test_window_at(state: UserGdiAdvapiState, x: i32, y: i32) -> Optio
     .None
 }
 
+/// Return `(hwnd, ex_style)` for visible non-message-only windows containing
+/// screen point `(x, y)` in top-to-bottom z-order.
+pub fn t4_hit_test_candidates(state: UserGdiAdvapiState, x: i32, y: i32) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    let i = state.user32.live_hwnds.len()
+    while i > 0u64 {
+        i -= 1u64
+        let h = state.user32.live_hwnds[i]
+        let .Some(w) = state.user32.get_window(h) else { continue }
+        if w.is_message_only || (effective_window_style(state, h) & 0x1000_0000u32) == 0u32 {
+            continue
+        }
+        let .Some(r) = effective_window_rect(state, h) else { continue }
+        if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+            out.push((h, u32_w25_effective_ex_style(state, h)))
+        }
+    }
+    out
+}
+
+/// Snapshot `(is_visible, rect, fg_hwnd)` for a live window `hwnd`.
+pub fn t4_window_show_snap(state: UserGdiAdvapiState, hwnd: u64) -> Option<(bool, Rect, u64)> {
+    if !state.user32.is_live_window(hwnd) { return .None }
+    let r = effective_window_rect(state, hwnd)?
+    .Some((u32_w25_is_visible(state, hwnd), r, state.ext.fg_hwnd))
+}
+
+/// Return `true` when `hwnd` is live and visible.
+pub fn t4_is_window_visible(state: UserGdiAdvapiState, hwnd: u64) -> bool {
+    state.user32.is_live_window(hwnd) && u32_w25_is_visible(state, hwnd)
+}
+
 /// Check whether `hwnd` is a live, visible, top-level, non-toolwindow shell-eligible window.
 pub fn t4_is_eligible_shell_window(state: User32State, hwnd: u64) -> bool {
     let .Some(w) = state.get_window(hwnd) else { return false }

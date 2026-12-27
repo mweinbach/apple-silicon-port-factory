@@ -76,3 +76,22 @@ test "w25_gdi32_a_mapped_dib_section_and_get_object" {
         assert delete_internal_dc(mut st, dc) == WIN32_TRUE
     }
 }
+
+test "w25_gdi32_a_ext_dib_colors_and_cleanup" {
+    provide { port_guest_mem.GuestMemSys, ProbeHost(w25_probe_cfg()) } {
+        let st = Gdi32AState.new()?
+        defer st.destroy()
+        let hbm = 0x5500_0001u64
+        assert ext_dib_colors_or_default(st, hbm, 1u16).len() == 2u64
+        st.ext_dib_colors.insert(hbm, [0x0011_2233u32, 0x0044_5566u32])
+        let got = ext_dib_colors_or_default(st, hbm, 8u16)
+        assert got.len() == 2u64 && got[0] == 0x0011_2233u32 && got[1] == 0x0044_5566u32
+        assert ext_dib_colors_or_default(st, hbm, 32u16).is_empty()
+        let base = 0x1000_0000u64
+        let stride = 16u64
+        let del_va = base + INTERNAL_BASE_OFFSET + INTERNAL_SLOT_ON_DC_DELETED.to_u64() * stride
+        let args = Win64Args.from_host_call(hbm, 1u64, 0u64, 0u64, 0u64)
+        assert dispatch_at_xmm_with_host(mut st, base, stride, del_va, args, Win64XmmArgs {}) == .Some(1u64)
+        assert !st.ext_dib_colors.contains(hbm)
+    }
+}

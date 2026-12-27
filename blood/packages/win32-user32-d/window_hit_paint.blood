@@ -673,6 +673,106 @@ pub fn api_get_update_rect(
     bool_to_i32(!ps.dirty.rects.is_empty())
 }
 
+/// Update tracked dirty regions after `SetWindowPos` mutates `hwnd` (mirrors
+/// Rust `user32::window::paint::on_geometry_change`).
+pub fn on_window_pos_changed(
+    mut state: User32DState,
+    hwnd: u64,
+    old_rect: WinRect,
+    old_visible: bool,
+    flags: u32,
+) needs { port_guest_mem.GuestMemSys, User32DHost } {
+    let .Some(w) = User32DHost.window_info(hwnd) else { return }
+    let redraw = (flags & 0x0008u32) == 0u32 // SWP_NOREDRAW
+    let frame = (flags & 0x0020u32) != 0u32 // SWP_FRAMECHANGED
+    let discard = (flags & 0x8100u32) != 0u32 // SWP_NOCOPYBITS | SWP_STATECHANGED
+    let moved = old_rect != w.rect
+    let after_vis = w.visible && !w.minimized && !w.message_only
+    if !frame && !moved && old_visible == after_vis { return }
+    let old_w = old_rect.right - old_rect.left
+    let old_h = old_rect.bottom - old_rect.top
+    let old_visible_rgn = if old_visible && old_w > 0i32 && old_h > 0i32 {
+        RegionRects.from_rect(0i32, 0i32, old_w, old_h)
+    } else {
+        RegionRects.empty()
+    }
+    let visible = if after_vis { client_region_for(state, w) ?? RegionRects.empty() } else { RegionRects.empty() }
+    let parent_opt: Option<HostWindowInfo> = if w.parent != 0u64 && (w.style & 0x4000_0000u32) != 0u32 {
+        User32DHost.window_info(w.parent)
+    } else {
+        .None
+    }
+    let has_parent_dmg = false
+    let parent_dmg = RegionRects.empty()
+    let parent_info = HostWindowInfo {}
+    let new_client = w.client
+    if parent_opt is .Some(p) {
+        if !User32DHost.is_window_visible(p.hwnd) {
+            let _ = state.paint_windows.remove(hwnd)
+            sync_paint_queue(state, w)
+            return
+        }
+        let .Some(prgn) = client_region_for(state, p) else { return }
+        let .Some((opr, opc)) = physical_child_rects(p.hwnd, old_rect, old_rect) else { return }
+        let .Some((npr, npc)) = physical_child_rects(p.hwnd, w.rect, w.client) else { return }
+        new_client = npc
+        let old_outer = if old_visible {
+            RegionRects.intersect(RegionRects.from_rect(opr.left, opr.top, opr.right, opr.bottom), prgn.clone())
+        } else {
+            RegionRects.empty()
+        }
+        let new_outer = if after_vis {
+            RegionRects.intersect(RegionRects.from_rect(npr.left, npr.top, npr.right, npr.bottom), prgn)
+        } else {
+            RegionRects.empty()
+        }
+        if old_visible {
+            let .Some(onx) = checked_neg_i32(opc.left) else { return }
+            let .Some(ony) = checked_neg_i32(opc.top) else { return }
+            let .Some(ol) = RegionRects.intersect(old_outer.clone(), RegionRects.from_rect(opc.left, opc.top, opc.right, opc.bottom)).offset(onx, ony) else { return }
+            old_visible_rgn = move ol
+        }
+        if after_vis {
+            let .Some(nnx) = checked_neg_i32(npc.left) else { return }
+            let .Some(nny) = checked_neg_i32(npc.top) else { return }
+            let .Some(nl) = RegionRects.intersect(new_outer.clone(), RegionRects.from_rect(npc.left, npc.top, npc.right, npc.bottom)).offset(nnx, nny) else { return }
+            visible = move nl
+        }
+        if redraw && old_visible {
+            has_parent_dmg = true
+            parent_dmg = RegionRects.subtract(old_outer, new_outer)
+            parent_info = p
+        }
+    }
+    if !after_vis {
+        let _ = state.paint_windows.remove(hwnd)
+        sync_paint_queue(state, w)
+    } else {
+        let _ = crop_tree(mut state, w, visible.clone(), 0u64)
+    }
+    if !redraw { return }
+    if has_parent_dmg {
+        if moved && after_vis {
+            let pending = get_paint(state, hwnd).dirty
+            if pending.offset(new_client.left, new_client.top) is .Some(shifted) {
+                parent_dmg = RegionRects.union(parent_dmg, shifted)
+            }
+        }
+        if !parent_dmg.rects.is_empty() {
+            let _ = update_tree(mut state, parent_info, true, parent_dmg, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN, 0u64)
+        }
+    }
+    if !after_vis { return }
+    let w_changed = old_w != (w.client.right - w.client.left)
+    let h_changed = old_h != (w.client.bottom - w.client.top)
+    let cls_style = User32DHost.window_class_style(hwnd)
+    let full = discard || (w_changed && (cls_style & 0x0002u32) != 0u32) || (h_changed && (cls_style & 0x0001u32) != 0u32)
+    let exposed = if full { visible } else { RegionRects.subtract(visible, old_visible_rgn) }
+    if !exposed.rects.is_empty() {
+        let _ = update_tree(mut state, w, true, exposed, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN, 0u64)
+    }
+}
+
 pub fn api_exclude_update_rgn(state: User32DState, hdc: u64, hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
     let .Some(_) = require_window(hwnd) else { return 0i32 }
     let .Some(dc_org) = User32DHost.gdi_get_dc_org(hdc) else {

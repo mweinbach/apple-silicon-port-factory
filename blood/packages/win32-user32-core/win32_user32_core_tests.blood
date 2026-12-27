@@ -857,6 +857,11 @@ test "window core, props, flash, tracking, layered, placement, and scroll" {
             assert u32_set_layered_window_attributes(mut st, T_HWND_LAYER, 0x00112233u32, 200u8, T_LWA_COLORKEY | T_LWA_ALPHA) == 1i32
             assert u32_get_layered_window_attributes(st, T_HWND_LAYER, buf + 600u64, buf + 604u64, buf + 608u64) == 1i32
             assert rd_u32(buf + 600u64) == .Some(0x00112233u32) && rd_u8(buf + 604u64) == .Some(200u8)
+            // Non-WS_EX_LAYERED window must fail GetLayeredWindowAttributes even with stale attrs.
+            st.layers.insert(T_HWND_1, WindowLayer { attrs: .Some(LayerAttrs { key: 1u32, alpha: 99u8, flags: T_LWA_ALPHA }), surface: .None })
+            assert u32_get_layered_window_attributes(st, T_HWND_1, 0u64, 0u64, 0u64) == 0i32
+            assert get_last_error() == ERROR_INVALID_WINDOW_HANDLE
+            let _ = st.layers.remove(T_HWND_1)
             let psize = buf + 620u64
             let _ = wr_point(psize, U32Point { x: 2i32, y: 1i32 })
             let psrc = buf + 628u64
@@ -871,6 +876,10 @@ test "window core, props, flash, tracking, layered, placement, and scroll" {
             on_window_destroyed(mut st, T_HWND_LAYER)
             assert dispatch_by_name_with_host(mut st, "UpdateLayeredWindow", Win64Args.from_host_call(T_HWND_LAYER, T_HDC_WIN, 0u64, psize, rsp_ulw)) == .Some(1u64)
             assert layer_has_surface(st, T_HWND_LAYER)
+            if layer_surface_copy(st, T_HWND_LAYER) is .Some((lw_w, lw_h, lw_px)) {
+                assert lw_w == 2u64 && lw_h == 1u64 && lw_px.len() == 8u64
+            } else { assert false }
+            assert layer_surface_copy(st, T_HWND_1).is_none()
             if t_make_win(T_HWND_LAYER, ctrl) is .Some(lw) {
                 assert !layer_accepts_point(st, lw, U32Point { x: 0i32, y: 0i32 })
                 assert layer_accepts_point(st, lw, U32Point { x: 1i32, y: 0i32 })

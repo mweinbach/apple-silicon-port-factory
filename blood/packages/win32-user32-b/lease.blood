@@ -301,8 +301,145 @@ priv fn draw_menu_bar_temp_unlocked(
 }
 
 
+/// Dispatch a hook chain for `(id_hook, target_tid)` without holding
+/// `User32BStateLease` across guest callbacks so `CallNextHookEx`,
+/// `UnhookWindowsHookEx`, and menu queries never return `BUSY`.
+pub fn dispatch_hook_unlocked(
+    id_hook: i32,
+    target_tid: u32,
+    code: i32,
+    wparam: u64,
+    lparam: i64,
+) -> i64 needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if !can_invoke_hooks() { return 0i64 }
+    let .Some(s) = User32BStateLease.take() else { return 0i64 }
+    if !has_hooks(s, id_hook) {
+        User32BStateLease.put(move s)
+        return 0i64
+    }
+    let chain: Vec<HookChainItem> = []
+    let i = s.hooks.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = s.hooks[i]
+        if e.id_hook == id_hook && (e.tid == 0u32 || e.tid == target_tid) {
+            chain.push(HookChainItem { handle: e.handle, lpfn: e.lpfn })
+        }
+    }
+    if chain.is_empty() {
+        User32BStateLease.put(move s)
+        return 0i64
+    }
+    let first_lpfn = chain[0u64].lpfn
+    let tid_key = current_tid().to_u64()
+    hook_stack_push(mut s, tid_key, move ActiveHookFrame { chain: move chain, next_index: 1u64 })
+    User32BStateLease.put(move s)
+    let ret = User32BHost.call_guest8(
+        first_lpfn,
+        code.to_i64().cast_unsigned(),
+        wparam,
+        lparam.cast_unsigned(),
+        0u64, 0u64, 0u64, 0u64, 0u64,
+    )
+    if User32BStateLease.take() is .Some(s2) {
+        hook_stack_pop(mut s2, tid_key)
+        User32BStateLease.put(move s2)
+    }
+    ret.cast_signed()
+}
+
+/// Dispatch `WH_CALLWNDPROC` for `(hwnd, message, wparam, lparam)` unlocked.
+pub fn dispatch_callwndproc_unlocked(
+    hwnd: u64,
+    message: u32,
+    wparam: u64,
+    lparam: i64,
+    from_current_thread: bool,
+) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if !can_invoke_hooks() { return }
+    let .Some(s) = User32BStateLease.take() else { return }
+    if !has_hooks(s, WH_CALLWNDPROC) {
+        User32BStateLease.put(move s)
+        return
+    }
+    let buf = guest_vm_alloc_zero(mut s, 32u64)
+    User32BStateLease.put(move s)
+    if buf == 0u64 { return }
+    let _ = wr_u64(buf, lparam.cast_unsigned())
+    let _ = wr_u64(buf + 8u64, wparam)
+    let _ = wr_u32(buf + 16u64, message)
+    let _ = wr_u32(buf + 20u64, 0u32)
+    let _ = wr_u64(buf + 24u64, hwnd)
+    let wp: u64 = if from_current_thread { 1u64 } else { 0u64 }
+    let _ = dispatch_hook_unlocked(WH_CALLWNDPROC, current_tid(), HC_ACTION, wp, buf.cast_signed())
+    u32b_lease_free_va(buf)
+}
+
+/// Dispatch `WH_GETMESSAGE` for `msg_va` unlocked.
+pub fn dispatch_getmessage_unlocked(
+    msg_va: u64,
+    remove: bool,
+) needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    if msg_va == 0u64 { return }
+    let wp: u64 = if remove { 1u64 } else { 0u64 }
+    let _ = dispatch_hook_unlocked(WH_GETMESSAGE, current_tid(), HC_ACTION, wp, msg_va.cast_signed())
+}
+
+priv fn call_next_hook_ex_unlocked(
+    code: i32,
+    wparam: u64,
+    lparam: i64,
+) -> User32BUnlockedResult needs { port_guest_mem.GuestMemSys, User32BHost, User32BStateLease } {
+    let tid_key = current_tid().to_u64()
+    let .Some(s) = User32BStateLease.take() else { return .StateUnavailable }
+    let .Some(stack) = s.hook_stack.remove(tid_key) else {
+        User32BStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let .Ok(frame) = (try stack.pop()) else {
+        User32BStateLease.put(move s)
+        return .Handled(0u64)
+    }
+    let saved = frame.next_index
+    let idx = saved
+    let next_lpfn: u64 = 0u64
+    while idx < frame.chain.len() {
+        let item = frame.chain[idx]
+        idx += 1u64
+        if is_valid_hook(s, item.handle) {
+            frame.next_index = idx
+            next_lpfn = item.lpfn
+            break
+        }
+    }
+    stack.push(move frame)
+    s.hook_stack.insert(tid_key, move stack)
+    User32BStateLease.put(move s)
+    if next_lpfn == 0u64 {
+        return .Handled(0u64)
+    }
+    let ret = User32BHost.call_guest8(
+        next_lpfn,
+        code.to_i64().cast_unsigned(),
+        wparam,
+        lparam.cast_unsigned(),
+        0u64, 0u64, 0u64, 0u64, 0u64,
+    )
+    if User32BStateLease.take() is .Some(s2) {
+        if s2.hook_stack.remove(tid_key) is .Some(st) {
+            if (try st.pop()) is .Ok(fr) {
+                fr.next_index = saved
+                st.push(move fr)
+            }
+            s2.hook_stack.insert(tid_key, move st)
+        }
+        User32BStateLease.put(move s2)
+    }
+    .Handled(ret)
+}
+
 /// Dispatch re-entrant `win32_user32_b` entry points without holding
-/// `User32BState` across `WM_MEASUREITEM` / `WM_DRAWITEM`.
+/// `User32BState` across `WM_MEASUREITEM` / `WM_DRAWITEM` / hook callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
@@ -312,6 +449,9 @@ pub fn try_dispatch_unlocked(
     User32BStateLease,
 } {
     if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == 9u64 {
+            return call_next_hook_ex_unlocked(a.i32(1u64), a.r8, a.r9.cast_signed())
+        }
         if id == 60u64 {
             return draw_menu_bar_temp_unlocked(a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
         }

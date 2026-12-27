@@ -383,6 +383,17 @@ pub struct BitmapLease {
     pub bm: BitmapData
 }
 
+pub fn ext_dib_colors_or_default(state: Gdi32AState, hbm: u64, bpp: u16) -> Vec<u32> {
+    if bpp <= 8u16 {
+        if state.ext_dib_colors.get_view(hbm) is .Some(cs) {
+            let out: Vec<u32> = Vec.with_capacity(cs.len())
+            for i in 0u64..cs.len() { out.push(cs[i]) }
+            return out
+        }
+    }
+    default_color_table(bpp)
+}
+
 pub fn checkout_bitmap(
     mut state: Gdi32AState,
     hbm: u64,
@@ -392,11 +403,12 @@ pub fn checkout_bitmap(
         return .Some(BitmapLease { handle: hbm, from_host: false, bm: move bm })
     }
     let .Some(info) = Gdi32AHost.external_bitmap_info(hbm) else { return .None }
+    let colors = ext_dib_colors_or_default(state, hbm, info.bpp)
     if info.guest_bits_va != 0u64 {
         let bm = BitmapData {
             dim_x: 0i32, dim_y: 0i32, width: info.width, height: info.height,
             bpp: info.bpp, planes: 1u16, top_down: info.top_down, is_dib: info.is_dib,
-            masks: .None, colors: default_color_table(info.bpp),
+            masks: .None, colors: move colors,
             stride: info.stride, byte_len: info.byte_len,
             external: true, guest_ptr: info.guest_bits_va, owned_bits: [],
             borrowed_hdc: 0u64, section_handle: 0u64, section_offset: 0u32,
@@ -407,7 +419,7 @@ pub fn checkout_bitmap(
         let bm = BitmapData {
             dim_x: 0i32, dim_y: 0i32, width: info.width, height: info.height,
             bpp: info.bpp, planes: 1u16, top_down: info.top_down, is_dib: info.is_dib,
-            masks: .None, colors: default_color_table(info.bpp),
+            masks: .None, colors: move colors,
             stride: info.stride, byte_len: info.byte_len,
             external: false, guest_ptr: 0u64, owned_bits: zero_bytes(info.byte_len),
             borrowed_hdc: 0u64, section_handle: 0u64, section_offset: 0u32,
@@ -418,7 +430,7 @@ pub fn checkout_bitmap(
     let bm = BitmapData {
         dim_x: 0i32, dim_y: 0i32, width: info.width, height: info.height,
         bpp: info.bpp, planes: 1u16, top_down: info.top_down, is_dib: info.is_dib,
-        masks: .None, colors: default_color_table(info.bpp),
+        masks: .None, colors: move colors,
         stride: info.stride, byte_len: bytes.len(),
         external: false, guest_ptr: 0u64, owned_bits: move bytes,
         borrowed_hdc: 0u64, section_handle: 0u64, section_offset: 0u32,

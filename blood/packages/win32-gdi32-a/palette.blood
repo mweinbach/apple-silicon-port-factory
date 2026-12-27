@@ -522,20 +522,13 @@ pub fn gdi_set_system_palette_use(
     prev
 }
 
-pub fn gdi_get_dib_color_table(
-    mut state: Gdi32AState,
-    hdc: u64, start: u32, count: u32, out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
-    if !ensure_dc(mut state, hdc) { return 0u32 }
-    let hbm = if state.dcs.get_view(hdc) is .Some(dc) { dc.state.bitmap } else { return 0u32 }
-    let .Some(bm) = state.bitmaps.get_view(hbm) else { return 0u32 }
-    if !bm.is_dib { return 0u32 }
+priv fn write_dib_color_slice(colors: [u32], start: u32, count: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
     let s = start.to_u64()
-    if s > bm.colors.len() { return 0u32 }
-    let n = std.num.min(bm.colors.len() - s, count.to_u64())
+    if s > colors.len() { return 0u32 }
+    let n = std.num.min(colors.len() - s, count.to_u64())
     if !guest_buffer(out_va, n * 4u64, true) { return 0u32 }
     for i in 0u64..n {
-        let c = bm.colors[s + i]
+        let c = colors[s + i]
         let p = out_va + i * 4u64
         let _ = wr_u8(p, ((c >> 16u32) & 0xFFu32).to_u8())
         let _ = wr_u8(p + 1u64, ((c >> 8u32) & 0xFFu32).to_u8())
@@ -545,21 +538,59 @@ pub fn gdi_get_dib_color_table(
     low_u32(n)
 }
 
+pub fn gdi_get_dib_color_table(
+    mut state: Gdi32AState,
+    hdc: u64, start: u32, count: u32, out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    if !ensure_dc(mut state, hdc) { return 0u32 }
+    let hbm = if state.dcs.get_view(hdc) is .Some(dc) { dc.state.bitmap } else { return 0u32 }
+    if state.bitmaps.get_view(hbm) is .Some(bm) {
+        if !bm.is_dib { return 0u32 }
+        return write_dib_color_slice(bm.colors.view_of(), start, count, out_va)
+    }
+    let .Some(info) = Gdi32AHost.external_bitmap_info(hbm) else { return 0u32 }
+    if !info.is_dib || info.bpp > 8u16 { return 0u32 }
+    let colors = ext_dib_colors_or_default(state, hbm, info.bpp)
+    write_dib_color_slice(colors.view_of(), start, count, out_va)
+}
+
 pub fn gdi_set_dib_color_table(
     mut state: Gdi32AState,
     hdc: u64, start: u32, count: u32, data_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
     if !ensure_dc(mut state, hdc) { return 0u32 }
     let hbm = if state.dcs.get_view(hdc) is .Some(dc) { dc.state.bitmap } else { return 0u32 }
-    let .Some(bm) = state.bitmaps.remove(hbm) else { return 0u32 }
     let s = start.to_u64()
-    if !bm.is_dib || s >= bm.colors.len() {
+    if state.bitmaps.remove(hbm) is .Some(bm) {
+        if !bm.is_dib || s >= bm.colors.len() {
+            state.bitmaps.insert(hbm, move bm)
+            return 0u32
+        }
+        let n = std.num.min(bm.colors.len() - s, count.to_u64())
+        if !guest_buffer(data_va, n * 4u64, false) {
+            state.bitmaps.insert(hbm, move bm)
+            return 0u32
+        }
+        for i in 0u64..n {
+            let p = data_va + i * 4u64
+            let b = (rd_u8(p) ?? 0u8).to_u32()
+            let g = (rd_u8(p + 1u64) ?? 0u8).to_u32()
+            let r = (rd_u8(p + 2u64) ?? 0u8).to_u32()
+            bm.colors[s + i] = r | (g << 8u32) | (b << 16u32)
+        }
         state.bitmaps.insert(hbm, move bm)
+        return low_u32(n)
+    }
+    let .Some(info) = Gdi32AHost.external_bitmap_info(hbm) else { return 0u32 }
+    if !info.is_dib || info.bpp > 8u16 { return 0u32 }
+    let colors = state.ext_dib_colors.remove(hbm) ?? default_color_table(info.bpp)
+    if s >= colors.len() {
+        state.ext_dib_colors.insert(hbm, move colors)
         return 0u32
     }
-    let n = std.num.min(bm.colors.len() - s, count.to_u64())
+    let n = std.num.min(colors.len() - s, count.to_u64())
     if !guest_buffer(data_va, n * 4u64, false) {
-        state.bitmaps.insert(hbm, move bm)
+        state.ext_dib_colors.insert(hbm, move colors)
         return 0u32
     }
     for i in 0u64..n {
@@ -567,9 +598,9 @@ pub fn gdi_set_dib_color_table(
         let b = (rd_u8(p) ?? 0u8).to_u32()
         let g = (rd_u8(p + 1u64) ?? 0u8).to_u32()
         let r = (rd_u8(p + 2u64) ?? 0u8).to_u32()
-        bm.colors[s + i] = r | (g << 8u32) | (b << 16u32)
+        colors[s + i] = r | (g << 8u32) | (b << 16u32)
     }
-    state.bitmaps.insert(hbm, move bm)
+    state.ext_dib_colors.insert(hbm, move colors)
     low_u32(n)
 }
 

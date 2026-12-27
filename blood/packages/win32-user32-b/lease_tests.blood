@@ -32,6 +32,7 @@ test "user32_b_lease_fallback_unavailable_and_handled" {
         let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
         let draw_args = Win64Args.from_host_call(0u64, 0u64, page, 0u64, 0u64)
         let other_va = DISPATCH_BASE
+        let cnh_va = DISPATCH_BASE + (9u64 * DISPATCH_STRIDE)
         let draw_bar_va = DISPATCH_BASE + (60u64 * DISPATCH_STRIDE)
         let msgbox_va = DISPATCH_BASE + (168u64 * DISPATCH_STRIDE)
         let tpm_va = DISPATCH_BASE + (241u64 * DISPATCH_STRIDE)
@@ -39,6 +40,7 @@ test "user32_b_lease_fallback_unavailable_and_handled" {
         let tpm_args = Win64Args.from_host_call(1u64, 0u64, 0u64, 0u64, 0u64)
         provide { TestUser32BLease(box.share()) } {
             assert try_dispatch_unlocked(other_va, z) is .Fallback
+            assert try_dispatch_unlocked(cnh_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(msgbox_va, z) is .Fallback
             assert try_dispatch_unlocked(draw_bar_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(draw_bar_va, draw_args) is .StateUnavailable
@@ -48,6 +50,8 @@ test "user32_b_lease_fallback_unavailable_and_handled" {
         let st = User32BState.new()
         provide { TestUser32BLease(box.share()) } {
             User32BStateLease.put(move st)
+            assert try_dispatch_unlocked(cnh_va, z) == .Handled(0u64)
+            assert dispatch_hook_unlocked(WH_CALLWNDPROC, 1u32, HC_ACTION, 0u64, 0i64) == 0i64
             assert try_dispatch_unlocked(draw_bar_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(draw_bar_va, draw_args) == .Handled(0u64)
             assert try_dispatch_unlocked(tpm_va, z) == .Handled(0u64)

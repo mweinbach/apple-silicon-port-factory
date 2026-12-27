@@ -93,7 +93,8 @@ pub fn u32_get_layered_window_attributes(
     alpha_va: u64,
     flags_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
-    if require_window(hwnd).is_none() { return WIN32_FALSE }
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    if (w.exstyle & WS_EX_LAYERED) == 0u32 { return layer_fail(ERROR_INVALID_WINDOW_HANDLE) }
     let attrs: Option<LayerAttrs> = if state.layers.get_view(hwnd) is .Some(l) { l.attrs } else { .None }
     let .Some(a) = attrs else { return layer_fail(ERROR_INVALID_WINDOW_HANDLE) }
     if (key_va != 0u64 && !guest_buffer_err(key_va, 4u64, 1u64, true))
@@ -368,6 +369,18 @@ pub fn u32_update_layered_window_indirect(mut state: User32CoreState, hwnd: u64,
 /// True iff `hwnd` currently holds an uploaded `UpdateLayeredWindow` surface.
 pub fn layer_has_surface(state: User32CoreState, hwnd: u64) -> bool {
     if state.layers.get_view(hwnd) is .Some(l) { l.surface.is_some() } else { false }
+}
+
+/// Clone `(width, height, pixels)` for `hwnd`'s uploaded layered surface.
+pub fn layer_surface_copy(state: User32CoreState, hwnd: u64) -> Option<(u64, u64, Vec<u8>)> {
+    let .Some(l) = state.layers.get_view(hwnd) else { return .None }
+    if l.surface is .Some(s) {
+        let out: Vec<u8> = Vec.with_capacity(s.pixels.len())
+        for i in 0u64..s.pixels.len() { out.push(s.pixels[i]) }
+        .Some((s.width, s.height, move out))
+    } else {
+        .None
+    }
 }
 
 /// Layered hit-test helper for sibling slices (`window/hit.rs`).

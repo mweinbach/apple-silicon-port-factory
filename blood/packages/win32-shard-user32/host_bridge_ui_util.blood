@@ -703,9 +703,7 @@ priv fn wb_open_self_token(access: u32) -> Option<u64> needs { port_guest_mem.Gu
     if ht == 0u64 { .None } else { .Some(ht) }
 }
 
-priv fn wb_token_info(cls: u32, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    let ht = wb_open_self_token(0x0008u32)?
-    defer { let _ = wb_fwd1(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ht) }
+priv fn wb_token_info_handle(ht: u64, cls: u32, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let sc = wb_scratch_alloc(16u64 + max_bytes)?
     defer wb_scratch_free(sc)
     wb_zero_mem(sc.0, 16u64 + max_bytes)
@@ -713,6 +711,12 @@ priv fn wb_token_info(cls: u32, max_bytes: u64) -> Option<Vec<u8>> needs { port_
     if !wb_nz(wb_fwd(port_wave_abi.WAVE_OP_SEC_TOKEN_INFO, 0u64, a)) { return .None }
     let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc.0).to_u64(), max_bytes)
     wb_read_bytes(sc.0 + 16u64, got)
+}
+
+priv fn wb_token_info(cls: u32, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let ht = wb_open_self_token(0x0008u32)?
+    defer { let _ = wb_fwd1(port_wave_abi.WAVE_OP_HANDLE_CLOSE, 0u64, ht) }
+    wb_token_info_handle(ht, cls, max_bytes)
 }
 
 priv fn wb_token_user_sid() -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {

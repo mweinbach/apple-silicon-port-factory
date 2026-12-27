@@ -104,7 +104,6 @@ priv layer WaveUser32DHost(
         let is_child = (s.style & 0x4000_0000u32) != 0u32
         let pmv2_top = (dpi_ctx & 0x7FFF_FFFFu32) == win32_user32_b.DPI_PER_MONITOR_V2
             && !is_child
-            && !s.message_only
             && (desk == 0u64 || s.hwnd != desk)
         let nc_dpi = pmv2_top || wb_v2_sh_get_u64(WB_SHK_U32_NC_DPI, hwnd).is_some()
         .Some(win32_user32_d.HostWindowInfo {
@@ -930,7 +929,11 @@ priv layer WaveUser32EHost(
         ex_style: u32, cls_va: u64, title_va: u64, style: u32,
         x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, hinst: u64, param: u64,
     ) -> u64 {
-        wb_create_window_w_raw(ex_style, cls_va, title_va, style, x, y, w, h, parent, menu, hinst, param)
+        let hw = wb_create_window_w_raw(ex_style, cls_va, title_va, style, x, y, w, h, parent, menu, hinst, param)
+        if hw == 0u64 && cls_va > 0xFFFFu64 && wbw25a2_maybe_register_richedit(sh, cls_va) {
+            return wb_create_window_w_raw(ex_style, cls_va, title_va, style, x, y, w, h, parent, menu, hinst, param)
+        }
+        hw
     }
     fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 {
         let a: [u64; 7] = [hwnd, after, wb_i32(x), wb_i32(y), wb_i32(cx), wb_i32(cy), flags.to_u64()]
@@ -946,8 +949,9 @@ priv layer WaveUser32EHost(
         wb_is_window(hwnd) && offset <= 0x7FFFu64 && wb_fwd3(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 3u64, hwnd, offset, value).is_some()
     }
     fn set_child_no_activate(hwnd: u64) -> bool {
-        let a: [u64; 1] = [hwnd]
-        wb_nz(wb_v2_peer_xshard(0x2Au64, "win32u.dll", "NtUserSetChildWindowNoActivate", false, a))
+        if !wb_is_window(hwnd) { return false }
+        wbw25a2_sh_set_u64(WBW25A2_SHK_CHILD_NOACT, hwnd, 1u64)
+        true
     }
     fn set_core_window(hwnd: u64, enabled: bool) -> bool {
         if !wb_is_window(hwnd) { return false }
@@ -973,8 +977,15 @@ priv layer WaveUser32EHost(
         let a: [u64; 7] = [hwnd, 0u64, 0u64, 0u64, 0u64, 0u64, 0x0037u64]
         let _ = wb_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 1u64, a)
     }
-    fn layered_has_surface(hwnd: u64) -> bool { wb3f_layered_has_surface(hwnd) }
-    fn layered_compose(hwnd: u64, dest: u64, w: i32, h: i32) -> Option<bool> { wb3f_layered_compose(hwnd, dest, w, h) }
+    fn layered_has_surface(hwnd: u64) -> bool {
+        wbw25a2_layered_has_surface(sh, hwnd) || wb3f_layered_has_surface(hwnd)
+    }
+    fn layered_compose(hwnd: u64, dest: u64, w: i32, h: i32) -> Option<bool> {
+        match wbw25a2_layered_compose(sh, hwnd, dest, w, h) {
+            .Some(v) => .Some(v)
+            .None => wb3f_layered_compose(hwnd, dest, w, h)
+        }
+    }
     fn dwm_compose_client(hwnd: u64, dest: u64) -> bool { wb3f_dwm_compose_client(hwnd, dest) }
     fn floating_combo_list(hwnd: u64) -> bool { wb3f_floating_combo_list(sh, hwnd) }
     fn paint_wallpaper(hdc: u64, client: win32_user32_e.Rect) -> i32 { wb3f_paint_wallpaper(hdc, client) }
