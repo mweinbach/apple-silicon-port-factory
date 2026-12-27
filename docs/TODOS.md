@@ -11,21 +11,20 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 ## P0 — Immediate Priorities
 
 - [ ] Take a second offline single-player game past menus on both `port-runner` and the packaged
-      app. Keep game-specific settings in its manifest. *(Blood `8ca9d55ac` `19/19`: Spider-Man 2
-      presents **`1,655` frames** in 60s [`27.47` FPS / `40.38` post-1st, `1stPres 19,269 ms`,
-      `exec_lists=13,277`, `pso_ok=762` / `pso_err=0`, **`0` `FSR code = 4`** down from `3,340`
-      after `e229ff4ad`, **`0` `BUSY`** down from `2`, `0` `MTLDebug` errors, `0`
-      `validate_inactive_dsv`, `rc=124`; `5` expected `0x887a0002`]. Caveats: `spider-man2.exe`
-      [`preferred_base_retry = false`] relocated off `0x140000000` so missed its `707M` disk
-      `.aot` [`7/8` DLLs loaded / `1,260,153` blocks; ran `67.33B` runtime JIT insns], `5/5`
-      `PORT_PRESENT_CAPTURE` PNGs [`1920x1080` RGBA8, `HDR: Off`] were solid opaque black, and the
-      packaged app has not yet been interactively played past menus. Overwatch reaches
-      **`410,288,077`** main JIT insns [`411,527,568` steps, `112,307` host calls, `1,009`
-      `SwitchToFiber`, `18,459` `[oom]`, `2.44s` wall / `2,204 ms`] and stops at
-      `overwatch_loader.dll+0x8720a7` `EXCEPTION_BREAKPOINT` [`rc=125`]; `--trace-exceptions` is
-      not implemented in Blood `port-runner` [`rc=2`], while `--verbose` shows the immediately
-      preceding `0xc0000005` write at `overwatch_loader.dll+0x11e95e0` to `0x143bb1f80`
-      [`fsc=0x06`].)*
+      app. Keep game-specific settings in its manifest. *(Blood `896aef2b7` `19/19`: Spider-Man 2
+      [`120s`, `MTL_DEBUG_LAYER=1`] attaches **`8/8` disk AOT** [`5,595,787` blocks, **`183`** rt
+      JIT compiles vs. `58,415` in `v25`] and presents **`4,311` frames** [`35.85`/`40.81` FPS,
+      `1stPres=14,639 ms`, `pso_ok=1,233/err=0`, `0` `MTLDebug`/`BUSY`/`UNIMPLEMENTED`/`FSR code=4`/
+      `validate_inactive_dsv`/stubs, `rc=124`; `[dstorage]` `req=27,003 ok=26,904 fail=0`,
+      `mem=27,003`, `buf=0 tex=0`]; PNGs `1, 10` are black and `60..3000` are byte-identical
+      `25,207` B [`0.84%` nonzero RGB, `"Sony Interactive Entertainment presents"` logo card], and
+      the packaged app has not yet been interactively played past menus. Overwatch [`45s`,
+      read-only, `--trace-exceptions`] reaches **`550,358,213` steps** [`116,597` host calls,
+      `3,182 ms` guest, `6` `CreateFiber` / `3,839` `SwitchToFiber`, `5,663` `[exc]` lines / `1,861`
+      enters, `0` stubs/`BUSY`/`UNIMPLEMENTED`, `rc=125`]; prior `+0x3bb1f80` `0xc0000005` /
+      `+0x8720a7` `int3` / `+0x53c650` stack / `+0x5431e4` subpage `consec_limit` / `+0x27271d0`
+      fiber-stack / `+0x40975` SEH unwind bugs are resolved; next stop is
+      `overwatch.exe+0x1c87e25` [`addr=0x69`].)*
 - [x] Report hangs before the first frame. The launch watchdog records heartbeats, thread
       activity and guest stacks. `pre_present_hang_e2e` checks a blocked guest and a healthy
       message pump. Fatal crash files include structured JSON and guest `.pdata` frames.
@@ -106,12 +105,12 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 - [x] Add Mac capture inspection, native iOS Direct3D stage export, GPU-family targeting,
       optional iOS MoltenVK staging, storage estimates and mobile build profiles.
 - [ ] Measure the optional paths on representative frame captures and a physical iOS device
-      before considering changes to their defaults. *(At `8ca9d55ac`, `libport_ios_host_ios.a`
-      [`136,365,000` B / `130.05 MiB`, `0` `U _aspf_*`, `29` `T _port_ios_*`, `2`
-      `T _port_static_aot_*`] and `ios-bundle` [`HelloProbe.app` `104M`] pass `ios-verify` `9/9`,
-      `codesign --verify --deep --strict`, `43/43` Apple-only, `0` `allow-jit`, `ImageIO` +
-      `AVFoundation` linked, and `0` `OpenCL`/`CUPS`/`IOKit`/`AppKit`/`Carbon`, but `0` connected
-      physical iOS devices are present [`16` `devicectl` entries; `4` physical iOS
+      before considering changes to their defaults. *(At `896aef2b7`, `libport_ios_host_ios.a`
+      [`138,009,640` B / `131.62 MiB`, `29` `T _port_ios_*`, `2` `T _port_static_aot_*`],
+      `libaspf_cryptokit.a` [`209,792` B], and `ios-bundle` [`HelloProbe.app` `105M` /
+      `110,299,648` B executable] pass `ios-verify` `9/9`, `codesign --verify --deep --strict`,
+      `44/44` Apple-only incl. `CryptoKit`, `0` `allow-jit`, and `0` `U _aspf_*` in `HelloProbe`,
+      but `0` connected physical iOS devices are present [`16` `devicectl` entries; `4` physical iOS
       `disconnected`/`unavailable`].)*
 
 - [x] Check finished JIT instruction words against Arm's encoding diagrams and independently
@@ -186,18 +185,19 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       [`rc=124`]; plus Blood `metal-core` **`33/33` PASS** under `MTL_DEBUG_LAYER=1` after
       `89d7a8b73` fixed the `verify_published_archive` `SIGSEGV`. Re-verified at `8ca9d55ac`:
       `1,655` presents, `pso_ok=762` / `pso_err=0`, `0` `FSR code = 4`, `0` `BUSY`, `0` `MTLDebug`
-      errors, `0` `validate_inactive_dsv`, and `metal-core` `33/33`.)*
+      errors, `0` `validate_inactive_dsv`, and `metal-core` `33/33`; re-verified at `896aef2b7`
+      [`120s`]: `4,311` presents, `pso_ok=1,233/err=0`, `0` `MTLDebug`, `0` `validate_inactive_dsv`,
+      and `metal-core` `33/33`.)*
 
 ### Vulkan (`crates/win32-rt/src/misc/vulkan_1.rs`)
 - [x] Support [offline guest playback](VULKAN_PACKAGING.md) for checked graphics and
       compute layouts. Verify both descriptor modes with the optional sealed driver.
 - [ ] Extend guest admission one complete host contract at a time. Check bindings,
       specialization, residency and actual readbacks against the [program interface](VULKAN_PROGRAMS.md).
-      *(At `8ca9d55ac`, `c6ec1e78d` added the MoltenVK 1.4.0 `1x1` swapchain `drawableSize` guard
-      and patch [`6` files under `crates/dxil-metal/tools/moltenvk/`]; Blood passes `win32-vulkan`
-      `37/37` ordinary + `1/1` sealed [`MTL_DEBUG_LAYER=1`] and the full **`40/40`** GPU corpus in
-      `--mode aot-only` [`MTL_DEBUG_LAYER=1`, `120.36s`, `0` flakes: `signed_playback` `28,015 ms`,
-      `metadata_external` `963 ms`].)*
+      *(At `896aef2b7`, `c6ec1e78d` MoltenVK 1.4.0 `1x1` swapchain `drawableSize` guard intact;
+      Blood passes `win32-vulkan` `37/37` ordinary + `1/1` sealed [`MTL_DEBUG_LAYER=1`] and the full
+      **`40/40`** GPU corpus in `--mode aot-only` [`MTL_DEBUG_LAYER=1`, `117.17s`, `0` flakes:
+      `signed_playback` `27,463 ms`, `metadata_external` `969 ms`].)*
 - [x] Add an optional live-MoltenVK integration test (`PORT_TEST_MOLTENVK=1`) exercising instance,
       physical device, Metal surface (`CAMetalLayer`), logical device, dynamic proc forwarding, and
       SPIR-V shader module creation against real `libMoltenVK.dylib` (live-verified on Apple M3
@@ -221,20 +221,21 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       all five links and nine stages with the recovered inputs.
 - [ ] Establish which pipeline and view led to the later inactive depth/stencil
       refusal. Keep the draw check in place and distinguish that result from
-      a successful shader lookup. *(At `8ca9d55ac`, `validate_inactive_dsv` [`a4f7a29e6`,
-      `blood/packages/d3d12-cmdlist/dsv_check.blood`] recorded **`0`** triggers across `1,655`
-      Spider-Man 2 frames in 60s [`0` across `3,338` at `8680667ab`]; the Manhattan save / frame
-      `10,821` has not yet been reached headlessly.)*
+      a successful shader lookup. *(At `896aef2b7`, `validate_inactive_dsv` [`a4f7a29e6`,
+      `blood/packages/d3d12-cmdlist/dsv_check.blood`] recorded **`0`** triggers across `4,311`
+      Spider-Man 2 frames in `120s`; the Manhattan save / frame `10,821` has not yet been reached
+      headlessly.)*
 - [x] Repeat device links for all 592 prepared Vulkan sample paths before and after
       optimization. Keep the five alternate inputs and the separately composed group
       identified in the [recovery procedure](../crates/dxil-metal/tools/spirv-reference/RECOVERY.md).
 - [ ] Qualify execution on more real inputs. Track submission, readback, rendering and
-      timing separately. Keep mismatches and unsupported inputs visible. *(Blood `8ca9d55ac`: GPU
-      corpus **`40/40`** in `--mode aot-only` [`MTL_DEBUG_LAYER=1`]; tracked DXIL **`390/392`**
-      `crates/dxil-metal/` and **`588/590`** repo-wide [all `588` live Metal 4.0 compiled, `2`
-      irreducible negative controls `split_sync.dxil` & `include_helpers.dxil`]; `--translate-only`
-      scans [`0` invalid/failed, `strict == compat`]: AW2 **`1,437/1,767`** [`330` AGS], SM2
-      **`3,165/3,242`** [`+251`, `77` unsup], OW **`732/892`** [`+51`, `160` unsup].)*
+      timing separately. Keep mismatches and unsupported inputs visible. *(Blood `896aef2b7`: GPU
+      corpus **`40/40`** in `--mode aot-only` [`MTL_DEBUG_LAYER=1`, `117.17s`]; tracked DXIL
+      **`390/392`** `crates/dxil-metal/` and **`588/590`** repo-wide [all `588` live Metal 4.0
+      compiled, `2` irreducible negative controls `split_sync.dxil` & `include_helpers.dxil`];
+      `--translate-only` scans unchanged [`0` invalid/failed, `strict == compat`]: AW2
+      **`1,437/1,767`** [`330` AGS], SM2 **`3,165/3,242`** [`77` unsup], OW **`732/892`** [`160`
+      unsup].)*
 - [ ] Qualify individual optimizations with controlled output checks and repeated frame runs on
       each target. Rebuild the selection when compiler inputs change. See the
       [promotion procedure](../tools/shader-promotion/README.md).
@@ -285,19 +286,19 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `slc.dll`/`sppc.dll` [`12` `slc`, `16` `sppc`]) still raise noncontinuable
       `EXCEPTION_WINE_STUB`. Use `wine_gaps --include-stubs` and the
       [implementation notes](stub-backlog.d/wine12.md). Require corroborated ABI, backing behavior
-      and guest tests before redirecting an entry. *(At `8ca9d55ac`, all `926` stay aligned with
+      and guest tests before redirecting an entry. *(At `896aef2b7`, all `926` stay aligned with
       `db/win32_apis.tsv`: `654` `stub` + `272` `syscall`, `PASS wine_stub_exceptions 926`.)*
 - [ ] **Extend guest and behavioral coverage for the routed DLL tables.** Exercise cross-process
       sharing, hardware-backed input/GPU, service-dependent calls, and Windows-parity edge cases
       on appropriate host configurations. Keep “export routed” and “exception-backed” separate
-      from partial or observed behavior. *(Blood `8ca9d55ac`, `--mode aot-only`: **`1,570 / 1,651`**
-      Wine [`95.09%`, **`+830 / 0` lost** vs. `v24` `740/1,651`, **`+206 / 0` lost** vs. mid
-      `1,364/1,651`, `81` fail all `rc=1`, `0` crash/timeout/skip/`compile_err`/`rc=0` non-pass/
-      `UNIMPLEMENTED`/`host_caveat_*`/`BUSY`-in-fails, `20/37` clusters cleared];
-      **`1,748/1,748`** exiting AOT-only tests verified `runtime_jit_compiles == 0` [incl. `81/81`
-      failing Wine + nested `zero_natural410`]; **`ord_distinct_va == 0u64`** [was `1` in `v24`].
-      Note: passing `zero_dlg132` emits `1x` `BUSY re-entrant win32-t3-crypto-sec-1
-      va=0xffff4000a10102f0` on stderr.)*
+      from partial or observed behavior. *(Blood `896aef2b7`, `--mode aot-only`: **`1,650 / 1,651`**
+      raw Wine [`99.94%`]; all **`81/81`** Wave 25 failures pass [`+81/-1` raw vs. `v25`
+      `1,570/1,651`, `+910/-0` vs. `v24` `740/1,651`, `36/37` `v24` clusters at `0` rem raw /
+      `910/911`]; sole raw failure `zero_sync538` passes **`10/10`** solo + **`1/1`** standalone;
+      **`1,748/1,748`** exiting AOT-only tests verified `runtime_jit_compiles == 0`;
+      **`ord_distinct_va == 0u64`**. `zero_dlg132` and `zero_ink323` are now `busy=0`, while `5`
+      passing standalone tests emit `1x` `BUSY re-entrant wuser32 va=0xffff40002a0001f0`
+      [`user32.dll!GetCursor` via `wb26_cursor_raw_state()`]; see Blood backlog below.)*
 
 - [x] **Generic native-module host primitive & honest platform guardrails (`crates/port-manifest`, `crates/win32-rt/src/native_module.rs`, `crates/port-loader`, `docs/ANTICHEAT.md`):**
       Documented local EOS/EAC inventory and external blockers in [ANTICHEAT.md](ANTICHEAT.md);
@@ -343,9 +344,10 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       SDK updates, licensing and release workflow.
 - [ ] Verify owned canaries (Step 1), USB iPhone execution (Step 5), live storefronts,
       native builds without Apple MSC, GPU families and Developer ID notarization on a second Mac.
-      *(At `8ca9d55ac`, `ios-bundle --allow-adhoc-offline --require-static-aot --release`
-      [`HelloProbe.app` `104M`] passes `ios-verify` `9/9` + `codesign --verify --deep --strict`
-      [`43/43` Apple-only, `0` `allow-jit`, `ImageIO` + `AVFoundation` linked, `0`
+      *(At `896aef2b7`, `ios-bundle --allow-adhoc-offline --require-static-aot --release`
+      [`HelloProbe.app` `105M` / `110,299,648` B executable] passes `ios-verify` `9/9` + `codesign
+      --verify --deep --strict` [`44/44` Apple-only incl. `CryptoKit`, `0` `allow-jit`, `0`
+      `U _aspf_*`, `ImageIO` + `AVFoundation` + `CryptoKit` linked, `0`
       `OpenCL`/`CUPS`/`IOKit`/`AppKit`/`Carbon`], while the host has `0` connected physical iOS
       devices [`16` `devicectl` entries; `4` physical iOS `disconnected`/`unavailable`], `1`
       `Apple Development` identity, and `0` `Developer ID Application` identities.)*
@@ -387,12 +389,12 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       audio, gamepad/mouse input, and `~/Translator` save/load).
 - [ ] Keep `cargo check -p aw2-game --no-default-features` and `cargo check -p port-loader
       --features aw2 --bin aw2-loader` green whenever shared signatures in `x86-runtime` or
-      `win32-rt` change. *(At `8ca9d55ac`: `aw2-game --no-default-features` passed **`rc=0`** [`0`
-      warnings, `112.94s`]; `aw2-loader --features aw2` passed **`rc=0`** [`0` errors, `14m 51s` /
-      `891.72s`, `1` expected `wwise-audio` missing untracked Vorbis codebook warning].)*
+      `win32-rt` change. *(At `896aef2b7`: `aw2-game --no-default-features` passed **`rc=0`** [`0`
+      warnings, `114.49s`]; `aw2-loader --features aw2` passed **`rc=0`** [`0` errors, `14m 59s` /
+      `899.66s`, `1` expected `wwise-audio` missing untracked Vorbis codebook warning].)*
 - [ ] Update `db/progress.tsv` and `db/throws.tsv` via `tools/fndb.sh sync` whenever hand-decompiled
       functions in `aw2-game` change. *(Read-only `tools/fndb.sh report` on CoW copy at
-      `8ca9d55ac`: `244,796` funcs / `9,322` verified / `235,473` draft / `1` `todo`.)*
+      `896aef2b7`: `244,796` funcs / `9,322` verified / `235,473` draft / `1` `todo`.)*
 
 ---
 
@@ -530,26 +532,54 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `144,293,003` B (`137.61 MiB`, `19/19` `.a < 16 MiB` `4.57–8.97 MiB`, `28/28` Apple-only),
       `8/8` AW2 canary `rc=124` (`0` bailouts, static `aot-only` `rt_jit_compiles=0`), `ios-verify`
       `9/9` (`43/43` Apple-only), and `audit_repo_hygiene.sh --doctor` `10/10` (Rust `doctor` `9/9`).
-- [ ] Close the remaining **`81`** failing Wine tests (**`1,570 / 1,651`** pass, all `81` `rc=1`,
-      `0` `host_caveat_*`; `17` clusters remaining: `C07B` `20` incl. deterministic `4/4`
-      `zero_glass297` `L457` & `zero_ntuser` `L375` dynamic DPI scaling, `C06` `17`, `C27A` `7`,
-      `C05` `6`, `C08` `6` incl. `zero_dispconfig` `L374` + dynamic DPI `L404`, `C26` `5`, `C07A`
-      `4`, `C15` `3` [`crypto_cert`, `zero_ncryptssl`, `zero_wintrust_retail`], `C18A` `3` incl.
-      `comdlg32_{file,print}`, `C19` `3`, plus `7` singletons [`C01`, `C03` `zero_attachments307`,
-      `C09`, `C18B`, `C20` `zero_http269`, `C27B` `kernel_mui`, `C32`]; feasibility `78` direct /
-      `2` Apple CryptoKit bridge / `1` modal-hook bridge) and address the `37` honestly deferred
-      19-shard bridge methods (`IV50`, `WMA`, native CoreCLR/hostfxr/Mono, `WLAN`/`pcap`, middleware
-      observer hooks, `WinUSB`, interactive OS dialogs/shutdown) only where needed.
-- [ ] Wave 26 runtime, capture, and hygiene follow-ups (`8ca9d55ac`): fix Spider-Man 2
-      `spider-man2.exe` relocating off `0x140000000` under `preferred_base_retry = false` and
-      skipping its `707M` disk `.aot` (`7/8` DLLs loaded; `67.33B` runtime JIT insns), diagnose why
-      `5/5` `PORT_PRESENT_CAPTURE` PNGs (`1920x1080` RGBA8, `HDR: Off`) are solid opaque black,
-      eliminate the `1x` `BUSY re-entrant win32-t3-crypto-sec-1 va=0xffff4000a10102f0` stderr line
-      on passing `zero_dlg132`, add `--trace-exceptions` to Blood `port-runner` if needed (currently
-      `rc=2`), and migrate the `10` pre-existing qualified non-keyed `std.crypto` digest calls (`9`
-      `sha256`, `1` `sha1` in `port-factory`, `port-loader-diag`, `win32-vulkan`; `0` in
-      `win32-shard-*`/`win32-bcrypt*`/`win32-crypt32*`, `0` added in Wave 25, `0` `pkg/tls`) if
-      strict `std.crypto` removal is desired.
+- [x] Complete the Wave 26 parity, Apple CryptoKit, DirectStorage, and quiet-machine verification
+      campaign (**`896aef2b7`**, `15` commits ahead of `6530cbfc3`, `16` ahead of `v25`
+      `8ca9d55ac`, `194/194` consecutive zero-conflict cherry-picks, `0` diffs in `crates/`,
+      `games/`, `third_party/`, or `blood/workspace.blood`): added public Apple `CryptoKit`
+      `@_cdecl` staticlib (`blood/native/cryptokit/`, `libaspf_cryptokit.a` `209,184` B macOS /
+      `209,792` B iOS, `15/15` strong external `_aspf_ck*`, `0` weak, `0` private Apple SPI,
+      `52e9ca4e1`), migrated all `10 -> 0` non-comment `std.crypto` references to `CommonCrypto`
+      (`03031b816`, `6573f01b7`), expanded 19-shard bridges to **`10,917 / 10,989` (`99.34%`)**
+      (`+40` bridged, `0` `B->U`, `72` rem = `35` artifacts + `37` deferred + `0` live gaps;
+      `90/146` `lease_service` [`+1` `win32-kernel32-e`] + `4` `unleased_hook`), narrowed
+      `RunnerBaseLayers` `685 -> 523` (`-162`, `896aef2b7`) below Blood `0.0.23`'s `dispatch` cap,
+      and verified **`1,135/1,135`** unit tests (`70/70` sequential calls; `589/589` on `v25`
+      `23`-suite subset, `+3`), **`57/57`** core (`52/57` strict), **`40/40`** GPU
+      (`MTL_DEBUG_LAYER=1`, `117.17s`), **`1,748/1,748`** exiting AOT-only `rt_jit=0`,
+      `port-runner` `145,831,659` B (`139.08 MiB`, `37/37` Apple-only, `19/19` shards `4.59–8.99
+      MiB`), `8/8` AW2 canary `rc=124` (`Static.app` `720M` / `StaticT1.app` `727M`, `rt_jit=0`,
+      `0` `allow-jit`), iOS `HelloProbe.app` `105M` (`44/44` Apple-only, `ios-verify` `9/9`, `0`
+      `U _aspf_*`), and `audit_repo_hygiene.sh --doctor` `10/10` (Rust `doctor` `9/9`).
+- [x] Close all **`81 / 81`** Wave 25 failing Wine tests (`896aef2b7`, `03031b816..18ba3eba4`): raw
+      Wine reached **`1,650 / 1,651` (`99.94%`)** (`-j 6`, `20s`, `1,651/1,651` cache hits,
+      `234.94s`); all **`81 / 81`** Wave 25 failures pass (`+81 / -1` raw vs. `v25` `1,570/1,651`,
+      `+910 / -0` vs. `v24` `740/1,651`, `36/37` `v24` clusters at `0` rem raw / `910/911`); sole
+      raw failure `zero_sync538` passes **`10/10`** solo + **`1/1`** standalone (tracked below).
+      *(The `37` honestly deferred 19-shard bridge methods remain tracked in the deferred item at
+      the bottom of this section.)*
+- [x] Wave 26 runtime, capture, and hygiene follow-ups (`896aef2b7`): eliminated `zero_dlg132`
+      `BUSY` (`03031b816`; `zero_dlg132` and `zero_ink323` now `busy=0`), migrated all `10`
+      `std.crypto` digest calls to `CommonCrypto` (`03031b816`, `6573f01b7`; `0` non-comment
+      `std.crypto`/`pkg/tls`), fixed Spider-Man 2 disk AOT relocation + DirectStorage GPU copy
+      uploader/Win32 event sync + non-black splash capture (`6b55ec7c4`, `d819290be`; `8/8` disk
+      AOT, `183` rt JIT vs. `58,415`, PNGs `60..3000` `25,207` B `"Sony Interactive Entertainment
+      presents"`), and wired Overwatch `--trace-exceptions` / `PORT_TRACE_EXCEPTIONS` + `0xc0000005`
+      loader remap and fiber/subpage/SEH fixes (`6b55ec7c4`, `6573f01b7`, `292f6a348`, `f7b0732c3`).
+- [ ] Resolve remaining Wave 26 Wine flake & `GetCursor` `BUSY` caveats (`896aef2b7`): investigate
+      `zero_sync538` `-j 6` `2s` `NtDCompositionSyncWait` contention flake (`rc=1`, `L215`,
+      `2,598 ms` guest; passes `10/10` solo + `1/1` standalone), and clear the `1x`
+      `BUSY re-entrant wuser32 va=0xffff40002a0001f0` (`user32.dll!GetCursor` via
+      `wb26_cursor_raw_state()`) emitted by `5` passing standalone Wine tests (`user32_dc`,
+      `user32_window_shell`, `zero_bitmap282`, `zero_eudc369`, `zero_desktop298`).
+- [ ] Clean up remaining Wave 26 shard/handle static-audit caveats (`896aef2b7`): break the
+      pre-existing 2-node `0x1704` SCC `0x5B` (`win32-netapi32-core`) `<->` `0xA6`
+      (`win32-t3-net-ras-3`, both unleased, `0` W26 edits) and replace the `6` raw hex
+      `0x260E_0013/14` call sites with their named constants (`WB26B_SHK_TP_CAPABLE` /
+      `WB26B_SHK_HW_MON_DPI`, `0` collisions).
+- [ ] Advance Overwatch and Spider-Man 2 beyond their Wave 26 stops (`896aef2b7`): resolve
+      Overwatch `overwatch.exe+0x1c87e25` (`addr=0x69`) and advance Spider-Man 2 beyond the `120s`
+      `"Sony Interactive Entertainment presents"` logo card (`[dstorage]` `buf=0 tex=0` once PSO
+      compilation finishes / longer runtime).
 - [x] Implement optional `W3b` (`0x3D..0x42`) behavioral parity (`9840dd974` D3DX9/10/11 +
       `4f1d8d022` DirectWrite `0x42` / D2D1 / WIC / GDI+).
 - [x] Close all `37 / 37` runnable non-DXC GPU corpus cases (`9` pass / `15` fail / `16` skip ->
@@ -578,12 +608,13 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `scan-table.v19.release`).
 - [ ] Track/resolve remaining upstream `blood 0.0.23` compiler limits (`anomalyco/blood` source not
       in workspace): workspace-wide `blood test --list` hang, multi-package `blood test` cohort
-      `memo.a` bloat, high `port-runner` RSS (at `8ca9d55ac`: release **`133.08 GiB`**, single-test
-      `-k --release` **`65.9–69.7 GiB`**, `libport_ios_host_ios.a` `133.56 GiB`; historical `v24`
-      batching `2+` `make_test_runner_handle` tests `143–204 GiB`), non-`k2-objects` store blobs
-      `>= 128 MiB` (`6` total at `8ca9d55ac`, max `k2-cache/build/spare/memo.pack` **`7.96 GiB`**,
-      `k2-cache/memo.pack` `759.80 MiB`; all `2,674` `k2-objects/` remain `< 128 MiB`, max
-      **`100.34 MiB`**), `Ffi.ios` and `--emit staticlib` `-l`/`-framework` passthrough (removing
+      `memo.a` bloat, `RunnerBaseLayers` `dispatch` cap (hit at `685` on `18ba3eba4`; worked around
+      by narrowing `685 -> 523` in `896aef2b7`), high `port-runner` RSS (at `896aef2b7`: release
+      **`122.03 GiB`**, single-test `-k --release` **`64.83–112.71 GiB`**, 2-test `subpage`
+      `181.40 GiB`, `libport_ios_host_ios.a` `136.99 GiB`), non-`k2-objects` store blobs `>= 128
+      MiB` (`4` total in clean `BLOOD_DB` at `896aef2b7`, max `k2-cache/build/memo.pack`
+      **`8.11 GiB`**; all `985` clean-build `k2-objects/` remain `< 128 MiB`, max **`101.39 MiB`**
+      / `106,316,293` B), `Ffi.ios` and `--emit staticlib` `-l`/`-framework` passthrough (removing
       the APFS-CoW manifest-strip workaround and macOS `libaot_*.dylib` workaround), `ios-arm64`
       `--lto thin` `AArch64ISD::PMULL` crash in `std.hash.crc32`, and native `_port_static_aot_*`
       export (removing the `llvm-objcopy` post-step).
@@ -614,16 +645,15 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       `0x243a440`, `0x2444650`, `0x2446220`, `0x245c470`; `2` `undef_phi_private_storage`:
       `0xecaa40`, `0x1e2b210`; `1` `atomic_int64_typed_resource`: `0x23858f0`) — exact `100%`
       Rust parity on `1,236 / 1,767` AW2 and `374 / 392` tracked DXIL shaders.
-- [ ] Track remaining upstream/external/hardware shader declines (`8ca9d55ac`): tracked DXIL is
-      **`390 / 392`** `crates/dxil-metal/` (standalone `380/392`, stage-aware routed `390/392`) and
-      **`588 / 590`** repo-wide (`180/180` `d3d12-metal`, `11/11` `d3d12-replay`, `7/7` `win32-rt`;
-      all `588` live Metal 4.0 compiled, `0` invalid), leaving only **`2`** irreducible negative
-      controls (`split_sync.dxil`, `include_helpers.dxil`). Game PE32+ `--translate-only` scans (`0`
-      invalid/failed, `strict == compat`): AW2 **`1,437 / 1,767`** (`330` AMD AGS UAV shaders: `174`
-      upscaler + `156` framegen), SM2 **`3,165 / 3,242`** (`+251`, `77` unsup: `46`
-      `Spider-Man2.exe`, `30` `dstoragecore.dll`, `1` `GFSDK_SSAO_D3D11.win64.dll`; `NRD.dll`
-      `658/658` & `amd_fidelityfx_dx12.dll` `474/474`), and OW **`732 / 892`** (`+51`, `160` unsup:
-      `156` AMD AGS + `4` DXBC linked GS).
+- [ ] Track remaining upstream/external/hardware shader declines (`896aef2b7`, unchanged vs. `v25`):
+      tracked DXIL is **`390 / 392`** `crates/dxil-metal/` (standalone `380/392`, stage-aware routed
+      `390/392`) and **`588 / 590`** repo-wide (`180/180` `d3d12-metal`, `11/11` `d3d12-replay`,
+      `7/7` `win32-rt`; all `588` live Metal 4.0 compiled, `0` invalid), leaving only **`2`**
+      irreducible negative controls (`split_sync.dxil`, `include_helpers.dxil`). Game PE32+
+      `--translate-only` scans (`0` invalid/failed, `strict == compat`): AW2 **`1,437 / 1,767`**
+      (`330` AMD AGS UAV shaders: `174` upscaler + `156` framegen), SM2 **`3,165 / 3,242`** (`77`
+      unsup: `46` `Spider-Man2.exe`, `30` `dstoragecore.dll`, `1` `GFSDK_SSAO_D3D11.win64.dll`), and
+      OW **`732 / 892`** (`160` unsup: `156` AMD AGS + `4` DXBC linked GS).
 - [x] Complete deferred `port-factory` CLI & PSPC/process hooks (`d42f70b17`, `a00bfdb46`):
       `port-factory` is now `87` ported / `0` partial / `4` Rust-crate-only (down from `7`
       unimplemented; `ios-bundle`, `store`, `boot-triage`, `cubin-audit`, `launcher`, and
@@ -632,7 +662,11 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       keeping `port-runner` and `port-ios-host` `.Process`-free and intentionally rejecting Windows
       `.exe`/`.bat`/`.cmd` and drive/backslash paths pending async PE child re-exec + handle
       inheritance).
-- [ ] Implement remaining deferred runtime/tool items when needed: only `cubin`/PTX/framegen ML
-      runtimes remain. *(Async Windows PE `CreateProcess{A,W}` landed in `e21d4d7bc` and all `4`
-      Rust-crate-only `port-factory` commands — `aot`, `aot-crate`, `scaffold-op`, `scaffold-dll`
-      — landed in `737ff5398`, reaching **`91` ported / `0` partial / `0` unimplemented**.)*
+- [ ] Implement remaining honestly deferred runtime/tool items only where needed: `cubin`/PTX/
+      framegen ML runtimes and the `37` honestly deferred 19-shard bridge methods (`5` IV50, `4`
+      WMA, `7` native CoreCLR/hostfxr/Mono, `10` WLAN/pcap, `5` middleware observer hooks, `1`
+      WinUSB, `5` interactive OS dialogs/shutdown). *(Upstream `RunnerBaseLayers` cap and `4`
+      non-`k2-objects` blobs `>= 128 MiB`, the `2` `.dxil` negative controls, and physical iOS
+      device install when attached are tracked in the open items above; async Windows PE
+      `CreateProcess{A,W}` landed in `e21d4d7bc` and `port-factory` is `91` ported / `0` partial /
+      `0` unimplemented.)*
