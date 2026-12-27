@@ -9,6 +9,10 @@
 /// callbacks (`zero_comdlg32_retail`).
 namespace win32_t3_text_ui_1
 
+priv const EXPORT_ID_FIND_TEXT_A: u32 = 76u32
+priv const EXPORT_ID_FIND_TEXT_W: u32 = 77u32
+priv const EXPORT_ID_REPLACE_TEXT_A: u32 = 79u32
+priv const EXPORT_ID_REPLACE_TEXT_W: u32 = 80u32
 priv const EXPORT_ID_WANT_ARROWS: u32 = 81u32
 priv const EXPORT_ID_DW_LB_SUBCLASS: u32 = 82u32
 priv const EXPORT_ID_DW_OK_SUBCLASS: u32 = 83u32
@@ -106,17 +110,24 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
-    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        if id == EXPORT_ID_FIND_TEXT_A { return comdlg_find_show_u(a.rcx, false, false) }
+        if id == EXPORT_ID_FIND_TEXT_W { return comdlg_find_show_u(a.rcx, true, false) }
+        if id == EXPORT_ID_REPLACE_TEXT_A { return comdlg_find_show_u(a.rcx, false, true) }
+        if id == EXPORT_ID_REPLACE_TEXT_W { return comdlg_find_show_u(a.rcx, true, true) }
+        if id == EXPORT_ID_WANT_ARROWS {
+            return .Handled(i64_to_rax(comdlg_want_arrows(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))))
+        }
+        if id == EXPORT_ID_DW_LB_SUBCLASS {
+            return comdlg_dw_lb_subclass_u(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
+        }
+        if id == EXPORT_ID_DW_OK_SUBCLASS {
+            return comdlg_dw_ok_subclass_u(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
+        }
         return .Fallback
     }
-    if id == EXPORT_ID_WANT_ARROWS {
-        return .Handled(i64_to_rax(comdlg_want_arrows(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))))
-    }
-    if id == EXPORT_ID_DW_LB_SUBCLASS {
-        return comdlg_dw_lb_subclass_u(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
-    }
-    if id == EXPORT_ID_DW_OK_SUBCLASS {
-        return comdlg_dw_ok_subclass_u(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
+    if internal_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(INTERNAL_SLOT_COMDLG_FIND_PROC) {
+        return comdlg_find_proc_u(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
     }
     .Fallback
 }

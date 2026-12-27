@@ -671,7 +671,9 @@ priv fn uga_timer_peek_into(
             pt_x: 0i32
             pt_y: 0i32
         }
-        if msg_matches_filter(cand, hwnd, msg_filter_min, msg_filter_max) {
+        if msg_matches_filter(cand, hwnd, msg_filter_min, msg_filter_max)
+            && msg_matches_remove_qs(cand.message, remove_msg)
+        {
             found = .Some(i)
             matched = cand
             break
@@ -724,4 +726,31 @@ pub fn t4_edit_dlg_item_hwnd(
     let .Some(w) = state.user32.get_window(ctrl) else { return 0u64 }
     let .Some(c) = state.user32.get_class(w.class_atom) else { return 0u64 }
     if c.name == "Edit" || c.name == "EDIT" || c.name == "edit" { ctrl } else { 0u64 }
+}
+
+/// Return `true` iff `message` satisfies the optional `PM_QS_*` bitmask in the
+/// upper 16 bits of `PeekMessage` `wRemoveMsg` (`0` matches all messages).
+priv fn msg_matches_remove_qs(message: u32, remove_msg: u32) -> bool {
+    let qs = (remove_msg >> 16u32) & 0xFFFFu32
+    if qs == 0u32 || (qs & 0x0100u32) != 0u32 { return true }
+    let bit: u32 = if message == 0x0200u32 {
+        0x0002u32 // QS_MOUSEMOVE
+    } else if message >= 0x0201u32 && message <= 0x020Eu32 {
+        0x0004u32 // QS_MOUSEBUTTON
+    } else if message >= WM_KEYDOWN && message <= WM_SYSDEADCHAR {
+        0x0001u32 // QS_KEY
+    } else if message == WM_INPUT {
+        0x0400u32 // QS_RAWINPUT
+    } else if message == 0x000Fu32 {
+        0x0020u32 // QS_PAINT
+    } else if message == 0x0113u32 {
+        0x0010u32 // QS_TIMER
+    } else if message == 0x0312u32 {
+        0x0080u32 // QS_HOTKEY
+    } else if message >= 0x0245u32 && message <= 0x0247u32 {
+        0x1400u32 // QS_POINTER | QS_RAWINPUT
+    } else {
+        0x0008u32 // QS_POSTMESSAGE
+    }
+    (qs & bit) != 0u32
 }

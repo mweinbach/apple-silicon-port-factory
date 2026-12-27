@@ -29,6 +29,9 @@ priv const WS_KIND_W25_REG_WATCHER: u64 = 0x2509_0002u64
 priv const WS_KIND_W25_SCN_WORKER: u64 = 0x2509_0003u64
 priv const WS_KIND_W25_ACT_DEPTH: u64 = 0x2509_0004u64
 priv const WS_KIND_W25_SCN_TABLE: u64 = 0x25FF_0002u64
+/// Shared-handle kind written by `win32-shard-shell` (`SHAllocShared` tag:
+/// key = handle, native_val = logical byte length including 4-byte header).
+priv const WS_KIND_W25_SHELL_SHARED: u64 = 0x2506_0025u64
 
 priv const WS_W25_HKCR: u64 = 0xFFFF_FFFF_8000_0000u64
 priv const WS_W25_PEER_ACT_FILTER: str = "w25:combase:activation_filter"
@@ -520,20 +523,58 @@ priv fn ws_w25_scn_spawn_worker(
     .Ok(win32_winstorage_b.ScnWorkerStarted { hwnd, tid })
 }
 
+priv fn ws_w25_section_mapping_size(handle: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc = ws_scratch_alloc(32u64)
+    if sc == 0u64 { return .None }
+    defer ws_scratch_free(sc)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN)
+    req.subop = 3u64
+    req.nargs = 5u32
+    req.a0 = handle
+    req.a1 = 0u64
+    req.a2 = sc
+    req.a3 = 24u64
+    req.a4 = sc + 24u64
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) != port_wave_abi.WAVE_HOST_OK || rep.r0 != 0u64 {
+        return .None
+    }
+    .Some(ws_rd_u64(sc + 16u64))
+}
+
 priv fn ws_w25_scn_snapshot_shared_packet(
     handle: u64,
     pid: u32,
     consume: bool,
     max_bytes: u64,
 ) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if handle == 0u64 || max_bytes == 0u64 { return .None }
-    let view = ws_call_export("shlwapi.dll", "SHLockShared", [handle, pid.to_u64()]) ?? 0u64
+    if handle == 0u64 || max_bytes == 0u64 || pid != ws_pid_tid().0 { return .None }
+    let .Some((tagged_total, _, _)) = ws_w25_shared_lookup(WS_KIND_W25_SHELL_SHARED, handle, 0u64) else {
+        return .None
+    }
+    if tagged_total < 4u64 { return .None }
+    let qreq = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SECTION_CREATE_OPEN)
+    qreq.subop = 10u64
+    qreq.a0 = handle
+    let qrep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut qreq, mut qrep) != port_wave_abi.WAVE_HOST_OK
+        || qrep.r0 == 0u64
+        || (qrep.r1 & 6u64) != 6u64
+    {
+        return .None
+    }
+    if ws_w25_section_mapping_size(handle) != .Some(tagged_total) { return .None }
+    let expected_sz = tagged_total - 4u64
+    let view = ws_call_export("kernel32.dll", "MapViewOfFile", [handle, 4u64, 0u64, 0u64, 0u64]) ?? 0u64
     if view == 0u64 { return .None }
-    let out_opt: Option<Vec<u8>> = if view >= 4u64 && ws_probe(view - 4u64, 4u64, false) {
-        let sz = ws_rd_u32(view - 4u64).to_u64()
-        if sz <= max_bytes && (sz == 0u64 || ws_probe(view, sz, false)) {
-            let buf = Vec.zeroed_u8(sz)
-            if sz == 0u64 || (try port_guest_mem.read_into(view, mut buf.view_of_mut())).is_ok() {
+    let out_opt: Option<Vec<u8>> = if expected_sz <= max_bytes && ws_probe(view, tagged_total, false) {
+        let hdr_sz = ws_rd_u32(view).to_u64()
+        if hdr_sz == expected_sz {
+            let buf = Vec.zeroed_u8(expected_sz)
+            if expected_sz == 0u64 || (try port_guest_mem.read_into(view + 4u64, mut buf.view_of_mut())).is_ok() {
                 .Some(move buf)
             } else {
                 .None
@@ -544,9 +585,10 @@ priv fn ws_w25_scn_snapshot_shared_packet(
     } else {
         .None
     }
-    let _ = ws_call_export("shlwapi.dll", "SHUnlockShared", [view])
-    if consume && out_opt.is_some() {
-        let _ = ws_call_export("shlwapi.dll", "SHFreeShared", [handle, pid.to_u64()])
+    let _ = ws_call_export("kernel32.dll", "UnmapViewOfFile", [view])
+    if consume {
+        let _ = ws_w25_shared_remove(WS_KIND_W25_SHELL_SHARED, handle)
+        if !ws_close_handle(handle) { return .None }
     }
     out_opt
 }

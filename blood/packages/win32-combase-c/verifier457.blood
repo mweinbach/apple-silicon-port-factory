@@ -138,7 +138,7 @@ priv fn active_verifier_module(mut state: CombaseCState) -> Option<VerifierModul
         CombaseCHost.set_last_error(saved_err)
         return .None
     }
-    let stage = priv_alloc_zero(mut state, 8u64)
+    let stage = view_alloc_zero(mut state, 8u64)
     if stage == 0u64 {
         CombaseCHost.set_last_error(saved_err)
         return .None
@@ -156,7 +156,7 @@ priv fn active_verifier_module(mut state: CombaseCState) -> Option<VerifierModul
     } else {
         0u32
     }
-    priv_free(mut state, stage)
+    view_free(mut state, stage)
     let .Some(rv) = raw else {
         CombaseCHost.set_last_error(saved_err)
         return .None
@@ -252,7 +252,7 @@ pub fn co_vrf_get_thread_state(
         vrf_leave_depth(mut state, tid)
         return E_OUTOFMEMORY
     }
-    let raw_va = priv_alloc(mut state, THREAD_STATE_BLOCK_SIZE)
+    let raw_va = view_alloc_zero(mut state, THREAD_STATE_BLOCK_SIZE)
     if raw_va == 0u64 {
         vrf_leave_depth(mut state, tid)
         return E_OUTOFMEMORY
@@ -272,7 +272,7 @@ pub fn co_vrf_get_thread_state(
     )
     if !span_live(ppv_state, 8u64, true, out_gen) {
         let _ = state.vrf_live_states.remove(raw_va)
-        priv_free(mut state, raw_va)
+        view_free(mut state, raw_va)
         vrf_leave_depth(mut state, tid)
         return E_POINTER
     }
@@ -378,9 +378,9 @@ pub fn co_vrf_check_thread_state(
 pub fn co_vrf_release_thread_state(
     mut state: CombaseCState,
     pv_state: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, CombaseCHost } {
     if pv_state == 0u64 { return }
     if state.vrf_live_states.remove(pv_state).is_some() {
-        priv_free(mut state, pv_state)
+        view_free(mut state, pv_state)
     }
 }

@@ -267,6 +267,27 @@ priv fn priv_free(mut state: CombaseCState, ptr: u64) needs { port_guest_mem.Gue
     let _ = (try state.heaps[0u64].free(ptr)).is_ok()
 }
 
+priv fn view_alloc_zero(mut state: CombaseCState, bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    if CombaseCHost.process_view_alloc(req) is .Handled(p) { return p }
+    let p = priv_alloc_zero(mut state, req)
+    if p != 0u64 { let _ = state.view_fallback_ptrs.insert(p) }
+    p
+}
+
+priv fn view_free(mut state: CombaseCState, ptr: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseCHost
+} {
+    if ptr == 0u64 { return }
+    if state.view_fallback_ptrs.remove(ptr) {
+        priv_free(mut state, ptr)
+        return
+    }
+    CombaseCHost.process_view_free(ptr)
+}
+
 priv fn alloc_wide_z_str(mut state: CombaseCState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
     let units = win32_rt_base.utf8_to_utf16_units(s)
     let bytes = (units.len() + 1u64) * 2u64

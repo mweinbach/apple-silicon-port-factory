@@ -750,6 +750,40 @@ priv layer RunnerNcryptExtStateLease(
 
 priv const WDIR_CS1_LEASE_KIND: u64 = 0x2502_0024u64
 
+priv linear struct WdirCs1LeaseCtx {
+    tbl_h: u64
+    tid: u64
+    meta: std.sync.Shared<WdirLeaseMeta>
+}
+
+priv fn close_wdir_cs1_lease_ctx(move ctx: WdirCs1LeaseCtx) {
+    let WdirCs1LeaseCtx { tbl_h: _, tid: _, meta } = move ctx
+    std.sync.Shared.release(move meta)
+}
+
+priv layer RunnerCryptoSec1StateLease(
+    move ctx: WdirCs1LeaseCtx,
+): win32_t3_crypto_sec_1.CryptoSec1StateLease needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    defer close_wdir_cs1_lease_ctx(move ctx)
+
+    fn take() -> Option<win32_t3_crypto_sec_1.CryptoSec1State> {
+        match wdir_cs1_take_unlocked(ctx.tbl_h, ctx.tid) {
+            .Ok(st) => {
+                ctx.meta.with { m => m.status.store(WDIR_LEASE_OK, .Release) }
+                .Some(move st)
+            }
+            .Err(code) => {
+                ctx.meta.with { m => m.status.store(code, .Release) }
+                .None
+            }
+        }
+    }
+
+    fn put(move st: win32_t3_crypto_sec_1.CryptoSec1State) {
+        let _ = wdir_cs1_put_unlocked(ctx.tid, move st)
+    }
+}
+
 priv fn wdir_cs1_take_unlocked(
     dh: u64,
     tid: u64,
@@ -854,13 +888,33 @@ priv fn dispatch_w_direct_pkg_table_with_host(
     }
     if slot == 0xA1u64 {
         let tid = win32_kernel32.get_current_thread_id().to_u64()
+        let meta = std.sync.Shared.new(WdirLeaseMeta {
+            lease_h: std.sync.Atomic.new(0u64)
+            status: std.sync.Atomic.new(WDIR_LEASE_OK)
+        })
+        let lctx = WdirCs1LeaseCtx { tbl_h, tid, meta: meta.share() }
+        let a = win32_t3_crypto_sec_1.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
+        let u_res = provide {
+            RunnerCryptoSec1Host(share_runner_handle(h)),
+            RunnerCryptoSec1StateLease(move lctx),
+        } {
+            win32_t3_crypto_sec_1.try_dispatch_unlocked(va, a)
+        }
+        let lst = meta.with { m => m.status.load(.Acquire) }
+        std.sync.Shared.release(move meta)
+        match u_res {
+            .Handled(rax) => return .Continue(rax)
+            .StateUnavailable => {
+                return if lst == WDIR_LEASE_INVALID { .InitFail("win32-t3-crypto-sec-1") } else { .Busy("win32-t3-crypto-sec-1") }
+            }
+            .Fallback => {}
+        }
         let st = match wdir_cs1_take_unlocked(tbl_h, tid) {
             .Ok(s) => move s
             .Err(code) => {
                 return if code == WDIR_LEASE_INVALID { .InitFail("win32-t3-crypto-sec-1") } else { .Busy("win32-t3-crypto-sec-1") }
             }
         }
-        let a = win32_t3_crypto_sec_1.Win64Args.from_host_call(rcx, rdx, r8, r9, rsp)
         let out = provide { RunnerCryptoSec1Host(share_runner_handle(h)) } {
             w2_opt_outcome(win32_t3_crypto_sec_1.dispatch_va_with_host(mut st, va, a))
         }

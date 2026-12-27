@@ -25,6 +25,8 @@ priv const WB3W25_VA_SHELL32C_ICON_IDS: u64 = 0xFFFF_4000_1B02_0000u64
 priv const WB3W25_VA_SHELL32C_ICON_RENDER: u64 = 0xFFFF_4000_1B02_0010u64
 // `win32-shell32-c` `CB_DDE_CALLBACK` (slot 135) for `#188` `ShellDDEInit`.
 priv const WB3W25_VA_SHELL32C_DDE_CB: u64 = 0xFFFF_4000_1B01_0870u64
+// `win32-shell32-b` `INTERNAL_W25_BASE + 2 * 16` (`fm_capture_tracked_selection`).
+priv const WB3W25_VA_SHELL32B_FM_CAPTURE_SEL: u64 = 0xFFFF_4000_1A02_0020u64
 
 priv const WB_ERR_TIMEOUT: u32 = 1460u32
 priv const WB_SMTO_ABORTIFHUNG: u32 = 2u32
@@ -199,6 +201,13 @@ priv fn wb3w25_record_menu_sel(tid: u32, selected: Option<(u64, u64)>) needs {
         b.push_u64_le(item_data)
         let v = std.bytes.Bytes.into_vec(move b)
         wb_v2_sh_set(WB_SHK_U32_W25_LAST_MENU_SEL, tid.to_u64(), v.view_of())
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = wb_call_va_op(
+            port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+            WB3W25_VA_SHELL32B_FM_CAPTURE_SEL,
+            [tid.to_u64(), menu, item_data],
+        )
+        win32_rt_base.tls_set_last_error(saved)
     } else {
         wb_v2_sh_rem(WB_SHK_U32_W25_LAST_MENU_SEL, tid.to_u64())
     }

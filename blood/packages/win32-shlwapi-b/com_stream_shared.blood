@@ -60,6 +60,12 @@ priv fn fn_sh_map_handle(
     if dst != current {
         let _ = ShlwapiBHost.call_kernel(.CloseHandle, dst, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
+    if result != 0u64 && src_pid == cur_pid && dst_pid == cur_pid {
+        let _ = ShlwapiBHost.call_kernel(.MarkShellSharedMapping, handle, result, 3u64, 0u64, 0u64, 0u64)
+        if (options & DUPLICATE_CLOSE_SOURCE) != 0u32 {
+            let _ = ShlwapiBHost.call_kernel(.MarkShellSharedMapping, handle, 0u64, 2u64, 0u64, 0u64, 0u64)
+        }
+    }
     result
 }
 
@@ -94,6 +100,9 @@ priv fn fn_sh_alloc_shared(
         if ShlwapiBHost.call_kernel(.UnmapViewOfFile, view, 0u64, 0u64, 0u64, 0u64, 0u64) != 0u64 {
             let cur_pid = to_u32(ShlwapiBHost.call_kernel(.GetCurrentProcessId, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64))
             result = fn_sh_map_handle(mut state, section, cur_pid, pid, FILE_MAP_ALL_ACCESS, DUPLICATE_SAME_ACCESS)
+            if result != 0u64 && pid == cur_pid {
+                let _ = ShlwapiBHost.call_kernel(.MarkShellSharedMapping, result, total.to_u64(), 1u64, 0u64, 0u64, 0u64)
+            }
         }
     }
     let _ = ShlwapiBHost.call_kernel(.CloseHandle, section, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -161,6 +170,9 @@ priv fn fn_sh_free_shared(
     if copy == 0u64 {
         WIN_FALSE
     } else {
+        if pid == cur_pid {
+            let _ = ShlwapiBHost.call_kernel(.MarkShellSharedMapping, handle, 0u64, 2u64, 0u64, 0u64, 0u64)
+        }
         to_i32(ShlwapiBHost.call_kernel(.CloseHandle, copy, 0u64, 0u64, 0u64, 0u64, 0u64))
     }
 }

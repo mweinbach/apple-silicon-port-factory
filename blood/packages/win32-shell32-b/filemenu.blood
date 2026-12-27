@@ -1265,6 +1265,37 @@ pub fn file_menu_get_last_selected_item_pidls(
     WIN32_TRUE
 }
 
+priv fn fm_capture_tracked_selection(mut state: Shell32BState, tid: u64, menu: u64, item_va: u64) {
+    if tid == 0u64 || !state.fm_track_sel_by_tid.contains(tid) { return }
+    let cap: FmSelectedRef = if menu != 0u64 && item_va != 0u64 {
+        if state.fm_menus.get_view(menu) is .Some(m) {
+            if m.items.get_view(item_va) is .Some(it) {
+                FmSelectedRef { menu, item_va, gen_id: it.gen_id }
+            } else { FmSelectedRef {} }
+        } else { FmSelectedRef {} }
+    } else { FmSelectedRef {} }
+    let _ = state.fm_track_sel_by_tid.insert(tid, .Some(cap))
+}
+
+priv fn fm_finish_tracked_selection(
+    mut state: Shell32BState,
+    tid: u64,
+    r: HostTrackPopupResult,
+) needs { Shell32BHost } {
+    let pre = state.fm_track_sel_by_tid.remove(tid)
+    if !r.has_selection { return }
+    if pre is .Some(.Some(cap)) {
+        if cap.gen_id != 0u64 { fm_remember(mut state, cap) }
+        return
+    }
+    let found: Option<FmSelectedRef> = if state.fm_menus.get_view(r.popup) is .Some(m) {
+        if m.items.get_view(r.item_data) is .Some(it) {
+            .Some(FmSelectedRef { menu: r.popup, item_va: r.item_data, gen_id: it.gen_id })
+        } else { .None }
+    } else { .None }
+    if found is .Some(s) { fm_remember(mut state, s) }
+}
+
 /// `shell32.dll` `#116` `FileMenu_TrackPopupMenuEx`.
 pub fn file_menu_track_popup_menu_ex(
     mut state: Shell32BState,
@@ -1279,20 +1310,11 @@ pub fn file_menu_track_popup_menu_ex(
         set_last_error(ERR_INVALID_MENU_HANDLE)
         return WIN32_FALSE
     }
+    let tid = Shell32BHost.current_thread_id()
     fm_remember(mut state, FmSelectedRef {})
+    let _ = state.fm_track_sel_by_tid.insert(tid, .None)
     let r = Shell32BHost.track_popup_menu_observed(menu, flags, x, y, owner, params_va)
-    if r.has_selection {
-        let found: Option<FmSelectedRef> = if state.fm_menus.get_view(r.popup) is .Some(m) {
-            if m.items.get_view(r.item_data) is .Some(it) {
-                .Some(FmSelectedRef { menu: r.popup, item_va: r.item_data, gen_id: it.gen_id })
-            } else {
-                .None
-            }
-        } else {
-            .None
-        }
-        if found is .Some(s) { fm_remember(mut state, s) }
-    }
+    fm_finish_tracked_selection(mut state, tid, r)
     r.ret
 }
 

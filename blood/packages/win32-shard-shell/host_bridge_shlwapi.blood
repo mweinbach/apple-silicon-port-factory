@@ -3,6 +3,37 @@
 /// bridging `win32_shlwapi_a` and `win32_shlwapi_b` over `WaveHost` v2.
 namespace win32_shard_shell
 
+// Shared-handle kind tagging `SHAllocShared` anonymous sections (key = handle,
+// native_val = logical byte length including 4-byte hidden header). Shared
+// with `win32-shard-winstor` `ws_w25_scn_snapshot_shared_packet`.
+priv const WB_KIND_W25_SHELL_SHARED: u64 = 0x2506_0025u64
+
+priv fn wb_shlb_mark_shell_shared(handle: u64, arg: u64, mode: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if mode == 0u64 { return wb3a_mark_shell_shared_mapping(handle) }
+    let saved = wb_last_err()
+    defer wb_set_last_err(saved)
+    let empty: [u8; 0] = []
+    if mode == 1u64 {
+        if handle != 0u64 && arg >= 4u64 {
+            let _ = wbc_shared_reg(WB_KIND_W25_SHELL_SHARED, handle, arg, empty)
+        }
+        return 1u64
+    }
+    if mode == 2u64 {
+        if handle != 0u64 { wbc_shared_remove(WB_KIND_W25_SHELL_SHARED, handle) }
+        return 1u64
+    }
+    if mode == 3u64 && handle != 0u64 && arg != 0u64 {
+        if wbc_shared_lookup_extra(WB_KIND_W25_SHELL_SHARED, handle) is .Some((sz, _)) && sz >= 4u64 {
+            let _ = wbc_shared_reg(WB_KIND_W25_SHELL_SHARED, arg, sz, empty)
+        }
+    }
+    1u64
+}
+
 // ---------------------------------------------------------------------------
 // 1. `WaveShlwapiAHost` (`win32-shlwapi-a`, slot `0x08`, 75 methods)
 // ---------------------------------------------------------------------------
@@ -893,7 +924,7 @@ priv layer WaveShlwapiBHost: win32_shlwapi_b.ShlwapiBHost needs {
             .SemTryTake => wb_sem_try_take(a0)
             .MappingSize => wb3a_mapping_size(a0)
             .IsProtectedFromClose => wb3a_is_protected_from_close(a0)
-            .MarkShellSharedMapping => wb3a_mark_shell_shared_mapping(a0)
+            .MarkShellSharedMapping => wb_shlb_mark_shell_shared(a0, a1, a2)
             _ => {
                 let fb: u64 = match op {
                     .GetFileAttributesW | .GetFileSize => 0xFFFF_FFFFu64

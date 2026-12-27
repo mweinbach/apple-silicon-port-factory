@@ -1137,6 +1137,14 @@ priv fn wbw25a2_dispatch_int_bridge(
             .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
         }
         31u64 => {
+            if req.rcx == 8u64 {
+                let .Some(sb) = win32_user32_b.User32BStateLease.take() else { return .StateUnavailable }
+                let r = provide { WaveUser32BHost(sh.share()) } {
+                    win32_user32_b.set_menu_flag_rtl(mut sb, req.rdx)
+                }
+                win32_user32_b.User32BStateLease.put(move sb)
+                return .Replied(port_wave_abi.WaveCallReply.continue_rax(wb_i32(r)))
+            }
             .Replied(port_wave_abi.WaveCallReply.continue_rax(wbw25a2_dlg_proc_slot(sh, req.rcx, req.rdx, req.r8, req.r9, a.arg(4u64))))
         }
         _ => .Fallback

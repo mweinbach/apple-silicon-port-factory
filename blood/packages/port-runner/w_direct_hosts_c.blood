@@ -684,7 +684,21 @@ priv layer RunnerCryptoSec1Host(
         if n <= 1u64 { return "" }
         (try win32_rt_base.read_wstr_u16(sc.0, 512u64)).ok() ?? ""
     }
-    fn cert_name_to_x500_str(_blob_va: u64) -> str { "Unknown" }
+    fn cert_name_to_x500_str(blob_va: u64) -> str {
+        if blob_va == 0u64 { return "Unknown" }
+        // X509_ASN_ENCODING (1), CERT_X500_NAME_STR (3).
+        let q: [u64; 5] = [1u64, blob_va, 3u64, 0u64, 0u64]
+        let cch = wdh_call_u64(h, "crypt32.dll", "CertNameToStrW", q) ?? 0u64
+        if cch <= 1u64 || cch > 16_384u64 { return "Unknown" }
+        let .Some(sc) = wdh_alloc_scratch(cch * 2u64) else { return "Unknown" }
+        defer wdh_free_scratch(sc)
+        port_guest_mem.GuestMemSys.wr_u16(sc.0, 0u16)
+        let g: [u64; 5] = [1u64, blob_va, 3u64, sc.0, cch]
+        let got = wdh_call_u64(h, "crypt32.dll", "CertNameToStrW", g) ?? 0u64
+        if got <= 1u64 { return "Unknown" }
+        let s = (try win32_rt_base.read_wstr_u16(sc.0, cch)).ok() ?? ""
+        if s.is_empty() { "Unknown" } else { s }
+    }
     fn cert_matches_eku(_cert: u64, _target_oid: str) -> bool { false }
     fn oid_init_function_set(name: str) -> u64 {
         let .Some(sc) = wdh_alloc_scratch(name.len() + 2u64) else { return 0u64 }
@@ -897,8 +911,29 @@ priv layer RunnerCryptoSec1Host(
         }
         (res, move restored)
     }
-    fn create_dialog_indirect_param(_hi: u64, _t: u64, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
-    fn create_dialog_param(_hi: u64, _r: u64, _n: str, _par: u64, _p: u64, _lp: i64, _a: bool) -> u64 { 0u64 }
+    fn create_dialog_indirect_param(hi: u64, t: u64, par: u64, p: u64, lp: i64, ansi: bool) -> u64 {
+        let sym = if ansi { "CreateDialogIndirectParamA" } else { "CreateDialogIndirectParamW" }
+        let a: [u64; 5] = [hi, t, par, p, lp.cast_unsigned()]
+        wdh_call_u64(h, "user32.dll", sym, a) ?? 0u64
+    }
+    fn create_dialog_param(hi: u64, r: u64, n: str, par: u64, p: u64, lp: i64, ansi: bool) -> u64 {
+        let sym = if ansi { "CreateDialogParamA" } else { "CreateDialogParamW" }
+        if !n.is_empty() && (r == 0u64 || r > 0xFFFFu64) {
+            let need = if ansi { n.len() + 2u64 } else { n.len() * 2u64 + 4u64 }
+            let .Some(sc) = wdh_alloc_scratch(need) else { return 0u64 }
+            defer wdh_free_scratch(sc)
+            let staged = if ansi {
+                rhc_stage_ascii_z(sc.0, sc.1, n).is_some()
+            } else {
+                wave_stage_utf16z(sc.0, sc.1, n).is_some()
+            }
+            if !staged { return 0u64 }
+            let a: [u64; 5] = [hi, sc.0, par, p, lp.cast_unsigned()]
+            return wdh_call_u64(h, "user32.dll", sym, a) ?? 0u64
+        }
+        let a: [u64; 5] = [hi, r, par, p, lp.cast_unsigned()]
+        wdh_call_u64(h, "user32.dll", sym, a) ?? 0u64
+    }
 }
 
 /// Dispatch `wldap32.dll` exports while holding one loader reference on

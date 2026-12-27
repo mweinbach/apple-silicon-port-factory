@@ -457,11 +457,17 @@ priv fn parse_scheme_host(raw_url: str) -> Result<(str, str, str, bool, bool), i
     if is_dos_drive_prefix(raw_url) {
         return .Ok(("file", "", raw_url.clone(), false, false))
     }
+    let n = raw_url.len()
+    if n >= 2u64 && raw_url.byte(0u64) == '\\' && raw_url.byte(1u64) == '\\' {
+        let auth_end = find_first_of4(raw_url, 2u64, '/', '\\', '?', '#')
+        let (userinfo, raw_host, port) = split_authority(raw_url[2u64..auth_end].clone())
+        let rest = raw_url[auth_end..n].clone()
+        return .Ok(("file", std.text.ascii_lower_str(raw_host), move rest, !userinfo.is_empty(), !port.is_empty()))
+    }
     let .Some(colon) = find_scheme_colon(raw_url) else {
         return .Err(if str_contains_byte(raw_url, ':') { E_INVALIDARG } else { HRESULT_INVALID_RELATIVE_URL })
     }
     let scheme = std.text.ascii_lower_str(raw_url[0u64..colon].clone())
-    let n = raw_url.len()
     if colon + 2u64 < n && raw_url.byte(colon + 1u64) == '/' && raw_url.byte(colon + 2u64) == '/' {
         let auth_start = colon + 3u64
         let auth_end = find_first_of4(raw_url, auth_start, '/', '\\', '?', '#')

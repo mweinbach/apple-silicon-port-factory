@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/comdlg32.rs (Wine 11.23/12.0-rc2).
+// Copyright 1998, 1999 Bertho A. Stultiens, 2005 Steven Edwards for
+// CodeWeavers, and the Wine project authors.
+
+/// Unlocked lease-split dispatchers for `FindText{A,W}`, `ReplaceText{A,W}`,
+/// and `INTERNAL_SLOT_COMDLG_FIND_PROC` (`0xFFFF_4000_AE01_0000`) so modeless
+/// dialog creation and guest hook/owner callbacks never hold `SLOT_T3_TEXT_UI_1`.
+namespace win32_t3_text_ui_1
+
+priv fn find_is_closing_u(id: u32) -> bool needs { Win32T3TextUi1StateLease } {
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return true }
+    let c = match find_idx_by_id(st, id) {
+        .Some(i) => st.find_dialogs[i].closing
+        .None => true
+    }
+    Win32T3TextUi1StateLease.put(move st)
+    c
+}
+
+priv fn find_dialog_init_u(
+    id: u32,
+    hwnd: u64,
+    wp: u64,
+) needs { Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let .Some(st0) = Win32T3TextUi1StateLease.take() else { return }
+    let found = find_idx_by_id(st0, id)
+    if found is .Some(idx) {
+        st0.find_dialogs[idx].hwnd = hwnd
+    }
+    Win32T3TextUi1StateLease.put(move st0)
+    if found.is_none() { return }
+    if !Win32T3TextUi1Host.user32_set_dialog_cleanup(hwnd) {
+        if Win32T3TextUi1StateLease.take() is .Some(st1) {
+            if find_idx_by_id(st1, id) is .Some(i2) {
+                st1.find_dialogs[i2].closing = true
+            }
+            Win32T3TextUi1StateLease.put(move st1)
+        }
+        return
+    }
+    let .Some(st2) = Win32T3TextUi1StateLease.take() else { return }
+    let snap: Option<(Vec<u16>, Vec<u16>, FindReplaceReq, bool, u64)> = if find_idx_by_id(st2, id) is .Some(i3)
+        && st2.find_dialogs[i3].has_initial
+    {
+        st2.find_dialogs[i3].has_initial = false
+        let f = std.mem.replace(mut st2.find_dialogs[i3].init_find, Vec.new())
+        let r = std.mem.replace(mut st2.find_dialogs[i3].init_replace, Vec.new())
+        .Some((move f, move r, find_clone_req(st2.find_dialogs[i3].req), st2.find_dialogs[i3].replace, st2.find_dialogs[i3].original_va))
+    } else {
+        .None
+    }
+    Win32T3TextUi1StateLease.put(move st2)
+    let .Some((init_find, init_replace, req, replace, original_va)) = move snap else { return }
+    let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, EDT1, EM_LIMITTEXT, req.find_len.to_u64(), 0i64)
+    Win32T3TextUi1Host.user32_set_dlg_item_text_w(hwnd, EDT1, init_find.view_of())
+    if replace {
+        let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, EDT2, EM_LIMITTEXT, req.replace_len.to_u64(), 0i64)
+        Win32T3TextUi1Host.user32_set_dlg_item_text_w(hwnd, EDT2, init_replace.view_of())
+    }
+    find_update_buttons(hwnd, replace)
+    let flags = req.flags
+    if (flags & FR_SHOWHELP) == 0u32 {
+        let help = Win32T3TextUi1Host.user32_get_dlg_item(hwnd, HELP_CTRL)
+        if help != 0u64 { Win32T3TextUi1Host.user32_show_window(help, 0i32) }
+    }
+    if !replace {
+        let rids: [i32; 3] = [RAD1, RAD2, GRP1]
+        for k in 0u64..3u64 {
+            let rid = rids[k]
+            if find_configure_ctrl(hwnd, rid, flags, FR_HIDEUPDOWN, FR_NOUPDOWN) && rid != GRP1 {
+                let checked = ((flags & FR_DOWN) != 0u32) == (rid == RAD2)
+                Win32T3TextUi1Host.user32_check_dlg_button(hwnd, rid, if checked { 1u32 } else { 0u32 })
+            }
+        }
+    }
+    if find_configure_ctrl(hwnd, CHX1, flags, FR_HIDEWHOLEWORD, FR_NOWHOLEWORD) {
+        Win32T3TextUi1Host.user32_check_dlg_button(hwnd, CHX1, if (flags & FR_WHOLEWORD) != 0u32 { 1u32 } else { 0u32 })
+    }
+    if find_configure_ctrl(hwnd, CHX2, flags, FR_HIDEMATCHCASE, FR_NOMATCHCASE) {
+        Win32T3TextUi1Host.user32_check_dlg_button(hwnd, CHX2, if (flags & FR_MATCHCASE) != 0u32 { 1u32 } else { 0u32 })
+    }
+    let .Some(st3) = Win32T3TextUi1StateLease.take() else { return }
+    let ok_ready = if find_idx_by_id(st3, id) is .Some(i4) && !st3.find_dialogs[i4].closing {
+        st3.find_dialogs[i4].ready = true
+        true
+    } else {
+        false
+    }
+    Win32T3TextUi1StateLease.put(move st3)
+    if !ok_ready { return }
+    if (flags & FR_ENABLEHOOK) != 0u32 {
+        let hr = Win32T3TextUi1Host.user32_dispatch_wndproc(req.hook, hwnd, WM_INITDIALOG, wp, original_va.cast_signed())
+        if hr == 0i64 { return }
+    }
+    if !find_is_closing_u(id) && Win32T3TextUi1Host.user32_is_window(hwnd) {
+        Win32T3TextUi1Host.user32_show_window(hwnd, 1i32)
+        Win32T3TextUi1Host.user32_update_window(hwnd)
+    }
+}
+
+priv fn find_dialog_publish_u(
+    id: u32,
+    hwnd: u64,
+    action: u32,
+) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let .Some(st0) = Win32T3TextUi1StateLease.take() else { return }
+    let snap: Option<(FindReplaceReq, bool, bool, u64, u32, u32)> = if find_idx_by_id(st0, id) is .Some(idx) {
+        if action == FR_DIALOGTERM {
+            if st0.find_dialogs[idx].closing {
+                .None
+            } else {
+                st0.find_dialogs[idx].closing = true
+                let d = st0.find_dialogs[idx]
+                .Some((find_clone_req(d.req), d.wide, d.replace, d.original_va, d.find_message, d.help_message))
+            }
+        } else {
+            let d = st0.find_dialogs[idx]
+            .Some((find_clone_req(d.req), d.wide, d.replace, d.original_va, d.find_message, d.help_message))
+        }
+    } else {
+        .None
+    }
+    Win32T3TextUi1StateLease.put(move st0)
+    let .Some((req, wide, replace, original_va, find_msg, help_msg)) = snap else { return }
+    let find_bytes: Vec<u8> = Vec.new()
+    let repl_bytes: Vec<u8> = Vec.new()
+    if action == FR_FINDNEXT || action == FR_REPLACE || action == FR_REPLACEALL {
+        find_bytes = find_encode_field(hwnd, EDT1, req.find_len, wide)
+        let min_nul = if wide { 2u64 } else { 1u64 }
+        if find_bytes.len() <= min_nul { return }
+        if action != FR_FINDNEXT {
+            repl_bytes = find_encode_field(hwnd, EDT2, req.replace_len, wide)
+        }
+    }
+    let choices: u32 = 0u32
+    if replace || Win32T3TextUi1Host.user32_is_dlg_button_checked(hwnd, RAD2) == 1u32 { choices = choices | FR_DOWN }
+    if Win32T3TextUi1Host.user32_is_dlg_button_checked(hwnd, CHX1) == 1u32 { choices = choices | FR_WHOLEWORD }
+    if Win32T3TextUi1Host.user32_is_dlg_button_checked(hwnd, CHX2) == 1u32 { choices = choices | FR_MATCHCASE }
+    if (find_is_closing_u(id) && action != FR_DIALOGTERM) || !Win32T3TextUi1Host.user32_is_window(hwnd) {
+        return
+    }
+    let flags_va = original_va + 0x18u64
+    if !is_accessible(original_va, FINDREPLACE_SIZE, false)
+        || !is_accessible(flags_va, 4u64, true)
+        || (!find_bytes.is_empty() && !is_accessible(req.find_va, find_bytes.len(), true))
+        || (!repl_bytes.is_empty() && !is_accessible(req.replace_va, repl_bytes.len(), true))
+    {
+        return
+    }
+    if !find_bytes.is_empty() { let _ = guest_write_bytes(req.find_va, find_bytes.view_of()) }
+    if !repl_bytes.is_empty() { let _ = guest_write_bytes(req.replace_va, repl_bytes.view_of()) }
+    let cur_flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
+    port_guest_mem.GuestMemSys.wr_u32(flags_va, (cur_flags & bitnot32(FR_MASK)) | choices | action)
+    if action == 0u32 {
+        let _ = Win32T3TextUi1Host.user32_send_message_w(req.owner, help_msg, hwnd, original_va.cast_signed())
+    } else {
+        let _ = Win32T3TextUi1Host.user32_send_message_w(req.owner, find_msg, 0u64, original_va.cast_signed())
+    }
+}
+
+priv fn find_dialog_command_u(
+    id: u32,
+    replace: bool,
+    hwnd: u64,
+    ctrl_id: i32,
+    notification: u16,
+) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if notification == EN_CHANGE && ctrl_id == EDT1 {
+        find_update_buttons(hwnd, replace)
+        return
+    }
+    if notification != 0u16 { return }
+    let action: u32 = match ctrl_id {
+        1i32 => FR_FINDNEXT
+        0x0400i32 if replace => FR_REPLACE
+        0x0401i32 if replace => FR_REPLACEALL
+        2i32 => FR_DIALOGTERM
+        0x040Ei32 => 0u32
+        _ => return
+    }
+    find_dialog_publish_u(id, hwnd, action)
+    if action == FR_DIALOGTERM && Win32T3TextUi1Host.user32_is_window(hwnd) {
+        Win32T3TextUi1Host.user32_destroy_window(hwnd)
+    }
+}
+
+priv fn comdlg_find_proc_u(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if hwnd == 0u64 || !Win32T3TextUi1Host.can_invoke_guest_hooks() {
+        return .Handled(0u64)
+    }
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        Win32T3TextUi1StateLease.put(move st)
+        return .Fallback
+    }
+    let found_id: Option<u32> = .None
+    let rev = st.find_dialogs.len()
+    while rev > 0u64 {
+        rev -= 1u64
+        let matched = if msg == WM_INITDIALOG {
+            st.find_dialogs[rev].hwnd == 0u64 && st.find_dialogs[rev].original_va.cast_signed() == lp
+        } else {
+            st.find_dialogs[rev].hwnd == hwnd
+        }
+        if matched {
+            found_id = .Some(st.find_dialogs[rev].id)
+            break
+        }
+    }
+    let info: Option<(u32, FindReplaceReq, bool, bool, bool)> = if found_id is .Some(id) && msg != WM_INITDIALOG {
+        if find_idx_by_id(st, id) is .Some(idx) {
+            let d = st.find_dialogs[idx]
+            let req = find_clone_req(d.req)
+            let replace = d.replace
+            let ready = d.ready
+            let closing = d.closing
+            if msg == WM_DESTROY || msg == WM_NCDESTROY {
+                find_forget_id(mut st, id)
+                closing = true
+            }
+            .Some((id, req, replace, ready, closing))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    Win32T3TextUi1StateLease.put(move st)
+    let .Some(id) = found_id else { return .Handled(0u64) }
+    if msg == WM_INITDIALOG {
+        find_dialog_init_u(id, hwnd, wp)
+        return .Handled(1u64)
+    }
+    let .Some((_, req, replace, ready, closing)) = info else { return .Handled(0u64) }
+    if !ready { return .Handled(0u64) }
+    if closing && (msg == WM_COMMAND || msg == WM_CLOSE) { return .Handled(1u64) }
+    if (req.flags & FR_ENABLEHOOK) != 0u32 {
+        let handled = Win32T3TextUi1Host.user32_dispatch_wndproc(req.hook, hwnd, msg, wp, lp)
+        if handled != 0i64 { return .Handled(i64_to_rax(handled)) }
+    }
+    if find_is_closing_u(id) { return .Handled(0u64) }
+    if msg == WM_COMMAND {
+        find_dialog_command_u(id, replace, hwnd, low_u16(wp).to_i32(), low_u16(wp >> 16u64))
+        return .Handled(1u64)
+    }
+    if msg == WM_CLOSE {
+        find_dialog_command_u(id, replace, hwnd, IDCANCEL_CTRL, 0u16)
+        return .Handled(1u64)
+    }
+    .Handled(0u64)
+}
+
+priv fn find_finish_err_u(err: u32) -> TextUi1UnlockedResult needs { Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if Win32T3TextUi1StateLease.take() is .Some(st) {
+        st.last_commdlg_err = err
+        Win32T3TextUi1StateLease.put(move st)
+    }
+    Win32T3TextUi1Host.set_commdlg_extended_error(err)
+    .Handled(0u64)
+}
+
+priv fn comdlg_find_show_u(
+    original_va: u64,
+    wide: bool,
+    replace: bool,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let .Some(st0) = Win32T3TextUi1StateLease.take() else { return .StateUnavailable }
+    if st0.destroyed {
+        Win32T3TextUi1StateLease.put(move st0)
+        return .Fallback
+    }
+    st0.last_commdlg_err = 0u32
+    let proc_va = internal_va(st0, INTERNAL_SLOT_COMDLG_FIND_PROC)
+    Win32T3TextUi1StateLease.put(move st0)
+    Win32T3TextUi1Host.set_commdlg_extended_error(0u32)
+
+    if !is_accessible(original_va, 4u64, false) { return find_finish_err_u(CDERR_INITIALIZATION) }
+    if port_guest_mem.GuestMemSys.rd_u32(original_va).to_u64() != FINDREPLACE_SIZE {
+        return find_finish_err_u(CDERR_STRUCTSIZE)
+    }
+    if !is_accessible(original_va, FINDREPLACE_SIZE, false) || !is_accessible(original_va + 0x18u64, 4u64, true) {
+        return find_finish_err_u(CDERR_INITIALIZATION)
+    }
+    let req = find_read_req(original_va)
+    if !Win32T3TextUi1Host.user32_is_window(req.owner) { return find_finish_err_u(CDERR_DIALOGFAILURE) }
+    if req.find_len == 0u16 { return find_finish_err_u(FRERR_BUFFERLENGTHZERO) }
+    let .Some(find_units) = find_read_field(req.find_va, req.find_len, wide) else {
+        return find_finish_err_u(FRERR_BUFFERLENGTHZERO)
+    }
+    let repl_units: Vec<u16> = if replace {
+        let .Some(ru) = find_read_field(req.replace_va, req.replace_len, wide) else {
+            return find_finish_err_u(FRERR_BUFFERLENGTHZERO)
+        }
+        move ru
+    } else {
+        Vec.new()
+    }
+    let find_msg = Win32T3TextUi1Host.user32_register_window_message_w("commdlg_FindReplace")
+    let help_msg = Win32T3TextUi1Host.user32_register_window_message_w("commdlg_help")
+    if find_msg == 0u32 || help_msg == 0u32 { return find_finish_err_u(CDERR_REGISTERMSGFAIL) }
+    if (req.flags & FR_ENABLEHOOK) != 0u32
+        && (req.hook == 0u64
+            || req.hook == proc_va
+            || !Win32T3TextUi1Host.user32_valid_dialog_proc(req.hook)
+            || !Win32T3TextUi1Host.can_invoke_guest_hooks())
+    {
+        return find_finish_err_u(CDERR_NOHOOK)
+    }
+    if (req.flags & FR_ENABLETEMPLATEHANDLE) != 0u32 && req.instance == 0u64 {
+        return find_finish_err_u(CDERR_NOHINSTANCE)
+    }
+    let req_copy = find_clone_req(req)
+    let .Some(st1) = Win32T3TextUi1StateLease.take() else { return .StateUnavailable }
+    let id = st1.next_find_dialog_id
+    st1.next_find_dialog_id = if id >= MAX_U32_HANDLE { 1u32 } else { id + 1u32 }
+    st1.find_dialogs.push(FindDialogRecord {
+        id, original_va, req: move req, wide, replace,
+        find_message: find_msg, help_message: help_msg,
+        hwnd: 0u64, has_initial: true,
+        init_find: move find_units, init_replace: move repl_units,
+        ready: false, closing: false,
+    })
+    Win32T3TextUi1StateLease.put(move st1)
+
+    let hmod = Win32T3TextUi1Host.module_get_handle("comdlg32.dll")
+    let pre_err: u32 = 0u32
+    let created = CreatedDialog { hwnd: 0u64, init_dispatched: false, init_wparam: 0u64 }
+    if (req_copy.flags & FR_ENABLETEMPLATEHANDLE) != 0u32 {
+        let handle = req_copy.instance
+        if Win32T3TextUi1Host.global_is_handle(handle) {
+            let data = Win32T3TextUi1Host.global_lock(handle)
+            if data == 0u64 {
+                pre_err = CDERR_LOCKRESFAILURE
+            } else {
+                let sz = Win32T3TextUi1Host.global_size(handle)
+                created = Win32T3TextUi1Host.user32_create_modeless_dialog_va(
+                    hmod, data, sz, req_copy.owner, proc_va, original_va.cast_signed(),
+                )
+                Win32T3TextUi1Host.global_unlock(handle)
+            }
+        } else {
+            let data = Win32T3TextUi1Host.module_lock_resource(handle)
+            if Win32T3TextUi1Host.accessible_host_end(data, false) is .Some(end_va) && data != 0u64 && end_va >= data {
+                created = Win32T3TextUi1Host.user32_create_modeless_dialog_va(
+                    hmod, data, end_va - data, req_copy.owner, proc_va, original_va.cast_signed(),
+                )
+            } else {
+                pre_err = CDERR_LOCKRESFAILURE
+            }
+        }
+    } else if (req_copy.flags & FR_ENABLETEMPLATE) != 0u32 {
+        if req_copy.template_va == 0u64 || (req_copy.instance == 0u64 && !Win32T3TextUi1Host.has_loader()) {
+            pre_err = CDERR_FINDRESFAILURE
+        } else {
+            let hres = if wide {
+                Win32T3TextUi1Host.module_find_resource_w(req_copy.instance, req_copy.template_va, RT_DIALOG)
+            } else {
+                Win32T3TextUi1Host.module_find_resource_a(req_copy.instance, req_copy.template_va, RT_DIALOG)
+            }
+            if hres == 0u64 {
+                pre_err = CDERR_FINDRESFAILURE
+            } else {
+                let sz = Win32T3TextUi1Host.module_sizeof_resource(req_copy.instance, hres).to_u64()
+                let loaded = Win32T3TextUi1Host.module_load_resource(req_copy.instance, hres)
+                if loaded == 0u64 {
+                    pre_err = CDERR_LOADRESFAILURE
+                } else {
+                    let data = Win32T3TextUi1Host.module_lock_resource(loaded)
+                    if data == 0u64 {
+                        pre_err = CDERR_LOCKRESFAILURE
+                    } else {
+                        created = Win32T3TextUi1Host.user32_create_modeless_dialog_va(
+                            req_copy.instance, data, sz, req_copy.owner, proc_va, original_va.cast_signed(),
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        let tmpl = standard_find_template(replace)
+        created = Win32T3TextUi1Host.user32_create_modeless_dialog_bytes(
+            hmod, tmpl.view_of(), req_copy.owner, proc_va, original_va.cast_signed(),
+        )
+    }
+
+    if pre_err == 0u32 && created.hwnd != 0u64 && !created.init_dispatched {
+        let need_init = if Win32T3TextUi1StateLease.take() is .Some(sti) {
+            let ni = match find_idx_by_id(sti, id) {
+                .Some(i2) => sti.find_dialogs[i2].hwnd == 0u64
+                .None => false
+            }
+            Win32T3TextUi1StateLease.put(move sti)
+            ni
+        } else {
+            false
+        }
+        if need_init {
+            find_dialog_init_u(id, created.hwnd, created.init_wparam)
+        }
+    }
+    let ok = if pre_err != 0u32 || created.hwnd == 0u64 || !Win32T3TextUi1Host.user32_is_window(created.hwnd) {
+        false
+    } else if Win32T3TextUi1StateLease.take() is .Some(stc) {
+        let good = match find_idx_by_id(stc, id) {
+            .Some(i3) => stc.find_dialogs[i3].hwnd == created.hwnd && !stc.find_dialogs[i3].closing
+            .None => false
+        }
+        Win32T3TextUi1StateLease.put(move stc)
+        good
+    } else {
+        false
+    }
+    if !ok {
+        if created.hwnd != 0u64 && Win32T3TextUi1Host.user32_is_window(created.hwnd) {
+            Win32T3TextUi1Host.user32_destroy_window(created.hwnd)
+        }
+        if Win32T3TextUi1StateLease.take() is .Some(stf) {
+            find_forget_id(mut stf, id)
+            Win32T3TextUi1StateLease.put(move stf)
+        }
+        return find_finish_err_u(if pre_err != 0u32 { pre_err } else { CDERR_DIALOGFAILURE })
+    }
+    .Handled(created.hwnd)
+}

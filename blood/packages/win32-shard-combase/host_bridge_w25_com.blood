@@ -14,8 +14,37 @@ priv const WB_W25_REGDB_E_CLASSNOTREG: i32 = -0x7FFB_FEACi32 // 0x80040154
 priv const WB_W25_INFINITE: u32 = 0xFFFF_FFFFu32
 priv const WB_W25_MWMO_WAITALL: u32 = 0x1u32
 priv const WB_W25_MWMO_ALERTABLE: u32 = 0x2u32
+priv const WB_W25_MWMO_INPUTAVAILABLE: u32 = 0x4u32
+priv const WB_W25_QS_POSTMESSAGE: u32 = 0x0008u32
+priv const WB_W25_QS_ALLPOSTMESSAGE: u32 = 0x0100u32
 priv const WB_W25_WAIT_SLICE_MS: u32 = 5u32
 priv const WB_W25_SLOT_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+priv fn wb_w25_pv_alloc(bytes: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let want = if bytes == 0u64 { 1u64 } else { bytes }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_ALLOC)
+    req.subop = 1u64
+    req.a2 = want
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK { .Some(rep.r0) } else { .None }
+}
+
+priv fn wb_w25_pv_free(ptr: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ptr == 0u64 { return }
+    let saved = wb_get_last_error()
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_HEAP_FREE)
+    req.subop = 1u64
+    req.a2 = ptr
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = port_wave_abi.host_call(mut req, mut rep)
+    wb_set_last_error(saved)
+}
 
 priv fn wb_w25_shared_take(
     kind: u64,
@@ -208,9 +237,17 @@ priv fn wb_msg_wait_interleaved(
     }
     defer wb_scratch_free(sc)
 
+    // `port-runner` masks `MsgWaitForMultipleObjectsEx` `wake_mask` with `0x1CFF`
+    // (`QS_ALLINPUT`), dropping `QS_ALLPOSTMESSAGE` (`0x0100`). Pair it with
+    // `QS_POSTMESSAGE` (`0x0008`) so posted STA DDE messages still wake the wait.
+    let eff_wake: u32 = if (wake_mask & WB_W25_QS_ALLPOSTMESSAGE) != 0u32 {
+        wake_mask | WB_W25_QS_POSTMESSAGE
+    } else {
+        wake_mask
+    }
     let wait_all = (flags & WB_W25_MWMO_WAITALL) != 0u32
-    if wake_mask == 0u32 || (n > 0u64 && wait_all) {
-        let args: [u64; 5] = [n, sc.0, timeout_ms.to_u64(), wake_mask.to_u64(), flags.to_u64()]
+    if eff_wake == 0u32 || (n > 0u64 && wait_all) {
+        let args: [u64; 5] = [n, sc.0, timeout_ms.to_u64(), eff_wake.to_u64(), flags.to_u64()]
         return wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, args) ?? WB_WAIT_FAILED.to_u64())
     }
     let msg_flags: u64 = (flags & (std.u32.MAX ^ WB_W25_MWMO_WAITALL)).to_u64()
@@ -225,7 +262,7 @@ priv fn wb_msg_wait_interleaved(
                 if first && timeout_ms == 0u32 {
                     slice_ms = 0u32
                 } else if elapsed >= timeout_ms.to_u64() {
-                    let m0: [u64; 5] = [0u64, 0u64, 0u64, wake_mask.to_u64(), msg_flags]
+                    let m0: [u64; 5] = [0u64, 0u64, 0u64, eff_wake.to_u64(), msg_flags]
                     let r_end = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, m0) ?? WB_WAIT_FAILED.to_u64())
                     return if r_end == 0u32 || r_end == 0xC0u32 { r_end } else { WB_WAIT_TIMEOUT }
                 } else {
@@ -233,7 +270,7 @@ priv fn wb_msg_wait_interleaved(
                     if rem < slice_ms.to_u64() { slice_ms = rem.to_u32() }
                 }
             }
-            let margs: [u64; 5] = [0u64, 0u64, slice_ms.to_u64(), wake_mask.to_u64(), msg_flags]
+            let margs: [u64; 5] = [0u64, 0u64, slice_ms.to_u64(), eff_wake.to_u64(), msg_flags]
             let mr = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, margs) ?? WB_WAIT_FAILED.to_u64())
             if mr != WB_WAIT_TIMEOUT { return mr }
             if !infinite && first && timeout_ms == 0u32 { return WB_WAIT_TIMEOUT }
@@ -242,6 +279,7 @@ priv fn wb_msg_wait_interleaved(
     }
 
     let alertable: u64 = if (flags & WB_W25_MWMO_ALERTABLE) != 0u32 { 1u64 } else { 0u64 }
+    let want_input_avail = (flags & WB_W25_MWMO_INPUTAVAILABLE) != 0u32
 
     // Non-blocking handle check first so already-signaled handles keep Win32 priority.
     let w0: [u64; 5] = [n, sc.0, 0u64, 0u64, alertable]
@@ -249,9 +287,24 @@ priv fn wb_msg_wait_interleaved(
     if r0 != WB_WAIT_TIMEOUT { return r0 }
 
     loop (first: bool = true) {
-        let margs: [u64; 5] = [0u64, 0u64, 0u64, wake_mask.to_u64(), msg_flags]
+        let margs: [u64; 5] = [0u64, 0u64, 0u64, eff_wake.to_u64(), msg_flags]
         let mr = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 7u64, margs) ?? WB_WAIT_FAILED.to_u64())
-        if mr == 0u32 { return n.to_u32() }
+        if mr == 0u32 {
+            if !want_input_avail {
+                let y_ms: u64 = if infinite {
+                    1u64
+                } else {
+                    let now_ms = (wb_mono_ns() ?? 0u64) / 1_000_000u64
+                    let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+                    if elapsed >= timeout_ms.to_u64() { return WB_WAIT_TIMEOUT }
+                    1u64
+                }
+                let wy: [u64; 5] = [n, sc.0, 0u64, y_ms, alertable]
+                let yr = wb_u32_lo(wb_fwd(port_wave_abi.WAVE_OP_HANDLE_WAIT_MULTIPLE, 0u64, wy) ?? WB_WAIT_FAILED.to_u64())
+                if yr != WB_WAIT_TIMEOUT { return yr }
+            }
+            return n.to_u32()
+        }
         if mr == 0xC0u32 { return 0xC0u32 } // WAIT_IO_COMPLETION
 
         let slice_ms = WB_W25_WAIT_SLICE_MS

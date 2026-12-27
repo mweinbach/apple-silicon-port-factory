@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/combase/verifier457.rs (retail Win10/11
+// x64 combase.dll COM Application Verifier thread-state exports).
+// Copyright (C) 2026 Apple Silicon Port Factory contributors.
+
+/// Unlocked (`CombaseCStateLease`) dispatchers for `CoVrfGetThreadState`,
+/// `CoVrfCheckThreadState`, and `CoVrfReleaseThreadState` so guest verifier
+/// callbacks (`VerifierQueryRuntimeFlags` / `VerifierStopMessage`) may safely
+/// re-enter `combase.dll` without `BUSY re-entrant` collisions.
+namespace win32_combase_c
+
+priv fn vrf_leave_depth_u(tid: u32) needs { CombaseCStateLease } {
+    if CombaseCStateLease.take() is .Some(st) {
+        vrf_leave_depth(mut st, tid)
+        CombaseCStateLease.put(move st)
+    }
+}
+
+priv fn view_alloc_zero_u(bytes: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+} {
+    let req = if bytes == 0u64 { 1u64 } else { bytes }
+    if CombaseCHost.process_view_alloc(req) is .Handled(p) { return p }
+    let .Some(st) = CombaseCStateLease.take() else { return 0u64 }
+    let p = priv_alloc_zero(mut st, req)
+    if p != 0u64 { let _ = st.view_fallback_ptrs.insert(p) }
+    CombaseCStateLease.put(move st)
+    p
+}
+
+priv fn view_free_u(ptr: u64) needs {
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+} {
+    if ptr == 0u64 { return }
+    if CombaseCStateLease.take() is .Some(st) {
+        let was_fb = st.view_fallback_ptrs.remove(ptr)
+        if was_fb { priv_free(mut st, ptr) }
+        CombaseCStateLease.put(move st)
+        if was_fb { return }
+    }
+    CombaseCHost.process_view_free(ptr)
+}
+
+priv fn active_verifier_module_u() -> Option<VerifierModuleId> needs {
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+} {
+    let saved_err = CombaseCHost.last_error()
+    defer CombaseCHost.set_last_error(saved_err)
+    let peb_va = CombaseCHost.current_peb()
+    if peb_va == 0u64 || !readable_range(peb_va + PEB_NT_GLOBAL_FLAG, 4u64) {
+        return .None
+    }
+    let global_flags = port_guest_mem.GuestMemSys.rd_u32(peb_va + PEB_NT_GLOBAL_FLAG)
+    if (global_flags & FLG_APPLICATION_VERIFIER) == 0u32 {
+        return .None
+    }
+    let .Some(verifier) = CombaseCHost.lookup_verifier_module() else {
+        return .None
+    }
+    if verifier.hmod == 0u64 || (verifier.hmod & 3u64) != 0u64 {
+        return .None
+    }
+    let .Some(query_target) = CombaseCHost.resolve_verifier_proc(clone_vrf_module(verifier), "VerifierQueryRuntimeFlags") else {
+        return .None
+    }
+    if validate_function(query_target).is_err() {
+        return .None
+    }
+    let stage = view_alloc_zero_u(8u64)
+    if stage == 0u64 {
+        return .None
+    }
+    let args: [u64; 2] = [stage, stage + 4u64]
+    let raw = invoke_target_unlocked(query_target, args)
+    let live = CombaseCHost.is_verifier_module_live(clone_vrf_module(verifier))
+    let verifying = if live && readable_range(stage, 8u64) {
+        port_guest_mem.GuestMemSys.rd_u32(stage)
+    } else {
+        0u32
+    }
+    let flags = if live && readable_range(stage, 8u64) {
+        port_guest_mem.GuestMemSys.rd_u32(stage + 4u64)
+    } else {
+        0u32
+    }
+    view_free_u(stage)
+    let .Some(rv) = raw else { return .None }
+    let status = (rv & 0xFFFF_FFFFu64).to_u32()
+    if !live || status != 0u32 || verifying == 0u32 || (flags & RTL_VRF_FLG_COM_CHECKS) == 0u32 {
+        return .None
+    }
+    if !read_ifeo_verify_thread_state_default_true() {
+        return .None
+    }
+    if !CombaseCHost.is_verifier_module_live(clone_vrf_module(verifier)) {
+        return .None
+    }
+    .Some(move verifier)
+}
+
+priv fn report_verifier_stop_u(
+    verifier: VerifierModuleId,
+    code: u64,
+    message: str,
+    param1: u64,
+    desc1: str,
+    param2: u64,
+    desc2: str,
+    param3: u64,
+    desc3: str,
+    param4: u64,
+    desc4: str,
+) needs { port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease } {
+    let saved_err = CombaseCHost.last_error()
+    defer CombaseCHost.set_last_error(saved_err)
+    if !CombaseCHost.is_verifier_module_live(clone_vrf_module(verifier)) {
+        return
+    }
+    let .Some(stop_target) = CombaseCHost.resolve_verifier_proc(verifier, "VerifierStopMessage") else {
+        return
+    }
+    if validate_function(stop_target).is_err() {
+        return
+    }
+    let .Some(st) = CombaseCStateLease.take() else { return }
+    let m_va = intern_vrf_cstr(mut st, message)
+    let d1_va = intern_vrf_cstr(mut st, desc1)
+    let d2_va = intern_vrf_cstr(mut st, desc2)
+    let d3_va = intern_vrf_cstr(mut st, desc3)
+    let d4_va = intern_vrf_cstr(mut st, desc4)
+    CombaseCStateLease.put(move st)
+    let args: [u64; 10] = [code, m_va, param1, d1_va, param2, d2_va, param3, d3_va, param4, d4_va]
+    let _ = invoke_target_unlocked(stop_target, args)
+}
+
+priv fn co_vrf_get_thread_state_u(
+    ppv_state: u64,
+) -> CombaseCUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+} {
+    if ppv_state == 0u64 || !writable_range(ppv_state, 8u64) {
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let out_gen = CombaseCHost.span_generation(ppv_state, 8u64)
+    port_guest_mem.GuestMemSys.wr_u64(ppv_state, 0u64)
+
+    let tid = CombaseCHost.current_thread_id()
+    let .Some(st0) = CombaseCStateLease.take() else { return .StateUnavailable }
+    let entered = vrf_enter_depth(mut st0, tid)
+    CombaseCStateLease.put(move st0)
+    if !entered { return .Handled(res_i32(E_UNEXPECTED)) }
+    defer vrf_leave_depth_u(tid)
+
+    if active_verifier_module_u().is_none() {
+        return .Handled(res_i32(S_OK))
+    }
+
+    let teb_va = CombaseCHost.current_teb()
+    let existing_tls: u64 = if teb_va != 0u64 && readable_range(teb_va + TEB_RESERVED_FOR_OLE, 8u64) {
+        port_guest_mem.GuestMemSys.rd_u64(teb_va + TEB_RESERVED_FOR_OLE)
+    } else {
+        0u64
+    }
+    if existing_tls == 0u64 {
+        let (tls_hr, _ptr) = CombaseCHost.tls_alloc_data()
+        if tls_hr < 0i32 { return .Handled(res_i32(E_OUTOFMEMORY)) }
+    } else {
+        CombaseCHost.tls_refresh()
+    }
+
+    let snap = capture_live_thread_state()
+    let .Some(st_cap) = CombaseCStateLease.take() else { return .StateUnavailable }
+    let full = st_cap.vrf_live_states.len() >= MAX_VRF_LIVE_STATES
+    CombaseCStateLease.put(move st_cap)
+    if full { return .Handled(res_i32(E_OUTOFMEMORY)) }
+
+    let raw_va = view_alloc_zero_u(THREAD_STATE_BLOCK_SIZE)
+    if raw_va == 0u64 { return .Handled(res_i32(E_OUTOFMEMORY)) }
+    port_guest_mem.GuestMemSys.wr_u32(raw_va, snap.com_inits)
+    port_guest_mem.GuestMemSys.wr_u32(raw_va + 0x04u64, snap.ole_inits)
+    guest_write_guid_raw(raw_va + 0x08u64, snap.context_id)
+    port_guest_mem.GuestMemSys.wr_u64(raw_va + 0x18u64, snap.service_ctx_ptr)
+
+    if !span_live(ppv_state, 8u64, true, out_gen) {
+        view_free_u(raw_va)
+        return .Handled(res_i32(E_POINTER))
+    }
+    let .Some(st_ins) = CombaseCStateLease.take() else {
+        view_free_u(raw_va)
+        return .StateUnavailable
+    }
+    if st_ins.vrf_live_states.len() >= MAX_VRF_LIVE_STATES {
+        CombaseCStateLease.put(move st_ins)
+        view_free_u(raw_va)
+        return .Handled(res_i32(E_OUTOFMEMORY))
+    }
+    st_ins.vrf_live_states.insert(
+        raw_va,
+        SavedThreadState {
+            com_inits: snap.com_inits
+            ole_inits: snap.ole_inits
+            context_id: snap.context_id
+            in_service_domain: snap.in_service_domain
+        },
+    )
+    CombaseCStateLease.put(move st_ins)
+    port_guest_mem.GuestMemSys.wr_u64(ppv_state, raw_va)
+    .Handled(res_i32(S_OK))
+}
+
+priv fn co_vrf_check_thread_state_u(
+    pv_state: u64,
+) -> CombaseCUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+} {
+    let tid = CombaseCHost.current_thread_id()
+    let .Some(st0) = CombaseCStateLease.take() else { return .StateUnavailable }
+    let entered = vrf_enter_depth(mut st0, tid)
+    CombaseCStateLease.put(move st0)
+    if !entered { return .Handled(res_i32(E_UNEXPECTED)) }
+    defer vrf_leave_depth_u(tid)
+
+    let .Some(verifier) = active_verifier_module_u() else {
+        return .Handled(res_i32(S_OK))
+    }
+    if pv_state == 0u64 {
+        return .Handled(res_i32(S_OK))
+    }
+    let .Some(st_get) = CombaseCStateLease.take() else { return .StateUnavailable }
+    let saved_opt = st_get.vrf_live_states.get_cloned(pv_state)
+    CombaseCStateLease.put(move st_get)
+    let .Some(saved) = saved_opt else {
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+
+    let teb_va = CombaseCHost.current_teb()
+    let tls_ptr: u64 = if teb_va != 0u64 && readable_range(teb_va + TEB_RESERVED_FOR_OLE, 8u64) {
+        port_guest_mem.GuestMemSys.rd_u64(teb_va + TEB_RESERVED_FOR_OLE)
+    } else {
+        0u64
+    }
+    if tls_ptr == 0u64 {
+        report_verifier_stop_u(
+            verifier, STOP_OLE32_UNLOADED,
+            "ole32 has been unloaded and re-loaded",
+            0u64, "", 0u64, "", 0u64, "", 0u64, "",
+        )
+        return .Handled(res_i32(S_FALSE))
+    }
+
+    let cur = capture_live_thread_state()
+    let mismatch = false
+    if cur.ole_inits != saved.ole_inits {
+        report_verifier_stop_u(
+            clone_vrf_module(verifier), STOP_OLEINIT_MISMATCH,
+            "The number of OleInits on this thread has changed",
+            cur.ole_inits.to_u64(), "Current number of OleInits",
+            saved.ole_inits.to_u64(), "Old number of OleInits",
+            0u64, "Stack unavailable", 0u64, "Stack unavailable",
+        )
+        mismatch = true
+    }
+    if cur.com_inits != saved.com_inits && !mismatch {
+        report_verifier_stop_u(
+            clone_vrf_module(verifier), STOP_COINIT_MISMATCH,
+            "The number of CoInits on this thread has changed",
+            cur.com_inits.to_u64(), "Current number of CoInits",
+            saved.com_inits.to_u64(), "Old number of CoInits",
+            0u64, "Stack unavailable", 0u64, "Stack unavailable",
+        )
+        mismatch = true
+    }
+    if cur.context_id != saved.context_id {
+        if saved.in_service_domain {
+            let msg = if cur.in_service_domain {
+                "Unbalanced call to CoEnterServiceDomain detected"
+            } else {
+                "Unbalanced call to CoLeaveServiceDomain detected"
+            }
+            report_verifier_stop_u(
+                clone_vrf_module(verifier), STOP_SERVICE_DOMAIN_MISMATCH,
+                msg,
+                cur.current_ctx_ptr, "Current object context (ole32!CObjectContext)",
+                0u64, "Stack unavailable", 0u64, "Stack unavailable", 0u64, "",
+            )
+        } else if cur.in_service_domain {
+            report_verifier_stop_u(
+                clone_vrf_module(verifier), STOP_SERVICE_DOMAIN_MISMATCH,
+                "Unbalanced call to CoEnterServiceDomain detected",
+                cur.current_ctx_ptr, "Current object context (ole32!CObjectContext)",
+                0u64, "Stack unavailable", 0u64, "Stack unavailable", 0u64, "",
+            )
+        } else {
+            report_verifier_stop_u(
+                clone_vrf_module(verifier), STOP_COINIT_MISMATCH,
+                "This thread has been uninitialized and re-initialized",
+                cur.com_inits.to_u64(), "Current number of CoInits",
+                0u64, "", 0u64, "Stack unavailable", 0u64, "Stack unavailable",
+            )
+        }
+        mismatch = true
+    }
+    .Handled(res_i32(if mismatch { S_FALSE } else { S_OK }))
+}
+
+priv fn co_vrf_release_thread_state_u(
+    pv_state: u64,
+) -> CombaseCUnlockedResult needs {
+    port_guest_mem.GuestMemSys, CombaseCHost, CombaseCStateLease
+} {
+    if pv_state == 0u64 { return .Handled(res_u32(0u32)) }
+    let .Some(st) = CombaseCStateLease.take() else { return .StateUnavailable }
+    let removed = st.vrf_live_states.remove(pv_state).is_some()
+    CombaseCStateLease.put(move st)
+    if removed { view_free_u(pv_state) }
+    .Handled(res_u32(0u32))
+}
