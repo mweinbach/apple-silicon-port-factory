@@ -37,7 +37,8 @@ test "inetcomm_ext_lease_fallback_unavailable_and_null_args" {
         let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
         let bg_va = DISPATCH_BASE + 15u64 * DISPATCH_STRIDE
         provide { TestInetcommLease(slot.share()) } {
-            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE + 2u64 * DISPATCH_STRIDE, z) is .Fallback
+            assert try_dispatch_unlocked(DISPATCH_BASE, z) is .StateUnavailable
             assert try_dispatch_unlocked(bg_va, Win64Args.from_regs(0x20000u64, 0x20010u64, 0u64, 0u64, 0u64)) is .StateUnavailable
             assert try_dispatch_unlocked(bg_va, z) is .Handled(_)
         }
@@ -56,7 +57,21 @@ test "inetcomm_ext_lease_fallback_unavailable_and_null_args" {
         // Forged own-vtable object must be rejected cleanly without trapping or hanging.
         assert call_com_slot(mut st, obj, 0u32, 0u64, 0u64, 0u64, 0u64, 0u64) == E_INVALIDARG
         provide { TestInetcommLease(slot.share()) } {
+            let z = Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)
+            let save_va = DISPATCH_BASE + (12u64 * DISPATCH_STRIDE)
+            let gfn_va = DISPATCH_BASE + (1u64 * DISPATCH_STRIDE)
+            let .Some(sb_va) = vtable_slot_va(IFACE_CALLBACKS, CB_SLOT_HEADLESS_SAVE_BRIDGE) else {
+                st.destroy()
+                assert false
+                return
+            }
+            assert try_dispatch_unlocked(save_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(gfn_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(sb_va, z) is .StateUnavailable
             InetcommExtStateLease.put(move st)
+            assert try_dispatch_unlocked(save_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(gfn_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(sb_va, z) is .Handled(0u64)
             assert try_dispatch_unlocked(bg_va, Win64Args.from_regs(obj, 0x100u64, 0u64, 0u64, 0u64)) is .Handled(_)
             let .Some(back) = InetcommExtStateLease.take() else {
                 assert false
@@ -64,6 +79,8 @@ test "inetcomm_ext_lease_fallback_unavailable_and_null_args" {
             }
             back.destroy()
             InetcommExtStateLease.put(move back)
+            assert try_dispatch_unlocked(save_va, z) is .Fallback
+            assert try_dispatch_unlocked(sb_va, z) is .Fallback
             assert try_dispatch_unlocked(bg_va, Win64Args.from_regs(obj, 0x100u64, 0u64, 0u64, 0u64)) is .Fallback
         }
         if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {

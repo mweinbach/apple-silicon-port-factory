@@ -249,17 +249,23 @@ priv fn reg_cmd_invoke_ul(this: u64, psia: u64, pbc: u64) -> WinStorageCUnlocked
     .Handled(hresult_to_rax(hr))
 }
 
-/// Dispatch `CRegDataDrivenCommand` `Invoke` and `Release` thunks without
-/// holding the `WinStorageCState` slot across outbound COM callbacks.
+/// Dispatch `CRegDataDrivenCommand` `Invoke` / `Release` thunks,
+/// `STORAGE_SHConfirmOperation` (export `15`), and `CB_CONFIRM_DLG_PROC_VA`
+/// without holding the `WinStorageCState` slot across outbound COM or modal
+/// dialog callbacks.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinStorageCUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    if va == DISPATCH_BASE + 15u64 * DISPATCH_STRIDE {
+        return storage_sh_confirm_operation_ul(a.rcx, a.rdx, a.r8)
+    }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
     match slot {
         2u64 | 13u64 => reg_cmd_release_ul(a.rcx)
         8u64 | 19u64 => reg_cmd_invoke_ul(a.rcx, a.rdx, a.r8)
+        CB_CONFIRM_DLG_PROC_SLOT => dispatch_confirm_dialog_proc_ul(a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed())
         _ => .Fallback
     }
 }

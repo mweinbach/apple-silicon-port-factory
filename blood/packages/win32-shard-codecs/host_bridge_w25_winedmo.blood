@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 live host bridge for `win32_t3_mf_codecs_4` `winedmo_av_*` (6
+/// methods), backed by the native MP4/MOV demuxer (`WAVE_OP_DSTORAGE_CODEC_OP`
+/// subops `57` and `58`). Non-MP4 containers (including RIFF/WAVE and
+/// unseekable streams) return `STATUS_NOT_SUPPORTED` without consuming the
+/// stream so `winedmo_create` falls through to its pure-Blood WAV reader.
+///
+/// Reserved shared-handle `kind` IDs (strictly inside `0x250A_0010..=0x250A_001F`):
+/// - `WC_KIND_WINEDMO_SESS` (`0x250A_0010`): `handle -> (blob_va, blob_len)`
+/// - `WC_KIND_WINEDMO_SEQ`  (`0x250A_0011`): `0 -> (next_handle, 0)`
+namespace win32_shard_codecs
+
+priv const WC_KIND_WINEDMO_SESS: u64 = 0x250A_0010u64
+priv const WC_KIND_WINEDMO_SEQ: u64 = 0x250A_0011u64
+
+priv const WC_WINEDMO_HDR_BYTES: u64 = 16u64
+priv const WC_WINEDMO_ENTRY_BYTES: u64 = 32u64
+priv const WC_WINEDMO_CHUNK: u64 = 65_536u64
+priv const WC_WINEDMO_MAX_BLOB: u64 = 32u64 * 1024u64 * 1024u64
+priv const WC_HEAP_ZERO_MEMORY: u64 = 0x0000_0008u64
+
+priv const WC_MEDIATYPE_AUDIO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7364_7561u32, data2: 0x0000u16, data3: 0x0010u16, data4: WC_SUBTYPE_D4
+}
+priv const WC_MEDIATYPE_VIDEO: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x7364_6976u32, data2: 0x0000u16, data3: 0x0010u16, data4: WC_SUBTYPE_D4
+}
+
+priv fn wc_winedmo_heap_alloc(bytes: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let a: [u64; 3] = [0u64, WC_HEAP_ZERO_MEMORY, bytes]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_HEAP_ALLOC, 0u64, a)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { .Some(rep.r0) } else { .None }
+}
+
+priv fn wc_winedmo_heap_free(ptr: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if ptr == 0u64 { return }
+    let a: [u64; 3] = [0u64, 0u64, ptr]
+    let _ = wc_op(port_wave_abi.WAVE_OP_HEAP_FREE, 0u64, a)
+}
+
+priv fn wc_winedmo_next_handle() -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let prev = match wc_shared_lookup(WC_KIND_WINEDMO_SEQ, 0u64) {
+        .Some((v, _)) => v
+        .None => 0u64
+    }
+    let next = (prev + 1u64) & 0x00FF_FFFF_FFFF_FFFFu64
+    let id = if next == 0u64 { 1u64 } else { next }
+    wc_shared_reg(WC_KIND_WINEDMO_SEQ, 0u64, id, 0u64)
+    id
+}
+
+priv fn wc_winedmo_av_available() -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let empty: [u64; 0] = []
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 57u64, empty)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wc_winedmo_av_supports(mime: str) -> bool needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    if !wc_winedmo_av_available() { return false }
+    mime == "video/mp4"
+        || mime == "audio/mp4"
+        || mime == "video/quicktime"
+        || mime == "audio/x-m4a"
+        || mime == "video/x-m4v"
+}
+
+priv fn wc_winedmo_is_isobmff(hdr: [u8]) -> bool {
+    if hdr.len() < 8u64 { return false }
+    let b4 = hdr[4u64]
+    let b5 = hdr[5u64]
+    let b6 = hdr[6u64]
+    let b7 = hdr[7u64]
+    (b4 == 'f' && b5 == 't' && b6 == 'y' && b7 == 'p')
+        || (b4 == 'm' && b5 == 'o' && b6 == 'o' && b7 == 'v')
+        || (b4 == 'm' && b5 == 'd' && b6 == 'a' && b7 == 't')
+        || (b4 == 'f' && b5 == 'r' && b6 == 'e' && b7 == 'e')
+        || (b4 == 's' && b5 == 'k' && b6 == 'i' && b7 == 'p')
+        || (b4 == 'w' && b5 == 'i' && b6 == 'd' && b7 == 'e')
+}
+
+priv fn wc_winedmo_seek_zero(stream_va: u64, seek_fn: u64, pos_va: u64) needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    port_guest_mem.GuestMemSys.wr_u64(pos_va, 0u64)
+    let a: [u64; 2] = [stream_va, pos_va]
+    let _ = wc_call_guest(seek_fn, a)
+}
+
+priv fn wc_winedmo_read_chunk(
+    stream_va: u64,
+    read_fn: u64,
+    buf_va: u64,
+    sz_va: u64,
+    want: u32,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    port_guest_mem.GuestMemSys.wr_u32(sz_va, want)
+    let a: [u64; 3] = [stream_va, buf_va, sz_va]
+    let .Some(r) = wc_call_guest(read_fn, a) else { return .None }
+    if (r & 0xFFFF_FFFFu64).to_u32().cast_signed() != win32_t3_mf_codecs_4.STATUS_SUCCESS {
+        return .None
+    }
+    let got = port_guest_mem.GuestMemSys.rd_u32(sz_va)
+    if got > want { return .None }
+    .Some(got)
+}
+
+priv fn wc_winedmo_build_track(t: win32_t3_mf_codecs_4.DemuxTrackMeta) -> win32_t3_mf_codecs_4.WinedmoTrackInfo {
+    if t.track_type == 1u32 {
+        let (cid, tag): (i32, u32) = if t.codec_name == "avc1" {
+            (win32_t3_mf_codecs_4.AV_CODEC_ID_H264, 0x3163_7661u32)
+        } else if t.codec_name == "hev1" {
+            (0i32, 0x3176_6568u32)
+        } else {
+            (0i32, 0u32)
+        }
+        let ar = win32_t3_mf_codecs_4.AvRational { num: 1i32, den: 1i32 }
+        let fps = win32_t3_mf_codecs_4.AvRational { num: 0i32, den: 0i32 }
+        let w = std.num.min(t.width, 65_535u64).to_i32()
+        let h = std.num.min(t.height, 65_535u64).to_i32()
+        match win32_t3_mf_codecs_4.winedmo_build_video_format(cid, 0i32, tag, w, h, ar, fps, t.codec_private.view_of()) {
+            .Some(fb) => win32_t3_mf_codecs_4.WinedmoTrackInfo {
+                has_format: true, major_type: WC_MEDIATYPE_VIDEO, format_bytes: move fb, language: .None, title: .None
+            }
+            .None => win32_t3_mf_codecs_4.WinedmoTrackInfo {
+                has_format: false, major_type: WC_MEDIATYPE_VIDEO, format_bytes: [], language: .None, title: .None
+            }
+        }
+    } else {
+        let (cid, tag): (i32, u32) = if t.codec_name == "aac" {
+            (win32_t3_mf_codecs_4.AV_CODEC_ID_AAC, 0x00FFu32)
+        } else if t.codec_name == "mp3" {
+            (win32_t3_mf_codecs_4.AV_CODEC_ID_MP3, 0x0055u32)
+        } else if t.codec_name == "pcm" {
+            (0i32, if t.bits_per_sample == 32u32 { 3u32 } else { 1u32 })
+        } else {
+            (0i32, 0u32)
+        }
+        let sr_f = std.f32.from_bits(t.sample_rate_bits)
+        let sr = if sr_f > 0.0f32 && sr_f < 1_000_000.0f32 { sr_f.to_i32() } else { 0i32 }
+        let ch = std.num.min(t.channels, 64u32).to_i32()
+        let bits = std.num.min(t.bits_per_sample, 64u32).to_i32()
+        match win32_t3_mf_codecs_4.winedmo_build_audio_format(cid, tag, ch, 0u32, sr, 0i64, bits, 0i32, t.codec_private.view_of()) {
+            .Some(fb) => win32_t3_mf_codecs_4.WinedmoTrackInfo {
+                has_format: true, major_type: WC_MEDIATYPE_AUDIO, format_bytes: move fb, language: .None, title: .None
+            }
+            .None => win32_t3_mf_codecs_4.WinedmoTrackInfo {
+                has_format: false, major_type: WC_MEDIATYPE_AUDIO, format_bytes: [], language: .None, title: .None
+            }
+        }
+    }
+}
+
+priv fn wc_winedmo_av_open(
+    stream_va: u64,
+    stream_size: u64,
+    _url_units: [u16],
+) -> Result<win32_t3_mf_codecs_4.WinedmoOpenInfo, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let unsup = win32_t3_mf_codecs_4.STATUS_NOT_SUPPORTED
+    if stream_va < WC_MIN_USER_VA || stream_size == std.u64.MAX || stream_size < 12u64 || stream_size > WC_MAX_MEDIA_IO {
+        return .Err(unsup)
+    }
+    let .Ok(seek_fn) = try port_guest_mem.probe_ld64(stream_va) else { return .Err(unsup) }
+    let .Ok(read_fn) = try port_guest_mem.probe_ld64(stream_va + 8u64) else { return .Err(unsup) }
+    // Require seekable callback so non-MP4 streams (e.g. RIFF/WAVE) can be
+    // rewound cleanly without losing bytes.
+    if seek_fn == 0u64 || read_fn == 0u64 { return .Err(unsup) }
+
+    let .Some(ctl) = wc_scratch_alloc(16u64) else { return .Err(win32_t3_mf_codecs_4.STATUS_NO_MEMORY) }
+    defer wc_scratch_free(ctl)
+    let .Some(chunk_va) = wc_winedmo_heap_alloc(WC_WINEDMO_CHUNK) else {
+        return .Err(win32_t3_mf_codecs_4.STATUS_NO_MEMORY)
+    }
+    defer wc_winedmo_heap_free(chunk_va)
+
+    let sz_va = ctl.0
+    let pos_va = ctl.0 + 8u64
+    let data = Vec.with_capacity<u8>(stream_size)
+    let tmp = Vec.zeroed_u8(WC_WINEDMO_CHUNK)
+    let first_want = std.num.min(12u64, stream_size).to_u32()
+    let .Some(first_got) = wc_winedmo_read_chunk(stream_va, read_fn, chunk_va, sz_va, first_want) else {
+        wc_winedmo_seek_zero(stream_va, seek_fn, pos_va)
+        return .Err(unsup)
+    }
+    if first_got < 8u32 {
+        wc_winedmo_seek_zero(stream_va, seek_fn, pos_va)
+        return .Err(unsup)
+    }
+    port_guest_mem.GuestMemSys.read_into(chunk_va, mut tmp.view_of_mut(), first_got.to_u64())
+    if !wc_winedmo_is_isobmff(tmp.view_of()) {
+        wc_winedmo_seek_zero(stream_va, seek_fn, pos_va)
+        return .Err(unsup)
+    }
+    for i in 0u64..first_got.to_u64() { data.push(tmp[i]) }
+    while data.len() < stream_size {
+        let want = std.num.min(stream_size - data.len(), WC_WINEDMO_CHUNK).to_u32()
+        let .Some(got) = wc_winedmo_read_chunk(stream_va, read_fn, chunk_va, sz_va, want) else {
+            wc_winedmo_seek_zero(stream_va, seek_fn, pos_va)
+            return .Err(unsup)
+        }
+        if got == 0u32 { break }
+        port_guest_mem.GuestMemSys.read_into(chunk_va, mut tmp.view_of_mut(), got.to_u64())
+        for i in 0u64..got.to_u64() { data.push(tmp[i]) }
+    }
+
+    let empty_moov: [u8; 0] = []
+    let demux = match wc_media_demux_buffer(1u32, data.view_of(), empty_moov, 0u64, false, 0u64) {
+        .Ok(d) => move d
+        .Err(_) => {
+            wc_winedmo_seek_zero(stream_va, seek_fn, pos_va)
+            return .Err(unsup)
+        }
+    }
+    let has_video = false
+    let track_ids = Vec.with_capacity<u64>(demux.tracks.len())
+    let tracks = Vec.with_capacity<win32_t3_mf_codecs_4.WinedmoTrackInfo>(demux.tracks.len())
+    for i in 0u64..demux.tracks.len() {
+        let t = demux.tracks[i]
+        if t.track_type == 1u32 { has_video = true }
+        track_ids.push(t.track_id)
+        tracks.push(wc_winedmo_build_track(t))
+    }
+    let pcnt = demux.packets.len()
+    let data_total: u64 = 0u64
+    for i in 0u64..pcnt {
+        let pl = demux.packets[i].data.len()
+        if pl > WC_WINEDMO_MAX_BLOB || data_total > WC_WINEDMO_MAX_BLOB - pl {
+            return .Err(win32_t3_mf_codecs_4.STATUS_NO_MEMORY)
+        }
+        data_total += pl
+    }
+    let table_bytes = pcnt * WC_WINEDMO_ENTRY_BYTES
+    if table_bytes > WC_WINEDMO_MAX_BLOB || WC_WINEDMO_HDR_BYTES + table_bytes > WC_WINEDMO_MAX_BLOB - data_total {
+        return .Err(win32_t3_mf_codecs_4.STATUS_NO_MEMORY)
+    }
+    let blob_len = WC_WINEDMO_HDR_BYTES + table_bytes + data_total
+    let .Some(blob_va) = wc_winedmo_heap_alloc(blob_len) else {
+        return .Err(win32_t3_mf_codecs_4.STATUS_NO_MEMORY)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(blob_va, pcnt.to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(blob_va + 4u64, 0u32)
+    port_guest_mem.GuestMemSys.wr_u64(blob_va + 8u64, 0u64)
+    let cur_off = WC_WINEDMO_HDR_BYTES + table_bytes
+    for i in 0u64..pcnt {
+        let p = demux.packets[i]
+        let sidx: u32 = 0u32
+        for ti in 0u64..track_ids.len() {
+            if track_ids[ti] == p.track_id { sidx = ti.to_u32(); break }
+        }
+        let ts_ms = std.f32.from_bits(p.timestamp_ms_bits).to_f64()
+        let pts_hns: i64 = if ts_ms >= 0.0f64 && ts_ms < 9.0e14f64 {
+            (ts_ms * 10_000.0f64).to_i64()
+        } else {
+            win32_t3_mf_codecs_4.AV_NOPTS_VALUE
+        }
+        let e = blob_va + WC_WINEDMO_HDR_BYTES + i * WC_WINEDMO_ENTRY_BYTES
+        port_guest_mem.GuestMemSys.wr_u32(e + 0u64, sidx)
+        port_guest_mem.GuestMemSys.wr_u32(e + 4u64, if p.is_keyframe != 0u8 { 1u32 } else { 0u32 })
+        port_guest_mem.GuestMemSys.wr_u64(e + 8u64, pts_hns.cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u64(e + 16u64, cur_off)
+        port_guest_mem.GuestMemSys.wr_u32(e + 24u64, p.data.len().to_u32())
+        if !p.data.is_empty() {
+            port_guest_mem.GuestMemSys.write_from(blob_va + cur_off, p.data.view_of(), p.data.len())
+            cur_off += p.data.len()
+        }
+    }
+    let dur_s = std.f64.from_bits(demux.duration_secs_bits)
+    let dur_hns: i64 = if dur_s > 0.0f64 && dur_s < 9.0e11f64 {
+        (dur_s * 10_000_000.0f64).to_i64()
+    } else {
+        0i64
+    }
+    let handle = wc_winedmo_next_handle()
+    wc_shared_reg(WC_KIND_WINEDMO_SESS, handle, blob_va, blob_len)
+    let mime = if has_video { "video/mp4" } else { "audio/mp4" }
+    .Ok(win32_t3_mf_codecs_4.WinedmoOpenInfo {
+        handle, duration_hns: dur_hns, mime, tracks: move tracks,
+    })
+}
+
+priv fn wc_winedmo_av_read(
+    handle: u64,
+) -> Result<win32_t3_mf_codecs_4.WinedmoPacketInfo, i32> needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some((blob_va, blob_len)) = wc_shared_lookup(WC_KIND_WINEDMO_SESS, handle) else {
+        return .Err(win32_t3_mf_codecs_4.STATUS_INVALID_HANDLE)
+    }
+    if blob_va == 0u64 || blob_len < WC_WINEDMO_HDR_BYTES {
+        return .Err(win32_t3_mf_codecs_4.STATUS_INVALID_HANDLE)
+    }
+    let pcnt = port_guest_mem.GuestMemSys.rd_u32(blob_va)
+    let cur = port_guest_mem.GuestMemSys.rd_u32(blob_va + 4u64)
+    if cur >= pcnt { return .Err(win32_t3_mf_codecs_4.STATUS_END_OF_FILE) }
+    let e = blob_va + WC_WINEDMO_HDR_BYTES + cur.to_u64() * WC_WINEDMO_ENTRY_BYTES
+    let stream = port_guest_mem.GuestMemSys.rd_u32(e + 0u64)
+    let is_key = port_guest_mem.GuestMemSys.rd_u32(e + 4u64) != 0u32
+    let pts = port_guest_mem.GuestMemSys.rd_u64(e + 8u64).cast_signed()
+    let doff = port_guest_mem.GuestMemSys.rd_u64(e + 16u64)
+    let dlen = port_guest_mem.GuestMemSys.rd_u32(e + 24u64).to_u64()
+    if doff > blob_len || dlen > blob_len - doff {
+        return .Err(win32_t3_mf_codecs_4.STATUS_UNSUCCESSFUL)
+    }
+    let data = Vec.zeroed_u8(dlen)
+    if dlen > 0u64 {
+        port_guest_mem.GuestMemSys.read_into(blob_va + doff, mut data.view_of_mut(), dlen)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(blob_va + 4u64, cur + 1u32)
+    .Ok(win32_t3_mf_codecs_4.WinedmoPacketInfo {
+        stream, pts, dts: pts, duration: win32_t3_mf_codecs_4.AV_NOPTS_VALUE, is_key, data: move data,
+    })
+}
+
+priv fn wc_winedmo_av_seek(handle: u64, time_hns: i64) -> i32 needs {
+    port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys,
+} {
+    let .Some((blob_va, blob_len)) = wc_shared_lookup(WC_KIND_WINEDMO_SESS, handle) else {
+        return win32_t3_mf_codecs_4.STATUS_INVALID_HANDLE
+    }
+    if blob_va == 0u64 || blob_len < WC_WINEDMO_HDR_BYTES {
+        return win32_t3_mf_codecs_4.STATUS_INVALID_HANDLE
+    }
+    let pcnt = port_guest_mem.GuestMemSys.rd_u32(blob_va)
+    let best_key: u32 = 0u32
+    let saw_key = false
+    let best_any: u32 = 0u32
+    for i in 0u32..pcnt {
+        let e = blob_va + WC_WINEDMO_HDR_BYTES + i.to_u64() * WC_WINEDMO_ENTRY_BYTES
+        let is_key = port_guest_mem.GuestMemSys.rd_u32(e + 4u64) != 0u32
+        let pts = port_guest_mem.GuestMemSys.rd_u64(e + 8u64).cast_signed()
+        if pts != win32_t3_mf_codecs_4.AV_NOPTS_VALUE && pts <= time_hns {
+            best_any = i
+            if is_key { best_key = i; saw_key = true }
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u32(blob_va + 4u64, if saw_key { best_key } else { best_any })
+    win32_t3_mf_codecs_4.STATUS_SUCCESS
+}
+
+priv fn wc_winedmo_av_close(handle: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wc_shared_remove(WC_KIND_WINEDMO_SESS, handle) is .Some((blob_va, _)) {
+        wc_winedmo_heap_free(blob_va)
+    }
+}

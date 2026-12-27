@@ -41,7 +41,9 @@ test "winstorage_f_lease_fallback_unavailable_and_handled" {
         let copy_va = COM_VTABLE_BASE + 42u64 * DISPATCH_STRIDE
         let res_va = COM_VTABLE_BASE + 54u64 * DISPATCH_STRIDE
         provide { TestWsfLease(slot.share()) } {
+            let keys_va = DISPATCH_BASE + 6u64 * DISPATCH_STRIDE
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(keys_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(get_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(rel_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(hm_va, z) is .StateUnavailable
@@ -50,7 +52,9 @@ test "winstorage_f_lease_fallback_unavailable_and_handled" {
         }
         let st = WinStorageFState.new()
         provide { TestWsfLease(slot.share()) } {
+            let keys_va = DISPATCH_BASE + 6u64 * DISPATCH_STRIDE
             WinStorageFStateLease.put(move st)
+            assert try_dispatch_unlocked(keys_va, z) is .Handled(_)
             assert try_dispatch_unlocked(get_va, z) is .Handled(_)
             assert try_dispatch_unlocked(rel_va, z) is .Handled(_)
             assert try_dispatch_unlocked(hm_va, z) is .Handled(_)
@@ -60,8 +64,18 @@ test "winstorage_f_lease_fallback_unavailable_and_handled" {
                 assert false
                 return
             }
-            back.destroy()
+            assert back.keys_reentrancy_depth == 0u32
+            back.keys_reentrancy_depth = KEYS_MAX_REENTRANCY_DEPTH
             WinStorageFStateLease.put(move back)
+            assert try_dispatch_unlocked(keys_va, z) is .Handled(v) && v == hr_rax(E_UNEXPECTED)
+            let .Some(back2) = WinStorageFStateLease.take() else {
+                assert false
+                return
+            }
+            back2.keys_reentrancy_depth = 0u32
+            back2.destroy()
+            WinStorageFStateLease.put(move back2)
+            assert try_dispatch_unlocked(keys_va, z) is .Fallback
             assert try_dispatch_unlocked(get_va, z) is .Fallback
         }
         if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {

@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/mfplat/host115.rs.
+// Copyright Apple Silicon Port Factory contributors.
+
+/// Unlocked `MfplatBStateLease` completion hooks for async `ISocket` and
+/// `ISocketListener` operations (`0xFFFF_4000_38F0_0070` / `0xFFFF_4000_38F0_0080`).
+/// Drops the `0x38` slot lease before publishing `IMFAsyncResult` and releasing
+/// the retained reference so `IMFAsyncCallback::Invoke` can re-enter `End*`
+/// without hitting `BUSY`.
+namespace win32_mfplat_b
+
+/// Internal synthetic VA for unlocked `complete_socket_op`.
+pub const PEER_COMPLETE_SOCKET_OP_VA: u64 = 0xFFFF_4000_38F0_0070u64
+/// Internal synthetic VA for unlocked `complete_accept_op`.
+pub const PEER_COMPLETE_ACCEPT_OP_VA: u64 = 0xFFFF_4000_38F0_0080u64
+/// Internal synthetic VA for the shard-side async Winsock worker callback.
+pub const PEER_SOCKET_WORKER_VA: u64 = 0xFFFF_4000_38F0_0090u64
+
+/// Complete a pending `ISocket` async op without holding `MfplatBStateLease`
+/// across `mf_publish_and_invoke_async` or `IUnknown::Release`.
+/// Returns `.StateUnavailable` when `SLOT_MFPLAT_B` is currently contended.
+pub fn complete_socket_op_unlocked(
+    op_id: u64,
+    status: i32,
+    bytes: u32,
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+    let .Some(state) = MfplatBStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        MfplatBStateLease.put(move state)
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let .Some(result_va) = state.socket_op_by_id.remove(op_id) else {
+        MfplatBStateLease.put(move state)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let .Some(op) = state.socket_ops.remove(result_va) else {
+        MfplatBStateLease.put(move state)
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let callback_va = op.callback_va
+    let generation = op.generation
+    if op.phase is .Pending {
+        release_io_permit(mut state, op.permit_bytes)
+        op.phase = .Ready { status, bytes }
+    }
+    let final_status = match op.phase {
+        .Ready { status: s, .. } => s
+        _ => status
+    }
+    let final_bytes = match op.phase {
+        .Ready { bytes: b, .. } => b
+        _ => bytes
+    }
+    state.socket_ops.insert(result_va, move op)
+    let cb_ok = validate_async_callback(state, callback_va) >= 0i32
+    MfplatBStateLease.put(move state)
+
+    let hr: i32 = if MfplatBHost.active_generation() != .Some(generation) {
+        MF_E_SHUTDOWN
+    } else if !cb_ok {
+        E_POINTER
+    } else {
+        MfplatBHost.mf_publish_and_invoke_async(result_va, callback_va, final_status, final_bytes, generation)
+    }
+    com_release_unlocked(result_va)
+    .Handled(res_i32(hr))
+}
+
+/// Complete a pending `ISocketListener` accept op without holding
+/// `MfplatBStateLease` across `mf_publish_and_invoke_async` or `Release`.
+/// Returns `.StateUnavailable` when `SLOT_MFPLAT_B` is currently contended
+/// (leaving `accepted_sock` open for the caller to retry).
+pub fn complete_accept_op_unlocked(
+    op_id: u64,
+    accepted_sock: u64,
+    status: i32,
+) -> MfplatBUnlockedResult needs { port_guest_mem.GuestMemSys, MfplatBHost, MfplatBStateLease } {
+    let .Some(state) = MfplatBStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        MfplatBStateLease.put(move state)
+        if accepted_sock != INVALID_SOCKET && accepted_sock != 0u64 {
+            let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+        }
+        return .Handled(res_i32(MF_E_SHUTDOWN))
+    }
+    let .Some(result_va) = state.accept_op_by_id.remove(op_id) else {
+        MfplatBStateLease.put(move state)
+        if accepted_sock != INVALID_SOCKET && accepted_sock != 0u64 {
+            let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+        }
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let .Some(op) = state.accept_ops.remove(result_va) else {
+        MfplatBStateLease.put(move state)
+        if accepted_sock != INVALID_SOCKET && accepted_sock != 0u64 {
+            let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+        }
+        return .Handled(res_i32(E_INVALIDARG))
+    }
+    let callback_va = op.callback_va
+    let generation = op.generation
+    if op.phase is .Pending {
+        release_io_permit(mut state, 0u64)
+        if status < 0i32 || accepted_sock == INVALID_SOCKET {
+            if accepted_sock != INVALID_SOCKET && accepted_sock != 0u64 {
+                let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+            }
+            op.phase = .ReadyErr(if status < 0i32 { status } else { E_FAIL })
+        } else {
+            let peer_ok = match MfplatBHost.wsa_getpeername(accepted_sock) {
+                .Ok(pb) => match parse_sockaddr_bytes(pb.view_of()) {
+                    .Ok(p) => sockaddr_is_loopback(p)
+                    .Err(_) => false
+                }
+                .Err(_) => false
+            }
+            if !peer_ok {
+                let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                op.phase = .ReadyErr(hresult_from_win32(WSAEACCES))
+            } else {
+                let _ = MfplatBHost.wsa_ioctlsocket_u32(accepted_sock, FIONBIO_I32, 1u32)
+                match MfplatBHost.wsa_getsockname(accepted_sock) {
+                    .Ok(lb) => match parse_sockaddr_bytes(lb.view_of()) {
+                        .Ok(b) => {
+                            if !sockaddr_is_loopback(b) || b.family != op.family {
+                                let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                                op.phase = .ReadyErr(hresult_from_win32(WSAEACCES))
+                            } else {
+                                let wrc = MfplatBHost.wsa_startup()
+                                if wrc != 0u32 {
+                                    let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                                    op.phase = .ReadyErr(hresult_from_win32(wrc))
+                                } else {
+                                    op.bound_local = move b
+                                    op.wsa_held = true
+                                    op.phase = .ReadyOk { sock: accepted_sock }
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                            op.phase = .ReadyErr(hresult_from_win32(WSAEACCES))
+                        }
+                    }
+                    .Err(code) => {
+                        let _ = MfplatBHost.wsa_closesocket(accepted_sock)
+                        op.phase = .ReadyErr(hresult_from_win32(code))
+                    }
+                }
+            }
+        }
+    }
+    let final_status: i32 = match op.phase {
+        .ReadyOk { .. } => S_OK
+        .ReadyErr(hr) => hr
+        _ => status
+    }
+    state.accept_ops.insert(result_va, move op)
+    let cb_ok = validate_async_callback(state, callback_va) >= 0i32
+    MfplatBStateLease.put(move state)
+
+    let hr: i32 = if MfplatBHost.active_generation() != .Some(generation) {
+        MF_E_SHUTDOWN
+    } else if !cb_ok {
+        E_POINTER
+    } else {
+        MfplatBHost.mf_publish_and_invoke_async(result_va, callback_va, final_status, 0u32, generation)
+    }
+    com_release_unlocked(result_va)
+    .Handled(res_i32(hr))
+}

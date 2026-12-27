@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25 async Winsock worker bridge for `win32_mfplat_b` `ISocket` and
+/// `ISocketListener` (`host115_sock.blood`).
+///
+/// Reserved shared-handle `kind` ID (strictly inside `0x2509_0010..=0x2509_001F`):
+/// - `WMF_KIND_SOCK_EPOCH` (`0x2509_0010`): `sock -> (close_epoch, 0)`
+/// Reuses existing `WMF_KIND_SOCKET_OP` (`0x250A_0007`): `op_id -> (pkt_va, generation)`.
+namespace win32_shard_mf
+
+priv const WMF_KIND_SOCK_EPOCH: u64 = 0x2509_0010u64
+priv const WMF_SOCK_PKT_HDR: u64 = 0x48u64
+priv const WMF_SOCK_MAX_PAYLOAD: u64 = 16u64 * 1024u64 * 1024u64
+priv const WMF_SOCK_MAX_REMOTE: u64 = 128u64
+priv const WMF_SOCK_POLL_SLICE_MS: u64 = 0u64
+priv const WMF_SOCK_COMPLETE_RETRIES: u64 = 5000u64
+priv const WMF_HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
+
+priv const WMF_OP_CONNECT: u32 = 0u32
+priv const WMF_OP_SEND: u32 = 1u32
+priv const WMF_OP_MULTI_SEND: u32 = 2u32
+priv const WMF_OP_MULTI_SEND_TO: u32 = 3u32
+priv const WMF_OP_RECV: u32 = 4u32
+priv const WMF_OP_RECV_FROM: u32 = 5u32
+priv const WMF_OP_ACCEPT: u32 = 6u32
+
+priv const WMF_WIN_POLLERR: u16 = 0x0001u16
+priv const WMF_WIN_POLLNVAL: u16 = 0x0004u16
+priv const WMF_WIN_POLLOUT: u16 = 0x0010u16
+priv const WMF_WIN_POLLIN: u16 = 0x0300u16
+
+priv const WMF_SO_ERROR: i32 = 0x1007i32
+priv const WMF_WSA_OPERATION_ABORTED: u32 = 995u32
+priv const WMF_WSAEINTR: u32 = 10004u32
+priv const WMF_WSAEWOULDBLOCK: u32 = 10035u32
+priv const WMF_WSAEINPROGRESS: u32 = 10036u32
+priv const WMF_WSAEALREADY: u32 = 10037u32
+priv const WMF_WSAEISCONN: u32 = 10056u32
+
+priv fn wmf_sock_epoch(sock: u64) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    match wmf_shared_lookup(WMF_KIND_SOCK_EPOCH, sock) {
+        .Some((ep, _)) => ep
+        .None => 0u64
+    }
+}
+
+priv fn wmf_sock_bump_epoch(sock: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if sock == 0u64 || sock == win32_mfplat_b.INVALID_SOCKET { return }
+    let next = wmf_sock_epoch(sock) + 1u64
+    let _ = wmf_shared_reg(WMF_KIND_SOCK_EPOCH, sock, next, 0u64)
+}
+
+priv fn wmf_sock_sleep_ms(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ms: u64,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let a: [u64; 1] = [ms]
+    let _ = wmf_call_export(sh, WMF_BAND_MFPLAT_B, "kernel32.dll", "Sleep", a, mut rep)
+}
+
+priv fn wmf_sock_submit_packet(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op_id: u64,
+    sock: u64,
+    generation: u64,
+    kind_code: u32,
+    proto_or_fam: u32,
+    flags: u32,
+    payload: [u8],
+    remote: [u8],
+    recv_buf_va: u64,
+    recv_len: u32,
+    remote_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if payload.len() > WMF_SOCK_MAX_PAYLOAD || remote.len() > WMF_SOCK_MAX_REMOTE {
+        return WMF_E_INVALIDARG
+    }
+    let total = WMF_SOCK_PKT_HDR + payload.len() + remote.len()
+    let .Some(pkt) = wmf_heap_alloc(total, WMF_HEAP_ZERO_MEMORY) else {
+        return win32_abi_core.E_OUTOFMEMORY
+    }
+    if pkt == 0u64 { return win32_abi_core.E_OUTOFMEMORY }
+    let epoch = wmf_sock_epoch(sock)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x00u64, op_id)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x08u64, sock)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x10u64, epoch)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x18u64, generation)
+    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x20u64, kind_code)
+    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x24u64, proto_or_fam)
+    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x28u64, recv_len)
+    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x2Cu64, payload.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x30u64, remote.len().to_u32())
+    port_guest_mem.GuestMemSys.wr_u32(pkt + 0x34u64, flags)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x38u64, recv_buf_va)
+    port_guest_mem.GuestMemSys.wr_u64(pkt + 0x40u64, remote_out_va)
+    if !payload.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(pkt + WMF_SOCK_PKT_HDR, payload, payload.len())
+    }
+    if !remote.is_empty() {
+        port_guest_mem.GuestMemSys.write_from(pkt + WMF_SOCK_PKT_HDR + payload.len(), remote, remote.len())
+    }
+    let _ = wmf_shared_reg(WMF_KIND_SOCKET_OP, op_id, pkt, generation)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ta: [u64; 3] = [win32_mfplat_b.PEER_SOCKET_WORKER_VA, op_id, 0u64]
+    let rc = wmf_call_export(sh, WMF_BAND_MFPLAT_B, "kernel32.dll", "TrySubmitThreadpoolCallback", ta, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        return win32_abi_core.S_OK
+    }
+    let _ = wmf_shared_remove(WMF_KIND_SOCKET_OP, op_id)
+    let _ = wmf_heap_free(pkt)
+    WMF_E_FAIL
+}
+
+priv fn wmf_submit_socket_op_full(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op_id: u64,
+    sock: u64,
+    protocol: i32,
+    flags: u32,
+    kind: win32_mfplat_b.SocketOpKind,
+    payload: [u8],
+    remote: [u8],
+    recv_buf_va: u64,
+    recv_len: u32,
+    remote_out_va: u64,
+    generation: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if op_id == 0u64 || sock == 0u64 || sock == win32_mfplat_b.INVALID_SOCKET {
+        return WMF_E_INVALIDARG
+    }
+    let .Some((gen, cnt, _, _)) = wmf_rtwq_read_plat() else { return WMF_HR_SHUTDOWN }
+    if cnt == 0u32 || gen != generation { return WMF_HR_SHUTDOWN }
+    if kind is .Connect | .MultipleSendTo {
+        if !wmf_sockaddr_is_loopback(remote) {
+            return win32_abi_core.hresult_from_win32(WMF_WSAEACCES)
+        }
+    }
+    if wmf_probe_socket(sock) is .Err(wsa) {
+        return win32_abi_core.hresult_from_win32(wsa)
+    }
+    let kc: u32 = match kind {
+        .Connect => WMF_OP_CONNECT
+        .Send => WMF_OP_SEND
+        .MultipleSend => WMF_OP_MULTI_SEND
+        .MultipleSendTo => WMF_OP_MULTI_SEND_TO
+        .Receive => WMF_OP_RECV
+        .ReceiveFrom => WMF_OP_RECV_FROM
+    }
+    wmf_sock_submit_packet(
+        sh, op_id, sock, generation, kc, protocol.cast_unsigned(), flags,
+        payload, remote, recv_buf_va, recv_len, remote_out_va,
+    )
+}
+
+priv fn wmf_submit_accept_op_full(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op_id: u64,
+    listen_sock: u64,
+    family: u16,
+    generation: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if op_id == 0u64 || listen_sock == 0u64 || listen_sock == win32_mfplat_b.INVALID_SOCKET {
+        return WMF_E_INVALIDARG
+    }
+    if family != 2u16 && family != 23u16 { return WMF_E_INVALIDARG }
+    let .Some((gen, cnt, _, _)) = wmf_rtwq_read_plat() else { return WMF_HR_SHUTDOWN }
+    if cnt == 0u32 || gen != generation { return WMF_HR_SHUTDOWN }
+    if wmf_probe_socket(listen_sock) is .Err(wsa) {
+        return win32_abi_core.hresult_from_win32(wsa)
+    }
+    let empty: [u8; 0] = []
+    wmf_sock_submit_packet(
+        sh, op_id, listen_sock, generation, WMF_OP_ACCEPT, family.to_u32(), 0u32,
+        empty, empty, 0u64, 0u32, 0u64,
+    )
+}
+
+priv fn wmf_sock_check_alive(
+    sock: u64,
+    epoch: u64,
+    generation: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wmf_sock_epoch(sock) != epoch {
+        return win32_abi_core.hresult_from_win32(WMF_WSA_OPERATION_ABORTED)
+    }
+    match wmf_rtwq_read_plat() {
+        .Some((gen, cnt, _, _)) => if cnt == 0u32 || gen != generation { WMF_HR_SHUTDOWN } else { win32_abi_core.S_OK }
+        .None => WMF_HR_SHUTDOWN
+    }
+}
+
+priv fn wmf_sock_wait_ready(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    epoch: u64,
+    generation: u64,
+    events: u16,
+) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(32u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
+    defer wmf_free_scratch(sc)
+    loop {
+        let alive = wmf_sock_check_alive(sock, epoch, generation)
+        if alive < 0i32 { return .Err(alive) }
+        port_guest_mem.GuestMemSys.wr_u64(sc.0, sock)
+        port_guest_mem.GuestMemSys.wr_u16(sc.0 + 8u64, events)
+        port_guest_mem.GuestMemSys.wr_u16(sc.0 + 10u64, 0u16)
+        let a: [u64; 3] = [sc.0, 1u64, WMF_SOCK_POLL_SLICE_MS]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 9u64, a) else {
+            return .Err(WMF_E_FAIL)
+        }
+        let n = wmf_i32_lo(r0)
+        if n < 0i32 {
+            let err = wmf_wsa_last_err()
+            if err == WMF_WSAEINTR { continue }
+            if err == WMF_WSAENOTSOCK || wmf_sock_epoch(sock) != epoch {
+                return .Err(win32_abi_core.hresult_from_win32(WMF_WSA_OPERATION_ABORTED))
+            }
+            return .Err(win32_abi_core.hresult_from_win32(if err != 0u32 { err } else { WMF_WSA_OPERATION_ABORTED }))
+        }
+        if n == 0i32 {
+            // Sleep outside `WSAPoll` so `SLOT_WS2` is never held while waiting.
+            wmf_sock_sleep_ms(sh, 1u64)
+            continue
+        }
+        let alive2 = wmf_sock_check_alive(sock, epoch, generation)
+        if alive2 < 0i32 { return .Err(alive2) }
+        let rev = port_guest_mem.GuestMemSys.rd_u16(sc.0 + 10u64)
+        if (rev & WMF_WIN_POLLNVAL) != 0u16 {
+            return .Err(win32_abi_core.hresult_from_win32(WMF_WSA_OPERATION_ABORTED))
+        }
+        return .Ok(rev)
+    }
+}
+
+priv fn wmf_sock_get_so_error(sock: u64) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let .Some(sc) = wmf_alloc_scratch(32u64) else { return WMF_WSA_OPERATION_ABORTED }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
+    port_guest_mem.GuestMemSys.wr_u32(sc.0 + 8u64, 4u32)
+    let a: [u64; 5] = [sock, wmf_i32_u64(WMF_SOL_SOCKET), wmf_i32_u64(WMF_SO_ERROR), sc.0, sc.0 + 8u64]
+    let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 5u64, a) else {
+        return WMF_WSA_OPERATION_ABORTED
+    }
+    if wmf_i32_lo(r0) != 0i32 { return wmf_wsa_last_err() }
+    port_guest_mem.GuestMemSys.rd_u32(sc.0)
+}
+
+priv fn wmf_sock_close_raw(sock: u64) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if sock == 0u64 || sock == win32_mfplat_b.INVALID_SOCKET { return }
+    let a: [u64; 1] = [sock]
+    let _ = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 2u64, a)
+}
+
+priv fn wmf_sock_err_hr(sock: u64, epoch: u64) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if wmf_sock_epoch(sock) != epoch {
+        return win32_abi_core.hresult_from_win32(WMF_WSA_OPERATION_ABORTED)
+    }
+    let err = wmf_wsa_last_err()
+    if err == WMF_WSAENOTSOCK {
+        return win32_abi_core.hresult_from_win32(WMF_WSA_OPERATION_ABORTED)
+    }
+    if err != 0u32 { win32_abi_core.hresult_from_win32(err) } else { WMF_E_FAIL }
+}
+
+priv fn wmf_sock_do_connect(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    epoch: u64,
+    generation: u64,
+    remote_va: u64,
+    remote_len: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let alive = wmf_sock_check_alive(sock, epoch, generation)
+    if alive < 0i32 { return alive }
+    let a: [u64; 3] = [sock, remote_va, remote_len]
+    let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 3u64, a) else { return WMF_E_FAIL }
+    if wmf_i32_lo(r0) == 0i32 { return win32_abi_core.S_OK }
+    let err = wmf_wsa_last_err()
+    if err == WMF_WSAEISCONN { return win32_abi_core.S_OK }
+    if err != WMF_WSAEWOULDBLOCK && err != WMF_WSAEINPROGRESS && err != WMF_WSAEALREADY {
+        return if err == WMF_WSAENOTSOCK || wmf_sock_epoch(sock) != epoch {
+            win32_abi_core.hresult_from_win32(WMF_WSA_OPERATION_ABORTED)
+        } else {
+            win32_abi_core.hresult_from_win32(if err != 0u32 { err } else { WMF_WSA_OPERATION_ABORTED })
+        }
+    }
+    match wmf_sock_wait_ready(sh, sock, epoch, generation, WMF_WIN_POLLOUT) {
+        .Err(hr) => return hr
+        .Ok(_) => {}
+    }
+    let so_err = wmf_sock_get_so_error(sock)
+    if so_err == 0u32 { win32_abi_core.S_OK } else { win32_abi_core.hresult_from_win32(so_err) }
+}
+
+priv fn wmf_sock_do_send(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    epoch: u64,
+    generation: u64,
+    payload_va: u64,
+    payload_len: u64,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let sent: u64 = 0u64
+    while sent < payload_len {
+        match wmf_sock_wait_ready(sh, sock, epoch, generation, WMF_WIN_POLLOUT) {
+            .Err(hr) => return (hr, sent.to_u32())
+            .Ok(_) => {}
+        }
+        let a: [u64; 4] = [sock, payload_va + sent, payload_len - sent, 0u64]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 4u64, a) else {
+            return (WMF_E_FAIL, sent.to_u32())
+        }
+        let n = wmf_i32_lo(r0)
+        if n > 0i32 {
+            sent += n.cast_unsigned().to_u64()
+        } else if n == 0i32 {
+            return (WMF_E_FAIL, sent.to_u32())
+        } else {
+            let err = wmf_wsa_last_err()
+            if err == WMF_WSAEWOULDBLOCK || err == WMF_WSAEINTR { continue }
+            return (wmf_sock_err_hr(sock, epoch), sent.to_u32())
+        }
+    }
+    (win32_abi_core.S_OK, sent.to_u32())
+}
+
+priv fn wmf_sock_do_sendto(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    epoch: u64,
+    generation: u64,
+    payload_va: u64,
+    payload_len: u64,
+    remote_va: u64,
+    remote_len: u64,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    loop {
+        match wmf_sock_wait_ready(sh, sock, epoch, generation, WMF_WIN_POLLOUT) {
+            .Err(hr) => return (hr, 0u32)
+            .Ok(_) => {}
+        }
+        let a: [u64; 6] = [sock, payload_va, payload_len, 0u64, remote_va, remote_len]
+        let .Some(r0) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 6u64, a) else {
+            return (WMF_E_FAIL, 0u32)
+        }
+        let n = wmf_i32_lo(r0)
+        if n >= 0i32 { return (win32_abi_core.S_OK, n.cast_unsigned()) }
+        let err = wmf_wsa_last_err()
+        if err == WMF_WSAEWOULDBLOCK || err == WMF_WSAEINTR { continue }
+        return (wmf_sock_err_hr(sock, epoch), 0u32)
+    }
+}
+
+priv fn wmf_sock_do_recv(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    epoch: u64,
+    generation: u64,
+    recv_buf_va: u64,
+    recv_len: u64,
+    remote_out_va: u64,
+    with_from: bool,
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if recv_len == 0u64 || recv_len > WMF_SOCK_MAX_PAYLOAD { return (WMF_E_INVALIDARG, 0u32) }
+    let .Some(tmp) = wmf_heap_alloc(recv_len, 0u32) else { return (win32_abi_core.E_OUTOFMEMORY, 0u32) }
+    if tmp == 0u64 { return (win32_abi_core.E_OUTOFMEMORY, 0u32) }
+    defer { let _ = wmf_heap_free(tmp) }
+    let .Some(sc) = wmf_alloc_scratch(160u64) else { return (win32_abi_core.E_OUTOFMEMORY, 0u32) }
+    defer wmf_free_scratch(sc)
+    let from_va = sc.0
+    let flen_va = sc.0 + 128u64
+    loop {
+        match wmf_sock_wait_ready(sh, sock, epoch, generation, WMF_WIN_POLLIN | WMF_WIN_POLLERR) {
+            .Err(hr) => return (hr, 0u32)
+            .Ok(_) => {}
+        }
+        let r0_opt: Option<u64> = if with_from {
+            for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u64(from_va + i * 8u64, 0u64) }
+            port_guest_mem.GuestMemSys.wr_u32(flen_va, 128u32)
+            let a: [u64; 6] = [sock, tmp, recv_len, 0u64, from_va, flen_va]
+            wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 7u64, a)
+        } else {
+            let a: [u64; 4] = [sock, tmp, recv_len, 0u64]
+            wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 5u64, a)
+        }
+        let .Some(r0) = r0_opt else { return (WMF_E_FAIL, 0u32) }
+        let n = wmf_i32_lo(r0)
+        if n < 0i32 {
+            let err = wmf_wsa_last_err()
+            if err == WMF_WSAEWOULDBLOCK || err == WMF_WSAEINTR { continue }
+            return (wmf_sock_err_hr(sock, epoch), 0u32)
+        }
+        let alive = wmf_sock_check_alive(sock, epoch, generation)
+        if alive < 0i32 { return (alive, 0u32) }
+        let from_buf = Vec.zeroed_u8(128u64)
+        if with_from {
+            let fl = std.num.min(port_guest_mem.GuestMemSys.rd_u32(flen_va).to_u64(), 128u64)
+            if fl > 0u64 { port_guest_mem.GuestMemSys.read_into(from_va, mut from_buf.view_of_mut(), fl) }
+            if fl < 2u64 || !wmf_sockaddr_is_loopback(from_buf.slice(0u64, fl).view_of()) {
+                return (win32_abi_core.hresult_from_win32(WMF_WSAEACCES), 0u32)
+            }
+        }
+        let got = std.num.min(n.cast_unsigned().to_u64(), recv_len)
+        if got > 0u64 {
+            let data = Vec.zeroed_u8(got)
+            port_guest_mem.GuestMemSys.read_into(tmp, mut data.view_of_mut(), got)
+            if !wmf_write_guest_from(recv_buf_va, data.view_of()) {
+                return (win32_abi_core.E_POINTER, 0u32)
+            }
+        }
+        if with_from && remote_out_va != 0u64 {
+            if !wmf_write_guest_from(remote_out_va, from_buf.view_of()) {
+                return (win32_abi_core.E_POINTER, 0u32)
+            }
+        }
+        return (win32_abi_core.S_OK, got.to_u32())
+    }
+}
+
+priv fn wmf_sock_do_accept(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    sock: u64,
+    epoch: u64,
+    generation: u64,
+) -> (u64, i32) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let inv = win32_mfplat_b.INVALID_SOCKET
+    let .Some(sc) = wmf_alloc_scratch(160u64) else { return (inv, win32_abi_core.E_OUTOFMEMORY) }
+    defer wmf_free_scratch(sc)
+    let addr_va = sc.0
+    let alen_va = sc.0 + 128u64
+    loop {
+        match wmf_sock_wait_ready(sh, sock, epoch, generation, WMF_WIN_POLLIN | WMF_WIN_POLLERR) {
+            .Err(hr) => return (inv, hr)
+            .Ok(_) => {}
+        }
+        port_guest_mem.GuestMemSys.wr_u32(alen_va, 128u32)
+        let a: [u64; 3] = [sock, addr_va, alen_va]
+        let .Some(acc) = wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_ADDR_IO, 2u64, a) else {
+            return (inv, WMF_E_FAIL)
+        }
+        if acc == inv {
+            let err = wmf_wsa_last_err()
+            if err == WMF_WSAEWOULDBLOCK || err == WMF_WSAEINTR { continue }
+            return (inv, wmf_sock_err_hr(sock, epoch))
+        }
+        let alive = wmf_sock_check_alive(sock, epoch, generation)
+        if alive < 0i32 {
+            wmf_sock_close_raw(acc)
+            return (inv, alive)
+        }
+        return (acc, win32_abi_core.S_OK)
+    }
+}
+
+priv fn wmf_run_socket_worker_entry(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op_id: u64,
+    has_headroom: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_mfplat_b.MfplatBStateLease } {
+    if has_headroom == 0u64 {
+        // Fresh `TrySubmitThreadpoolCallback` workers enter with `active_rsp`
+        // near `stack_base`, where `ws2_32` dispatch eagerly reads stack args
+        // 4..=9. Re-enter once with 7 inline args so `wave_call_va` lowers
+        // `active_rsp` by `CALLBACK_RSP_HEADROOM` + frame for the whole op.
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT)
+        req.a0 = win32_mfplat_b.PEER_SOCKET_WORKER_VA
+        let args: [u64; 7] = [0u64, op_id, 1u64, 0u64, 0u64, 0u64, 0u64]
+        wmf_set_call_args_a1(mut req, args)
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let _ = port_wave_abi.host_call(mut req, mut rep)
+        return 0u64
+    }
+    wmf_run_socket_worker(sh, op_id)
+}
+
+priv fn wmf_run_socket_worker(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    op_id: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_mfplat_b.MfplatBStateLease } {
+    let .Some((pkt, _)) = wmf_shared_remove(WMF_KIND_SOCKET_OP, op_id) else { return 0u64 }
+    if pkt == 0u64 { return 0u64 }
+    let sock = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x08u64)
+    let epoch = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x10u64)
+    let generation = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x18u64)
+    let kind_code = port_guest_mem.GuestMemSys.rd_u32(pkt + 0x20u64)
+    let recv_len = port_guest_mem.GuestMemSys.rd_u32(pkt + 0x28u64).to_u64()
+    let payload_len = port_guest_mem.GuestMemSys.rd_u32(pkt + 0x2Cu64).to_u64()
+    let remote_len = port_guest_mem.GuestMemSys.rd_u32(pkt + 0x30u64).to_u64()
+    let recv_buf_va = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x38u64)
+    let remote_out_va = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x40u64)
+    let payload_va = pkt + WMF_SOCK_PKT_HDR
+    let remote_va = payload_va + payload_len
+
+    let is_accept = kind_code == WMF_OP_ACCEPT
+    let status: i32 = WMF_E_INVALIDARG
+    let bytes: u32 = 0u32
+    let acc_sock: u64 = win32_mfplat_b.INVALID_SOCKET
+
+    if kind_code == WMF_OP_CONNECT {
+        status = wmf_sock_do_connect(sh, sock, epoch, generation, remote_va, remote_len)
+    } else if kind_code == WMF_OP_SEND || kind_code == WMF_OP_MULTI_SEND {
+        let (s, b) = wmf_sock_do_send(sh, sock, epoch, generation, payload_va, payload_len)
+        status = s
+        bytes = b
+    } else if kind_code == WMF_OP_MULTI_SEND_TO {
+        let (s, b) = wmf_sock_do_sendto(sh, sock, epoch, generation, payload_va, payload_len, remote_va, remote_len)
+        status = s
+        bytes = b
+    } else if kind_code == WMF_OP_RECV || kind_code == WMF_OP_RECV_FROM {
+        let (s, b) = wmf_sock_do_recv(sh, sock, epoch, generation, recv_buf_va, recv_len, remote_out_va, kind_code == WMF_OP_RECV_FROM)
+        status = s
+        bytes = b
+    } else if is_accept {
+        let (a, s) = wmf_sock_do_accept(sh, sock, epoch, generation)
+        acc_sock = a
+        status = s
+    }
+    let _ = wmf_heap_free(pkt)
+
+    let delivered = for _ in 0u64..WMF_SOCK_COMPLETE_RETRIES {
+        let h = sh.share()
+        let res = provide { WaveMfplatBHost(move h) } {
+            if is_accept {
+                win32_mfplat_b.complete_accept_op_unlocked(op_id, acc_sock, status)
+            } else {
+                win32_mfplat_b.complete_socket_op_unlocked(op_id, status, bytes)
+            }
+        }
+        if res is .StateUnavailable {
+            wmf_sock_sleep_ms(sh, 1u64)
+            continue
+        }
+        break true
+    } else {
+        false
+    }
+    if !delivered && is_accept && acc_sock != win32_mfplat_b.INVALID_SOCKET {
+        wmf_sock_close_raw(acc_sock)
+    }
+    0u64
+}

@@ -767,6 +767,7 @@ priv layer WaveMfplatBHost(
         wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 1u64, a) ?? win32_mfplat_b.INVALID_SOCKET
     }
     fn wsa_closesocket(sock: u64) -> i32 {
+        wmf_sock_bump_epoch(sock)
         let a: [u64; 1] = [sock]
         wmf_i32_lo(wmf_fwd_r0(port_wave_abi.WAVE_OP_WS2_SOCKET_OP, 2u64, a) ?? std.u64.MAX)
     }
@@ -822,18 +823,23 @@ priv layer WaveMfplatBHost(
     fn submit_socket_op(
         op_id: u64,
         sock: u64,
-        _protocol: i32,
-        _flags: u32,
+        protocol: i32,
+        flags: u32,
         kind: win32_mfplat_b.SocketOpKind,
-        _payload: [u8],
+        payload: [u8],
         remote: [u8],
-        _recv_buf_va: u64,
-        _recv_len: u32,
-        _remote_out_va: u64,
+        recv_buf_va: u64,
+        recv_len: u32,
+        remote_out_va: u64,
         generation: u64,
-    ) -> i32 { wmf_submit_socket_op(op_id, sock, kind, remote, generation) }
+    ) -> i32 {
+        wmf_submit_socket_op_full(
+            sh, op_id, sock, protocol, flags, kind, payload, remote,
+            recv_buf_va, recv_len, remote_out_va, generation,
+        )
+    }
     fn submit_accept_op(op_id: u64, listen_sock: u64, family: u16, generation: u64) -> i32 {
-        wmf_submit_accept_op(op_id, listen_sock, family, generation)
+        wmf_submit_accept_op_full(sh, op_id, listen_sock, family, generation)
     }
     fn plat_vm_alloc_rw(size: u64) -> Option<u64> { wmf_plat_vm_alloc_rw(sh, size) }
     fn plat_vm_protect(base: u64, size: u64, readonly: bool) -> bool {

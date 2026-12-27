@@ -93,6 +93,45 @@ priv fn wmf_is_dos_device_name(raw: str) -> bool {
     false
 }
 
+priv fn wmf_is_dos_device_name_live(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    raw: str,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if raw.is_empty() { return false }
+    let wbytes = win32_rt_base.utf8_to_utf16le_z(raw)
+    let .Some(sc) = wmf_alloc_scratch(wbytes.len()) else { return wmf_is_dos_device_name(raw) }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.write_from(sc.0, wbytes.view_of(), wbytes.len())
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 1] = [sc.0]
+    let rc = wmf_call_export(sh, self_band, "ntdll.dll", "RtlIsDosDeviceName_U", args, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        return (rep.r0 & 0xFFFF_FFFFu64) != 0u64
+    }
+    wmf_is_dos_device_name(raw)
+}
+
+priv fn wmf_path_is_unc_live(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    self_band: u64,
+    raw: str,
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if raw.is_empty() { return false }
+    if raw.starts_with("//") { return true }
+    let wbytes = win32_rt_base.utf8_to_utf16le_z(raw)
+    let .Some(sc) = wmf_alloc_scratch(wbytes.len()) else { return raw.starts_with(r"\\") }
+    defer wmf_free_scratch(sc)
+    port_guest_mem.GuestMemSys.write_from(sc.0, wbytes.view_of(), wbytes.len())
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let args: [u64; 1] = [sc.0]
+    let rc = wmf_call_export(sh, self_band, "shlwapi.dll", "PathIsUNCW", args, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_OK && (rep.r0 & 0xFFFF_FFFFu64) != 0u64 {
+        return true
+    }
+    raw.starts_with(r"\\")
+}
+
 priv fn wmf_vfs_str(
     subop: u64,
     input: str,

@@ -245,15 +245,153 @@ priv fn status_get_message_id_unlocked(
     .Handled(hr_rax(S_OK))
 }
 
+priv fn keys_call_hr_unlocked(
+    target: u64,
+    args: [u64],
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    match invoke_target_unlocked(target, args) {
+        .Some(raw) => (raw & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        .None => E_NOTIMPL
+    }
+}
+
+priv fn keys_fill_loop_unlocked(
+    pqr: u64,
+    ppks: u64,
+    overwrite: bool,
+    ppks_watch: MethodWatch,
+    pqr_watch: MethodWatch,
+    stage: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    let count_ptr = stage + KEYS_OFF_COUNT
+    let key_ptr = stage + KEYS_OFF_KEY
+    let state_ptr = stage + KEYS_OFF_STATE
+    let pv_ptr = stage + KEYS_OFF_PROPVAR
+
+    let get_key_count = match method_watch_target(ppks_watch, KEYS_SLOT_GET_KEY_COUNT) {
+        .Ok(t) => t
+        .Err(hr) => return hr
+    }
+    port_guest_mem.GuestMemSys.wr_u32(count_ptr, 0u32)
+    let hr = keys_call_hr_unlocked(get_key_count, [ppks, count_ptr])
+    if hr < 0i32 { return hr }
+
+    let count = port_guest_mem.GuestMemSys.rd_u32(count_ptr).cast_signed()
+    if count <= 0i32 { return hr }
+    if count > KEYS_MAX_KEY_COUNT { return E_INVALIDARG }
+
+    let n = count.cast_unsigned().to_u64()
+    for i in 0u64..n {
+        let get_key_at = match method_watch_target(ppks_watch, KEYS_SLOT_GET_KEY_AT) {
+            .Ok(t) => t
+            .Err(err_hr) => return err_hr
+        }
+        guest_zero(key_ptr, PROPERTYKEY_SIZE)
+        let key_hr = keys_call_hr_unlocked(get_key_at, [ppks, i & 0xFFFF_FFFFu64, key_ptr])
+        if key_hr < 0i32 { continue }
+        let key = guest_read_pkey_raw(key_ptr)
+
+        let should_set = if overwrite {
+            true
+        } else {
+            let get_state = match method_watch_target(pqr_watch, KEYS_SLOT_GET_STATE) {
+                .Ok(t) => t
+                .Err(err_hr) => return err_hr
+            }
+            guest_write_pkey_raw(key_ptr, key)
+            port_guest_mem.GuestMemSys.wr_u32(state_ptr, PSC_NORMAL)
+            let state_hr = keys_call_hr_unlocked(get_state, [pqr, key_ptr, state_ptr])
+            state_hr < 0i32 || port_guest_mem.GuestMemSys.rd_u32(state_ptr) == PSC_DIRTY
+        }
+
+        if should_set {
+            let set_value = match method_watch_target(pqr_watch, KEYS_SLOT_SET_VALUE) {
+                .Ok(t) => t
+                .Err(err_hr) => return err_hr
+            }
+            guest_write_pkey_raw(key_ptr, key)
+            write_vt_null_propvar(pv_ptr)
+            let _ = keys_call_hr_unlocked(set_value, [pqr, key_ptr, pv_ptr])
+        }
+    }
+    hr
+}
+
+priv fn keys_fill_inner_unlocked(
+    pqr: u64,
+    ppks: u64,
+    f_overwrite: i32,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    let overwrite = f_overwrite == 1i32
+    let ppks_watch = match method_watch_capture(ppks, [KEYS_SLOT_GET_KEY_COUNT, KEYS_SLOT_GET_KEY_AT]) {
+        .Ok(w) => move w
+        .Err(hr) => return hr
+    }
+    let pqr_watch = if overwrite {
+        match method_watch_capture(pqr, [KEYS_SLOT_SET_VALUE]) {
+            .Ok(w) => move w
+            .Err(hr) => return hr
+        }
+    } else {
+        match method_watch_capture(pqr, [KEYS_SLOT_SET_VALUE, KEYS_SLOT_GET_STATE]) {
+            .Ok(w) => move w
+            .Err(hr) => return hr
+        }
+    }
+
+    let stage: u64 = if WinStorageFStateLease.take() is .Some(st) {
+        let p = if st.destroyed { 0u64 } else { priv_alloc_zero(mut st, KEYS_STAGED_BYTES) }
+        WinStorageFStateLease.put(move st)
+        p
+    } else {
+        0u64
+    }
+    if stage == 0u64 { return E_OUTOFMEMORY }
+    let hr = keys_fill_loop_unlocked(pqr, ppks, overwrite, ppks_watch, pqr_watch, stage)
+    if WinStorageFStateLease.take() is .Some(st2) {
+        if !st2.destroyed { priv_free(mut st2, stage) }
+        WinStorageFStateLease.put(move st2)
+    }
+    hr
+}
+
+priv fn storage_fill_result_with_null_for_keys_unlocked(
+    pqr: u64,
+    ppks: u64,
+    f_overwrite: i32,
+) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
+    let .Some(state) = WinStorageFStateLease.take() else { return .StateUnavailable }
+    if state.destroyed {
+        WinStorageFStateLease.put(move state)
+        return .Fallback
+    }
+    if state.keys_reentrancy_depth >= KEYS_MAX_REENTRANCY_DEPTH {
+        WinStorageFStateLease.put(move state)
+        return .Handled(hr_rax(E_UNEXPECTED))
+    }
+    state.keys_reentrancy_depth += 1u32
+    WinStorageFStateLease.put(move state)
+    let hr = keys_fill_inner_unlocked(pqr, ppks, f_overwrite)
+    if WinStorageFStateLease.take() is .Some(st2) {
+        if st2.keys_reentrancy_depth > 0u32 {
+            st2.keys_reentrancy_depth -= 1u32
+        }
+        WinStorageFStateLease.put(move st2)
+    }
+    .Handled(hr_rax(hr))
+}
+
 /// Dispatch `IInfoBarMessage::{Release,GetMessageID}`, `SHIconIndexFromPIDL`,
-/// and structured-query condition factories/exports without holding the
-/// `WinStorageFState` slot lease across external COM calls.
+/// `STORAGE_FillResultWithNullForKeys`, and structured-query condition
+/// factories/exports without holding the `WinStorageFState` slot lease across
+/// external COM calls.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinStorageFUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageFHost, WinStorageFStateLease } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         return match id {
+            6u32 => storage_fill_result_with_null_for_keys_unlocked(a.rcx, a.rdx, a.i32(2u64))
             13u32 => .Handled(hr_rax(sh_create_leaf_condition_ex_unlocked(
                 a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64),
                 a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64),

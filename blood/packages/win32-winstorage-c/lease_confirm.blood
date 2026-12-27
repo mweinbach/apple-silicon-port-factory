@@ -1,0 +1,871 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Ported from crates/win32-rt/src/misc/windows_storage/confirm273.rs
+// (adapted from retail Windows 11 x64 shell32.dll / windows.storage.dll ABI).
+// Copyright (C) 1993-2026 the Wine project authors; Port Factory contributors.
+
+/// Unlocked `WinStorageCStateLease` dispatchers for `STORAGE_SHConfirmOperation`
+/// (export `15`) and `CB_CONFIRM_DLG_PROC_VA` (slot `104`), dropping the `0x74`
+/// slot lease across every outbound COM callback and modal `user32` dialog call.
+namespace win32_winstorage_c
+
+priv fn wsc_alloc_zero_ul(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, WinStorageCStateLease } {
+    let .Some(st) = WinStorageCStateLease.take() else { return 0u64 }
+    let p = if st.destroyed { 0u64 } else { priv_alloc_zero(mut st, bytes) }
+    WinStorageCStateLease.put(move st)
+    p
+}
+
+priv fn wsc_free_ul(ptr: u64) needs { port_guest_mem.GuestMemSys, WinStorageCStateLease } {
+    if ptr == 0u64 { return }
+    if WinStorageCStateLease.take() is .Some(st) {
+        if !st.destroyed { priv_free(mut st, ptr) }
+        WinStorageCStateLease.put(move st)
+    }
+}
+
+priv fn wsc_write_pkey_ul(fmtid: port_bytes.Guid, pid: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys, WinStorageCStateLease
+} {
+    let .Some(st) = WinStorageCStateLease.take() else { return 0u64 }
+    let p = if st.destroyed { 0u64 } else { priv_write_pkey(mut st, fmtid, pid) }
+    WinStorageCStateLease.put(move st)
+    p
+}
+
+priv fn wsc_task_free_ul(ptr: u64) needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    if ptr == 0u64 { return }
+    if WinStorageCStateLease.take() is .Some(st) {
+        if !st.destroyed { task_free(mut st, ptr) }
+        WinStorageCStateLease.put(move st)
+    }
+}
+
+priv fn wsc_writable_guest_ul(addr: u64, len: u64) -> bool needs { WinStorageCHost, WinStorageCStateLease } {
+    let .Some(st) = WinStorageCStateLease.take() else { return false }
+    let ok = !st.destroyed && writable_guest(st, addr, len)
+    WinStorageCStateLease.put(move st)
+    ok
+}
+
+priv fn wsc_com_call_qi_ul(obj_va: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    if obj_va == 0u64 { return .Err(E_POINTER) }
+    let sc = wsc_alloc_zero_ul(24u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let gb = iid.to_le_bytes()
+    port_guest_mem.GuestMemSys.write_from(sc, gb, 16u64)
+    let hr = wsc_com_call_hr_ul(obj_va, 0u64, [sc, sc + 16u64])
+    let out = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    wsc_free_ul(sc)
+    if hr < 0i32 { return .Err(hr) }
+    if out == 0u64 { return .Err(E_NOINTERFACE) }
+    .Ok(out)
+}
+
+priv fn wsc_qi_shell_item2_ul(item: u64) -> Result<u64, i32> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    if item == 0u64 { return .Err(E_POINTER) }
+    if validate_com_method(item, 0u64) is .Err(hr) { return .Err(hr) }
+    match wsc_com_call_qi_ul(item, IID_ISHELL_ITEM2) {
+        .Ok(p) => .Ok(p)
+        .Err(hr) => if hr == E_NOINTERFACE { .Err(E_POINTER) } else { .Err(hr) }
+    }
+}
+
+priv fn wsc_query_item_display_name_ul(item: u64, sigdn: u32) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    if item == 0u64 || validate_com_method(item, 5u64).is_err() { return .None }
+    let sc = wsc_alloc_zero_ul(8u64)
+    if sc == 0u64 { return .None }
+    let hr = wsc_com_call_hr_ul(item, 5u64, [sigdn.to_u64(), sc])
+    let raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+    wsc_free_ul(sc)
+    if hr < 0i32 || raw == 0u64 { return .None }
+    let txt = read_guest_wide_bounded(raw, CONFIRM_MAX_GUEST_STR_CCH)
+    wsc_task_free_ul(raw)
+    move txt
+}
+
+priv fn wsc_query_item2_string_prop_ul(
+    item2: u64,
+    fmtid: port_bytes.Guid,
+    pid: u32,
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    if item2 == 0u64 || validate_com_method(item2, 17u64).is_err() { return .None }
+    let pk = wsc_write_pkey_ul(fmtid, pid)
+    let sc = wsc_alloc_zero_ul(8u64)
+    if pk == 0u64 || sc == 0u64 {
+        wsc_free_ul(pk)
+        wsc_free_ul(sc)
+        return .None
+    }
+    let hr = wsc_com_call_hr_ul(item2, 17u64, [pk, sc])
+    let raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+    wsc_free_ul(pk)
+    wsc_free_ul(sc)
+    if hr < 0i32 || raw == 0u64 { return .None }
+    let txt = read_guest_wide_bounded(raw, CONFIRM_MAX_GUEST_STR_CCH)
+    wsc_task_free_ul(raw)
+    move txt
+}
+
+priv fn wsc_query_item_parent_path_ul(item2: u64) -> Option<Vec<u16>> needs {
+    port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease
+} {
+    if wsc_query_item2_string_prop_ul(item2, PKEY_FMT_FOLDER_PATH, 6u32) is .Some(s) {
+        return .Some(move s)
+    }
+    if validate_com_method(item2, 4u64).is_err() { return .None }
+    let sc = wsc_alloc_zero_ul(8u64)
+    if sc == 0u64 { return .None }
+    let hr = wsc_com_call_hr_ul(item2, 4u64, [sc])
+    let parent = port_guest_mem.GuestMemSys.rd_u64(sc)
+    wsc_free_ul(sc)
+    if hr < 0i32 || parent == 0u64 { return .None }
+    let res: Option<Vec<u16>> = match wsc_query_item_display_name_ul(parent, SIGDN_FILESYSPATH) {
+        .Some(s) => .Some(move s)
+        .None => wsc_query_item_display_name_ul(parent, SIGDN_PARENTRELATIVEEDITING)
+    }
+    wsc_release_opt_ul(parent)
+    move res
+}
+
+priv fn wsc_load_confirm_item_ul(
+    psi: u64,
+    load_owner: bool,
+    store_id: u64,
+) -> Result<LoadedConfirmItem, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    if psi == 0u64 {
+        return .Ok(LoadedConfirmItem { has_name: false, name: [], has_owner: false, owner: [], item2: 0u64 })
+    }
+    let item2 = match wsc_qi_shell_item2_ul(psi) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let name_opt: Option<Vec<u16>> = match wsc_query_item_display_name_ul(item2, SIGDN_PARENTRELATIVEEDITING) {
+        .Some(s) => .Some(move s)
+        .None => wsc_query_item_display_name_ul(item2, SIGDN_FILESYSPATH)
+    }
+    let owner_opt: Option<Vec<u16>> = if load_owner {
+        match wsc_query_item2_string_prop_ul(item2, PKEY_FMT_FILE_OWNER, 4u32) {
+            .Some(s) => .Some(move s)
+            .None => WinStorageCHost.load_string_resource(store_id, 0x41B7u32, CONFIRM_MAX_RESOURCE_CCH)
+        }
+    } else { .None }
+    let (has_name, name): (bool, Vec<u16>) = match name_opt {
+        .Some(s) => (true, move s)
+        .None => (false, [])
+    }
+    let (has_owner, owner): (bool, Vec<u16>) = match owner_opt {
+        .Some(s) => (true, move s)
+        .None => (false, [])
+    }
+    .Ok(LoadedConfirmItem { has_name, name: move name, has_owner, owner: move owner, item2 })
+}
+
+priv fn wsc_prepare_conflict_proxy_plan_ul(
+    op: ConfirmOp,
+    dw_flags: u32,
+    store_id: u64,
+) -> Result<DialogPlan, i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    let item1 = match wsc_qi_shell_item2_ul(op.psi_item) {
+        .Ok(p) => p
+        .Err(hr) => return .Err(hr)
+    }
+    let item2 = match wsc_qi_shell_item2_ul(op.psi_dest) {
+        .Ok(p) => p
+        .Err(hr) => {
+            wsc_release_opt_ul(item1)
+            return .Err(hr)
+        }
+    }
+    let name1 = match wsc_query_item_display_name_ul(item1, SIGDN_PARENTRELATIVEEDITING) {
+        .Some(s) => move s
+        .None => match wsc_query_item_display_name_ul(item1, SIGDN_FILESYSPATH) {
+            .Some(s) => move s
+            .None => []
+        }
+    }
+    let name2 = match wsc_query_item_display_name_ul(item2, SIGDN_PARENTRELATIVEEDITING) {
+        .Some(s) => move s
+        .None => match wsc_query_item_display_name_ul(item2, SIGDN_FILESYSPATH) {
+            .Some(s) => move s
+            .None => []
+        }
+    }
+    wsc_release_opt_ul(item2)
+    wsc_release_opt_ul(item1)
+    let .Some(desc_tpl) = WinStorageCHost.load_string_resource(store_id, 0x4285u32, CONFIRM_MAX_RESOURCE_CCH) else {
+        return .Err(E_FAIL)
+    }
+    let .Some(body_u) = format_message_args(desc_tpl.view_of(), [move name1, move name2], CONFIRM_MAX_DIALOG_STR_CCH) else {
+        return .Err(E_INVALIDARG)
+    }
+    let show_apply = (dw_flags & CONFIRM_FLAG_APPLY_TO_ALL) != 0u32
+    .Ok(DialogPlan {
+        dlg_id: DLG_CONFLICT_PROXY
+        caption: load_caption(store_id, 0x4284u32)
+        body: decode_utf16_lossy(body_u.view_of())
+        desc_ctrl_id: IDC_DESCRIPTION
+        show_apply_all: show_apply
+        apply_all_label: format_apply_all_label(store_id, show_apply, op.c_remaining_items)
+        initial_f_all: FALSE
+        show_do_not_show: false
+        show_switch_to: false
+        in_use_can_close: false
+        has_retry_label: false
+        retry_button_label: ""
+        force_focus_yes: false
+    })
+}
+
+priv fn wsc_prepare_transfer_plan_ul(
+    op: ConfirmOp,
+    has_cop_id: bool,
+    cop_id: u32,
+    dw_flags_in: u32,
+    has_msg: bool,
+    msg_units: [u16],
+    store_id: u64,
+) -> Result<(DialogPlan, u64), i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    let dw_flags = dw_flags_in
+    let dlg_id: u32 = 0u32
+    let title_id: u32 = 0u32
+    let desc_id: u32 = 0u32
+    let has_status = false
+    let num_items: u8 = 0u8
+    let load_owner = false
+    let use_link_ctrl = false
+    let initial_f_all = FALSE
+    let is_delete_multiple = false
+    let is_cloud_delete = false
+    let show_do_not_show = false
+    let has_unexpected = false
+    let unexpected_err_text: Vec<u16> = []
+
+    if has_cop_id && find_t1_row(cop_id) is .Some(ri) {
+        let row = DLG_INFO_TABLE1[ri]
+        title_id = row.title_id
+        has_status = row.has_status
+        num_items = row.num_items
+        load_owner = row.load_owner
+        use_link_ctrl = row.use_link_ctrl
+        if (dw_flags & CONFIRM_FLAG_ELEVATED) != 0u32 {
+            dlg_id = resolve_dialog_id(DLG_ELEVATED, dw_flags)
+            let file_op = file_op_from_stgop(op.stg_op)
+            let base: u32 = if cop_id == STCONFIRM_ACCESS_DENIED_DEST_STREAM || cop_id == STCONFIRM_ACCESS_DENIED_DEST_STORAGE {
+                if op.is_folder != 0u32 { 0x42D8u32 } else { 0x42D1u32 }
+            } else if op.is_folder != 0u32 { 0x42C9u32 } else { 0x42C1u32 }
+            desc_id = base + file_op
+            initial_f_all = TRUE
+        } else {
+            dlg_id = resolve_dialog_id(row.dlg_id, dw_flags)
+            desc_id = row.desc_id
+        }
+    } else if has_cop_id && find_t2_row(cop_id) is .Some(ri) {
+        let row = DLG_INFO_TABLE2[ri]
+        dlg_id = resolve_dialog_id(row.dlg_id, dw_flags)
+        title_id = row.title_id
+        desc_id = if op.stg_op == STGOP_COPY { row.desc_copy } else { row.desc_other }
+        num_items = row.num_items
+    } else if has_cop_id && find_t3_row(cop_id) is .Some(ri) {
+        let row = DLG_INFO_TABLE3[ri]
+        let (raw_dlg, tid, did) = match op.stg_op {
+            1u32 => (row.dlg_id, row.title_id, row.desc_move)
+            2u32 => (row.dlg_id, row.title_id, row.desc_copy)
+            6u32 => (row.dlg_id, row.title_id, row.desc_rename)
+            _ => (row.dlg_default, row.title_default, row.desc_default)
+        }
+        dlg_id = resolve_dialog_id(raw_dlg, dw_flags)
+        title_id = tid
+        desc_id = did
+        num_items = row.num_items
+    } else if has_cop_id && cop_id == STCONFIRM_RECYCLE_MULTIPLE {
+        dlg_id = DLG_YES_NO
+        dw_flags = dw_flags & ((CONFIRM_FLAG_APPLY_TO_ALL | CONFIRM_FLAG_MULTIPLE_ITEMS) ^ 0xFFFF_FFFFu32)
+        title_id = 0x4198u32
+        desc_id = if op.c_items != 0u32 { 0x419Eu32 } else { 0x41D6u32 }
+        is_delete_multiple = true
+    } else if has_cop_id && cop_id == STCONFIRM_PERMANENTDELETE_MULTIPLE {
+        dlg_id = DLG_YES_NO
+        dw_flags = dw_flags & ((CONFIRM_FLAG_APPLY_TO_ALL | CONFIRM_FLAG_MULTIPLE_ITEMS) ^ 0xFFFF_FFFFu32)
+        title_id = 0x4198u32
+        desc_id = if op.c_items != 0u32 { 0x41A0u32 } else { 0x41D7u32 }
+        is_delete_multiple = true
+    } else if has_cop_id && (cop_id == STCONFIRM_UNEXPECTED_ERROR || cop_id == STCONFIRM_KNOWN_FOLDER_COPY_HOOK_ERROR) {
+        let file_op = file_op_from_stgop(op.stg_op)
+        title_id = if op.is_folder != 0u32 { 0x41F1u32 + file_op } else { 0x41EAu32 + file_op }
+        if find_err_row(op.hr_error.cast_unsigned()) is .Some(ei) {
+            let erow = UNEXPECTED_ERR_TABLE[ei]
+            dlg_id = resolve_dialog_id(erow.dlg_id, dw_flags)
+            desc_id = if op.is_folder != 0u32 { erow.desc_dir } else { erow.desc_file }
+        } else {
+            let raw_dlg = if cop_id == STCONFIRM_KNOWN_FOLDER_COPY_HOOK_ERROR { DLG_SKIP_CANCEL } else { DLG_RETRY_SKIP_CANCEL }
+            dlg_id = resolve_dialog_id(raw_dlg, dw_flags)
+            desc_id = if op.is_folder != 0u32 { 0x42E8u32 + file_op } else { 0x42E0u32 + file_op }
+            let target_item = if op.psi_dest != 0u64 { op.psi_dest } else { op.psi_item }
+            let arg_opt = wsc_query_item_display_name_ul(target_item, SIGDN_PARENTRELATIVEEDITING)
+            let empty_u: [u16] = []
+            let sys_opt = match arg_opt {
+                .Some(a) => WinStorageCHost.format_system_message(op.hr_error, true, a.view_of())
+                .None => WinStorageCHost.format_system_message(op.hr_error, false, empty_u)
+            }
+            let sys_msg = match sys_opt {
+                .Some(s) => move s
+                .None => match WinStorageCHost.load_string_resource(store_id, 0x41EAu32, CONFIRM_MAX_RESOURCE_CCH) {
+                    .Some(s) => move s
+                    .None => return .Err(E_FAIL)
+                }
+            }
+            let .Some(err_fmt) = WinStorageCHost.load_string_resource(store_id, 0x41E9u32, CONFIRM_MAX_RESOURCE_CCH) else {
+                return .Err(E_FAIL)
+            }
+            has_unexpected = true
+            unexpected_err_text = format_printf_hr_and_str(err_fmt.view_of(), op.hr_error.cast_unsigned(), sys_msg.view_of(), CONFIRM_MAX_RESOURCE_CCH.to_u64())
+        }
+        if op.psi_item != 0u64 { num_items = 1u8 }
+    } else if has_cop_id && (cop_id >= STCONFIRM_DELETE_MULTIPLE_CLOUDFILE && cop_id <= STCONFIRM_PERMANENTDELETE_CLOUDFOLDER) {
+        is_cloud_delete = true
+        let is_sync = (dw_flags & CONFIRM_FLAG_CLOUD_SYNC_PROVIDER) != 0u32
+        dw_flags = dw_flags & ((CONFIRM_FLAG_APPLY_TO_ALL | CONFIRM_FLAG_MULTIPLE_ITEMS) ^ 0xFFFF_FFFFu32)
+        if cop_id == STCONFIRM_DELETE_CLOUDFILE {
+            dlg_id = if is_sync { DLG_CLOUD_DELETE_SYNC } else { DLG_CLOUD_DELETE }
+            title_id = 0x41EDu32
+            desc_id = if is_sync { 0x4259u32 } else { 0x4254u32 }
+            show_do_not_show = true
+        } else if cop_id == STCONFIRM_DELETE_MULTIPLE_CLOUDFILE {
+            dlg_id = if is_sync { DLG_CLOUD_DELETE_SYNC } else { DLG_CLOUD_DELETE }
+            title_id = 0x4253u32
+            desc_id = if is_sync { 0x425Au32 } else { 0x4255u32 }
+            show_do_not_show = true
+        } else if cop_id == STCONFIRM_DELETE_CLOUDFOLDER {
+            dlg_id = if is_sync { DLG_CLOUD_DELETE_SYNC } else { DLG_CLOUD_DELETE }
+            title_id = 0x41F4u32
+            desc_id = if is_sync { 0x425Bu32 } else { 0x4256u32 }
+            show_do_not_show = true
+        } else if cop_id == STCONFIRM_PERMANENTDELETE_CLOUDFILE {
+            dlg_id = DLG_YES_NO
+            title_id = 0x41EDu32
+            desc_id = if is_sync { 0x425Cu32 } else { 0x4251u32 }
+            num_items = if op.psi_item != 0u64 { 1u8 } else { 0u8 }
+        } else if cop_id == STCONFIRM_PERMANENTDELETE_MULTIPLE_CLOUDFILE {
+            dlg_id = DLG_YES_NO
+            title_id = 0x4253u32
+            desc_id = if is_sync { 0x425Du32 } else { 0x4257u32 }
+        } else {
+            dlg_id = DLG_YES_NO
+            title_id = 0x41F4u32
+            desc_id = if is_sync { 0x425Eu32 } else { 0x4258u32 }
+            num_items = if op.psi_item != 0u64 { 1u8 } else { 0u8 }
+        }
+        if is_sync && op.psi_item != 0u64 { use_link_ctrl = true }
+    } else {
+        dlg_id = resolve_dialog_id(DLG_RETRY_SKIP_CANCEL, dw_flags)
+        title_id = 0x4112u32
+        desc_id = 0x4183u32
+        num_items = if op.psi_item == 0u64 { 0u8 } else if op.psi_dest == 0u64 { 1u8 } else { 2u8 }
+        if has_cop_id && cop_id == STCONFIRM_PERMANENTDELETE_TOOLARGE_MULTIPLE { is_delete_multiple = true }
+    }
+
+    let name_dest: Vec<u16> = []
+    let name_item: Vec<u16> = []
+    let owner_name: Vec<u16> = []
+    let first_item2: u64 = 0u64
+    let second_item2: u64 = 0u64
+
+    if num_items == 1u8 {
+        let li = match wsc_load_confirm_item_ul(op.psi_item, load_owner, store_id) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        if li.has_name { name_dest = move li.name }
+        if li.has_owner { owner_name = move li.owner }
+        first_item2 = li.item2
+    } else if num_items == 2u8 {
+        let l0 = match wsc_load_confirm_item_ul(op.psi_dest, load_owner, store_id) {
+            .Ok(v) => move v
+            .Err(hr) => return .Err(hr)
+        }
+        let l1 = match wsc_load_confirm_item_ul(op.psi_item, load_owner, store_id) {
+            .Ok(v) => move v
+            .Err(hr) => {
+                wsc_release_opt_ul(l0.item2)
+                return .Err(hr)
+            }
+        }
+        if l0.has_name { name_dest = move l0.name }
+        if l1.has_name { name_item = move l1.name }
+        if l0.has_owner { owner_name = move l0.owner } else if l1.has_owner { owner_name = move l1.owner }
+        first_item2 = l0.item2
+        second_item2 = l1.item2
+    }
+
+    let file_in_use: u64 = 0u64
+    let show_switch_to = false
+    let in_use_can_close = false
+    let has_retry_label = false
+    let retry_button_label: str = ""
+    let has_eff_msg = has_msg
+    let eff_msg: Vec<u16> = []
+    if has_msg { for u in msg_units { eff_msg.push(u) } }
+
+    let body_res: Result<Vec<u16>, i32> = if has_cop_id && (cop_id == STCONFIRM_IN_USE_STREAM || cop_id == STCONFIRM_IN_USE_STORAGE) {
+        let is_dir_flag: u32 = if cop_id == STCONFIRM_IN_USE_STORAGE { 1u32 } else { 0u32 }
+        let rendered_opt: Option<Vec<u16>> = .None
+        if op.psi_item != 0u64 {
+            if WinStorageCHost.get_info_for_file_in_use(op.psi_item) is .Ok(pfiu) && pfiu != 0u64 {
+                file_in_use = pfiu
+                if validate_com_method(pfiu, 5u64).is_ok() {
+                    let cv = wsc_alloc_zero_ul(4u64)
+                    if cv != 0u64 {
+                        let hrc = wsc_com_call_hr_ul(pfiu, 5u64, [cv])
+                        let caps = port_guest_mem.GuestMemSys.rd_u32(cv)
+                        wsc_free_ul(cv)
+                        if hrc >= 0i32 {
+                            if (caps & OF_CAP_CANCLOSE) != 0u32 {
+                                in_use_can_close = true
+                                if WinStorageCHost.load_string_resource(store_id, 0x41B3u32 + is_dir_flag, CONFIRM_MAX_TITLE_CCH) is .Some(lbl) {
+                                    has_retry_label = true
+                                    retry_button_label = decode_utf16_lossy(lbl.view_of())
+                                }
+                            }
+                            if (caps & OF_CAP_CANSWITCHTO) != 0u32 { show_switch_to = true }
+                        }
+                    }
+                }
+                if validate_com_method(pfiu, 3u64).is_ok() && validate_com_method(pfiu, 4u64).is_ok() {
+                    let sc = wsc_alloc_zero_ul(12u64)
+                    if sc != 0u64 {
+                        let hr_app = wsc_com_call_hr_ul(pfiu, 3u64, [sc])
+                        let app_raw = port_guest_mem.GuestMemSys.rd_u64(sc)
+                        if hr_app >= 0i32 && app_raw != 0u64 {
+                            let app_opt = read_guest_wide_bounded(app_raw, CONFIRM_MAX_GUEST_STR_CCH)
+                            wsc_task_free_ul(app_raw)
+                            port_guest_mem.GuestMemSys.wr_u32(sc + 8u64, 2u32)
+                            let hr_u = wsc_com_call_hr_ul(pfiu, 4u64, [sc + 8u64])
+                            let usage = port_guest_mem.GuestMemSys.rd_u32(sc + 8u64)
+                            if hr_u >= 0i32 {
+                                let base_id = if usage == 0u32 { 0x41ADu32 } else if usage == 1u32 { 0x41AEu32 } else { 0x41ACu32 }
+                                let in_use_id = base_id + (if is_dir_flag != 0u32 { 4u32 } else { 0u32 })
+                                if WinStorageCHost.load_string_resource(store_id, in_use_id, CONFIRM_MAX_RESOURCE_CCH) is .Some(tpl) {
+                                    if app_opt is .Some(app) {
+                                        rendered_opt = format_message_args(tpl.view_of(), [move app], CONFIRM_MAX_DIALOG_STR_CCH)
+                                    }
+                                }
+                            }
+                        }
+                        wsc_free_ul(sc)
+                    }
+                }
+            }
+        }
+        match rendered_opt {
+            .Some(u) => .Ok(move u)
+            .None => {
+                let fb_id = 0x41ABu32 + (if is_dir_flag != 0u32 { 4u32 } else { 0u32 })
+                match WinStorageCHost.load_string_resource(store_id, fb_id, CONFIRM_MAX_RESOURCE_CCH) {
+                    .Some(u) => .Ok(move u)
+                    .None => .Err(E_FAIL)
+                }
+            }
+        }
+    } else {
+        match WinStorageCHost.load_string_resource(store_id, desc_id, CONFIRM_MAX_RESOURCE_CCH) {
+            .None => .Err(E_FAIL)
+            .Some(dt) => {
+                let desc_tpl = move dt
+                let status_ok = true
+                if has_status {
+                    let empty_u: [u16] = []
+                    let sm_opt: Option<Vec<u16>> = if op.hr_error != 0i32 { WinStorageCHost.format_system_message(op.hr_error, false, empty_u) } else { .None }
+                    let sm = match sm_opt {
+                        .Some(s) => move s
+                        .None => match WinStorageCHost.load_string_resource(store_id, 0x421Cu32, CONFIRM_MAX_RESOURCE_CCH) {
+                            .Some(s) => move s
+                            .None => {
+                                status_ok = false
+                                []
+                            }
+                        }
+                    }
+                    if status_ok {
+                        desc_tpl = format_printf_hr_and_str(desc_tpl.view_of(), 0u32, sm.view_of(), CONFIRM_MAX_RESOURCE_CCH.to_u64())
+                    }
+                }
+                if !status_ok {
+                    .Err(E_FAIL)
+                } else if is_delete_multiple {
+                    let cu = add_commas_utf16(op.c_items)
+                    match format_message_args(desc_tpl.view_of(), [move cu], CONFIRM_MAX_DIALOG_STR_CCH) {
+                        .Some(u) => .Ok(move u)
+                        .None => .Err(E_INVALIDARG)
+                    }
+                } else {
+                    if has_cop_id && cop_id == STCONFIRM_FILE_NOT_FOUND && !has_eff_msg && first_item2 != 0u64 {
+                        if wsc_query_item_parent_path_ul(first_item2) is .Some(pp) {
+                            has_eff_msg = true
+                            eff_msg = move pp
+                        }
+                    }
+                    let arg3: Vec<u16> = if has_eff_msg && (dw_flags & CONFIRM_FLAG_CLIP_TEXT) != 0u32 {
+                        let c: Vec<u16> = []
+                        let lim = if eff_msg.len() < 0x104u64 { eff_msg.len() } else { 0x104u64 }
+                        for i in 0u64..lim { c.push(eff_msg[i]) }
+                        move c
+                    } else if has_eff_msg { move eff_msg } else { [] }
+                    let arg5: Vec<u16> = if has_unexpected { move unexpected_err_text } else { [] }
+                    let arg6 = add_commas_utf16(op.c_items)
+                    match format_message_args(
+                        desc_tpl.view_of(),
+                        [move name_dest, move name_item, move arg3, move owner_name, move arg5, move arg6, [], []],
+                        CONFIRM_MAX_DIALOG_STR_CCH,
+                    ) {
+                        .Some(u) => .Ok(move u)
+                        .None => .Err(E_INVALIDARG)
+                    }
+                }
+            }
+        }
+    }
+
+    wsc_release_opt_ul(second_item2)
+    wsc_release_opt_ul(first_item2)
+    let body_units = match body_res {
+        .Ok(u) => move u
+        .Err(hr) => {
+            wsc_release_opt_ul(file_in_use)
+            return .Err(hr)
+        }
+    }
+    let show_apply = (dw_flags & CONFIRM_FLAG_APPLY_TO_ALL) != 0u32
+    .Ok((
+        DialogPlan {
+            dlg_id
+            caption: load_caption(store_id, title_id)
+            body: decode_utf16_lossy(body_units.view_of())
+            desc_ctrl_id: if use_link_ctrl { IDC_DESCRIPTION_LINK } else { IDC_DESCRIPTION }
+            show_apply_all: show_apply
+            apply_all_label: format_apply_all_label(store_id, show_apply, op.c_remaining_items)
+            initial_f_all
+            show_do_not_show
+            show_switch_to
+            in_use_can_close
+            has_retry_label
+            retry_button_label: move retry_button_label
+            force_focus_yes: is_cloud_delete
+        },
+        file_in_use,
+    ))
+}
+
+priv fn wsc_run_confirm_modal_ul(
+    owner: u64,
+    plan: DialogPlan,
+    file_in_use: u64,
+    auto_retry: u64,
+) -> Result<(u32, i32), i32> needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    if !WinStorageCHost.is_interactive() && !WinStorageCHost.has_modal_driver() {
+        return .Err(hresult_from_win32_strict(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION))
+    }
+    let ow_rc = WinStorageCHost.validate_owner_window(owner)
+    if ow_rc != ERROR_SUCCESS { return .Err(hresult_from_win32_strict(ow_rc)) }
+    let (template, default_button) = build_confirm_dialog_template(plan)
+    let .Some(st) = WinStorageCStateLease.take() else { return .Err(E_FAIL) }
+    if st.destroyed {
+        WinStorageCStateLease.put(move st)
+        return .Err(E_FAIL)
+    }
+    let token = state_next_confirm_token(mut st)
+    st.active_confirm_dialogs.push(ConfirmDialogSession {
+        token
+        hwnd: 0u64
+        default_button
+        show_apply_all: plan.show_apply_all
+        initial_f_all: plan.initial_f_all
+        in_use_can_close: plan.in_use_can_close
+        file_in_use
+        auto_retry
+        timer_active: false
+        response: CONFRESP_CANCEL
+        f_all: plan.initial_f_all
+    })
+    WinStorageCStateLease.put(move st)
+    let res = WinStorageCHost.dialog_box_indirect_w(template.view_of(), owner, CB_CONFIRM_DLG_PROC_VA, token.cast_signed())
+    let snap_opt: Option<ConfirmDialogSession> = if WinStorageCStateLease.take() is .Some(st2) {
+        let s = if st2.destroyed { .None } else { remove_confirm_session(mut st2, token) }
+        WinStorageCStateLease.put(move st2)
+        s
+    } else { .None }
+    if res <= 0i64 { return .Err(E_FAIL) }
+    match snap_opt {
+        .Some(s) => .Ok((s.response, s.f_all))
+        .None => .Err(E_FAIL)
+    }
+}
+
+priv fn storage_sh_confirm_operation_inner_ul(
+    pco: u64,
+    p_response: u64,
+    pf_all: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    if pco == 0u64 { return E_INVALIDARG }
+    if !readable_range(pco, 4u64) { return hresult_from_win32_strict(ERROR_NOACCESS) }
+    if port_guest_mem.GuestMemSys.rd_u32(pco).to_u64() != CONFIRMOP_WITH_SIZE_BYTES { return E_INVALIDARG }
+    if !readable_range(pco, CONFIRMOP_WITH_SIZE_BYTES) { return hresult_from_win32_strict(ERROR_NOACCESS) }
+    if p_response == 0u64 { return E_INVALIDARG }
+    if !wsc_writable_guest_ul(p_response, 4u64) { return hresult_from_win32_strict(ERROR_NOACCESS) }
+    if pf_all != 0u64 {
+        if !wsc_writable_guest_ul(pf_all, 4u64) { return hresult_from_win32_strict(ERROR_NOACCESS) }
+        if spans_overlap(p_response, 4u64, pf_all, 4u64) { return E_INVALIDARG }
+    }
+    let op = read_confirm_op(pco)
+    let text_bits = (op.dw_flags & 1u32) + ((op.dw_flags >> 1) & 1u32)
+    if text_bits > 1u32 || (text_bits == 1u32 && op.psz_msg == 0u64) { return E_INVALIDARG }
+    let has_msg = false
+    let msg_units: Vec<u16> = []
+    if op.psz_msg != 0u64 {
+        let .Some(mu) = read_guest_wide_bounded(op.psz_msg, CONFIRM_MAX_GUEST_STR_CCH) else {
+            return hresult_from_win32_strict(ERROR_NOACCESS)
+        }
+        has_msg = true
+        msg_units = move mu
+    }
+    let ow_rc = WinStorageCHost.validate_owner_window(op.hwnd_owner)
+    if ow_rc != ERROR_SUCCESS { return hresult_from_win32_strict(ow_rc) }
+    if op.p_auto_retry != 0u64 {
+        if validate_com_method(op.p_auto_retry, 3u64) is .Err(hr) { return hr }
+    }
+    let dw_flags = op.dw_flags
+    if op.c_items > 1u32 { dw_flags = dw_flags | CONFIRM_FLAG_MULTIPLE_ITEMS }
+    let .Some(store_id) = WinStorageCHost.open_string_resource_store("shell32.dll", "shell32.dll.mui") else {
+        return E_FAIL
+    }
+    let (has_cop_id, cop_id) = match stconfirm_id(op.cop) {
+        .Some(id) => (true, id)
+        .None => (false, 0u32)
+    }
+    let plan_res: Result<(DialogPlan, u64), i32> = if has_cop_id && is_conflict_proxy_cop(cop_id) {
+        match wsc_prepare_conflict_proxy_plan_ul(op, dw_flags, store_id) {
+            .Ok(p) => .Ok((move p, 0u64))
+            .Err(hr) => .Err(hr)
+        }
+    } else {
+        wsc_prepare_transfer_plan_ul(op, has_cop_id, cop_id, dw_flags, has_msg, msg_units.view_of(), store_id)
+    }
+    WinStorageCHost.close_string_resource_store(store_id)
+    let (plan, file_in_use) = match plan_res {
+        .Ok(pair) => move pair
+        .Err(hr) => return hr
+    }
+    let modal_res = wsc_run_confirm_modal_ul(op.hwnd_owner, plan, file_in_use, op.p_auto_retry)
+    wsc_release_opt_ul(file_in_use)
+    let (response, f_all) = match modal_res {
+        .Ok(pair) => pair
+        .Err(hr) => return hr
+    }
+    if !wsc_writable_guest_ul(p_response, 4u64) { return hresult_from_win32_strict(ERROR_NOACCESS) }
+    if pf_all != 0u64 && !wsc_writable_guest_ul(pf_all, 4u64) { return hresult_from_win32_strict(ERROR_NOACCESS) }
+    port_guest_mem.GuestMemSys.wr_u32(p_response, response)
+    if pf_all != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(pf_all, f_all.cast_unsigned())
+    }
+    S_OK
+}
+
+priv fn storage_sh_confirm_operation_ul(
+    pco: u64,
+    p_response: u64,
+    pf_all: u64,
+) -> WinStorageCUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    let .Some(st) = WinStorageCStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinStorageCStateLease.put(move st)
+        return .Fallback
+    }
+    if st.confirm_callback_depth >= CONFIRM_MAX_CALLBACK_DEPTH {
+        WinStorageCStateLease.put(move st)
+        return .Handled(hresult_to_rax(E_FAIL))
+    }
+    st.confirm_callback_depth += 1u32
+    WinStorageCStateLease.put(move st)
+    let hr = storage_sh_confirm_operation_inner_ul(pco, p_response, pf_all)
+    if WinStorageCStateLease.take() is .Some(st2) {
+        if st2.confirm_callback_depth > 0u32 { st2.confirm_callback_depth -= 1u32 }
+        WinStorageCStateLease.put(move st2)
+    }
+    .Handled(hresult_to_rax(hr))
+}
+
+priv fn wsc_set_confirm_timer_active_ul(tok: u64, active: bool) -> bool needs { WinStorageCStateLease } {
+    let prev = false
+    if WinStorageCStateLease.take() is .Some(st) {
+        if !st.destroyed && find_confirm_session_by_token(st, tok) is .Some(ci) {
+            prev = st.active_confirm_dialogs[ci].timer_active
+            st.active_confirm_dialogs[ci].timer_active = active
+        }
+        WinStorageCStateLease.put(move st)
+    }
+    prev
+}
+
+priv fn dispatch_confirm_dialog_proc_ul(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> WinStorageCUnlockedResult needs { port_guest_mem.GuestMemSys, WinStorageCHost, WinStorageCStateLease } {
+    let .Some(st) = WinStorageCStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        WinStorageCStateLease.put(move st)
+        return .Fallback
+    }
+    let .Some(idx) = find_confirm_session_for_msg(st, hwnd, msg, lp) else {
+        WinStorageCStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let snap = st.active_confirm_dialogs[idx]
+    let tok = snap.token
+    if msg == WM_INITDIALOG {
+        st.active_confirm_dialogs[idx].hwnd = hwnd
+        WinStorageCStateLease.put(move st)
+        if WinStorageCHost.is_interactive() {
+            let def_btn = WinStorageCHost.get_dlg_item(hwnd, snap.default_button)
+            if !WinStorageCHost.is_native_control(def_btn) {
+                WinStorageCHost.set_last_error(ERROR_NOT_SUPPORTED)
+                WinStorageCHost.end_dialog(hwnd, 0i64)
+                return .Handled(1u64)
+            }
+        }
+        let hicon = WinStorageCHost.load_warning_icon()
+        let icon_ctrl = WinStorageCHost.get_dlg_item(hwnd, IDC_ICON)
+        if hicon != 0u64 && icon_ctrl != 0u64 {
+            let _ = WinStorageCHost.send_message_w(icon_ctrl, STM_SETICON, hicon, 0i64)
+        }
+        if snap.show_apply_all && snap.initial_f_all != FALSE {
+            WinStorageCHost.check_dlg_button(hwnd, IDC_APPLY_ALL, BST_CHECKED)
+        }
+        if snap.auto_retry != 0u64 && validate_com_method(snap.auto_retry, 3u64).is_ok() {
+            let iv = wsc_alloc_zero_ul(4u64)
+            if iv != 0u64 {
+                let hr = wsc_com_call_hr_ul(snap.auto_retry, 3u64, [iv])
+                let interval_ms = port_guest_mem.GuestMemSys.rd_u32(iv)
+                wsc_free_ul(iv)
+                if hr >= 0i32 && WinStorageCHost.set_timer(hwnd, AUTO_RETRY_TIMER_ID, interval_ms) != 0u64 {
+                    let _ = wsc_set_confirm_timer_active_ul(tok, true)
+                }
+            }
+        }
+        let button = WinStorageCHost.get_dlg_item(hwnd, snap.default_button)
+        if button != 0u64 {
+            WinStorageCHost.set_focus(button)
+            return .Handled(0u64)
+        }
+        return .Handled(1u64)
+    }
+    if msg == WM_CLOSE {
+        st.active_confirm_dialogs[idx].response = CONFRESP_CANCEL
+        WinStorageCStateLease.put(move st)
+        WinStorageCHost.end_dialog(hwnd, IDCANCEL.to_i64())
+        return .Handled(1u64)
+    }
+    if msg == WM_NCDESTROY {
+        let was_timer = st.active_confirm_dialogs[idx].timer_active
+        st.active_confirm_dialogs[idx].timer_active = false
+        WinStorageCStateLease.put(move st)
+        if was_timer { WinStorageCHost.kill_timer(hwnd, AUTO_RETRY_TIMER_ID) }
+        if WinStorageCStateLease.take() is .Some(st2) {
+            if !st2.destroyed && find_confirm_session_by_token(st2, tok) is .Some(ci) {
+                st2.active_confirm_dialogs[ci].hwnd = 0u64
+            }
+            WinStorageCStateLease.put(move st2)
+        }
+        return .Handled(0u64)
+    }
+    WinStorageCStateLease.put(move st)
+
+    if msg == WM_COMMAND {
+        let id = (wp & 0xFFFFu64).to_u32().cast_signed()
+        let notify = ((wp >> 16) & 0xFFFFu64).to_u16()
+        if notify != 0u16 { return .Handled(0u64) }
+        if id == IDC_APPLY_ALL {
+            let checked = WinStorageCHost.send_dlg_item_message_w(hwnd, IDC_APPLY_ALL, BM_GETCHECK, 0u64, 0i64)
+            if WinStorageCStateLease.take() is .Some(st2) {
+                if !st2.destroyed && find_confirm_session_by_token(st2, tok) is .Some(ci) {
+                    st2.active_confirm_dialogs[ci].f_all = if checked == BST_CHECKED.to_u64().cast_signed() { TRUE } else { FALSE }
+                }
+                WinStorageCStateLease.put(move st2)
+            }
+            return .Handled(1u64)
+        }
+        if id == IDC_DO_NOT_SHOW { return .Handled(1u64) }
+        if id == IDC_SWITCH_TO {
+            if snap.file_in_use != 0u64 && validate_com_method(snap.file_in_use, 6u64).is_ok() {
+                let hv = wsc_alloc_zero_ul(8u64)
+                if hv != 0u64 {
+                    let hr = wsc_com_call_hr_ul(snap.file_in_use, 6u64, [hv])
+                    let target_hwnd = port_guest_mem.GuestMemSys.rd_u64(hv)
+                    wsc_free_ul(hv)
+                    if hr >= 0i32 && target_hwnd != 0u64 {
+                        WinStorageCHost.set_foreground_window(target_hwnd)
+                    }
+                }
+            }
+            return .Handled(1u64)
+        }
+        if id == IDOK || id == IDCANCEL || id == IDRETRY || id == IDYES || id == IDNO || id == IDC_ELEVATE {
+            let target = WinStorageCHost.get_dlg_item(hwnd, id)
+            if target == 0u64 && id != IDCANCEL { return .Handled(0u64) }
+            if lp != 0i64 && target != 0u64 && lp.cast_unsigned() != target { return .Handled(0u64) }
+            let resp: u32 = if id == IDOK { CONFRESP_ABORT }
+                else if id == IDCANCEL { CONFRESP_CANCEL }
+                else if id == IDYES { CONFRESP_YES }
+                else if id == IDNO { CONFRESP_NO }
+                else if id == IDC_ELEVATE { CONFRESP_CONTINUE_ELEVATED }
+                else if snap.in_use_can_close {
+                    if snap.file_in_use != 0u64 && validate_com_method(snap.file_in_use, 7u64).is_ok() {
+                        let _ = wsc_com_call_hr_ul(snap.file_in_use, 7u64, [])
+                    }
+                    CONFRESP_CLOSE_AND_RETRY
+                } else {
+                    if WinStorageCStateLease.take() is .Some(st2) {
+                        if !st2.destroyed && find_confirm_session_by_token(st2, tok) is .Some(ci) {
+                            st2.active_confirm_dialogs[ci].f_all = FALSE
+                        }
+                        WinStorageCStateLease.put(move st2)
+                    }
+                    CONFRESP_RETRY
+                }
+            if WinStorageCStateLease.take() is .Some(st2) {
+                if !st2.destroyed && find_confirm_session_by_token(st2, tok) is .Some(ci) {
+                    st2.active_confirm_dialogs[ci].response = resp
+                }
+                WinStorageCStateLease.put(move st2)
+            }
+            WinStorageCHost.end_dialog(hwnd, id.to_i64())
+            return .Handled(1u64)
+        }
+        return .Handled(0u64)
+    }
+
+    if msg == WM_TIMER {
+        if wp == AUTO_RETRY_TIMER_ID && snap.auto_retry != 0u64 && validate_com_method(snap.auto_retry, 4u64).is_ok() {
+            if wsc_com_call_hr_ul(snap.auto_retry, 4u64, []) == S_OK {
+                if wsc_set_confirm_timer_active_ul(tok, false) {
+                    WinStorageCHost.kill_timer(hwnd, AUTO_RETRY_TIMER_ID)
+                }
+                if WinStorageCStateLease.take() is .Some(st2) {
+                    if !st2.destroyed && find_confirm_session_by_token(st2, tok) is .Some(ci) {
+                        st2.active_confirm_dialogs[ci].response = CONFRESP_RETRY
+                    }
+                    WinStorageCStateLease.put(move st2)
+                }
+                WinStorageCHost.end_dialog(hwnd, IDRETRY.to_i64())
+            }
+        }
+        return .Handled(0u64)
+    }
+    .Handled(0u64)
+}

@@ -944,54 +944,9 @@ priv fn wmf_probe_socket(
     .Ok(())
 }
 
-priv fn wmf_submit_socket_op(
-    op_id: u64,
-    sock: u64,
-    kind: win32_mfplat_b.SocketOpKind,
-    remote: [u8],
-    generation: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if op_id == 0u64 || sock == 0u64 || sock == win32_mfplat_b.INVALID_SOCKET {
-        return WMF_E_INVALIDARG
-    }
-    let .Some((gen, cnt, _, _)) = wmf_rtwq_read_plat() else { return WMF_HR_SHUTDOWN }
-    if cnt == 0u32 || gen != generation { return WMF_HR_SHUTDOWN }
-    if kind is .Connect | .MultipleSendTo {
-        if !wmf_sockaddr_is_loopback(remote) {
-            return win32_abi_core.hresult_from_win32(WMF_WSAEACCES)
-        }
-    }
-    if wmf_probe_socket(sock) is .Err(wsa) {
-        return win32_abi_core.hresult_from_win32(wsa)
-    }
-    let _ = wmf_shared_reg(WMF_KIND_SOCKET_OP, op_id, sock, generation)
-    let _ = wmf_peer_lookup_named("wmf:complete_socket_op")
-    let _ = wmf_shared_remove(WMF_KIND_SOCKET_OP, op_id)
-    // Honest E_NOTIMPL until `wmf:complete_socket_op` peer dispatch VA is exposed;
-    // returning < 0 immediately releases the caller's I/O permit and async result.
-    WMF_E_NOTIMPL
-}
-
-priv fn wmf_submit_accept_op(
-    op_id: u64,
-    listen_sock: u64,
-    family: u16,
-    generation: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if op_id == 0u64 || listen_sock == 0u64 || listen_sock == win32_mfplat_b.INVALID_SOCKET {
-        return WMF_E_INVALIDARG
-    }
-    if family != 2u16 && family != 23u16 { return WMF_E_INVALIDARG }
-    let .Some((gen, cnt, _, _)) = wmf_rtwq_read_plat() else { return WMF_HR_SHUTDOWN }
-    if cnt == 0u32 || gen != generation { return WMF_HR_SHUTDOWN }
-    if wmf_probe_socket(listen_sock) is .Err(wsa) {
-        return win32_abi_core.hresult_from_win32(wsa)
-    }
-    let _ = wmf_shared_reg(WMF_KIND_SOCKET_OP, op_id, listen_sock, generation)
-    let _ = wmf_peer_lookup_named("wmf:complete_accept_op")
-    let _ = wmf_shared_remove(WMF_KIND_SOCKET_OP, op_id)
-    WMF_E_NOTIMPL
-}
+// Async socket / accept submission and worker dispatch live in
+// `host_bridge_w25_sock.blood` (`wmf_submit_socket_op_full`,
+// `wmf_submit_accept_op_full`, `wmf_run_socket_worker`).
 
 // ---------------------------------------------------------------------------
 // `WaveMfreadwriteExtHost` helpers (`0x39`)

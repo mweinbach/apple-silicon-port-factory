@@ -130,12 +130,20 @@ test "mfplat_b lease dispatch fallback busy and allocator callback reentrancy" {
             assert try_dispatch_unlocked(0xFFFF_4000_0000_0000u64, a_dm) is .Fallback
             assert try_dispatch_unlocked(DISPATCH_BASE, a_dm) is .Fallback
             assert try_dispatch_unlocked(set_dm_va, a_dm) is .StateUnavailable
+            let a_sock = Win64Args.from_host_call(999u64, 0u64, 0u64, 0u64, 0u64)
+            assert try_dispatch_unlocked(PEER_COMPLETE_SOCKET_OP_VA, a_sock) is .StateUnavailable
+            assert try_dispatch_unlocked(PEER_COMPLETE_ACCEPT_OP_VA, Win64Args.from_host_call(999u64, INVALID_SOCKET, 0u64, 0u64, 0u64)) is .StateUnavailable
+            assert is_dispatch_va(PEER_COMPLETE_SOCKET_OP_VA)
+            assert is_dispatch_va(PEER_COMPLETE_ACCEPT_OP_VA)
+            assert is_dispatch_va(PEER_SOCKET_WORKER_VA)
 
             std.sync.Shared.with_mutex(slot) { mut c => c.st = .Some(move st) }
             let pref = probe.share()
             provide { LtProbeHost(move pref) } {
                 let r = try_dispatch_unlocked(set_dm_va, a_dm)
                 assert r is .Handled(_)
+                assert try_dispatch_unlocked(PEER_COMPLETE_SOCKET_OP_VA, a_sock) is .Handled(_)
+                assert try_dispatch_unlocked(PEER_COMPLETE_ACCEPT_OP_VA, Win64Args.from_host_call(999u64, INVALID_SOCKET, 0u64, 0u64, 0u64)) is .Handled(_)
             }
             let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
             assert hits >= 1u64 && re == hits && blk == 0u64

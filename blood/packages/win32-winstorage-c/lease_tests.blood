@@ -38,8 +38,11 @@ test "winstorage_c_lease_fallback_unavailable_and_handled" {
         let inv1 = COM_VTABLE_BASE + 8u64 * DISPATCH_STRIDE
         let rel2 = COM_VTABLE_BASE + 13u64 * DISPATCH_STRIDE
         let inv2 = COM_VTABLE_BASE + 19u64 * DISPATCH_STRIDE
+        let conf_va = DISPATCH_BASE + 15u64 * DISPATCH_STRIDE
         provide { TestWscLease(slot.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
+            assert try_dispatch_unlocked(conf_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(CB_CONFIRM_DLG_PROC_VA, z) is .StateUnavailable
             assert try_dispatch_unlocked(rel1, z) is .StateUnavailable
             assert try_dispatch_unlocked(inv1, z) is .StateUnavailable
             assert try_dispatch_unlocked(rel2, z) is .StateUnavailable
@@ -48,13 +51,18 @@ test "winstorage_c_lease_fallback_unavailable_and_handled" {
         let st = WinStorageCState.new()
         provide { TestWscLease(slot.share()) } {
             WinStorageCStateLease.put(move st)
+            assert try_dispatch_unlocked(conf_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(CB_CONFIRM_DLG_PROC_VA, z) is .Handled(0u64)
             assert try_dispatch_unlocked(rel1, z) is .Handled(0u64)
             assert try_dispatch_unlocked(inv1, z) is .Handled(_)
             assert try_dispatch_unlocked(rel2, z) is .Handled(0u64)
             assert try_dispatch_unlocked(inv2, z) is .Handled(_)
             let .Some(back) = WinStorageCStateLease.take() else { assert false; return }
+            assert back.confirm_callback_depth == 0u32
             back.destroy()
             WinStorageCStateLease.put(move back)
+            assert try_dispatch_unlocked(conf_va, z) is .Fallback
+            assert try_dispatch_unlocked(CB_CONFIRM_DLG_PROC_VA, z) is .Fallback
             assert try_dispatch_unlocked(rel1, z) is .Fallback
             assert try_dispatch_unlocked(inv1, z) is .Fallback
         }
