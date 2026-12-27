@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/user32/message/ (Wine 12.0-rc2 dlls/user32/message.c).
+// Copyright 1993-2026 the Wine project authors and Port Factory contributors.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Lease-unlocked message delivery and DDEML helpers that drop
+/// `User32CoreStateLease` across guest `WNDPROC`, hook, callback, and
+/// cross-thread wait boundaries so re-entrant `user32-core` calls (such as
+/// DDEML teardown inside `SendMessageTimeoutA/W`) never hit `BUSY`.
+namespace win32_user32_core
+
+priv fn dde_free_string_handle_unlocked(
+    id: u32,
+    h: u64,
+) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let .Some(st) = User32CoreStateLease.take() else { return .StateUnavailable }
+    let r = u32_dde_free_string_handle(mut st, id, h)
+    User32CoreStateLease.put(move st)
+    .Handled(i32_to_u64(r))
+}
+
+priv fn lease_set_input_source(tid: u32, dev: u32, org: u32) -> (u32, u32) needs { User32CoreHost, User32CoreStateLease } {
+    let .Some(st) = User32CoreStateLease.take() else { return (0u32, 0u32) }
+    let prev = set_input_source(mut st, tid, dev, org)
+    User32CoreStateLease.put(move st)
+    prev
+}
+
+priv fn lease_dde_before_send(hwnd: u64, msg: u32, wp: u64, lp: u64, tid: u32) -> Option<str> needs { User32CoreHost, User32CoreStateLease } {
+    let .Some(st) = User32CoreStateLease.take() else { return .None }
+    let key = dde_before_send(mut st, hwnd, msg, wp, lp, tid)
+    User32CoreStateLease.put(move st)
+    key
+}
+
+priv fn lease_dde_after_send(move pending_key: Option<str>) needs { User32CoreStateLease } {
+    if pending_key.is_none() { return }
+    let .Some(st) = User32CoreStateLease.take() else { return }
+    dde_after_send(mut st, move pending_key)
+    User32CoreStateLease.put(move st)
+}
+
+priv fn send_timeout_internal_u(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    flags: u32,
+    timeout: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    if is_broadcast_handle(hwnd) {
+        let targets = broadcast_windows(msg)
+        for i in 0u64..targets.len() {
+            let _ = send_timeout_internal_u(targets[i], msg, wp, lp, flags, timeout)
+        }
+        return .Some(1u64)
+    }
+    let .Some(w) = User32CoreHost.window_info(hwnd) else {
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return .None
+    }
+    let tid = current_tid()
+    let pending_key = lease_dde_before_send(hwnd, msg, wp, lp, tid)
+    let out: Option<u64> = if w.tid == tid {
+        let prev_src = lease_set_input_source(tid, 0u32, 0u32)
+        User32CoreHost.dispatch_callwndproc_hook(hwnd, msg, wp, lp, true)
+        let r = User32CoreHost.call_window_proc(hwnd, msg, wp, lp)
+        let _ = lease_set_input_source(tid, prev_src.0, prev_src.1)
+        if r.is_none() {
+            set_last_error(ERROR_NOT_SUPPORTED)
+        }
+        r
+    } else {
+        let hr = User32CoreHost.send_message_timeout(hwnd, msg, wp, lp, flags, timeout)
+        if hr.ok {
+            .Some(hr.lresult)
+        } else {
+            if hr.error != 0u32 { set_last_error(hr.error) }
+            .None
+        }
+    }
+    lease_dde_after_send(move pending_key)
+    out
+}
+
+priv fn send_ansi_internal_u(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    flags: u32,
+    timeout: u32,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    if msg == WM_TOUCH {
+        return send_timeout_internal_u(hwnd, msg, wp, lp, flags, timeout)
+    }
+    if is_broadcast_handle(hwnd) {
+        let targets = broadcast_windows(msg)
+        for i in 0u64..targets.len() {
+            let _ = send_ansi_internal_u(targets[i], msg, wp, lp, flags, timeout)
+        }
+        return .Some(1u64)
+    }
+    if (msg == WM_SETTEXT || msg == WM_EM_REPLACESEL || msg == WM_SETTINGCHANGE || msg == WM_DEVMODECHANGE) && lp != 0u64 {
+        let .Some(text) = guest_read_text(lp, true, MAX_CONV_UNITS) else {
+            set_last_error(ERROR_NOACCESS)
+            return .None
+        }
+        let wide = win32_rt_base.utf8_to_utf16le_z(text)
+        let (buf_va, mapped) = alloc_temp_page(wide.len())
+        if buf_va == 0u64 {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return .None
+        }
+        let _ = wr_bytes(buf_va, wide.view_of())
+        let r = send_timeout_internal_u(hwnd, msg, wp, buf_va, flags, timeout)
+        free_temp_page(buf_va, mapped)
+        return r
+    }
+    if msg == WM_GETTEXTLENGTH {
+        let start = User32CoreHost.now_ms()
+        let .Some(n_raw) = send_timeout_internal_u(hwnd, msg, wp, lp, flags, timeout) else { return .None }
+        let n_i = n_raw.cast_signed()
+        if n_i <= 0i64 || n_raw >= MAX_CONV_UNITS { return .Some(n_raw) }
+        let units_cap = n_raw + 1u64
+        let (buf_va, mapped) = alloc_temp_page(units_cap * 2u64)
+        if buf_va == 0u64 {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return .None
+        }
+        let rem = if timeout == INFINITE_MS {
+            INFINITE_MS
+        } else {
+            let elapsed = sat_sub64(User32CoreHost.now_ms(), start)
+            low_u32(sat_sub64(timeout.to_u64(), elapsed))
+        }
+        let .Some(got_raw) = send_timeout_internal_u(hwnd, WM_GETTEXT, units_cap, buf_va, flags, rem) else {
+            free_temp_page(buf_va, mapped)
+            return .None
+        }
+        let got_i = got_raw.cast_signed()
+        let got_u = if got_i <= 0i64 { 0u64 } else if got_raw > units_cap { units_cap } else { got_raw }
+        let raw_b = rd_bytes(buf_va, got_u * 2u64) ?? []
+        free_temp_page(buf_va, mapped)
+        let s = (try win32_rt_base.utf16le_to_utf8_lossy(raw_b.view_of())).ok() ?? ""
+        return .Some(s.len())
+    }
+    if (msg == WM_GETTEXT || msg == WM_ASKCBFORMATNAME || msg == WM_EM_GETLINE) && lp != 0u64 {
+        let is_line = msg == WM_EM_GETLINE
+        let cap: u64 = if is_line {
+            if !guest_valid(lp, 2u64, false) {
+                set_last_error(ERROR_NOACCESS)
+                return .None
+            }
+            (rd_u16(lp) ?? 0u16).to_u64()
+        } else {
+            wp
+        }
+        if cap == 0u64 { return .Some(0u64) }
+        if cap > MAX_CONV_UNITS {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return .None
+        }
+        if !guest_valid(lp, cap, true) {
+            set_last_error(ERROR_NOACCESS)
+            return .None
+        }
+        let (buf_va, mapped) = alloc_temp_page(cap * 2u64)
+        if buf_va == 0u64 {
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY)
+            return .None
+        }
+        if is_line { let _ = wr_u16(buf_va, low_u16(cap)) }
+        let .Some(res_raw) = send_timeout_internal_u(hwnd, msg, wp, buf_va, flags, timeout) else {
+            free_temp_page(buf_va, mapped)
+            return .None
+        }
+        if res_raw.cast_signed() < 0i64 {
+            free_temp_page(buf_va, mapped)
+            return .Some(res_raw)
+        }
+        let raw_b = rd_bytes(buf_va, cap * 2u64) ?? []
+        free_temp_page(buf_va, mapped)
+        let n_units: u64 = if msg == WM_ASKCBFORMATNAME {
+            let found = cap
+            for i in 0u64..cap {
+                if std.bytes.load_u16_le(raw_b.view_of(), i * 2u64) == 0u16 {
+                    found = i
+                    break
+                }
+            }
+            found
+        } else {
+            if res_raw < cap { res_raw } else { cap }
+        }
+        let slice_b = raw_b.slice(0u64, n_units * 2u64)
+        let text = (try win32_rt_base.utf16le_to_utf8_lossy(slice_b.view_of())).ok() ?? ""
+        let max_out = if is_line { cap } else { cap - 1u64 }
+        let n_bytes = prefix_utf8_bytes(text, max_out)
+        let need_total = if is_line { n_bytes } else { n_bytes + 1u64 }
+        if !guest_valid(lp, need_total, true) {
+            set_last_error(ERROR_NOACCESS)
+            return .None
+        }
+        for i in 0u64..n_bytes { let _ = wr_u8(lp + i, text.byte(i)) }
+        if !is_line { let _ = wr_u8(lp + n_bytes, 0u8) }
+        return .Some(if msg == WM_ASKCBFORMATNAME { res_raw } else { n_bytes })
+    }
+    send_timeout_internal_u(hwnd, msg, ansi_wparam(msg, wp), lp, flags, timeout)
+}
+
+priv fn send_timeout_export_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    flags: u32,
+    timeout: u32,
+    result_va: u64,
+    ansi: bool,
+) -> User32CoreUnlockedResult needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    let valid_flags = SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG | SMTO_ERRORONEXIT
+    if (flags & (valid_flags ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return .Handled(0u64)
+    }
+    if result_va != 0u64 && !guest_valid(result_va, 8u64, true) {
+        set_last_error(ERROR_NOACCESS)
+        return .Handled(0u64)
+    }
+    let reply = if ansi {
+        send_ansi_internal_u(hwnd, msg, wp, lp, flags, timeout)
+    } else {
+        send_timeout_internal_u(hwnd, msg, wp, lp, flags, timeout)
+    }
+    if result_va != 0u64 {
+        if !guest_valid(result_va, 8u64, true) {
+            set_last_error(ERROR_NOACCESS)
+            return .Handled(0u64)
+        }
+        let _ = wr_u64(result_va, reply ?? 0u64)
+    }
+    .Handled(bool_to_u64(reply.is_some()))
+}
+
+priv fn send_notify_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    if is_pointer_message(msg, wp) {
+        set_last_error(ERROR_MESSAGE_SYNC_ONLY)
+        return WIN32_FALSE
+    }
+    if is_broadcast_handle(hwnd) {
+        if msg == WM_TOUCH {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        let targets = broadcast_windows(msg)
+        for i in 0u64..targets.len() {
+            let _ = send_notify_unlocked(targets[i], msg, wp, lp)
+        }
+        return WIN32_TRUE
+    }
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    let .Some(flp) = User32CoreHost.forward_touch_lparam(hwnd, w.tid, msg, lp) else { return WIN32_FALSE }
+    let tid = current_tid()
+    if w.tid == tid {
+        let prev_src = lease_set_input_source(tid, 0u32, 0u32)
+        User32CoreHost.dispatch_callwndproc_hook(hwnd, msg, wp, flp, true)
+        let _ = User32CoreHost.call_window_proc(hwnd, msg, wp, flp)
+        let _ = lease_set_input_source(tid, prev_src.0, prev_src.1)
+        return WIN32_TRUE
+    }
+    if !User32CoreHost.send_notify_cross_thread(hwnd, msg, wp, flp) {
+        if msg == WM_TOUCH { User32CoreHost.retract_touch_lparam(w.tid, flp) }
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn send_callback_one_u(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    cb: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    if is_broadcast_handle(hwnd) {
+        if msg == WM_TOUCH {
+            set_last_error(ERROR_INVALID_PARAMETER)
+            return WIN32_FALSE
+        }
+        let targets = broadcast_windows(msg)
+        for i in 0u64..targets.len() {
+            let _ = send_callback_one_u(targets[i], msg, wp, lp, cb, data)
+        }
+        return WIN32_TRUE
+    }
+    let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
+    let .Some(flp) = User32CoreHost.forward_touch_lparam(hwnd, w.tid, msg, lp) else { return WIN32_FALSE }
+    let tid = current_tid()
+    if w.tid == tid {
+        let prev_src = lease_set_input_source(tid, 0u32, 0u32)
+        User32CoreHost.dispatch_callwndproc_hook(hwnd, msg, wp, flp, true)
+        let res = User32CoreHost.call_window_proc(hwnd, msg, wp, flp) ?? 0u64
+        if cb != 0u64 && User32CoreHost.is_valid_callback(cb) {
+            let _ = User32CoreHost.call_guest8(cb, hwnd, msg.to_u64(), data, res, 0u64, 0u64, 0u64, 0u64)
+        }
+        let _ = lease_set_input_source(tid, prev_src.0, prev_src.1)
+        return WIN32_TRUE
+    }
+    if User32CoreStateLease.take() is .Some(st) {
+        ensure_thread_state(mut st, tid)
+        User32CoreStateLease.put(move st)
+    }
+    if !User32CoreHost.send_callback_cross_thread(hwnd, msg, wp, flp, cb, data) {
+        if msg == WM_TOUCH { User32CoreHost.retract_touch_lparam(w.tid, flp) }
+        set_last_error(ERROR_INVALID_WINDOW_HANDLE)
+        return WIN32_FALSE
+    }
+    WIN32_TRUE
+}
+
+priv fn send_callback_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    cb: u64,
+    data: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost, User32CoreStateLease } {
+    if is_pointer_message(msg, wp) {
+        set_last_error(ERROR_MESSAGE_SYNC_ONLY)
+        return WIN32_FALSE
+    }
+    if cb != 0u64 && !User32CoreHost.is_valid_callback(cb) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    send_callback_one_u(hwnd, msg, wp, lp, cb, data)
+}

@@ -185,6 +185,55 @@ pub fn shell_dde_init(mut state: Shell32CState, start: i32) needs {
     let _ = state.dde_changing_tids.remove(tid)
 }
 
+/// Lease-unlocked `#188` `ShellDDEInit(BOOL bInit)` releasing `Shell32CStateLease`
+/// across DDEML initialize/name-service/uninitialize calls so synchronous
+/// `CB_DDE_CALLBACK` re-entry cannot hit `BUSY`.
+pub fn s32c_shell_dde_init_u(start: i32) needs {
+    port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
+} {
+    let tid = Shell32CHost.current_tid()
+    let .Some(st0) = Shell32CStateLease.take() else { return }
+    if st0.destroyed { Shell32CStateLease.put(move st0); return }
+    if !st0.dde_changing_tids.insert(tid) {
+        Shell32CStateLease.put(move st0)
+        set_last_error(ERR_BUSY)
+        return
+    }
+    let existing = st0.dde_service_by_tid.get_cloned(tid)
+    Shell32CStateLease.put(move st0)
+    let started: Option<u32> = .None
+    let stopped = false
+    let err_code: u32 = 0u32
+    if start != WIN32_FALSE && existing.is_none() {
+        match Shell32CHost.dde_init_service(vtable_token(CB_DDE_CALLBACK), DDE_READ_ONLY) {
+            .Ok(id) => started = .Some(id)
+            .Err(code) => err_code = code
+        }
+    } else if start == WIN32_FALSE {
+        if existing is .Some(id) {
+            if Shell32CHost.dde_uninit(id) { stopped = true } else { err_code = ERR_BUSY }
+        }
+    }
+    if Shell32CStateLease.take() is .Some(st1) {
+        if started is .Some(id) {
+            if st1.destroyed {
+                let _ = st1.dde_changing_tids.remove(tid)
+                Shell32CStateLease.put(move st1)
+                let _ = Shell32CHost.dde_uninit(id)
+                return
+            }
+            st1.dde_service_by_tid.insert(tid, id)
+        } else if stopped {
+            let _ = st1.dde_service_by_tid.remove(tid)
+        }
+        let _ = st1.dde_changing_tids.remove(tid)
+        Shell32CStateLease.put(move st1)
+    } else if started is .Some(id) {
+        let _ = Shell32CHost.dde_uninit(id)
+    }
+    if err_code != 0u32 { set_last_error(err_code) }
+}
+
 // ---------------------------------------------------------------------------
 // Network address edit control (`InitNetworkAddressControl`)
 // ---------------------------------------------------------------------------

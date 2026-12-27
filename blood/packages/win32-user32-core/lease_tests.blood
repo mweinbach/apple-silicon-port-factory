@@ -33,11 +33,24 @@ test "user32_core_lease_fallback_unavailable_and_handled" {
         let connect_va = DISPATCH_BASE + (14u64 * DISPATCH_STRIDE)
         let uninit_va = DISPATCH_BASE + (41u64 * DISPATCH_STRIDE)
         let disc_va = DISPATCH_BASE + (19u64 * DISPATCH_STRIDE)
+        let free_str_va = DISPATCH_BASE + (23u64 * DISPATCH_STRIDE)
+        let msg_wait_va = DISPATCH_BASE + (100u64 * DISPATCH_STRIDE)
+        let smta_va = DISPATCH_BASE + (117u64 * DISPATCH_STRIDE)
+        let smtw_va = DISPATCH_BASE + (118u64 * DISPATCH_STRIDE)
+        let snmw_va = DISPATCH_BASE + (120u64 * DISPATCH_STRIDE)
+        let smcw_va = DISPATCH_BASE + (116u64 * DISPATCH_STRIDE)
         provide { TestUser32CoreLease(box.share()) } {
             assert try_dispatch_unlocked(other_va, z) is .Fallback
             assert try_dispatch_unlocked(name_svc_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(connect_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(uninit_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(free_str_va, z) is .StateUnavailable
+            // Stateless exports succeed without acquiring `User32CoreStateLease`.
+            assert try_dispatch_unlocked(msg_wait_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(smta_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(smtw_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(snmw_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(smcw_va, z) == .Handled(0u64)
         }
         let st = User32CoreState.new()
         provide { TestUser32CoreLease(box.share()) } {
@@ -45,6 +58,7 @@ test "user32_core_lease_fallback_unavailable_and_handled" {
             assert try_dispatch_unlocked(name_svc_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(connect_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(disc_va, z) == .Handled(0u64)
+            assert try_dispatch_unlocked(free_str_va, z) == .Handled(0u64)
             assert try_dispatch_unlocked(uninit_va, z) == .Handled(0u64)
         }
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }

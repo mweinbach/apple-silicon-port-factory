@@ -40,6 +40,7 @@ priv const W25_SHK_CHILD_NOACT: u64 = 0x4750_1046u64
 priv const W25_SHK_U32_DESTROYING: u64 = 0x4750_1020u64
 priv const W25_VA_MDI_CLIENT_WNDPROC: u64 = 0xFFFF_4000_2801_0060u64
 priv const W25_SHK_THREAD_WAIT_ATTACH: u64 = 0x5732_2005u64
+priv const W25_SHK_ATTACH_LATCH: u64 = 0x4750_1049u64
 priv const W25_SHK_MON_WORK: u64 = 0x5732_2014u64
 priv const W25_SHK_WIN_NORM_RECT: u64 = 0x5732_2017u64
 priv const W25_SHK_WIN_FILTER_OFF: u64 = 0x5732_201Bu64
@@ -555,8 +556,10 @@ priv fn uga_w25_msg_wait_ready(
     count: u32,
     wait_all: u32,
 ) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
-    if count == 0u32 {
-        if w25_shared_get(W25_SHK_THREAD_WAIT_ATTACH, tid) is .Some((v, _)) && v != 0u64 {
+    if wait_all == 0u32 {
+        if w25_shared_get(W25_SHK_THREAD_WAIT_ATTACH, tid) is .Some((v, _)) && v != 0u64
+            && w25_shared_get(W25_SHK_ATTACH_LATCH, tid) is .Some((lv, _)) && lv != 0u64
+        {
             return true
         }
     }
@@ -1284,6 +1287,7 @@ priv fn uga_gdi_post_dispatch(
             win32_rt_base.tls_set_last_error(sl)
         }
     }
+    if id == W25B_ID_MOVE_WINDOW && (rax & 0xFFFF_FFFFu64) != 0u64 && rcx != 0u64 { w25b_send_move_poschanged(h, rcx) }
     if id == W2D_ID_GET_DC || id == W2D_ID_RELEASE_DC { w25b_track_window_dc(id, rcx, rdx, rax) }
     if id == W2D_ID_CREATE_DIB_SECTION && rax != 0u64 { w25_sync_dib_palette(h, rax) }
     if id == win32_user_gdi_advapi.BOOT_EXPORT_BASE + 84u32 && (rax & 0xFFFF_FFFFu64) != 0u64 { let _ = w25_call_u32(29u64, 2u64, rcx, rdx, 0u64, 0u64) }

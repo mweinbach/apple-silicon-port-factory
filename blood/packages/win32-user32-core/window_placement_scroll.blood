@@ -180,12 +180,19 @@ priv fn placement_set(
         set_last_error(ERROR_INVALID_WINDOW_HANDLE)
         return WIN32_FALSE
     }
-    if after.minimized && (placement_flags & WPF_RESTORETOMAXIMIZED) != 0u32 {
-        let ov2 = state.placement_overrides.get_cloned(w.hwnd) ?? PlacementOverride {}
-        ov2.has_restore_max = true
-        ov2.restore_max = true
-        state.placement_overrides.insert(w.hwnd, ov2)
-        let _ = User32CoreHost.update_window_placement_fields(w.hwnd, .None, .None, .Some(true))
+    if after.minimized {
+        if (placement_flags & WPF_RESTORETOMAXIMIZED) != 0u32 {
+            let ov2 = state.placement_overrides.get_cloned(w.hwnd) ?? PlacementOverride {}
+            ov2.has_restore_max = true
+            ov2.restore_max = true
+            state.placement_overrides.insert(w.hwnd, ov2)
+            let _ = User32CoreHost.update_window_placement_fields(w.hwnd, .None, .None, .Some(true))
+        }
+        if !w.minimized {
+            if minimum is .Some(p) && !is_empty_pos(p) {
+                let _ = User32CoreHost.set_window_pos(w.hwnd, 0u64, p.x, p.y, 0i32, 0i32, swp_flags | SWP_NOSIZE)
+            }
+        }
     }
     if after.maximized && User32CoreHost.single_surface_top_level_rect(w.style).is_none() {
         if maximum is .Some(p) {

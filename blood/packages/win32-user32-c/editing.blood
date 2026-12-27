@@ -367,7 +367,18 @@ priv fn edit_editing_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64
     }
     if msg == EM_REPLACESEL {
         let .Some(text) = input_text(lp) else { return .Some(0i64) }
-        edit_replace_selection_u(h, text.view_of(), wp != 0u64)
+        if text.is_empty() || User32CHost.edit_accepts_insert(h, text.view_of()) {
+            edit_replace_selection_u(h, text.view_of(), wp != 0u64)
+        } else {
+            let kept: Vec<u16> = Vec.with_capacity(text.len())
+            for i in 0u64..text.len() {
+                let u: [u16; 1] = [text[i]]
+                if User32CHost.edit_accepts_insert(h, u) { kept.push(text[i]) }
+            }
+            if !kept.is_empty() {
+                edit_replace_selection_u(h, kept.view_of(), wp != 0u64)
+            }
+        }
         return .Some(1i64)
     }
     if msg == WM_KEYDOWN && wp == VK_DELETE {
@@ -413,7 +424,10 @@ priv fn edit_editing_message_u(h: u64, msg: u32, wp: u64, lp: i64) -> Option<i64
             return .Some(0i64)
         } else if c >= 32u16 && c != 127u16 {
             let ch: Vec<u16> = [c]
-            edit_replace_selection_u(h, ch.view_of(), true)
+            if User32CHost.edit_accepts_insert(h, ch.view_of()) {
+                edit_replace_selection_u(h, ch.view_of(), true)
+                User32CHost.edit_autocomplete_run(h)
+            }
         }
         return .Some(1i64)
     }

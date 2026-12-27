@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 25-5 (`W25-modal-u32-5`) bridge helpers for `win32_shard_user32`:
+/// - Timed cross-thread `SendMessageTimeout` using the runner's `W25_SHK_XMSG_*` queue.
+/// - `T4S_CALLPROC_BASE` alias mirror (`0x68` fallback in `wb3b_dialog_proc_alias`).
+/// - Last tracked popup menu selection mirror for `TrackPopupMenu{,Ex}`.
+/// - Queue-attach transition latch mirror (`AttachThreadInput` <-> `MsgWaitForMultipleObjectsEx`).
+/// - Edit input filter (`0x90`) & autocomplete (`0x8E`) dispatchers.
+/// - Pure `win32-shell32-c` built-in icon catalog & rasterizer cross-shard calls.
+namespace win32_shard_user32
+
+// Reserved `wuser32` shared-handle kinds (`0x4750_1047..=0x4750_105F`, bit 63 = 0).
+priv const WB_SHK_U32_W25_CALLPROC_ALIAS: u64 = 0x4750_1047u64
+priv const WB_SHK_U32_W25_LAST_MENU_SEL: u64 = 0x4750_1048u64
+priv const WB_SHK_U32_W25_ATTACH_LATCH: u64 = 0x4750_1049u64
+priv const WB_SHK_U32_W25_XMSG_SEQ: u64 = 0x4750_104Au64
+priv const WB_SHK_U32_W25_WIN_ICONS: u64 = 0x4750_104Bu64
+
+// Runner cross-thread `SendMessage` queue kinds (`port-runner/wave_host_t4_icu.blood`).
+priv const WB_SHK_XMSG_SLOT: u64 = 0x2501_0011u64
+priv const WB_SHK_XMSG_QUEUE: u64 = 0x2501_0012u64
+priv const WB_SHK_XMSG_REPLY: u64 = 0x2501_0013u64
+
+// Pure unlocked internal VAs in `win32-shell32-c` (slot `0x1B`).
+priv const WB3W25_VA_SHELL32C_ICON_IDS: u64 = 0xFFFF_4000_1B02_0000u64
+priv const WB3W25_VA_SHELL32C_ICON_RENDER: u64 = 0xFFFF_4000_1B02_0010u64
+// `win32-shell32-c` `CB_DDE_CALLBACK` (slot 135) for `#188` `ShellDDEInit`.
+priv const WB3W25_VA_SHELL32C_DDE_CB: u64 = 0xFFFF_4000_1B01_0870u64
+
+priv const WB_ERR_TIMEOUT: u32 = 1460u32
+priv const WB_SMTO_ABORTIFHUNG: u32 = 2u32
+priv const WB_SMTO_NOTIMEOUTIFNOTHUNG: u32 = 8u32
+priv const WB_INFINITE_MS: u32 = 0xFFFF_FFFFu32
+// Internal sequence key base inside `W25_SHK_XMSG_{SLOT,REPLY}` (bit 52, not a Win32 handle tag).
+priv const WB_XMSG_KEY_BASE: u64 = 0x0010_0000_0000_0000u64
+priv const WB_XMSG_NOTIMEOUT_CAP_MS: u64 = 5000u64
+
+priv fn wb3w25_sh_reg_full(kind: u64, key: u64, native_val: u64, flags: u64, data: [u8]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REGISTER)
+    req.a0 = kind
+    req.a1 = key
+    req.a2 = native_val
+    req.a3 = flags
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    port_wave_abi.host_call_bufs(mut req, mut rep, data, mut empty) == port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn wb3w25_sh_take_val(kind: u64, key: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_REMOVE)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let ei: [u8; 0] = []
+    let eo: [u8; 0] = []
+    if port_wave_abi.host_call_bufs(mut req, mut rep, ei, mut eo) == port_wave_abi.WAVE_HOST_OK {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
+
+priv fn wb3w25_cur_tid(sh: std.sync.Shared<port_wave_abi.ShardPkgTable>) -> u32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let teb = win32_rt_base.tls_get_teb()
+    if teb != 0u64 {
+        let t = port_guest_mem.GuestMemSys.rd_u32(teb + 0x48u64)
+        if t != 0u32 { return t }
+    }
+    let ea: [u64; 0] = []
+    let t = wb_lo32(wb_call(sh, "kernel32.dll", "GetCurrentThreadId", ea) ?? 0u64)
+    if t != 0u32 { return t }
+    let raw = port_guest_mem.GuestMemSys.thr_self_id()
+    if raw == 0u64 { 1u32 } else { (raw & 0xFFFF_FFFFu64).to_u32() }
+}
+
+priv fn wb3w25_send_message_timeout(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: u64,
+    flags: u32,
+    timeout_ms: u32,
+) -> win32_user32_core.HostSendResult needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if !wb_is_window(hwnd) {
+        return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: 1400u32 }
+    }
+    let (owner_tid, _) = wb_window_tid_pid(hwnd)
+    let cur_tid = wb3w25_cur_tid(sh)
+    if owner_tid == 0u32 || owner_tid == cur_tid {
+        return match wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, hwnd, msg.to_u64(), wp, lp) {
+            .Some(lr) => win32_user32_core.HostSendResult { ok: true, lresult: lr, error: 0u32 }
+            .None => win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: WB_ERR_NOT_SUPPORTED }
+        }
+    }
+    if (flags & WB_SMTO_ABORTIFHUNG) != 0u32 && wb3b_external_queue_is_hung(owner_tid) {
+        return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: WB_ERR_TIMEOUT }
+    }
+    let prev_seq = wb_v2_sh_get_u64(WB_SHK_U32_W25_XMSG_SEQ, cur_tid.to_u64()) ?? 0u64
+    let seq = (prev_seq + 1u64) & 0x00FF_FFFFu64
+    let use_seq = if seq == 0u64 { 1u64 } else { seq }
+    wb_v2_sh_set_u64(WB_SHK_U32_W25_XMSG_SEQ, cur_tid.to_u64(), use_seq)
+    let req_id = WB_XMSG_KEY_BASE | ((cur_tid.to_u64() & 0x0FFF_FFFFu64) << 24u32) | use_seq
+    let pb = std.bytes.Bytes.with_capacity(40u64)
+    pb.push_u64_le(hwnd)
+    pb.push_u64_le(msg.to_u64())
+    pb.push_u64_le(wp)
+    pb.push_u64_le(lp)
+    pb.push_u64_le(1u64)
+    let payload = std.bytes.Bytes.into_vec(move pb)
+    if !wb3w25_sh_reg_full(WB_SHK_XMSG_SLOT, req_id, owner_tid.to_u64(), cur_tid.to_u64(), payload.view_of()) {
+        return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: WB_ERR_NOT_SUPPORTED }
+    }
+    let qb = std.bytes.Bytes.new()
+    if wb_v2_sh_get(WB_SHK_XMSG_QUEUE, owner_tid.to_u64()) is .Some(prev_q) {
+        qb.push_bytes(prev_q.view_of())
+    }
+    qb.push_u64_le(req_id)
+    let qv = std.bytes.Bytes.into_vec(move qb)
+    let _ = wb3w25_sh_reg_full(WB_SHK_XMSG_QUEUE, owner_tid.to_u64(), 0u64, 0u64, qv.view_of())
+    wb3f_comp_void(0xFEu64, 0u16, [owner_tid.to_u64()])
+    let start_ms = wb_now_ms() ?? 0u64
+    let no_timeout = (flags & WB_SMTO_NOTIMEOUTIFNOTHUNG) != 0u32
+    loop {
+        if wb3w25_sh_take_val(WB_SHK_XMSG_REPLY, req_id) is .Some(rv) {
+            return win32_user32_core.HostSendResult { ok: true, lresult: rv, error: 0u32 }
+        }
+        if !wb_is_window(hwnd) {
+            let _ = wb3w25_sh_take_val(WB_SHK_XMSG_SLOT, req_id)
+            if wb3w25_sh_take_val(WB_SHK_XMSG_REPLY, req_id) is .Some(rv) {
+                return win32_user32_core.HostSendResult { ok: true, lresult: rv, error: 0u32 }
+            }
+            return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: 1400u32 }
+        }
+        let now_ms = wb_now_ms() ?? start_ms
+        let elapsed = if now_ms >= start_ms { now_ms - start_ms } else { 0u64 }
+        let timed_out = if timeout_ms == WB_INFINITE_MS {
+            false
+        } else if no_timeout {
+            elapsed >= WB_XMSG_NOTIMEOUT_CAP_MS && wb3b_external_queue_is_hung(owner_tid)
+        } else {
+            elapsed >= timeout_ms.to_u64()
+        }
+        if timed_out {
+            let _ = wb3w25_sh_take_val(WB_SHK_XMSG_SLOT, req_id)
+            if wb3w25_sh_take_val(WB_SHK_XMSG_REPLY, req_id) is .Some(rv) {
+                return win32_user32_core.HostSendResult { ok: true, lresult: rv, error: 0u32 }
+            }
+            return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: WB_ERR_TIMEOUT }
+        }
+        let _ = wb_fwd1(port_wave_abi.WAVE_OP_THREAD_OP, 8u64, 1u64)
+    }
+}
+
+priv fn wb3w25_record_callproc_alias(tok: u64, hwnd: u64, target: u64, ansi: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64_le(hwnd)
+    b.push_u64_le(target)
+    b.push_u64_le(if ansi { 1u64 } else { 0u64 })
+    let v = std.bytes.Bytes.into_vec(move b)
+    wb_v2_sh_set(WB_SHK_U32_W25_CALLPROC_ALIAS, tok, v.view_of())
+}
+
+priv fn wb3w25_lookup_callproc_alias(tok: u64, hwnd: u64) -> Option<(bool, u64, bool)> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let raw = wb_v2_sh_get(WB_SHK_U32_W25_CALLPROC_ALIAS, tok)?
+    let rv = raw.view_of()
+    if rv.len() < 24u64 { return .None }
+    let rec_hwnd = wb_v2_rd_u64_le(rv, 0u64) ?? 0u64
+    let target = wb_v2_rd_u64_le(rv, 8u64) ?? 0u64
+    let ansi = (wb_v2_rd_u64_le(rv, 16u64) ?? 0u64) != 0u64
+    .Some((rec_hwnd == hwnd && target != 0u64, target, ansi))
+}
+
+priv fn wb3w25_record_menu_sel(tid: u32, selected: Option<(u64, u64)>) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u32 { return }
+    if selected is .Some((menu, item_data)) {
+        let b = std.bytes.Bytes.with_capacity(16u64)
+        b.push_u64_le(menu)
+        b.push_u64_le(item_data)
+        let v = std.bytes.Bytes.into_vec(move b)
+        wb_v2_sh_set(WB_SHK_U32_W25_LAST_MENU_SEL, tid.to_u64(), v.view_of())
+    } else {
+        wb_v2_sh_rem(WB_SHK_U32_W25_LAST_MENU_SEL, tid.to_u64())
+    }
+}
+
+priv fn wb3w25_win_icons(hwnd: u64) -> (u64, u64, u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let .Some(raw) = wb_v2_sh_get(WB_SHK_U32_W25_WIN_ICONS, hwnd) else { return (0u64, 0u64, 0u64) }
+    let rv = raw.view_of()
+    if rv.len() < 24u64 { return (0u64, 0u64, 0u64) }
+    (
+        wb_v2_rd_u64_le(rv, 0u64) ?? 0u64,
+        wb_v2_rd_u64_le(rv, 8u64) ?? 0u64,
+        wb_v2_rd_u64_le(rv, 16u64) ?? 0u64,
+    )
+}
+
+priv fn wb3w25_set_attach_latch(tid: u32, latched: bool) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if tid == 0u32 { return }
+    if latched {
+        let empty: [u8; 0] = []
+        let _ = wb3w25_sh_reg_full(WB_SHK_U32_W25_ATTACH_LATCH, tid.to_u64(), 1u64, 0u64, empty)
+        wb3f_comp_void(0xFEu64, 0u16, [tid.to_u64()])
+    } else {
+        wb_v2_sh_rem(WB_SHK_U32_W25_ATTACH_LATCH, tid.to_u64())
+    }
+}
+
+priv fn wb3w25_edit_accepts_insert(edit: u64, extra: [u16]) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if edit == 0u64 || extra.is_empty() { return true }
+    let b = std.bytes.Bytes.with_capacity(extra.len() * 2u64)
+    for i in 0u64..extra.len() { b.push_u16_le(extra[i]) }
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb3f_op_call(
+        port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE,
+        0x90u64,
+        0u16,
+        [edit, 0u64],
+        payload.view_of(),
+        mut rep,
+    )
+    if rc != port_wave_abi.WAVE_HOST_OK { return true }
+    rep.r0 != 0u64
+}
+
+priv fn wb3w25_edit_autocomplete_run(edit: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if edit == 0u64 { return }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let rc = wb3f_op_call(
+        port_wave_abi.WAVE_OP_WIN32_COMPOSITOR_STATE,
+        0x8Eu64,
+        1u16,
+        [edit],
+        empty,
+        mut rep,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 && rep.r2 != 0u64 && rep.r1 != 0u64 {
+        let a: [u64; 2] = [edit, rep.r3]
+        let _ = wb_call_va_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, rep.r1, a)
+    }
+}
+
+priv fn wb3w25_builtin_shell_icon_ids() -> Vec<u16> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let q: [u64; 2] = [0u64, 0u64]
+    let cnt = wb_call_va_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, WB3W25_VA_SHELL32C_ICON_IDS, q) ?? 0u64
+    if cnt == 0u64 || cnt > 4096u64 { return [] }
+    let need = cnt * 2u64
+    let .Some(sc) = wb_scratch_alloc(need) else { return [] }
+    defer wb_scratch_free(sc)
+    let a: [u64; 2] = [sc.0, need]
+    let got = wb_call_va_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, WB3W25_VA_SHELL32C_ICON_IDS, a) ?? 0u64
+    if got < cnt { return [] }
+    let out: Vec<u16> = Vec.with_capacity(cnt)
+    for i in 0u64..cnt {
+        out.push(port_guest_mem.GuestMemSys.rd_u16(sc.0 + i * 2u64))
+    }
+    move out
+}
+
+priv fn wb3w25_render_builtin_shell_icon(id: u16, w: u32, h: u32) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if w == 0u32 || h == 0u32 || w > 1024u32 || h > 1024u32 { return .None }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    let sc = wb_scratch_alloc(need)?
+    defer wb_scratch_free(sc)
+    let a: [u64; 5] = [id.to_u64(), w.to_u64(), h.to_u64(), sc.0, need]
+    let got = wb_call_va_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, WB3W25_VA_SHELL32C_ICON_RENDER, a) ?? 0u64
+    if got != need { return .None }
+    wb_read_bytes(sc.0, need)
+}

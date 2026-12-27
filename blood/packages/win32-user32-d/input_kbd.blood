@@ -989,6 +989,15 @@ priv fn group_split(mut g: InputGroupState, old_root: u32) {
     }
 }
 
+priv fn tid_has_attach_link(links: Map<u64, u32>, tid: u32) -> bool {
+    let lkeys = links.keys_view()
+    for i in 0u64..lkeys.len() {
+        let k = lkeys[i]
+        if low_u32(k >> 32u64) == tid || low_u32(k) == tid { return true }
+    }
+    false
+}
+
 pub fn api_attach_thread_input(
     mut state: User32DState,
     from: u32,
@@ -1005,6 +1014,8 @@ pub fn api_attach_thread_input(
     if !User32DHost.window_has_queue(from) || !User32DHost.window_has_queue(to) {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
+    let had_from = tid_has_attach_link(state.groups.links, from)
+    let had_to = tid_has_attach_link(state.groups.links, to)
     let pair = pack_pair(from, to)
     if attach != WIN32_FALSE {
         if state.groups.no_merge.contains(from) || state.groups.no_merge.contains(to) {
@@ -1028,6 +1039,8 @@ pub fn api_attach_thread_input(
             let cur = state.groups.sel.lookup(dst) ?? GroupSelection { active_hwnd: 0u64, active_owner: 0u32, focus_hwnd: 0u64, focus_owner: 0u32 }
             if cur.active_hwnd == 0u64 { state.groups.sel.insert(dst, prev) }
         }
+        if !had_from { User32DHost.set_queue_attach_latch(from, true) }
+        if !had_to { User32DHost.set_queue_attach_latch(to, true) }
         return WIN32_TRUE
     }
     let .Some(count) = state.groups.links.lookup(pair) else {
@@ -1037,6 +1050,12 @@ pub fn api_attach_thread_input(
         let _ = state.groups.links.remove(pair)
         let old = group_root(state.groups, from)
         group_split(mut state.groups, old)
+        if had_from && !tid_has_attach_link(state.groups.links, from) {
+            User32DHost.set_queue_attach_latch(from, true)
+        }
+        if had_to && !tid_has_attach_link(state.groups.links, to) {
+            User32DHost.set_queue_attach_latch(to, true)
+        }
     } else {
         state.groups.links.insert(pair, count - 1u32)
     }

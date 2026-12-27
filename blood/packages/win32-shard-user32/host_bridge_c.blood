@@ -370,7 +370,15 @@ priv layer WaveUser32CHost(
         defer wb_scratch_free(sc)
         wb_zero_mem(sc.0, 20u64)
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 20u32)
-        if !wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 2u64, 0x002Bu64, 20u64, sc.0, 0u64)) { return .None }
+        let saved = win32_rt_base.tls_get_last_error()
+        let ok = wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 2u64, 0x002Bu64, 20u64, sc.0, 0u64))
+        if !ok && !wb3b_slot_is_owned_here(sh, SLOT_USER32_B) {
+            win32_rt_base.tls_set_last_error(saved)
+            let spi_va = win32_user32_b.DISPATCH_BASE + (238u64 * 16u64)
+            let a: [u64; 5] = [0x002Bu64, 20u64, sc.0, 0u64, 96u64]
+            ok = wb_nz(wb_call_va_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, spi_va, a))
+        }
+        if !ok { return .None }
         .Some(win32_user32_c.MinimizedMetrics {
             width: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64).cast_signed()
             horz_gap: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 8u64).cast_signed()
@@ -700,4 +708,6 @@ priv layer WaveUser32CHost(
     fn win32u_validate_custom_dock_drop(h: u64, id: u64, mn: win32_user32_c.Point, mx: win32_user32_c.Point) -> Option<win32_user32_c.Rect> {
         wb3b_validate_custom_dock_drop(h, id, mn, mx)
     }
+    fn edit_accepts_insert(h: u64, extra: [u16]) -> bool { wb3w25_edit_accepts_insert(h, extra) }
+    fn edit_autocomplete_run(h: u64) { wb3w25_edit_autocomplete_run(h) }
 }

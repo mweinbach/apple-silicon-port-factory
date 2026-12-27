@@ -542,13 +542,9 @@ priv fn wb_shc_oplock_open_path(
 } fails { win32_shcore_ext.HrError } {
     if path.is_empty() { fail .Hr(WB_S_FALSE) }
     let flags: u32 = 0x0200_0000u32 | if open_reparse_point { 0x0020_0000u32 } else { 0u32 }
-    // Probe whether an existing writer holds the file open without blocking future writers.
-    let (perr, ph) = wb_create_file_w(path, 0x0000_0080u32, 5u32, 3u32, flags)
-    if ph != WB_INVALID_HANDLE_VALUE {
-        wb_close_handle_keep_err(ph)
-    } else if perr == WB_ERR_SHARING_VIOLATION {
-        fail .Hr(WB_HR_OPLOCK_NOT_GRANTED)
-    }
+    // Open with full sharing first so an exclusive opener surfaces as `SHARING_VIOLATION`,
+    // then probe without `FILE_SHARE_WRITE` (with `GENERIC_READ`, since attribute-only
+    // opens bypass sharing checks) to reject files held open for writing with `OPLOCK_NOT_GRANTED`.
     let (oerr, h) = wb_create_file_w(path, 0x8000_0000u32, 7u32, 3u32, flags)
     if h == WB_INVALID_HANDLE_VALUE {
         fail .Hr(wb_hr_from_win32(if oerr == 0u32 { WB_ERR_FILE_NOT_FOUND } else { oerr }))
@@ -566,9 +562,24 @@ priv fn wb_shc_oplock_open_path(
         wb_close_handle_keep_err(h)
         fail .Hr(WB_S_FALSE)
     }
-    let tok = wb_ex_reg_handle_pin(WB_SHK_SHCORE_OPLOCK_HOLD, h)
-    if tok == 0u64 {
+    let (perr, ph) = wb_create_file_w(path, 0x8000_0000u32, 5u32, 3u32, flags)
+    if ph != WB_INVALID_HANDLE_VALUE {
+        wb_close_handle_keep_err(ph)
+    } else if perr == WB_ERR_SHARING_VIOLATION {
         wb_close_handle_keep_err(h)
+        fail .Hr(WB_HR_OPLOCK_NOT_GRANTED)
+    }
+    // Re-open the retained hold handle with attribute-only access so a subsequent
+    // exclusive writer (`GENERIC_WRITE`, share=0) can open and break the oplock
+    // without failing with `ERROR_SHARING_VIOLATION` against our own hold handle.
+    let (herr, hold_h) = wb_create_file_w(path, 0x0000_0080u32, 7u32, 3u32, flags)
+    wb_close_handle_keep_err(h)
+    if hold_h == WB_INVALID_HANDLE_VALUE {
+        fail .Hr(wb_hr_from_win32(if herr == 0u32 { WB_ERR_FILE_NOT_FOUND } else { herr }))
+    }
+    let tok = wb_ex_reg_handle_pin(WB_SHK_SHCORE_OPLOCK_HOLD, hold_h)
+    if tok == 0u64 {
+        wb_close_handle_keep_err(hold_h)
         fail .Hr(WB_E_OUTOFMEMORY)
     }
     win32_shcore_ext.OplockHoldInfo {
@@ -611,11 +622,18 @@ priv fn wb_shc_oplock_open_handle(
     let has_watch = false
     let w_dev: u64 = 0u64
     let w_ino: u64 = 0u64
-    if with_folder_watch {
-        if wb_scratch_alloc(2048u64) is .Some(sc) {
-            let n = wb_u32(wb_exp4("kernel32.dll", "GetFinalPathNameByHandleW", dup, sc.va, 1024u64, 0u64, 0u64))
-            if n > 0u32 && n < 1024u32 {
-                let fp = wb_read_wstr_z(sc.va, n.to_u64() + 1u64)
+    let writer_conflict = false
+    if wb_scratch_alloc(2048u64) is .Some(sc) {
+        let n = wb_u32(wb_exp4("kernel32.dll", "GetFinalPathNameByHandleW", dup, sc.va, 1024u64, 0u64, 0u64))
+        if n > 0u32 && n < 1024u32 {
+            let fp = wb_read_wstr_z(sc.va, n.to_u64() + 1u64)
+            let (perr, ph) = wb_create_file_w(fp, 0x8000_0000u32, 5u32, 3u32, 0x0200_0000u32)
+            if ph != WB_INVALID_HANDLE_VALUE {
+                wb_close_handle_keep_err(ph)
+            } else if perr == WB_ERR_SHARING_VIOLATION {
+                writer_conflict = true
+            }
+            if !writer_conflict && with_folder_watch {
                 if wb_parent_win_dir(fp) is .Some(pd) {
                     let (_, dh) = wb_create_file_w(pd, 0x0000_0080u32, 7u32, 3u32, 0x0200_0000u32)
                     if dh != WB_INVALID_HANDLE_VALUE {
@@ -628,8 +646,12 @@ priv fn wb_shc_oplock_open_handle(
                     }
                 }
             }
-            wb_scratch_free(sc)
         }
+        wb_scratch_free(sc)
+    }
+    if writer_conflict {
+        wb_close_handle_keep_err(dup)
+        fail .Hr(WB_HR_OPLOCK_NOT_GRANTED)
     }
     let tok = wb_ex_reg_handle_pin(WB_SHK_SHCORE_OPLOCK_HOLD, dup)
     if tok == 0u64 {

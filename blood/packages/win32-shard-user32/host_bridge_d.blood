@@ -557,10 +557,32 @@ priv layer WaveUser32DHost(
     }
     fn nt_mag_set_input_transform(payload36: [u8]) -> Option<bool> {
         if payload36.len() < 36u64 { return .Some(false) }
-        wb_v2_sh_set(WB_SHK_U32_MAG_XFORM, 0u64, payload36[0u64..36u64])
-        .Some(true)
+        let sc = wb_scratch_alloc(40u64)?
+        defer wb_scratch_free(sc)
+        for i in 0u64..36u64 { port_guest_mem.GuestMemSys.wr_u8(sc.0 + i, payload36[i]) }
+        let saved = win32_rt_base.tls_get_last_error()
+        let ok = wb_nz(wb_call4(sh, "win32u.dll", "NtUserMagSetContextInformation", 0u64, 4u64, sc.0, 36u64))
+        if ok { win32_rt_base.tls_set_last_error(saved) }
+        .Some(ok)
     }
-    fn nt_mag_get_input_transform() -> Option<Vec<u8>> { wb_v2_sh_get(WB_SHK_U32_MAG_XFORM, 0u64) }
+    fn nt_mag_get_input_transform() -> Option<Vec<u8>> {
+        let sc = wb_scratch_alloc(48u64)?
+        defer wb_scratch_free(sc)
+        wb_zero_mem(sc.0, 48u64)
+        port_guest_mem.GuestMemSys.wr_u32(sc.0 + 40u64, 36u32)
+        let saved = win32_rt_base.tls_get_last_error()
+        if !wb_nz(wb_call4(sh, "win32u.dll", "NtUserMagGetContextInformation", 0u64, 4u64, sc.0, sc.0 + 40u64)) {
+            return .None
+        }
+        if port_guest_mem.GuestMemSys.rd_u32(sc.0 + 40u64) < 36u32 {
+            win32_rt_base.tls_set_last_error(122u32)
+            return .None
+        }
+        win32_rt_base.tls_set_last_error(saved)
+        let out: Vec<u8> = Vec.with_capacity(36u64)
+        for i in 0u64..36u64 { out.push(port_guest_mem.GuestMemSys.rd_u8(sc.0 + i)) }
+        .Some(move out)
+    }
     fn nt_transform_point(pt: win32_user32_d.WinPoint, from_bits: u32, to_bits: u32) -> Option<win32_user32_d.WinPoint> {
         let sc = wb_scratch_alloc(8u64)?
         defer wb_scratch_free(sc)
@@ -598,6 +620,12 @@ priv layer WaveUser32DHost(
             cy: port_guest_mem.GuestMemSys.rd_u32(sc.0 + 4u64).cast_signed()
         })
     }
+    fn dwm_show_contact(pointer_id: u32, show: u32) {
+        let saved = win32_rt_base.tls_get_last_error()
+        let _ = wb_call2(sh, "dwmapi.dll", "DwmShowContact", pointer_id.to_u64(), show.to_u64())
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    fn set_queue_attach_latch(tid: u32, latched: bool) { wb3w25_set_attach_latch(tid, latched) }
 }
 
 priv const WB_VA_GDI32A_SET_DRAWING_LOCKED: u64 = 0xFFFF_4000_0401_00D0u64
@@ -857,6 +885,7 @@ priv layer WaveUser32EHost(
                 wb_lo32(wb_call2(sh, "user32.dll", "GetClassLongPtrW", hwnd, wb_i32(-26i32)) ?? 0u64),
             )
         }
+        let icons = wb3w25_win_icons(hwnd)
         .Some(win32_user32_e.WindowSnap {
             hwnd: s.hwnd
             tid: s.tid
@@ -884,9 +913,9 @@ priv layer WaveUser32EHost(
             painting: false
             has_shape: false
             shape: win32_user32_e.RegionData.empty()
-            icon_big: 0u64
-            icon_small: 0u64
-            icon_derived: 0u64
+            icon_big: icons.0
+            icon_small: icons.1
+            icon_derived: icons.2
             outer_dc: 0u64
         })
     }

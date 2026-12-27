@@ -924,11 +924,12 @@ priv struct TargetBatch {
     pub down_ids: Vec<u32>
 }
 
-priv fn inject_frame(
+priv fn inject_frame_with_feedback(
     mut state: User32DState,
     dev_id: u64,
     raw_va: u64,
     count: u64,
+    mut feedback_out: Vec<(u32, u32)>,
 ) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, User32DHost } {
     if injection_blocked(state) || !User32DHost.on_interactive_station() {
         return .Err(ERR_ACCESS_DENIED)
@@ -1179,6 +1180,24 @@ priv fn inject_frame(
             }
             let pkind = if !batches[bi].contacts.is_empty() { batches[bi].contacts[0u64].info().kind } else { PT_TOUCH }
             User32DHost.set_pointer_input_source(ttid, pkind, true)
+            if dev.feedback_mode != 3u32 {
+                let bcs = batches[bi].contacts.view_of()
+                for ci in 0u64..bcs.len() {
+                    let pinfo = bcs[ci].info()
+                    if pinfo.id > 1u32 {
+                        let show: u32 = if (pinfo.flags & POINTER_FLAG_CANCELED) != 0u32 {
+                            0u32
+                        } else if (pinfo.flags & POINTER_FLAG_DOWN) != 0u32 {
+                            0x1Fu32
+                        } else {
+                            0xFFFF_FFFFu32
+                        }
+                        if show != 0xFFFF_FFFFu32 {
+                            feedback_out.push((pinfo.id, show))
+                        }
+                    }
+                }
+            }
             delivered = true
         } else {
             let _ = state.pointer.frames.remove(fh)
@@ -1198,7 +1217,8 @@ pub fn api_inject_touch_input(
     count: u32,
     samples_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
-    match inject_frame(mut state, 0u64, samples_va, count.to_u64()) {
+    let fb: Vec<(u32, u32)> = []
+    match inject_frame_with_feedback(mut state, 0u64, samples_va, count.to_u64(), mut fb) {
         .Ok(_) => WIN32_TRUE
         .Err(code) => fail_bool(code)
     }
@@ -1211,7 +1231,8 @@ pub fn api_inject_synthetic_pointer_input(
     count: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, User32DHost } {
     if device == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
-    match inject_frame(mut state, device, samples_va, count.to_u64()) {
+    let fb: Vec<(u32, u32)> = []
+    match inject_frame_with_feedback(mut state, device, samples_va, count.to_u64(), mut fb) {
         .Ok(_) => WIN32_TRUE
         .Err(code) => fail_bool(code)
     }

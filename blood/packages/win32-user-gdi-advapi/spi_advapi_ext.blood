@@ -13,6 +13,8 @@
 /// `winnt.h`, `winbase.h`, `evntprov.h`).
 namespace win32_user_gdi_advapi
 
+pub const SPI_GETSOUNDSENTRY: u32 = 0x0040
+pub const SPI_SETSOUNDSENTRY: u32 = 0x0041
 pub const SPI_GETWHEELSCROLLLINES: u32 = 0x0068
 pub const SPI_SETWHEELSCROLLLINES: u32 = 0x0069
 pub const SPI_GETMOUSESPEED: u32 = 0x0070
@@ -29,6 +31,10 @@ pub const SPI_SETDROPSHADOW: u32 = 0x1025
 
 priv const TOUCHPAD_PARAMS_V0_SIZE: u32 = 24
 priv const TOUCHPAD_PARAMS_V1_SIZE: u32 = 44
+priv const SOUNDSENTRY_MIN_SIZE: u64 = 56
+priv const SOUNDSENTRY_AVAILABLE_FLAG: u32 = 2
+priv const SOUNDSENTRY_VALID_FLAGS: u32 = 7
+priv const SPI_ERR_NOT_SUPPORTED: u32 = 50
 priv const DEFAULT_WHEEL_SCROLL_LINES: u32 = 3
 priv const DEFAULT_MOUSE_SPEED: u32 = 10
 priv const DEFAULT_AUTH_LUID: u64 = 0x0000_0000_0001_0001
@@ -46,7 +52,10 @@ pub struct SpiSettings {
     pub wheel_scroll_lines: u32
     pub mouse_speed: u32
     pub drop_shadow: bool
+    pub sound_sentry_flags: u8
+    pub sound_sentry_win_effect: u8
     pub logical_dpi_override: i32
+    pub sound_sentry_win_msec: u32
     pub touchpad_params: [u8; 44]
 }
 
@@ -60,9 +69,64 @@ pub fn SpiSettings.default_settings() -> SpiSettings {
         wheel_scroll_lines: DEFAULT_WHEEL_SCROLL_LINES
         mouse_speed: DEFAULT_MOUSE_SPEED
         drop_shadow: true
+        sound_sentry_flags: 0u8
+        sound_sentry_win_effect: 0u8
         logical_dpi_override: 0i32
+        sound_sentry_win_msec: 0u32
         touchpad_params: tp
     }
+}
+
+priv fn spi_get_sound_sentry(spi: SpiSettings, pv_param: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_param == 0u64 || !win32_rt_base.direct_probe_span(pv_param, 4u64, false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cb = (guest_read_u32(pv_param) ?? 0u32).to_u64()
+    if cb < SOUNDSENTRY_MIN_SIZE || cb > 4096u64 || !win32_rt_base.direct_probe_span(pv_param, cb, true) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let zeros = Vec.zeroed_u8(cb - 4u64)
+    if !guest_write_exact(pv_param + 4u64, zeros.view_of()) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let _ = guest_write_u32(pv_param + 4u64, spi.sound_sentry_flags.to_u32() | SOUNDSENTRY_AVAILABLE_FLAG)
+    let _ = guest_write_u32(pv_param + 32u64, spi.sound_sentry_win_effect.to_u32())
+    let _ = guest_write_u32(pv_param + 36u64, spi.sound_sentry_win_msec)
+    WIN32_TRUE
+}
+
+priv fn spi_set_sound_sentry(mut spi: SpiSettings, pv_param: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if pv_param == 0u64 || !win32_rt_base.direct_probe_span(pv_param, SOUNDSENTRY_MIN_SIZE, false) {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let cb = (guest_read_u32(pv_param) ?? 0u32).to_u64()
+    if cb < SOUNDSENTRY_MIN_SIZE {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let flags = guest_read_u32(pv_param + 4u64) ?? 0u32
+    if (flags & (SOUNDSENTRY_VALID_FLAGS ^ std.u32.MAX)) != 0u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let eff = guest_read_u32(pv_param + 32u64) ?? 0u32
+    let msec = guest_read_u32(pv_param + 36u64) ?? 0u32
+    if eff == 3u32 || eff == 4u32 {
+        set_last_error(SPI_ERR_NOT_SUPPORTED)
+        return WIN32_FALSE
+    }
+    if eff > 4u32 {
+        set_last_error(ERROR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    spi.sound_sentry_flags = (flags & (SOUNDSENTRY_AVAILABLE_FLAG ^ std.u32.MAX)).to_u8()
+    spi.sound_sentry_win_effect = eff.to_u8()
+    spi.sound_sentry_win_msec = msec
+    WIN32_TRUE
 }
 
 priv fn spi_get_touchpad(spi: SpiSettings, ui_param: u32, pv_param: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
@@ -136,6 +200,11 @@ priv fn spi_handle_extended(
     allow_set: bool,
 ) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
     match action {
+        SPI_GETSOUNDSENTRY => .Some(spi_get_sound_sentry(spi, pv_param))
+        SPI_SETSOUNDSENTRY => {
+            if !allow_set { return .None }
+            .Some(spi_set_sound_sentry(mut spi, pv_param))
+        }
         SPI_GETWHEELSCROLLLINES => {
             if !guest_write_u32(pv_param, spi.wheel_scroll_lines) {
                 set_last_error(ERROR_INVALID_PARAMETER)

@@ -690,18 +690,23 @@ pub fn u32_get_dpi_for_system() -> u32 needs { User32CoreHost } {
     if (User32CoreHost.thread_dpi_context() & 0xFu32) == 0u32 { 96u32 } else { User32CoreHost.system_dpi() }
 }
 
+priv const DEF_DLG_PROC_A_VA: u64 = 0xFFFF_4000_2A00_00E0u64
+priv const DEF_DLG_PROC_W_VA: u64 = 0xFFFF_4000_2A00_00F0u64
+
 pub fn u32_is_window_unicode(hwnd: u64) -> i32 needs { port_guest_mem.GuestMemSys, User32CoreHost } {
     let .Some(w) = require_window(hwnd) else { return WIN32_FALSE }
-    let ansi = if w.wndproc == WNDPROC_HANDLE_DEF_WINDOW_A || w.wndproc == WNDPROC_HANDLE_DEF_DLG_A {
+    let is_def_dlg_a = w.wndproc == WNDPROC_HANDLE_DEF_DLG_A || w.wndproc == DEF_DLG_PROC_A_VA
+    let is_def_dlg_w = w.wndproc == WNDPROC_HANDLE_DEF_DLG_W || w.wndproc == DEF_DLG_PROC_W_VA
+    let ansi = if w.wndproc == WNDPROC_HANDLE_DEF_WINDOW_A || is_def_dlg_a {
         true
-    } else if w.wndproc == WNDPROC_HANDLE_DEF_WINDOW_W || w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+    } else if w.wndproc == WNDPROC_HANDLE_DEF_WINDOW_W || is_def_dlg_w {
         false
     } else if w.proc_ansi >= 0i32 {
         w.proc_ansi != 0i32
     } else {
         !w.class_unicode
     }
-    if w.wndproc == WNDPROC_HANDLE_DEF_DLG_A || w.wndproc == WNDPROC_HANDLE_DEF_DLG_W {
+    if is_def_dlg_a || is_def_dlg_w {
         return bool_to_i32(User32CoreHost.dialog_is_unicode(hwnd) ?? !ansi)
     }
     bool_to_i32(!ansi)

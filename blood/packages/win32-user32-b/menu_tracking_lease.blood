@@ -711,8 +711,13 @@ priv fn track_popup_menu_ex_unlocked(
     }
     let selection = match res {
         .Ok(v) => v
-        .Err(code) => return .Handled(ret_i32(fail_bool(code)))
+        .Err(code) => {
+            User32BHost.record_last_menu_selection(current_tid(), .None)
+            return .Handled(ret_i32(fail_bool(code)))
+        }
     }
+    let observed: Option<(u64, u64)> = if selection is .Some(c) { .Some((c.menu, c.data)) } else { .None }
+    User32BHost.record_last_menu_selection(current_tid(), observed)
     set_last_error(0u32)
     if (flags & TPM_RETURNCMD) != 0u32 {
         let code = if selection is .Some(c) { c.id.cast_signed() } else { 0i32 }

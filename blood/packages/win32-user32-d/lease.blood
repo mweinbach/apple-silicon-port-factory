@@ -225,6 +225,33 @@ pub fn try_dispatch_unlocked(
         4u64 => change_display_settings_unlocked(args.rcx, args.rdx, args.r8, args.u32(3u64), false)
         5u64 => change_display_settings_unlocked(args.rcx, args.rdx, args.r8, args.u32(3u64), true)
         6u64 => change_display_settings_unlocked(0u64, args.rcx, 0u64, args.u32(1u64), true)
+        69u64 => {
+            if args.rcx == 0u64 { return .Handled(i32_to_rax(fail_bool(ERR_INVALID_HANDLE))) }
+            let .Some(st) = User32DStateLease.take() else { return .StateUnavailable }
+            let fb: Vec<(u32, u32)> = []
+            let res = inject_frame_with_feedback(mut st, args.rcx, args.rdx, args.u32(2u64).to_u64(), mut fb)
+            User32DStateLease.put(move st)
+            match res {
+                .Ok(_) => {
+                    for i in 0u64..fb.len() { User32DHost.dwm_show_contact(fb[i].0, fb[i].1) }
+                    .Handled(i32_to_rax(WIN32_TRUE))
+                }
+                .Err(code) => .Handled(i32_to_rax(fail_bool(code)))
+            }
+        }
+        70u64 => {
+            let .Some(st) = User32DStateLease.take() else { return .StateUnavailable }
+            let fb: Vec<(u32, u32)> = []
+            let res = inject_frame_with_feedback(mut st, 0u64, args.rdx, args.u32(0u64).to_u64(), mut fb)
+            User32DStateLease.put(move st)
+            match res {
+                .Ok(_) => {
+                    for i in 0u64..fb.len() { User32DHost.dwm_show_contact(fb[i].0, fb[i].1) }
+                    .Handled(i32_to_rax(WIN32_TRUE))
+                }
+                .Err(code) => .Handled(i32_to_rax(fail_bool(code)))
+            }
+        }
         88u64 => {
             let fl = args.u32(3u64)
             if (fl & (RDW_UPDATENOW | RDW_ERASENOW)) != 0u32 {

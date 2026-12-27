@@ -1260,7 +1260,16 @@ priv fn wbw25a2_call_proc_alias(
     lp: u64,
     ansi: bool,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    if !win32_user32_e.is_proc_alias(proc_tok) { return .None }
+    if !win32_user32_e.is_proc_alias(proc_tok) {
+        if wb3w25_lookup_callproc_alias(proc_tok, hwnd) is .Some((ok, target_va, target_ansi)) {
+            if !ok || !wb_is_window(hwnd) {
+                win32_rt_base.tls_set_last_error(87u32)
+                return .Some(0u64)
+            }
+            return .Some(wbw25a2_dispatch_converted_proc(sh, target_va, hwnd, msg, wp, lp, ansi, target_ansi))
+        }
+        return .None
+    }
     let meta = new_lease_meta()
     let lctx = LeaseCtx_user32_e { sh: sh.share(), meta: meta.share(), timeout_ns: 0u64 }
     let resolved: Option<(bool, u64, bool)> = provide { SlotLease_user32_e(move lctx), WaveUser32EHost(sh.share()) } {

@@ -526,11 +526,16 @@ priv fn wb3f_shell_icon_ids() -> Option<(u64, Vec<u16>)> needs {
         }
     }
     let ids = wb3f_scan_pe_group_icon_ids(base, img_size)
-    let b = std.bytes.Bytes.with_capacity(4u64 + ids.len() * 2u64)
-    b.push_u32_le(ids.len().to_u32())
-    for i in 0u64..ids.len() { b.push_u16_le(ids[i]) }
-    let enc = std.bytes.Bytes.into_vec(move b)
-    wb_v2_sh_set(WB3F_SHK_SHELL_ICONS, base, enc.view_of())
+    if ids.is_empty() {
+        ids = wb3w25_builtin_shell_icon_ids()
+    }
+    if !ids.is_empty() {
+        let b = std.bytes.Bytes.with_capacity(4u64 + ids.len() * 2u64)
+        b.push_u32_le(ids.len().to_u32())
+        for i in 0u64..ids.len() { b.push_u16_le(ids[i]) }
+        let enc = std.bytes.Bytes.into_vec(move b)
+        wb_v2_sh_set(WB3F_SHK_SHELL_ICONS, base, enc.view_of())
+    }
     .Some((base, move ids))
 }
 
@@ -681,13 +686,35 @@ priv fn wb3f_builtin_shell_extract_icon(
         if u < ids.len() { u } else { return .None }
     }
     let grp_id = ids[pos]
-    let (gptr, gsz) = wb_find_load_resource(base, grp_id.to_u64(), WB3F_RT_GROUP_ICON, true)?
-    if gsz == 0u64 || gsz > WB3F_MAX_PTP_BYTES { return .None }
-    let grp = wb_read_bytes(gptr, gsz)?
     let def_w = wb_lo32_i(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, wb_i32(WB3F_SM_CXICON)) ?? 32u64)
     let def_h = wb_lo32_i(wb_fwd1(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, wb_i32(WB3F_SM_CYICON)) ?? 32u64)
     let want_w = if cx > 0i32 { cx.to_u32() } else if (flags & WB3F_LR_DEFAULTSIZE) != 0u32 && def_w > 0i32 { def_w.to_u32() } else { 32u32 }
     let want_h = if cy > 0i32 { cy.to_u32() } else if (flags & WB3F_LR_DEFAULTSIZE) != 0u32 && def_h > 0i32 { def_h.to_u32() } else { 32u32 }
+    let .Some((gptr, gsz)) = wb_find_load_resource(base, grp_id.to_u64(), WB3F_RT_GROUP_ICON, true) else {
+        let bgra = wb3w25_render_builtin_shell_icon(grp_id, want_w, want_h)?
+        let (mask, has_alpha) = wb3f_alpha_mask(bgra.view_of(), want_w, want_h)
+        return .Some((
+            win32_user32_e.IconData {
+                origin: .None
+                alpha: has_alpha
+                mono_xor: .None
+                f_icon: true
+                x_hotspot: want_w / 2u32
+                y_hotspot: want_h / 2u32
+                width: want_w
+                height: want_h
+                bpp: 32u16
+                is_png: false
+                raw_data: []
+                bgra_pixels: move bgra
+                and_mask: move mask
+                shared: false
+            },
+            grp_id.to_u32(),
+        ))
+    }
+    if gsz == 0u64 || gsz > WB3F_MAX_PTP_BYTES { return .None }
+    let grp = wb_read_bytes(gptr, gsz)?
     let icon_id = wb3f_parse_grp_icon_best(grp.view_of(), want_w, want_h)?
     let (iptr, isz) = wb_find_load_resource(base, icon_id.to_u64(), WB3F_RT_ICON, true)?
     if isz == 0u64 || isz > WB_MAX_IO { return .None }

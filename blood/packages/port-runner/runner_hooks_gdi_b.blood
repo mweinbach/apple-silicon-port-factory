@@ -3,6 +3,7 @@
 /// (kept separate so `runner_hooks_gdi.blood` stays strictly `<= 1,500` LOC).
 namespace port_runner
 
+priv const W25B_ID_MOVE_WINDOW: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 4u32
 priv const W25B_ID_GET_WLP_W: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 8u32
 priv const W25B_ID_SET_WLP_W: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 10u32
 priv const W25B_ID_SET_CURSOR_POS: u32 = win32_user_gdi_advapi.BOOT_EXPORT_BASE + 29u32
@@ -14,6 +15,7 @@ priv const W25B_ID_OPEN_PROC_TOKEN: u32 = win32_user_gdi_advapi.EXPORT_OPEN_PROC
 
 priv const W25B_SHK_CUR_LIVE_INFO: u64 = 0x2504_00D2u64
 priv const W25B_SHK_SHELL_CLIP: u64 = 0x5755_0007u64
+priv const W25B_SHK_WIN_ICONS: u64 = 0x4750_104Bu64
 priv const W25B_PROC_ALIAS_FIRST: u64 = 0xFFFF_FFFF_FFFF_0100u64
 priv const W25B_PROC_ALIAS_LAST: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
 priv const W25B_CURRENT_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -26,6 +28,159 @@ priv fn w25b_rd_i32_le(b: [u8], off: u64) -> i32 {
         | (b[off + 2u64].to_u32() << 16u32)
         | (b[off + 3u64].to_u32() << 24u32)
     acc.cast_signed()
+}
+
+priv fn w25b_rd_u64_le(b: [u8], off: u64) -> u64 {
+    let lo = w25b_rd_i32_le(b, off).cast_unsigned().to_u64()
+    let hi = w25b_rd_i32_le(b, off + 4u64).cast_unsigned().to_u64()
+    lo | (hi << 32u32)
+}
+
+priv fn w25b_unpack_icons(b: [u8]) -> (u64, u64, u64) {
+    if b.len() < 24u64 { return (0u64, 0u64, 0u64) }
+    (w25b_rd_u64_le(b, 0u64), w25b_rd_u64_le(b, 8u64), w25b_rd_u64_le(b, 16u64))
+}
+
+priv fn w25b_pack_icons(big: u64, small: u64, derived: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    out.push_u64_le(big)
+    out.push_u64_le(small)
+    out.push_u64_le(derived)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn w25b_win_icons_swap(
+    hwnd: u64,
+    kind: u64,
+    icon: u64,
+) -> Option<(u64, u64, u64)> needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
+    let dh = shard_table_direct_handle(ctx.shards)
+    let out: Option<(u64, u64, u64)> = if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let key = wave_shared_handle_key(W25B_SHK_WIN_ICONS, hwnd)
+            let res: Option<(u64, u64, u64)> = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let (big, small, derived) = if value.entries.get_view(key) is .Some(ev) {
+                            w25b_unpack_icons(ev.extra.view_of())
+                        } else { (0u64, 0u64, 0u64) }
+                        let old = if kind == 0u64 { small } else { big }
+                        let r: Option<(u64, u64, u64)> = if kind == 0u64 && old == 0u64 && icon == 0u64 {
+                            .Some((0u64, 0u64, 0u64))
+                        } else {
+                            let nb = if kind == 1u64 { icon } else { big }
+                            let ns = if kind == 0u64 { icon } else { small }
+                            if nb == 0u64 && ns == 0u64 {
+                                let _ = value.entries.remove(key)
+                            } else {
+                                value.entries.insert(key.clone(), WaveSharedHandleEntry {
+                                    native_val: 0u64, flags: 0u64, extra: w25b_pack_icons(nb, ns, 0u64),
+                                })
+                            }
+                            .Some((old, derived, if ns == 0u64 { nb } else { 0u64 }))
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        r
+                    }
+                    .Reentrant | .Contended | .Invalid => .None
+                }
+            }
+            port_wave_abi.shared_table_release(move sh)
+            res
+        } else { .None }
+    } else { .None }
+    close_wave_host_ctx(move ctx)
+    out
+}
+
+priv fn w25b_win_icons_install_derived(
+    hwnd: u64,
+    source: u64,
+    copy: u64,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return false }
+    let dh = shard_table_direct_handle(ctx.shards)
+    let installed = if dh != 0u64 {
+        if port_wave_abi.shared_table_clone(dh) is .Some(sh) {
+            let key = wave_shared_handle_key(W25B_SHK_WIN_ICONS, hwnd)
+            let ok = sh.with { tbl =>
+                match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+                    .Claimed { lease, value } => {
+                        let (big, small, derived) = if value.entries.get_view(key) is .Some(ev) {
+                            w25b_unpack_icons(ev.extra.view_of())
+                        } else { (0u64, 0u64, 0u64) }
+                        let keep = big == source && small == 0u64 && derived == 0u64
+                        if keep {
+                            value.entries.insert(key.clone(), WaveSharedHandleEntry {
+                                native_val: 0u64, flags: 0u64, extra: w25b_pack_icons(big, 0u64, copy),
+                            })
+                        }
+                        tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                        keep
+                    }
+                    .Reentrant | .Contended | .Invalid => false
+                }
+            }
+            port_wave_abi.shared_table_release(move sh)
+            ok
+        } else { false }
+    } else { false }
+    close_wave_host_ctx(move ctx)
+    installed
+}
+
+priv fn w25b_handle_set_icon(
+    h: RunnerHandle,
+    hwnd: u64,
+    kind: u64,
+    icon: u64,
+) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 || (kind != 0u64 && kind != 1u64) { return 0u64 }
+    let saved = win32_rt_base.tls_get_last_error()
+    let rep_w = port_wave_abi.WaveHostRep.zero()
+    let alive = wave_call_export(h, "user32.dll", "IsWindow", [hwnd], mut rep_w) == port_wave_abi.WAVE_HOST_OK
+        && (rep_w.r0 & 0xFFFF_FFFFu64) != 0u64
+    win32_rt_base.tls_set_last_error(saved)
+    if !alive { return 0u64 }
+    let .Some((old, discard, source)) = w25b_win_icons_swap(hwnd, kind, icon) else { return 0u64 }
+    if source != 0u64 {
+        let rep_x = port_wave_abi.WaveHostRep.zero()
+        let rep_y = port_wave_abi.WaveHostRep.zero()
+        let _ = wave_call_export(h, "user32.dll", "GetSystemMetrics", [49u64], mut rep_x)
+        let _ = wave_call_export(h, "user32.dll", "GetSystemMetrics", [50u64], mut rep_y)
+        let cx = if (rep_x.r0 & 0xFFFF_FFFFu64) != 0u64 { rep_x.r0 & 0xFFFF_FFFFu64 } else { 16u64 }
+        let cy = if (rep_y.r0 & 0xFFFF_FFFFu64) != 0u64 { rep_y.r0 & 0xFFFF_FFFFu64 } else { 16u64 }
+        let rep_c = port_wave_abi.WaveHostRep.zero()
+        let ok_c = wave_call_export(h, "user32.dll", "CopyImage", [source, 1u64, cx, cy, 0u64], mut rep_c) == port_wave_abi.WAVE_HOST_OK
+        let copy = if ok_c { rep_c.r0 } else { 0u64 }
+        if copy != 0u64 && !w25b_win_icons_install_derived(hwnd, source, copy) {
+            let rep_d = port_wave_abi.WaveHostRep.zero()
+            let _ = wave_call_export(h, "user32.dll", "DestroyIcon", [copy], mut rep_d)
+        }
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    if discard != 0u64 && discard != icon {
+        let rep_d = port_wave_abi.WaveHostRep.zero()
+        let _ = wave_call_export(h, "user32.dll", "DestroyIcon", [discard], mut rep_d)
+        win32_rt_base.tls_set_last_error(saved)
+    }
+    old
+}
+
+priv fn w25b_clear_win_icons(h: RunnerHandle, hwnd: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+    if hwnd == 0u64 { return }
+    let derived: u64 = if w25b_shared_get_extra(W25B_SHK_WIN_ICONS, hwnd) is .Some(raw) {
+        let (_, _, d) = w25b_unpack_icons(raw.view_of())
+        let _ = w2d_shared_take(W25B_SHK_WIN_ICONS, hwnd)
+        d
+    } else { 0u64 }
+    if derived != 0u64 {
+        let saved = win32_rt_base.tls_get_last_error()
+        let rep = port_wave_abi.WaveHostRep.zero()
+        let _ = wave_call_export(h, "user32.dll", "DestroyIcon", [derived], mut rep)
+        win32_rt_base.tls_set_last_error(saved)
+    }
 }
 
 priv fn w25b_shared_get_extra(
@@ -265,6 +420,23 @@ priv fn w25b_def_wndproc_extra(
         }
         return .Some(0u64)
     }
+    if msg == 0x007Fu32 { // WM_GETICON
+        if hwnd == 0u64 { return .Some(0u64) }
+        let (big, small, derived) = if w25b_shared_get_extra(W25B_SHK_WIN_ICONS, hwnd) is .Some(raw) {
+            w25b_unpack_icons(raw.view_of())
+        } else { (0u64, 0u64, 0u64) }
+        let rv = if wp == 0u64 { small }
+            else if wp == 1u64 { big }
+            else if wp == 2u64 { if small != 0u64 { small } else if derived != 0u64 { derived } else { big } }
+            else { 0u64 }
+        return .Some(rv)
+    }
+    if msg == 0x0080u32 { // WM_SETICON
+        return .Some(w25b_handle_set_icon(h, hwnd, wp, lp))
+    }
+    if msg == 0x0082u32 { // WM_NCDESTROY
+        w25b_clear_win_icons(h, hwnd)
+    }
     if msg == 0x0240u32 { // WM_TOUCH
         if lp != 0u64 {
             let saved = win32_rt_base.tls_get_last_error()
@@ -369,6 +541,35 @@ priv fn w25b_send_show_poschanged(
     port_guest_mem.GuestMemSys.wr_u32(pg.0 + 36u64, 0u32)
     let rep = port_wave_abi.WaveHostRep.zero()
     let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnd, 0x0047u64, 0u64, pg.0], mut rep)
+}
+
+priv fn w25b_send_move_poschanged(
+    h: RunnerHandle,
+    hwnd: u64,
+) needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(pg) = acquire_burst_page(h) else { return }
+    defer release_burst_page(h, pg)
+    let sl = win32_rt_base.tls_get_last_error()
+    let r = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() {
+            win32_user_gdi_advapi.t4_window_rect(slot[0], hwnd) ?? win32_user_gdi_advapi.Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+        } else {
+            win32_user_gdi_advapi.Rect { left: 0i32, top: 0i32, right: 0i32, bottom: 0i32 }
+        }
+    }
+    let w = if r.right > r.left { r.right - r.left } else { 0i32 }
+    let ht = if r.bottom > r.top { r.bottom - r.top } else { 0i32 }
+    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 0u64, hwnd)
+    port_guest_mem.GuestMemSys.wr_u64(pg.0 + 8u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 16u64, r.left.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 20u64, r.top.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 24u64, w.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 28u64, ht.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 32u64, 0x0014u32)
+    port_guest_mem.GuestMemSys.wr_u32(pg.0 + 36u64, 0u32)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let _ = wave_call_export(h, "user32.dll", "SendMessageW", [hwnd, 0x0047u64, 0u64, pg.0], mut rep)
+    win32_rt_base.tls_set_last_error(sl)
 }
 
 priv fn w25b_get_window_placement_post(

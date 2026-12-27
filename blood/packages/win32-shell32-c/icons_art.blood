@@ -713,6 +713,49 @@ pub fn decorate_icon(mut handle: u64, style: IconStyle, flags: u32) -> bool need
     true
 }
 
+/// Pure cross-shard helper: write the sorted `BUILTIN_ICONS` group IDs (`u16` LE)
+/// into `buf_va` when `buf_va != 0 && cap_bytes >= BUILTIN_ICON_COUNT * 2`, and
+/// return `BUILTIN_ICON_COUNT`.
+pub fn write_builtin_icon_ids(
+    buf_va: u64,
+    cap_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let need = BUILTIN_ICON_COUNT * 2u64
+    if buf_va != 0u64 && cap_bytes >= need {
+        for i in 0u64..BUILTIN_ICON_COUNT {
+            port_guest_mem.GuestMemSys.wr_u16(buf_va + i * 2u64, BUILTIN_ICONS[i])
+        }
+    }
+    BUILTIN_ICON_COUNT
+}
+
+/// Pure cross-shard helper: rasterize built-in shell icon `id` as `width x height`
+/// top-down BGRA8 into `buf_va`, returning `width * height * 4` or `0`.
+pub fn render_builtin_icon_bgra(
+    id: u16,
+    width: i32,
+    height: i32,
+    buf_va: u64,
+    cap_bytes: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if bsearch_builtin(id).is_none() { return 0u64 }
+    if width < 1i32 || width > 1024i32 || height < 1i32 || height > 1024i32 { return 0u64 }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let need = w * h * 4u64
+    if buf_va == 0u64 || cap_bytes < need { return 0u64 }
+    let off: u64 = 0u64
+    for y in 0u64..h {
+        let sy = ((2i32 * y.to_i32() + 1i32) * 16i32) / height
+        for x in 0u64..w {
+            let sx = ((2i32 * x.to_i32() + 1i32) * 16i32) / width
+            port_guest_mem.GuestMemSys.wr_u32(buf_va + off, shell_pixel(id, sx, sy))
+            off += 4u64
+        }
+    }
+    need
+}
+
 /// Cross-package helper matching `wine_icons::extract_builtin_icons` (called by
 /// `user32` only when `shell32.dll` is absent from the VFS).
 pub fn extract_builtin_icons(

@@ -1163,8 +1163,28 @@ pub fn try_dispatch_unlocked(
 ) -> Shell32CUnlockedResult needs {
     port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease
 } {
+    if va == INTERNAL_W25_ICON_IDS_VA {
+        return .Handled(write_builtin_icon_ids(a.rcx, a.rdx))
+    }
+    if va == INTERNAL_W25_ICON_RENDER_VA {
+        return .Handled(render_builtin_icon_bgra(
+            low_u16(a.rcx),
+            low_u32(a.rdx).cast_signed(),
+            low_u32(a.r8).cast_signed(),
+            a.r9,
+            a.arg(4u64),
+        ))
+    }
     if is_com_vtable_va(va) {
         let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        if slot == CB_DDE_CALLBACK {
+            let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
+            let dead = probe.destroyed
+            let inst_id = probe.dde_service_by_tid.get_cloned(Shell32CHost.current_tid()) ?? 0u32
+            Shell32CStateLease.put(move probe)
+            if dead { return .Handled(0u64) }
+            return .Handled(dde_service_dispatch(inst_id, low_u32(a.rcx), low_u32(a.rdx), a.r9, a.arg(4u64)))
+        }
         if slot == 72u64 || slot == 73u64 || slot == 124u64 || slot == 125u64 || slot == 128u64 || slot == CB_PROPSHEET_RELAY {
             let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
             let dead = probe.destroyed
@@ -1181,7 +1201,7 @@ pub fn try_dispatch_unlocked(
     }
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
     match id {
-        19u32 | 20u32 | 21u32 | 35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 57u32 | 62u32 | 67u32 | 69u32 | 70u32 | 87u32 | 89u32 | 92u32 | 93u32 => {
+        19u32 | 20u32 | 21u32 | 35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 57u32 | 62u32 | 67u32 | 69u32 | 70u32 | 87u32 | 89u32 | 91u32 | 92u32 | 93u32 => {
             let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
             let dead = probe.destroyed
             Shell32CStateLease.put(move probe)
@@ -1206,6 +1226,7 @@ pub fn try_dispatch_unlocked(
         70u32 => { s32c_sh_update_image_u(a.rcx, true, low_u32(a.rdx).cast_signed(), low_u32(a.r8), low_u32(a.r9).cast_signed()); .Handled(0u64) }
         87u32 => .Handled(i32_to_u64(s32c_sh_wait_for_file_to_open_u(a.rcx, low_u32(a.rdx), low_u32(a.r8))))
         89u32 => .Handled(i32_to_u64(s32c_map_idlist_async_u(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))))
+        91u32 => { s32c_shell_dde_init_u(low_u32(a.rcx).cast_signed()); .Handled(0u64) }
         92u32 => .Handled(s32c_psxa_create_ex_u(a.rcx, a.rdx, low_u32(a.r8), a.r9))
         93u32 => .Handled(i32_to_u64(s32c_file_icon_init_u(low_u32(a.rcx).cast_signed())))
         _ => .Fallback

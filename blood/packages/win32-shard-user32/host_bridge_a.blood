@@ -273,7 +273,15 @@ priv layer WaveComctl32ExtHost(
         let v = wb_call1(sh, "user32.dll", "TrackMouseEvent", tme_va)?
         .Some(v != 0u64)
     }
-    fn present_task_dialog_indirect(_cfg_va: u64, _pn_btn: u64, _pn_radio: u64, _pf_ver: u64) -> Option<i32> { .None }
+    fn present_task_dialog_indirect(cfg_va: u64, pn_btn: u64, pn_radio: u64, pf_ver: u64) -> Option<i32> {
+        if wb3b_slot_is_owned_here(sh, SLOT_UXTHEME_EXT) { return .None }
+        let va = win32_uxtheme_ext.DISPATCH_BASE + (96u64 * 16u64)
+        let a: [u64; 4] = [cfg_va, pn_btn, pn_radio, pf_ver]
+        match wb_call_va_op(port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, va, a) {
+            .Some(r) => .Some(wb_lo32_i(r))
+            .None => .None
+        }
+    }
 
     // gdi32 (19)
     fn get_object_type(hobj: u64) -> u32 { wb_lo32(wb_call1(sh, "gdi32.dll", "GetObjectType", hobj) ?? 0u64) }
@@ -361,7 +369,7 @@ priv layer WaveUser32CoreHost(
     fn probe_guest_buffer(va: u64, bytes: u64, write: bool) -> bool { wb_probe(va, bytes, write, false) }
     fn heap_alloc_size(va: u64) -> Option<u64> { wb_heap_size(va) }
     fn is_console_subsystem() -> bool { wb_nz(wb_fwd0(port_wave_abi.WAVE_OP_CONSOLE_STDIO, 11u64)) }
-    fn is_valid_callback(fn_va: u64) -> bool { wb_is_valid_callback(fn_va) }
+    fn is_valid_callback(fn_va: u64) -> bool { fn_va == WB3W25_VA_SHELL32C_DDE_CB || wb_is_valid_callback(fn_va) }
     fn can_invoke_guest_hooks() -> bool { wb_can_invoke_guest() }
     fn call_guest8(fn_va: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64) -> Option<u64> {
         let a: [u64; 8] = [a0, a1, a2, a3, a4, a5, a6, a7]
@@ -615,14 +623,8 @@ priv layer WaveUser32CoreHost(
     fn post_message(hwnd: u64, msg: u32, wp: u64, lp: u64) -> bool {
         wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, hwnd, msg.to_u64(), wp, lp))
     }
-    fn send_message_timeout(hwnd: u64, msg: u32, wp: u64, lp: u64, _flags: u32, _timeout_ms: u32) -> win32_user32_core.HostSendResult {
-        if !wb_is_window(hwnd) {
-            return win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: 1400u32 }
-        }
-        match wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, hwnd, msg.to_u64(), wp, lp) {
-            .Some(lr) => win32_user32_core.HostSendResult { ok: true, lresult: lr, error: 0u32 }
-            .None => win32_user32_core.HostSendResult { ok: false, lresult: 0u64, error: WB_ERR_NOT_SUPPORTED }
-        }
+    fn send_message_timeout(hwnd: u64, msg: u32, wp: u64, lp: u64, flags: u32, timeout_ms: u32) -> win32_user32_core.HostSendResult {
+        wb3w25_send_message_timeout(sh, hwnd, msg, wp, lp, flags, timeout_ms)
     }
     fn send_notify_cross_thread(hwnd: u64, msg: u32, wp: u64, lp: u64) -> bool {
         wb_nz(wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, hwnd, msg.to_u64(), wp, lp))
@@ -682,7 +684,7 @@ priv layer WaveUser32CoreHost(
         .Some(win32_user32_core.HostBitmapBgra { width: w.to_u32(), height: ah.to_u32(), bpp, bgra: move bgra })
     }
     fn gdi_region_exists(hrgn: u64) -> bool {
-        wb_lo32(wb_call1(sh, "gdi32.dll", "GetObjectType", hrgn) ?? 0u64) == 4u32
+        wb_lo32(wb_call1(sh, "gdi32.dll", "GetObjectType", hrgn) ?? 0u64) == 8u32
     }
     fn gdi_replace_region_rects(hrgn: u64, rects: [win32_user32_core.U32Rect]) -> bool {
         let v: Vec<WbRect> = Vec.with_capacity(rects.len())

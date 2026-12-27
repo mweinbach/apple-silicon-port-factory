@@ -664,6 +664,14 @@ priv fn s32c_handler_activate_u(
     out
 }
 
+priv fn canonical_shell_dll(sys_shell_dll: str) -> str {
+    if ascii_eq_ignore_case(sys_shell_dll, SHELL_DLL_PATH) {
+        SHELL_DLL_PATH.clone()
+    } else {
+        sys_shell_dll.clone()
+    }
+}
+
 priv fn s32c_file_location_u(
     path: str,
     is_dir: bool,
@@ -671,6 +679,7 @@ priv fn s32c_file_location_u(
     inspect: bool,
     sys_shell_dll: str,
 ) -> (str, i32) needs { Shell32CHost } {
+    let shell_dll = canonical_shell_dll(sys_shell_dll)
     if path.len() == 3u64 && ascii_is_alpha(path.byte(0u64))
         && path.byte(1u64) == 58u8 && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8)
     {
@@ -685,10 +694,10 @@ priv fn s32c_file_location_u(
                 9i32
             }
         }
-        return (sys_shell_dll.clone(), -res)
+        return (move shell_dll, -res)
     }
     if is_dir {
-        let (file, idx) = class_icon("Folder", path) ?? (sys_shell_dll.clone(), -4i32)
+        let (file, idx) = class_icon("Folder", path) ?? (move shell_dll, -4i32)
         if opened {
             idx = if idx < 0i32 { sat_sub_i32(idx, 1i32) } else { sat_add_i32(idx, 1i32) }
         }
@@ -711,7 +720,7 @@ priv fn s32c_file_location_u(
         let (cnt, _, _) = Shell32CHost.private_extract_icons_w(path, 0i32, 0i32, 0i32, false, false, 0u32, 0u32)
         if cnt > 0u32 && cnt != 0xFFFF_FFFFu32 { return (path.clone(), 0i32) }
     }
-    (sys_shell_dll.clone(), if ext == "exe" { -3i32 } else { 0i32 })
+    (move shell_dll, if ext == "exe" { -3i32 } else { 0i32 })
 }
 
 priv fn s32c_selected_location_u(
@@ -1202,10 +1211,11 @@ pub fn file_ext_get_location_u(
     st.file_extractors.insert(base, move obj)
     Shell32CStateLease.put(move st)
     let flags = low_u32(a1)
+    let eff_shell = canonical_shell_dll(sys_shell_dll)
     let ((file, id), metadata) = match src {
-        .Shell(sid) => ((sys_shell_dll.clone(), -sid), false)
+        .Shell(sid) => ((eff_shell.clone(), -sid), false)
         .File { path, directory } => s32c_selected_location_u(
-            path, directory, (flags & GIL_OPENICON) != 0u32, (flags & GIL_DEFAULTICON) == 0u32, sys_shell_dll,
+            path, directory, (flags & GIL_OPENICON) != 0u32, (flags & GIL_DEFAULTICON) == 0u32, eff_shell,
         )
     }
     let is_dir_src = match src { .File { directory, .. } => directory, .Shell(_) => false }
