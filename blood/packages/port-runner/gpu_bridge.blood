@@ -108,40 +108,228 @@ priv fn try_take_ready_d3d12_com(
     }
 }
 
+priv fn ds_hex_u32(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0u32..8u32 {
+        let nib = ((v >> ((7u32 - i) * 4u32)) & 0xFu32).to_u64()
+        b.push_byte(digits.byte(nib))
+    }
+    (try b.to_str()).ok() ?? "00000000"
+}
+
+priv fn ds_create_nt_event(
+    h: RunnerHandle,
+    initial_state: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let .Some(page) = acquire_burst_page(h) else { return .None }
+    let out_va = page.0
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let init_u8: u8 = if initial_state { 1u8 } else { 0u8 }
+    let st_opt: Option<i32> = with_nt_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(nt) {
+            let v = win32_ntdll.nt_create_event(
+                mut nt, out_va, win32_ntdll.EVENT_ALL_ACCESS, 0u64, win32_ntdll.EVENT_TYPE_NOTIFICATION, init_u8,
+            )
+            slot = .Some(move nt)
+            .Some(v)
+        } else {
+            .None
+        }
+    }
+    let st = match st_opt {
+        .Some(v) => v
+        .None => match std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) {
+            .Some(nt) => {
+                let v = win32_ntdll.nt_create_event(
+                    mut nt, out_va, win32_ntdll.EVENT_ALL_ACCESS, 0u64, win32_ntdll.EVENT_TYPE_NOTIFICATION, init_u8,
+                )
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                v
+            }
+            .None => -1i32
+        }
+    }
+    let ev_h = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    release_burst_page(h, page)
+    if st >= 0i32 && ev_h != 0u64 { .Some(ev_h) } else { .None }
+}
+
+priv fn ds_duplicate_nt_event(
+    h: RunnerHandle,
+    master: u64,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if master == 0u64 { return .None }
+    let .Some(page) = acquire_burst_page(h) else { return .None }
+    let out_va = page.0
+    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    let st_opt: Option<i32> = with_nt_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(nt) {
+            let v = win32_ntdll.nt_duplicate_object(
+                mut nt, std.u64.MAX, master, std.u64.MAX, out_va, 0u32, 0u32, win32_ntdll.DUPLICATE_SAME_ACCESS,
+            )
+            slot = .Some(move nt)
+            .Some(v)
+        } else {
+            .None
+        }
+    }
+    let st = match st_opt {
+        .Some(v) => v
+        .None => match std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) {
+            .Some(nt) => {
+                let v = win32_ntdll.nt_duplicate_object(
+                    mut nt, std.u64.MAX, master, std.u64.MAX, out_va, 0u32, 0u32, win32_ntdll.DUPLICATE_SAME_ACCESS,
+                )
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                v
+            }
+            .None => -1i32
+        }
+    }
+    let dup_h = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    release_burst_page(h, page)
+    if st >= 0i32 && dup_h != 0u64 { .Some(dup_h) } else { .None }
+}
+
+priv fn ds_apply_nt_event_state(
+    nt: win32_ntdll.NtdllState,
+    handle: u64,
+    signaled: bool,
+    aliases: [u64],
+) -> (bool, Vec<u64>) needs { port_guest_mem.GuestMemSys } {
+    let .Some(.Event(ev)) = nt.handles.get(handle) else { return (false, []) }
+    let master_addr = ev.addr
+    if signaled {
+        if win32_ntdll.nt_set_event(nt, handle, 0u64) < 0i32 {
+            return (false, [])
+        }
+        let live: Vec<u64> = []
+        for i in 0u64..aliases.len() {
+            let a = aliases[i]
+            if nt.handles.get(a) is .Some(.Event(aev)) && aev.addr == master_addr {
+                live.push(a)
+            }
+        }
+        (true, move live)
+    } else {
+        (win32_ntdll.nt_reset_event(nt, handle, 0u64) >= 0i32, [])
+    }
+}
+
+priv fn ds_set_nt_event_state(
+    h: RunnerHandle,
+    handle: u64,
+    signaled: bool,
+    aliases: [u64],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if handle == 0u64 { return false }
+    let res_opt: Option<(bool, Vec<u64>)> = with_nt_slot(h) { mut slot =>
+        if slot is .Some(nt) {
+            .Some(ds_apply_nt_event_state(nt, handle, signaled, aliases))
+        } else {
+            .None
+        }
+    }
+    let (ok, live): (bool, Vec<u64>) = match move res_opt {
+        .Some(pair) => move pair
+        .None => match std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) {
+            .Some(nt) => {
+                let pair = ds_apply_nt_event_state(nt, handle, signaled, aliases)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                move pair
+            }
+            .None => (false, Vec.new())
+        }
+    }
+    if ok && signaled {
+        notify_sync_handle(h, handle)
+        for i in 0u64..live.len() {
+            notify_sync_handle(h, live[i])
+        }
+        if aliases.len() >= 64u64 {
+            notify_sync_change(h)
+        }
+    }
+    ok
+}
+
+priv fn ds_close_nt_event(
+    h: RunnerHandle,
+    handle: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
+    if handle == 0u64 { return false }
+    let st_opt: Option<i32> = with_nt_slot(h) { mut slot =>
+        if std.mem.take(mut slot) is .Some(nt) {
+            let v = win32_ntdll.nt_close(mut nt, handle)
+            slot = .Some(move nt)
+            .Some(v)
+        } else {
+            .None
+        }
+    }
+    let st = match st_opt {
+        .Some(v) => v
+        .None => match std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) {
+            .Some(nt) => {
+                let v = win32_ntdll.nt_close(mut nt, handle)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                v
+            }
+            .None => -1i32
+        }
+    }
+    st >= 0i32
+}
+
 priv layer RunnerDStorageSyncHook(
     move h: RunnerHandle,
     move ext: ExtHandle,
-): win32_gpu_vendor.DStorageSyncHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+): win32_gpu_vendor.DStorageSyncHook needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, std.sys.Fs } {
     defer close_ext_handle(move ext)
     defer close_runner_handle(move h)
 
     fn signal_fence(fence_va: u64, value: u64) -> Option<i32> {
-        if fence_va == 0u64 { return .Some(win32_abi_core.E_INVALIDARG) }
-        let .Some(st) = try_take_ready_d3d12_com(ext) else { return .Some(win32_abi_core.E_INVALIDARG) }
-        let hr: i32 = match st.fence_id(fence_va) {
-            .Some(fid) => match st.backend.get_view(0) {
-                .Some(be) => match (try be.dev.fence_signal_cpu(fid, value)) {
-                    .Ok(_) => win32_abi_core.S_OK
-                    .Err(e) => e.to_hresult().cast_signed()
-                }
-                .None => win32_abi_core.E_FAIL
-            }
-            .None => win32_abi_core.E_INVALIDARG
-        }
-        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
-        if hr == win32_abi_core.S_OK {
-            wake_fence_watcher(h)
-        }
-        .Some(hr)
+        .Some(dstorage_signal_fence(h, ext, fence_va, value))
     }
 
     fn set_event(event_handle: u64) -> Option<i32> {
-        if event_handle == 0u64 { return .Some(win32_abi_core.E_INVALIDARG) }
+        if event_handle == 0u64 || !is_valid_nt_event(h, event_handle) {
+            return .Some(win32_abi_core.E_HANDLE)
+        }
         signal_nt_event(h, event_handle)
         .Some(win32_abi_core.S_OK)
     }
 
-    fn custom_decomp_event_changed(_signaled: bool) {}
+    fn custom_decomp_event_changed(_signaled: bool) {
+        // Real `NtSetEvent`/`NtResetEvent` and alias waiter wakeups for the
+        // custom decompression manual-reset event are executed directly via
+        // `set_event_state` inside `update_custom_decomp_event`.
+    }
+
+    fn create_event(initial_state: bool) -> Option<u64> {
+        ds_create_nt_event(h, initial_state)
+    }
+
+    fn duplicate_event(handle: u64) -> Option<u64> {
+        ds_duplicate_nt_event(h, handle)
+    }
+
+    fn set_event_state(handle: u64, signaled: bool, aliases: [u64]) -> bool {
+        ds_set_nt_event_state(h, handle, signaled, aliases)
+    }
+
+    fn is_event_alive(handle: u64) -> bool {
+        is_valid_nt_event(h, handle)
+    }
+
+    fn close_event(handle: u64) -> bool {
+        ds_close_nt_event(h, handle)
+    }
+
+    fn flush_gpu_uploads() -> i32 {
+        dstorage_flush_gpu_uploads(ext)
+    }
 }
 
 priv fn insert_upscaler_handle(ext: ExtHandle, sc: d3d12_extras.MetalFxScaler) -> u64 {
@@ -727,6 +915,10 @@ priv fn dispatch_ext_gpu_vendor(
         rcx, rdx, r8, r9, rsp
         xmm0: x0, xmm1: x1, xmm2: x2, xmm3: x3
     }
+    let trace_ds = meta_trace_gpu(h)
+    let prev_err_seq: u64 = if trace_ds { st.dstorage_stats().last_error_seq } else { 0u64 }
+    let prev_subs: u64 = if trace_ds { st.dstorage_stats().submits } else { 0u64 }
+    let prev_reqs: u64 = if trace_ds { st.dstorage_stats().requests_submitted } else { 0u64 }
     let res = provide {
         RunnerDStorageGpuCopyHook(share_runner_handle(h), share_ext_handle(ext)),
         win32_gpu_vendor.DStorageCodecHook.BuiltinGDeflate,
@@ -737,7 +929,30 @@ priv fn dispatch_ext_gpu_vendor(
     } {
         win32_gpu_vendor.dispatch_va_with_hooks(mut st, va, args)
     }
+    let retired_evs = st.drain_retired_ds_host_events()
+    let ds_log: Option<str> = if trace_ds {
+        let s = st.dstorage_stats()
+        let new_err = s.last_error_seq != prev_err_seq
+            && (s.last_error_seq <= 16u64 || (s.last_error_seq % 256u64) == 0u64)
+        let milestone_sub = s.submits != prev_subs
+            && (s.submits == 1u64 || s.submits == 10u64 || s.submits == 100u64 || (s.submits % 500u64) == 0u64)
+        let milestone_req = s.requests_submitted != prev_reqs
+            && (s.requests_submitted / 1000u64) != (prev_reqs / 1000u64)
+        if new_err || milestone_sub || milestone_req {
+            .Some("[dstorage] open=${s.files_opened} open_fail=${s.files_open_failed} sub=${s.submits} req=${s.requests_submitted} ok=${s.requests_succeeded} fail=${s.requests_failed} gd=${s.gdeflate_requests} cd_q=${s.custom_decomp_queued} cd_ok=${s.custom_decomp_done} cd_fail=${s.custom_decomp_failed} mem=${s.dest_memory} buf=${s.dest_buffer} tex=${s.dest_tex_region} msub=${s.dest_multi_sub} tiles=${s.dest_tiles} rd=${s.bytes_read} deliv=${s.bytes_delivered} sig=${s.signals} ev=${s.events} st=${s.statuses} err_seq=${s.last_error_seq} last_hr=0x${ds_hex_u32(s.last_error_hr.cast_unsigned())} cmd=${s.last_error_cmd} dest=${s.last_error_dest}")
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
     put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.gpu_vendor, sg_h) }
+    for i in 0u64..retired_evs.len() {
+        let _ = ds_close_nt_event(h, retired_evs[i])
+    }
+    if ds_log is .Some(line) {
+        emit_stderr_line(line)
+    }
     finish_opt_u64(h, target, res)
 }
 

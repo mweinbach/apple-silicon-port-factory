@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for DirectStorage host-event lifecycle (`create_event`,
+/// `duplicate_event`, `set_event_state`, `close_event`), GPU upload flush
+/// ordering before `Status` / `Signal` / `Event` barriers, flush error
+/// propagation, auto-submit hook preservation, and `uncompressed_size == 0`
+/// fallback for custom decompression requests.
+namespace win32_gpu_vendor
+
+// Layout of the test event/log scratch page in `GuestMemSys`:
+//   +0x000: next_handle (u64, starts at 0x100)
+//   +0x008: flush_count (u64)
+//   +0x010: signal_count (u64)
+//   +0x018: signal_saw_flush (u64)
+//   +0x020: fail_next_flush (u64)
+//   +0x028: custom_ev_transitions (u64)
+//   +0x030: last_custom_ev_state (u64)
+//   +0x038: last_set_alias_count (u64)
+//   +0x040: closed_count (u64)
+//   +0x048: last_closed (u64)
+//   +0x100..: per-handle state table (32 slots of (handle: u64, master: u64, signaled: u64, open: u64))
+priv const EVLOG_NEXT_H: u64 = 0x000
+priv const EVLOG_FLUSHES: u64 = 0x008
+priv const EVLOG_SIGNALS: u64 = 0x010
+priv const EVLOG_SIG_FLUSH: u64 = 0x018
+priv const EVLOG_FAIL_FLUSH: u64 = 0x020
+priv const EVLOG_CD_TRANS: u64 = 0x028
+priv const EVLOG_CD_LAST: u64 = 0x030
+priv const EVLOG_LAST_ALIASES: u64 = 0x038
+priv const EVLOG_CLOSED_CNT: u64 = 0x040
+priv const EVLOG_LAST_CLOSED: u64 = 0x048
+priv const EVLOG_SLOTS_OFF: u64 = 0x100
+priv const EVLOG_SLOT_STRIDE: u64 = 32
+priv const EVLOG_MAX_SLOTS: u64 = 32
+
+priv fn evlog_find(base: u64, h: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..EVLOG_MAX_SLOTS {
+        let off = base + EVLOG_SLOTS_OFF + i * EVLOG_SLOT_STRIDE
+        if port_guest_mem.GuestMemSys.rd_u64(off) == h {
+            return .Some(off)
+        }
+    }
+    .None
+}
+
+priv fn evlog_alloc_slot(base: u64, master: u64, signaled: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let h = port_guest_mem.GuestMemSys.rd_u64(base + EVLOG_NEXT_H)
+    port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_NEXT_H, h + 4u64)
+    for i in 0u64..EVLOG_MAX_SLOTS {
+        let off = base + EVLOG_SLOTS_OFF + i * EVLOG_SLOT_STRIDE
+        if port_guest_mem.GuestMemSys.rd_u64(off) == 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(off + 0u64, h)
+            port_guest_mem.GuestMemSys.wr_u64(off + 8u64, if master == 0u64 { h } else { master })
+            port_guest_mem.GuestMemSys.wr_u64(off + 16u64, if signaled { 1u64 } else { 0u64 })
+            port_guest_mem.GuestMemSys.wr_u64(off + 24u64, 1u64)
+            return h
+        }
+    }
+    0u64
+}
+
+priv fn evlog_is_signaled(base: u64, h: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(off) = evlog_find(base, h) else { return false }
+    let master = port_guest_mem.GuestMemSys.rd_u64(off + 8u64)
+    let .Some(moff) = evlog_find(base, master) else { return false }
+    port_guest_mem.GuestMemSys.rd_u64(moff + 16u64) != 0u64
+}
+
+priv layer RecordingSyncHook(base: u64): DStorageSyncHook needs { port_guest_mem.GuestMemSys } {
+    fn signal_fence(_fence_va: u64, _value: u64) -> Option<i32> {
+        let sc = port_guest_mem.GuestMemSys.rd_u64(base + EVLOG_SIGNALS) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_SIGNALS, sc)
+        let fc = port_guest_mem.GuestMemSys.rd_u64(base + EVLOG_FLUSHES)
+        port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_SIG_FLUSH, fc)
+        .Some(S_OK)
+    }
+    fn set_event(handle: u64) -> Option<i32> {
+        if handle == 0u64 { .Some(E_HANDLE) } else { .Some(S_OK) }
+    }
+    fn custom_decomp_event_changed(signaled: bool) {
+        let c = port_guest_mem.GuestMemSys.rd_u64(base + EVLOG_CD_TRANS) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_CD_TRANS, c)
+        port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_CD_LAST, if signaled { 1u64 } else { 0u64 })
+    }
+    fn create_event(initial_state: bool) -> Option<u64> {
+        let h = evlog_alloc_slot(base, 0u64, initial_state)
+        if h == 0u64 { .None } else { .Some(h) }
+    }
+    fn duplicate_event(handle: u64) -> Option<u64> {
+        let .Some(off) = evlog_find(base, handle) else { return .None }
+        let master = port_guest_mem.GuestMemSys.rd_u64(off + 8u64)
+        let dup = evlog_alloc_slot(base, master, false)
+        if dup == 0u64 { .None } else { .Some(dup) }
+    }
+    fn set_event_state(handle: u64, signaled: bool, aliases: [u64]) -> bool {
+        let .Some(off) = evlog_find(base, handle) else { return false }
+        let master = port_guest_mem.GuestMemSys.rd_u64(off + 8u64)
+        let .Some(moff) = evlog_find(base, master) else { return false }
+        port_guest_mem.GuestMemSys.wr_u64(moff + 16u64, if signaled { 1u64 } else { 0u64 })
+        port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_LAST_ALIASES, aliases.len())
+        true
+    }
+    fn is_event_alive(handle: u64) -> bool {
+        let .Some(off) = evlog_find(base, handle) else { return false }
+        port_guest_mem.GuestMemSys.rd_u64(off + 24u64) != 0u64
+    }
+    fn close_event(handle: u64) -> bool {
+        let .Some(off) = evlog_find(base, handle) else { return false }
+        port_guest_mem.GuestMemSys.wr_u64(off + 24u64, 0u64)
+        let cc = port_guest_mem.GuestMemSys.rd_u64(base + EVLOG_CLOSED_CNT) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_CLOSED_CNT, cc)
+        port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_LAST_CLOSED, handle)
+        true
+    }
+    fn flush_gpu_uploads() -> i32 {
+        let fc = port_guest_mem.GuestMemSys.rd_u64(base + EVLOG_FLUSHES) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_FLUSHES, fc)
+        if port_guest_mem.GuestMemSys.rd_u64(base + EVLOG_FAIL_FLUSH) != 0u64 {
+            port_guest_mem.GuestMemSys.wr_u64(base + EVLOG_FAIL_FLUSH, 0u64)
+            return E_FAIL
+        }
+        S_OK
+    }
+}
+
+test "dstorage host event duplication, set/reset, flush ordering, and error propagation" {
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs } {
+        let .Some((page, plen)) = alloc_rw_page(8192u64) else { assert false; return }
+        defer { let _ = (try port_guest_mem.vm_free(page, plen)).is_ok() }
+        assert guest_zero(page, plen)
+        let log_base = page
+        port_guest_mem.GuestMemSys.wr_u64(log_base + EVLOG_NEXT_H, 0x100u64)
+        let work = page + 0x1000u64
+        let out_va = work + 0x00u64
+        let iid_va = work + 0x10u64
+        let desc_va = work + 0x20u64
+        let req_va = work + 0x60u64
+        let src_va = work + 0x100u64
+        let dst_va = work + 0x120u64
+        let err_va = work + 0x200u64
+        let creq_va = work + 0x500u64
+        let cnt_va = work + 0x580u64
+        let rsp_va = work + 0x800u64
+
+        let st = GpuVendorState.new()
+        defer st.destroy()
+
+        provide {
+            TestAcceptGpuCopyHook,
+            DStorageCodecHook.BuiltinGDeflate,
+            RecordingSyncHook(log_base),
+            UpscalerBackendHook.Unsupported,
+            D3dForwardHook.Unsupported,
+            DmlBufferHook.Unsupported,
+        } {
+            let f_va_opt = export_va_for_dll(DLL_DSTORAGE, "DStorageGetFactory")
+            assert f_va_opt.is_some()
+            let _ = dispatch_va_with_hooks(mut st, f_va_opt ?? 0u64, Win64Args.from_host_call(0, out_va, 0, 0, 0))
+            let factory = guest_rd_u64(out_va) ?? 0u64
+            assert guest_write_guid(iid_va, IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1)
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageFactory, 0u32) ?? 0u64, Win64Args.from_host_call(factory, iid_va, out_va, 0, 0))
+            let cdq = guest_rd_u64(out_va) ?? 0u64
+
+            // `GetEvent` returns unique duplicated handles sharing one underlying host event.
+            let cd_ev1 = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageCustomDecompressionQueue, 3u32) ?? 0u64, Win64Args.from_host_call(cdq, 0, 0, 0, 0)) ?? 0u64
+            let cd_ev2 = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageCustomDecompressionQueue, 3u32) ?? 0u64, Win64Args.from_host_call(cdq, 0, 0, 0, 0)) ?? 0u64
+            assert cd_ev1 != 0u64 && cd_ev2 != 0u64 && cd_ev1 != cd_ev2
+            assert (cd_ev1 & HANDLE_TAG_MASK) != DS_EVENT_HANDLE_TAG
+            assert !evlog_is_signaled(log_base, cd_ev1)
+
+            // Create memory-source queue and status array.
+            assert guest_wr_u64(desc_va, DSTORAGE_REQUEST_SOURCE_MEMORY.to_u64())
+            assert guest_wr_u16(desc_va + 8u64, DSTORAGE_MIN_QUEUE_CAPACITY)
+            assert dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageFactory, 3u32) ?? 0u64, Win64Args.from_host_call(factory, desc_va, 0, out_va, 0)) == .Some(hresult_to_rax(S_OK))
+            let q = guest_rd_u64(out_va) ?? 0u64
+            assert guest_wr_u64(rsp_va + 0x20u64, out_va)
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageFactory, 5u32) ?? 0u64, Win64Args.from_host_call(factory, 4u64, 0, 0, rsp_va))
+            let status = guest_rd_u64(out_va) ?? 0u64
+
+            let q_ev = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 9u32) ?? 0u64, Win64Args.from_host_call(q, 0, 0, 0, 0)) ?? 0u64
+            assert q_ev != 0u64 && (q_ev & HANDLE_TAG_MASK) != DS_EVENT_HANDLE_TAG
+            assert !evlog_is_signaled(log_base, q_ev)
+
+            // Buffer copy + EnqueueSignal: flush MUST run strictly before signal_fence.
+            assert guest_wr_u32(src_va, 0x1122_3344u32)
+            assert guest_zero(req_va, DSTORAGE_REQUEST_SIZE)
+            let flags = (DSTORAGE_REQUEST_SOURCE_MEMORY.to_u64() & 1u64) | ((DSTORAGE_REQUEST_DESTINATION_BUFFER.to_u64() & 0x7Fu64) << 1)
+            assert guest_wr_u64(req_va + 8u64, flags)
+            assert guest_wr_u64(req_va + 0x10u64, src_va)
+            assert guest_wr_u32(req_va + 0x18u64, 4u32)
+            assert guest_wr_u64(req_va + 0x28u64, 0xCAFEu64)
+            assert guest_wr_u32(req_va + 0x38u64, 4u32)
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 3u32) ?? 0u64, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 5u32) ?? 0u64, Win64Args.from_host_call(q, 0xF1u64, 9u64, 0, 0))
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 6u32) ?? 0u64, Win64Args.from_host_call(q, 0, 0, 0, 0))
+            assert port_guest_mem.GuestMemSys.rd_u64(log_base + EVLOG_SIGNALS) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log_base + EVLOG_SIG_FLUSH) >= 1u64
+
+            // Flush failure propagates to Status entry and signals host error event; RetrieveErrorRecord resets it.
+            port_guest_mem.GuestMemSys.wr_u64(log_base + EVLOG_FAIL_FLUSH, 1u64)
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 3u32) ?? 0u64, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 4u32) ?? 0u64, Win64Args.from_host_call(q, status, 0, 0, 0))
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 6u32) ?? 0u64, Win64Args.from_host_call(q, 0, 0, 0, 0))
+            assert dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageStatusArray, 4u32) ?? 0u64, Win64Args.from_host_call(status, 0, 0, 0, 0)) == .Some(hresult_to_rax(E_FAIL))
+            assert evlog_is_signaled(log_base, q_ev)
+            assert st.is_error_event_signaled(q_ev)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_base + EVLOG_LAST_ALIASES) == 1u64
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 10u32) ?? 0u64, Win64Args.from_host_call(q, err_va, 0, 0, 0))
+            assert (guest_rd_u32(err_va) ?? 0u32) == 1u32
+            assert !evlog_is_signaled(log_base, q_ev)
+            assert !st.is_error_event_signaled(q_ev)
+
+            // Custom decompression with uncompressed_size == 0 falls back to dest Memory.size and toggles host event with both aliases.
+            assert guest_zero(req_va, DSTORAGE_REQUEST_SIZE)
+            assert guest_wr_u8(req_va, DSTORAGE_CUSTOM_COMPRESSION_0)
+            let mflags = (DSTORAGE_REQUEST_SOURCE_MEMORY.to_u64() & 1u64) | ((DSTORAGE_REQUEST_DESTINATION_MEMORY.to_u64() & 0x7Fu64) << 1)
+            assert guest_wr_u64(req_va + 8u64, mflags)
+            assert guest_wr_u64(req_va + 0x10u64, src_va)
+            assert guest_wr_u32(req_va + 0x18u64, 4u32)
+            assert guest_wr_u64(req_va + 0x28u64, dst_va)
+            assert guest_wr_u32(req_va + 0x30u64, 4u32)
+            assert guest_wr_u32(req_va + 0x50u64, 0u32)
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 3u32) ?? 0u64, Win64Args.from_host_call(q, req_va, 0, 0, 0))
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 6u32) ?? 0u64, Win64Args.from_host_call(q, 0, 0, 0, 0))
+            assert evlog_is_signaled(log_base, cd_ev1)
+            assert evlog_is_signaled(log_base, cd_ev2)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_base + EVLOG_CD_LAST) == 1u64
+            assert port_guest_mem.GuestMemSys.rd_u64(log_base + EVLOG_LAST_ALIASES) == 2u64
+
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageCustomDecompressionQueue, 4u32) ?? 0u64, Win64Args.from_host_call(cdq, 4u64, creq_va, cnt_va, 0))
+            assert (guest_rd_u32(cnt_va) ?? 0u32) == 1u32
+            assert (guest_rd_u64(creq_va + 0x20u64) ?? 0u64) == 4u64
+            assert !evlog_is_signaled(log_base, cd_ev1)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_base + EVLOG_CD_LAST) == 0u64
+
+            // Releasing the queue retires its master host error event.
+            let _ = dispatch_va_with_hooks(mut st, vtable_slot_va(.DStorageQueue, 2u32) ?? 0u64, Win64Args.from_host_call(q, 0, 0, 0, 0))
+            assert port_guest_mem.GuestMemSys.rd_u64(log_base + EVLOG_CLOSED_CNT) == 1u64
+            let stats = st.dstorage_stats()
+            assert stats.queues_created == 1u64
+            assert stats.requests_submitted == 3u64
+            assert stats.dest_buffer == 2u64
+            assert stats.custom_decomp_queued == 1u64
+        }
+    }
+}

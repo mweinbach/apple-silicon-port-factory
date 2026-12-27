@@ -593,11 +593,13 @@ priv fn dispatch_com(
         return reject_invalid_this(kind, slot, args)
     }
     if slot < 3u32 {
-        return dispatch_iunknown(mut state, slot, args)
+        let out = dispatch_iunknown(mut state, slot, args)
+        ds_flush_retired_events_with_sync(mut state)
+        return out
     }
     match kind {
         .DStorageFactory => match slot {
-            3u32 => hresult_to_rax(dstorage_factory_create_queue(mut state, args.rcx, args.rdx, args.r8, args.r9))
+            3u32 => hresult_to_rax(dstorage_factory_create_queue_with_sync(mut state, args.rcx, args.rdx, args.r8, args.r9))
             4u32 => hresult_to_rax(dstorage_factory_open_file(mut state, args.rcx, args.rdx, args.r8, args.r9))
             5u32 => hresult_to_rax(dstorage_factory_create_status_array(
                 mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9, read_stack_arg(args.rsp, 0u64),
@@ -617,14 +619,14 @@ priv fn dispatch_com(
             _ => hresult_to_rax(E_NOTIMPL)
         }
         .DStorageQueue => match slot {
-            3u32 => { dstorage_queue_enqueue_request(mut state, args.rcx, args.rdx); 0u64 }
-            4u32 => { dstorage_queue_enqueue_status(mut state, args.rcx, args.rdx, low_u32(args.r8)); 0u64 }
+            3u32 => { dstorage_queue_enqueue_request_with_sync(mut state, args.rcx, args.rdx); 0u64 }
+            4u32 => { dstorage_queue_enqueue_status_with_sync(mut state, args.rcx, args.rdx, low_u32(args.r8)); 0u64 }
             5u32 => { dstorage_queue_enqueue_signal(mut state, args.rcx, args.rdx, args.r8); 0u64 }
             6u32 => { dstorage_queue_submit_with_sync(mut state, args.rcx); 0u64 }
             7u32 => { dstorage_queue_cancel_requests(mut state, args.rcx, args.rdx, args.r8); 0u64 }
-            8u32 => { dstorage_queue_close(mut state, args.rcx); 0u64 }
-            9u32 => dstorage_queue_get_error_event(state, args.rcx)
-            10u32 => { dstorage_queue_retrieve_error_record(mut state, args.rcx, args.rdx); 0u64 }
+            8u32 => { dstorage_queue_close_with_sync(mut state, args.rcx); 0u64 }
+            9u32 => dstorage_queue_get_error_event_with_sync(mut state, args.rcx)
+            10u32 => { dstorage_queue_retrieve_error_record_with_sync(mut state, args.rcx, args.rdx); 0u64 }
             11u32 => { dstorage_queue_query(state, args.rcx, args.rdx); 0u64 }
             12u32 => { dstorage_queue_enqueue_set_event(mut state, args.rcx, args.rdx); 0u64 }
             13u32 => dstorage_queue_get_compression_support(state, args.rcx, low_u8(args.rdx)).to_u64()
@@ -654,7 +656,7 @@ priv fn dispatch_com(
             _ => hresult_to_rax(E_NOTIMPL)
         }
         .DStorageCustomDecompressionQueue => match slot {
-            3u32 => dstorage_custom_decomp_get_event(mut state, args.rcx)
+            3u32 => dstorage_custom_decomp_get_event_with_sync(mut state, args.rcx)
             4u32 => hresult_to_rax(dstorage_custom_decomp_get_requests(
                 mut state, args.rcx, low_u32(args.rdx), args.r8, args.r9,
             ))

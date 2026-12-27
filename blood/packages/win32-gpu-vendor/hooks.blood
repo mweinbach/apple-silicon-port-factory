@@ -19,6 +19,24 @@ pub service DStorageSyncHook default DStorageSyncHook.Unsupported {
     fn signal_fence(fence_va: u64, value: u64) -> Option<i32>
     fn set_event(event_handle: u64) -> Option<i32>
     fn custom_decomp_event_changed(signaled: bool)
+    /// Create a manual-reset host Win32 event handle (initially `initial_state`).
+    /// Returning `.None` falls back to `GpuVendorState`'s internal handle table.
+    fn create_event(initial_state: bool) -> Option<u64>
+    /// Duplicate a host Win32 event handle so callers receive an independently
+    /// closeable handle referring to the same event object. Returning `.None`
+    /// returns `handle` directly.
+    fn duplicate_event(handle: u64) -> Option<u64>
+    /// Set (`signaled = true`) or reset (`signaled = false`) a host Win32 event
+    /// handle created via `create_event`, waking waiters on `handle` and any
+    /// still-open duplicate `aliases` when transitioning to signaled.
+    fn set_event_state(handle: u64, signaled: bool, aliases: [u64]) -> bool
+    /// Return `true` iff `handle` still refers to an open host Win32 event.
+    fn is_event_alive(handle: u64) -> bool
+    /// Close a host Win32 event handle created via `create_event`.
+    fn close_event(handle: u64) -> bool
+    /// Submit any staged GPU uploads and wait for GPU completion before a
+    /// CPU-visible barrier (`Status`, `Signal`, `Event`) or end of `Submit`.
+    fn flush_gpu_uploads() -> i32
 }
 
 /// Default fail-closed `DStorageSyncHook`: returns `.None` so existing
@@ -27,6 +45,12 @@ pub layer DStorageSyncHook.Unsupported: DStorageSyncHook {
     fn signal_fence(_fence_va: u64, _value: u64) -> Option<i32> { .None }
     fn set_event(_event_handle: u64) -> Option<i32> { .None }
     fn custom_decomp_event_changed(_signaled: bool) {}
+    fn create_event(_initial_state: bool) -> Option<u64> { .None }
+    fn duplicate_event(_handle: u64) -> Option<u64> { .None }
+    fn set_event_state(_handle: u64, _signaled: bool, _aliases: [u64]) -> bool { false }
+    fn is_event_alive(_handle: u64) -> bool { false }
+    fn close_event(_handle: u64) -> bool { false }
+    fn flush_gpu_uploads() -> i32 { S_OK }
 }
 
 // ---------------------------------------------------------------------------

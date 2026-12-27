@@ -394,7 +394,7 @@ priv fn drop_ds_queue_body(mut state: GpuVendorState, idx: u32, mut release_work
         }
     }
     if q.error_event != 0u64 {
-        close_ds_error_event(mut state, q.error_event)
+        ds_retire_event(mut state, q.error_event)
     }
     state.free_ds_queues.push(idx)
 }
@@ -566,8 +566,9 @@ priv fn record_queue_failure(
     if q.batch_first_error.is_none() {
         q.batch_first_error = .Some(hr)
     }
+    ds_note_error(mut state, hr, command_type, 0xFFu32)
     if q.error_event != 0u64 {
-        set_ds_error_event(mut state, q.error_event, true)
+        ds_set_event_no_sync(mut state, q.error_event, true)
     }
 }
 
@@ -710,6 +711,17 @@ pub fn dstorage_factory_create_queue(
     riid_va: u64,
     ppv_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    dstorage_factory_create_queue_raw(mut state, this_va, desc_va, riid_va, ppv_va, true)
+}
+
+priv fn dstorage_factory_create_queue_raw(
+    mut state: GpuVendorState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+    alloc_fallback_event: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
     zero_out_ptr(ppv_va)
     if ppv_va == 0u64 || !check_guest_span(ppv_va, 8u64) {
         return E_POINTER
@@ -738,7 +750,7 @@ pub fn dstorage_factory_create_queue(
     if priority != 0xFFu8 && priority > 2u8 {
         return E_INVALIDARG
     }
-    let err_ev = alloc_ds_error_event(mut state)
+    let err_ev = if alloc_fallback_event { alloc_ds_error_event(mut state) } else { 0u64 }
     let body = DStorageQueueBody {
         alive: true
         closed: false
@@ -776,6 +788,7 @@ pub fn dstorage_factory_create_queue(
         let _ = com_release(mut state, va)
         return E_POINTER
     }
+    state.ds_stats.queues_created += 1u64
     S_OK
 }
 
@@ -805,7 +818,11 @@ pub fn dstorage_factory_open_file(
     }
     let (norm_win, _, st) = match vfs_resolve_and_stat(state, guest_path) {
         .Ok(t) => t
-        .Err(hr) => return hr
+        .Err(hr) => {
+            state.ds_stats.files_open_failed += 1u64
+            ds_note_error(mut state, hr, DSTORAGE_COMMAND_TYPE_NONE, 0xFDu32)
+            return hr
+        }
     }
     let f_idx = state.ds_next_file_index
     state.ds_next_file_index += 1u64
@@ -840,6 +857,7 @@ pub fn dstorage_factory_open_file(
         let _ = com_release(mut state, va)
         return E_POINTER
     }
+    state.ds_stats.files_opened += 1u64
     S_OK
 }
 
@@ -1010,6 +1028,17 @@ pub fn dstorage_queue_enqueue_request(
     this_va: u64,
     req_va: u64,
 ) needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook } {
+    provide { DStorageSyncHook.Unsupported } {
+        dstorage_queue_enqueue_request_with_sync(mut state, this_va, req_va)
+    }
+}
+
+/// `IDStorageQueue::EnqueueRequest` preserving `DStorageSyncHook` on auto-submit.
+pub fn dstorage_queue_enqueue_request_with_sync(
+    mut state: GpuVendorState,
+    this_va: u64,
+    req_va: u64,
+) needs { port_guest_mem.GuestMemSys, std.sys.Fs, DStorageGpuCopyHook, DStorageCodecHook, DStorageSyncHook } {
     if req_va == 0u64 {
         return
     }
@@ -1024,7 +1053,7 @@ pub fn dstorage_queue_enqueue_request(
     let is_full = q_check.pending.len() >= q_check.capacity.to_u64()
     put_ds_queue(mut state, slot.body_idx, move q_check)
     if is_full {
-        dstorage_queue_submit(mut state, this_va)
+        dstorage_queue_submit_with_sync(mut state, this_va)
     }
 
     let v = raw.view_of()
@@ -1316,30 +1345,53 @@ priv fn flush_queue_barriers(
     let old = std.mem.replace(mut q.waiting_barriers, Vec.new())
     let kept: Vec<WaitingBarrier> = Vec.with_capacity(old.len())
     let pending_err: Option<i32> = .None
+    let flushed = false
     for i in 0u64..old.len() {
         let b = old[i]
         if b.wait_until_seq <= cutoff && kept.is_empty() {
+            if !flushed {
+                flushed = true
+                let fhr = DStorageSyncHook.flush_gpu_uploads()
+                if fhr < 0i32 {
+                    let prev_batch = q.batch_first_error
+                    ds_record_failure_with_sync(
+                        mut state,
+                        mut q,
+                        fhr,
+                        DSTORAGE_COMMAND_TYPE_REQUEST,
+                        0xFEu32,
+                        .Request { filename: "", request_name: "", raw_request: Vec.new() },
+                    )
+                    q.batch_first_error = prev_batch
+                    if pending_err.is_none() {
+                        pending_err = .Some(fhr)
+                    }
+                }
+            }
             match b.kind {
                 .Status { status_va, index } => {
                     let hr = b.first_error ?? pending_err ?? S_OK
                     pending_err = .None
+                    state.ds_stats.statuses += 1u64
                     complete_status_entry(mut state, status_va, index, hr)
                     if status_va != 0u64 {
                         let _ = com_release(mut state, status_va)
                     }
                 }
                 .Signal { fence_va, value } => {
+                    state.ds_stats.signals += 1u64
                     let hr = sync_signal_fence(fence_va, value)
                     if hr < 0i32 {
                         if pending_err.is_none() { pending_err = .Some(hr) }
-                        record_queue_failure(mut state, mut q, hr, DSTORAGE_COMMAND_TYPE_SIGNAL, .Signal { fence_va, value })
+                        ds_record_failure_with_sync(mut state, mut q, hr, DSTORAGE_COMMAND_TYPE_SIGNAL, 0xFFu32, .Signal { fence_va, value })
                     }
                 }
                 .Event { handle } => {
+                    state.ds_stats.events += 1u64
                     let hr = sync_set_event(handle)
                     if hr < 0i32 {
                         if pending_err.is_none() { pending_err = .Some(hr) }
-                        record_queue_failure(mut state, mut q, hr, DSTORAGE_COMMAND_TYPE_EVENT, .Event { handle })
+                        ds_record_failure_with_sync(mut state, mut q, hr, DSTORAGE_COMMAND_TYPE_EVENT, 0xFFu32, .Event { handle })
                     }
                 }
             }
@@ -1351,6 +1403,9 @@ priv fn flush_queue_barriers(
             }
             kept.push(nb)
         }
+    }
+    if pending_err is .Some(err) && q.batch_first_error.is_none() {
+        q.batch_first_error = .Some(err)
     }
     q.waiting_barriers = move kept
 }
@@ -1374,7 +1429,7 @@ priv fn propagate_async_error_to_barrier(mut q: DStorageQueueBody, seq: u64, hr:
 priv fn update_custom_decomp_event(mut state: GpuVendorState) needs { DStorageSyncHook } {
     let has_pending = !state.ds_custom_decomp_pending.is_empty()
     if state.ds_custom_decomp_event != 0u64 {
-        set_ds_error_event(mut state, state.ds_custom_decomp_event, has_pending)
+        ds_set_event_with_sync(mut state, state.ds_custom_decomp_event, has_pending)
     }
     DStorageSyncHook.custom_decomp_event_changed(has_pending)
 }
@@ -1419,6 +1474,7 @@ pub fn dstorage_queue_submit_with_sync(
         put_ds_queue(mut state, q_idx, move q)
         return
     }
+    state.ds_stats.submits += 1u64
     let items = std.mem.replace(mut q.pending, Vec.new())
     let q_src_type = q.source_type
     for item in move items {
@@ -1432,6 +1488,12 @@ pub fn dstorage_queue_submit_with_sync(
                 let seq = q.next_seq
                 q.next_seq += 1u64
                 let fmt = req.compression_format
+                let dtag = ds_dest_tag(req.dest)
+                state.ds_stats.requests_submitted += 1u64
+                ds_record_dest_stat(mut state.ds_stats, req.dest)
+                if fmt == DSTORAGE_COMPRESSION_FORMAT_GDEFLATE {
+                    state.ds_stats.gdeflate_requests += 1u64
+                }
                 let is_custom = fmt >= DSTORAGE_CUSTOM_COMPRESSION_0
                     && DStorageCodecHook.compression_support(fmt) == DSTORAGE_COMPRESSION_SUPPORT_NONE
                     && state.ds_custom_decomp_active
@@ -1442,11 +1504,17 @@ pub fn dstorage_queue_submit_with_sync(
                         match read_request_source(state, req.source) {
                             .Err(e) => e
                             .Ok(src_bytes) => {
-                                let dst_len = req.uncompressed_size.to_u64()
-                                let dst_ok = match req.dest {
-                                    .Memory { ptr, size } => (dst_len == 0u64 || ptr != 0u64) && dst_len <= size.to_u64()
-                                    .Invalid => false
-                                    _ => true
+                                state.ds_stats.bytes_read += src_bytes.len()
+                                let dst_len_opt = ds_expected_uncompressed_size(req)
+                                let dst_len = dst_len_opt ?? 0u64
+                                let dst_ok = if dst_len_opt.is_none() {
+                                    false
+                                } else {
+                                    match req.dest {
+                                        .Memory { ptr, size } => (dst_len == 0u64 || ptr != 0u64) && dst_len <= size.to_u64()
+                                        .Invalid => false
+                                        _ => true
+                                    }
                                 }
                                 if !dst_ok {
                                     E_INVALIDARG
@@ -1500,6 +1568,7 @@ pub fn dstorage_queue_submit_with_sync(
                                             })
                                             q.in_flight_seqs.push(seq)
                                             retained_file = 0u64
+                                            state.ds_stats.custom_decomp_queued += 1u64
                                             update_custom_decomp_event(mut state)
                                             S_OK
                                         }
@@ -1509,11 +1578,13 @@ pub fn dstorage_queue_submit_with_sync(
                         }
                     }
                     if hr_or_queued < 0i32 {
-                        record_queue_failure(
+                        state.ds_stats.requests_failed += 1u64
+                        ds_record_failure_with_sync(
                             mut state,
                             mut q,
                             hr_or_queued,
                             DSTORAGE_COMMAND_TYPE_REQUEST,
+                            dtag,
                             .Request { filename: req.filename, request_name: req.request_name, raw_request: req.raw_request },
                         )
                     }
@@ -1552,24 +1623,38 @@ pub fn dstorage_queue_submit_with_sync(
                         }
                     }
                     if hr_q < 0i32 {
-                        record_queue_failure(
+                        state.ds_stats.requests_failed += 1u64
+                        ds_record_failure_with_sync(
                             mut state,
                             mut q,
                             hr_q,
                             DSTORAGE_COMMAND_TYPE_REQUEST,
+                            dtag,
                             .Request { filename: req.filename, request_name: req.request_name, raw_request: req.raw_request },
                         )
                     }
                 } else {
+                    let src_len_hint: u64 = match req.source {
+                        .File { size, .. } => size.to_u64()
+                        .Memory { size, .. } => size.to_u64()
+                        .Invalid => 0u64
+                    }
                     let hr = execute_request(state, q_src_type, req)
                     if hr < 0i32 {
-                        record_queue_failure(
+                        state.ds_stats.requests_failed += 1u64
+                        ds_record_failure_with_sync(
                             mut state,
                             mut q,
                             hr,
                             DSTORAGE_COMMAND_TYPE_REQUEST,
+                            dtag,
                             .Request { filename: req.filename, request_name: req.request_name, raw_request: req.raw_request },
                         )
+                    } else {
+                        state.ds_stats.requests_succeeded += 1u64
+                        state.ds_stats.bytes_read += src_len_hint
+                        let deliv = if req.uncompressed_size > 0u32 { req.uncompressed_size.to_u64() } else { src_len_hint }
+                        state.ds_stats.bytes_delivered += deliv
                     }
                 }
                 if retained_file != 0u64 {
@@ -1577,15 +1662,19 @@ pub fn dstorage_queue_submit_with_sync(
                 }
             }
             .Status { status_va, index } => {
-                let err_snap = q.batch_first_error
-                q.batch_first_error = .None
                 if !q.in_flight_seqs.is_empty() || !q.waiting_barriers.is_empty() {
+                    let err_snap = q.batch_first_error
+                    q.batch_first_error = .None
                     q.waiting_barriers.push(WaitingBarrier {
                         wait_until_seq: q.next_seq
                         kind: .Status { status_va, index }
                         first_error: err_snap
                     })
                 } else {
+                    let _ = ds_flush_gpu_or_record_error(mut state, mut q, DSTORAGE_COMMAND_TYPE_STATUS)
+                    let err_snap = q.batch_first_error
+                    q.batch_first_error = .None
+                    state.ds_stats.statuses += 1u64
                     complete_status_entry(mut state, status_va, index, err_snap ?? S_OK)
                     if status_va != 0u64 {
                         let _ = com_release(mut state, status_va)
@@ -1600,9 +1689,11 @@ pub fn dstorage_queue_submit_with_sync(
                         first_error: .None
                     })
                 } else {
+                    let _ = ds_flush_gpu_or_record_error(mut state, mut q, DSTORAGE_COMMAND_TYPE_SIGNAL)
+                    state.ds_stats.signals += 1u64
                     let hr = sync_signal_fence(fence_va, value)
                     if hr < 0i32 {
-                        record_queue_failure(mut state, mut q, hr, DSTORAGE_COMMAND_TYPE_SIGNAL, .Signal { fence_va, value })
+                        ds_record_failure_with_sync(mut state, mut q, hr, DSTORAGE_COMMAND_TYPE_SIGNAL, 0xFFu32, .Signal { fence_va, value })
                     }
                 }
             }
@@ -1614,14 +1705,17 @@ pub fn dstorage_queue_submit_with_sync(
                         first_error: .None
                     })
                 } else {
+                    let _ = ds_flush_gpu_or_record_error(mut state, mut q, DSTORAGE_COMMAND_TYPE_EVENT)
+                    state.ds_stats.events += 1u64
                     let hr = sync_set_event(handle)
                     if hr < 0i32 {
-                        record_queue_failure(mut state, mut q, hr, DSTORAGE_COMMAND_TYPE_EVENT, .Event { handle })
+                        ds_record_failure_with_sync(mut state, mut q, hr, DSTORAGE_COMMAND_TYPE_EVENT, 0xFFu32, .Event { handle })
                     }
                 }
             }
         }
     }
+    let _ = ds_flush_gpu_or_record_error(mut state, mut q, DSTORAGE_COMMAND_TYPE_REQUEST)
     flush_queue_barriers(mut state, mut q)
     put_ds_queue(mut state, q_idx, move q)
 }
@@ -1729,7 +1823,7 @@ pub fn dstorage_queue_retrieve_error_record(
     let ev = q.error_event
     put_ds_queue(mut state, slot.body_idx, move q)
     if ev != 0u64 {
-        set_ds_error_event(mut state, ev, false)
+        ds_set_event_no_sync(mut state, ev, false)
     }
     let _ = guest_wr_u32(record_va, count)
     if first is .Some(ff) {
@@ -1918,9 +2012,6 @@ priv fn dstorage_get_custom_decomp_singleton(
         state.ds_custom_decomp_va = fresh_va
         fresh_va
     }
-    if state.ds_custom_decomp_event == 0u64 {
-        state.ds_custom_decomp_event = alloc_ds_error_event(mut state)
-    }
     state.ds_custom_decomp_active = true
     if !guest_wr_u64(ppv_va, va) {
         let _ = com_release(mut state, va)
@@ -1936,6 +2027,9 @@ pub fn dstorage_custom_decomp_get_event(mut state: GpuVendorState, this_va: u64)
     }
     if state.ds_custom_decomp_event == 0u64 {
         state.ds_custom_decomp_event = alloc_ds_error_event(mut state)
+        if state.ds_custom_decomp_event != 0u64 && !state.ds_custom_decomp_pending.is_empty() {
+            set_ds_error_event(mut state, state.ds_custom_decomp_event, true)
+        }
     }
     state.ds_custom_decomp_event
 }
@@ -2033,11 +2127,27 @@ pub fn dstorage_custom_decomp_set_results(
         state.ds_custom_decomp_inflight = move kept
         let .Some(job) = found else { continue }
         let final_hr = res_hr
+        let dtag = ds_dest_tag(job.dest)
+        let deliv_len = job.dst_size
         if final_hr >= 0i32 && job.dst_alloc_len != 0u64 {
             match guest_read_bytes(job.dst_va, job.dst_size) {
-                .Some(data) => final_hr = deliver_payload(job.dest, data.view_of())
+                .Some(data) => {
+                    final_hr = deliver_payload(job.dest, data.view_of())
+                    if final_hr >= 0i32 {
+                        let fhr = DStorageSyncHook.flush_gpu_uploads()
+                        if fhr < 0i32 { final_hr = fhr }
+                    }
+                }
                 .None => final_hr = E_INVALIDARG
             }
+        }
+        if final_hr >= 0i32 {
+            state.ds_stats.custom_decomp_done += 1u64
+            state.ds_stats.requests_succeeded += 1u64
+            state.ds_stats.bytes_delivered += deliv_len
+        } else {
+            state.ds_stats.custom_decomp_failed += 1u64
+            state.ds_stats.requests_failed += 1u64
         }
         free_custom_decomp_staging(job)
         if job.retained_file_va != 0u64 {
@@ -2047,8 +2157,8 @@ pub fn dstorage_custom_decomp_set_results(
             let q = take_ds_queue(mut state, job.queue_idx)
             remove_in_flight_seq(mut q.in_flight_seqs, job.seq)
             if final_hr < 0i32 {
-                record_queue_failure(
-                    mut state, mut q, final_hr, DSTORAGE_COMMAND_TYPE_REQUEST,
+                ds_record_failure_with_sync(
+                    mut state, mut q, final_hr, DSTORAGE_COMMAND_TYPE_REQUEST, dtag,
                     .Request { filename: "", request_name: "", raw_request: Vec.new() },
                 )
                 propagate_async_error_to_barrier(mut q, job.seq, final_hr)
@@ -2098,9 +2208,23 @@ pub fn GpuVendorState.dstorage_complete_work_item(
     move res: DStorageWorkResult,
 ) needs { port_guest_mem.GuestMemSys, DStorageGpuCopyHook, DStorageSyncHook } {
     let .Some(dest_rec) = state.ds_async_dests.remove(res.id) else { return }
+    let dtag = ds_dest_tag(dest_rec.dest)
     let final_hr = match res.payload {
-        .Ok(data) => deliver_payload(dest_rec.dest, data.view_of())
+        .Ok(data) => {
+            let hr = deliver_payload(dest_rec.dest, data.view_of())
+            if hr >= 0i32 {
+                let fhr = DStorageSyncHook.flush_gpu_uploads()
+                if fhr < 0i32 { fhr } else { hr }
+            } else {
+                hr
+            }
+        }
         .Err(hr) => hr
+    }
+    if final_hr >= 0i32 {
+        state.ds_stats.requests_succeeded += 1u64
+    } else {
+        state.ds_stats.requests_failed += 1u64
     }
     if dest_rec.retained_file_va != 0u64 {
         let _ = com_release(mut state, dest_rec.retained_file_va)
@@ -2109,8 +2233,8 @@ pub fn GpuVendorState.dstorage_complete_work_item(
         let q = take_ds_queue(mut state, dest_rec.queue_idx)
         remove_in_flight_seq(mut q.in_flight_seqs, dest_rec.seq)
         if final_hr < 0i32 {
-            record_queue_failure(
-                mut state, mut q, final_hr, DSTORAGE_COMMAND_TYPE_REQUEST,
+            ds_record_failure_with_sync(
+                mut state, mut q, final_hr, DSTORAGE_COMMAND_TYPE_REQUEST, dtag,
                 .Request { filename: dest_rec.filename, request_name: dest_rec.request_name, raw_request: dest_rec.raw_request },
             )
             propagate_async_error_to_barrier(mut q, dest_rec.seq, final_hr)

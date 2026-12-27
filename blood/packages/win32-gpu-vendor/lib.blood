@@ -255,6 +255,10 @@ pub struct GpuVendorState {
     priv ds_codecs: Vec<DStorageCodecBody>
     priv free_ds_codecs: Vec<u32>
     priv ds_error_events: win32_rt_base.HandleTable<bool>
+    priv ds_host_event_states: Map<u64, bool>
+    priv ds_host_event_dups: Map<u64, Vec<u64>>
+    priv ds_retired_host_events: Vec<u64>
+    priv ds_stats: DStorageStats
     priv dml_devices: Vec<DmlDeviceBody>
     priv free_dml_devices: Vec<u32>
     priv dml_ops: Vec<DmlOpSpec>
@@ -333,6 +337,10 @@ pub fn GpuVendorState.new() -> GpuVendorState {
         ds_codecs: Vec.new()
         free_ds_codecs: Vec.new()
         ds_error_events: win32_rt_base.HandleTable.new()
+        ds_host_event_states: Map.new()
+        ds_host_event_dups: Map.new()
+        ds_retired_host_events: Vec.new()
+        ds_stats: DStorageStats.new()
         dml_devices: Vec.new()
         free_dml_devices: Vec.new()
         dml_ops: Vec.new()
@@ -424,11 +432,7 @@ pub fn GpuVendorState.dstorage_config(state: GpuVendorState) -> DStorageConfig {
 /// Return `true` iff `handle` is a live, currently signaled DirectStorage queue
 /// error-event handle returned by `IDStorageQueue::GetErrorEvent`.
 pub fn GpuVendorState.is_error_event_signaled(state: GpuVendorState, handle: u64) -> bool {
-    let .Some(raw) = untag_ds_event(handle) else { return false }
-    if state.ds_error_events.get(raw) is .Some(flag) {
-        return flag.to_owned()
-    }
-    false
+    ds_is_event_signaled(state, handle)
 }
 
 /// Return `true` iff `handle` is a live, currently signaled DirectStorage event
@@ -519,6 +523,9 @@ pub fn GpuVendorState.destroy(mut state: GpuVendorState) needs { port_guest_mem.
     state.ds_codecs.clear()
     state.free_ds_codecs.clear()
     state.ds_error_events = win32_rt_base.HandleTable.new()
+    state.ds_host_event_states.clear()
+    state.ds_host_event_dups.clear()
+    state.ds_retired_host_events.clear()
     state.dml_devices.clear()
     state.free_dml_devices.clear()
     state.dml_ops.clear()

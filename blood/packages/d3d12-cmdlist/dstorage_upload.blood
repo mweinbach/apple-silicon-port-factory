@@ -1,0 +1,877 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Game-agnostic D3D12 copy uploader backed by a dedicated `Copy` command
+/// queue, reusable command allocator/list, and bounded persistent
+/// `HEAP_TYPE_UPLOAD` staging buffer (with transient overflow buffers only for
+/// single subresource copies exceeding the staging capacity).
+///
+/// Mirrors the D3D12 / DirectStorage copy semantics:
+/// - CPU-accessible buffers (`UPLOAD`, `GPU_UPLOAD`, CPU-writable `CUSTOM`) are
+///   written directly after flushing any open GPU copy targeting that buffer.
+/// - Non-CPU-accessible buffers (`DEFAULT` / non-CPU `CUSTOM`) are staged in
+///   bounded chunks of `staging_cap` (default 16 MiB) and copied via
+///   `CopyBufferRegion`.
+/// - Texture regions, multiple subresources (tightly packed input rows ->
+///   256-byte row pitch / 512-byte placement alignment), and 64 KiB tiled
+///   buffers/textures are staged and copied via `CopyTextureRegion` with
+///   full validation of bounds, block-compressed alignment, and mip clamping.
+/// - `flush` submits the open copy command list and blocks until the copy
+///   queue signals completion, guaranteeing visibility before CPU-visible
+///   barriers (`Status`, `Signal`, `Event`) or subsequent `DestroyResource`.
+namespace d3d12_cmdlist
+
+/// Default persistent staging buffer capacity (16 MiB).
+pub const COPY_UPLOADER_DEFAULT_STAGING_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// Minimum persistent staging buffer capacity (64 KiB, one D3D12 tile).
+pub const COPY_UPLOADER_MIN_STAGING_BYTES: u64 = 65_536u64
+/// Maximum number of tracked resource IDs per open batch before marking all dirty.
+priv const COPY_UPLOADER_MAX_TRACKED_TARGETS: u64 = 1024u64
+/// Maximum wait slices per `flush` (6 * 5s = 30s) before reporting `DeviceHung`.
+priv const COPY_UPLOADER_FLUSH_POLLS: u32 = 6u32
+priv const COPY_UPLOADER_FLUSH_SLICE_MS: u64 = 5_000u64
+
+/// Reusable staged GPU copy uploader (> 64 B, intentionally non-`Copy`).
+pub struct CopyUploader {
+    queue: QueueId
+    alloc: AllocatorId
+    cmdlist: CmdListId
+    staging: d3d12_resources.ResourceId
+    staging_cap: u64
+    cursor: u64
+    open: bool
+    has_commands: bool
+    all_targets_dirty: bool
+    overflow: Vec<d3d12_resources.ResourceId>
+    pending_targets: Vec<u64>
+}
+
+/// Construct an uninitialized `CopyUploader` with the default 16 MiB staging cap.
+/// No Metal objects are allocated until the first non-CPU-accessible upload.
+pub fn CopyUploader.new() -> CopyUploader {
+    CopyUploader.new_with_capacity(COPY_UPLOADER_DEFAULT_STAGING_BYTES)
+}
+
+/// Construct an uninitialized `CopyUploader` with a custom staging buffer cap
+/// (clamped to at least 64 KiB and aligned up to 4096 bytes).
+pub fn CopyUploader.new_with_capacity(cap_bytes: u64) -> CopyUploader {
+    let clamped = std.num.max(cap_bytes, COPY_UPLOADER_MIN_STAGING_BYTES)
+    let rem = clamped % 4096u64
+    let aligned = if rem == 0u64 { clamped } else { clamped + (4096u64 - rem) }
+    CopyUploader {
+        queue: QueueId.null()
+        alloc: AllocatorId.null()
+        cmdlist: CmdListId.null()
+        staging: d3d12_resources.ResourceId.null()
+        staging_cap: aligned
+        cursor: 0u64
+        open: false
+        has_commands: false
+        all_targets_dirty: false
+        overflow: []
+        pending_targets: []
+    }
+}
+
+/// Return `true` iff any copy commands are currently recorded and unsubmitted.
+pub fn CopyUploader.has_pending(up: CopyUploader) -> bool {
+    up.open && up.has_commands
+}
+
+/// Clear stored handle IDs without calling `dev`/`rt` destroyers (used when
+/// `D3d12Device.destroy` and `CmdRuntime.destroy` are tearing down the backend).
+pub fn CopyUploader.clear_detached(mut up: CopyUploader) {
+    up.queue = QueueId.null()
+    up.alloc = AllocatorId.null()
+    up.cmdlist = CmdListId.null()
+    up.staging = d3d12_resources.ResourceId.null()
+    up.cursor = 0u64
+    up.open = false
+    up.has_commands = false
+    up.all_targets_dirty = false
+    up.overflow.clear()
+    up.pending_targets.clear()
+}
+
+/// Flush pending uploads and explicitly release all owned D3D12 objects.
+pub fn CopyUploader.destroy(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let _ = (try up.flush(mut dev, mut rt)).is_ok()
+    if !up.cmdlist.is_null() {
+        let _ = (try rt.destroy_command_list(up.cmdlist)).is_ok()
+    }
+    if !up.alloc.is_null() {
+        let _ = (try rt.destroy_command_allocator(up.alloc)).is_ok()
+    }
+    if !up.queue.is_null() {
+        let _ = (try rt.destroy_command_queue(up.queue)).is_ok()
+    }
+    if !up.staging.is_null() {
+        let _ = (try dev.destroy_resource(up.staging)).is_ok()
+    }
+    up.clear_detached()
+}
+
+priv fn destroy_overflow_buffers(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..up.overflow.len() {
+        let rid = up.overflow[i]
+        if !rid.is_null() {
+            let _ = (try dev.destroy_resource(rid)).is_ok()
+        }
+    }
+    up.overflow.clear()
+    up.pending_targets.clear()
+    up.all_targets_dirty = false
+    up.cursor = 0u64
+}
+
+priv fn targets_contains(up: CopyUploader, raw_id: u64) -> bool {
+    if up.all_targets_dirty {
+        return true
+    }
+    for i in 0u64..up.pending_targets.len() {
+        if up.pending_targets[i] == raw_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_target(mut up: CopyUploader, raw_id: u64) {
+    if up.all_targets_dirty {
+        return
+    }
+    for i in 0u64..up.pending_targets.len() {
+        if up.pending_targets[i] == raw_id {
+            return
+        }
+    }
+    if up.pending_targets.len() >= COPY_UPLOADER_MAX_TRACKED_TARGETS {
+        up.all_targets_dirty = true
+        up.pending_targets.clear()
+    } else {
+        up.pending_targets.push(raw_id)
+    }
+}
+
+priv fn ensure_initialized(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    if !up.queue.is_null() && !up.alloc.is_null() && !up.cmdlist.is_null() && !up.staging.is_null() {
+        return
+    }
+    let qdesc = d3d12_types.CommandQueueDesc { list_type: CMD_LIST_TYPE_COPY }
+    let qid = rt.create_command_queue(dev, qdesc, "d3d12-copy-uploader")?
+    let aid = match (try rt.create_command_allocator(dev, .Copy)) {
+        .Ok(id) => id
+        .Err(e) => {
+            let _ = (try rt.destroy_command_queue(qid)).is_ok()
+            fail e
+        }
+    }
+    let cid = match (try rt.create_command_list_closed(dev, .Copy)) {
+        .Ok(id) => id
+        .Err(e) => {
+            let _ = (try rt.destroy_command_allocator(aid)).is_ok()
+            let _ = (try rt.destroy_command_queue(qid)).is_ok()
+            fail e
+        }
+    }
+    let stg = match (try alloc_upload_buffer(mut dev, up.staging_cap, "d3d12-copy-staging")) {
+        .Ok(id) => id
+        .Err(e) => {
+            let _ = (try rt.destroy_command_list(cid)).is_ok()
+            let _ = (try rt.destroy_command_allocator(aid)).is_ok()
+            let _ = (try rt.destroy_command_queue(qid)).is_ok()
+            fail e
+        }
+    }
+    up.queue = qid
+    up.alloc = aid
+    up.cmdlist = cid
+    up.staging = stg
+    up.cursor = 0u64
+    up.open = false
+    up.has_commands = false
+}
+
+priv fn alloc_upload_buffer(
+    mut dev: d3d12_resources.D3d12Device,
+    bytes: u64,
+    label: str,
+) -> d3d12_resources.ResourceId needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let sz = std.num.max(bytes, 16u64)
+    try {
+        dev.create_committed_resource(
+            d3d12_resources.heap_props_upload(),
+            d3d12_resources.HEAP_FLAG_NONE,
+            d3d12_resources.buffer_desc(sz, d3d12_types.RESOURCE_FLAG_NONE),
+            d3d12_resources.STATE_GENERIC_READ,
+            .None,
+            label,
+        )?
+    } catch {
+        e => fail CmdError.from_resource(e)
+    }
+}
+
+priv fn ensure_open(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    ensure_initialized(mut up, mut dev, mut rt)?
+    if up.open {
+        return
+    }
+    rt.reset_command_allocator(dev, up.alloc)?
+    rt.reset_command_list(dev, up.cmdlist, up.alloc, PsoId.None)?
+    let sync_barrier = ResourceBarrier.Aliasing { before: .None, after: .None }
+    if (try rt.resource_barrier(mut dev, up.cmdlist, [sync_barrier])) is .Err(e) {
+        let _ = (try rt.close_command_list(dev, up.cmdlist)).is_ok()
+        fail e
+    }
+    up.open = true
+    up.has_commands = false
+    up.cursor = 0u64
+}
+
+/// Submit any recorded GPU copies and block until the copy queue finishes, then
+/// release any transient overflow staging buffers.
+pub fn CopyUploader.flush(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    if !up.open {
+        if !up.overflow.is_empty() || !up.pending_targets.is_empty() || up.all_targets_dirty {
+            destroy_overflow_buffers(mut up, mut dev)
+        }
+        return
+    }
+    up.open = false
+    let had_cmds = up.has_commands
+    up.has_commands = false
+    let close_res = try rt.close_command_list(dev, up.cmdlist)
+    let first_err: Option<CmdError> = match close_res {
+        .Ok(_) => .None
+        .Err(e) => .Some(e.duplicate())
+    }
+    if first_err.is_none() && had_cmds {
+        match (try rt.execute_command_lists(mut dev, up.queue, [up.cmdlist])) {
+            .Ok(_) => {
+                let done = false
+                for _ in 0u32..COPY_UPLOADER_FLUSH_POLLS {
+                    match (try rt.queue_wait_idle_ms(dev, up.queue, COPY_UPLOADER_FLUSH_SLICE_MS)) {
+                        .Ok(.Signaled) => {
+                            done = true
+                            break
+                        }
+                        .Ok(.TimedOut) => {}
+                        .Err(e) => {
+                            first_err = .Some(e.duplicate())
+                            break
+                        }
+                    }
+                }
+                if !done && first_err.is_none() {
+                    first_err = .Some(.DeviceHung { message: "copy uploader queue_wait_idle timed out" })
+                }
+            }
+            .Err(e) => {
+                first_err = .Some(e.duplicate())
+            }
+        }
+    }
+    destroy_overflow_buffers(mut up, mut dev)
+    if move first_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn alloc_staging(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+    bytes: u64,
+    label: str,
+) -> (d3d12_resources.ResourceId, u64) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    ensure_initialized(mut up, mut dev, mut rt)?
+    let aligned = align_up_u64(std.num.max(bytes, 16u64), d3d12_types.PLACEMENT_ALIGN, "copy staging align")?
+    if aligned <= up.staging_cap {
+        if up.open && (up.cursor + aligned > up.staging_cap || !up.overflow.is_empty()) {
+            up.flush(mut dev, mut rt)?
+        }
+        ensure_open(mut up, mut dev, mut rt)?
+        let off = up.cursor
+        up.cursor = off + aligned
+        return (up.staging, off)
+    }
+    if up.open && (up.has_commands || !up.overflow.is_empty()) {
+        up.flush(mut dev, mut rt)?
+    }
+    ensure_open(mut up, mut dev, mut rt)?
+    let ov = alloc_upload_buffer(mut dev, aligned, label)?
+    up.overflow.push(ov)
+    (ov, 0u64)
+}
+
+priv fn write_packed_strided(
+    dev: d3d12_resources.D3d12Device,
+    buf_id: d3d12_resources.ResourceId,
+    base_off: u64,
+    src: [u8],
+    src_off: u64,
+    row_bytes: u64,
+    num_rows: u64,
+    depth: u64,
+    dst_row_pitch: u64,
+    dst_slice_pitch: u64,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let slice_bytes = checked_mul_u64(row_bytes, num_rows, "packed slice bytes")?
+    let total_packed = checked_mul_u64(slice_bytes, depth, "packed total bytes")?
+    if total_packed == 0u64 {
+        return
+    }
+    if row_bytes == dst_row_pitch && (depth <= 1u64 || dst_slice_pitch == slice_bytes) {
+        try { dev.write_buffer(buf_id, base_off, src[src_off..src_off + total_packed])? } catch {
+            e => fail CmdError.from_resource(e)
+        }
+        return
+    }
+    if row_bytes == dst_row_pitch {
+        for z in 0u64..depth {
+            let so = src_off + z * slice_bytes
+            let doff = base_off + z * dst_slice_pitch
+            try { dev.write_buffer(buf_id, doff, src[so..so + slice_bytes])? } catch {
+                e => fail CmdError.from_resource(e)
+            }
+        }
+        return
+    }
+    for z in 0u64..depth {
+        let z_src = src_off + z * slice_bytes
+        let z_dst = base_off + z * dst_slice_pitch
+        for y in 0u64..num_rows {
+            let so = z_src + y * row_bytes
+            let doff = z_dst + y * dst_row_pitch
+            try { dev.write_buffer(buf_id, doff, src[so..so + row_bytes])? } catch {
+                e => fail CmdError.from_resource(e)
+            }
+        }
+    }
+}
+
+priv fn validate_dst_box_and_plane(
+    desc: d3d12_types.ResourceDesc,
+    subresource: u32,
+) -> (u32, u32, u32, u32, u32, u32, u32) fails { CmdError } {
+    if desc.is_buffer() {
+        fail .InvalidArg { message: "texture upload target must not be a buffer" }
+    }
+    let mips = desc.resolved_mip_levels()
+    let arr = desc.array_size()
+    let fi = d3d12_types.format_info(desc.format)
+    let planes = std.num.max(fi.planes, 1u32)
+    let total = checked_mul_u64(checked_mul_u64(mips.to_u64(), arr.to_u64(), "subresources")?, planes.to_u64(), "subresources")?
+    if subresource.to_u64() >= total {
+        fail .InvalidArg { message: "subresource index $subresource >= $total" }
+    }
+    let mip = subresource % mips
+    let plane = subresource / (mips * arr)
+    let mw = std.num.max((desc.width >> mip.to_u64()).to_u32(), 1u32)
+    let mh = std.num.max(desc.height >> mip, 1u32)
+    let md = if desc.dimension == d3d12_types.DIM_TEXTURE3D {
+        std.num.max(desc.depth() >> mip, 1u32)
+    } else {
+        1u32
+    }
+    if fi.bytes == 0u32 {
+        fail .InvalidArg { message: "unsupported DXGI format ${desc.format}" }
+    }
+    let bw = std.num.max(fi.block_w, 1u32)
+    let bh = std.num.max(fi.block_h, 1u32)
+    let bpe = d3d12_types.plane_bytes(desc.format, plane)
+    if bpe == 0u32 {
+        fail .InvalidArg { message: "unsupported DXGI format plane (${desc.format}, $plane)" }
+    }
+    (mw, mh, md, plane, bw, bh, bpe)
+}
+
+/// Upload `data` into buffer `dst_id` at byte `offset`.
+/// Writes directly when `dst_id` is CPU-accessible (flushing prior queued copies
+/// to `dst_id` first); otherwise stages in bounded chunks of `staging_cap`.
+pub fn CopyUploader.upload_buffer(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+    dst_id: d3d12_resources.ResourceId,
+    offset: u64,
+    data: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let (is_buf, width, cpu_ok) = {
+        let r = try { dev.get_resource(dst_id)? } catch { e => fail CmdError.from_resource(e) }
+        (r.desc().is_buffer(), r.desc().width, r.is_cpu_accessible())
+    }
+    if !is_buf {
+        fail .InvalidArg { message: "upload_buffer target is not a buffer" }
+    }
+    let _ = checked_range_u64(offset, data.len(), width, "upload_buffer")?
+    if data.is_empty() {
+        return
+    }
+    if cpu_ok {
+        if up.open && targets_contains(up, dst_id.to_raw()) {
+            up.flush(mut dev, mut rt)?
+        }
+        try { dev.write_buffer(dst_id, offset, data)? } catch { e => fail CmdError.from_resource(e) }
+        return
+    }
+    ensure_initialized(mut up, mut dev, mut rt)?
+    let total = data.len()
+    let pos: u64 = 0u64
+    let raw_dst = dst_id.to_raw()
+    while pos < total {
+        let rem = total - pos
+        let chunk = std.num.min(rem, up.staging_cap)
+        let (stg, stg_off) = alloc_staging(mut up, mut dev, mut rt, chunk, "d3d12-ds-buf")?
+        try { dev.write_buffer(stg, stg_off, data[pos..pos + chunk])? } catch {
+            e => fail CmdError.from_resource(e)
+        }
+        rt.copy_buffer_region(dev, up.cmdlist, dst_id, offset + pos, stg, stg_off, chunk)?
+        up.has_commands = true
+        record_target(mut up, raw_dst)
+        pos += chunk
+    }
+}
+
+/// Upload tightly packed texel/block bytes `data` into `region` of `subresource`.
+pub fn CopyUploader.upload_texture_region(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+    dst_id: d3d12_resources.ResourceId,
+    subresource: u32,
+    dst_box: d3d12_resources.SubresourceBox,
+    data: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let desc = try { dev.get_resource(dst_id)?.desc() } catch { e => fail CmdError.from_resource(e) }
+    if dst_box.right <= dst_box.left || dst_box.bottom <= dst_box.top || dst_box.back <= dst_box.front {
+        fail .InvalidArg { message: "empty or inverted texture upload box" }
+    }
+    let (mw, mh, md, plane, bw, bh, bpe) = validate_dst_box_and_plane(desc, subresource)?
+    let mw_aligned = align_up_u64(mw.to_u64(), bw.to_u64(), "mip width")?
+    let mh_aligned = align_up_u64(mh.to_u64(), bh.to_u64(), "mip height")?
+    if (dst_box.left % bw) != 0u32
+        || (dst_box.top % bh) != 0u32
+        || dst_box.right.to_u64() > mw_aligned
+        || dst_box.bottom.to_u64() > mh_aligned
+        || dst_box.back > md
+    {
+        fail .InvalidArg { message: "texture upload box misaligned or out of bounds" }
+    }
+    let w = (dst_box.right - dst_box.left).to_u64()
+    let h = (dst_box.bottom - dst_box.top).to_u64()
+    let d = (dst_box.back - dst_box.front).to_u64()
+    let row_bytes = checked_mul_u64(div_ceil_u64(w, bw.to_u64(), "row blocks")?, bpe.to_u64(), "row bytes")?
+    let num_rows = div_ceil_u64(h, bh.to_u64(), "row count")?
+    let slice_bytes = checked_mul_u64(row_bytes, num_rows, "slice bytes")?
+    let needed = checked_mul_u64(slice_bytes, d, "texture region bytes")?
+    if data.len() < needed {
+        fail .InvalidArg { message: "texture upload payload ${data.len()} < required $needed" }
+    }
+    let dst_row_pitch = std.num.max(align_up_u64(row_bytes, d3d12_types.PITCH_ALIGN, "row pitch")?, d3d12_types.PITCH_ALIGN)
+    let dst_slice_pitch = checked_mul_u64(dst_row_pitch, num_rows, "slice pitch")?
+    let staged_bytes = checked_mul_u64(dst_slice_pitch, d, "staged bytes")?
+    let fp_w = align_up_u64(w, bw.to_u64(), "footprint width")?
+    let fp_h = align_up_u64(h, bh.to_u64(), "footprint height")?
+    if fp_w > std.u32.MAX.to_u64() || fp_h > std.u32.MAX.to_u64() || dst_row_pitch > std.u32.MAX.to_u64() {
+        fail .InvalidArg { message: "texture footprint exceeds u32" }
+    }
+    let (stg, stg_off) = alloc_staging(mut up, mut dev, mut rt, staged_bytes, "d3d12-ds-tex-region")?
+    write_packed_strided(
+        dev, stg, stg_off, data, 0u64, row_bytes, num_rows, d, dst_row_pitch, dst_slice_pitch,
+    )?
+    let fp = d3d12_types.PlacedFootprint {
+        offset: stg_off
+        format: d3d12_types.plane_format(desc.format, plane)
+        width: fp_w.to_u32()
+        height: fp_h.to_u32()
+        depth: d.to_u32()
+        row_pitch: dst_row_pitch.to_u32()
+        pad: 0u32
+    }
+    let dst_loc = TextureCopyLocation.subresource(dst_id, subresource)
+    let src_loc = TextureCopyLocation.footprint(stg, fp)
+    rt.copy_texture_region(dev, up.cmdlist, dst_loc, dst_box.left, dst_box.top, dst_box.front, src_loc, .None)?
+    up.has_commands = true
+    record_target(mut up, dst_id.to_raw())
+}
+
+/// Upload tightly packed bytes for contiguous subresources `first..first + count`.
+pub fn CopyUploader.upload_multiple_subresources(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+    dst_id: d3d12_resources.ResourceId,
+    first: u32,
+    count: u32,
+    data: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let desc = try { dev.get_resource(dst_id)?.desc() } catch { e => fail CmdError.from_resource(e) }
+    if desc.is_buffer() {
+        fail .InvalidArg { message: "upload_multiple_subresources target must not be a buffer" }
+    }
+    if count == 0u32 {
+        return
+    }
+    let total_subs = desc.subresource_count()
+    let end = checked_add_u64(first.to_u64(), count.to_u64(), "subresource range")?
+    if end > total_subs {
+        fail .InvalidArg { message: "subresource range ${first}..${end} exceeds $total_subs" }
+    }
+    let (layouts, total_aligned) = try {
+        d3d12_types.copyable_footprints(desc, first, count, 0u64)?
+    } catch {
+        _ => fail .InvalidArg { message: "get_copyable_footprints failed" }
+    }
+    let needed: u64 = 0u64
+    for i in 0u64..layouts.len() {
+        let lay = layouts[i]
+        let d = std.num.max(lay.footprint.depth, 1u32).to_u64()
+        let sub_b = checked_mul_u64(
+            checked_mul_u64(lay.row_size, lay.num_rows.to_u64(), "subresource slice")?,
+            d,
+            "subresource bytes",
+        )?
+        needed = checked_add_u64(needed, sub_b, "multi-subresource bytes")?
+    }
+    if data.len() < needed {
+        fail .InvalidArg { message: "multi-subresource payload ${data.len()} < required $needed" }
+    }
+    ensure_initialized(mut up, mut dev, mut rt)?
+    let raw_dst = dst_id.to_raw()
+    let padded_end = total_aligned
+    if !layouts.is_empty() {
+        let last = layouts[layouts.len() - 1u64]
+        let ld = std.num.max(last.footprint.depth, 1u32).to_u64()
+        let lsz = checked_mul_u64(
+            checked_mul_u64(last.footprint.row_pitch.to_u64(), last.num_rows.to_u64(), "last slice")?,
+            ld,
+            "last subresource padded",
+        )?
+        let lend = checked_add_u64(last.footprint.offset, lsz, "last subresource end")?
+        if lend > padded_end { padded_end = lend }
+    }
+    if padded_end <= up.staging_cap {
+        let (stg, stg_off) = alloc_staging(mut up, mut dev, mut rt, padded_end, "d3d12-ds-multi-sub")?
+        let src_cursor: u64 = 0u64
+        for i in 0u64..layouts.len() {
+            let lay = layouts[i]
+            let d = std.num.max(lay.footprint.depth, 1u32).to_u64()
+            let nr = lay.num_rows.to_u64()
+            let rp = lay.footprint.row_pitch.to_u64()
+            let sp = checked_mul_u64(rp, nr, "slice pitch")?
+            write_packed_strided(
+                dev, stg, stg_off + lay.footprint.offset, data, src_cursor, lay.row_size, nr, d, rp, sp,
+            )?
+            src_cursor += lay.row_size * nr * d
+        }
+        for i in 0u64..layouts.len() {
+            let lay = layouts[i]
+            let fp = lay.footprint
+            fp.offset = fp.offset + stg_off
+            let dst_loc = TextureCopyLocation.subresource(dst_id, first + i.to_u32())
+            let src_loc = TextureCopyLocation.footprint(stg, fp)
+            rt.copy_texture_region(dev, up.cmdlist, dst_loc, 0u32, 0u32, 0u32, src_loc, .None)?
+        }
+        up.has_commands = true
+        record_target(mut up, raw_dst)
+        return
+    }
+    // Larger than one staging buffer: upload subresource-by-subresource so memory stays bounded.
+    let src_cursor: u64 = 0u64
+    for i in 0u64..layouts.len() {
+        let lay = layouts[i]
+        let d = std.num.max(lay.footprint.depth, 1u32).to_u64()
+        let nr = lay.num_rows.to_u64()
+        let rp = lay.footprint.row_pitch.to_u64()
+        let sp = checked_mul_u64(rp, nr, "slice pitch")?
+        let sub_staged = checked_mul_u64(sp, d, "subresource staged")?
+        let (stg, stg_off) = alloc_staging(mut up, mut dev, mut rt, sub_staged, "d3d12-ds-sub")?
+        write_packed_strided(dev, stg, stg_off, data, src_cursor, lay.row_size, nr, d, rp, sp)?
+        src_cursor += lay.row_size * nr * d
+        let fp = lay.footprint
+        fp.offset = stg_off
+        let dst_loc = TextureCopyLocation.subresource(dst_id, first + i.to_u32())
+        let src_loc = TextureCopyLocation.footprint(stg, fp)
+        rt.copy_texture_region(dev, up.cmdlist, dst_loc, 0u32, 0u32, 0u32, src_loc, .None)?
+        up.has_commands = true
+        record_target(mut up, raw_dst)
+        if !up.overflow.is_empty() {
+            up.flush(mut dev, mut rt)?
+        }
+    }
+}
+
+/// Standard D3D12 64 KiB tile dimensions `(tile_w, tile_h, tile_d)` in texels.
+pub fn standard_tile_shape(desc: d3d12_types.ResourceDesc, plane: u32) -> Option<(u32, u32, u32)> {
+    let fi = d3d12_types.format_info(desc.format)
+    if fi.bytes == 0u32 {
+        return .None
+    }
+    let bw = std.num.max(fi.block_w, 1u32)
+    let bh = std.num.max(fi.block_h, 1u32)
+    let bpe = d3d12_types.plane_bytes(desc.format, plane)
+    let (tw, th, td): (u32, u32, u32) = match desc.dimension {
+        d3d12_types.DIM_TEXTURE3D => match bpe {
+            1u32 => (64u32 * bw, 32u32 * bh, 32u32)
+            2u32 => (32u32 * bw, 32u32 * bh, 32u32)
+            4u32 => (32u32 * bw, 32u32 * bh, 16u32)
+            8u32 => (32u32 * bw, 16u32 * bh, 16u32)
+            16u32 => (16u32 * bw, 16u32 * bh, 16u32)
+            _ => return .None
+        }
+        d3d12_types.DIM_TEXTURE2D => match bpe {
+            1u32 => (256u32 * bw, 256u32 * bh, 1u32)
+            2u32 => (256u32 * bw, 128u32 * bh, 1u32)
+            4u32 => (128u32 * bw, 128u32 * bh, 1u32)
+            8u32 => (128u32 * bw, 64u32 * bh, 1u32)
+            16u32 => (64u32 * bw, 64u32 * bh, 1u32)
+            _ => return .None
+        }
+        d3d12_types.DIM_TEXTURE1D => match bpe {
+            1u32 | 2u32 | 4u32 | 8u32 | 16u32 => ((d3d12_resources.TILE_SIZE_BYTES.to_u32() / bpe) * bw, 1u32, 1u32)
+            _ => return .None
+        }
+        _ => return .None
+    }
+    if desc.dimension == d3d12_types.DIM_TEXTURE2D {
+        match std.num.max(desc.sample_count, 1u32) {
+            1u32 => {}
+            2u32 => { tw = std.num.max(tw / 2u32, bw) }
+            4u32 => {
+                tw = std.num.max(tw / 2u32, bw)
+                th = std.num.max(th / 2u32, bh)
+            }
+            8u32 => {
+                tw = std.num.max(tw / 4u32, bw)
+                th = std.num.max(th / 2u32, bh)
+            }
+            16u32 => {
+                tw = std.num.max(tw / 4u32, bw)
+                th = std.num.max(th / 4u32, bh)
+            }
+            _ => return .None
+        }
+    }
+    .Some((tw, th, td))
+}
+
+@derive(Eq)
+priv struct TileCopyPlan {
+    tile_idx: u64
+    left: u32
+    top: u32
+    front: u32
+    w: u32
+    h: u32
+    d: u32
+    copy_row_bytes: u64
+    copy_rows: u64
+    dst_row_pitch: u64
+    dst_slice_pitch: u64
+    stage_off: u64
+}
+
+/// Upload 64 KiB tiles into a buffer or 1D/2D/3D texture matching D3D12
+/// `CopyTiles` traversal order (X, then Y, then Z).
+pub fn CopyUploader.upload_tiles(
+    mut up: CopyUploader,
+    mut dev: d3d12_resources.D3d12Device,
+    mut rt: CmdRuntime,
+    dst_id: d3d12_resources.ResourceId,
+    coord: TileCoordinate,
+    tile_region: TileRegionSize,
+    data: [u8],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { CmdError } {
+    let desc = try { dev.get_resource(dst_id)?.desc() } catch { e => fail CmdError.from_resource(e) }
+    let tile_bytes = d3d12_resources.TILE_SIZE_BYTES
+    if desc.is_buffer() {
+        if coord.y != 0u32 || coord.z != 0u32 || coord.subresource != 0u32 {
+            fail .InvalidArg { message: "tiled buffer coordinate requires y=z=subresource=0" }
+        }
+        let num_tiles: u32 = if tile_region.use_box {
+            if tile_region.num_tiles == 0u32 && tile_region.width == 0u32 && tile_region.height == 0u16 && tile_region.depth == 0u16 {
+                return
+            }
+            if tile_region.width == 0u32 || tile_region.height != 1u16 || tile_region.depth != 1u16 {
+                fail .InvalidArg { message: "invalid tiled buffer box" }
+            }
+            if tile_region.num_tiles != 0u32 && tile_region.num_tiles != tile_region.width {
+                fail .InvalidArg { message: "tiled buffer num_tiles disagrees with box width" }
+            }
+            tile_region.width
+        } else {
+            tile_region.num_tiles
+        }
+        if num_tiles == 0u32 {
+            return
+        }
+        let offset = checked_mul_u64(coord.x.to_u64(), tile_bytes, "tiled buffer offset")?
+        let total = checked_mul_u64(num_tiles.to_u64(), tile_bytes, "tiled buffer bytes")?
+        if offset >= desc.width {
+            fail .InvalidArg { message: "tiled buffer offset out of bounds" }
+        }
+        let copy_len = std.num.min(total, desc.width - offset)
+        if data.len() < copy_len {
+            fail .InvalidArg { message: "tiled buffer payload too short" }
+        }
+        up.upload_buffer(mut dev, mut rt, dst_id, offset, data[0u64..copy_len])?
+        return
+    }
+    let (mw, mh, md, plane, bw, bh, bpe) = validate_dst_box_and_plane(desc, coord.subresource)?
+    let .Some((tile_w, tile_h, tile_d)) = standard_tile_shape(desc, plane) else {
+        fail .InvalidArg { message: "format ${desc.format} has no standard 64 KiB tile shape" }
+    }
+    let sub_tw = div_ceil_u64(mw.to_u64(), tile_w.to_u64(), "tiles w")?.to_u32()
+    let sub_th = div_ceil_u64(mh.to_u64(), tile_h.to_u64(), "tiles h")?.to_u32()
+    let sub_td = div_ceil_u64(md.to_u64(), tile_d.to_u64(), "tiles d")?.to_u32()
+    if coord.x >= sub_tw || coord.y >= sub_th || coord.z >= sub_td {
+        fail .InvalidArg { message: "tile coordinate out of bounds" }
+    }
+    let tiles: Vec<(u32, u32, u32)> = []
+    if tile_region.use_box {
+        if tile_region.num_tiles == 0u32 && tile_region.width == 0u32 && tile_region.height == 0u16 && tile_region.depth == 0u16 {
+            return
+        }
+        let rw = tile_region.width
+        let rh = tile_region.height.to_u32()
+        let rd = tile_region.depth.to_u32()
+        if rw == 0u32 || rh == 0u32 || rd == 0u32 {
+            fail .InvalidArg { message: "zero-extent tile box" }
+        }
+        let box_tiles = checked_mul_u64(checked_mul_u64(rw.to_u64(), rh.to_u64(), "box tiles")?, rd.to_u64(), "box tiles")?
+        if tile_region.num_tiles != 0u32 && tile_region.num_tiles.to_u64() != box_tiles {
+            fail .InvalidArg { message: "tile num_tiles disagrees with box volume" }
+        }
+        if coord.x.to_u64() + rw.to_u64() > sub_tw.to_u64()
+            || coord.y.to_u64() + rh.to_u64() > sub_th.to_u64()
+            || coord.z.to_u64() + rd.to_u64() > sub_td.to_u64()
+        {
+            fail .InvalidArg { message: "tile box exceeds subresource tile grid" }
+        }
+        for dz in 0u32..rd {
+            for dy in 0u32..rh {
+                for dx in 0u32..rw {
+                    tiles.push((coord.x + dx, coord.y + dy, coord.z + dz))
+                }
+            }
+        }
+    } else {
+        if tile_region.num_tiles == 0u32 {
+            return
+        }
+        let tx = coord.x
+        let ty = coord.y
+        let tz = coord.z
+        for _ in 0u32..tile_region.num_tiles {
+            if tz >= sub_td {
+                fail .InvalidArg { message: "linear tile run exceeds subresource tile grid" }
+            }
+            tiles.push((tx, ty, tz))
+            tx += 1u32
+            if tx >= sub_tw {
+                tx = 0u32
+                ty += 1u32
+                if ty >= sub_th {
+                    ty = 0u32
+                    tz += 1u32
+                }
+            }
+        }
+    }
+    let needed = checked_mul_u64(tiles.len(), tile_bytes, "tiles payload bytes")?
+    if data.len() < needed {
+        fail .InvalidArg { message: "tiles payload ${data.len()} < required $needed" }
+    }
+    let tile_row_bytes = (tile_w / bw).to_u64() * bpe.to_u64()
+    let tile_rows = (tile_h / bh).to_u64()
+    let tile_slice_bytes = tile_row_bytes * tile_rows
+    let mw_aligned = align_up_u64(mw.to_u64(), bw.to_u64(), "mip width")?.to_u32()
+    let mh_aligned = align_up_u64(mh.to_u64(), bh.to_u64(), "mip height")?.to_u32()
+    let copy_fmt = d3d12_types.plane_format(desc.format, plane)
+    ensure_initialized(mut up, mut dev, mut rt)?
+    let raw_dst = dst_id.to_raw()
+    let cursor: u64 = 0u64
+    while cursor < tiles.len() {
+        let plans: Vec<TileCopyPlan> = []
+        let stage_total: u64 = 0u64
+        while cursor < tiles.len() {
+            let (tx, ty, tz) = tiles[cursor]
+            let left = tx * tile_w
+            let top = ty * tile_h
+            let front = tz * tile_d
+            let right = std.num.min(left + tile_w, mw_aligned)
+            let bottom = std.num.min(top + tile_h, mh_aligned)
+            let back = std.num.min(front + tile_d, md)
+            let w = right - left
+            let h = bottom - top
+            let d = back - front
+            let copy_row_bytes = div_ceil_u64(w.to_u64(), bw.to_u64(), "tile copy blocks")? * bpe.to_u64()
+            let copy_rows = div_ceil_u64(h.to_u64(), bh.to_u64(), "tile copy rows")?
+            let dst_row_pitch = std.num.max(align_up_u64(copy_row_bytes, d3d12_types.PITCH_ALIGN, "tile pitch")?, d3d12_types.PITCH_ALIGN)
+            let dst_slice_pitch = checked_mul_u64(dst_row_pitch, copy_rows, "tile slice pitch")?
+            let tile_staged = checked_mul_u64(dst_slice_pitch, d.to_u64(), "tile staged")?
+            let stage_off = align_up_u64(stage_total, d3d12_types.PLACEMENT_ALIGN, "tile stage off")?
+            let next_total = checked_add_u64(stage_off, tile_staged, "tile stage total")?
+            if !plans.is_empty() && next_total > up.staging_cap {
+                break
+            }
+            plans.push(TileCopyPlan {
+                tile_idx: cursor
+                left, top, front, w, h, d
+                copy_row_bytes, copy_rows, dst_row_pitch, dst_slice_pitch, stage_off
+            })
+            stage_total = next_total
+            cursor += 1u64
+        }
+        let (stg, base_stage_off) = alloc_staging(mut up, mut dev, mut rt, stage_total, "d3d12-ds-tiles")?
+        for i in 0u64..plans.len() {
+            let .Some(p) = plans.get_view(i) else { continue }
+            let tile_base = p.tile_idx * tile_bytes
+            for z in 0u64..p.d.to_u64() {
+                for y in 0u64..p.copy_rows {
+                    let so = tile_base + z * tile_slice_bytes + y * tile_row_bytes
+                    let doff = base_stage_off + p.stage_off + z * p.dst_slice_pitch + y * p.dst_row_pitch
+                    try { dev.write_buffer(stg, doff, data[so..so + p.copy_row_bytes])? } catch {
+                        e => fail CmdError.from_resource(e)
+                    }
+                }
+            }
+        }
+        for i in 0u64..plans.len() {
+            let .Some(p) = plans.get_view(i) else { continue }
+            let fp = d3d12_types.PlacedFootprint {
+                offset: base_stage_off + p.stage_off
+                format: copy_fmt
+                width: p.w
+                height: p.h
+                depth: p.d
+                row_pitch: p.dst_row_pitch.to_u32()
+                pad: 0u32
+            }
+            let dst_loc = TextureCopyLocation.subresource(dst_id, coord.subresource)
+            let src_loc = TextureCopyLocation.footprint(stg, fp)
+            rt.copy_texture_region(dev, up.cmdlist, dst_loc, p.left, p.top, p.front, src_loc, .None)?
+        }
+        up.has_commands = true
+        record_target(mut up, raw_dst)
+    }
+}

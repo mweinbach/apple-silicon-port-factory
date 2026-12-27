@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// DirectStorage host-event lifecycle helpers, `DStorageSyncHook`-aware entry
+/// points, and zero-dependency execution counters split out of `dstorage.blood`
+/// to keep `dstorage.blood` compact and strictly decoupled from GPU/OS crates.
+namespace win32_gpu_vendor
+
+priv const DS_MAX_EVENT_ALIASES: u64 = 64u64
+priv const DS_PRUNE_EVENT_ALIASES_AT: u64 = 16u64
+priv const DS_TILE_SIZE_BYTES: u64 = 65_536u64
+
+/// Honest, per-`GpuVendorState` DirectStorage request/event counters (> 64 B,
+/// intentionally non-`Copy`).
+pub struct DStorageStats {
+    pub files_opened: u64 = 0
+    pub files_open_failed: u64 = 0
+    pub queues_created: u64 = 0
+    pub submits: u64 = 0
+    pub requests_submitted: u64 = 0
+    pub requests_succeeded: u64 = 0
+    pub requests_failed: u64 = 0
+    pub gdeflate_requests: u64 = 0
+    pub custom_decomp_queued: u64 = 0
+    pub custom_decomp_done: u64 = 0
+    pub custom_decomp_failed: u64 = 0
+    pub dest_memory: u64 = 0
+    pub dest_buffer: u64 = 0
+    pub dest_tex_region: u64 = 0
+    pub dest_multi_sub: u64 = 0
+    pub dest_tiles: u64 = 0
+    pub bytes_read: u64 = 0
+    pub bytes_delivered: u64 = 0
+    pub signals: u64 = 0
+    pub events: u64 = 0
+    pub statuses: u64 = 0
+    pub last_error_seq: u64 = 0
+    pub last_error_hr: i32 = 0
+    pub last_error_cmd: i32 = DSTORAGE_COMMAND_TYPE_NONE
+    pub last_error_dest: u32 = 0
+}
+
+pub fn DStorageStats.new() -> DStorageStats {
+    DStorageStats {}
+}
+
+pub fn DStorageStats.snapshot(s: DStorageStats) -> DStorageStats {
+    DStorageStats {
+        files_opened: s.files_opened
+        files_open_failed: s.files_open_failed
+        queues_created: s.queues_created
+        submits: s.submits
+        requests_submitted: s.requests_submitted
+        requests_succeeded: s.requests_succeeded
+        requests_failed: s.requests_failed
+        gdeflate_requests: s.gdeflate_requests
+        custom_decomp_queued: s.custom_decomp_queued
+        custom_decomp_done: s.custom_decomp_done
+        custom_decomp_failed: s.custom_decomp_failed
+        dest_memory: s.dest_memory
+        dest_buffer: s.dest_buffer
+        dest_tex_region: s.dest_tex_region
+        dest_multi_sub: s.dest_multi_sub
+        dest_tiles: s.dest_tiles
+        bytes_read: s.bytes_read
+        bytes_delivered: s.bytes_delivered
+        signals: s.signals
+        events: s.events
+        statuses: s.statuses
+        last_error_seq: s.last_error_seq
+        last_error_hr: s.last_error_hr
+        last_error_cmd: s.last_error_cmd
+        last_error_dest: s.last_error_dest
+    }
+}
+
+/// Return a snapshot of `state`'s DirectStorage execution counters.
+pub fn GpuVendorState.dstorage_stats(state: GpuVendorState) -> DStorageStats {
+    state.ds_stats.snapshot()
+}
+
+/// Drain host Win32 event handles retired by `com_release` when no
+/// `DStorageSyncHook` was active (e.g. during teardown).
+pub fn GpuVendorState.drain_retired_ds_host_events(mut state: GpuVendorState) -> Vec<u64> {
+    std.mem.replace(mut state.ds_retired_host_events, Vec.new())
+}
+
+// ---------------------------------------------------------------------------
+// Host / fallback event lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn ds_create_event_with_sync(
+    mut state: GpuVendorState,
+    initial_state: bool,
+) -> u64 needs { DStorageSyncHook } {
+    if DStorageSyncHook.create_event(initial_state) is .Some(h) && h != 0u64 {
+        state.ds_host_event_states.insert(h, initial_state)
+        state.ds_host_event_dups.insert(h, Vec.new())
+        return h
+    }
+    let h = alloc_ds_error_event(mut state)
+    if h != 0u64 && initial_state {
+        set_ds_error_event(mut state, h, true)
+    }
+    h
+}
+
+priv fn ds_set_event_no_sync(mut state: GpuVendorState, handle: u64, signaled: bool) {
+    if handle == 0u64 {
+        return
+    }
+    if untag_ds_event(handle).is_some() {
+        set_ds_error_event(mut state, handle, signaled)
+        return
+    }
+    if state.ds_host_event_states.contains(handle) {
+        state.ds_host_event_states.insert(handle, signaled)
+    }
+}
+
+priv fn ds_set_event_with_sync(
+    mut state: GpuVendorState,
+    handle: u64,
+    signaled: bool,
+) needs { DStorageSyncHook } {
+    if handle == 0u64 {
+        return
+    }
+    if untag_ds_event(handle).is_some() {
+        set_ds_error_event(mut state, handle, signaled)
+        return
+    }
+    if state.ds_host_event_states.contains(handle) {
+        state.ds_host_event_states.insert(handle, signaled)
+        let aliases = state.ds_host_event_dups.remove(handle) ?? Vec.new()
+        let _ = DStorageSyncHook.set_event_state(handle, signaled, aliases.view_of())
+        state.ds_host_event_dups.insert(handle, move aliases)
+    }
+}
+
+priv fn ds_retire_event(mut state: GpuVendorState, handle: u64) {
+    if handle == 0u64 {
+        return
+    }
+    if untag_ds_event(handle).is_some() {
+        close_ds_error_event(mut state, handle)
+        return
+    }
+    let _ = state.ds_host_event_dups.remove(handle)
+    if state.ds_host_event_states.remove(handle).is_some() {
+        state.ds_retired_host_events.push(handle)
+    }
+}
+
+priv fn ds_flush_retired_events_with_sync(mut state: GpuVendorState) needs { DStorageSyncHook } {
+    if state.ds_retired_host_events.is_empty() {
+        return
+    }
+    let retired = std.mem.replace(mut state.ds_retired_host_events, Vec.new())
+    for i in 0u64..retired.len() {
+        let _ = DStorageSyncHook.close_event(retired[i])
+    }
+}
+
+priv fn ds_export_event_handle(
+    mut state: GpuVendorState,
+    master: u64,
+) -> u64 needs { DStorageSyncHook } {
+    if master == 0u64 || untag_ds_event(master).is_some() {
+        return master
+    }
+    let .Some(dup) = DStorageSyncHook.duplicate_event(master) else {
+        return master
+    }
+    if dup == 0u64 || dup == master {
+        return master
+    }
+    let aliases = state.ds_host_event_dups.remove(master) ?? Vec.new()
+    if aliases.len() >= DS_PRUNE_EVENT_ALIASES_AT {
+        let kept: Vec<u64> = Vec.with_capacity(aliases.len())
+        for i in 0u64..aliases.len() {
+            let a = aliases[i]
+            if DStorageSyncHook.is_event_alive(a) {
+                kept.push(a)
+            }
+        }
+        aliases = move kept
+    }
+    if aliases.len() < DS_MAX_EVENT_ALIASES {
+        aliases.push(dup)
+    }
+    state.ds_host_event_dups.insert(master, move aliases)
+    dup
+}
+
+priv fn ds_is_event_signaled(state: GpuVendorState, handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    if untag_ds_event(handle) is .Some(raw) {
+        if state.ds_error_events.get(raw) is .Some(flag) {
+            return flag.to_owned()
+        }
+        return false
+    }
+    if state.ds_host_event_states.lookup(handle) is .Some(flag) {
+        return flag
+    }
+    let keys = state.ds_host_event_dups.keys_view()
+    for i in 0u64..keys.len() {
+        let master = keys[i]
+        if state.ds_host_event_dups.get_view(master) is .Some(aliases) {
+            for j in 0u64..aliases.len() {
+                if aliases[j] == handle {
+                    return state.ds_host_event_states.lookup(master) ?? false
+                }
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Request helpers & statistics
+// ---------------------------------------------------------------------------
+
+priv fn ds_dest_tag(dest: QueuedDest) -> u32 {
+    match dest {
+        .Memory { .. } => DSTORAGE_REQUEST_DESTINATION_MEMORY
+        .Buffer { .. } => DSTORAGE_REQUEST_DESTINATION_BUFFER
+        .TextureRegion { .. } => DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION
+        .MultipleSubresources { .. } => DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES
+        .Tiles { .. } => DSTORAGE_REQUEST_DESTINATION_TILES
+        .MultipleSubresourcesRange { .. } => DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES_RANGE
+        .Invalid => 0xFFu32
+    }
+}
+
+priv fn ds_record_dest_stat(mut stats: DStorageStats, dest: QueuedDest) {
+    match dest {
+        .Memory { .. } => { stats.dest_memory += 1u64 }
+        .Buffer { .. } => { stats.dest_buffer += 1u64 }
+        .TextureRegion { .. } => { stats.dest_tex_region += 1u64 }
+        .MultipleSubresources { .. } | .MultipleSubresourcesRange { .. } => { stats.dest_multi_sub += 1u64 }
+        .Tiles { .. } => { stats.dest_tiles += 1u64 }
+        .Invalid => {}
+    }
+}
+
+priv fn ds_note_error(mut state: GpuVendorState, hr: i32, command_type: i32, dest_tag: u32) {
+    state.ds_stats.last_error_seq += 1u64
+    state.ds_stats.last_error_hr = hr
+    state.ds_stats.last_error_cmd = command_type
+    state.ds_stats.last_error_dest = dest_tag
+}
+
+priv fn ds_record_failure_with_sync(
+    mut state: GpuVendorState,
+    mut q: DStorageQueueBody,
+    hr: i32,
+    command_type: i32,
+    dest_tag: u32,
+    move detail: FirstFailureDetail,
+) needs { DStorageSyncHook } {
+    ds_note_error(mut state, hr, command_type, dest_tag)
+    if q.failure_count < std.u32.MAX {
+        q.failure_count += 1u32
+    }
+    if q.first_failure.is_none() {
+        q.first_failure = .Some(FirstFailure { hresult: hr, command_type, detail: move detail })
+    }
+    if q.batch_first_error.is_none() {
+        q.batch_first_error = .Some(hr)
+    }
+    if q.error_event != 0u64 {
+        ds_set_event_with_sync(mut state, q.error_event, true)
+    }
+}
+
+priv fn ds_flush_gpu_or_record_error(
+    mut state: GpuVendorState,
+    mut q: DStorageQueueBody,
+    command_type: i32,
+) -> i32 needs { DStorageSyncHook } {
+    let hr = DStorageSyncHook.flush_gpu_uploads()
+    if hr < 0i32 {
+        ds_record_failure_with_sync(
+            mut state,
+            mut q,
+            hr,
+            command_type,
+            0xFEu32,
+            .Request { filename: "", request_name: "", raw_request: Vec.new() },
+        )
+    }
+    hr
+}
+
+/// Resolve the expected uncompressed output size for a custom-decompression
+/// request when `uncompressed_size == 0` (matching DirectStorage 1.2).
+priv fn ds_expected_uncompressed_size(req: QueuedRequest) -> Option<u64> {
+    if req.uncompressed_size > 0u32 {
+        return .Some(req.uncompressed_size.to_u64())
+    }
+    match req.dest {
+        .Memory { size, .. } | .Buffer { size, .. } => .Some(size.to_u64())
+        .Tiles { tile_region, .. } => {
+            let n: u64 = if tile_region.use_box {
+                if tile_region.num_tiles != 0u32 {
+                    tile_region.num_tiles.to_u64()
+                } else {
+                    let .Ok(wh) = (try port_bytes.checked_mul_u64(tile_region.width.to_u64(), tile_region.height.to_u64())) else {
+                        return .None
+                    }
+                    let .Ok(vol) = (try port_bytes.checked_mul_u64(wh, tile_region.depth.to_u64())) else {
+                        return .None
+                    }
+                    vol
+                }
+            } else {
+                tile_region.num_tiles.to_u64()
+            }
+            (try port_bytes.checked_mul_u64(n, DS_TILE_SIZE_BYTES)).ok()
+        }
+        _ => .Some(0u64)
+    }
+}
+
+priv fn ds_cancel_pending_custom_for_queue(
+    mut state: GpuVendorState,
+    q_idx: u32,
+) needs { port_guest_mem.GuestMemSys, DStorageSyncHook } {
+    if state.ds_custom_decomp_pending.is_empty() {
+        return
+    }
+    let old = std.mem.replace(mut state.ds_custom_decomp_pending, Vec.new())
+    let kept: Vec<DStorageCustomDecompJob> = Vec.with_capacity(old.len())
+    let changed = false
+    for job in move old {
+        if job.queue_idx == q_idx {
+            let rfile = job.retained_file_va
+            free_custom_decomp_staging(job)
+            if rfile != 0u64 {
+                let _ = com_release(mut state, rfile)
+            }
+            changed = true
+        } else {
+            kept.push(move job)
+        }
+    }
+    state.ds_custom_decomp_pending = move kept
+    if changed {
+        update_custom_decomp_event(mut state)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sync-hook-aware COM method entry points (called from `dispatch.blood`)
+// ---------------------------------------------------------------------------
+
+/// `IDStorageFactory::CreateQueue` wired to `DStorageSyncHook.create_event`.
+pub fn dstorage_factory_create_queue_with_sync(
+    mut state: GpuVendorState,
+    this_va: u64,
+    desc_va: u64,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DStorageSyncHook } {
+    let hr = dstorage_factory_create_queue_raw(mut state, this_va, desc_va, riid_va, ppv_va, false)
+    if hr != S_OK {
+        return hr
+    }
+    let q_va = guest_rd_u64(ppv_va) ?? 0u64
+    if resolve_kind(state, q_va, .DStorageQueue) is .Some(slot) {
+        let ev = ds_create_event_with_sync(mut state, false)
+        let q = take_ds_queue(mut state, slot.body_idx)
+        q.error_event = ev
+        put_ds_queue(mut state, slot.body_idx, move q)
+    }
+    S_OK
+}
+
+/// `IDStorageQueue::EnqueueStatus` wired to `DStorageSyncHook` for failure events.
+pub fn dstorage_queue_enqueue_status_with_sync(
+    mut state: GpuVendorState,
+    this_va: u64,
+    status_va: u64,
+    index: u32,
+) needs { DStorageSyncHook } {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return }
+    let q = take_ds_queue(mut state, slot.body_idx)
+    if q.closed {
+        put_ds_queue(mut state, slot.body_idx, move q)
+        return
+    }
+    if mark_status_pending(mut state, status_va, index) {
+        let _ = com_add_ref(mut state, status_va)
+        q.pending.push(.Status { status_va, index })
+    } else {
+        ds_record_failure_with_sync(
+            mut state,
+            mut q,
+            E_INVALIDARG,
+            DSTORAGE_COMMAND_TYPE_STATUS,
+            0xFFu32,
+            .Status { status_va, index },
+        )
+    }
+    put_ds_queue(mut state, slot.body_idx, move q)
+}
+
+/// `IDStorageQueue::Close` canceling pending custom-decompression jobs for the queue.
+pub fn dstorage_queue_close_with_sync(
+    mut state: GpuVendorState,
+    this_va: u64,
+) needs { port_guest_mem.GuestMemSys, DStorageSyncHook } {
+    let q_idx_opt: Option<u32> = match resolve_kind(state, this_va, .DStorageQueue) {
+        .Some(slot) => .Some(slot.body_idx)
+        .None => .None
+    }
+    dstorage_queue_close(mut state, this_va)
+    if q_idx_opt is .Some(q_idx) {
+        ds_cancel_pending_custom_for_queue(mut state, q_idx)
+    }
+}
+
+/// `IDStorageQueue::GetErrorEvent` returning a duplicated host Win32 event handle
+/// when `DStorageSyncHook.create_event` is supplied.
+pub fn dstorage_queue_get_error_event_with_sync(
+    mut state: GpuVendorState,
+    this_va: u64,
+) -> u64 needs { DStorageSyncHook } {
+    let .Some(slot) = resolve_kind(state, this_va, .DStorageQueue) else { return 0u64 }
+    let bidx = slot.body_idx.to_u64()
+    if bidx >= state.ds_queues.len() { return 0u64 }
+    let master = state.ds_queues[bidx].error_event
+    if master == 0u64 {
+        let init = state.ds_queues[bidx].failure_count > 0u32
+        master = ds_create_event_with_sync(mut state, init)
+        let q = take_ds_queue(mut state, slot.body_idx)
+        q.error_event = master
+        put_ds_queue(mut state, slot.body_idx, move q)
+    }
+    ds_export_event_handle(mut state, master)
+}
+
+/// `IDStorageQueue::RetrieveErrorRecord` resetting the host Win32 error event.
+pub fn dstorage_queue_retrieve_error_record_with_sync(
+    mut state: GpuVendorState,
+    this_va: u64,
+    record_va: u64,
+) needs { port_guest_mem.GuestMemSys, DStorageSyncHook } {
+    let ev_opt: u64 = match resolve_kind(state, this_va, .DStorageQueue) {
+        .Some(slot) if slot.body_idx.to_u64() < state.ds_queues.len() => state.ds_queues[slot.body_idx.to_u64()].error_event
+        _ => 0u64
+    }
+    dstorage_queue_retrieve_error_record(mut state, this_va, record_va)
+    if ev_opt != 0u64 && record_va != 0u64 && check_guest_span(record_va, DSTORAGE_ERROR_RECORD_SIZE) {
+        ds_set_event_with_sync(mut state, ev_opt, false)
+    }
+}
+
+/// `IDStorageCustomDecompressionQueue::GetEvent` returning a duplicated host
+/// Win32 manual-reset event handle when `DStorageSyncHook.create_event` is supplied.
+pub fn dstorage_custom_decomp_get_event_with_sync(
+    mut state: GpuVendorState,
+    this_va: u64,
+) -> u64 needs { DStorageSyncHook } {
+    if resolve_kind(state, this_va, .DStorageCustomDecompressionQueue).is_none() {
+        return 0u64
+    }
+    if state.ds_custom_decomp_event == 0u64 {
+        let init = !state.ds_custom_decomp_pending.is_empty()
+        state.ds_custom_decomp_event = ds_create_event_with_sync(mut state, init)
+    }
+    ds_export_event_handle(mut state, state.ds_custom_decomp_event)
+}

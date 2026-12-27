@@ -370,6 +370,75 @@ priv layer RunnerLayeredDeviceHook(
     }
 }
 
+priv fn dstorage_flush_gpu_uploads(
+    ext: ExtHandle,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.S_OK }
+    let hr = if st.dstorage_uploader.has_pending() {
+        let up = std.mem.replace(mut st.dstorage_uploader, d3d12_cmdlist.CopyUploader.new())
+        let res = match (try st.backend.pop()).ok() {
+            .Some(be) => {
+                let r = match (try up.flush(mut be.dev, mut be.cmd)) {
+                    .Ok(_) => win32_abi_core.S_OK
+                    .Err(e) => e.to_hresult().cast_signed()
+                }
+                st.backend.push(move be)
+                r
+            }
+            .None => win32_abi_core.S_OK
+        }
+        st.dstorage_uploader = move up
+        res
+    } else {
+        win32_abi_core.S_OK
+    }
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    hr
+}
+
+priv fn dstorage_signal_fence(
+    h: RunnerHandle,
+    ext: ExtHandle,
+    fence_va: u64,
+    value: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi } {
+    if fence_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+    let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_INVALIDARG }
+    let up = std.mem.replace(mut st.dstorage_uploader, d3d12_cmdlist.CopyUploader.new())
+    let hr: i32 = match st.fence_id(fence_va) {
+        .Some(fid) => match (try st.backend.pop()).ok() {
+            .Some(be) => {
+                let flush_hr = if up.has_pending() {
+                    match (try up.flush(mut be.dev, mut be.cmd)) {
+                        .Ok(_) => win32_abi_core.S_OK
+                        .Err(e) => e.to_hresult().cast_signed()
+                    }
+                } else {
+                    win32_abi_core.S_OK
+                }
+                let r = if flush_hr < 0i32 {
+                    flush_hr
+                } else {
+                    match (try be.dev.fence_signal_cpu(fid, value)) {
+                        .Ok(_) => win32_abi_core.S_OK
+                        .Err(e) => e.to_hresult().cast_signed()
+                    }
+                }
+                st.backend.push(move be)
+                r
+            }
+            .None => win32_abi_core.E_FAIL
+        }
+        .None => win32_abi_core.E_INVALIDARG
+    }
+    st.dstorage_uploader = move up
+    put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+    if hr == win32_abi_core.S_OK {
+        wake_fence_watcher(h)
+    }
+    hr
+}
+
 priv layer RunnerDStorageGpuCopyHook(
     move h: RunnerHandle,
     move ext: ExtHandle,
@@ -381,76 +450,435 @@ priv layer RunnerDStorageGpuCopyHook(
         if resource_va == 0u64 || size.to_u64() > data.len() {
             return win32_abi_core.E_INVALIDARG
         }
-        if size == 0u32 { return win32_abi_core.S_OK }
         let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_INVALIDARG }
+        let up = std.mem.replace(mut st.dstorage_uploader, d3d12_cmdlist.CopyUploader.new())
         let hr: i32 = match st.resource_id(resource_va) {
-            .Some(rid) => match st.backend.get_view(0) {
-                .Some(be) => match (try be.dev.write_buffer(rid, offset, data[0u64..size.to_u64()])) {
-                    .Ok(_) => win32_abi_core.S_OK
-                    .Err(e) => e.to_hresult().cast_signed()
+            .Some(rid) => match (try st.backend.pop()).ok() {
+                .Some(be) => {
+                    let r = match (try up.upload_buffer(mut be.dev, mut be.cmd, rid, offset, data[0u64..size.to_u64()])) {
+                        .Ok(_) => win32_abi_core.S_OK
+                        .Err(e) => e.to_hresult().cast_signed()
+                    }
+                    st.backend.push(move be)
+                    r
                 }
                 .None => win32_abi_core.E_FAIL
             }
             .None => win32_abi_core.E_INVALIDARG
         }
+        st.dstorage_uploader = move up
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
         hr
     }
 
     fn copy_texture_region(
-        _resource_va: u64,
-        _subresource: u32,
-        _dst_box: win32_gpu_vendor.DStorageBox,
-        _data: [u8],
+        resource_va: u64,
+        subresource: u32,
+        dst_box: win32_gpu_vendor.DStorageBox,
+        data: [u8],
     ) -> i32 {
-        win32_abi_core.E_NOTIMPL
-    }
-
-    fn copy_multiple_subresources(_resource_va: u64, _first_subresource: u32, _data: [u8]) -> i32 {
-        win32_abi_core.E_NOTIMPL
-    }
-
-    fn copy_tiles(
-        _resource_va: u64,
-        _coord: win32_gpu_vendor.DStorageTileCoord,
-        _tile_region: win32_gpu_vendor.DStorageTileRegionSize,
-        _data: [u8],
-    ) -> i32 {
-        win32_abi_core.E_NOTIMPL
-    }
-
-    fn copy_multiple_subresources_range(
-        _resource_va: u64,
-        _first_subresource: u32,
-        _num_subresources: u32,
-        _data: [u8],
-    ) -> i32 {
-        win32_abi_core.E_NOTIMPL
-    }
-
-    fn signal_fence(fence_va: u64, value: u64) -> i32 {
-        if fence_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+        if resource_va == 0u64 { return win32_abi_core.E_INVALIDARG }
         let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_INVALIDARG }
-        let hr: i32 = match st.fence_id(fence_va) {
-            .Some(fid) => match st.backend.get_view(0) {
-                .Some(be) => match (try be.dev.fence_signal_cpu(fid, value)) {
-                    .Ok(_) => win32_abi_core.S_OK
-                    .Err(e) => e.to_hresult().cast_signed()
+        let up = std.mem.replace(mut st.dstorage_uploader, d3d12_cmdlist.CopyUploader.new())
+        let sbox = d3d12_resources.SubresourceBox {
+            left: dst_box.left
+            top: dst_box.top
+            front: dst_box.front
+            right: dst_box.right
+            bottom: dst_box.bottom
+            back: dst_box.back
+        }
+        let hr: i32 = match st.resource_id(resource_va) {
+            .Some(rid) => match (try st.backend.pop()).ok() {
+                .Some(be) => {
+                    let r = match (try up.upload_texture_region(mut be.dev, mut be.cmd, rid, subresource, sbox, data)) {
+                        .Ok(_) => win32_abi_core.S_OK
+                        .Err(e) => e.to_hresult().cast_signed()
+                    }
+                    st.backend.push(move be)
+                    r
                 }
                 .None => win32_abi_core.E_FAIL
             }
             .None => win32_abi_core.E_INVALIDARG
         }
+        st.dstorage_uploader = move up
         put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
-        if hr == win32_abi_core.S_OK {
-            wake_fence_watcher(h)
-        }
         hr
     }
 
+    fn copy_multiple_subresources(resource_va: u64, first_subresource: u32, data: [u8]) -> i32 {
+        if resource_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_INVALIDARG }
+        let up = std.mem.replace(mut st.dstorage_uploader, d3d12_cmdlist.CopyUploader.new())
+        let hr: i32 = match st.resource_id(resource_va) {
+            .Some(rid) => match (try st.backend.pop()).ok() {
+                .Some(be) => {
+                    let r = match (try be.dev.get_resource(rid)) {
+                        .Ok(res) => {
+                            let desc = res.desc()
+                            let total = desc.subresource_count()
+                            if desc.is_buffer() || first_subresource.to_u64() >= total {
+                                win32_abi_core.E_INVALIDARG
+                            } else {
+                                let count = (total - first_subresource.to_u64()).to_u32()
+                                match (try up.upload_multiple_subresources(mut be.dev, mut be.cmd, rid, first_subresource, count, data)) {
+                                    .Ok(_) => win32_abi_core.S_OK
+                                    .Err(e) => e.to_hresult().cast_signed()
+                                }
+                            }
+                        }
+                        .Err(e) => e.to_hresult().cast_signed()
+                    }
+                    st.backend.push(move be)
+                    r
+                }
+                .None => win32_abi_core.E_FAIL
+            }
+            .None => win32_abi_core.E_INVALIDARG
+        }
+        st.dstorage_uploader = move up
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        hr
+    }
+
+    fn copy_tiles(
+        resource_va: u64,
+        coord: win32_gpu_vendor.DStorageTileCoord,
+        tile_region: win32_gpu_vendor.DStorageTileRegionSize,
+        data: [u8],
+    ) -> i32 {
+        if resource_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_INVALIDARG }
+        let up = std.mem.replace(mut st.dstorage_uploader, d3d12_cmdlist.CopyUploader.new())
+        let tc = d3d12_cmdlist.TileCoordinate {
+            x: coord.x
+            y: coord.y
+            z: coord.z
+            subresource: coord.subresource
+        }
+        let tr = d3d12_cmdlist.TileRegionSize {
+            num_tiles: tile_region.num_tiles
+            use_box: tile_region.use_box
+            width: tile_region.width
+            height: tile_region.height
+            depth: tile_region.depth
+        }
+        let hr: i32 = match st.resource_id(resource_va) {
+            .Some(rid) => match (try st.backend.pop()).ok() {
+                .Some(be) => {
+                    let r = match (try up.upload_tiles(mut be.dev, mut be.cmd, rid, tc, tr, data)) {
+                        .Ok(_) => win32_abi_core.S_OK
+                        .Err(e) => e.to_hresult().cast_signed()
+                    }
+                    st.backend.push(move be)
+                    r
+                }
+                .None => win32_abi_core.E_FAIL
+            }
+            .None => win32_abi_core.E_INVALIDARG
+        }
+        st.dstorage_uploader = move up
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        hr
+    }
+
+    fn copy_multiple_subresources_range(
+        resource_va: u64,
+        first_subresource: u32,
+        num_subresources: u32,
+        data: [u8],
+    ) -> i32 {
+        if resource_va == 0u64 { return win32_abi_core.E_INVALIDARG }
+        let .Some(st) = try_take_ready_d3d12_com(ext) else { return win32_abi_core.E_INVALIDARG }
+        let up = std.mem.replace(mut st.dstorage_uploader, d3d12_cmdlist.CopyUploader.new())
+        let hr: i32 = match st.resource_id(resource_va) {
+            .Some(rid) => match (try st.backend.pop()).ok() {
+                .Some(be) => {
+                    let r = match (try up.upload_multiple_subresources(mut be.dev, mut be.cmd, rid, first_subresource, num_subresources, data)) {
+                        .Ok(_) => win32_abi_core.S_OK
+                        .Err(e) => e.to_hresult().cast_signed()
+                    }
+                    st.backend.push(move be)
+                    r
+                }
+                .None => win32_abi_core.E_FAIL
+            }
+            .None => win32_abi_core.E_INVALIDARG
+        }
+        st.dstorage_uploader = move up
+        put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+        hr
+    }
+
+    fn signal_fence(fence_va: u64, value: u64) -> i32 {
+        dstorage_signal_fence(h, ext, fence_va, value)
+    }
+
     fn set_event(event_handle: u64) -> i32 {
-        if event_handle == 0u64 { return win32_abi_core.E_INVALIDARG }
+        if event_handle == 0u64 || !is_valid_nt_event(h, event_handle) {
+            return win32_abi_core.E_HANDLE
+        }
+        let fhr = dstorage_flush_gpu_uploads(ext)
+        if fhr < 0i32 { return fhr }
         signal_nt_event(h, event_handle)
         win32_abi_core.S_OK
+    }
+}
+
+priv fn ds_test_wait_event_worker(
+    move wh: RunnerHandle,
+    ev: u64,
+    move ready: std.sync.Shared<std.sync.Atomic<u64>>,
+    move done_ok: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { RunnerHostServices } {
+    defer close_runner_handle(move wh)
+    defer std.sync.Shared.release_atomic(move ready)
+    defer std.sync.Shared.release_atomic(move done_ok)
+    provide { RunnerEventSignaler(share_runner_handle(wh)) } {
+        std.sync.Shared.with(ready) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+        if wait_single_unlocked(wh, ev, 5_000u32, 0u32) == .Done(0u32) {
+            std.sync.Shared.with(done_ok) { a => let _ = a.fetch_add(1u64, .SeqCst) }
+        }
+    }
+}
+
+test "w26_runner_dstorage_sync_and_gpu_copy_hooks" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w26-ds-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let root = tmp.path()
+        let nt_state = win32_ntdll.NtdllState.new(win32_ntdll.NtdllConfig {
+            vfs: win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
+            processor_count: 2u32
+            physical_memory_bytes: win32_ntdll.DEFAULT_PHYSICAL_MEMORY_BYTES
+            initial_sync_bytes: win32_ntdll.DEFAULT_SYNC_REGION_BYTES
+            command_line: "C:\\Game\\test.exe"
+        })?
+        let k32_state = win32_kernel32.Kernel32State.new(win32_kernel32.Kernel32Config.new("C:\\Game\\test.exe"))
+        let crt_state = win32_crt.CrtState.new(win32_crt.CrtConfig.new(["C:\\Game\\test.exe"], []))?
+        let com_state = win32_com_shell.ComShellState.new(win32_com_shell.ComShellConfig {
+            vfs: win32_rt_base.VfsConfig.new(root, "C:\\Game", .None)
+            module_image_path: "C:\\Game\\test.exe"
+        })?
+        let mcfg = port_mapper.MapperConfig.default()
+        mcfg.preload_core_builtins = false
+        let routing = port_manifest.manifest.GameManifest.new().routing_table([], .None)
+        let mapper = port_mapper.ImageMapper.new(move mcfg, move routing, win32_abi_core.DllRegistry.new())?
+        let meta = make_empty_meta(0u64, 0u64, 0u64, "C:\\Game", [], false, true, true, false, lim)
+        let spawn_ch: std.sync.Channel<SpawnMsg> = std.sync.Channel.new(0u64)
+        let spawn_tx = spawn_ch.sink()
+        let h = new_runner_handle(
+            .Some(move nt_state),
+            .Some(move k32_state),
+            .Some(move crt_state),
+            new_crt_file_table(),
+            .Some(win32_winmm.WinmmState.new()),
+            .Some(win32_user_gdi_advapi.UserGdiAdvapiState.new()),
+            .Some(win32_ws2.Ws2State.new()),
+            .Some(win32_registry.RegistryState.new()),
+            .Some(move com_state),
+            new_ext_states(.None),
+            new_aot_runtime(false, false, false, false, 0u8, 0u8, false, false, AotLoadPolicy {}, false, Set.new(), .None, .None, .None),
+            .Some(move mapper),
+            move meta,
+            2u32,
+            true,
+            lim,
+            move spawn_tx,
+        )
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ext = new_ext_handle()
+        defer {
+            destroy_ext_cold_states(ext, false)
+            close_ext_handle(move ext)
+        }
+        let ps = host_page_bytes()
+        let scratch = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, ps)).is_ok() }
+
+        provide {
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerDStorageSyncHook(share_runner_handle(h), share_ext_handle(ext)),
+            RunnerDStorageGpuCopyHook(share_runner_handle(h), share_ext_handle(ext)),
+        } {
+            // 1. Real NT manual-reset event lifecycle, duplicate-handle wakeup, and reset.
+            let .Some(master) = win32_gpu_vendor.DStorageSyncHook.create_event(false) else {
+                assert false
+                return
+            }
+            assert master != 0u64 && (master >> 56u64) != 0x4Au64
+            let .Some(dup) = win32_gpu_vendor.DStorageSyncHook.duplicate_event(master) else {
+                assert false
+                return
+            }
+            assert dup != 0u64 && dup != master
+            assert win32_gpu_vendor.DStorageSyncHook.is_event_alive(dup)
+            assert wait_single_unlocked(h, dup, 1u32, 0u32) != .Done(0u32)
+
+            let ready = std.sync.Shared.new_atomic(0u64)
+            let done_ok = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Shared.release_atomic(move ready)
+            defer std.sync.Shared.release_atomic(move done_ok)
+            let h_mu = std.sync.Mutex.new(share_runner_handle(h))
+            defer close_runner_handle_mutex(move h_mu)
+            scope {
+                let t = fork {
+                    let wh = h_mu.with { inner => share_runner_handle(inner) }
+                    ds_test_wait_event_worker(move wh, dup, std.sync.Shared.share(ready), std.sync.Shared.share(done_ok))
+                }
+                while (std.sync.Shared.with(ready) { a => a.load(.Acquire) }) == 0u64 {
+                    sleep_brief_ns(100_000u64)
+                }
+                sleep_brief_ns(1_000_000u64)
+                assert win32_gpu_vendor.DStorageSyncHook.set_event_state(master, true, [dup])
+                std.tasks.Task.join_ok(move t)
+            }
+            assert std.sync.Shared.with(done_ok) { a => a.load(.Acquire) } == 1u64
+            assert win32_gpu_vendor.DStorageSyncHook.set_event_state(master, false, [dup])
+            assert wait_single_unlocked(h, dup, 1u32, 0u32) != .Done(0u32)
+            assert win32_gpu_vendor.DStorageGpuCopyHook.set_event(0u64) == win32_abi_core.E_HANDLE
+            assert win32_gpu_vendor.DStorageSyncHook.set_event(0u64) == .Some(win32_abi_core.E_HANDLE)
+
+            // 2. Live Metal 4 DEFAULT buffer + 2D texture upload, implicit flush on fence signal, and readback.
+            let .Some(st) = take_or_init_d3d12_com(h, ext) else {
+                assert false
+                return
+            }
+            let iid_dev = scratch + 0x00u64
+            let out_dev = scratch + 0x20u64
+            let iid_fence = scratch + 0x40u64
+            let out_fence = scratch + 0x60u64
+            assert win32_d3d12_com.iid_id3d12_device().write_guest(iid_dev)
+            assert win32_d3d12_com.d3d12_create_device(mut st, 0u64, 0xC100u32, iid_dev, out_dev) == 0u32
+            let dev_va = port_guest_mem.GuestMemSys.rd_u64(out_dev)
+            assert dev_va != 0u64
+            assert win32_d3d12_com.iid_id3d12_fence().write_guest(iid_fence)
+            assert win32_d3d12_com.device_create_fence(mut st, dev_va, 0u64, 0u32, iid_fence, out_fence) == 0u32
+            let fence_va = port_guest_mem.GuestMemSys.rd_u64(out_fence)
+            assert fence_va != 0u64
+            let .Some(be) = (try st.backend.pop()).ok() else {
+                put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                assert false
+                return
+            }
+            let buf_id = be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.buffer_desc(1024u64, d3d12_types.RESOURCE_FLAG_NONE),
+                d3d12_resources.STATE_COMMON,
+                .None,
+                "pr-ds-def-buf",
+            )?
+            let tex_id = be.dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 1u32, 0u32),
+                d3d12_resources.STATE_COMMON,
+                .None,
+                "pr-ds-def-tex",
+            )?
+            st.backend.push(move be)
+            let buf_va = st.wrap_external_resource(buf_id, d3d12_resources.STATE_COMMON)
+            let tex_va = st.wrap_external_resource(tex_id, d3d12_resources.STATE_COMMON)
+            put_ext_lazy_with(ext, move st) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            assert buf_va != 0u64 && tex_va != 0u64
+
+            let payload = Vec.zeroed_u8(256u64)
+            for i in 0u64..256u64 { payload[i] = ((i * 29u64 + 7u64) & 0xFFu64).to_u8() }
+            let tex_bytes = Vec.zeroed_u8(64u64)
+            for i in 0u64..64u64 { tex_bytes[i] = ((i * 13u64 + 3u64) & 0xFFu64).to_u8() }
+            assert win32_gpu_vendor.DStorageGpuCopyHook.copy_buffer(buf_va, 64u64, 256u32, payload.view_of()) == win32_abi_core.S_OK
+            let box2d = win32_gpu_vendor.DStorageBox {
+                left: 0u32, top: 0u32, front: 0u32, right: 4u32, bottom: 4u32, back: 1u32
+            }
+            assert win32_gpu_vendor.DStorageGpuCopyHook.copy_texture_region(tex_va, 0u32, box2d, tex_bytes.view_of()) == win32_abi_core.S_OK
+            assert win32_gpu_vendor.DStorageSyncHook.signal_fence(fence_va, 42u64) == .Some(win32_abi_core.S_OK)
+            assert win32_gpu_vendor.DStorageGpuCopyHook.set_event(dup) == win32_abi_core.S_OK
+            assert wait_single_unlocked(h, dup, 1u32, 0u32) == .Done(0u32)
+
+            let .Some(st2) = try_take_ready_d3d12_com(ext) else {
+                assert false
+                return
+            }
+            assert !st2.dstorage_uploader.has_pending()
+            let .Some(fid) = st2.fence_id(fence_va) else {
+                put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                assert false
+                return
+            }
+            let .Some(be2) = (try st2.backend.pop()).ok() else {
+                put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+                assert false
+                return
+            }
+            assert be2.dev.fence_completed_value(fid)? == 42u64
+            let rb = be2.dev.create_committed_resource(
+                d3d12_resources.heap_props_readback(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.buffer_desc(256u64, d3d12_types.RESOURCE_FLAG_NONE),
+                d3d12_resources.STATE_COPY_DEST,
+                .None,
+                "pr-ds-rb",
+            )?
+            let cq = be2.cmd.create_command_queue(
+                be2.dev,
+                d3d12_types.CommandQueueDesc { list_type: d3d12_cmdlist.CMD_LIST_TYPE_COPY },
+                "pr-ds-rb-q",
+            )?
+            let al = be2.cmd.create_command_allocator(be2.dev, .Copy)?
+            let cl = be2.cmd.create_command_list(be2.dev, .Copy, al, d3d12_cmdlist.PsoId.None)?
+            be2.cmd.copy_buffer_region(be2.dev, cl, rb, 0u64, buf_id, 64u64, 256u64)?
+            be2.cmd.close_command_list(be2.dev, cl)?
+            be2.cmd.execute_command_lists(mut be2.dev, cq, [cl])?
+            be2.cmd.queue_wait_idle(be2.dev, cq)?
+            let got = Vec.zeroed_u8(256u64)
+            be2.dev.read_buffer(rb, 0u64, mut got.view_of_mut())?
+            be2.cmd.destroy_command_list(cl)?
+            be2.cmd.destroy_command_allocator(al)?
+            be2.cmd.destroy_command_queue(cq)?
+            be2.dev.destroy_resource(rb)?
+            be2.dev.destroy_resource(tex_id)?
+            be2.dev.destroy_resource(buf_id)?
+            st2.backend.push(move be2)
+            put_ext_lazy_with(ext, move st2) { ex_h, sg_h => put_lazy_staged(ex_h.d3d12, sg_h) }
+            for i in 0u64..256u64 { assert got[i] == payload[i] }
+
+            assert win32_gpu_vendor.DStorageSyncHook.close_event(dup)
+            assert win32_gpu_vendor.DStorageSyncHook.close_event(master)
+            assert !win32_gpu_vendor.DStorageSyncHook.is_event_alive(dup)
+        }
     }
 }

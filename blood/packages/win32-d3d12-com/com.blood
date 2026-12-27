@@ -749,6 +749,8 @@ pub struct D3d12ComState {
     pub trace_enabled: bool = false
     /// Active binary trace recorder (`None` when `trace_enabled == false`).
     pub trace: Option<D3d12TraceRecorder> = .None
+    /// Lazily initialized staged GPU copy uploader used by DirectStorage copy hooks.
+    pub dstorage_uploader: d3d12_cmdlist.CopyUploader = d3d12_cmdlist.CopyUploader.new()
     /// 0-or-1-element heap-backed slot holding the active `D3d12Backend` so hot
     /// paths borrow `backend[0]` in place via `with_backend_mut` without moving
     /// the ~2.8 KiB struct.
@@ -1203,6 +1205,7 @@ priv fn maybe_destroy_owned_backend(mut st: D3d12ComState) needs { d3d12_resourc
         st.removal_diagnostic_msg = ""
         st.rt_accels.destroy(be.dev)
         st.rt_faults.destroy(be.dev)
+        st.dstorage_uploader.clear_detached()
         destroy_backend(move be)
     }
 }
@@ -2175,6 +2178,7 @@ pub fn D3d12ComState.destroy(
     st.removal_diagnostic_msg = ""
 
     let taken_slots = std.mem.replace(mut st.slots, [])
+    st.dstorage_uploader.clear_detached()
     let be_opt = take_backend(mut st)
     if move be_opt is .Some(be) {
         be.cmd.destroy()
