@@ -245,20 +245,31 @@ priv fn wd_watch_capture(kind: u64, addr: u64, len: u64) -> Option<u64> needs {
 } {
     if addr == 0u64 || len == 0u64 || !wb_probe(addr, len, true) { return .None }
     let .Ok(end) = try std.u64.checked_add(addr, len) else { return .None }
+    let heap_tag: u64 = match wb_heap_size(addr) {
+        .Some(sz) => if sz < std.u64.MAX { sz + 1u64 } else { std.u64.MAX }
+        .None => 0u64
+    }
     let a: [u64; 1] = [addr]
     let (rc, rep) = wb_op(port_wave_abi.WAVE_OP_MEM_QUERY_REGION, 0u64, a)
-    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
-    if wb_lo32(rep.r2) != 0x1000u32 { return .None }
-    let .Ok(reg_end) = try std.u64.checked_add(rep.r0, rep.r1) else { return .None }
-    if addr < rep.r0 || end > reg_end { return .None }
-    let (grc, grep) = wb_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 3u64, a)
-    let vm_gen: u64 = if grc == port_wave_abi.WAVE_HOST_OK && grep.r0 != 0u64 { grep.r1 } else { 0u64 }
+    let reg_base: u64 = 0u64
+    let reg_r3: u64 = 0u64
+    let vm_gen: u64 = 0u64
+    if rc == port_wave_abi.WAVE_HOST_OK && wb_lo32(rep.r2) == 0x1000u32 {
+        if (try std.u64.checked_add(rep.r0, rep.r1)) is .Ok(reg_end) && addr >= rep.r0 && end <= reg_end {
+            reg_base = rep.r0
+            reg_r3 = rep.r3
+            let (grc, grep) = wb_op(port_wave_abi.WAVE_OP_RUNTIME_GEN, 3u64, a)
+            if grc == port_wave_abi.WAVE_HOST_OK && grep.r0 != 0u64 { vm_gen = grep.r1 }
+        }
+    }
+    if reg_base == 0u64 && heap_tag == 0u64 { return .None }
     let tok = wd_alloc_luid()
     if tok == 0u64 { return .None }
-    let b = std.bytes.Bytes.with_capacity(24u64)
-    b.push_u64_le(rep.r0)
-    b.push_u64_le(rep.r3)
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_u64_le(reg_base)
+    b.push_u64_le(reg_r3)
     b.push_u64_le(vm_gen)
+    b.push_u64_le(heap_tag)
     if wd_sh_reg(kind, tok, addr, len, b.view_of()) { .Some(tok) } else { .None }
 }
 
@@ -268,7 +279,18 @@ priv fn wd_watch_live(kind: u64, token: u64) -> bool needs {
 } {
     if token == 0u64 { return false }
     let .Some((addr, len, extra)) = wd_sh_lookup(kind, token) else { return false }
-    if extra.len() < 16u64 || !wb_probe(addr, len, false) { return false }
+    let need_write = kind == WD_KIND_WER_WATCH
+    if extra.len() < 16u64 || !wb_probe(addr, len, need_write) { return false }
+    if extra.len() >= 32u64 {
+        let heap_tag = std.bytes.load_u64_le(extra.view_of(), 24u64)
+        if heap_tag != 0u64 {
+            let .Some(cur_sz) = wb_heap_size(addr) else { return false }
+            let want_sz = if heap_tag == std.u64.MAX { std.u64.MAX } else { heap_tag - 1u64 }
+            if cur_sz != want_sz { return false }
+        }
+    }
+    let orig_base = std.bytes.load_u64_le(extra.view_of(), 0u64)
+    if orig_base == 0u64 { return true }
     let .Ok(end) = try std.u64.checked_add(addr, len) else { return false }
     let orig_r3 = std.bytes.load_u64_le(extra.view_of(), 8u64)
     let a: [u64; 1] = [addr]

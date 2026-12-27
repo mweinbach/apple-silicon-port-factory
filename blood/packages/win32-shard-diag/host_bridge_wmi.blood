@@ -491,11 +491,8 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
         dlgproc_va: u64,
         init_param: u64,
     ) -> i64 {
-        // Internal `0xB0` modal dialog procs (`WerpPromtUser` / `WerpShowUpsellUI`)
-        // would wedge in `GetMessageW` until `win32-user-gdi-advapi/ext_boot.blood:668`
-        // (`ShowWindow`) emits `WM_WINDOWPOSCHANGED` to `WH_CALLWNDPROC` drivers and
-        // `0xB0` unlocks prompt/upsell entrypoints. Refuse honestly with `1459`.
-        if (dlgproc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_B000_0000u64 {
+        let (i_ok, i_live) = wb_is_interactive()
+        if !(i_ok && i_live) && !wd_w25_has_modal_driver() {
             win32_rt_base.tls_set_last_error(WB_ERR_REQUIRES_INTERACTIVE)
             return -1i64
         }
@@ -503,6 +500,11 @@ priv layer WaveDiagWmi1Host: win32_t3_diag_wmi_1.DiagWmi1Host needs {
         let .Some(sc) = wb_scratch_alloc(template_bytes.len()) else { return -1i64 }
         defer wb_scratch_free(sc)
         if !wb_stage_bytes(sc.0, template_bytes) { return -1i64 }
+        if (dlgproc_va & 0xFFFF_FFFF_FF00_0000u64) == 0xFFFF_4000_B000_0000u64 {
+            let saved_le = win32_rt_base.tls_get_last_error()
+            let _ = wb_op(port_wave_abi.WAVE_OP_WIN32_KERNEL_STATE, 1u64, [dlgproc_va])
+            win32_rt_base.tls_set_last_error(saved_le)
+        }
         let a: [u64; 5] = [0u64, sc.0, owner_hwnd, dlgproc_va, init_param]
         let (rc, rep) = wb_dispatch_export("user32.dll", "DialogBoxIndirectParamW", a)
         if rc == port_wave_abi.WAVE_HOST_OK { rep.r0.cast_signed() } else { -1i64 }

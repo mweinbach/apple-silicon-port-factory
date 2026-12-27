@@ -697,8 +697,21 @@ test "powrprof capabilities legacy journaling schemes and notifications" {
             let .Ok(dup_bytes) = dup_res else { assert(false); return }
             assert(cm_set_active(st, dup_bytes) == 0u32)
             assert(cm_delete(mut st, dup_bytes) == ERROR_ACCESS_DENIED)
-            assert(is_dispatch_va(INTERNAL_W25_BASE) && is_dispatch_va(INTERNAL_W25_BASE + 5u64 * DISPATCH_STRIDE))
+            assert(is_dispatch_va(INTERNAL_W25_BASE) && is_dispatch_va(INTERNAL_W25_BASE + 6u64 * DISPATCH_STRIDE))
+            assert(INTERNAL_W25_BASE + 6u64 * DISPATCH_STRIDE == 0xFFFF_4000_B402_0060u64)
+            assert(!is_export_va(0xFFFF_4000_B402_0060u64))
+            assert(is_internal_w25_va(0xFFFF_4000_B402_0060u64))
             assert(!is_dispatch_va(INTERNAL_W25_END))
+            // Slot 6 (`ktm_close_handle`): returns 0 for unknown handle, 1 once for a live KTM handle, then 0.
+            let ktm_close_va = 0xFFFF_4000_B402_0060u64
+            assert(dispatch_va_with_host(mut st, ktm_close_va, Win64Args.from_host_call(0xDEADu64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+            let ktm_h = call_kp(mut st, "CreateTransactionManager", 0u64, 0u64, 0x0000_0001u64, 0u64, 0u64)
+            assert(ktm_h != INVALID_HANDLE_VALUE && ktm_h != 0u64)
+            let tm_id_va = heap_alloc(mut st, 16u64)
+            assert(call_kp(mut st, "GetTransactionManagerId", ktm_h, tm_id_va, 0u64, 0u64, 0u64) == 1u64)
+            assert(dispatch_va_with_host(mut st, ktm_close_va, Win64Args.from_host_call(ktm_h, 0u64, 0u64, 0u64, 0u64)) == .Some(1u64))
+            assert(dispatch_va_with_host(mut st, ktm_close_va, Win64Args.from_host_call(ktm_h, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+            assert(call_kp(mut st, "OpenTransactionManagerById", tm_id_va, 0u64, 0u64, 0u64, 0u64) == INVALID_HANDLE_VALUE)
             let out_ptr_va = heap_alloc(mut st, 8u64)
             let local_slot = heap_alloc(mut st, 16u64)
             // Slot 0 (`PowerGetActiveScheme`): returns ERROR_NOT_ENOUGH_MEMORY when local_alloc fails.

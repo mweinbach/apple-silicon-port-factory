@@ -207,6 +207,19 @@ priv layer MockOsAdminHost: OsAdmin1Host needs { port_guest_mem.GuestMemSys } {
         let raw: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
         .Some(raw.to_vec())
     }
+    fn token_user_sid(token_handle: u64) -> Result<Vec<u8>, u32> {
+        if token_handle == 0u64 { return .Err(ERROR_INVALID_HANDLE) }
+        if token_handle == 0x5555u64 {
+            let other: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 19u8, 0u8, 0u8, 0u8]
+            return .Ok(other.to_vec())
+        }
+        let raw: [u8; 12] = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 18u8, 0u8, 0u8, 0u8]
+        .Ok(raw.to_vec())
+    }
+    fn token_is_filtered(token_handle: u64) -> Result<bool, u32> {
+        if token_handle == 0u64 { return .Err(ERROR_INVALID_HANDLE) }
+        .Ok(token_handle == 0x4444u64)
+    }
     fn validate_token(_token_handle: u64) -> u32 { ERROR_SUCCESS }
     fn duplicate_current_user_primary_token() -> Result<u64, u32> { .Err(ERROR_NO_TOKEN) }
     fn get_user_profile_dir(_token_handle: u64) -> Result<str, u32> { .Ok("C:\\Users\\player") }
@@ -232,6 +245,10 @@ priv layer MockOsAdminHost: OsAdmin1Host needs { port_guest_mem.GuestMemSys } {
 
     fn reg_read_wide(_root: u32, _subkey: str, _value_name: str) -> Option<str> { .None }
     fn reg_read_dword(_root: u32, _subkey: str, _value_name: str) -> Option<u32> { .None }
+    fn reg_open_current_user(_access: u32) -> Result<u64, u32> { .Ok(0x0009_0004u64) }
+    fn reg_close_key(hkey: u64) -> u32 {
+        if hkey == 0x0009_0004u64 { ERROR_SUCCESS } else { ERROR_INVALID_HANDLE }
+    }
     fn policy_subtree_digest(_machine: bool) -> Option<u64> { .None }
 
     fn vfs_create_dir_all(_win_path: str) -> bool { true }
@@ -334,13 +351,13 @@ test "catalog layout, registration, ordinals, forwards, overlap and destroy" {
     t_eq(DISPATCH_BASE, 0xFFFF_4000_B500_0000u64)
     t_eq(DISPATCH_STRIDE, 16u64)
     t_eq(DISPATCH_BAND_END, 0xFFFF_4000_B600_0000u64)
-    t_eq(EXPORT_COUNT, 398u64)
+    t_eq(EXPORT_COUNT, 401u64)
     t_eq(FORWARD_COUNT, 13u64)
     t_eq(DATA_EXPORT_COUNT, 4u64)
-    t_eq(TOTAL_TSV_EXPORTS, 415u64)
+    t_eq(TOTAL_TSV_EXPORTS, 418u64)
     t_eq(FIXED_ORDINAL_COUNT, 28u64)
     t_eq(ORDINAL_ONLY_COUNT, 27u64)
-    t_eq(DISPATCH_END, DISPATCH_BASE + 398u64 * 16u64)
+    t_eq(DISPATCH_END, DISPATCH_BASE + 401u64 * 16u64)
     t_eq(WOW64WIN_THUNK_COUNT, 10u64)
     t_eq(COM_VTABLE_COUNT, 259u64)
     t_eq(NEW_BUILTIN_DLL_NAMES.len(), 15u64)
@@ -348,9 +365,9 @@ test "catalog layout, registration, ordinals, forwards, overlap and destroy" {
     assert(COM_VTABLE_END <= DISPATCH_BAND_END)
     t_eq(ordinal_exports().len(), 28u64)
     t_eq(forward_exports().len(), 13u64)
-    t_eq(export_name_by_id(398u32), .None)
-    t_eq(export_dll_by_id(398u32), .None)
-    t_eq(export_token(398u32), .None)
+    t_eq(export_name_by_id(401u32), .None)
+    t_eq(export_dll_by_id(401u32), .None)
+    t_eq(export_token(401u32), .None)
     assert(!is_dispatch_va(DISPATCH_END))
     assert(!is_dispatch_va(DISPATCH_BASE + 1u64))
     assert(is_dispatch_va(WOW64WIN_THUNK_BASE))
@@ -406,7 +423,7 @@ test "catalog layout, registration, ordinals, forwards, overlap and destroy" {
         t_eq(data_exports(s).len(), 0u64)
         let clean = win32_abi_core.DllRegistry.new()
         let st1 = register_all(mut s, mut clean)
-        t_eq(st1.fn_added, 398u64)
+        t_eq(st1.fn_added, 401u64)
         t_eq(st1.ord_added, 28u64)
         t_eq(st1.fwd_added, 13u64)
         t_eq(st1.data_added, 4u64)
@@ -416,7 +433,7 @@ test "catalog layout, registration, ordinals, forwards, overlap and destroy" {
         t_eq(st2.ord_added, 0u64)
         t_eq(st2.fwd_added, 0u64)
         t_eq(st2.data_added, 0u64)
-        t_eq(st2.skipped_existing, 415u64)
+        t_eq(st2.skipped_existing, 418u64)
 
         // All 27 ordinal-only entries strictly via .Ordinal(N), never .Name
         for ord in 101u16..=117u16 {
@@ -499,7 +516,7 @@ test "catalog layout, registration, ordinals, forwards, overlap and destroy" {
         t_eq(sr.fn_added, 397u64)
         t_eq(sr.data_added, 3u64)
         t_eq(sr.fwd_added, 13u64)
-        t_eq(sr.skipped_existing, 2u64)
+        t_eq(sr.skipped_existing, 5u64)
         for i in 0u64..15u64 {
             let .Ok(r) = (try reg.resolve_detailed(DLL_USERENV, .Name(sm_ue[i].clone()))) else {
                 assert(false); return
@@ -792,6 +809,46 @@ test "userenv exports, shortcut #138 and deferred GP notifications" {
         provide { MockOsAdminHost } {
             t_eq(t_call_h(mut s, DLL_USERENV, "GetProfileType", Win64Args.from_regs(flags, 0u64, 0u64, 0u64, 0u64)), 1u64)
             t_eq(port_guest_mem.GuestMemSys.rd_u32(flags), 0u32)
+
+            // LoadUserProfile{A,W} / UnloadUserProfile
+            let pi = t_alloc(mut h, 64u64)
+            port_guest_mem.GuestMemSys.zero(pi, 64u64)
+            let uname_w = t_wstr(mut h, "PLAYER")
+            let uname_a = t_astr(mut h, "player")
+            let bad_user = t_wstr(mut h, "other")
+            let _ = guest_wr_u64(pi + 8u64, uname_w)
+            let _ = guest_wr_u64(pi + 48u64, 0x1234u64)
+            // Bad dwSize -> ERROR_INVALID_PARAMETER, hProfile untouched
+            t_eq(t_call_h(mut s, DLL_USERENV, "LoadUserProfileW", Win64Args.from_regs(1u64, pi, 0u64, 0u64, 0u64)), 0u64)
+            t_eq(get_last_error(), ERROR_INVALID_PARAMETER)
+            t_eq(port_guest_mem.GuestMemSys.rd_u64(pi + 48u64), 0x1234u64)
+            // Valid dwSize, filtered token -> ERROR_ACCESS_DENIED
+            let _ = guest_wr_u32(pi, 56u32)
+            let _ = guest_wr_u32(pi + 4u64, 1u32)
+            t_eq(t_call_h(mut s, DLL_USERENV, "LoadUserProfileW", Win64Args.from_regs(0x4444u64, pi, 0u64, 0u64, 0u64)), 0u64)
+            t_eq(get_last_error(), ERROR_ACCESS_DENIED)
+            // Unknown username -> ERROR_NO_SUCH_USER
+            let _ = guest_wr_u64(pi + 8u64, bad_user)
+            t_eq(t_call_h(mut s, DLL_USERENV, "LoadUserProfileW", Win64Args.from_regs(1u64, pi, 0u64, 0u64, 0u64)), 0u64)
+            t_eq(get_last_error(), ERROR_NO_SUCH_USER)
+            // Null token -> ERROR_INVALID_HANDLE
+            let _ = guest_wr_u64(pi + 8u64, uname_w)
+            t_eq(t_call_h(mut s, DLL_USERENV, "LoadUserProfileW", Win64Args.from_regs(0u64, pi, 0u64, 0u64, 0u64)), 0u64)
+            t_eq(get_last_error(), ERROR_INVALID_HANDLE)
+            // Success W + foreign-SID unload rejected + valid unload + double-unload rejected
+            t_eq(t_call_h(mut s, DLL_USERENV, "LoadUserProfileW", Win64Args.from_regs(1u64, pi, 0u64, 0u64, 0u64)), 1u64)
+            let hprof = port_guest_mem.GuestMemSys.rd_u64(pi + 48u64)
+            t_eq(hprof, 0x0009_0004u64)
+            t_eq(t_call_h(mut s, DLL_USERENV, "UnloadUserProfile", Win64Args.from_regs(0x5555u64, hprof, 0u64, 0u64, 0u64)), 0u64)
+            t_eq(get_last_error(), ERROR_ACCESS_DENIED)
+            t_eq(t_call_h(mut s, DLL_USERENV, "UnloadUserProfile", Win64Args.from_regs(1u64, hprof, 0u64, 0u64, 0u64)), 1u64)
+            t_eq(t_call_h(mut s, DLL_USERENV, "UnloadUserProfile", Win64Args.from_regs(1u64, hprof, 0u64, 0u64, 0u64)), 0u64)
+            t_eq(get_last_error(), ERROR_INVALID_HANDLE)
+            // Success A + unload
+            let _ = guest_wr_u64(pi + 8u64, uname_a)
+            let _ = guest_wr_u64(pi + 48u64, 0u64)
+            t_eq(t_call_h(mut s, DLL_USERENV, "LoadUserProfileA", Win64Args.from_regs(1u64, pi, 0u64, 0u64, 0u64)), 1u64)
+            t_eq(t_call_h(mut s, DLL_USERENV, "UnloadUserProfile", Win64Args.from_regs(1u64, port_guest_mem.GuestMemSys.rd_u64(pi + 48u64), 0u64, 0u64, 0u64)), 1u64)
 
             // GetAppliedGPOListW
             let list_out = t_alloc(mut h, 8u64)

@@ -464,8 +464,10 @@ priv fn prompt_verify_all(state: DiagWmi1State, si: u64, hwnd: u64) -> bool need
 }
 
 priv fn prompt_fail(mut state: DiagWmi1State, si: u64, hwnd: u64, hr: i32) needs { DiagWmi1Host } {
-    state.prompt_sessions[si].phase = .Closed
-    state.prompt_sessions[si].accepted = false
+    if !(state.prompt_sessions[si].phase is .Closed) {
+        state.prompt_sessions[si].phase = .Closed
+        state.prompt_sessions[si].accepted = false
+    }
     if !state.prompt_sessions[si].ended_by_us {
         state.prompt_sessions[si].error = hr
         state.prompt_sessions[si].ended_by_us = true
@@ -474,8 +476,10 @@ priv fn prompt_fail(mut state: DiagWmi1State, si: u64, hwnd: u64, hr: i32) needs
 }
 
 priv fn prompt_cancel(mut state: DiagWmi1State, si: u64, hwnd: u64) needs { DiagWmi1Host } {
-    state.prompt_sessions[si].phase = .Closed
-    state.prompt_sessions[si].accepted = false
+    if !(state.prompt_sessions[si].phase is .Closed) {
+        state.prompt_sessions[si].phase = .Closed
+        state.prompt_sessions[si].accepted = false
+    }
     if !state.prompt_sessions[si].ended_by_us {
         state.prompt_sessions[si].ended_by_us = true
         let _ = DiagWmi1Host.end_dialog(hwnd, IDCANCEL.to_i64())
@@ -606,8 +610,21 @@ priv fn wer_prompt_dlg_proc(
             0i64
         }
         WM_CLOSE => { prompt_cancel(mut state, si, hwnd); 1i64 }
-        WM_DESTROY => { state.prompt_sessions[si].phase = .Closed; state.prompt_sessions[si].accepted = false; 0i64 }
-        WM_NCDESTROY => { state.prompt_sessions[si].phase = .Closed; state.prompt_sessions[si].accepted = false; state.prompt_sessions[si].hwnd = 0u64; 0i64 }
+        WM_DESTROY => {
+            if !(state.prompt_sessions[si].phase is .Closed) {
+                state.prompt_sessions[si].phase = .Closed
+                state.prompt_sessions[si].accepted = false
+            }
+            0i64
+        }
+        WM_NCDESTROY => {
+            if !(state.prompt_sessions[si].phase is .Closed) {
+                state.prompt_sessions[si].phase = .Closed
+                state.prompt_sessions[si].accepted = false
+            }
+            state.prompt_sessions[si].hwnd = 0u64
+            0i64
+        }
         _ => 0i64
     }
 }

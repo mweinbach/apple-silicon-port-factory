@@ -857,6 +857,12 @@ priv const SHELL32_DRAG_OVERRIDES: [str; 2] = [
     "DragQueryFileW"
 ]
 
+priv const USERENV_PROFILE_OVERRIDES: [str; 3] = [
+    "LoadUserProfileA"
+    "LoadUserProfileW"
+    "UnloadUserProfile"
+]
+
 priv fn init_and_register_w45(
     pa_range: Option<(u64, u64)>,
     mut reg: win32_abi_core.DllRegistry,
@@ -927,6 +933,10 @@ priv fn init_and_register_w45(
     let sh_idx = WSHARD_SHELL.to_u64()
     if (b.shard_loaded_mask & (1u32 << WSHARD_SHELL.to_u32())) != 0u32 && sh_idx < b.shard_exports.len() && !b.shard_exports[sh_idx].recs.is_empty() {
         apply_shard_dll_named_fn_overrides(mut reg, b.shard_exports[sh_idx], "shell32.dll", "shell32.dll", SHELL32_DRAG_OVERRIDES)
+    }
+    let sys_idx = WSHARD_SYSADMIN.to_u64()
+    if (b.shard_loaded_mask & (1u32 << WSHARD_SYSADMIN.to_u32())) != 0u32 && sys_idx < b.shard_exports.len() && !b.shard_exports[sys_idx].recs.is_empty() {
+        apply_shard_dll_named_fn_overrides(mut reg, b.shard_exports[sys_idx], "userenv.dll", "userenv.dll", USERENV_PROFILE_OVERRIDES)
     }
     backfill_w45_companion_ordinals(mut reg)
     true
@@ -1049,6 +1059,10 @@ priv fn append_w45_mapper_exports(
     let sh_idx = WSHARD_SHELL.to_u64()
     if sh_idx < cached.len() && !cached[sh_idx].recs.is_empty() {
         apply_shard_dll_named_eat_overrides(mut lists, cached[sh_idx], "shell32.dll", "shell32.dll", SHELL32_DRAG_OVERRIDES)
+    }
+    let sys_idx = WSHARD_SYSADMIN.to_u64()
+    if sys_idx < cached.len() && !cached[sys_idx].recs.is_empty() {
+        apply_shard_dll_named_eat_overrides(mut lists, cached[sys_idx], "userenv.dll", "userenv.dll", USERENV_PROFILE_OVERRIDES)
     }
     append_w45_companion_eat_ordinals(mut lists, reg)
 }

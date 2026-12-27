@@ -37,16 +37,28 @@ test "t3_diag_wmi_1_lease_fallback_unavailable_and_handled" {
         let z = Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)
         let submit_store_va = DISPATCH_BASE + (WER_BASE_ID + 77u64) * DISPATCH_STRIDE
         let submit_repl_va = DISPATCH_BASE + WER_REPL_BASE_OFFSET + 3u64 * DISPATCH_STRIDE
+        let prompt_va = DISPATCH_BASE + (WER_BASE_ID + 67u64) * DISPATCH_STRIDE
+        let upsell_va = DISPATCH_BASE + (WER_BASE_ID + 76u64) * DISPATCH_STRIDE
+        let prompt_dp = com_vtable_token(VT_PROMPT_DLG_PROC)
+        let upsell_dp = com_vtable_token(VT_UPSELL_DLG_PROC)
         provide { TestDiagWmi1Lease(slot.share()) } {
             assert try_dispatch_unlocked(DISPATCH_BASE, z) is .Fallback
             assert try_dispatch_unlocked(submit_store_va, z) is .StateUnavailable
             assert try_dispatch_unlocked(submit_repl_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(prompt_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(upsell_va, z) is .StateUnavailable
+            assert try_dispatch_unlocked(prompt_dp, z) is .StateUnavailable
+            assert try_dispatch_unlocked(upsell_dp, z) is .StateUnavailable
         }
         let st = DiagWmi1State.new()
         provide { TestDiagWmi1Lease(slot.share()) } {
             DiagWmi1StateLease.put(move st)
             assert try_dispatch_unlocked(submit_store_va, z) is .Handled(_)
             assert try_dispatch_unlocked(submit_repl_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(prompt_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(upsell_va, z) is .Handled(_)
+            assert try_dispatch_unlocked(prompt_dp, z) is .Handled(_)
+            assert try_dispatch_unlocked(upsell_dp, z) is .Handled(_)
             let .Some(back) = DiagWmi1StateLease.take() else {
                 assert false
                 return
@@ -55,6 +67,10 @@ test "t3_diag_wmi_1_lease_fallback_unavailable_and_handled" {
             DiagWmi1StateLease.put(move back)
             assert try_dispatch_unlocked(submit_store_va, z) is .Fallback
             assert try_dispatch_unlocked(submit_repl_va, z) is .Fallback
+            assert try_dispatch_unlocked(prompt_va, z) is .Fallback
+            assert try_dispatch_unlocked(upsell_va, z) is .Fallback
+            assert try_dispatch_unlocked(prompt_dp, z) is .Fallback
+            assert try_dispatch_unlocked(upsell_dp, z) is .Fallback
         }
         if slot.with({ m => m.with({ mut v => (try v.pop()).ok() }) }) is .Some(rem) {
             rem.destroy()

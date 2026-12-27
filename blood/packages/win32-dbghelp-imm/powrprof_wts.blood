@@ -32,6 +32,7 @@ pub const POWER_PLATFORM_ROLE_V2: u32 = 2
 pub const POWER_INFO_SYSTEM_POWER_CAPABILITIES: u32 = 4
 pub const POWER_INFO_SYSTEM_BATTERY_STATE: u32 = 5
 pub const POWER_INFO_PROCESSOR_INFORMATION: u32 = 11
+pub const POWER_INFO_SYSTEM_EXECUTION_STATE: u32 = 16
 
 /// Exact Windows ABI byte size of `PROCESSOR_POWER_INFORMATION` (6 x `ULONG`).
 pub const PROCESSOR_POWER_INFORMATION_SIZE: u64 = 24
@@ -98,16 +99,46 @@ pub fn power_determine_platform_role_ex(
     PLATFORM_ROLE_UNSPECIFIED
 }
 
+/// `CallNtPowerInformation(SystemExecutionState = 16)` with caller-supplied
+/// `EXECUTION_STATE` snapshot (`in_buf != 0 || in_len != 0 -> STATUS_INVALID_PARAMETER`,
+/// `out_buf == 0 || out_len < 4 -> STATUS_BUFFER_TOO_SMALL`).
+pub fn call_nt_power_information_exec_state(
+    input_buf: u64,
+    input_len: u32,
+    output_buf: u64,
+    output_len: u32,
+    exec_state: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if input_buf != 0u64 || input_len != 0u32 {
+        return STATUS_INVALID_PARAMETER
+    }
+    if output_buf == 0u64 || output_len < 4u32 {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    if !is_valid_guest_span(output_buf, 4u64) {
+        return STATUS_INVALID_PARAMETER
+    }
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0, exec_state)
+    if !guest_write_bytes(output_buf, buf) {
+        return STATUS_INVALID_PARAMETER
+    }
+    STATUS_SUCCESS
+}
+
 /// `CallNtPowerInformation(InformationLevel, InputBuffer, InputBufferLength,
 /// OutputBuffer, OutputBufferLength)`.
 pub fn call_nt_power_information(
     state: DbgImmState,
     level: u32,
-    _input_buf: u64,
-    _input_len: u32,
+    input_buf: u64,
+    input_len: u32,
     output_buf: u64,
     output_len: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if level == POWER_INFO_SYSTEM_EXECUTION_STATE {
+        return call_nt_power_information_exec_state(input_buf, input_len, output_buf, output_len, 0u32)
+    }
     if level == POWER_INFO_PROCESSOR_INFORMATION {
         let count = state.logical_cpus.to_u64()
         let required = count * PROCESSOR_POWER_INFORMATION_SIZE

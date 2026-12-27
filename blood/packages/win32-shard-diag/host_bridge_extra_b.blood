@@ -155,7 +155,20 @@ priv fn wd_setup_is_excluded_class(
 priv fn wd_setup_has_class_installer(
     class_guid: [u8; 16],
 ) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } fails { win32_setupapi_core.HostErr } {
-    let sub = "SYSTEM\\CurrentControlSet\\Control\\Class\\${wd_format_guid_braced(class_guid)}"
+    let braced = wd_format_guid_braced(class_guid)
+    match wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\CoDeviceInstallers", WB_KEY_READ) {
+        .Ok(hk) => {
+            defer { let _ = wb_reg_close(hk) }
+            match wb_reg_query_w(hk, .Some(braced.clone())) {
+                .Ok(_) => return true
+                .Err(e) if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND => {}
+                .Err(e) => fail win32_setupapi_core.HostErr.of(e)
+            }
+        }
+        .Err(e) if e == WB_ERR_FILE_NOT_FOUND || e == WB_ERR_PATH_NOT_FOUND => {}
+        .Err(e) => fail win32_setupapi_core.HostErr.of(e)
+    }
+    let sub = "SYSTEM\\CurrentControlSet\\Control\\Class\\${braced}"
     let hk = match wb_reg_open_w(WB_HKEY_LOCAL_MACHINE, sub, WB_KEY_READ) {
         .Ok(h) => h
         .Err(e) => {

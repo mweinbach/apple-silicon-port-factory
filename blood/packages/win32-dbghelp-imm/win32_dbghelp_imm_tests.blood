@@ -791,6 +791,23 @@ test "powrprof platform role power info scheme and notifications" {
         assert guest_rd_u8(out + 0x00) == .Some(1u8) // PowerButtonPresent
         assert guest_rd_u8(out + 0x07) == .Some(1u8) // SystemS5
 
+        // SystemExecutionState (level 16, 4 B): matches powrprof.rs validation + default 0
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_EXECUTION_STATE, out, 0u32, out, 4u32)
+            == STATUS_INVALID_PARAMETER
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_EXECUTION_STATE, 0, 1u32, out, 4u32)
+            == STATUS_INVALID_PARAMETER
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_EXECUTION_STATE, 0, 0u32, 0, 4u32)
+            == STATUS_BUFFER_TOO_SMALL
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_EXECUTION_STATE, 0, 0u32, out, 3u32)
+            == STATUS_BUFFER_TOO_SMALL
+        let _ = guest_wr_u32(out, 0xA5A5_5A5Au32)
+        assert call_nt_power_information(state, POWER_INFO_SYSTEM_EXECUTION_STATE, 0, 0u32, out, 4u32)
+            == STATUS_SUCCESS
+        assert guest_rd_u32(out) == .Some(0u32)
+        assert call_nt_power_information_exec_state(0, 0u32, out, 4u32, 0x8000_0003u32)
+            == STATUS_SUCCESS
+        assert guest_rd_u32(out) == .Some(0x8000_0003u32)
+
         // Unsupported class
         assert call_nt_power_information(state, 99u32, 0, 0u32, out, 64u32) == STATUS_NOT_IMPLEMENTED
 
