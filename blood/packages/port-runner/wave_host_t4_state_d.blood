@@ -179,7 +179,7 @@ priv fn t4s_dispatch_d(
                 st.input_events.lookup(tid) ?? 0u64
             } ?? 0u64
             if existing != 0u64 { return t4_ok(mut rep, existing) }
-            let ev_args: [u64; 4] = [0u64, 1u64, 0u64, 0u64]
+            let ev_args: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
             let ev = t4_call_export(ctx, "kernel32.dll", "CreateEventW", ev_args) ?? 0u64
             if ev != 0u64 {
                 let _ = t4s_with_state(ctx) { mut st => st.input_events.insert(tid, ev) }
@@ -513,6 +513,7 @@ priv fn t4s_dispatch_d2(
                 let page = (req.a0 & 0xFFFFu64).to_u16()
                 let usage = (req.a1 & 0xFFFFu64).to_u16()
                 let kind: u32 = if page == 0x0Du16 && usage == 0x05u16 { 5u32 } else { 1u32 }
+                let _ = st.dead_ptr_devices.remove(h)
                 st.ptr_devices.insert(h, T4sPtrDev { handle: h, page, usage, kind, max_contacts: 5u32, live_id: n, hidden })
                 (h, n)
             } ?? (0u64, 0u64)
@@ -587,7 +588,14 @@ priv fn t4s_dispatch_d2(
         }
         0xF5u64 => t4_ok(mut rep, 1u64)
         0xF6u64 | 0xFDu64 => {
-            let ok = t4s_with_state(ctx) { mut st => st.ptr_devices.remove(req.a0).is_some() } ?? false
+            if req.subop == 0xF6u64 && (req.flags & 1u16) != 0u16 {
+                let dead = t4s_with_state(ctx) { mut st => st.dead_ptr_devices.contains(req.a0) } ?? false
+                return t4_ok(mut rep, if dead { 1u64 } else { 0u64 })
+            }
+            let ok = t4s_with_state(ctx) { mut st =>
+                if req.a0 != 0u64 { let _ = st.dead_ptr_devices.insert(req.a0) }
+                st.ptr_devices.remove(req.a0).is_some()
+            } ?? false
             t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
         }
         0xF7u64 => t4_ok(mut rep, 0u64)

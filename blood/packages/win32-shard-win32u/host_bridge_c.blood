@@ -233,10 +233,20 @@ priv layer WaveWin32uCHost(
     fn input_pointer_proprietary_id(pid: u32, ov: u64) -> i32 { wb3d_input_pointer_proprietary_id(pid, ov) } // live
     fn input_set_brokered_foreground(h: u64) -> i32 { wb3d_input_set_brokered_foreground(h) } // live
     fn input_enable_gdi_scaled_dpi(h: u64, e: i32) -> i32 { wb3d_input_enable_gdi_scaled_dpi(h, e) } // live
-    fn input_enable_mouse_in_pointer(_h: u64, enable: i32) -> i32 {
-        wb_i32(wb_call("user32.dll", "EnableMouseInPointer", [wb_i32_u64(enable)]) ?? 0u64)
+    fn input_enable_mouse_in_pointer(h: u64, enable: i32) -> i32 {
+        wb_i32(wbw3b_call_ord("user32.dll", 2656u16, [h, wb_i32_u64(enable)]) ?? 0u64)
     } // live
     fn input_allow_set_foreground(pid: u32) -> i32 {
+        if pid != 0xFFFF_FFFFu32 && pid != wb_pid(0u32) {
+            let saved = win32_rt_base.tls_get_last_error()
+            let ph = wb_call("kernel32.dll", "OpenProcess", [0x1000u64, 0u64, pid.to_u64()]) ?? 0u64
+            if ph == 0u64 {
+                win32_rt_base.tls_set_last_error(87u32)
+                return 0i32
+            }
+            let _ = wb_call("kernel32.dll", "CloseHandle", [ph])
+            win32_rt_base.tls_set_last_error(saved)
+        }
         wb_i32(wb_call("user32.dll", "AllowSetForegroundWindow", [pid.to_u64()]) ?? 0u64)
     } // live
     fn input_set_wheel_routing_mode(mode: u32) -> i32 { wb3d_input_set_wheel_routing_mode(mode) } // live

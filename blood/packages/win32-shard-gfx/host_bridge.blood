@@ -124,11 +124,25 @@ priv fn bridge_t3_gfx_3(
     if gfx3_try_internal_bridge(sh.share(), mut st, req) is .Some(irep) {
         return irep
     }
+    let is_show_contact = req.va == win32_t3_gfx_3.DISPATCH_BASE + 63u64 * win32_t3_gfx_3.DISPATCH_STRIDE
+    let prev_frame: Option<u32> = if is_show_contact {
+        win32_t3_gfx_3.contact_frame(st, lo32(req.rcx))
+    } else {
+        .None
+    }
     provide { WaveWin32T3Gfx3Host(sh.share()) } {
         if gfx3_is_transition_va(req.va) {
             gfx3_drain_tab_targets(mut st)
         }
         let rep = dispatch_body_t3_gfx_3(mut st, req)
+        if is_show_contact && rep.rax == 0u64 {
+            let pid = lo32(req.rcx)
+            if win32_t3_gfx_3.contact_frame(st, pid) != prev_frame {
+                let saved = wh_last_err()
+                let _ = w25_comp_call(W25_COMP_SET_CONTACT_HIDDEN, pid.to_u64(), 0u64)
+                wh_set_last_err(saved)
+            }
+        }
         if gfx3_is_transition_va(req.va) {
             gfx3_drain_tab_targets(mut st)
         }

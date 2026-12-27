@@ -324,8 +324,20 @@ priv fn wave_op_user32(
         port_wave_abi.WAVE_OP_USER32_METRICS_SPI => match req.subop {
             0u64 => wave_call_export_op(h, "user32.dll", "GetSystemMetrics", req, mut rep)
             1u64 => wave_call_export_op(h, "user32.dll", "GetSysColor", req, mut rep)
-            2u64 => wave_call_export_op(h, "user32.dll", "SystemParametersInfoW", req, mut rep)
-            3u64 => wave_call_export_op(h, "user32.dll", "SystemParametersInfoA", req, mut rep)
+            2u64 | 3u64 => {
+                let act = req.a0 & 0xFFFF_FFFFu64
+                if act == 0x00AEu64 || act == 0x00AFu64 {
+                    let va: u64 = if act == 0x00AEu64 { 0xFFFF_4000_5402_0000u64 } else { 0xFFFF_4000_5402_0010u64 }
+                    if act == 0x00AEu64 {
+                        wave_call_va(h, va, [req.a1 & 0xFFFF_FFFFu64, req.a2], req, mut rep)
+                    } else {
+                        wave_call_va(h, va, [req.a1 & 0xFFFF_FFFFu64, req.a2, req.a3 & 0xFFFF_FFFFu64], req, mut rep)
+                    }
+                } else {
+                    let sym = if req.subop == 2u64 { "SystemParametersInfoW" } else { "SystemParametersInfoA" }
+                    wave_call_export_op(h, "user32.dll", sym, req, mut rep)
+                }
+            }
             4u64 => wave_call_export_op(h, "user32.dll", "AdjustWindowRectEx", req, mut rep)
             5u64 => wave_call_export_op(h, "user32.dll", "ClientToScreen", req, mut rep)
             6u64 => wave_call_export_op(h, "user32.dll", "ScreenToClient", req, mut rep)

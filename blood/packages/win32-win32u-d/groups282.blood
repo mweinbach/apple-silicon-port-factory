@@ -224,10 +224,11 @@ pub fn fn_nt_user_get_window_group_id(
         }
         0u32
     } else {
-        let .Some(info) = Win32uDHost.window_info(hwnd) else {
+        let .Some(_) = Win32uDHost.window_info(hwnd) else {
             return fail_bool(ERR_INVALID_WINDOW_HANDLE)
         }
-        if info.destroying { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
+        // Match `crates/win32-rt/src/misc/win32u/groups282.rs:436` (`with_live_window`):
+        // group ID remains readable during `WM_DESTROY`/`WM_NCDESTROY` until teardown.
         state.group_mgr.window_group.lookup(hwnd) ?? 0u32
     }
     if !guest_valid_nonnull(group_id_va, 4u64, true) || !wr_u32(group_id_va, gid) {

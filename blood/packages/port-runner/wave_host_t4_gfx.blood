@@ -395,13 +395,16 @@ priv fn wave_t4g_km_op(
     ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { RunnerHostServices } {
     match req.subop {
         65u64 => {
             let share_id = req.a0
             if share_id == 0u64 {
                 rep.ntstatus = T4G_ST_INVALID_PARAM
                 return port_wave_abi.WAVE_HOST_OK
+            }
+            if t4g_d11_is_km_share(share_id) {
+                return t4g_d11_km_open(ctx, share_id, mut rep)
             }
             let lid_opt = t4g_with_shared(ctx) { mut tbl =>
                 let lid = t4g_next_id(mut tbl, "w25:gfx:km_next")
@@ -444,6 +447,16 @@ priv fn wave_t4g_km_op(
                 rep.ntstatus = T4G_ST_INVALID_PARAM
                 rep.r0 = t4g_i32_u64(T4G_ST_INVALID_PARAM)
                 return port_wave_abi.WAVE_HOST_OK
+            }
+            let d11_km = t4g_with_shared<u64>(ctx) { mut tbl =>
+                if tbl.entries.get_view("w25:gfx:kml:$lid") is .Some(le) && le.flags == T4G_D11_KM_FLAG {
+                    le.native_val
+                } else {
+                    0u64
+                }
+            } ?? 0u64
+            if d11_km != 0u64 {
+                return t4g_d11_km_call(ctx, d11_km, true, want_key, timeout_ms, mut rep)
             }
             let (has_dl, dl, freq) = t4g_make_deadline(timeout_ms)
             loop {
@@ -504,6 +517,16 @@ priv fn wave_t4g_km_op(
                 rep.r0 = t4g_i32_u64(T4G_ST_INVALID_PARAM)
                 return port_wave_abi.WAVE_HOST_OK
             }
+            let d11_km = t4g_with_shared<u64>(ctx) { mut tbl =>
+                if tbl.entries.get_view("w25:gfx:kml:$lid") is .Some(le) && le.flags == T4G_D11_KM_FLAG {
+                    le.native_val
+                } else {
+                    0u64
+                }
+            } ?? 0u64
+            if d11_km != 0u64 {
+                return t4g_d11_km_call(ctx, d11_km, false, new_key, 0u32, mut rep)
+            }
             let res_opt = t4g_with_shared(ctx) { mut tbl =>
                 let .Some(le) = tbl.entries.get_view("w25:gfx:kml:$lid") else {
                     return (T4G_ST_INVALID_PARAM, 0u64, false)
@@ -538,6 +561,19 @@ priv fn wave_t4g_km_op(
         68u64 => {
             let lid = req.a0
             if lid == 0u64 { return port_wave_abi.WAVE_HOST_OK }
+            let d11_km = t4g_with_shared<u64>(ctx) { mut tbl =>
+                if tbl.entries.get_view("w25:gfx:kml:$lid") is .Some(le) && le.flags == T4G_D11_KM_FLAG {
+                    let kv = le.native_val
+                    let _ = tbl.entries.remove("w25:gfx:kml:$lid")
+                    kv
+                } else {
+                    0u64
+                }
+            } ?? 0u64
+            if d11_km != 0u64 {
+                t4g_d11_km_close(ctx, d11_km)
+                return port_wave_abi.WAVE_HOST_OK
+            }
             let res_opt = t4g_with_shared(ctx) { mut tbl =>
                 let .Some(le) = tbl.entries.remove("w25:gfx:kml:$lid") else {
                     return (0u64, false)
@@ -666,7 +702,7 @@ priv fn wave_op_t4_gfx(
         40u64 | 41u64 | 42u64 | 43u64 | 44u64 | 45u64 => wave_t4g_d3d12_op(ctx, req, mut rep)
         46u64 | 47u64 => wave_t4g_budget_op(ctx, req, mut rep)
         50u64 | 51u64 | 52u64 | 53u64 | 54u64 | 55u64 | 56u64 => wave_t4g_ddraw_op(ctx, req, mut rep)
-        60u64 | 61u64 | 62u64 | 63u64 => port_wave_abi.WAVE_HOST_NOT_SUPPORTED // D3D11 duplication not yet exposed in win32-d3d11
+        60u64 | 61u64 | 62u64 | 63u64 => wave_t4g_d3d11_dupl_op(ctx, req, mut rep)
         64u64 => wave_t4g_vblank_wait(ctx, req, mut rep)
         65u64 | 66u64 | 67u64 | 68u64 => wave_t4g_km_op(ctx, req, mut rep)
         69u64 => if req.a0 == 1u64 {

@@ -422,16 +422,17 @@ pub fn dwm_show_contact(
     S_OK
 }
 
-priv fn contact_draw(
-    dc: u64,
-    hwnd: u64,
-    pt: ContactSample,
-    flags: u32,
-    millis: u64,
-) -> bool needs { Win32T3Gfx3Host } {
-    let .Some(origin) = Win32T3Gfx3Host.client_origin_screen(hwnd) else { return true }
+/// Return the tracked `frame_id` for `pointer_id` when registered via `DwmShowContact`.
+pub fn contact_frame(st: Win32T3Gfx3State, pointer_id: u32) -> Option<u32> {
+    match st.contacts.lookup(pointer_id) {
+        .Some(fb) => .Some(fb.sample.frame)
+        .None => .None
+    }
+}
+
+priv fn contact_ring_radius(flags: u32, millis: u64) -> i32 {
     let pulse = (min_u64(millis, 150u64) / 25u64).to_i32()
-    let radius = if (flags & CONTACT_PEN_BARREL) != 0u32 {
+    if (flags & CONTACT_PEN_BARREL) != 0u32 {
         5i32
     } else if (flags & CONTACT_DOWN) != 0u32 {
         12i32 - pulse
@@ -442,6 +443,17 @@ priv fn contact_draw(
     } else {
         8i32
     }
+}
+
+priv fn contact_draw(
+    dc: u64,
+    hwnd: u64,
+    pt: ContactSample,
+    flags: u32,
+    millis: u64,
+) -> bool needs { Win32T3Gfx3Host } {
+    let .Some(origin) = Win32T3Gfx3Host.client_origin_screen(hwnd) else { return true }
+    let radius = contact_ring_radius(flags, millis)
     let x = sat_sub_i32(pt.x, origin.x)
     let y = sat_sub_i32(pt.y, origin.y)
     let .Some((w, h)) = Win32T3Gfx3Host.client_size(hwnd) else { return true }
@@ -803,5 +815,123 @@ pub fn flick_compose_desktop_guest(
     let now = interrupt_time_100ns()
     let comp = composition_enabled()
     flick_compose_desktop_at(mut st, cap_x, cap_y, width, height, mut buf.view_of_mut(), now, comp)
+    (try port_guest_mem.write_from(bits_va, buf.view_of())).is_ok()
+}
+
+priv fn contact_compose_desktop_at(
+    st: Win32T3Gfx3State,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    mut dib: [u8],
+    now: u64,
+) -> bool needs { Win32T3Gfx3Host } {
+    if st.contacts.is_empty() { return false }
+    let col = Win32T3Gfx3Host.get_sys_color(13i32)
+    let cr = (col & 0xFFu32).to_u8()
+    let cg = ((col >> 8u32) & 0xFFu32).to_u8()
+    let cb = ((col >> 16u32) & 0xFFu32).to_u8()
+    let w_u = width.to_u64()
+    let cx0 = cap_x.to_i64()
+    let cy0 = cap_y.to_i64()
+    let cx1 = cx0 + width.to_i64()
+    let cy1 = cy0 + height.to_i64()
+    let drew = false
+    for id in st.contacts.keys_view() {
+        let .Some(fb) = st.contacts.lookup(id) else { continue }
+        let .Some(w) = live_window(fb.sample.target) else { continue }
+        if w.generation != fb.generation || w.native || !w.visible || w.minimized { continue }
+        if Win32T3Gfx3Host.win32u_is_contact_hidden(id) { continue }
+        let .Some(cur) = contact_sample(id) else { continue }
+        let events = contact_active_events(fb, cur)
+        if events == 0u32 { continue }
+        let millis = sat_sub_u64(now, fb.start_100ns) / 10_000u64
+        let rad = contact_ring_radius(events, millis)
+        let rad64 = rad.to_i64()
+        let px = cur.x.to_i64()
+        let py = cur.y.to_i64()
+        let bl = if w.rect.left < w.rect.right { w.rect.left.to_i64() } else { cx0 }
+        let bt = if w.rect.top < w.rect.bottom { w.rect.top.to_i64() } else { cy0 }
+        let br = if w.rect.left < w.rect.right { w.rect.right.to_i64() } else { cx1 }
+        let bb = if w.rect.top < w.rect.bottom { w.rect.bottom.to_i64() } else { cy1 }
+        let x0 = std.num.max(std.num.max(px - rad64, bl), cx0)
+        let y0 = std.num.max(std.num.max(py - rad64, bt), cy0)
+        let x1 = std.num.min(std.num.min(px + rad64 + 1i64, br), cx1)
+        let y1 = std.num.min(std.num.min(py + rad64 + 1i64, bb), cy1)
+        if x0 >= x1 || y0 >= y1 { continue }
+        let sy = y0
+        while sy < y1 {
+            let dy = (sy - py).to_i32()
+            let row = (sy - cy0).cast_unsigned() * w_u * 4u64
+            let sx = x0
+            while sx < x1 {
+                let dx = (sx - px).to_i32()
+                let d2 = dx * dx + dy * dy
+                let alpha: u8 = if d2 > rad * rad {
+                    0u8
+                } else if d2 >= (rad - 2i32) * (rad - 2i32) {
+                    224u8
+                } else {
+                    64u8
+                }
+                if alpha != 0u8 {
+                    let off = row + (sx - cx0).cast_unsigned() * 4u64
+                    let inv = (255u8 - alpha).to_u32()
+                    let sb = premul_u8(cb, alpha).to_u32()
+                    let sg = premul_u8(cg, alpha).to_u32()
+                    let sr = premul_u8(cr, alpha).to_u32()
+                    dib[off] = min_u32(sb + (dib[off].to_u32() * inv + 127u32) / 255u32, 255u32).to_u8()
+                    dib[off + 1u64] = min_u32(sg + (dib[off + 1u64].to_u32() * inv + 127u32) / 255u32, 255u32).to_u8()
+                    dib[off + 2u64] = min_u32(sr + (dib[off + 2u64].to_u32() * inv + 127u32) / 255u32, 255u32).to_u8()
+                    dib[off + 3u64] = 0xFFu8
+                    drew = true
+                }
+                sx += 1i64
+            }
+            sy += 1i64
+        }
+    }
+    drew
+}
+
+/// Composite active flick glyphs and non-hidden contact rings onto a guest BGRA
+/// desktop capture buffer (`O(1)` no-op when neither overlay is active).
+pub fn overlay_compose_desktop_guest(
+    mut st: Win32T3Gfx3State,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    bits_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    if st.destroyed || (st.active_flick.is_none() && st.contacts.is_empty())
+        || bits_va == 0u64 || width == 0u32 || height == 0u32
+    {
+        return false
+    }
+    let .Some(px) = checked_mul64(width.to_u64(), height.to_u64()) else { return false }
+    let .Some(total) = checked_mul64(px, 4u64) else { return false }
+    if total > 64u64 * 1024u64 * 1024u64 || !is_accessible(bits_va, total, true) {
+        return false
+    }
+    let buf = Vec.zeroed_u8(total)
+    if (try port_guest_mem.read_into(bits_va, mut buf.view_of_mut())).is_err() {
+        return false
+    }
+    let saved = get_last_error()
+    defer set_last_error(saved)
+    let now = interrupt_time_100ns()
+    let comp = composition_enabled()
+    let had_flick = st.active_flick.is_some()
+    if had_flick {
+        flick_compose_desktop_at(mut st, cap_x, cap_y, width, height, mut buf.view_of_mut(), now, comp)
+    }
+    let drew_contact = if comp {
+        contact_compose_desktop_at(st, cap_x, cap_y, width, height, mut buf.view_of_mut(), now)
+    } else {
+        false
+    }
+    if !had_flick && !drew_contact { return false }
     (try port_guest_mem.write_from(bits_va, buf.view_of())).is_ok()
 }

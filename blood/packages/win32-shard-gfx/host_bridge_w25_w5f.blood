@@ -248,7 +248,7 @@ priv fn gfx3_try_internal_bridge(
                 let cy = lo32(req.rcx >> 32u64).cast_signed()
                 let w = lo32(req.rdx)
                 let h = lo32(req.rdx >> 32u64)
-                if win32_t3_gfx_3.flick_compose_desktop_guest(mut st, cx, cy, w, h, req.r8) {
+                if win32_t3_gfx_3.overlay_compose_desktop_guest(mut st, cx, cy, w, h, req.r8) {
                     1u64
                 } else {
                     0u64
@@ -451,4 +451,34 @@ priv fn w25_w5f_ddraw_surface_realloc(
         .Some(1u64) => .OutOfMemory
         _ => w25_ddraw_surface_realloc(surface_id, total_bytes, alloc_type, pitch_or_size, height)
     }
+}
+
+priv fn gfx3_contact_feedback_disabled(pointer_id: u32) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = wh_last_err()
+    defer wh_set_last_err(saved)
+    let .Some(gpi_va) = wh_resolve("user32.dll", "GetPointerInfo") else { return false }
+    let .Some(sc) = wh_scratch_alloc(96u64) else { return false }
+    let ok = (wh_call_va(gpi_va, [pointer_id.to_u64(), sc.addr]) ?? 0u64) != 0u64
+    let pt = if ok { port_guest_mem.GuestMemSys.rd_u32(sc.addr) } else { 0u32 }
+    let target = if ok { port_guest_mem.GuestMemSys.rd_u64(sc.addr + 24u64) } else { 0u64 }
+    wh_scratch_free(sc)
+    if !ok || target == 0u64 { return false }
+    // `FEEDBACK_TOUCH_CONTACTVISUALIZATION = 1` (bit 2), `FEEDBACK_PEN_BARRELVISUALIZATION = 2` (bit 3).
+    let bit: u64 = if pt == 2u32 { 2u64 } else if pt == 3u32 { 3u64 } else { return false }
+    let mask = 1u64 << bit
+    let anc_va = wh_resolve("user32.dll", "GetAncestor")
+    let cur = target
+    for _ in 0u64..64u64 {
+        if wh_shared_lookup(W25_SHK_WIN_FLAGS, cur) is .Some((pm, vm)) {
+            if (pm & mask) != 0u64 { return (vm & mask) == 0u64 }
+        }
+        let .Some(ava) = anc_va else { break }
+        let next = wh_call_va(ava, [cur, 1u64]) ?? 0u64
+        if next == 0u64 || next == cur || next == 0x0001_0000u64 { break }
+        cur = next
+    }
+    false
 }

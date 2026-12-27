@@ -20,8 +20,9 @@ priv const WB_SHK_W25_VBLANK_ARM: u64 = 0x2504_00ECu64
 priv const WB_SHK_W25_TOKEN_SEC_H: u64 = 0x2504_00EDu64
 // Reserved `wwin32u` shared-handle kind (`0x2504_00F0..=0x2504_00FF`): `Enum{WindowStations,Desktops}W` accumulator.
 priv const WB_SHK_W25_STA_ENUM: u64 = 0x2504_00F0u64
-// Existing coordinated `wuser32` key (`win32-shard-user32/host_bridge_v2.blood:14` `WB_SHK_U32_DISP_SUPPRESS`).
+// Existing coordinated `wuser32` keys (`win32-shard-user32/host_bridge_v2.blood:14`, `host_bridge_w25_u32.blood:12`).
 priv const WB_SHK_W2F_U32_DISP_SUPPRESS: u64 = 0x5755_0003u64
+priv const WB_SHK_U32_W25_CALLPROC_ALIAS: u64 = 0x4750_1047u64
 priv const WB_ST_W25_UNSUCCESSFUL: i32 = -0x3FFF_FFFFi32
 priv const WB_ST_W25_NOACCESS: i32 = -0x3FFF_FFFBi32
 // Internal `t4_state.thread_work` selector bits (not guest handle tags; bits 48..49).
@@ -953,7 +954,32 @@ priv fn wb_w25_sb_get_parms(
     wb_w25_write_scroll_info(info, cb, mask, mn, mx, pg, ps, tr)
 }
 
+priv fn wb5f_clear_start_glass(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    provide { WaveWin32uCoreHost(sh.share()) } {
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, WB_SIB_TIMEOUT_NS) {
+                .Claimed { lease, value } => {
+                    if !value.is_empty() {
+                        win32_win32u_core.on_message_pump_entered(mut value[0u64])
+                    }
+                    tbl.release<Vec<win32_win32u_core.Win32uCoreState>>(SLOT_WIN32U_CORE, move lease, move value)
+                }
+                .Invalid | .Reentrant | .Contended => {}
+            }
+        }
+    }
+    let _ = wb3e_comp_bool(0x0Du64, 1u16, [0u64, 0u64, 0u64, 0u64, 0u64])
+}
+
 priv fn wb_w25_real_internal_get_msg(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     out: u64, hwnd: u64, min_m: u64, max_m: u64, flags: u64, is_get: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let fail_r = if is_get != 0u64 { 0xFFFF_FFFFu64 } else { 0u64 }
@@ -965,6 +991,7 @@ priv fn wb_w25_real_internal_get_msg(
         win32_rt_base.tls_set_last_error(WB_ERR_NOACCESS)
         return fail_r
     }
+    wb5f_clear_start_glass(sh)
     if is_get == 0u64 {
         return wb_fwd(port_wave_abi.WAVE_OP_USER32_MSG_PUMP, 0u64, [out, hwnd, min_m, max_m, flags]) ?? 0u64
     }
@@ -1019,4 +1046,133 @@ priv fn wb_w25_complete_visual_capture(
             }
         }
     }
+}
+
+priv const WB5F_VIS_CONTACT_STRIDE: u64 = 48u64
+priv const WB5F_VIS_MAX_CONTACTS: u64 = 256u64
+priv const WB5F_PF_INRANGE: u32 = 0x0000_0002u32
+priv const WB5F_PF_CANCELED: u32 = 0x0000_8000u32
+priv const WB5F_PF_DOWN: u32 = 0x0001_0000u32
+
+priv fn wb5f_win32u_c_visual_frame(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    ptr_va: u64,
+    count_raw: u64,
+) -> UnlockedDispatchOutcome needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+    win32_win32u_c.Win32uCStateLease,
+} {
+    let count = std.num.min(count_raw, WB5F_VIS_MAX_CONTACTS)
+    if ptr_va == 0u64 || count == 0u64 {
+        return .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
+    }
+    let contacts: Vec<win32_win32u_c.VisualContact> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        let base = ptr_va + i * WB5F_VIS_CONTACT_STRIDE
+        let raw = Vec.zeroed_u8(WB5F_VIS_CONTACT_STRIDE)
+        if (try port_guest_mem.read_into(base, mut raw.view_of_mut())).is_err() {
+            break
+        }
+        let rv = raw.view_of()
+        let pid = std.bytes.load_u32_le(rv, 0u64)
+        let kind = std.bytes.load_u32_le(rv, 4u64)
+        let source = std.bytes.load_u64_le(rv, 8u64)
+        let target = std.bytes.load_u64_le(rv, 16u64)
+        let px = std.bytes.load_u32_le(rv, 24u64).cast_signed()
+        let py = std.bytes.load_u32_le(rv, 28u64).cast_signed()
+        let flags = std.bytes.load_u32_le(rv, 32u64)
+        let fb = std.bytes.load_u32_le(rv, 36u64)
+        let barrel = rv[40u64] != 0u8
+        contacts.push(win32_win32u_c.VisualContact {
+            pointer_id: pid
+            source
+            kind
+            target
+            pixel: win32_win32u_c.Point { x: px, y: py }
+            flags
+            barrel
+            feedback_mode: fb
+        })
+        let stays = (flags & (WB5F_PF_INRANGE | WB5F_PF_CANCELED)) == WB5F_PF_INRANGE
+        if !stays || (flags & WB5F_PF_DOWN) != 0u32 {
+            let _ = wb3e_comp_u64(0xFFu64, 0u16, [pid.to_u64(), 0u64])
+        }
+    }
+    let .Some(st) = win32_win32u_c.Win32uCStateLease.take() else {
+        return .StateUnavailable
+    }
+    provide { WaveWin32uCHost(sh.share()) } {
+        win32_win32u_c.visual_on_pointer_frame(mut st, contacts.view_of())
+    }
+    win32_win32u_c.Win32uCStateLease.put(move st)
+    .Replied(port_wave_abi.WaveCallReply.continue_rax(1u64))
+}
+
+priv fn wb5f_win32u_c_hide_pointer_contact(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_win32u_c.Win32uCState,
+    req: port_wave_abi.WaveCallReq,
+) -> port_wave_abi.WaveCallReply needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let pid = wb_u32(req.rcx)
+    if pid < 2u32 || pid > 0xFFFFu32 {
+        win32_rt_base.tls_set_last_error(87u32)
+        return port_wave_abi.WaveCallReply.continue_rax(0u64)
+    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let va = wb_alloc(96u64)
+    let live_contact: Option<win32_win32u_c.VisualContact> = if va != 0u64 {
+        let ok = (wb_call("user32.dll", "GetPointerInfo", [pid.to_u64(), va]) ?? 0u64) != 0u64
+        let out: Option<win32_win32u_c.VisualContact> = if ok {
+            let kind = port_guest_mem.GuestMemSys.rd_u32(va + 0u64)
+            let out_pid = port_guest_mem.GuestMemSys.rd_u32(va + 4u64)
+            let flags = port_guest_mem.GuestMemSys.rd_u32(va + 12u64)
+            let src = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+            let target = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+            let px = port_guest_mem.GuestMemSys.rd_u32(va + 32u64).cast_signed()
+            let py = port_guest_mem.GuestMemSys.rd_u32(va + 36u64).cast_signed()
+            let stays = (flags & (WB5F_PF_INRANGE | WB5F_PF_CANCELED)) == WB5F_PF_INRANGE
+            let src_dead = src != 0u64 && wb3e_comp_u64(0xF6u64, 1u16, [src]) != 0u64
+            let win_live = if target != 0u64 {
+                if wb_window_snap(target) is .Some(ws) { !ws.destroying && !ws.message_only } else { false }
+            } else {
+                false
+            }
+            if (kind == 2u32 || kind == 3u32) && out_pid == pid && stays && !src_dead && win_live {
+                .Some(win32_win32u_c.VisualContact {
+                    pointer_id: pid
+                    source: src
+                    kind
+                    target
+                    pixel: win32_win32u_c.Point { x: px, y: py }
+                    flags
+                    barrel: false
+                    feedback_mode: 1u32
+                })
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        wb_free(va, 96u64)
+        out
+    } else {
+        .None
+    }
+    let sync_arr: [win32_win32u_c.VisualContact; 1] = match live_contact {
+        .Some(c) => [c]
+        .None => [win32_win32u_c.VisualContact { pointer_id: pid, flags: 0u32 }]
+    }
+    let rep = provide { WaveWin32uCHost(sh.share()) } {
+        win32_win32u_c.visual_on_pointer_frame(mut st, sync_arr)
+        dispatch_body_win32u_c(mut st, req)
+    }
+    let hid: u64 = if (rep.rax & 0xFFFF_FFFFu64) != 0u64 { 1u64 } else { 0u64 }
+    let _ = wb3e_comp_u64(0xFFu64, 0u16, [pid.to_u64(), hid])
+    rep
 }
