@@ -104,20 +104,6 @@ pub struct HostTrustResult {
     pub encrypted_hash: Vec<u8> = []
 }
 
-/// Result of `MsiCoreHost.host_get_database_primary_keys`.
-@derive(Eq, Show)
-pub struct HostPrimaryKeys {
-    pub status: u32 = ERROR_INVALID_HANDLE
-    pub keys: Vec<str> = []
-}
-
-/// Result of `MsiCoreHost.host_get_db_property`.
-@derive(Eq, Show)
-pub struct HostStringResult {
-    pub status: u32 = ERROR_INVALID_HANDLE
-    pub value: str = ""
-}
-
 /// Result of `MsiCoreHost.pe_file_checksums`.
 @derive(Copy, Default, Eq, Show)
 pub struct HostChecksums {
@@ -158,14 +144,6 @@ pub struct HostMsgBox {
     pub button: u32 = 0u32
 }
 
-/// Summary property value passed across `MsiCoreHost` for `win32-msi` handles.
-@derive(Eq, Show)
-pub enum HostSummaryVal {
-    Int(i32)
-    Str(str)
-    FileTime(u64)
-}
-
 pub service MsiCoreHost default MsiCoreHost.Unavailable {
     // Memory, TEB, thread, environment, shell folders
     fn is_inaccessible(va: u64, bytes: u64, write: bool) -> bool
@@ -192,21 +170,7 @@ pub service MsiCoreHost default MsiCoreHost.Unavailable {
     fn log_write(sink_id: u64, line: str, flush: bool) -> bool
     fn log_close(sink_id: u64)
 
-    // External `win32-msi` handle bridge (for handles with kind tags 1..=5)
-    fn host_open_database_ro(guest_path: str) -> u32
-    fn host_get_database_bytes(h_db: u32) -> Option<Vec<u8>>
-    fn host_get_database_path(h_db: u32) -> Option<str>
-    fn host_commit_database(h_db: u32) -> u32
-    fn host_get_database_primary_keys(h_db: u32, table: str) -> HostPrimaryKeys
-    fn host_is_table_persistent(h_db: u32, table: str) -> i32
-    fn host_get_db_property(h_db: u32, name: str) -> HostStringResult
-    fn host_set_db_property(h_db: u32, name: str, value: Option<str>) -> u32
-    fn host_record_reset_stream(h_rec: u32, field: u32) -> u32
-    fn host_record_check_stream_field(h_rec: u32, field: u32) -> u32
-    fn host_record_set_stream(h_rec: u32, field: u32, data: [u8]) -> u32
-    fn host_summary_set_property(h_si: u32, prop_id: u32, vt: u32, val: HostSummaryVal) -> u32
-    fn host_summary_persist(h_si: u32) -> u32
-    fn host_alloc_record(fields: [str]) -> u32
+    // Cross-slice `win32-msi-c` view handle close bridge
     fn host_close_handle(h: u32) -> u32
 
     // Cross-slice `win32-msi-b` (0x59) and `win32-msi-c` (0x5A) hooks
@@ -302,24 +266,6 @@ pub layer MsiCoreHost.Unavailable: MsiCoreHost needs { port_guest_mem.GuestMemSy
     fn log_write(_sink_id: u64, _line: str, _flush: bool) -> bool { false }
     fn log_close(_sink_id: u64) {}
 
-    fn host_open_database_ro(_guest_path: str) -> u32 { 0u32 }
-    fn host_get_database_bytes(_h_db: u32) -> Option<Vec<u8>> { .None }
-    fn host_get_database_path(_h_db: u32) -> Option<str> { .None }
-    fn host_commit_database(_h_db: u32) -> u32 { ERROR_INVALID_HANDLE }
-    fn host_get_database_primary_keys(_h_db: u32, _table: str) -> HostPrimaryKeys {
-        HostPrimaryKeys {}
-    }
-    fn host_is_table_persistent(_h_db: u32, _table: str) -> i32 { MSICONDITION_ERROR }
-    fn host_get_db_property(_h_db: u32, _name: str) -> HostStringResult { HostStringResult {} }
-    fn host_set_db_property(_h_db: u32, _name: str, _value: Option<str>) -> u32 { ERROR_INVALID_HANDLE }
-    fn host_record_reset_stream(_h_rec: u32, _field: u32) -> u32 { ERROR_INVALID_HANDLE }
-    fn host_record_check_stream_field(_h_rec: u32, _field: u32) -> u32 { ERROR_INVALID_HANDLE }
-    fn host_record_set_stream(_h_rec: u32, _field: u32, _data: [u8]) -> u32 { ERROR_INVALID_HANDLE }
-    fn host_summary_set_property(_h_si: u32, _prop_id: u32, _vt: u32, _val: HostSummaryVal) -> u32 {
-        ERROR_INVALID_HANDLE
-    }
-    fn host_summary_persist(_h_si: u32) -> u32 { ERROR_INVALID_HANDLE }
-    fn host_alloc_record(_fields: [str]) -> u32 { 0u32 }
     fn host_close_handle(_h: u32) -> u32 { ERROR_INVALID_HANDLE }
 
     fn automation_busy() -> bool { false }

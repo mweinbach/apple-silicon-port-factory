@@ -189,12 +189,25 @@ priv struct CheckedBstr {
     alloc_size: u64
     byte_len: u64
     span: CheckedSpan
+    is_com: bool
+}
+
+priv fn checked_block_size(base: u64) -> Option<(u64, bool)> needs { PdhPerfExtHost } {
+    if process_block_size(base) is .Some(sz) {
+        return .Some((sz, false))
+    }
+    if base != 0u64 {
+        if PdhPerfExtHost.com_heap_size(base) is .Some(sz) {
+            return .Some((sz, true))
+        }
+    }
+    .None
 }
 
 priv fn check_bstr(ptr: u64) -> Option<CheckedBstr> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
     if ptr < 4u64 { return .None }
     let base = ptr - 4u64
-    let .Some(alloc_size) = process_block_size(base) else { return .None }
+    let .Some((alloc_size, is_com)) = checked_block_size(base) else { return .None }
     if alloc_size < 6u64 { return .None }
     let .Some(sp) = capture_span(base, alloc_size, false) else { return .None }
     let byte_len = rd_u32(base).to_u64()
@@ -206,18 +219,23 @@ priv fn check_bstr(ptr: u64) -> Option<CheckedBstr> needs { port_guest_mem.Guest
         if rd_u8(base + 4u64 + byte_len + i) != 0u8 { return .None }
     }
     if !span_valid(sp) { return .None }
-    .Some(CheckedBstr { base, alloc_size, byte_len, span: sp })
+    .Some(CheckedBstr { base, alloc_size, byte_len, span: sp, is_com })
 }
 
 priv fn free_checked_bstr(ptr: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
     if check_bstr(ptr) is .Some(cb) {
-        let _ = PdhPerfExtHost.process_heap_free(cb.base)
+        if cb.is_com {
+            PdhPerfExtHost.com_bstr_free(ptr)
+        } else {
+            let _ = PdhPerfExtHost.process_heap_free(cb.base)
+        }
     }
 }
 
 priv struct CheckedSafeArrayDesc {
     alloc_base: u64
     alloc_size: u64
+    is_com: bool
     hidden_vt: u32
     raw_block: Vec<u8>
     dims: u64
@@ -233,7 +251,7 @@ priv struct CheckedSafeArrayDesc {
 priv fn read_safearray_desc(psa: u64) -> Option<CheckedSafeArrayDesc> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
     if psa < SAFEARRAY_HIDDEN_SIZE { return .None }
     let alloc_base = psa - SAFEARRAY_HIDDEN_SIZE
-    let .Some(alloc_size) = process_block_size(alloc_base) else { return .None }
+    let .Some((alloc_size, is_com)) = checked_block_size(alloc_base) else { return .None }
     let total_hdr = SAFEARRAY_HIDDEN_SIZE + SAFEARRAY_DESC_SIZE
     if alloc_size < total_hdr { return .None }
     let .Some(sp) = capture_span(alloc_base, alloc_size, false) else { return .None }
@@ -248,7 +266,7 @@ priv fn read_safearray_desc(psa: u64) -> Option<CheckedSafeArrayDesc> needs { po
     let count = le_u32(raw.view_of(), 40u64).to_u64()
     let lbound = le_i32(raw.view_of(), 44u64)
     .Some(CheckedSafeArrayDesc {
-        alloc_base, alloc_size, hidden_vt, raw_block: move raw,
+        alloc_base, alloc_size, is_com, hidden_vt, raw_block: move raw,
         dims, features, elem_sz, locks, data, count, lbound, span: sp
     })
 }
@@ -290,14 +308,23 @@ priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
     true
 }
 
+@derive(Copy, Eq, Show)
+priv struct CheckedBstrElem {
+    idx: u64
+    ptr: u64
+    base: u64
+    is_com: bool
+}
+
 priv fn destroy_checked_safearray(psa: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
     if psa == 0u64 { return }
     let .Some(desc) = read_safearray_desc(psa) else { return }
     if !validate_safearray_desc(desc) { return }
     let data_deleted = (desc.features & FADF_DATADELETED) != 0u16
-    let bstr_bases: Vec<u64> = []
+    let bstr_elems: Vec<CheckedBstrElem> = []
     let raw_ptrs: Vec<u8> = []
     let data_sp_opt: Option<(CheckedSpan, u64)> = .None
+    let data_is_com = false
 
     if !data_deleted && desc.data != 0u64 {
         let .Some(data_bytes) = checked_mul64(desc.count, desc.elem_sz) else { return }
@@ -305,8 +332,9 @@ priv fn destroy_checked_safearray(psa: u64) needs { port_guest_mem.GuestMemSys, 
             return
         }
         if ranges_overlap(desc.data, data_bytes, desc.alloc_base, desc.alloc_size) { return }
-        let .Some(dsz) = process_block_size(desc.data) else { return }
-        if dsz != data_bytes { return }
+        let .Some((dsz, dcom)) = checked_block_size(desc.data) else { return }
+        if dsz != data_bytes || dcom != desc.is_com { return }
+        data_is_com = dcom
         let .Some(dsp) = capture_span(desc.data, data_bytes, false) else { return }
         if (desc.features & FADF_BSTR) != 0u16 {
             raw_ptrs = rd_bytes(desc.data, data_bytes)
@@ -324,7 +352,7 @@ priv fn destroy_checked_safearray(psa: u64) needs { port_guest_mem.GuestMemSys, 
                 {
                     return
                 }
-                bstr_bases.push(cb.base)
+                bstr_elems.push(CheckedBstrElem { idx: i, ptr, base: cb.base, is_com: cb.is_com })
             }
         }
         data_sp_opt = .Some((dsp, data_bytes))
@@ -341,10 +369,30 @@ priv fn destroy_checked_safearray(psa: u64) needs { port_guest_mem.GuestMemSys, 
         }
     }
 
-    for i in 0u64..bstr_bases.len() {
-        if !PdhPerfExtHost.process_heap_free(bstr_bases[i]) { return }
+    if desc.is_com {
+        for i in 0u64..bstr_elems.len() {
+            let el = bstr_elems[i]
+            if !el.is_com {
+                if !PdhPerfExtHost.process_heap_free(el.base) { return }
+                let slot_va = desc.data + el.idx * 8u64
+                if PdhPerfExtHost.is_accessible(slot_va, 8u64, true) {
+                    wr_u64(slot_va, 0u64)
+                }
+            }
+        }
+        let _ = PdhPerfExtHost.com_safearray_destroy(psa)
+        return
     }
-    if !data_deleted && desc.data != 0u64 {
+
+    for i in 0u64..bstr_elems.len() {
+        let el = bstr_elems[i]
+        if el.is_com {
+            PdhPerfExtHost.com_bstr_free(el.ptr)
+        } else if !PdhPerfExtHost.process_heap_free(el.base) {
+            return
+        }
+    }
+    if !data_deleted && desc.data != 0u64 && !data_is_com {
         if !PdhPerfExtHost.process_heap_free(desc.data) { return }
     }
     let _ = PdhPerfExtHost.process_heap_free(desc.alloc_base)

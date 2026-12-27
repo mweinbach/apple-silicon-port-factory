@@ -276,7 +276,13 @@ pub fn export_id_from_va(va: u64) -> Option<u64> {
 }
 
 pub fn is_export_va(va: u64) -> bool { export_id_from_va(va).is_some() }
-pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) }
+
+/// Return `true` iff `va` lies on a 16-byte-aligned internal W25 bridge token.
+pub fn is_internal_w25_va(va: u64) -> bool {
+    va >= INTERNAL_W25_BASE && va < INTERNAL_W25_END && ((va - INTERNAL_W25_BASE) % DISPATCH_STRIDE) == 0u64
+}
+
+pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) || is_internal_w25_va(va) }
 
 // ---------------------------------------------------------------------------
 // `DllRegistry` registration
@@ -362,6 +368,35 @@ pub fn dispatch_by_id(
     }
 }
 
+priv fn read_guid_arg(addr: u64) -> Result<[u8; 16], u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
+    if !host_accessible(addr, GUID_SIZE, false) { return .Err(ERROR_NOACCESS) }
+    let .Some(g) = read_guid(addr) else { return .Err(ERROR_NOACCESS) }
+    .Ok(g.to_le_bytes())
+}
+
+priv fn dispatch_internal_w25(
+    mut st: DevStor2State,
+    slot: u64,
+    a: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    match slot {
+        0u64 => scheme_active_guid(st, a.rcx, a.rdx).to_u64()
+        1u64 => scheme_index(st, .Ac, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)).to_u64()
+        2u64 => cm_apply(mut st).to_u64()
+        3u64 => match read_guid_arg(a.rcx) {
+            .Ok(b) => cm_delete(mut st, b).to_u64()
+            .Err(e) => e.to_u64()
+        }
+        4u64 => match read_guid_arg(a.rcx) {
+            .Ok(b) => cm_restore_default(mut st, b).to_u64()
+            .Err(e) => e.to_u64()
+        }
+        5u64 => cm_restore_all(mut st).to_u64()
+        _ => ERROR_INVALID_FUNCTION.to_u64()
+    }
+}
+
 pub fn dispatch_va_at_with_host(
     mut st: DevStor2State,
     base: u64,
@@ -370,6 +405,10 @@ pub fn dispatch_va_at_with_host(
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
     if st.destroyed { return .None }
+    if base == DISPATCH_BASE && stride == DISPATCH_STRIDE && is_internal_w25_va(va) {
+        let slot = (va - INTERNAL_W25_BASE) / DISPATCH_STRIDE
+        return .Some(dispatch_internal_w25(mut st, slot, a))
+    }
     let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
     .Some(dispatch_export_id(mut st, id, a))
 }

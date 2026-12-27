@@ -8,6 +8,11 @@ namespace win32_shard_ntdll
 priv const WH_POW_SCHEMES: str = "SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes"
 priv const WH_POW_OVERRIDES: str = "SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings"
 priv const WH_POW_BALANCED: str = "381b4222-f694-41f0-9685-ff5bb260df2e"
+// `win32_t3_dev_stor_2.INTERNAL_W25_BASE` (slot `0xB4`) slots `2..6`.
+priv const WH_POW_W25_APPLY_VA: u64 = 0xFFFF_4000_B402_0020u64
+priv const WH_POW_W25_DELETE_VA: u64 = 0xFFFF_4000_B402_0030u64
+priv const WH_POW_W25_RESTORE_DEFAULT_VA: u64 = 0xFFFF_4000_B402_0040u64
+priv const WH_POW_W25_RESTORE_ALL_VA: u64 = 0xFFFF_4000_B402_0050u64
 
 priv fn wh_hex_digit_lo(n: u8) -> u8 {
     if n < 10u8 { 48u8 + n } else { 87u8 + n }
@@ -76,6 +81,12 @@ priv fn wh_v3_pow_set_dword(sub: str, name: str, val: u32) -> u32 needs { port_g
 }
 
 priv fn wh_v3_pow_apply() -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u64; 0] = []
+    if wh_call_export_va(WH_POW_W25_APPLY_VA, empty) is .Some(rc_u) {
+        let rc = wh_u32(rc_u)
+        if rc == 0u32 { let _ = wh_v2_sh_bump_u64(WH_SHK_POW_APPLIED_SNAP, 0u64) }
+        return rc
+    }
     let _ = wh_v2_sh_bump_u64(WH_SHK_POW_APPLIED_SNAP, 0u64)
     0u32
 }
@@ -126,15 +137,31 @@ priv fn wh_v3_pow_set_active(scheme: [u8; 16]) -> u32 needs { port_guest_mem.Gue
 
 priv fn wh_v3_pow_restore_default(scheme: [u8; 16]) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let sg = wh_v3_pow_fmt_guid(scheme)
-    if sg != WH_POW_BALANCED && !wh_v3_pow_key_exists("$WH_POW_SCHEMES\\$sg") {
+    if wh_scratch_alloc(16u64) is .Some(sc) {
+        defer wh_scratch_free(sc)
+        if wh_stage_bytes(sc.0, scheme) {
+            if wh_call_export_va(WH_POW_W25_RESTORE_DEFAULT_VA, [sc.0]) is .Some(rc_u) {
+                let rc = wh_u32(rc_u)
+                if rc == 0u32 && sg == WH_POW_BALANCED { wh_shared_remove(WH_SHK_POW_DELETED_BAL, 0u64) }
+                return rc
+            }
+        }
+    }
+    if sg != WH_POW_BALANCED {
         return WH_ERR_FILE_NOT_FOUND
     }
-    if sg == WH_POW_BALANCED { wh_shared_remove(WH_SHK_POW_DELETED_BAL, 0u64) }
+    wh_shared_remove(WH_SHK_POW_DELETED_BAL, 0u64)
     let _ = wh_v2_reg_delete_tree(WH_HKEY_LOCAL_MACHINE, "$WH_POW_SCHEMES\\$sg", 0u32)
     0u32
 }
 
 priv fn wh_v3_pow_restore_all() -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let empty: [u64; 0] = []
+    if wh_call_export_va(WH_POW_W25_RESTORE_ALL_VA, empty) is .Some(rc_u) {
+        let rc = wh_u32(rc_u)
+        if rc == 0u32 { wh_shared_remove(WH_SHK_POW_DELETED_BAL, 0u64) }
+        return rc
+    }
     wh_shared_remove(WH_SHK_POW_DELETED_BAL, 0u64)
     let _ = wh_v2_reg_delete_tree(WH_HKEY_LOCAL_MACHINE, WH_POW_SCHEMES, 0u32)
     if wh_reg_create(WH_HKEY_LOCAL_MACHINE, WH_POW_SCHEMES, "", 0u32, WH_KEY_RW) is .Ok((h, _)) {
@@ -180,6 +207,16 @@ priv fn wh_v3_pow_duplicate(
 
 priv fn wh_v3_pow_delete(scheme: [u8; 16]) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let sg = wh_v3_pow_fmt_guid(scheme)
+    if wh_scratch_alloc(16u64) is .Some(sc) {
+        defer wh_scratch_free(sc)
+        if wh_stage_bytes(sc.0, scheme) {
+            if wh_call_export_va(WH_POW_W25_DELETE_VA, [sc.0]) is .Some(rc_u) {
+                let rc = wh_u32(rc_u)
+                if rc == 0u32 && sg == WH_POW_BALANCED { wh_v2_sh_set_u64(WH_SHK_POW_DELETED_BAL, 0u64, 1u64) }
+                return rc
+            }
+        }
+    }
     if !wh_v3_pow_scheme_exists(sg) { return WH_ERR_FILE_NOT_FOUND }
     // Check active scheme
     let active: str = WH_POW_BALANCED
@@ -193,7 +230,7 @@ priv fn wh_v3_pow_delete(scheme: [u8; 16]) -> u32 needs { port_guest_mem.GuestMe
         }
         let _ = wh_reg_close(ph)
     }
-    if sg == active { return WH_ERR_INVALID_PARAMETER }
+    if sg == active { return WH_ERR_ACCESS_DENIED }
     let _ = wh_v2_reg_delete_tree(WH_HKEY_LOCAL_MACHINE, "$WH_POW_SCHEMES\\$sg", 0u32)
     if sg == WH_POW_BALANCED { wh_v2_sh_set_u64(WH_SHK_POW_DELETED_BAL, 0u64, 1u64) }
     0u32

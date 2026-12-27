@@ -597,8 +597,6 @@ priv layer TestOleHost(move mh: std.sync.Shared<std.sync.Mutex<MockHost>>): Ole3
     fn get_hglobal_from_stream(_pstm: u64) -> Option<HostHrPtr> { .None }
     fn create_stream_on_hglobal(_hg: u64, _dor: bool) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
     fn release_stg_medium(_mva: u64) -> bool { false }
-    fn ftm_class(_dc: u32, _dd: u64, _mf: u32) -> port_bytes.Guid fails { HrErr } { fail HrErr { code: E_NOTIMPL } }
-    fn ftm_size(_dc: u32, _dd: u64, _mf: u32) -> u32 fails { HrErr } { 68u32 }
     fn ftm_marshal(_ps: u64, _iid: port_bytes.Guid, _pv: u64, _dc: u32, _dd: u64, _mf: u32) -> i32 { S_OK }
     fn ftm_unmarshal(_ps: u64, _iid: port_bytes.Guid) -> HostHrPtr { HostHrPtr { hr: E_NOTIMPL, ptr: 0u64 } }
     fn ftm_release(_ps: u64) -> i32 { S_OK }
@@ -1344,6 +1342,19 @@ test "libraries foreground retail50 DVTD16/32 unaligned and menus" {
             assert detach is .Some(r) && low_i32(r.rax) == S_OK
             assert low_i32(t_call(mut st, "OleDestroyMenuDescriptor", desc, 0u64, 0u64, 0u64).rax) == S_OK
             assert low_i32(t_call(mut st, "OleDestroyMenuDescriptor", desc, 0u64, 0u64, 0u64).rax) == E_INVALIDARG
+
+            // Pure FTM GetUnmarshalClass / GetMarshalSizeMax validation & values.
+            let cid_va = slab + 832u64
+            let sz_va = slab + 848u64
+            assert ftm_get_unmarshal_class(3u32, 0u64, 0u32, cid_va) == S_OK
+            assert guest_read_guid(cid_va) is .Some(gc1) && gc1.data1 == 0x0000_033Au32
+            assert ftm_get_unmarshal_class(0u32, 0u64, 0u32, cid_va) == S_OK
+            assert guest_read_guid(cid_va) is .Some(gc2) && gc2.data1 == 0x0000_0017u32
+            assert ftm_get_unmarshal_class(5u32, 0u64, 0u32, cid_va) == E_INVALIDARG
+            assert ftm_get_marshal_size_max(4u32, 0u64, 0u32, sz_va) == S_OK
+            assert guest_rd_u32(sz_va) == .Some(28u32)
+            assert ftm_get_marshal_size_max(0u32, 0u64, 0u32, sz_va) == -0x7FFF_BFDFi32
+            assert ftm_get_marshal_size_max(3u32, 0u64, 2u32, sz_va) == -0x7FFF_BFDFi32
         }
         let (fg_n, freed_n, cmd) = std.sync.Shared.with_mutex(mh) { mut m => (m.fg_calls, m.freed_mods.len(), m.frame_cmd_seen) }
         assert fg_n == 1u32

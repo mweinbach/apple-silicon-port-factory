@@ -483,6 +483,25 @@ pub fn scheme_index_internal(
     timer_read_for(ti, scheme_id, src)
 }
 
+pub fn scheme_active_guid(
+    st: DevStor2State,
+    root: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    if root != 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
+    if !host_accessible(out_va, 8u64, true) { return ERROR_NOACCESS }
+    let id = match scheme_active_id(st) {
+        .Ok(g) => g
+        .Err(e) => return e
+    }
+    let mem = DevStor2Host.local_alloc(0u32, GUID_SIZE)
+    if mem == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
+    if !write_guid(mem, id) || !guest_wr_u64(out_va, mem) {
+        return ERROR_NOACCESS
+    }
+    ERROR_SUCCESS
+}
+
 pub fn scheme_index(
     st: DevStor2State,
     src: PowerSource,

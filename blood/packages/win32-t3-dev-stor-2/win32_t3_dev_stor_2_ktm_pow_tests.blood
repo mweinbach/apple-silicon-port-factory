@@ -58,6 +58,7 @@ priv struct KpMockData {
     battery: Option<HostBatteryInput>
     timeouts: PowerTimeouts
     display_on: Option<bool>
+    local_buf_va: u64 = 0u64
     low_power: Option<bool>
     observer_ok: bool
     cb_calls: u32
@@ -96,6 +97,9 @@ priv layer KpMockHost(move shared: std.sync.Shared<std.sync.Mutex<KpMockData>>):
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         addr > 0xFFFFu64 && checked_add_u64(addr, len).is_some()
+    }
+    fn local_alloc(_flags: u32, _bytes: u64) -> u64 {
+        std.sync.Shared.with_mutex(shared) { g => g.local_buf_va }
     }
     fn current_thread_id() -> u32 { 42u32 }
     fn random_guid() -> Option<port_bytes.Guid> { .None }
@@ -693,7 +697,25 @@ test "powrprof capabilities legacy journaling schemes and notifications" {
             let .Ok(dup_bytes) = dup_res else { assert(false); return }
             assert(cm_set_active(st, dup_bytes) == 0u32)
             assert(cm_delete(mut st, dup_bytes) == ERROR_ACCESS_DENIED)
-            assert(cm_restore_all(mut st) == 0u32)
+            assert(is_dispatch_va(INTERNAL_W25_BASE) && is_dispatch_va(INTERNAL_W25_BASE + 5u64 * DISPATCH_STRIDE))
+            assert(!is_dispatch_va(INTERNAL_W25_END))
+            let out_ptr_va = heap_alloc(mut st, 8u64)
+            let local_slot = heap_alloc(mut st, 16u64)
+            // Slot 0 (`PowerGetActiveScheme`): returns ERROR_NOT_ENOUGH_MEMORY when local_alloc fails.
+            assert(dispatch_va_with_host(mut st, INTERNAL_W25_BASE, Win64Args.from_host_call(0u64, out_ptr_va, 0u64, 0u64, 0u64)) == .Some(ERROR_NOT_ENOUGH_MEMORY.to_u64()))
+            std.sync.Shared.with_mutex(mc) { mut g2 => g2.local_buf_va = local_slot }
+            assert(dispatch_va_with_host(mut st, INTERNAL_W25_BASE, Win64Args.from_host_call(0u64, out_ptr_va, 0u64, 0u64, 0u64)) == .Some(0u64))
+            assert(guest_rd_u64(out_ptr_va) == .Some(local_slot))
+            assert(read_guid(local_slot) == .Some(port_bytes.Guid.from_le_bytes(dup_bytes)))
+            // Slot 3 (`cm_delete` active -> ERROR_ACCESS_DENIED), slot 4 (`cm_restore_default` custom -> ERROR_FILE_NOT_FOUND).
+            let dup_va = heap_alloc_copy(mut st, dup_bytes)
+            assert(dispatch_va_with_host(mut st, INTERNAL_W25_BASE + 3u64 * DISPATCH_STRIDE, Win64Args.from_host_call(dup_va, 0u64, 0u64, 0u64, 0u64)) == .Some(ERROR_ACCESS_DENIED.to_u64()))
+            assert(dispatch_va_with_host(mut st, INTERNAL_W25_BASE + 4u64 * DISPATCH_STRIDE, Win64Args.from_host_call(dup_va, 0u64, 0u64, 0u64, 0u64)) == .Some(ERROR_FILE_NOT_FOUND.to_u64()))
+            // Slot 2 (`cm_apply`) and slot 5 (`cm_restore_all`).
+            assert(dispatch_va_with_host(mut st, INTERNAL_W25_BASE + 2u64 * DISPATCH_STRIDE, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+            assert(dispatch_va_with_host(mut st, INTERNAL_W25_BASE + 5u64 * DISPATCH_STRIDE, Win64Args.from_host_call(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))
+            assert(dispatch_va_with_host(mut st, INTERNAL_W25_BASE, Win64Args.from_host_call(0u64, out_ptr_va, 0u64, 0u64, 0u64)) == .Some(0u64))
+            assert(read_guid(local_slot) == .Some(GUID_TYPICAL_POWER_SAVINGS))
 
             // Policy OVERRIDE blocks PowerWriteACValueIndex with ERROR_ACCESS_DISABLED_BY_POLICY
             let ov_path = join_reg_path("SOFTWARE\\Policies\\Microsoft\\Power\\PowerSettings", SET_VIDEODIM_KEY)

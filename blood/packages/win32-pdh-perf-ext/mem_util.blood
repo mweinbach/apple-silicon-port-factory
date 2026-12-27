@@ -1172,15 +1172,17 @@ pub fn push_str_as_wide_z_blob(mut blob: Vec<u8>, s: str) -> u32 {
 pub struct CheckedSpan {
     pub addr: u64
     pub len: u64
+    pub write: bool
     pub token: u64
 }
 
 pub fn capture_span(addr: u64, len: u64, write: bool) -> Option<CheckedSpan> needs { PdhPerfExtHost } {
     if !accessible_bytes(addr, len, write) { return .None }
     let tok = PdhPerfExtHost.output_span_token(addr, len)
-    .Some(CheckedSpan { addr, len, token: tok })
+    .Some(CheckedSpan { addr, len, write, token: tok })
 }
 
 pub fn span_valid(sp: CheckedSpan) -> bool needs { PdhPerfExtHost } {
-    PdhPerfExtHost.output_span_still_valid(sp.addr, sp.len, sp.token)
+    if !PdhPerfExtHost.output_span_still_valid(sp.addr, sp.len, sp.token) { return false }
+    !sp.write || accessible_bytes(sp.addr, sp.len, true)
 }

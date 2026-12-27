@@ -19,6 +19,11 @@ priv const MCFG_PLA_START_OK: u64 = 0x58u64   // 0=fail, 1=ok
 priv const MCFG_REG_FAIL_STATE: u64 = 0x60u64 // 1=fail Current State=1 write
 priv const MCFG_CUR_STATE: u64 = 0x68u64      // stored Current State dword
 priv const MCFG_TICK_COUNT: u64 = 0x70u64     // append write count
+priv const MCFG_COM_BASE: u64 = 0x78u64       // tracked COM heap allocation base
+priv const MCFG_COM_SIZE: u64 = 0x80u64       // tracked COM heap allocation size
+priv const MCFG_COM_BSTR_FREED: u64 = 0x88u64 // last COM BSTR passed to com_bstr_free
+priv const MCFG_COM_SA_FREED: u64 = 0x90u64   // last COM SAFEARRAY passed to com_safearray_destroy
+priv const MCFG_DENY_WRITE: u64 = 0x98u64     // 1=reject write accessibility checks
 
 priv const MOCK_MANIFEST_XML: str = """
 <instrumentationManifest>
@@ -60,7 +65,8 @@ priv const MOCK_MANIFEST_XML: str = """
 priv const MOCK_CSV_LOG: str = "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\WIN64PORT\\Memory\\Available Bytes\"\r\n\"01/02/2025 03:04:05.000\",\"1048576\"\r\n\"01/02/2025 03:04:06.000\",\"2097152\"\r\n"
 
 priv layer MockPdhPerfHost(cfg: u64): PdhPerfExtHost needs { port_guest_mem.GuestMemSys } {
-    fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
+    fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
+        if write && rd_u64(cfg + MCFG_DENY_WRITE) != 0u64 { return false }
         is_valid_guest_span(addr, len)
     }
     fn output_span_token(_addr: u64, _len: u64) -> u64 { 1u64 }
@@ -71,6 +77,12 @@ priv layer MockPdhPerfHost(cfg: u64): PdhPerfExtHost needs { port_guest_mem.Gues
     fn process_heap_free(_ptr: u64) -> bool { false }
     fn process_heap_size(_ptr: u64) -> Option<u64> { .None }
     fn process_heap_is_plain_unborrowed(_ptr: u64) -> bool { false }
+    fn com_heap_size(ptr: u64) -> Option<u64> {
+        let base = rd_u64(cfg + MCFG_COM_BASE)
+        if base != 0u64 && ptr == base { .Some(rd_u64(cfg + MCFG_COM_SIZE)) } else { .None }
+    }
+    fn com_bstr_free(bstr: u64) { wr_u64(cfg + MCFG_COM_BSTR_FREED, bstr) }
+    fn com_safearray_destroy(psa: u64) -> bool { wr_u64(cfg + MCFG_COM_SA_FREED, psa); true }
     fn is_valid_guest_code(_addr: u64) -> bool { false }
     fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
     fn call_guest_xmm(_fn_va: u64, _args: [u64], _x0: u64, _x1: u64, _x2: u64, _x3: u64) -> Option<u64> { .None }
@@ -901,6 +913,53 @@ test "pdh paths enumeration raw math and fail closed timers" {
             assert t_call0(mut st, "pdh.dll", "PdhiPlaGetVersion", 0u64, p_ver, 0u64, 0u64).rax == 0u64
             assert t_call0(mut st, "pdh.dll", "PdhiPla2003SP1Installed", 0u64, p_sp1, 0u64, 0u64).rax == 0u64
             assert rd_u32(p_sp1) == 1u32
+
+            st.destroy_with_host()
+        }
+    }
+}
+
+test "tdh wbem accepts com heap bstr and safearray" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
+        let mem = state_heap_alloc(mut st, 4096u64, true)
+        assert mem != 0u64
+        let cfg = mem
+        provide { MockPdhPerfHost(cfg) } {
+            // COM-heap BSTR: [len=4]["A", "B", "\0"] -> total 10 bytes from ptr - 4.
+            let bbase = mem + 0x200u64
+            wr_u32(bbase, 4u32)
+            wr_u16(bbase + 4u64, 65u16)
+            wr_u16(bbase + 6u64, 66u16)
+            wr_u64(cfg + MCFG_COM_BASE, bbase)
+            wr_u64(cfg + MCFG_COM_SIZE, 10u64)
+            assert check_bstr(bbase + 4u64) is .Some(cb) && cb.is_com && cb.byte_len == 4u64
+            wr_u64(cfg + MCFG_COM_SIZE, 12u64)
+            assert check_bstr(bbase + 4u64).is_none()
+            wr_u64(cfg + MCFG_COM_SIZE, 10u64)
+            free_checked_bstr(bbase + 4u64)
+            assert rd_u64(cfg + MCFG_COM_BSTR_FREED) == bbase + 4u64
+
+            // COM-heap empty VT_BSTR SAFEARRAY (48B = 16 hidden + 32 desc).
+            let raw = mem + 0x300u64
+            let psa = raw + 16u64
+            wr_u32(raw + 12u64, 8u32)       // VT_BSTR
+            wr_u16(raw + 16u64, 1u16)       // cDims = 1
+            wr_u16(raw + 18u64, 0x1180u16)  // FADF_DATADELETED | FADF_BSTR | FADF_HAVEVARTYPE
+            wr_u32(raw + 20u64, 8u32)       // cbElements = 8
+            wr_u64(cfg + MCFG_COM_BASE, raw)
+            wr_u64(cfg + MCFG_COM_SIZE, 48u64)
+            assert read_safearray_desc(psa) is .Some(d) && d.is_com && d.count == 0u64
+            destroy_checked_safearray(psa)
+            assert rd_u64(cfg + MCFG_COM_SA_FREED) == psa
+
+            // Writable CheckedSpan turns invalid if write access is revoked mid-call.
+            let .Some(wsp) = capture_span(mem + 0x400u64, 4u64, true) else { assert false; return }
+            let .Some(rsp) = capture_span(mem + 0x400u64, 4u64, false) else { assert false; return }
+            assert span_valid(wsp) && span_valid(rsp)
+            wr_u64(cfg + MCFG_DENY_WRITE, 1u64)
+            assert !span_valid(wsp) && span_valid(rsp)
+            wr_u64(cfg + MCFG_DENY_WRITE, 0u64)
 
             st.destroy_with_host()
         }

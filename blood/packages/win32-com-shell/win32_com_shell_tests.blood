@@ -2101,6 +2101,15 @@ test "IMalloc CoGetMalloc, known_size, BSTR prefix size, and ComShellHooks" {
                 assert sa_d != 0 && guest_rd_u16(sa_d + SAFEARRAY_OFF_FEATURES) == .Some(FADF_HAVEIID | FADF_DISPATCH)
                 assert guest_read_guid(sa_d - SAFEARRAY_PREFIX_SIZE) == .Some(IID_IDISPATCH)
                 assert safe_array_destroy_with_hooks(mut state, sa_d) == S_OK
+                // FADF_DATADELETED skips pv_data element teardown and data free (keeps descriptor free).
+                let sa_del = safe_array_create_vector(mut state, VT_UNKNOWN, 0, 1)
+                assert sa_del != 0
+                let sa_del_data = guest_rd_u64(sa_del + SAFEARRAY_OFF_PVDATA) ?? 0
+                assert sa_del_data != 0 && guest_wr_u64(sa_del_data, 0x8888)
+                assert guest_wr_u16(sa_del + SAFEARRAY_OFF_FEATURES, FADF_HAVEIID | FADF_UNKNOWN | FADF_DATADELETED)
+                assert safe_array_destroy_with_hooks(mut state, sa_del) == S_OK
+                assert !safe_array_is_owned(state, sa_del) && state.known_size(sa_del - SAFEARRAY_PREFIX_SIZE).is_none()
+                let _ = (try state.heap.free(sa_del_data)).is_ok()
             }
             let want: [(u64, u64); 13] = [
                 (1u64, (77u64 << 4u64) | 3u64), (1u64, 77u64 << 4u64),

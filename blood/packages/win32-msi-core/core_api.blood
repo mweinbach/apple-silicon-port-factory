@@ -243,18 +243,7 @@ pub fn msi_open_package_ex(
                 retain_db(mut st, id)
                 id
             }
-            .None => {
-                // Bridge `#<handle>` owned by `win32-msi` when available.
-                let .Some(raw) = MsiCoreHost.host_get_database_bytes(db_h) else {
-                    return ERROR_INVALID_HANDLE
-                }
-                let hpath = MsiCoreHost.host_get_database_path(db_h)
-                let db = match storage_open_bytes(raw.view_of(), move hpath, true, false, false, false) {
-                    .Ok(d) => move d
-                    .Err(_) => return ERROR_INVALID_HANDLE
-                }
-                alloc_db_in_pool(mut st, move db)
-            }
+            .None => return ERROR_INVALID_HANDLE
         }
     } else {
         let db = match storage_open_ro(path_str) {
@@ -302,11 +291,6 @@ pub fn msi_open_product(
 pub fn msi_verify_package(path_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
     if path_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let path = (if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }) ?? ""
-    let h = MsiCoreHost.host_open_database_ro(path)
-    if h != 0u32 {
-        let _ = MsiCoreHost.host_close_handle(h)
-        return ERROR_SUCCESS
-    }
     match storage_open_ro(path) {
         .Ok(_) => ERROR_SUCCESS
         .Err(e) => e
@@ -326,11 +310,9 @@ pub fn msi_configure_or_reinstall_product(product_va: u64, wide: bool) -> u32 ne
 
 pub fn msi_database_commit(mut st: MsiCoreState, h_db: u32) -> u32 needs { MsiCoreHost } {
     clear_error_record(mut st)
-    if st.databases.values.lookup(h_db) is .Some(db_id) {
-        let .Some(db) = st.db_pool.get_view(db_id) else { return ERROR_INVALID_HANDLE }
-        return storage_commit(db)
-    }
-    MsiCoreHost.host_commit_database(h_db)
+    let .Some(db_id) = st.databases.values.lookup(h_db) else { return ERROR_INVALID_HANDLE }
+    let .Some(db) = st.db_pool.get_view(db_id) else { return ERROR_INVALID_HANDLE }
+    storage_commit(db)
 }
 
 pub fn msi_database_get_primary_keys(
@@ -339,42 +321,30 @@ pub fn msi_database_get_primary_keys(
     table_va: u64,
     ph_rec_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys } {
     if table_va == 0u64 || ph_rec_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = wr_u32(ph_rec_va, 0u32)
     let name = (if wide { read_wide_z(table_va, 1024u64) } else { read_ansi_z(table_va, 1024u64) }) ?? ""
+    let .Some(db_id) = st.databases.values.lookup(h_db) else { return ERROR_INVALID_HANDLE }
+    let .Some(db) = st.db_pool.get_view(db_id) else { return ERROR_INVALID_HANDLE }
     let keys: Vec<str> = []
-    if st.databases.values.lookup(h_db) is .Some(db_id) {
-        let .Some(db) = st.db_pool.get_view(db_id) else { return ERROR_INVALID_HANDLE }
-        if eq_ascii_icase(name, "_Tables") {
-            keys.push("Name")
-        } else if eq_ascii_icase(name, "_Columns") {
-            keys.push("Table")
-            keys.push("Number")
-        } else if eq_ascii_icase(name, "_Streams") || eq_ascii_icase(name, "_Storages") {
-            keys.push("Name")
-        } else {
-            let .Some(tk) = db.find_table_key(name) else { return ERROR_INVALID_TABLE }
-            let .Some(tbl) = db.tables.get_view(tk) else { return ERROR_INVALID_TABLE }
-            for c in 0u64..tbl.columns.len() {
-                if tbl.columns[c].is_key { keys.push(tbl.columns[c].name.clone()) }
-            }
-        }
+    if eq_ascii_icase(name, "_Tables") {
+        keys.push("Name")
+    } else if eq_ascii_icase(name, "_Columns") {
+        keys.push("Table")
+        keys.push("Number")
+    } else if eq_ascii_icase(name, "_Streams") || eq_ascii_icase(name, "_Storages") {
+        keys.push("Name")
     } else {
-        let res = MsiCoreHost.host_get_database_primary_keys(h_db, name)
-        if res.status != ERROR_SUCCESS { return res.status }
-        keys = move res.keys
+        let .Some(tk) = db.find_table_key(name) else { return ERROR_INVALID_TABLE }
+        let .Some(tbl) = db.tables.get_view(tk) else { return ERROR_INVALID_TABLE }
+        for c in 0u64..tbl.columns.len() {
+            if tbl.columns[c].is_key { keys.push(tbl.columns[c].name.clone()) }
+        }
     }
-    let all_fields: Vec<str> = Vec.with_capacity(keys.len() + 1u64)
-    all_fields.push(name.clone())
-    for k in keys { all_fields.push(k.clone()) }
-    let host_rec = MsiCoreHost.host_alloc_record(all_fields.view_of())
-    if host_rec != 0u32 {
-        let _ = wr_u32(ph_rec_va, host_rec)
-        return ERROR_SUCCESS
-    }
-    let rec = MsiRecord.new((all_fields.len() - 1u64).to_u32())
-    for i in 0u64..all_fields.len() { rec.fields[i] = .Str(all_fields[i].clone()) }
+    let rec = MsiRecord.new(keys.len().to_u32())
+    rec.fields[0u64] = .Str(name.clone())
+    for i in 0u64..keys.len() { rec.fields[i + 1u64] = .Str(keys[i].clone()) }
     let h = st.records.insert(move rec)
     if h == 0u32 { return ERROR_OUTOFMEMORY }
     let _ = wr_u32(ph_rec_va, h)
@@ -386,19 +356,17 @@ pub fn msi_database_is_table_persistent(
     h_db: u32,
     table_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys } {
     if table_va == 0u64 { return MSICONDITION_ERROR }
     let name = (if wide { read_wide_z(table_va, 1024u64) } else { read_ansi_z(table_va, 1024u64) }) ?? ""
-    if st.databases.values.lookup(h_db) is .Some(db_id) {
-        let .Some(db) = st.db_pool.get_view(db_id) else { return MSICONDITION_ERROR }
-        if is_virtual_table(name) { return MSICONDITION_NONE }
-        let .Some(tk) = db.find_table_key(name) else { return MSICONDITION_NONE }
-        return match db.tables.get_view(tk) {
-            .Some(t) => if t.persistent { MSICONDITION_TRUE } else { MSICONDITION_FALSE }
-            .None => MSICONDITION_NONE
-        }
+    let .Some(db_id) = st.databases.values.lookup(h_db) else { return MSICONDITION_ERROR }
+    let .Some(db) = st.db_pool.get_view(db_id) else { return MSICONDITION_ERROR }
+    if is_virtual_table(name) { return MSICONDITION_NONE }
+    let .Some(tk) = db.find_table_key(name) else { return MSICONDITION_NONE }
+    match db.tables.get_view(tk) {
+        .Some(t) => if t.persistent { MSICONDITION_TRUE } else { MSICONDITION_FALSE }
+        .None => MSICONDITION_NONE
     }
-    MsiCoreHost.host_is_table_persistent(h_db, name)
 }
 
 // ---------------------------------------------------------------------------
@@ -453,21 +421,7 @@ pub fn msi_record_set_stream(
         st.records.values.insert(h_rec, move rec2)
         return ERROR_SUCCESS
     }
-    if file_va == 0u64 {
-        return MsiCoreHost.host_record_reset_stream(h_rec, field)
-    }
-    let chk = MsiCoreHost.host_record_check_stream_field(h_rec, field)
-    if chk != ERROR_SUCCESS { return chk }
-    let name = (if wide { read_wide_z(file_va, 32768u64) } else { read_ansi_z(file_va, 32768u64) }) ?? ""
-    if name.is_empty() || name.ends_with("\\") || name.ends_with("/") { return ERROR_PATH_NOT_FOUND }
-    let abs = absolute_win_path(name)
-    let rd = MsiCoreHost.read_file_bytes(abs, MAX_MSI_FILE_BYTES)
-    if !rd.ok {
-        if rd.win32_error == ERROR_OUTOFMEMORY { return ERROR_OUTOFMEMORY }
-        if rd.not_found { return ERROR_FILE_NOT_FOUND }
-        return ERROR_ACCESS_DENIED
-    }
-    MsiCoreHost.host_record_set_stream(h_rec, field, rd.data.view_of())
+    ERROR_INVALID_HANDLE
 }
 
 pub fn msi_summary_info_set_property(
@@ -479,24 +433,7 @@ pub fn msi_summary_info_set_property(
     pft_va: u64,
     sz_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
-    if !st.summaries.contains(h_si) {
-        let hval: HostSummaryVal = if prop_id == 1u32 && data_type == 2u32 {
-            .Int(u16_to_i16((i_value.cast_unsigned() & 0xFFFFu32).to_u16()).to_i32())
-        } else if ((prop_id >= 14u32 && prop_id <= 16u32) || prop_id == 19u32) && data_type == 3u32 {
-            .Int(i_value)
-        } else if ((prop_id >= 2u32 && prop_id <= 9u32) || prop_id == 18u32) && data_type == 30u32 {
-            if sz_va == 0u64 { return ERROR_INVALID_PARAMETER }
-            let s = (if wide { read_wide_z(sz_va, 65536u64) } else { read_ansi_z(sz_va, 65536u64) }) ?? ""
-            .Str(move s)
-        } else if prop_id >= 10u32 && prop_id <= 13u32 && data_type == 64u32 {
-            if pft_va == 0u64 { return ERROR_INVALID_PARAMETER }
-            .FileTime(rd_u64(pft_va) ?? 0u64)
-        } else {
-            return MsiCoreHost.host_summary_set_property(h_si, prop_id, data_type, .Int(0i32))
-        }
-        return MsiCoreHost.host_summary_set_property(h_si, prop_id, data_type, hval)
-    }
+) -> u32 needs { port_guest_mem.GuestMemSys } {
     let .Some(si) = st.summaries.values.remove(h_si) else { return ERROR_INVALID_HANDLE }
     let prop: SummaryProp = if prop_id == 1u32 && data_type == 2u32 {
         .Int(u16_to_i16((i_value.cast_unsigned() & 0xFFFFu32).to_u16()).to_i32())
@@ -536,9 +473,6 @@ pub fn msi_summary_info_set_property(
 }
 
 pub fn msi_summary_info_persist(mut st: MsiCoreState, h_si: u32) -> u32 needs { MsiCoreHost } {
-    if !st.summaries.contains(h_si) {
-        return MsiCoreHost.host_summary_persist(h_si)
-    }
     let .Some(si) = st.summaries.values.get_view(h_si) else { return ERROR_INVALID_HANDLE }
     if !si.writable { return ERROR_FUNCTION_FAILED }
     let db_id = si.db_id
@@ -613,7 +547,7 @@ pub fn msi_get_property(
     buf_va: u64,
     pcch_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys } {
     if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let name = (if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }) ?? ""
     let val: str = if st.installs.values.get_view(h_install) is .Some(inst) {
@@ -627,9 +561,7 @@ pub fn msi_get_property(
             .None => return ERROR_INVALID_HANDLE
         }
     } else {
-        let res = MsiCoreHost.host_get_db_property(h_install, name)
-        if res.status != ERROR_SUCCESS { return res.status }
-        move res.value
+        return ERROR_INVALID_HANDLE
     }
     if wide { write_msi_string_w(val, buf_va, pcch_va) } else { write_msi_string_a(val, buf_va, pcch_va) }
 }
@@ -640,7 +572,7 @@ pub fn msi_set_property(
     name_va: u64,
     val_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys } {
     if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let name = (if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }) ?? ""
     if name.is_empty() { return ERROR_INVALID_PARAMETER }
@@ -659,7 +591,7 @@ pub fn msi_set_property(
         st.db_pool.insert(db_id, move db)
         return rc
     }
-    MsiCoreHost.host_set_db_property(h_install, name, value)
+    ERROR_INVALID_HANDLE
 }
 
 pub fn msi_get_language(st: MsiCoreState, h_install: u32) -> u16 {
