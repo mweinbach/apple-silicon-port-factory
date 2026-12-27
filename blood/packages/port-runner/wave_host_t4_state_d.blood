@@ -178,11 +178,24 @@ priv fn t4s_dispatch_d(
                 st.wake_masks.insert(tid, mask)
                 st.input_events.lookup(tid) ?? 0u64
             } ?? 0u64
-            if existing != 0u64 { return t4_ok(mut rep, existing) }
-            let ev_args: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
-            let ev = t4_call_export(ctx, "kernel32.dll", "CreateEventW", ev_args) ?? 0u64
+            let ev = if existing != 0u64 {
+                existing
+            } else {
+                let ev_args: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+                let created = t4_call_export(ctx, "kernel32.dll", "CreateEventW", ev_args) ?? 0u64
+                if created != 0u64 {
+                    let _ = t4s_with_state(ctx) { mut st => st.input_events.insert(tid, created) }
+                }
+                created
+            }
             if ev != 0u64 {
-                let _ = t4s_with_state(ctx) { mut st => st.input_events.insert(tid, ev) }
+                let ready = mask != 0u32 && (t4s_with_uga<bool>(ctx.h) { mut u =>
+                    win32_user_gdi_advapi.has_queued_message_matching(u.user32, tid.to_u64(), mask)
+                } ?? false)
+                let saved = win32_rt_base.tls_get_last_error()
+                let sym = if ready { "SetEvent" } else { "ResetEvent" }
+                let _ = t4_call_export(ctx, "kernel32.dll", sym, [ev])
+                win32_rt_base.tls_set_last_error(saved)
             }
             t4_ok(mut rep, ev)
         }
@@ -297,6 +310,13 @@ priv fn t4s_dispatch_d(
             t4s_ok_bytes(req, mut rep, 1u64, b.view_of())
         }
         0xC8u64 | 0xC9u64 => {
+            let hwnd = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_get_focus_or_fg_hwnd(u) } ?? 0u64
+            if hwnd != 0u64 {
+                let saved = win32_rt_base.tls_get_last_error()
+                let live = t4_call_export(ctx, "imm32.dll", "ImmGetContext", [hwnd]) ?? 0u64
+                win32_rt_base.tls_set_last_error(saved)
+                if live != 0u64 { return t4_ok(mut rep, live) }
+            }
             let tid = t4_cur_tid(ctx.h)
             let hm = t4s_with_state(ctx) { mut st => t4s_ensure_default_himc(mut st, tid) } ?? 0u64
             t4_ok(mut rep, hm)
@@ -320,6 +340,33 @@ priv fn t4s_dispatch_d(
             t4_ok(mut rep, 1u64)
         }
         0xCEu64 => {
+            if req.a0 == 0u64 || req.a1 == 0u64 {
+                win32_rt_base.tls_set_last_error(87u32)
+                return t4_ok(mut rep, 0u64)
+            }
+            let valid = if acquire_burst_page(ctx.h) is .Some(page) {
+                let saved = win32_rt_base.tls_get_last_error()
+                let cur_opt = t4_call_export(ctx, "user32.dll", "GetKeyboardLayout", [0u64])
+                let ok_all = if cur_opt is .Some(cur) {
+                    let cnt = t4s_lo32_u(t4_call_export(ctx, "user32.dll", "GetKeyboardLayoutList", [64u64, page.0]) ?? 0u64).to_u64()
+                    let n = std.num.min(cnt, 64u64)
+                    let ok0 = cur != 0u64 && req.a0 == cur
+                    let ok1 = cur != 0u64 && req.a1 == cur
+                    for i in 0u64..n {
+                        let hk = (try port_guest_mem.rd_u64(page.0 + i * 8u64)).ok() ?? 0u64
+                        if hk == req.a0 { ok0 = true }
+                        if hk == req.a1 { ok1 = true }
+                    }
+                    ok0 && ok1
+                } else { true }
+                win32_rt_base.tls_set_last_error(saved)
+                release_burst_page(ctx.h, page)
+                ok_all
+            } else { false }
+            if !valid {
+                win32_rt_base.tls_set_last_error(87u32)
+                return t4_ok(mut rep, 0u64)
+            }
             let tid = t4_cur_tid(ctx.h)
             let _ = t4s_with_state(ctx) { mut st => st.thread_hkl.insert(tid, (req.a0, req.a1)) }
             t4_ok(mut rep, 1u64)
@@ -492,6 +539,13 @@ priv fn t4s_dispatch_d2(
             t4s_ok_bytes(req, mut rep, 1u64, b.view_of())
         }
         0xE8u64 => {
+            let otid = if req.a0 != 0u64 {
+                t4s_with_uga<u32>(ctx.h) { mut u => win32_user_gdi_advapi.t4_window_owner_tid(u, req.a0) } ?? 0u32
+            } else { 0u32 }
+            if otid != 0u32 && otid != t4_cur_tid(ctx.h) {
+                win32_rt_base.tls_set_last_error(5u32)
+                return t4_ok(mut rep, 0u64)
+            }
             let r = t4s_with_win(ctx, req.a0) { mut w =>
                 w.modern_kbd = req.a1 != 0u64
                 1u64
@@ -530,6 +584,11 @@ priv fn t4s_dispatch_d2(
                 w.raw_mouse = true
                 1u64
             }
+            if req.a0 != 0u64 {
+                let _ = t4s_with_uga(ctx.h) { mut u =>
+                    win32_user_gdi_advapi.t4_register_raw_mouse(mut u, req.a0)
+                }
+            }
             t4_ok(mut rep, r)
         }
         0xECu64 => {
@@ -545,8 +604,35 @@ priv fn t4s_dispatch_d2(
             t4_ok(mut rep, 1u64)
         }
         0xEEu64 => {
-            let _ = t4s_with_state(ctx) { mut st =>
-                st.hotkeys.insert("${req.a0}:${t4s_lo32_i(req.a1)}", (t4s_lo32_u(req.a2), t4s_lo32_u(req.a3), req.a4))
+            let mods = t4s_lo32_u(req.a2)
+            let vk = t4s_lo32_u(req.a3)
+            if vk == 0u32 || (mods & (0xFFFF_FFFFu32 ^ 0x400Fu32)) != 0u32 {
+                win32_rt_base.tls_set_last_error(87u32)
+                return t4_ok(mut rep, 0u64)
+            }
+            if req.a4 != 0u64 {
+                let live_t = t4s_with_uga<bool>(ctx.h) { mut u => u.user32.is_live_window(req.a4) } ?? true
+                if !live_t {
+                    win32_rt_base.tls_set_last_error(1400u32)
+                    return t4_ok(mut rep, 0u64)
+                }
+            }
+            let hk_key = "${req.a0}:${t4s_lo32_i(req.a1)}"
+            let base_m = mods & 0xFu32
+            let dup = t4s_with_state<bool>(ctx) { mut st =>
+                for k in st.hotkeys.keys_view() {
+                    if k != hk_key {
+                        if st.hotkeys.lookup(k) is .Some((em, evk, _)) && (em & 0xFu32) == base_m && evk == vk {
+                            return true
+                        }
+                    }
+                }
+                st.hotkeys.insert(hk_key.clone(), (mods, vk, req.a4))
+                false
+            } ?? false
+            if dup {
+                win32_rt_base.tls_set_last_error(1409u32)
+                return t4_ok(mut rep, 0u64)
             }
             t4_ok(mut rep, 1u64)
         }
@@ -570,11 +656,26 @@ priv fn t4s_dispatch_d2(
         }
         0xF2u64 => t4s_w26_input_ptp_devices(ctx, req, mut rep)
         0xF3u64 => {
-            let hit = t4s_with_state(ctx) { mut st => st.downlevel_ptrs.lookup(t4s_lo32_u(req.a0)) } ?? .None
-            match hit {
-                .Some((src, gen, tok)) => t4s_ok4(mut rep, 1u64, src, gen, tok)
-                .None => t4_ok(mut rep, 0u64)
+            let pid = t4s_lo32_u(req.a0)
+            let tid = t4_cur_tid(ctx.h)
+            let has_pt = t4s_with_state<bool>(ctx) { mut st => st.ptr_times.contains("$tid:$pid") } ?? false
+            if has_pt {
+                let hit = t4s_with_state(ctx) { mut st => st.downlevel_ptrs.lookup(pid) } ?? .None
+                if hit is .Some((src, gen, tok)) {
+                    return t4s_ok4(mut rep, 1u64, src, gen, tok)
+                }
+                return t4_ok(mut rep, 2u64)
             }
+            if pid != 0u32 && acquire_burst_page(ctx.h) is .Some(page) {
+                let saved = win32_rt_base.tls_get_last_error()
+                let _ = t4s_wr_u32(page.0, 0u32)
+                let ok = (t4_call_export(ctx, "user32.dll", "GetPointerType", [pid.to_u64(), page.0]) ?? 0u64) != 0u64
+                let pt = t4s_rd_u32(page.0) ?? 0u32
+                win32_rt_base.tls_set_last_error(saved)
+                release_burst_page(ctx.h, page)
+                if ok && pt != 0u32 && pt != 5u32 { return t4_ok(mut rep, 2u64) }
+            }
+            t4_ok(mut rep, 0u64)
         }
         0xF4u64 => {
             let _ = t4s_with_state(ctx) { mut st => st.dblclk_reset_gen = std.u64.saturating_add(st.dblclk_reset_gen, 1u64) }
@@ -585,6 +686,17 @@ priv fn t4s_dispatch_d2(
             if req.subop == 0xF6u64 && (req.flags & 1u16) != 0u16 {
                 let dead = t4s_with_state(ctx) { mut st => st.dead_ptr_devices.contains(req.a0) } ?? false
                 return t4_ok(mut rep, if dead { 1u64 } else { 0u64 })
+            }
+            if req.subop == 0xFDu64 && req.a0 != 0u64 {
+                let in_ptr = t4s_with_state<bool>(ctx) { mut st => st.ptr_devices.contains(req.a0) } ?? false
+                if in_ptr {
+                    let saved = win32_rt_base.tls_get_last_error()
+                    let rm_opt = t4_call_export(ctx, "win32u.dll", "NtUserRemoveInjectionDevice", [req.a0])
+                    win32_rt_base.tls_set_last_error(saved)
+                    if rm_opt is .Some(rv) && rv != 0u64 {
+                        return t4_ok(mut rep, 1u64)
+                    }
+                }
             }
             let ok = t4s_with_state(ctx) { mut st =>
                 if req.a0 != 0u64 { let _ = st.dead_ptr_devices.insert(req.a0) }
@@ -708,26 +820,86 @@ priv fn t4s_input_inject_gesture(ctx: WaveHostCtx, req: port_wave_abi.WaveHostRe
     if gh != 0u64 { t4_ok2(mut rep, 0u64, gh) } else { t4_ok2(mut rep, 14u64, 0u64) }
 }
 
-priv fn t4s_input_ptr_devices(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
-    let raw = t4s_with_state(ctx) { mut st =>
+priv fn t4s_input_ptr_devices(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
+    let synth_raw: Vec<Vec<u8>> = []
+    let seen: Vec<u64> = []
+    if acquire_burst_page(ctx.h) is .Some(page) {
+        let saved = win32_rt_base.tls_get_last_error()
+        t4s_w26a_set_ptr_dev_skip(ctx, true)
+        let cnt_va = page.0
+        let _ = t4s_wr_u32(cnt_va, 0u32)
+        let ok0 = (t4_call_export(ctx, "user32.dll", "GetPointerDevices", [cnt_va, 0u64]) ?? 0u64) != 0u64
+        let cnt = (t4s_rd_u32(cnt_va) ?? 0u32).to_u64()
+        if ok0 && cnt > 0u64 && cnt <= 64u64 {
+            let rec_sz: u64 = 1080u64
+            let need = cnt * rec_sz
+            let buf_va: u64 = 0u64
+            let alloc_len: u64 = 0u64
+            if need + 16u64 <= page.1 {
+                buf_va = page.0 + 16u64
+            } else {
+                let ps = std.num.max(port_guest_mem.page_size(), 4096u64)
+                let al = ((need + ps - 1u64) / ps) * ps
+                if (try port_guest_mem.vm_alloc(0u64, al, port_guest_mem.PROT_RW, false)) is .Ok(va) {
+                    buf_va = va
+                    alloc_len = al
+                }
+            }
+            if buf_va != 0u64 {
+                let ok1 = (t4_call_export(ctx, "user32.dll", "GetPointerDevices", [cnt_va, buf_va]) ?? 0u64) != 0u64
+                if ok1 {
+                    let got = std.num.min((t4s_rd_u32(cnt_va) ?? 0u32).to_u64(), cnt)
+                    for i in 0u64..got {
+                        if t4s_rd_guest(buf_va + i * rec_sz, rec_sz) is .Some(rv) {
+                            let h = std.bytes.load_u64_le(rv.view_of(), 8u64)
+                            if h != 0u64 {
+                                seen.push(h)
+                                synth_raw.push(move rv)
+                            }
+                        }
+                    }
+                }
+                if alloc_len != 0u64 {
+                    let _ = (try port_guest_mem.vm_free(buf_va, alloc_len)).is_ok()
+                }
+            }
+        }
+        t4s_w26a_set_ptr_dev_skip(ctx, false)
+        win32_rt_base.tls_set_last_error(saved)
+        release_burst_page(ctx.h, page)
+    }
+    let extra_list: Vec<T4sPtrDev> = t4s_with_state(ctx) { mut st =>
         let list: Vec<T4sPtrDev> = []
         for k in st.ptr_devices.keys_view() {
             if st.ptr_devices.lookup(k) is .Some(d) {
                 if !d.hidden { list.push(d) }
             }
         }
-        let b = std.bytes.Bytes.new()
-        b.push_u32_le(list.len().to_u32())
-        let empty: [u8; 0] = []
-        for d in list.view_of() {
-            b.push_u64_le(d.handle)
-            b.push_u32_le(d.orientation)
-            b.push_u32_le(d.kind)
-            b.push_u32_le(0u32)
-            wave_push_lp(mut b, empty)
-        }
-        std.bytes.Bytes.into_vec(move b)
-    } ?? [0u8, 0u8, 0u8, 0u8]
+        move list
+    } ?? []
+    let kept_extra: Vec<T4sPtrDev> = []
+    for d in extra_list.view_of() {
+        if !seen.contains(d.handle) { kept_extra.push(d) }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le((synth_raw.len() + kept_extra.len()).to_u32())
+    for i in 0u64..synth_raw.len() {
+        let rv = synth_raw[i].view_of()
+        b.push_u64_le(std.bytes.load_u64_le(rv, 8u64))
+        b.push_u32_le(std.bytes.load_u32_le(rv, 0u64))
+        b.push_u32_le(std.bytes.load_u32_le(rv, 16u64))
+        b.push_u32_le(std.bytes.load_u32_le(rv, 32u64))
+        wave_push_lp(mut b, rv)
+    }
+    let empty: [u8; 0] = []
+    for d in kept_extra.view_of() {
+        b.push_u64_le(d.handle)
+        b.push_u32_le(d.orientation)
+        b.push_u32_le(d.kind)
+        b.push_u32_le(0u32)
+        wave_push_lp(mut b, empty)
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
     t4s_ok_bytes(req, mut rep, 1u64, raw.view_of())
 }
 

@@ -422,3 +422,116 @@ priv fn w26_get_raw_input_data_hid(
     }
     needed.to_u64()
 }
+
+/// Mutate a `SetClassLongPtr{A,W}` field on `hwnd`'s UGA `WindowClassRecord`.
+/// Returns `.Some((previous_value, atom))` when updated, else `.None`.
+pub fn t4_set_class_field(
+    mut state: User32State,
+    hwnd: u64,
+    index: i32,
+    value: u64,
+) -> Option<(u64, u16)> {
+    let .Some(w) = state.get_window(hwnd) else { return .None }
+    let atom = w.class_atom
+    let .Some(rec) = state.classes_by_atom.remove(atom) else { return .None }
+    let prev: Option<u64> = match index {
+        -26i32 => { let old = rec.style.to_u64(); rec.style = low_u32(value); .Some(old) }
+        -24i32 => { let old = rec.wndproc_va; rec.wndproc_va = value; .Some(old) }
+        -10i32 => { let old = rec.hbr_background; rec.hbr_background = value; .Some(old) }
+        -12i32 => { let old = rec.h_cursor; rec.h_cursor = value; .Some(old) }
+        -14i32 => { let old = rec.h_icon; rec.h_icon = value; .Some(old) }
+        -16i32 => { let old = rec.h_instance; rec.h_instance = value; .Some(old) }
+        _ => .None
+    }
+    state.classes_by_atom.insert(atom, move rec)
+    match prev {
+        .Some(old) => .Some((old, atom))
+        .None => .None
+    }
+}
+
+priv fn w26_to_crlf(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let prev: u8 = 0u8
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 0x0Au8 && prev != 0x0Du8 {
+            out.push_byte(0x0Du8)
+        }
+        out.push_byte(b)
+        prev = b
+    }
+    (try out.to_str()).ok() ?? text.clone()
+}
+
+/// Copy a live window's effective text onto the Win32 clipboard (`WM_COPY` on
+/// `WFMSGBOX` windows in `DefWindowProcW`), preserving bare-LF -> CRLF conversion.
+pub fn t4_clipboard_set_window_text(
+    mut state: UserGdiAdvapiState,
+    hwnd: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(w) = state.user32.get_window(hwnd) else { return false }
+    let title = match state.ext.title_ov.get_cloned(hwnd) {
+        .Some(t) => move t
+        .None => w.title.clone()
+    }
+    let win_t = w26_to_crlf(title)
+    destroy_clipboard_buffers(mut state.ext)
+    stage_clipboard_bytes(mut state.ext, CF_UNICODETEXT, win32_rt_base.utf8_to_utf16le_z(win_t))
+    stage_clipboard_bytes(mut state.ext, CF_TEXT, encode_cp1252_z(win_t))
+    state.ext.clipboard_host_pending = .Some(move title)
+    if !state.ext.clipboard_open {
+        state.ext.clipboard_owner = 0u64
+    }
+    true
+}
+
+/// Register `(page=1, usage=2, flags=0, hwnd_target=hwnd)` in `raw_devices`
+/// for `NtUserMarkWindowForRawMouse` (`zero_inputmore`).
+pub fn t4_register_raw_mouse(mut state: UserGdiAdvapiState, hwnd: u64) {
+    if hwnd == 0u64 || !state.user32.is_live_window(hwnd) { return }
+    let i: u64 = 0u64
+    while i < state.ext.raw_devices.len() {
+        let d = state.ext.raw_devices[i]
+        if d.usage_page == 1u16 && d.usage == 2u16 && (d.flags & W26_RIDEV_PAGEONLY) == 0u32 {
+            let _ = state.ext.raw_devices.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+    state.ext.raw_devices.push(RawInputDevice {
+        usage_page: 1u16
+        usage: 2u16
+        flags: 0u32
+        hwnd_target: hwnd
+    })
+}
+
+/// Return the screen-space client origin of `hwnd`'s parent when `hwnd` is a
+/// live `WS_CHILD` window, else `(0, 0)`. Bounded to avoid pathological cycles.
+priv fn w26_child_parent_client_origin_d(state: UserGdiAdvapiState, hwnd: u64, depth: u32) -> (i32, i32) {
+    if depth >= 8u32 { return (0i32, 0i32) }
+    let parent = t4_child_parent_hwnd(state, hwnd)
+    if parent == 0u64 { return (0i32, 0i32) }
+    let .Some(pr) = effective_window_rect_d(state, parent, depth + 1u32) else { return (0i32, 0i32) }
+    let (bx, top_pad) = window_chrome_padding(effective_window_style(state, parent))
+    (pr.left + bx, pr.top + top_pad)
+}
+
+priv fn w26_child_parent_client_origin(state: UserGdiAdvapiState, hwnd: u64) -> (i32, i32) {
+    w26_child_parent_client_origin_d(state, hwnd, 0u32)
+}
+
+/// Return the live focus window if set, otherwise the foreground window (`0` if none).
+pub fn t4_get_focus_or_fg_hwnd(state: UserGdiAdvapiState) -> u64 {
+    let foc = state.ext.focus_hwnd
+    if foc != 0u64 && state.user32.is_live_window(foc) { return foc }
+    t4_get_fg_hwnd(state)
+}
+
+/// Return the owner thread ID of the window targeted by `SendInput` (`0` if none).
+pub fn t4_input_target_tid(state: UserGdiAdvapiState, is_mouse: bool) -> u32 {
+    let hwnd = input_target_hwnd(state, is_mouse)
+    if hwnd == 0u64 { 0u32 } else { t4_window_owner_tid(state, hwnd) }
+}

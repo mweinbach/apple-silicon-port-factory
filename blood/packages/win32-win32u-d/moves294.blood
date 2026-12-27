@@ -40,6 +40,9 @@ pub fn on_begin_size_drag(
     edge: u64,
     keyboard: bool,
 ) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    if drag_id != 0u64 {
+        let _ = state.moves_track_limits.remove("$hwnd:$drag_id")
+    }
     if keyboard || (edge != 1u64 && edge != 2u64 && edge != 3u64 && edge != 6u64) {
         return
     }
@@ -77,6 +80,7 @@ pub fn on_begin_size_drag(
 }
 
 pub fn fn_nt_user_update_window_tracking_info(
+    mut state: Win32uDState,
     hwnd: u64,
     max_va: u64,
     min_va: u64,
@@ -136,10 +140,21 @@ pub fn fn_nt_user_update_window_tracking_info(
     if !cur.active || !cur.caller_granted || cur.generation != session.generation {
         return WIN_FALSE
     }
-    ret_bool(Win32uDHost.window_update_drag_limits(
-        hwnd,
-        session.drag_id,
-        Point { x: max_sz.cx, y: max_sz.cy },
-        Point { x: min_sz.cx, y: min_sz.cy },
-    ))
+    let lim_key = "$hwnd:${session.drag_id}"
+    let eff_min = Point { x: min_sz.cx, y: min_sz.cy }
+    let eff_max = Point { x: max_sz.cx, y: max_sz.cy }
+    if state.moves_track_limits.lookup(lim_key.clone()) is .Some((prev_min, prev_max)) {
+        let lo_x = if eff_min.x > prev_min.x { eff_min.x } else { prev_min.x }
+        let lo_y = if eff_min.y > prev_min.y { eff_min.y } else { prev_min.y }
+        let hi_x = if eff_max.x < prev_max.x { eff_max.x } else { prev_max.x }
+        let hi_y = if eff_max.y < prev_max.y { eff_max.y } else { prev_max.y }
+        if lo_x > hi_x || lo_y > hi_y { return WIN_FALSE }
+        eff_min = Point { x: lo_x, y: lo_y }
+        eff_max = Point { x: hi_x, y: hi_y }
+    }
+    let ok = Win32uDHost.window_update_drag_limits(hwnd, session.drag_id, eff_max, eff_min)
+    if ok {
+        state.moves_track_limits.insert(lim_key, (eff_min, eff_max))
+    }
+    ret_bool(ok)
 }

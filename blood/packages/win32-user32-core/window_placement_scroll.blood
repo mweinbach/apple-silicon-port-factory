@@ -74,13 +74,23 @@ pub fn placement_snapshot(state: User32CoreState, w: HostWindowInfo, workspace: 
     let rest_max = if ov.has_restore_max { ov.restore_max } else { w.restore_maximized }
     let show = if w.minimized { SW_SHOWMINIMIZED } else if w.maximized { SW_MAXIMIZE } else { SW_SHOWNORMAL }
     let top = !w.message_only && ((w.style & WS_CHILD) == 0u32 || w.parent == 0u64 || w.parent == desk)
+    let (pox, poy) = if !top && w.parent != 0u64 {
+        if User32CoreHost.window_info(w.parent) is .Some(pw) { (pw.client.left, pw.client.top) } else { (0i32, 0i32) }
+    } else {
+        (0i32, 0i32)
+    }
+    let local_outer = if pox != 0i32 || poy != 0i32 {
+        rect_offset_sat(w.outer, sat_neg_i32(pox), sat_neg_i32(poy))
+    } else {
+        w.outer
+    }
     let pl = U32Placement {
         length: 44u32
         flags: if rest_max { WPF_RESTORETOMAXIMIZED } else { 0u32 }
         show_cmd: show
-        min_pos: if w.minimized { U32Point { x: w.outer.left, y: w.outer.top } } else { min_src }
+        min_pos: if w.minimized { U32Point { x: local_outer.left, y: local_outer.top } } else { min_src }
         max_pos: U32Point { x: -1i32, y: -1i32 }
-        normal: if w.minimized || w.maximized || w.is_arranged { norm_src } else { w.outer }
+        normal: if w.minimized || w.maximized || w.is_arranged { norm_src } else { local_outer }
     }
     if w.maximized && top {
         let work = User32CoreHost.monitor_work_area_for_window(w.hwnd)

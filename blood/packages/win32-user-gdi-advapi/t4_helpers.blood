@@ -59,6 +59,7 @@ pub fn t4_has_any_live_window(state: User32State) -> bool {
 /// Return `(hwnd, ht_code)` for the topmost visible non-message-only window
 /// containing screen point `(x, y)` (`HTCLIENT = 1`, `HTCAPTION = 2`).
 pub fn t4_hit_test_window_at(state: UserGdiAdvapiState, x: i32, y: i32) -> Option<(u64, i64)> {
+    let best: Option<(u64, i64)> = .None
     let i = state.user32.live_hwnds.len()
     while i > 0u64 {
         i -= 1u64
@@ -72,16 +73,22 @@ pub fn t4_hit_test_window_at(state: UserGdiAdvapiState, x: i32, y: i32) -> Optio
         if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
             let has_cap = (style & 0x00C0_0000u32) == 0x00C0_0000u32
             let ht: i64 = if has_cap && y < r.top + 31i32 { 2i64 } else { 1i64 }
-            return .Some((h, ht))
+            if (u32_w25_effective_ex_style(state, h) & 0x0000_0008u32) != 0u32 {
+                return .Some((h, ht))
+            }
+            if best.is_none() {
+                best = .Some((h, ht))
+            }
         }
     }
-    .None
+    best
 }
 
 /// Return `(hwnd, ex_style)` for visible non-message-only windows containing
 /// screen point `(x, y)` in top-to-bottom z-order.
 pub fn t4_hit_test_candidates(state: UserGdiAdvapiState, x: i32, y: i32) -> Vec<(u64, u32)> {
-    let out: Vec<(u64, u32)> = []
+    let top: Vec<(u64, u32)> = []
+    let rest: Vec<(u64, u32)> = []
     let i = state.user32.live_hwnds.len()
     while i > 0u64 {
         i -= 1u64
@@ -92,10 +99,18 @@ pub fn t4_hit_test_candidates(state: UserGdiAdvapiState, x: i32, y: i32) -> Vec<
         }
         let .Some(r) = effective_window_rect(state, h) else { continue }
         if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
-            out.push((h, u32_w25_effective_ex_style(state, h)))
+            let ex = u32_w25_effective_ex_style(state, h)
+            if (ex & 0x0000_0008u32) != 0u32 {
+                top.push((h, ex))
+            } else {
+                rest.push((h, ex))
+            }
         }
     }
-    out
+    for j in 0u64..rest.len() {
+        top.push(rest[j])
+    }
+    top
 }
 
 /// Snapshot `(is_visible, rect, fg_hwnd)` for a live window `hwnd`.

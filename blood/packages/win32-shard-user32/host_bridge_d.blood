@@ -102,6 +102,11 @@ priv layer WaveUser32DHost(
         let dpi_ctx = wb_v2_window_dpi_context(sh, hwnd)
         let desk = wb_desktop_hwnd()
         let is_child = (s.style & 0x4000_0000u32) != 0u32
+        let (pox, poy) = if is_child && s.parent != 0u64 && (desk == 0u64 || s.parent != desk) {
+            if wb_win_snap(s.parent) is .Some(ps) { (ps.client_origin_x, ps.client_origin_y) } else { (0i32, 0i32) }
+        } else {
+            (0i32, 0i32)
+        }
         let pmv2_top = (dpi_ctx & 0x7FFF_FFFFu32) == win32_user32_b.DPI_PER_MONITOR_V2
             && !is_child
             && (desk == 0u64 || s.hwnd != desk)
@@ -120,8 +125,18 @@ priv layer WaveUser32DHost(
             dpi_context: dpi_ctx
             override_dpi: wbw25a2_win_override_dpi(hwnd)
             nc_dpi_scaling: nc_dpi
-            rect: wb_d_rect(s.outer)
-            client: wb_d_rect(cr)
+            rect: win32_user32_d.WinRect {
+                left: s.outer.left - pox
+                top: s.outer.top - poy
+                right: s.outer.right - pox
+                bottom: s.outer.bottom - poy
+            }
+            client: win32_user32_d.WinRect {
+                left: cr.left - pox
+                top: cr.top - poy
+                right: cr.right - pox
+                bottom: cr.bottom - poy
+            }
         })
     }
     fn window_exists(hwnd: u64) -> bool { wb_is_window(hwnd) }

@@ -256,6 +256,8 @@ priv fn wave_op_user32(
             17u64 => wave_call_export_op(h, "user32.dll", "GetForegroundWindow", req, mut rep)
             18u64 => wave_call_export_op(h, "user32.dll", "FindWindowExA", req, mut rep)
             19u64 => wave_call_export_op(h, "user32.dll", "WindowFromPoint", req, mut rep)
+            25u64 => t2_user32_drag_limits(req, mut rep)
+            26u64 => t2_user32_window_has_projection(req, mut rep)
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE => match req.subop {
@@ -285,6 +287,7 @@ priv fn wave_op_user32(
             6u64 => wave_call_export_op(h, "user32.dll", "DefWindowProcA", req, mut rep)
             7u64 => wave_call_export_op(h, "user32.dll", "CallWindowProcW", req, mut rep)
             8u64 => wave_user32_class_lookup(h, req, mut rep)
+            9u64 => t2_user32_set_class_field(h, req, mut rep)
             _ => port_wave_abi.WAVE_HOST_INVALID_ARG
         }
         port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST => match req.subop {
@@ -748,5 +751,93 @@ priv fn t2_user32_draw_focus_rect(
         true
     } ?? false
     rep.r0 = if ok { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t2_user32_drag_limits(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    if req.a0 == 0u64 || req.a1 == 0u64 {
+        rep.r0 = 0u64
+        return port_wave_abi.WAVE_HOST_OK
+    }
+    let k = "${req.a0}:${req.a1}"
+    let hit = w25_with_t4s<Option<(i32, i32, i32, i32)>>({ mut st =>
+        let .Some(rec) = st.drags_by_key.get_view(k.clone()) else { return .None }
+        if rec.min_x > 0i32 && rec.min_y > 0i32 && rec.max_x >= rec.min_x && rec.max_y >= rec.min_y {
+            .Some((rec.min_x, rec.min_y, rec.max_x, rec.max_y))
+        } else { .None }
+    }) ?? .None
+    if hit is .Some((mnx, mny, mxx, mxy)) {
+        rep.r0 = 1u64
+        rep.r1 = t4s_pack_i(mnx, mny)
+        rep.r2 = t4s_pack_i(mxx, mxy)
+    } else {
+        rep.r0 = 0u64
+    }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t2_user32_window_has_projection(
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let hwnd = req.a0
+    let live = hwnd != 0u64 && (w25_with_t4s<bool>({ mut st =>
+        if st.proj.invalidated { return false }
+        let .Some(idx) = st.proj.by_hwnd.lookup(hwnd) else { return false }
+        st.proj.wnd_slots[idx].live
+    }) ?? false)
+    rep.r0 = if live { 1u64 } else { 0u64 }
+    port_wave_abi.WAVE_HOST_OK
+}
+
+priv fn t2_user32_set_class_field(
+    h: RunnerHandle,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+    let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+        return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+    }
+    let idx = t4s_lo32_i(req.a1)
+    let res: Option<(u64, u16, Option<T4sProjClass>)> = if uga.is_empty() {
+        .None
+    } else {
+        match win32_user_gdi_advapi.t4_set_class_field(mut uga[0].user32, req.a0, idx, req.a2) {
+            .Some((old, atom)) => {
+                let rec_opt: Option<T4sProjClass> = match uga[0].user32.get_class(atom) {
+                    .Some(c) => .Some(T4sProjClass {
+                        atom: c.atom, offset: 0u64, h_instance: c.h_instance, style: c.style,
+                        wndproc: c.wndproc_va, bg: c.hbr_background, wnd_extra: c.cb_wnd_extra,
+                        cls_extra: c.cb_cls_extra, is_unicode: c.is_unicode, name: c.name.clone(),
+                    })
+                    .None => .None
+                }
+                .Some((old, atom, move rec_opt))
+            }
+            .None => .None
+        }
+    }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    if res is .Some((old, atom, rec_opt)) {
+        if rec_opt is .Some(rec) {
+            if wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) is .Some(ctx) {
+                let has_proj = t4s_with_state(ctx) { mut st => st.proj.classes.contains(atom) } ?? false
+                if has_proj {
+                    let saved = win32_rt_base.tls_get_last_error()
+                    let _ = t4s_proj_ensure_class(ctx, rec)
+                    win32_rt_base.tls_set_last_error(saved)
+                }
+                close_wave_host_ctx(move ctx)
+            }
+        }
+        rep.r0 = old
+        rep.r1 = 1u64
+    } else {
+        rep.r0 = 0u64
+        rep.r1 = 0u64
+    }
     port_wave_abi.WAVE_HOST_OK
 }

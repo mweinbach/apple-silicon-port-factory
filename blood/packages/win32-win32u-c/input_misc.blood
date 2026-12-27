@@ -100,7 +100,8 @@ priv fn fn_nt_user_get_pointer_frame_times(
     let .Some(total_bytes) = checked_mul64(history_count.to_u64(), POINTER_FRAME_TIMES_SIZE) else {
         return fail_bool(ERR_NOACCESS)
     }
-    if (frame_times_va & 3u64) != 0u64 || !valid_guest(frame_times_va, total_bytes, true) {
+    let probe_bytes = if history_count > 1u32 { 2u64 * POINTER_FRAME_TIMES_SIZE } else { POINTER_FRAME_TIMES_SIZE }
+    if (frame_times_va & 3u64) != 0u64 || !valid_guest(frame_times_va, probe_bytes, true) {
         return fail_bool(ERR_NOACCESS)
     }
     let .Some(times) = Win32uCHost.input_current_pointer_frame_times(pointer_id) else {
@@ -108,6 +109,9 @@ priv fn fn_nt_user_get_pointer_frame_times(
     }
     if history_count != 1u32 || history_count > times.available_history {
         return fail_bool(ERR_INVALID_PARAMETER)
+    }
+    if total_bytes > probe_bytes && !valid_guest(frame_times_va, total_bytes, true) {
+        return fail_bool(ERR_NOACCESS)
     }
     let rec = Vec.zeroed_u8(POINTER_FRAME_TIMES_SIZE)
     put_le_u64(mut rec.view_of_mut(), NDU_OFF_INPUT_PROCESSOR_START_QPC, times.input_start_qpc)

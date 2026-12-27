@@ -431,19 +431,24 @@ priv fn window_chrome_padding(style: u32) -> (i32, i32) {
 }
 
 priv fn effective_window_rect(state: UserGdiAdvapiState, hwnd: u64) -> Option<Rect> {
+    effective_window_rect_d(state, hwnd, 0u32)
+}
+
+priv fn effective_window_rect_d(state: UserGdiAdvapiState, hwnd: u64, depth: u32) -> Option<Rect> {
     if hwnd == HWND_DESKTOP_PSEUDO || hwnd == 0u64 {
         let w = clamp_u32_to_i32(state.display.width)
         let h = clamp_u32_to_i32(state.display.height)
         return .Some(Rect { left: 0, top: 0, right: w, bottom: h })
     }
+    let .Some(w) = state.user32.get_window(hwnd) else { return .None }
     if state.ext.rect_ov.lookup(hwnd) is .Some(r) {
         return .Some(r)
     }
-    let .Some(w) = state.user32.get_window(hwnd) else { return .None }
     let cw = if w.width == -2147483648i32 { 1280i32 } else if w.width < 0i32 { 0i32 } else { w.width }
     let ch = if w.height == -2147483648i32 { 720i32 } else if w.height < 0i32 { 0i32 } else { w.height }
-    let cx = if w.x == -2147483648i32 { 0i32 } else { w.x }
-    let cy = if w.y == -2147483648i32 { 0i32 } else { w.y }
+    let (ox, oy) = w26_child_parent_client_origin_d(state, hwnd, depth)
+    let cx = (if w.x == -2147483648i32 { 0i32 } else { w.x }) + ox
+    let cy = (if w.y == -2147483648i32 { 0i32 } else { w.y }) + oy
     .Some(Rect { left: cx, top: cy, right: cx + cw, bottom: cy + ch })
 }
 
@@ -693,8 +698,9 @@ priv fn dispatch_boot_export(
             if (flags & SWP_NOZORDER_U32) == 0u32 {
                 u32_w25_reorder_zorder(mut state, hwnd, args.rdx)
             }
-            let nx = if (flags & SWP_NOMOVE) != 0u32 { cur.left } else { x }
-            let ny = if (flags & SWP_NOMOVE) != 0u32 { cur.top } else { y }
+            let (ox, oy) = if (flags & SWP_NOMOVE) != 0u32 { (0i32, 0i32) } else { w26_child_parent_client_origin(state, hwnd) }
+            let nx = if (flags & SWP_NOMOVE) != 0u32 { cur.left } else { x + ox }
+            let ny = if (flags & SWP_NOMOVE) != 0u32 { cur.top } else { y + oy }
             let nw = if (flags & SWP_NOSIZE) != 0u32 { cur.right - cur.left } else { std.num.max(0i32, cx) }
             let nh = if (flags & SWP_NOSIZE) != 0u32 { cur.bottom - cur.top } else { std.num.max(0i32, cy) }
             state.ext.rect_ov.insert(hwnd, Rect { left: nx, top: ny, right: nx + nw, bottom: ny + nh })
@@ -706,8 +712,9 @@ priv fn dispatch_boot_export(
         "MoveWindow" => {
             let hwnd = args.rcx
             if !state.user32.is_live_window(hwnd) { return .Some(0u64) }
-            let x = args.arg_i32(1)
-            let y = args.arg_i32(2)
+            let (ox, oy) = w26_child_parent_client_origin(state, hwnd)
+            let x = args.arg_i32(1) + ox
+            let y = args.arg_i32(2) + oy
             let w = std.num.max(0i32, args.arg_i32(3))
             let h = std.num.max(0i32, args.arg_i32(4))
             state.ext.rect_ov.insert(hwnd, Rect { left: x, top: y, right: x + w, bottom: y + h })

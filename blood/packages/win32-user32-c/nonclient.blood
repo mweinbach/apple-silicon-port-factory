@@ -310,10 +310,28 @@ priv fn nc_proposed(drag: NcDrag, p: Point) -> Option<Rect> {
     .Some(Rect.new(nl, nt, nr, nb))
 }
 
+priv fn nc_with_live_limits(hwnd: u64, id: u64, drag: NcDrag) -> NcDrag needs { User32CHost } {
+    if drag.edge == 0u64 { return drag }
+    let .Some((mn, mx)) = User32CHost.win32u_drag_limits(hwnd, id) else { return drag }
+    let min_x = max_i32(drag.min_track.x, mn.x)
+    let min_y = max_i32(drag.min_track.y, mn.y)
+    let max_x = if drag.max_track.x < mx.x { drag.max_track.x } else { mx.x }
+    let max_y = if drag.max_track.y < mx.y { drag.max_track.y } else { mx.y }
+    if min_x > max_x || min_y > max_y { return drag }
+    NcDrag {
+        edge: drag.edge, keyboard: drag.keyboard, origin: drag.origin,
+        original: drag.original, normal: drag.normal,
+        has_arranged: drag.has_arranged, arranged: drag.arranged,
+        min_track: Point { x: min_x, y: min_y },
+        max_track: Point { x: max_x, y: max_y },
+        entered: drag.entered,
+    }
+}
+
 priv fn nc_apply(hwnd: u64, rect_in: Rect) -> bool needs { User32CHost } {
     let .Some(d) = User32CHost.window_snapshot(hwnd) else { return false }
     let r = rect_in
-    if d.parent != 0u64 {
+    if d.parent != 0u64 && (d.style & WS_CHILD) != 0u32 {
         let .Some(tl) = User32CHost.map_window_points(0u64, d.parent, Point { x: r.left, y: r.top }) else { return false }
         let .Some(br) = User32CHost.map_window_points(0u64, d.parent, Point { x: r.right, y: r.bottom }) else { return false }
         r = Rect.new(tl.x, tl.y, br.x, br.y)
@@ -392,10 +410,13 @@ priv fn nc_begin_drag(mut s: User32CState, hwnd: u64, edge: u64, origin: Point, 
         s.gestures.insert(hwnd, move ng)
     }
     let _ = User32CHost.send_message(hwnd, WM_ENTERSIZEMOVE, 0u64, 0i64)
-    if edge != 0u64 && d.has_arranged && nc_current(s, hwnd, id) && u32_is_window_arranged(hwnd) != 0i32 {
-        User32CHost.win32u_on_begin_size_drag(hwnd, id, edge, keyboard)
-    } else if edge == 0u64 && nc_current(s, hwnd, id) {
-        User32CHost.win32u_on_begin_size_drag(hwnd, id, 0u64, keyboard)
+    if nc_current(s, hwnd, id) {
+        let arg_edge = if edge != 0u64 && !(d.has_arranged && u32_is_window_arranged(hwnd) != 0i32) {
+            edge | 0x100u64
+        } else {
+            edge
+        }
+        User32CHost.win32u_on_begin_size_drag(hwnd, id, arg_edge, keyboard)
     }
 }
 
@@ -430,7 +451,8 @@ priv fn nc_motion(mut s: User32CState, hwnd: u64, id: u64, p: Point) needs { por
                 User32CHost.default_nc_paint(hwnd, 1u64)
             }
         }
-        .Drag(drag) if drag.entered => {
+        .Drag(drag0) if drag0.entered => {
+            let drag = nc_with_live_limits(hwnd, id, drag0)
             let .Some(rect0) = nc_proposed(drag, p) else { return }
             let va = guest_vm_alloc_zero(mut s, 16u64)
             let rect = rect0
@@ -533,6 +555,9 @@ priv fn nc_finish(mut s: User32CState, hwnd: u64, id: u64, why: u32) needs { Use
                 }
             }
         }
+        .ChooseSize => {
+            User32CHost.win32u_on_begin_size_drag(hwnd, 0u64, 0u64, false)
+        }
         _ => {}
     }
 }
@@ -595,7 +620,11 @@ pub fn nc_message(mut s: User32CState, hwnd: u64, msg: u32, wp: u64, lp: i64) ->
             }
         } else if msg == WM_SYSCOMMAND {
             if wp == SC_SIZE {
-                if nc_can_drag(d, true) { let _ = nc_capture(mut s, hwnd, nc_point(lp), .ChooseSize) }
+                if nc_can_drag(d, true) {
+                    if nc_capture(mut s, hwnd, nc_point(lp), .ChooseSize) is .Some(cid) {
+                        User32CHost.win32u_on_begin_size_drag(hwnd, cid, 0x100u64, true)
+                    }
+                }
             } else if wp == SC_MOVE {
                 if User32CHost.screen_rects(hwnd) is .Some(rects) {
                     if User32CHost.caption_bounds(rects.outer, rects.client, rects.style, rects.exstyle) is .Some(cap) {
@@ -769,10 +798,13 @@ priv fn nc_begin_drag_u(hwnd: u64, edge: u64, origin: Point, keyboard: bool) nee
         User32CStateLease.put(move s)
     }
     let _ = User32CHost.send_message(hwnd, WM_ENTERSIZEMOVE, 0u64, 0i64)
-    if edge != 0u64 && d.has_arranged && nc_current_u(hwnd, id) && u32_is_window_arranged(hwnd) != 0i32 {
-        User32CHost.win32u_on_begin_size_drag(hwnd, id, edge, keyboard)
-    } else if edge == 0u64 && nc_current_u(hwnd, id) {
-        User32CHost.win32u_on_begin_size_drag(hwnd, id, 0u64, keyboard)
+    if nc_current_u(hwnd, id) {
+        let arg_edge = if edge != 0u64 && !(d.has_arranged && u32_is_window_arranged(hwnd) != 0i32) {
+            edge | 0x100u64
+        } else {
+            edge
+        }
+        User32CHost.win32u_on_begin_size_drag(hwnd, id, arg_edge, keyboard)
     }
 }
 
@@ -825,7 +857,8 @@ priv fn nc_motion_u(hwnd: u64, id: u64, p: Point) needs { port_guest_mem.GuestMe
             }
             if changed { User32CHost.default_nc_paint(hwnd, 1u64) }
         }
-        .Drag(drag) if drag.entered => {
+        .Drag(drag0) if drag0.entered => {
+            let drag = nc_with_live_limits(hwnd, id, drag0)
             let .Some(rect0) = nc_proposed(drag, p) else { return }
             let va = u32c_lease_alloc_zero(16u64)
             let rect = rect0
@@ -929,6 +962,9 @@ priv fn nc_finish_u(hwnd: u64, id: u64, why: u32) needs { User32CHost, User32CSt
                 }
             }
         }
+        .ChooseSize => {
+            User32CHost.win32u_on_begin_size_drag(hwnd, 0u64, 0u64, false)
+        }
         _ => {}
     }
 }
@@ -989,7 +1025,11 @@ pub fn nc_message_unlocked(hwnd: u64, msg: u32, wp: u64, lp: i64) -> Option<i64>
             if ht == HTCAPTION || ht == HTSYSMENU { let _ = nc_capture_u(hwnd, nc_point(lp), .Context) }
         } else if msg == WM_SYSCOMMAND {
             if wp == SC_SIZE {
-                if nc_can_drag(d, true) { let _ = nc_capture_u(hwnd, nc_point(lp), .ChooseSize) }
+                if nc_can_drag(d, true) {
+                    if nc_capture_u(hwnd, nc_point(lp), .ChooseSize) is .Some(cid) {
+                        User32CHost.win32u_on_begin_size_drag(hwnd, cid, 0x100u64, true)
+                    }
+                }
             } else if wp == SC_MOVE {
                 if User32CHost.screen_rects(hwnd) is .Some(rects) {
                     if User32CHost.caption_bounds(rects.outer, rects.client, rects.style, rects.exstyle) is .Some(cap) {

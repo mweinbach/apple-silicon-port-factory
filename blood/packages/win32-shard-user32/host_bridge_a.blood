@@ -784,7 +784,10 @@ priv layer WaveUser32CoreHost(
     }
     fn rtl_ntstatus_to_dos_error(status: u32) -> u32 { wb_ntstatus_to_dos(status) }
     fn set_last_ntstatus(status: u32) {
-        let _ = wb_call1(sh, "ntdll.dll", "RtlSetLastWin32ErrorAndNtStatusFromNtStatus", status.to_u64())
+        let teb = win32_rt_base.tls_get_teb()
+        if teb != 0u64 {
+            let _ = (try port_guest_mem.wr_u32(teb + win32_abi_core.TEB_LAST_STATUS, status)).is_ok()
+        }
     }
     fn nt_user_get_current_dpi_info_for_window(hwnd: u64, dpi_info_va: u64) -> bool {
         wb_nz(wb_call2(sh, "win32u.dll", "NtUserGetCurrentDpiInfoForWindow", hwnd, dpi_info_va))

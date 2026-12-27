@@ -908,7 +908,10 @@ priv fn uga_gdi_pre_dispatch(
     if id == win32_user_gdi_advapi.EXPORT_GET_ICON_INFO {
         let saved = win32_rt_base.tls_get_last_error()
         if w25_call_u32(12u64, rcx, rdx, 0u64, 0u64, 0u64) is .Some(rv) {
-            if (rv & 0xFFFF_FFFFu64) != 0u64 { return .Some(rv) }
+            if (rv & 0xFFFF_FFFFu64) != 0u64 {
+                w26a_apply_cursor_live_info(rcx, rdx)
+                return .Some(rv)
+            }
             if rcx != 0u64 && (rcx & 0xFFFF_0000_0000u64) == T4S_CURSOR_BASE {
                 let rep = port_wave_abi.WaveHostRep.zero()
                 if wave_call_export(h, "win32u.dll", "NtUserGetIconInfo", [rcx, rdx, 0u64, 0u64, 0u64, 0u64], mut rep) == port_wave_abi.WAVE_HOST_OK {
@@ -1382,33 +1385,7 @@ priv fn uga_gdi_post_dispatch(
             1u64
         })
     } else if id == W25_ID_SHOW_WINDOW && rcx != 0u64 && (rdx & 0xFFFF_FFFFu64) == 3u64 {
-        let (dw, dh) = with_uga_slot(h) { mut slot =>
-            if !slot.is_empty() {
-                let d = win32_user_gdi_advapi.t4_display_info(slot[0])
-                (d.0.cast_signed(), d.1.cast_signed())
-            } else { (1280i32, 720i32) }
-        }
-        if acquire_burst_page(h) is .Some(pg) {
-            defer release_burst_page(h, pg)
-            let saved = win32_rt_base.tls_get_last_error()
-            for off in 0u64..5u64 { port_guest_mem.GuestMemSys.wr_u64(pg.0 + off * 8u64, 0u64) }
-            port_guest_mem.GuestMemSys.wr_u32(pg.0 + 8u64, dw.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u32(pg.0 + 12u64, dh.cast_unsigned())
-            let rep = port_wave_abi.WaveHostRep.zero()
-            let _ = wave_call_export(h, "user32.dll", "SendMessageW", [rcx, 0x0024u64, 0u64, pg.0], mut rep)
-            let sx = port_guest_mem.GuestMemSys.rd_u32(pg.0 + 8u64).cast_signed()
-            let sy = port_guest_mem.GuestMemSys.rd_u32(pg.0 + 12u64).cast_signed()
-            let px = port_guest_mem.GuestMemSys.rd_u32(pg.0 + 16u64).cast_signed()
-            let py = port_guest_mem.GuestMemSys.rd_u32(pg.0 + 20u64).cast_signed()
-            if sx > 0i32 && sy > 0i32 && (px != 0i32 || py != 0i32 || sx != dw || sy != dh) {
-                let _ = wave_call_export(
-                    h, "user32.dll", "SetWindowPos",
-                    [rcx, 0u64, px.cast_unsigned().to_u64(), py.cast_unsigned().to_u64(), sx.cast_unsigned().to_u64(), sy.cast_unsigned().to_u64(), 0x0014u64],
-                    mut rep,
-                )
-            }
-            win32_rt_base.tls_set_last_error(saved)
-        }
+        w26a_maximize_window_post(h, rcx)
     } else if id == W25_ID_GET_WINDOW_PLACEMENT && rax != 0u64 && rdx != 0u64 {
         w25b_get_window_placement_post(h, rcx, rdx)
     } else if id == W25_ID_ENABLE_WINDOW && rcx != 0u64 {

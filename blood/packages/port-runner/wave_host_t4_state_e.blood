@@ -238,15 +238,25 @@ priv fn t4s_w26_on_begin_size_drag(
 ) -> i32 needs { RunnerHostServices } {
     let tid = t4_cur_tid(ctx.h)
     let is_mm = (req.a2 == 0u64 || req.a2 == 9u64) && req.a3 == 0u64
+    let can_arr = if is_mm && req.a1 != 0u64 {
+        let st_opt = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_window_style(u, req.a0) } ?? .None
+        if st_opt is .Some(ws) {
+            (ws & 0x0005_0000u32) == 0x0005_0000u32 && (ws & 0x4000_0000u32) == 0u32
+        } else { false }
+    } else { false }
     let _ = t4s_with_state(ctx) { mut st =>
         if req.a1 == 0u64 {
             if st.drags_by_tid.remove(tid) is .Some(old) {
                 let _ = st.drags_by_key.remove("${old.hwnd}:${old.drag_id}")
+                let _ = st.sizing.remove(old.hwnd)
+            }
+            if req.a0 != 0u64 {
+                let _ = st.sizing.remove(req.a0)
             }
         } else {
             let rec = T4sDragRec {
-                hwnd: req.a0, win_gen: 1u64, tid, drag_id: req.a1, edge: req.a2,
-                is_mouse_move: is_mm, move_with_arr: is_mm,
+                hwnd: req.a0, win_gen: req.a0, tid, drag_id: req.a1, edge: req.a2 & 0xFFu64,
+                is_mouse_move: is_mm, move_with_arr: can_arr,
             }
             st.drags_by_tid.insert(tid, t4s_clone_drag(rec))
             st.drags_by_key.insert("${req.a0}:${req.a1}", move rec)
@@ -392,12 +402,56 @@ priv fn t4s_w26_gesture_get(
     }
 }
 
+priv const T4S_SHK_SKIP_WIN32U_PTP: u64 = 0x260A_0001u64
+priv const T4S_SHK_MINUSER_WORKER_TID: u64 = 0x260A_0002u64
+
+priv fn t4s_w26a_set_ptr_dev_skip(ctx: WaveHostCtx, on: bool) needs { RunnerHostServices } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
+    let teb = win32_rt_base.tls_get_teb()
+    let key = wave_shared_handle_key(T4S_SHK_SKIP_WIN32U_PTP, if teb != 0u64 { teb } else { 1u64 })
+    sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            if on {
+                value.entries.insert(key.clone(), WaveSharedHandleEntry { native_val: 1u64, flags: 0u64, extra: [] })
+            } else {
+                let _ = value.entries.remove(key)
+            }
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+}
+
+priv fn t4s_w26a_skip_win32u_ptp(ctx: WaveHostCtx) -> bool needs { RunnerHostServices } {
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return false }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return false }
+    let teb = win32_rt_base.tls_get_teb()
+    let key = wave_shared_handle_key(T4S_SHK_SKIP_WIN32U_PTP, if teb != 0u64 { teb } else { 1u64 })
+    let skip = sh.with { tbl =>
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+            let hit = value.entries.contains(key)
+            tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+            hit
+        } else { false }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    skip
+}
+
 priv fn t4s_w26_input_ptp_devices(
     ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { RunnerHostServices } {
     if (req.flags & 1u16) != 0u16 {
+        if t4s_w26a_skip_win32u_ptp(ctx) {
+            if req.a0 != 0u64 { return t4_ok(mut rep, 0u64) }
+            let empty_list: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+            return t4s_ok_bytes(req, mut rep, 1u64, empty_list)
+        }
         if acquire_burst_page(ctx.h) is .Some(page) {
             let va = page.0
             let cap = page.1
@@ -427,10 +481,25 @@ priv fn t4s_w26_publish_tp(
     let fid = t4s_lo32_u(req.a4)
     let qpc = req.a6
     let cur_tid = t4_cur_tid(ctx.h)
+    let shell_tid: u32 = if req.a0 != 0u64 && req.a1 != 0u64 {
+        t4s_with_uga<u32>(ctx.h) { mut u =>
+            if u.user32.is_live_window(req.a0) {
+                let ot = win32_user_gdi_advapi.t4_window_owner_tid(u, req.a0)
+                if ot != 0u32 { ot } else { cur_tid }
+            } else { 0u32 }
+        } ?? 0u32
+    } else { 0u32 }
     let ok = t4s_with_state(ctx) { mut st =>
-        let .Some(r) = st.touchpad_regs.lookup(req.a0) else { return false }
-        if r.token != req.a1 { return false }
-        let tid = if r.tid != 0u32 { r.tid } else { cur_tid }
+        let tid: u32 = match st.touchpad_regs.lookup(req.a0) {
+            .Some(r) => {
+                if r.token != req.a1 { return false }
+                if r.tid != 0u32 { r.tid } else { cur_tid }
+            }
+            .None => {
+                if shell_tid == 0u32 { return false }
+                shell_tid
+            }
+        }
         if wave_rd_u32_le(buf.view_of(), 0u64) is .Some(ns) {
             let off: u64 = 4u64
             for _ in 0u32..ns {
@@ -1112,12 +1181,13 @@ priv fn t4s_w26_enabled_popup_off(ctx: WaveHostCtx, hwnd: u64) -> (u64, u64) nee
 }
 
 priv fn t4s_w26_sys_menu_off(ctx: WaveHostCtx, hwnd: u64) -> (u64, u64) needs { RunnerHostServices } {
-    let is_live = if hwnd == 0u64 || hwnd == T4S_DESKTOP_HWND || hwnd == T4S_HWND_MESSAGE {
-        false
+    let style_opt: Option<u32> = if hwnd == 0u64 || hwnd == T4S_DESKTOP_HWND || hwnd == T4S_HWND_MESSAGE {
+        .None
     } else {
-        t4s_with_uga(ctx.h) { mut u => u.user32.is_live_window(hwnd) } ?? false
+        t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_window_style(u, hwnd) } ?? .None
     }
-    if !is_live { return (0u64, T4S_ERR_INVALID_WINDOW) }
+    let .Some(style) = style_opt else { return (0u64, T4S_ERR_INVALID_WINDOW) }
+    if (style & 0x0008_0000u32) == 0u32 { return (0u64, 0u64) }
     let _ = t4s_w26_project_hwnd(ctx, hwnd)
     let moff = t4s_with_state(ctx) { mut st =>
         if st.proj.by_hwnd.lookup(hwnd) is .Some(idx) { st.proj.wnd_slots[idx].menu_offset } else { 0u64 }
@@ -1173,6 +1243,17 @@ priv fn t4s_minuser_init(ctx: WaveHostCtx, ev: u64) -> (u64, u64) needs { Runner
         let _ = t4_call_export(ctx, "kernel32.dll", "CloseHandle", [dup_h])
     }
     let _ = t4_call_export(ctx, "kernel32.dll", "SetHandleInformation", [ev, 2u64, 2u64])
+    let is_worker = t4s_tid_in_meta_threads(ctx, tid) == 1i32
+    if is_worker {
+        let _ = t4g_with_shared(ctx) { mut tbl =>
+            tbl.entries.insert(wave_shared_handle_key(T4S_SHK_MINUSER_WORKER_TID, tid.to_u64()), WaveSharedHandleEntry {
+                native_val: 1u64
+                flags: 0u64
+                extra: []
+            })
+            ()
+        }
+    }
     let old_ev = t4s_with_state<u64>(ctx) { mut st =>
         let prev = st.input_events.lookup(tid) ?? 0u64
         st.input_events.insert(tid, ev)
@@ -1197,6 +1278,52 @@ priv fn t4s_minuser_uninit(ctx: WaveHostCtx) -> (u64, u64) needs { RunnerHostSer
         let _ = t4_call_export(ctx, "kernel32.dll", "SetHandleInformation", [ev, 2u64, 0u64])
     }
     (1u64, 0u64)
+}
+
+priv fn t4s_tid_in_meta_threads(ctx: WaveHostCtx, tid: u32) -> i32 needs { RunnerHostServices } {
+    with_meta(ctx.h) { mut m =>
+        let keys = m.threads.keys()
+        for th in keys {
+            if m.threads.get_cloned(th) is .Some(info) && info.tid == tid {
+                return if info.exited { -1i32 } else { 1i32 }
+            }
+        }
+        0i32
+    }
+}
+
+priv fn t4s_minuser_prune_if_dead(ctx: WaveHostCtx, otid: u32) -> bool needs { RunnerHostServices } {
+    if otid == 0u32 || otid == t4_cur_tid(ctx.h) { return false }
+    let tstate = t4s_tid_in_meta_threads(ctx, otid)
+    if tstate == 1i32 { return false }
+    let was_worker = t4g_with_shared(ctx) { mut tbl =>
+        tbl.entries.contains(wave_shared_handle_key(T4S_SHK_MINUSER_WORKER_TID, otid.to_u64()))
+    } ?? false
+    if tstate == 0i32 && !was_worker { return false }
+    let saved = win32_rt_base.tls_get_last_error()
+    if was_worker {
+        let _ = t4g_with_shared(ctx) { mut tbl =>
+            let _ = tbl.entries.remove(wave_shared_handle_key(T4S_SHK_MINUSER_WORKER_TID, otid.to_u64()))
+            ()
+        }
+    }
+    let ev_opt = t4s_with_state<Option<(u64, bool)>>(ctx) { mut st =>
+        let drop: Vec<u64> = []
+        for k in st.proj.minuser_wins.keys_view() {
+            if st.proj.minuser_wins.lookup(k) is .Some((t, _, _)) && t == otid { drop.push(k) }
+        }
+        for i in 0u64..drop.len() {
+            let _ = st.proj.minuser_wins.remove(drop[i])
+            st.meter_count = std.u64.saturating_sub(st.meter_count, 1u64)
+        }
+        let _ = st.input_events.remove(otid)
+        st.proj.minuser_tids.remove(otid)
+    } ?? .None
+    if ev_opt is .Some((ev, was_prot)) && !was_prot && ev != 0u64 {
+        let _ = t4_call_export(ctx, "kernel32.dll", "SetHandleInformation", [ev, 2u64, 0u64])
+    }
+    win32_rt_base.tls_set_last_error(saved)
+    true
 }
 
 priv fn t4s_w26_dispatch_ext(
@@ -1225,6 +1352,7 @@ priv fn t4s_w26_dispatch_ext(
                     if st.proj.minuser_wins.contains(id) { return true }
                     if extra > T4S_MINUSER_MAX_EXTRA || st.proj.minuser_wins.len() >= T4S_MINUSER_MAX_WINS { return false }
                     st.proj.minuser_wins.insert(id, (tid, id, extra))
+                    st.meter_count = std.u64.saturating_add(st.meter_count, 1u64)
                     true
                 } ?? false
                 (if ok { 1u64 } else { 0u64 }, 0u64)
@@ -1250,6 +1378,7 @@ priv fn t4s_w26_dispatch_ext(
                     let h = bits.cast_signed().to_i64().cast_unsigned()
                     st.proj.minuser_next += 4u32
                     st.proj.minuser_wins.insert(h, (tid, id, extra))
+                    st.meter_count = std.u64.saturating_add(st.meter_count, 1u64)
                     (h, 0u64)
                 } ?? (0u64, 8u64)
             }
@@ -1259,20 +1388,25 @@ priv fn t4s_w26_dispatch_ext(
             if !t4s_is_hbwnd(h) {
                 (0u64, 0u64)
             } else {
-                let id = t4s_with_state(ctx) { mut st =>
-                    if st.proj.minuser_wins.lookup(h) is .Some((_, wid, _)) { wid } else { 0u64 }
-                } ?? 0u64
-                (id, 0u64)
+                let (otid, id) = t4s_with_state(ctx) { mut st =>
+                    if st.proj.minuser_wins.lookup(h) is .Some((t, wid, _)) { (t, wid) } else { (0u32, 0u64) }
+                } ?? (0u32, 0u64)
+                if otid != 0u32 && t4s_minuser_prune_if_dead(ctx, otid) { (0u64, 0u64) } else { (id, 0u64) }
             }
         }
         0x108u64 => {
             let h = req.a0
             let tid = t4_cur_tid(ctx.h)
+            let pre_tid = t4s_with_state(ctx) { mut st =>
+                if st.proj.minuser_wins.lookup(h) is .Some((t, _, _)) { t } else { 0u32 }
+            } ?? 0u32
+            if pre_tid != 0u32 && pre_tid != tid { let _ = t4s_minuser_prune_if_dead(ctx, pre_tid) }
             t4s_with_state(ctx) { mut st =>
                 if !st.proj.minuser_tids.contains(tid) { return (0u64, T4S_ERR_INVALID_OPERATION) }
                 let .Some((otid, wid, _)) = st.proj.minuser_wins.lookup(h) else { return (0u64, 6u64) }
                 if otid != tid { return (0u64, 5u64) }
                 let _ = st.proj.minuser_wins.remove(h)
+                st.meter_count = std.u64.saturating_sub(st.meter_count, 1u64)
                 (if t4s_is_hbwnd(h) { wid } else { 1u64 }, 0u64)
             } ?? (0u64, 6u64)
         }
@@ -1285,7 +1419,7 @@ priv fn t4s_w26_dispatch_ext(
                 let otid = t4s_with_state(ctx) { mut st =>
                     if st.proj.minuser_wins.lookup(h) is .Some((t, _, _)) { t } else { 0u32 }
                 } ?? 0u32
-                if otid == 0u32 {
+                if otid == 0u32 || t4s_minuser_prune_if_dead(ctx, otid) {
                     (0u64, T4S_ERR_INVALID_WINDOW)
                 } else if pid_va != 0u64 {
                     let empty: [u64; 0] = []

@@ -193,10 +193,17 @@ priv fn fn_nt_user_set_window_band(
     let tid = Win32uFHost.current_tid()
     let has_desk_gen = false
     let desk_gen: u64 = 0u64
+    let has_iam_demote = false
+    let demote_desk_gen: u64 = 0u64
     if current != ZBID_DESKTOP || band == ZBID_UIACCESS {
         let .Some(iam) = Win32uFHost.iam_access(tid) else { return fail_bool(ERR_ACCESS_DENIED) }
         has_desk_gen = true
         desk_gen = iam.desktop_gen
+    } else if band == ZBID_DESKTOP {
+        if Win32uFHost.iam_access(tid) is .Some(iam) {
+            has_iam_demote = true
+            demote_desk_gen = iam.desktop_gen
+        }
     }
     if band == 0u32 || band > ZBID_MAX { return fail_bool(ERR_INVALID_PARAMETER) }
     if band != ZBID_DESKTOP && (band != ZBID_UIACCESS || !Win32uFHost.uiaccess_zorder_enabled()) {
@@ -236,7 +243,13 @@ priv fn fn_nt_user_set_window_band(
         let .Some(iam) = Win32uFHost.iam_access(tid) else { return fail_bool(ERR_ACCESS_DENIED) }
         if iam.desktop_gen != desk_gen { return fail_bool(ERR_ACCESS_DENIED) }
     }
-    if !Win32uFHost.set_window_band(hwnd, current, band) {
+    let expected = current
+    if has_iam_demote && (insert_after == 0u64 || w.tid == tid) {
+        if Win32uFHost.iam_access(tid) is .Some(iam) && iam.desktop_gen == demote_desk_gen {
+            expected = 0u32
+        }
+    }
+    if !Win32uFHost.set_window_band(hwnd, expected, band) {
         return fail_bool(ERR_ACCESS_DENIED)
     }
     WIN_TRUE

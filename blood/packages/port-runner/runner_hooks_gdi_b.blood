@@ -460,7 +460,9 @@ priv fn w25b_pre_dispatch(
         return w25b_startup_show_override(h, rcx, (rdx & 0xFFFF_FFFFu64).to_u32())
     }
     if id == W25_ID_SEND_INPUT && rcx > 0u64 && rdx != 0u64 && a.arg_i32(2) == 40i32 {
-        return w25b_send_input_shell_clip(h, rcx & 0xFFFF_FFFFu64, rdx)
+        let cnt = rcx & 0xFFFF_FFFFu64
+        if w26a_send_input_if_blocked(h, cnt, rdx) is .Some(rv) { return .Some(rv) }
+        return w25b_send_input_shell_clip(h, cnt, rdx)
     }
     .None
 }
@@ -580,6 +582,7 @@ priv fn w25b_def_wndproc_extra(
         }
         return .Some(0u64)
     }
+    if msg == 0x0301u32 { return .Some(w26a_def_wm_copy(h, hwnd)) } // WM_COPY
     let is_nat = msg == 0x0119u32
         || msg == 0x023Bu32 || msg == 0x023Cu32
         || (msg >= 0x0241u32 && msg <= 0x0247u32 && msg != 0x0244u32)
@@ -1013,6 +1016,8 @@ priv fn w25b_post_dispatch_extra(
 ) needs { RunnerHostServices, RunnerBaseLayers } {
     if id == W25_ID_SEND_INPUT && (rax & 0xFFFF_FFFFu64) != 0u64 {
         w25b_note_send_input_move(h, rax & 0xFFFF_FFFFu64, rdx)
+    } else if id == win32_user_gdi_advapi.EXPORT_UNREGISTER_CLASS_W && (rax & 0xFFFF_FFFFu64) != 0u64 {
+        w26a_retire_dead_classes_post()
     } else if (id == W25B_ID_SET_WINDOW_TEXT_W || id == W25B_ID_SET_WINDOW_TEXT_A) && (rax & 0xFFFF_FFFFu64) != 0u64 && rcx != 0u64 {
         let _ = w25_call_u32(31u64, 7u64, 6u64, rcx, 0u64, 0u64)
     } else if id == W25B_ID_SET_DLG_ITEM_TEXT_W && (rax & 0xFFFF_FFFFu64) != 0u64 && rcx != 0u64 {
