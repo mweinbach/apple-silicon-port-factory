@@ -201,6 +201,14 @@ priv fn baseline_capture_context() -> win32_abi_core.Context {
     )
 }
 
+priv fn eh_vm_read(vm: VmTable, addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+    if port_guest_mem.has_subpage_flag() {
+        vm.read_guest_safe(addr, mut dst)
+    } else {
+        guest_read_bytes(addr, mut dst)
+    }
+}
+
 /// `RtlLookupFunctionEntry(ControlPc, ImageBase, HistoryTable)`.
 /// Returns the guest `PRUNTIME_FUNCTION` VA (`0` if `control_pc` is a leaf/unknown
 /// function) and stores the matching `ImageBase` (or `0` on miss) in `*ImageBase`.
@@ -212,7 +220,7 @@ pub fn rtl_lookup_function_entry(
 ) -> u64 needs { port_guest_mem.GuestMemSys, x86_eh.GuestDispatch } {
     let found = state.fn_tables.lookup_with(
         control_pc,
-        { addr, mut dst => guest_read_bytes(addr, mut dst) },
+        { addr, mut dst => eh_vm_read(state.vm, addr, mut dst) },
         { cb, pc =>
             match cb.target {
                 .Guest { va } => (try x86_eh.GuestDispatch.call_guest4(va, pc, cb.context, 0, 0)).ok()
@@ -233,6 +241,33 @@ pub fn rtl_lookup_function_entry(
             0
         }
     }
+}
+
+pub fn rtl_virtual_unwind_safe(
+    vm: VmTable,
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    fn_entry_va: u64,
+    ctx_va: u64,
+    handler_data_out_va: u64,
+    establisher_frame_out_va: u64,
+    _ctx_ptrs_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if fn_entry_va == 0 || ctx_va == 0 {
+        return 0
+    }
+    let .Ok(rf) = try x86_eh.read_runtime_function_with(fn_entry_va, { a, mut d => eh_vm_read(vm, a, mut d) }) else { return 0 }
+    let .Ok(ctx) = try x86_eh.read_context_raw(ctx_va) else { return 0 }
+    let .Ok(res) = try x86_eh.virtual_unwind_with(handler_type, image_base, control_pc, rf, mut ctx, true, { a, mut d => eh_vm_read(vm, a, mut d) }) else {
+        return 0
+    }
+    if (try x86_eh.write_context_raw(ctx_va, ctx)).is_err() {
+        return 0
+    }
+    guest_write_opt_u64(handler_data_out_va, res.handler_data)
+    guest_write_opt_u64(establisher_frame_out_va, res.establisher_frame)
+    res.handler ?? 0
 }
 
 /// `RtlVirtualUnwind(HandlerType, ImageBase, ControlPc, FunctionEntry, ContextRecord, HandlerData, EstablisherFrame, ContextPointers)`.
@@ -314,7 +349,7 @@ pub fn rtl_unwind_ex(
         let image_base: u64 = 0
         let rf_va = state.fn_tables.lookup_with(
             cur_pc,
-            { addr, mut dst => guest_read_bytes(addr, mut dst) },
+            { addr, mut dst => eh_vm_read(state.vm, addr, mut dst) },
             { cb, pc =>
                 match cb.target {
                     .Guest { va } => (try x86_eh.GuestDispatch.call_guest4(va, pc, cb.context, 0, 0)).ok()
@@ -342,12 +377,14 @@ pub fn rtl_unwind_ex(
                 } else {
                     state.eh_scratch.materialize_rf(image_base, hit.entry)
                 }
-                let .Ok(unw) = try x86_eh.virtual_unwind(
+                let .Ok(unw) = try x86_eh.virtual_unwind_with(
                     win32_abi_core.UNW_FLAG_UHANDLER,
                     image_base,
                     cur_pc,
                     hit.entry,
                     mut ctx,
+                    true,
+                    { a, mut d => eh_vm_read(state.vm, a, mut d) },
                 ) else {
                     break
                 }

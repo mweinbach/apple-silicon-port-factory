@@ -147,7 +147,7 @@ priv fn eh_lookup_fn(
     put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
     if rf_va != 0u64 {
         let img_base = port_guest_mem.GuestMemSys.rd_u64(img_base_out_va)
-        let .Ok(rf) = try x86_eh.read_runtime_function_raw(rf_va) else { return .None }
+        let .Ok(rf) = try x86_eh.read_runtime_function_with(rf_va, { a, mut d => runner_subpage_read(h, a, mut d) }) else { return .None }
         return .Some((img_base, rf_va, lookup_pc, rf))
     }
     // Fallback directly to `ImageMapper` `.pdata` in case `sync_mapper_artifacts`
@@ -283,7 +283,7 @@ priv fn runner_c_specific_handler(
     if dc.handler_data == 0u64 {
         return .Continue { rax: cont_search }
     }
-    let .Ok(table) = try x86_eh.parse_scope_table_raw(dc.handler_data) else {
+    let .Ok(table) = try x86_eh.parse_scope_table_with(dc.handler_data, { a, mut d => runner_subpage_read(h, a, mut d) }) else {
         return .Continue { rax: cont_search }
     }
     let .Ok(rel_pc) = try x86_eh.rel_pc_for_frame(dc.control_pc, dc.image_base, false) else {
@@ -466,7 +466,7 @@ priv fn dispatch_guest_exception_at_esr(
                     return .Stop(.Unwind { target })
                 }
                 .Stopped { stop } => {
-                    if trace { eh_trace_emit(h, "wow64", code, exc_rip, trace_fa, esr, prep_va, "stopped") }
+                    if trace { eh_trace_emit(h, "wow64", code, exc_rip, trace_fa, esr, prep_va, eh_stop_trace_disp("stopped", stop)) }
                     return .Stop(stop)
                 }
                 .Returned { .. } => {
@@ -503,7 +503,7 @@ priv fn dispatch_guest_exception_at_esr(
                     return .Stop(.Unwind { target })
                 }
                 .Stopped { stop } => {
-                    if trace { eh_trace_emit(h, "veh", code, exc_rip, trace_fa, esr, veh_va, "stopped") }
+                    if trace { eh_trace_emit(h, "veh", code, exc_rip, trace_fa, esr, veh_va, eh_stop_trace_disp("stopped", stop)) }
                     return .Stop(stop)
                 }
                 .Returned { rax } => {
@@ -585,7 +585,7 @@ priv fn dispatch_guest_exception_at_esr(
                 {
                     break
                 }
-                let ret_rip = port_guest_mem.GuestMemSys.rd_u64(sp)
+                let .Some(ret_rip) = eh_read_u64_safe(h, sp) else { break }
                 walk_ctx.gpr[win32_abi_core.RSP] = sp + 8u64
                 walk_ctx.rip = ret_rip
             }
@@ -594,12 +594,14 @@ priv fn dispatch_guest_exception_at_esr(
                     trace_frames.push("${symbolize_addr(h, frame_pc)} sp=${win32_abi_core.format_hex_u64(frame_sp)} [rf=${win32_abi_core.format_hex_u64(rf_va)}]")
                 }
                 let next_ctx = walk_ctx.clone()
-                let unw = match (try x86_eh.virtual_unwind(
+                let unw = match (try x86_eh.virtual_unwind_with(
                     win32_abi_core.UNW_FLAG_EHANDLER,
                     img_base,
                     lookup_pc,
                     rf,
                     mut next_ctx,
+                    true,
+                    { a, mut d => runner_subpage_read(h, a, mut d) },
                 )) {
                     .Ok(u) => u
                     .Err(ue) => {
@@ -636,7 +638,7 @@ priv fn dispatch_guest_exception_at_esr(
                             return .Stop(.Unwind { target })
                         }
                         .Stopped { stop } => {
-                            if trace { eh_trace_emit(h, "seh", code, exc_rip, trace_fa, esr, handler_va, "stopped") }
+                            if trace { eh_trace_emit(h, "seh", code, exc_rip, trace_fa, esr, handler_va, eh_stop_trace_disp("stopped", stop)) }
                             return .Stop(stop)
                         }
                         .Returned { rax } => {
@@ -740,7 +742,7 @@ priv fn dispatch_guest_exception_at_esr(
                     return .Stop(.Unwind { target })
                 }
                 .Stopped { stop } => {
-                    if trace { eh_trace_emit(h, "uef", code, exc_rip, trace_fa, esr, filter_va, "stopped") }
+                    if trace { eh_trace_emit(h, "uef", code, exc_rip, trace_fa, esr, filter_va, eh_stop_trace_disp("stopped", stop)) }
                     return .Stop(stop)
                 }
                 .Returned { rax } => {
@@ -854,18 +856,20 @@ priv fn runner_rtl_unwind_ex(
                 {
                     break
                 }
-                let ret_rip = port_guest_mem.GuestMemSys.rd_u64(sp)
+                let .Some(ret_rip) = eh_read_u64_safe(h, sp) else { break }
                 cur_ctx.gpr[win32_abi_core.RSP] = sp + 8u64
                 cur_ctx.rip = ret_rip
             }
             .Some((img_base, rf_va, lookup_pc, rf)) => {
                 let next_ctx = cur_ctx.clone()
-                let .Ok(unw) = try x86_eh.virtual_unwind(
+                let .Ok(unw) = try x86_eh.virtual_unwind_with(
                     win32_abi_core.UNW_FLAG_UHANDLER,
                     img_base,
                     lookup_pc,
                     rf,
                     mut next_ctx,
+                    true,
+                    { a, mut d => runner_subpage_read(h, a, mut d) },
                 ) else {
                     break
                 }

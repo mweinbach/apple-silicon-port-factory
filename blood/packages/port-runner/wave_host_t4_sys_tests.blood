@@ -212,3 +212,210 @@ test "w25_t4_sys_live_roundtrip" {
         assert rc_dp == port_wave_abi.WAVE_HOST_OK && rep_dp.r0 == 0u64
     }
 }
+
+priv fn w26_test_k32_call(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    id: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+    let args = win32_ntdll.Win64Args.from_host_call(a0, a1, a2, a3, 0u64)
+    provide {
+        RunnerGuestDispatch(h),
+        RunnerLoaderHooks(h),
+        RunnerGuestCallbackRunner(h),
+    } {
+        dispatch_kernel32_call(h, id, args, 0xDEAD_0000u64, mut cpu)
+    }
+}
+
+test "w26_fiber_switch_updates_thread_local_vm_eh_and_minuser" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w26-fiber-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let ps = host_page_bytes()
+        let .Ok(teb_va) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else { assert false; return }
+        let .Ok(pstack) = try port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false) else {
+            let _ = (try port_guest_mem.vm_free(teb_va, ps)).is_ok()
+            assert false; return
+        }
+        defer {
+            let _ = (try port_guest_mem.vm_free(teb_va, ps)).is_ok()
+            let _ = (try port_guest_mem.vm_free(pstack, ps * 2u64)).is_ok()
+        }
+        let _ = (try port_guest_mem.zero(teb_va, ps)).is_ok()
+        let p_limit = pstack
+        let p_base = pstack + ps * 2u64
+        let p_rsp = p_base - 0x200u64
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_STACK_BASE, p_base)
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_STACK_LIMIT, p_limit)
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_DEALLOCATION_STACK, p_limit)
+        port_guest_mem.GuestMemSys.wr_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD, 777u64)
+
+        let prev_teb = win32_rt_base.tls_get_teb()
+        let prev_err = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_teb(teb_va)
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            win32_rt_base.tls_set_last_error(prev_err)
+        }
+
+        let tl = new_thread_local_state(teb_va, p_limit, p_base, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        thread_local_set_wave_ctx(tl, ctx_h)
+        defer thread_local_set_wave_ctx(tl, 0u64)
+
+        provide {
+            RunnerRuntimeClock, RunnerStdioSink, RunnerCrtStdio,
+            RunnerExternalHandleHook(share_runner_handle(h)), RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.SharedHeap(crt_heap.share()), RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)), RunnerChainHooks(share_runner_handle(h)),
+            RunnerThreadLocalLive(share_thread_local(tl)), W2DispatchLive(share_shard_table(shards)),
+            ExtDispatchEmpty, x86_exec.JitRunner.Disabled, RunnerJitObsNone,
+        } {
+            let cpu = x86_cpu.Cpu.new()
+            cpu.write_gpr(.RSP, p_rsp)
+            cpu.jx.teb = teb_va
+            set_thread_active_rsp(h, p_rsp)
+
+            // 1. ConvertThreadToFiber + CreateFiber registers the fiber stack in `nt.vm`.
+            let .Continue { rax: f_primary } = w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_CONVERT_THREAD_TO_FIBER, 0x1111u64, 0u64, 0u64, 0u64) else {
+                assert false; return
+            }
+            assert f_primary != 0u64
+            let .Continue { rax: f_worker } = w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_CREATE_FIBER, 0x10000u64, 0x14000_1234u64, 0x2222u64, 0u64) else {
+                assert false; return
+            }
+            assert f_worker != 0u64
+            let fi_opt: Option<win32_kernel32.FiberInfo> = if std.sync.Shared.with(h.inner, { ri => take_slot_mt(h, SLOT_K32, ri.k32) }) is .Some(k32) {
+                let info = win32_kernel32.fiber_info(k32, f_worker)
+                put_slot_with(h, SLOT_K32, move k32) { ri, sg => put_slot_staged(ri.k32, sg) }
+                info
+            } else { .None }
+            let .Some(fi) = fi_opt else { assert false; return }
+            assert fi.stack_base != 0u64 && fi.stack_size >= 0x10000u64
+            let vm_registered = if std.sync.Shared.with(h.inner, { ri => take_slot_mt(h, SLOT_NT, ri.nt) }) is .Some(nt) {
+                let ok = win32_ntdll.handle_access_fault(mut nt.vm, fi.stack_base + 0x100u64, true) == .Resume
+                put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+                ok
+            } else { false }
+            assert vm_registered
+
+            // 2. SwitchToFiber updates `RunnerThreadLocal`, `m.thread_frames`, `TEB`, and `ChainHooks.frame_ok`.
+            assert dispatch_switch_to_fiber(h, f_worker, 0x14000_9999u64, mut cpu) is .ContinueCpu
+            let tf_w = get_thread_frame(h)
+            let w_rsp = cpu.gpr[x86_cpu.GPR_RSP]
+            assert tf_w.stack_limit == fi.stack_base
+            assert tf_w.stack_base == fi.stack_base + fi.stack_size
+            assert tf_w.active_rsp == w_rsp
+            assert port_guest_mem.GuestMemSys.rd_u64(teb_va + win32_abi_core.TEB_STACK_LIMIT) == fi.stack_base
+            assert port_guest_mem.GuestMemSys.rd_u64(teb_va + win32_abi_core.TEB_STACK_BASE) == fi.stack_base + fi.stack_size
+            assert port_guest_mem.GuestMemSys.rd_u64(teb_va + win32_abi_core.TEB_DEALLOCATION_STACK) == fi.stack_base
+            assert callback_entry_rsp(tf_w.active_rsp, tf_w.stack_limit, tf_w.stack_base).is_some()
+            assert x86_eh.ChainHooks.frame_ok(w_rsp)
+
+            // 3. Switching back restores original primary stack bounds & RSP; DeleteFiber unregisters stack.
+            assert dispatch_switch_to_fiber(h, f_primary, 0x14000_5555u64, mut cpu) is .ContinueCpu
+            let tf_p = get_thread_frame(h)
+            assert tf_p.stack_limit == p_limit && tf_p.stack_base == p_base && tf_p.active_rsp == p_rsp
+            assert x86_eh.ChainHooks.frame_ok(p_rsp)
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_DELETE_FIBER, f_worker, 0u64, 0u64, 0u64) is .Continue { .. }
+            let vm_still_reg = if std.sync.Shared.with(h.inner, { ri => take_slot_mt(h, SLOT_NT, ri.nt) }) is .Some(nt) {
+                let ok = win32_ntdll.handle_access_fault(mut nt.vm, fi.stack_base + 0x100u64, true) == .Resume
+                put_slot_with(h, SLOT_NT, move nt) { ri, sg => put_slot_staged(ri.nt, sg) }
+                ok
+            } else { true }
+            assert !vm_still_reg
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_CONVERT_FIBER_TO_THREAD, 0u64, 0u64, 0u64, 0u64) is .Continue { rax: 1u64 }
+
+            // 4. EH stop trace disposition preserves exact fault reason.
+            assert eh_stop_trace_disp("stopped", .Fault { exit_code: 125u8, reason: "EH callback RSP outside stack" }) == "stopped(EH callback RSP outside stack)"
+            assert eh_stop_trace_disp("stopped", .None) == "stopped(none)"
+
+            // 5. `SetHandleInformation` blocks clearing `HANDLE_FLAG_PROTECT_FROM_CLOSE` on a live minuser event,
+            //    while still allowing `HANDLE_FLAG_INHERIT` toggling and allowing clear after removal.
+            let ev_h = match w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_CREATE_EVENT_W, 0u64, 1u64, 0u64, 0u64) {
+                .Continue { rax } => rax
+                _ => 0u64
+            }
+            assert ev_h != 0u64
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_SET_HANDLE_INFORMATION, ev_h, 2u64, 2u64, 0u64) is .Continue { rax: 1u64 }
+            let .Some(wctx) = wave_host_ctx_clone(ctx_h) else { assert false; return }
+            let inserted = t4s_with_state(wctx) { mut st =>
+                st.proj.minuser_tids.insert(777u32, (ev_h, false))
+                true
+            } ?? false
+            assert inserted
+            win32_rt_base.tls_set_last_error(0u32)
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_SET_HANDLE_INFORMATION, ev_h, 2u64, 0u64, 0u64) is .Continue { rax: 0u64 }
+            assert win32_rt_base.tls_get_last_error() == win32_abi_core.ERROR_ACCESS_DENIED
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_SET_HANDLE_INFORMATION, ev_h, 3u64, 1u64, 0u64) is .Continue { rax: 0u64 }
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_SET_HANDLE_INFORMATION, ev_h, 1u64, 1u64, 0u64) is .Continue { rax: 1u64 }
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_SET_HANDLE_INFORMATION, ev_h, 3u64, 2u64, 0u64) is .Continue { rax: 1u64 }
+            let removed = t4s_with_state(wctx) { mut st =>
+                st.proj.minuser_tids.remove(777u32).is_some()
+            } ?? false
+            close_wave_host_ctx(move wctx)
+            assert removed
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_SET_HANDLE_INFORMATION, ev_h, 2u64, 0u64, 0u64) is .Continue { rax: 1u64 }
+            assert w26_test_k32_call(h, mut cpu, win32_kernel32.EXP_CLOSE_HANDLE, ev_h, 0u64, 0u64, 0u64) is .Continue { rax: 1u64 }
+        }
+    }
+}

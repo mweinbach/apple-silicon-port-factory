@@ -227,8 +227,8 @@ priv struct PendingWaveRaise {
 
 priv struct ThreadLocalState {
     teb_va: u64
-    stack_limit: u64
-    stack_base: u64
+    stack_limit: std.sync.Atomic<u64>
+    stack_base: std.sync.Atomic<u64>
     is_worker: bool
     call_shard: u64
     active_rsp: std.sync.Atomic<u64>
@@ -259,8 +259,8 @@ priv fn new_thread_local_state(
 ) -> ThreadLocalHandle {
     let st = ThreadLocalState {
         teb_va
-        stack_limit
-        stack_base
+        stack_limit: std.sync.Atomic.new(stack_limit)
+        stack_base: std.sync.Atomic.new(stack_base)
         is_worker
         call_shard: call_shard & (CALL_COUNT_SHARDS - 1u64)
         active_rsp: std.sync.Atomic.new(stack_base)
@@ -306,8 +306,8 @@ priv fn thread_local_frame(h: ThreadLocalHandle) -> ThreadFrame {
     std.sync.Shared.with(h.inner) { st =>
         ThreadFrame {
             teb_va: st.teb_va
-            stack_limit: st.stack_limit
-            stack_base: st.stack_base
+            stack_limit: st.stack_limit.load(.Relaxed)
+            stack_base: st.stack_base.load(.Relaxed)
             active_rsp: st.active_rsp.load(.Relaxed)
             is_worker: st.is_worker
         }
@@ -371,6 +371,7 @@ priv fn thread_local_take_pending_raise(s: ThreadLocalState) -> Option<PendingWa
 priv service RunnerThreadLocal default RunnerThreadLocalNone {
     fn get_frame() -> Option<ThreadFrame>
     fn set_active_rsp(rsp: u64) -> bool
+    fn set_frame_stack(stack_limit: u64, stack_base: u64, active_rsp: u64) -> bool
     fn call_shard() -> u64
     fn has_jit() -> Option<bool>
     fn take_jit() -> Option<Vec<RunnerJitSlot>>
@@ -394,6 +395,7 @@ priv service RunnerThreadLocal default RunnerThreadLocalNone {
 priv layer RunnerThreadLocalNone: RunnerThreadLocal {
     fn get_frame() -> Option<ThreadFrame> { .None }
     fn set_active_rsp(_rsp: u64) -> bool { false }
+    fn set_frame_stack(_stack_limit: u64, _stack_base: u64, _active_rsp: u64) -> bool { false }
     fn call_shard() -> u64 { 0u64 }
     fn has_jit() -> Option<bool> { .None }
     fn take_jit() -> Option<Vec<RunnerJitSlot>> { .None }
@@ -423,6 +425,15 @@ priv layer RunnerThreadLocalLive(move st: ThreadLocalHandle): RunnerThreadLocal 
 
     fn set_active_rsp(rsp: u64) -> bool {
         std.sync.Shared.with(st.inner) { s => s.active_rsp.store(rsp, .Relaxed) }
+        true
+    }
+
+    fn set_frame_stack(stack_limit: u64, stack_base: u64, active_rsp: u64) -> bool {
+        std.sync.Shared.with(st.inner) { s =>
+            s.stack_limit.store(stack_limit, .Relaxed)
+            s.stack_base.store(stack_base, .Relaxed)
+            s.active_rsp.store(active_rsp, .Relaxed)
+        }
         true
     }
 
@@ -1100,6 +1111,7 @@ priv struct FiberRegState {
     eflags: u32
     stack_limit: u64
     stack_base: u64
+    dealloc_stack: u64
 }
 
 priv struct SharedMeta {
@@ -1216,6 +1228,8 @@ priv struct SharedMeta {
     steam_app_id: Option<u32>
     steam_env: Vec<(str, str)>
     fiber_contexts: Map<u64, FiberRegState>
+    terminating_handles: Map<u64, u32>
+    terminating_tids: Map<u32, u32>
     wine_stub_pages: Vec<(u64, u64)>
     wine_stub_cur_va: u64
     wine_stub_cur_rem: u64
@@ -1431,6 +1445,7 @@ priv struct RunnerInner {
     code_inv_seq: std.sync.Atomic<u64>
     tls_alloc_mask_lo: std.sync.Atomic<u64>
     pinned_tls_mask_lo: std.sync.Atomic<u64>
+    terminating_threads: std.sync.Atomic<u32>
     spawn_tx: std.sync.Sink<SpawnMsg>
 }
 
@@ -1489,6 +1504,7 @@ priv fn new_runner_handle(
         code_inv_seq: std.sync.Atomic.new(0u64)
         tls_alloc_mask_lo: std.sync.Atomic.new(0u64)
         pinned_tls_mask_lo: std.sync.Atomic.new(0u64)
+        terminating_threads: std.sync.Atomic.new(0u32)
         spawn_tx: move spawn_tx
     }
     RunnerHandle { inner: std.sync.Shared.new(move inner) }
@@ -1503,7 +1519,7 @@ priv fn close_runner_inner(move r: RunnerInner) {
         nt, k32, crt, crt_files, winmm, uga, ws2, reg_state, com, ext,
         jit_engines, aot_table, aot_rt, mapper, meta, call_counts, next_call_shard: _, atomics: _,
         cv_wakes, sync_wakes, sync_global_wake, exit_wake, uga_msg_wake, slot_wakes,
-        last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, pinned_tls_mask_lo: _, spawn_tx,
+        last_code_gen: _, code_inv, code_inv_seq: _, tls_alloc_mask_lo: _, pinned_tls_mask_lo: _, terminating_threads: _, spawn_tx,
     } = r
     let _ = std.sync.Mutex.into_inner(move code_inv)
     std.sync.Sink.release(move spawn_tx)
@@ -1869,6 +1885,22 @@ priv fn eh_trace_emit(
     let h_h = win32_abi_core.format_hex_u64(handler)
     let h_sym = if handler != 0u64 { symbolize_addr(h, handler) } else { "none" }
     emit_stderr_line("[exc] tid=$tid stage=$stage code=$code_h rip=$rip_h module_rva=$sym fault_addr=$fa_h esr=$esr_h handler=$h_h handler_sym=$h_sym disposition=$disposition")
+}
+
+priv fn eh_read_u64_safe(h: RunnerHandle, addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    let buf: [u8; 8] = [0u8; 8]
+    if !runner_subpage_read(h, addr, mut buf) { return .None }
+    .Some(std.bytes.load_u64_le(buf, 0u64))
+}
+
+priv fn eh_stop_trace_disp(prefix: str, stop: PendingStop) -> str {
+    match stop {
+        .Fault { reason, .. } => if reason.is_empty() { "$prefix(fault)" } else { "$prefix($reason)" }
+        .Exit { code, reason } => if reason.is_empty() { "$prefix(exit:$code)" } else { "$prefix(exit:$code:$reason)" }
+        .ThreadExit { code } => "$prefix(thread_exit:$code)"
+        .Unwind { .. } => "$prefix(unwind)"
+        .None => "$prefix(none)"
+    }
 }
 
 priv fn pending_stop_tag(stop: PendingStop) -> u32 {
@@ -5620,8 +5652,12 @@ priv layer RunnerChainHooks(
         if frame == 0u64 {
             return false
         }
+        let os_tid = port_guest_mem.thr_self_id()
         with_meta(h) { mut m =>
-            frame >= m.stack_limit && frame <= m.stack_base
+            match m.thread_frames.get_cloned(os_tid) {
+                .Some(tf) => frame >= tf.stack_limit && frame <= tf.stack_base
+                .None => frame >= m.stack_limit && frame <= m.stack_base
+            }
         }
     }
 
@@ -7036,6 +7072,16 @@ priv fn dispatch_ntdll_call(
         let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
         return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
     }
+    if id == win32_ntdll.EXP_NT_TERMINATE_THREAD && is_thread_handle(args.arg(0u64)) {
+        let th = args.arg(0u64)
+        let code = args.u32(1u64)
+        if is_current_guest_thread_handle(h, th) {
+            return .Stop(.ThreadExit { code })
+        }
+        let ok = terminate_guest_thread(h, th, code)
+        let st = if ok != 0u32 { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }
+        return .Continue { rax: win32_ntdll.status_to_u32(st).to_u64() }
+    }
     if id == win32_ntdll.EXP_NT_CLOSE && is_token_handle(args.arg(0u64)) {
         let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
             return reentrant_busy_action(h, "ntdll!NtClose")
@@ -7499,6 +7545,12 @@ priv fn dispatch_switch_to_fiber(
         xmm_lo[i.to_u64()] = pair.0
         xmm_hi[i.to_u64()] = pair.1
     }
+    let cur_teb = win32_rt_base.tls_get_teb()
+    let cur_dealloc: u64 = if cur_teb != 0u64 {
+        (try port_guest_mem.rd_u64(cur_teb + win32_abi_core.TEB_DEALLOCATION_STACK)).ok() ?? 0u64
+    } else {
+        0u64
+    }
     let saved = FiberRegState {
         rbx: cpu.gpr[x86_cpu.GPR_RBX]
         rbp: cpu.gpr[x86_cpu.GPR_RBP]
@@ -7516,6 +7568,7 @@ priv fn dispatch_switch_to_fiber(
         eflags: cpu.rflags()
         stack_limit: tf.stack_limit
         stack_base: tf.stack_base
+        dealloc_stack: cur_dealloc
     }
     let saved_box = std.sync.Mutex.new(Option<FiberRegState>.Some(move saved))
     let restore_opt: Option<FiberRegState> = with_meta(h) { mut m =>
@@ -7527,6 +7580,7 @@ priv fn dispatch_switch_to_fiber(
     let _ = std.sync.Mutex.into_inner(move saved_box)
     let new_limit = tf.stack_limit
     let new_base = tf.stack_base
+    let new_dealloc = cur_dealloc
     let new_rsp: u64 = 0u64
     if sw.started {
         let .Some(rs) = restore_opt else {
@@ -7555,11 +7609,13 @@ priv fn dispatch_switch_to_fiber(
         }
         new_limit = rs.stack_limit
         new_base = rs.stack_base
+        new_dealloc = if rs.dealloc_stack != 0u64 { rs.dealloc_stack } else { rs.stack_limit }
         new_rsp = rs.rsp
     } else {
         if target_info_opt is .Some(fi) && fi.stack_size != 0u64 {
             new_limit = fi.stack_base
             new_base = sw.to_stack_top
+            new_dealloc = fi.stack_base
         }
         let to_top = sw.to_stack_top & (std.u64.MAX ^ 15u64)
         let rsp = to_top - 40u64
@@ -7573,28 +7629,14 @@ priv fn dispatch_switch_to_fiber(
         cpu.set_mxcsr(0x1F80u32)
         new_rsp = rsp
     }
-    let cur_teb = win32_rt_base.tls_get_teb()
     if cur_teb != 0u64 && new_base != 0u64 {
         let _ = (try port_guest_mem.wr_u64(cur_teb + win32_abi_core.TEB_STACK_BASE, new_base)).is_ok()
         let _ = (try port_guest_mem.wr_u64(cur_teb + win32_abi_core.TEB_STACK_LIMIT, new_limit)).is_ok()
-    }
-    let os_tid = port_guest_mem.thr_self_id()
-    with_meta(h) { mut m =>
-        let nf = match m.thread_frames.get_cloned(os_tid) {
-            .Some(f) => f
-            .None => ThreadFrame {
-                teb_va: if cur_teb != 0u64 { cur_teb } else { m.teb_va }
-                stack_limit: m.stack_limit
-                stack_base: m.stack_base
-                active_rsp: m.active_rsp
-                is_worker: false
-            }
+        if new_dealloc != 0u64 {
+            let _ = (try port_guest_mem.wr_u64(cur_teb + win32_abi_core.TEB_DEALLOCATION_STACK, new_dealloc)).is_ok()
         }
-        nf.stack_limit = new_limit
-        nf.stack_base = new_base
-        nf.active_rsp = new_rsp
-        m.thread_frames.insert(os_tid, nf)
     }
+    set_thread_frame_stack(h, cur_teb, new_limit, new_base, new_rsp)
     .ContinueCpu
 }
 
@@ -7756,6 +7798,16 @@ priv fn dispatch_k32_tp_and_fiber(
         let .Some(k32) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) } else {
             return reentrant_busy_action(h, "kernel32 DeleteFiber")
         }
+        let unreg_stack: u64 = match win32_kernel32.fiber_info(k32, lp_fiber) {
+            .Some(fi) if !fi.is_thread_fiber && fi.stack_base != 0u64 && fi.stack_size != 0u64 => fi.stack_base
+            _ => 0u64
+        }
+        if unreg_stack != 0u64 {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let _ = nt.vm.unregister_private_rw(unreg_stack)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            }
+        }
         let oc = win32_kernel32.delete_fiber(mut k32, lp_fiber)
         put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
         return match oc {
@@ -7817,6 +7869,95 @@ priv fn dispatch_k32_tp_and_fiber(
     }
     put_slot_with(h, SLOT_K32, move k32) { ri_h, sg_h => put_slot_staged(ri_h.k32, sg_h) }
     res
+}
+
+priv fn w26_fiber_pre_convert_stack(k32: win32_kernel32.Kernel32State, id: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if id != win32_kernel32.EXP_CONVERT_FIBER_TO_THREAD { return 0u64 }
+    let teb = win32_rt_base.tls_get_teb()
+    if teb == 0u64 { return 0u64 }
+    let fva = (try port_guest_mem.rd_u64(teb + win32_abi_core.TEB_FIBER_DATA)).ok() ?? 0u64
+    if fva == 0u64 { return 0u64 }
+    match win32_kernel32.fiber_info(k32, fva) {
+        .Some(fi) if !fi.is_thread_fiber && fi.stack_base != 0u64 && fi.stack_size != 0u64 => fi.stack_base
+        _ => 0u64
+    }
+}
+
+priv fn w26_fiber_post_vm(
+    k32: win32_kernel32.Kernel32State,
+    mut nt: win32_ntdll.NtdllState,
+    id: u32,
+    conv_stack: u64,
+    outcome: win32_kernel32.K32CallOutcome,
+) needs { port_guest_mem.GuestMemSys } {
+    if (id == win32_kernel32.EXP_CREATE_FIBER || id == win32_kernel32.EXP_CREATE_FIBER_EX)
+        && outcome is .Return64(fva) && fva != 0u64
+    {
+        if win32_kernel32.fiber_info(k32, fva) is .Some(fi)
+            && !fi.is_thread_fiber && fi.stack_base != 0u64 && fi.stack_size != 0u64
+        {
+            let _ = nt.vm.register_private_rw(fi.stack_base, fi.stack_size, fi.stack_size)
+        }
+    } else if conv_stack != 0u64 && outcome is .Return64(ok) && ok != 0u64 {
+        let _ = nt.vm.unregister_private_rw(conv_stack)
+    }
+}
+
+priv fn w26_is_live_minuser_event(hobj: u64) -> bool needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+} {
+    if hobj == 0u64 || hobj == std.u64.MAX || hobj == 0xFFFF_FFFF_FFFF_FFFEu64 {
+        return false
+    }
+    let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else {
+        return false
+    }
+    defer close_wave_host_ctx(move ctx)
+    let dh = shard_table_direct_handle(ctx.shards)
+    if dh == 0u64 { return false }
+    let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return false }
+    let key = wave_w25_slot_key(WAVE_W25_SLOT_COMPOSITOR_STATE)
+    let bh: u64 = sh.with { tbl =>
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+            .Claimed { lease, value } => {
+                let v = if value.entries.get_view(key) is .Some(ev) { ev.native_val } else { 0u64 }
+                tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
+                v
+            }
+            .Reentrant | .Contended | .Invalid => 0u64
+        }
+    }
+    port_wave_abi.shared_table_release(move sh)
+    if bh == 0u64 { return false }
+    let owner_tids: Vec<u32> = []
+    let tries: u64 = 0u64
+    while tries < 32u64 {
+        let snap = t4s_with_state<Vec<u32>>(ctx) { mut st =>
+            let hits: Vec<u32> = []
+            for tid in st.proj.minuser_tids.keys_view() {
+                if st.proj.minuser_tids.lookup(tid) is .Some((ev, _)) && ev == hobj {
+                    hits.push(tid)
+                }
+            }
+            move hits
+        }
+        if snap is .Some(hits) {
+            owner_tids = move hits
+            break
+        }
+        wave_host_wait_brief()
+        tries += 1u64
+    }
+    if owner_tids.is_empty() { return false }
+    let live = false
+    for i in 0u64..owner_tids.len() {
+        let otid = owner_tids[i]
+        if otid != 0u32 && !t4s_minuser_prune_if_dead(ctx, otid) {
+            live = true
+        }
+    }
+    live
 }
 
 priv fn dispatch_kernel32_call(
@@ -8071,6 +8212,14 @@ priv fn dispatch_kernel32_call_body(
     }
     if id == win32_kernel32.EXP_SUSPEND_THREAD && is_thread_handle(args.arg(0u64)) {
         return .Continue { rax: suspend_guest_thread(h, args.arg(0u64)).to_u64() }
+    }
+    if id == win32_kernel32.EXP_TERMINATE_THREAD && is_thread_handle(args.arg(0u64)) {
+        let th = args.arg(0u64)
+        let code = args.u32(1u64)
+        if is_current_guest_thread_handle(h, th) {
+            return .Stop(.ThreadExit { code })
+        }
+        return .Continue { rax: terminate_guest_thread(h, th, code).to_u64() }
     }
     if id == win32_kernel32.EXP_GET_THREAD_CONTEXT && is_thread_handle(args.arg(0u64)) {
         let st = get_guest_thread_context_nt(h, args.arg(0u64), args.arg(1u64))
@@ -8405,6 +8554,13 @@ priv fn dispatch_kernel32_call_body(
             let ok = (w25_ntdll_c_internal(7u64, hobj, mask.to_u64(), fl.to_u64(), 0u64, 0u64) ?? 0u64) != 0u64
             if !ok { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE) }
             return .Continue { rax: if ok { 1u64 } else { 0u64 } }
+        }
+        if (mask & win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0u32
+            && (fl & win32_rt_base.HANDLE_FLAG_PROTECT_FROM_CLOSE) == 0u32
+            && w26_is_live_minuser_event(hobj)
+        {
+            win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
+            return .Continue { rax: 0u64 }
         }
     }
     if (id == win32_kernel32.EXP_MAP_VIEW_OF_FILE || id == win32_kernel32.EXP_MAP_VIEW_OF_FILE_EX)
@@ -8884,6 +9040,7 @@ priv fn dispatch_kernel32_call_body(
         let s = win32_ntdll.rtl_size_heap(nt, args.rcx, 0u32, args.r8)
         if s == win32_ntdll.RTL_SIZE_HEAP_FAILED { 0u64 } else { s }
     } else { 0u64 }
+    let conv_fiber_stack = w26_fiber_pre_convert_stack(k32, id)
     let outcome = provide {
         win32_kernel32.IocpExternalHandleHook.None,
         RunnerProcessSpawner.Unavailable,
@@ -8891,6 +9048,7 @@ priv fn dispatch_kernel32_call_body(
     } {
         win32_kernel32.dispatch_kernel32_by_id_with_hooks(mut k32, mut nt, id, args)
     }
+    w26_fiber_post_vm(k32, mut nt, id, conv_fiber_stack, outcome)
     if id == win32_kernel32.EXP_TLS_ALLOC {
         if outcome is .Return64(idx) && idx < 64u64 {
             let bit = 1u64 << idx
@@ -12869,6 +13027,7 @@ priv fn try_dispatch_runtime_exception_esr(
             }
         }
     }
+    set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
     let act = provide { RunnerGuestDispatch(h) } {
         dispatch_guest_exception_at_esr(h, mut cpu, code, flags, num_args, args, 0u64, esr)
     }
@@ -12894,7 +13053,14 @@ priv fn try_dispatch_runtime_exception_esr(
         }
         .Stop(ps) => match move ps {
             .Unwind { target } => {
-                if target.target_frame == 0u64 || target.target_frame <= orig_rsp {
+                let cur_tf = get_thread_frame(h)
+                let has_bounds = cur_tf.stack_limit != 0u64 || cur_tf.stack_base != 0u64
+                let orig_on_cur = !has_bounds || (orig_rsp >= cur_tf.stack_limit && orig_rsp <= cur_tf.stack_base)
+                let target_on_cur = has_bounds && target.target_frame >= cur_tf.stack_limit && target.target_frame <= cur_tf.stack_base
+                if target.target_frame == 0u64
+                    || (orig_on_cur && target.target_frame <= orig_rsp)
+                    || (!orig_on_cur && target_on_cur)
+                {
                     if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, target.rip, "unwind_resumed") }
                     apply_unwind_target(mut cpu, target)
                     eh_free_temp_unwind_page(h)
@@ -12913,7 +13079,14 @@ priv fn try_dispatch_runtime_exception_esr(
                 if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "thread_exit") }
                 .Done(.Stopped(.ThreadExit { code: c }))
             }
-            .Fault { .. } | .None => {
+            .Fault { reason, .. } => {
+                if trace {
+                    let disp = if reason.is_empty() { "unhandled" } else { "unhandled($reason)" }
+                    eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, disp)
+                }
+                .Unhandled
+            }
+            .None => {
                 if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "unhandled") }
                 .Unhandled
             }
@@ -13024,8 +13197,13 @@ priv fn run_guest_call_jit(
     }
 
     loop {
-        if is_worker && is_process_exiting(h) {
-            return .Stopped(.ThreadExit { code: 0u32 })
+        if is_worker {
+            if is_process_exiting(h) {
+                return .Stopped(.ThreadExit { code: 0u32 })
+            }
+            if check_thread_terminate(h) is .Some(tc) {
+                return .Stopped(.ThreadExit { code: tc })
+            }
         }
         if entered && cpu.rip == sentinel {
             cpu.write_gpr(.RSP, orig_rsp)
@@ -13643,6 +13821,7 @@ priv fn run_guest_call_jit(
                     }
                     .Breakpoint { rip } => {
                         release_held_jit_slot(h, mut held_slot, mut cpu, x87_addr, avx_addr)
+                        set_thread_active_rsp(h, cpu.gpr[x86_cpu.GPR_RSP])
                         let ea: [u64; 15] = [0u64; 15]
                         match try_dispatch_runtime_exception(h, mut cpu, port_signals.EXCEPTION_BREAKPOINT, 0u32, 1u32, ea, orig_rsp, sentinel, false) {
                             .Resumed => continue
@@ -14161,8 +14340,13 @@ priv fn run_guest_call_ext_inner(
         if flush_steps > 0u64 {
             record_runner_steps(h, flush_steps)
         }
-        if is_worker && is_process_exiting(h) {
-            return .Stopped(.ThreadExit { code: 0u32 })
+        if is_worker {
+            if is_process_exiting(h) {
+                return .Stopped(.ThreadExit { code: 0u32 })
+            }
+            if check_thread_terminate(h) is .Some(tc) {
+                return .Stopped(.ThreadExit { code: tc })
+            }
         }
         set_thread_active_rsp(h, cur_rsp)
         let steps_now = load_steps_used(h)
@@ -14500,6 +14684,8 @@ priv fn make_empty_meta(
         steam_app_id: .None
         steam_env: []
         fiber_contexts: Map.new()
+        terminating_handles: Map.new()
+        terminating_tids: Map.new()
         wine_stub_pages: []
         wine_stub_cur_va: 0u64
         wine_stub_cur_rem: 0u64

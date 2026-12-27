@@ -1290,6 +1290,33 @@ priv fn set_thread_active_rsp(h: RunnerHandle, rsp: u64) needs { port_guest_mem.
     }
 }
 
+priv fn set_thread_frame_stack(
+    h: RunnerHandle,
+    cur_teb: u64,
+    stack_limit: u64,
+    stack_base: u64,
+    active_rsp: u64,
+) needs { port_guest_mem.GuestMemSys, RunnerThreadLocal } {
+    let _ = RunnerThreadLocal.set_frame_stack(stack_limit, stack_base, active_rsp)
+    let os_tid = port_guest_mem.thr_self_id()
+    with_meta(h) { mut m =>
+        let nf = match m.thread_frames.get_cloned(os_tid) {
+            .Some(f) => f
+            .None => ThreadFrame {
+                teb_va: if cur_teb != 0u64 { cur_teb } else { m.teb_va }
+                stack_limit: m.stack_limit
+                stack_base: m.stack_base
+                active_rsp: m.active_rsp
+                is_worker: false
+            }
+        }
+        nf.stack_limit = stack_limit
+        nf.stack_base = stack_base
+        nf.active_rsp = active_rsp
+        m.thread_frames.insert(os_tid, nf)
+    }
+}
+
 priv fn ensure_sync_cache_va(h: RunnerHandle) -> u64 needs { port_guest_mem.GuestMemSys } {
     let cached = std.sync.Shared.with(h.inner) { ri => ri.atomics.sync_cache_va.load(.Acquire) }
     if cached != 0u64 {
@@ -2519,6 +2546,9 @@ priv fn wait_single_unlocked(
     if !(abort0 is .None) {
         return wait_abort_result(abort0)
     }
+    if check_thread_terminate(h).is_some() {
+        return .Exiting
+    }
     // Fast uncontended / zero-timeout probe bypassing `with_nt_slot` and the
     // `SeqCst` `sync_wakes` epoch load when `target_h` is cached.
     if !has_wsa_events(h) {
@@ -2546,6 +2576,9 @@ priv fn wait_single_unlocked(
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return wait_abort_result(abort)
+        }
+        if check_thread_terminate(h).is_some() {
+            return .Exiting
         }
         let seen_epoch = if timeout_ms != 0u32 { load_sync_handle_epoch(h, target_h) } else { 0u64 }
         poll_ws2_event_selects(h)
@@ -2685,6 +2718,9 @@ priv fn wait_multiple_unlocked(
         if !(abort is .None) {
             return wait_abort_result(abort)
         }
+        if check_thread_terminate(h).is_some() {
+            return .Exiting
+        }
         let seen_seq = load_sync_global_epoch(h)
         poll_ws2_event_selects(h)
         let apc_ready = if alertable != 0u32 {
@@ -2787,6 +2823,9 @@ priv fn sleep_unlocked(
         let abort = check_wait_abort(h)
         if !(abort is .None) {
             return wait_abort_result(abort)
+        }
+        if check_thread_terminate(h).is_some() {
+            return .Exiting
         }
         let seen_epoch = if is_alertable { load_sync_global_epoch(h) } else { load_exit_epoch(h) }
         if is_alertable && has_current_thread_apc(h) {
@@ -3613,6 +3652,84 @@ priv fn suspend_guest_thread(h: RunnerHandle, th: u64) -> u32 needs { port_guest
     ret
 }
 
+priv fn has_terminating_threads(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.terminating_threads.load(.Acquire) != 0u32 }
+}
+
+priv fn inc_terminating_threads(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.terminating_threads.fetch_add(1u32, .SeqCst)
+    }
+}
+
+priv fn dec_terminating_threads(h: RunnerHandle) {
+    std.sync.Shared.with(h.inner) { ri =>
+        let _ = ri.terminating_threads.fetch_sub(1u32, .SeqCst)
+    }
+}
+
+priv fn check_thread_terminate(h: RunnerHandle) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+    if !has_terminating_threads(h) { return .None }
+    let tid = win32_kernel32.get_current_thread_id()
+    with_meta(h) { mut m => m.terminating_tids.lookup(tid) }
+}
+
+priv fn check_thread_terminate_handle(h: RunnerHandle, handle: u64) -> Option<u32> {
+    if !has_terminating_threads(h) { return .None }
+    with_meta(h) { mut m => m.terminating_handles.lookup(handle) }
+}
+
+priv fn is_current_guest_thread_handle(h: RunnerHandle, th: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    let tid = win32_kernel32.get_current_thread_id()
+    with_meta(h) { mut m =>
+        match resolve_thread_handle(m, th) {
+            .Some((_, info)) if !info.closed => info.tid == tid
+            _ => false
+        }
+    }
+}
+
+priv fn terminate_guest_thread(h: RunnerHandle, th: u64, exit_code: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+    inc_terminating_threads(h)
+    let (ok, err, resume_ev, newly_marked): (u32, u32, u64, bool) = with_meta(h) { mut m =>
+        match resolve_thread_handle(m, th) {
+            .None => (0u32, win32_abi_core.ERROR_INVALID_HANDLE, 0u64, false)
+            .Some((_, info)) if info.closed => (0u32, win32_abi_core.ERROR_INVALID_HANDLE, 0u64, false)
+            .Some((_, info)) if info.exited => (1u32, 0u32, 0u64, false)
+            .Some((primary, info)) => {
+                let first = !m.terminating_handles.contains(primary)
+                if first {
+                    m.terminating_handles.insert(primary, exit_code)
+                    m.terminating_tids.insert(info.tid, exit_code)
+                }
+                let ni = info
+                let rev = if ni.suspend_count > 0u32 { ni.resume_event } else { 0u64 }
+                ni.suspend_count = 0u32
+                m.threads.insert(primary, ni)
+                (1u32, 0u32, rev, first)
+            }
+        }
+    }
+    if !newly_marked {
+        dec_terminating_threads(h)
+    }
+    if err != 0u32 {
+        win32_rt_base.tls_set_last_error(err)
+        return 0u32
+    }
+    if newly_marked {
+        if resume_ev != 0u64 {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let _ = win32_ntdll.nt_set_event(nt, resume_ev, 0u64)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+                notify_sync_handle(h, resume_ev)
+            }
+        }
+        broadcast_all_sync_buckets(h)
+    }
+    ok
+}
+
 priv fn copy_ctx_range(mut dst: [u8], src: [u8], off: u64, len: u64) {
     let i: u64 = 0u64
     while i < len {
@@ -3899,7 +4016,7 @@ priv fn wait_and_take_suspended_context(
             let (bytes, sl) = with_meta(h) { mut m => take_modified_thread_context_bytes(mut m, handle) }
             return (move bytes, sl, true)
         }
-        if is_process_exiting(h) {
+        if is_process_exiting(h) || check_thread_terminate_handle(h, handle).is_some() {
             let _ = with_meta(h) { mut m => m.thread_contexts.remove(handle) }
             return ([], 0u64, false)
         }
@@ -4123,7 +4240,7 @@ priv fn run_worker_task(
                     .Ok(eng) => {
                         put_jit_engine(h, move eng, move ft_cfg)
                         defer destroy_jit_engine(h)
-                        run_worker_body(h, ext, msg, stack_base, teb_va)
+                        run_worker_body(h, ext, msg, stack_limit, stack_base, teb_va)
                         let jt_end = record_runner_jit_telemetry(h, w_obs, aot_enabled)
                         if verbose || trace_gpu {
                             let jt = jt_end
@@ -4156,7 +4273,7 @@ priv fn run_worker_task(
                     wave_host_ctx_destroy(fb_ctx_h)
                 }
                 provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
-                    run_worker_body(h, ext, msg, stack_base, teb_va)
+                    run_worker_body(h, ext, msg, stack_limit, stack_base, teb_va)
                 }
             }
         } else {
@@ -4175,7 +4292,7 @@ priv fn run_worker_task(
                 wave_host_ctx_destroy(wave_ctx_h)
             }
             provide { x86_exec.JitRunner.Disabled, RunnerJitObsNone } {
-                run_worker_body(h, ext, msg, stack_base, teb_va)
+                run_worker_body(h, ext, msg, stack_limit, stack_base, teb_va)
             }
         }
     }
@@ -4185,6 +4302,7 @@ priv fn run_worker_body(
     h: RunnerHandle,
     ext: ExtHandle,
     msg: SpawnMsg,
+    stack_limit: u64,
     stack_base: u64,
     teb_va: u64,
 ) needs { RunnerHostServices, RunnerBaseLayers } {
@@ -4202,6 +4320,12 @@ priv fn run_worker_body(
             }
             let has_mod_ctx = resumed_bytes.len() == win32_abi_core.CONTEXT_SIZE
             let exit_code: u32 = 0u32
+            let was_terminated = false
+            if check_thread_terminate_handle(h, handle) is .Some(tc) {
+                exit_code = tc
+                was_terminated = true
+                resumed_ok = false
+            }
             if resumed_ok && !is_process_exiting(h) {
                 if has_mod_ctx {
                     let saved_rsp = std.bytes.load_u64_le(resumed_bytes.view_of(), win32_abi_core.CTX_OFF_RSP)
@@ -4290,6 +4414,15 @@ priv fn run_worker_body(
                     }
                 }
                 cpu.write_gpr(.RSP, stack_base)
+                if teb_va != 0u64 && stack_base != 0u64 {
+                    let _ = (try port_guest_mem.wr_u64(teb_va + win32_abi_core.TEB_STACK_BASE, stack_base)).is_ok()
+                    let _ = (try port_guest_mem.wr_u64(teb_va + win32_abi_core.TEB_STACK_LIMIT, stack_limit)).is_ok()
+                }
+                set_thread_frame_stack(h, teb_va, stack_limit, stack_base, stack_base)
+            }
+            if check_thread_terminate_handle(h, handle) is .Some(tc) {
+                exit_code = tc
+                was_terminated = true
             }
             if w25_inh_cookie != 0u64 && !is_process_exiting(h) {
                 let rep = port_wave_abi.WaveHostRep.zero()
@@ -4309,7 +4442,7 @@ priv fn run_worker_body(
                     let _ = (try win32_ntdll.LoaderHooks.unload_dll(pinned_module)).is_ok()
                 }
             }
-            if resumed_ok && !is_process_exiting(h) {
+            if resumed_ok && !was_terminated && !is_process_exiting(h) {
                 run_dll_thread_notify(h, mut cpu, DLL_THREAD_DETACH)
             }
             // Drain FLS exit destructors, unregister TEB/Toolhelp32 thread, and clear
@@ -4325,9 +4458,11 @@ priv fn run_worker_body(
                 []
             }
             if !is_process_exiting(h) {
-                for item in fls_cbs {
-                    if item.0 != 0u64 {
-                        let _ = invoke_guest_callback(h, item.0, item.1, 0u64, 0u64, 0u64).is_ok()
+                if !was_terminated {
+                    for item in fls_cbs {
+                        if item.0 != 0u64 {
+                            let _ = invoke_guest_callback(h, item.0, item.1, 0u64, 0u64, 0u64).is_ok()
+                        }
                     }
                 }
                 w25_ntdll_c_on_thread_exit(tid.to_u64())
@@ -4374,10 +4509,13 @@ priv fn finish_guest_thread(
     let cleanup_events: Option<(u64, u64)> = .None
     let exited_tid: Option<u32> = .None
     let remove_handle_tid = false
+    let was_term = false
     with_meta(h) { mut m =>
         let _ = m.thread_contexts.remove(handle)
+        was_term = m.terminating_handles.remove(handle).is_some()
         if m.threads.get_cloned(handle) is .Some(info) {
             exited_tid = .Some(info.tid)
+            let _ = m.terminating_tids.remove(info.tid)
             let ni = info
             ni.exited = true
             ni.exit_code = exit_code
@@ -4396,6 +4534,9 @@ priv fn finish_guest_thread(
                 m.threads.insert(handle, ni)
             }
         }
+    }
+    if was_term {
+        dec_terminating_threads(h)
     }
     if remove_handle_tid || exited_tid.is_some() {
         if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_K32, ri_h.k32) }) is .Some(k32) {
