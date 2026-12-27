@@ -10,6 +10,7 @@
 /// (`com_uia_cache`).
 namespace win32_t3_text_ui_2
 
+priv const EXPORT_ID_MSFTEDIT_RICH_EDIT_WND_PROC: u32 = 117u32
 priv const EXPORT_ID_UIA_GET_UPDATED_CACHE: u32 = 195u32
 priv const EXPORT_ID_UIA_NODE_FROM_FOCUS: u32 = 203u32
 priv const EXPORT_ID_UIA_NODE_FROM_POINT: u32 = 205u32
@@ -578,8 +579,14 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> TextUi2UnlockedResult needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+    if internal_w26_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(wslot) {
+        return riched_dispatch_internal_u(wslot, a)
+    }
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
+    }
+    if id == EXPORT_ID_MSFTEDIT_RICH_EDIT_WND_PROC {
+        return riched_msftedit_wndproc_u(a)
     }
     if id == EXPORT_ID_UIA_GET_UPDATED_CACHE {
         return uia_run_cache_req_u(a.rdx, a.i32(2u64), a.r9, a.arg(4u64), a.arg(5u64), 0u8, a.rcx, 0.0f64, 0.0f64)

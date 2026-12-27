@@ -1,0 +1,986 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/xmllite.rs (xmllite.idl streaming XML
+// 1.0 pull parser; adapted from Wine 11.23/12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Clean-room bounded streaming XML 1.0 pull parser (`IXmlReader`,
+/// `IXmlReaderInput`, `CreateXmlReader`,
+/// `CreateXmlReaderInputWithEncodingCodePage`,
+/// `CreateXmlReaderInputWithEncodingName`) exposed on internal non-exported
+/// Wave 26 slots `0xFFFF_4000_AA02_0000..=01F0` (slot `0xAA`).
+namespace win32_t3_web_xml_1
+
+priv const IID_IXMLREADER: Guid = Guid { lo: 0x4095_709D_7279_FC81u64, hi: 0x3090_0D4B_FE69_3DB6u64 }
+priv const IID_IXMLREADERINPUT: Guid = Guid { lo: 0x428B_9214_0B3C_CC9Bu64, hi: 0xDAAF_71A8_3AEF_AEA2u64 }
+
+priv const XRL_NODE_NONE: u32 = 0u32
+priv const XRL_NODE_ELEMENT: u32 = 1u32
+priv const XRL_NODE_ATTRIBUTE: u32 = 2u32
+priv const XRL_NODE_TEXT: u32 = 3u32
+priv const XRL_NODE_CDATA: u32 = 4u32
+priv const XRL_NODE_PI: u32 = 7u32
+priv const XRL_NODE_COMMENT: u32 = 8u32
+priv const XRL_NODE_DOCTYPE: u32 = 10u32
+priv const XRL_NODE_WHITESPACE: u32 = 13u32
+priv const XRL_NODE_END_ELEMENT: u32 = 15u32
+priv const XRL_NODE_XML_DECL: u32 = 17u32
+
+priv const XRL_RS_INITIAL: i64 = 0i64
+priv const XRL_RS_INTERACTIVE: i64 = 1i64
+priv const XRL_RS_ERROR: i64 = 2i64
+priv const XRL_RS_EOF: i64 = 3i64
+priv const XRL_RS_CLOSED: i64 = 4i64
+
+priv const XRL_E_PENDING: i32 = -2147483638i32 // 0x8000000A
+priv const XRL_E_ABORT: i32 = -2147467260i32 // 0x80004004
+priv const XRL_MX_E_INPUTEND: i32 = -1072894463i32 // 0xC00CEE01
+priv const XRL_MX_E_ENCODING: i32 = -1072894462i32 // 0xC00CEE02
+priv const XRL_WC_E_WHITESPACE: i32 = -1072894431i32 // 0xC00CEE21
+priv const XRL_WC_E_SEMICOLON: i32 = -1072894430i32 // 0xC00CEE22
+priv const XRL_WC_E_GREATERTHAN: i32 = -1072894429i32 // 0xC00CEE23
+priv const XRL_WC_E_QUOTE: i32 = -1072894428i32 // 0xC00CEE24
+priv const XRL_WC_E_EQUAL: i32 = -1072894427i32 // 0xC00CEE25
+priv const XRL_WC_E_SYNTAX: i32 = -1072894419i32 // 0xC00CEE2D
+priv const XRL_WC_E_CDSECT: i32 = -1072894418i32 // 0xC00CEE2E
+priv const XRL_WC_E_COMMENT: i32 = -1072894417i32 // 0xC00CEE2F
+priv const XRL_WC_E_NAME: i32 = -1072894407i32 // 0xC00CEE39
+priv const XRL_WC_E_ROOTELEMENT: i32 = -1072894406i32 // 0xC00CEE3A
+priv const XRL_WC_E_ELEMENTMATCH: i32 = -1072894405i32 // 0xC00CEE3B
+priv const XRL_WC_E_UNIQUEATTRIBUTE: i32 = -1072894404i32 // 0xC00CEE3C
+priv const XRL_WC_E_UNDECLAREDENTITY: i32 = -1072894393i32 // 0xC00CEE47
+priv const XRL_WC_E_PI: i32 = -1072894390i32 // 0xC00CEE4A
+priv const XRL_WC_E_DTDPROHIBITED: i32 = -1072894385i32 // 0xC00CEE4F
+priv const XRL_NC_E_UNDECLAREDPREFIX: i32 = -1072894364i32 // 0xC00CEE64
+priv const XRL_SC_E_MAXELEMENTDEPTH: i32 = -1072894335i32 // 0xC00CEE81
+priv const XRL_XML_E_INVALID_DECIMAL: i32 = -1072898019i32 // 0xC00CE01D
+priv const XRL_XML_E_INVALID_HEX: i32 = -1072898018i32 // 0xC00CE01E
+priv const XRL_XML_E_INVALID_UNICODE: i32 = -1072898017i32 // 0xC00CE01F
+
+priv const XRL_XML_NS_URI: str = "http://www.w3.org/XML/1998/namespace"
+priv const XRL_XMLNS_NS_URI: str = "http://www.w3.org/2000/xmlns/"
+
+priv const XRL_ENC_AUTO: u8 = 0u8
+priv const XRL_ENC_UTF8: u8 = 1u8
+priv const XRL_ENC_UTF16LE: u8 = 2u8
+priv const XRL_ENC_UTF16BE: u8 = 3u8
+priv const XRL_ENC_ASCII: u8 = 4u8
+priv const XRL_ENC_LATIN1: u8 = 5u8
+priv const XRL_ENC_UNKNOWN: u8 = 6u8
+
+priv const XRL_MAX_BUFFER_CHARS: u64 = 4_194_304u64
+priv const XRL_MAX_ATTRS: u64 = 4096u64
+priv const XRL_CHUNK_BYTES: u64 = 4096u64
+
+@derive(Copy, Default, Eq)
+priv struct XrlStrSpan {
+    va: u64 = 0u64
+    cch: u32 = 0u32
+}
+
+priv struct XrlAttr {
+    local_str: str
+    ns_str: str
+    qname: XrlStrSpan
+    local: XrlStrSpan
+    prefix: XrlStrSpan
+    ns_uri: XrlStrSpan
+    value: XrlStrSpan
+    line: u32
+    col: u32
+}
+
+priv struct XrlAttrRaw {
+    qname: str
+    local: str
+    prefix: str
+    ns_uri: str
+    value: str
+    line: u32
+    col: u32
+}
+
+priv struct XrlElemFrame {
+    qname: str
+    local: str
+    prefix: str
+    ns_uri: str
+    ns_mark: u64
+}
+
+pub struct XrlInput {
+    pub refs: u32
+    pub stream_unk: u64
+    pub enc: u8
+    pub hint: bool
+    pub base_uri: str
+}
+
+pub struct XrlReader {
+    pub refs: u32
+    pub generation: u64
+    pub owner_unk: u64
+    pub stream_unk: u64
+    pub mlang_unk: u64
+    pub resolver_unk: u64
+    pub reading: bool
+    pub conformance: i64
+    pub random_access: i64
+    pub dtd_processing: i64
+    pub read_state: i64
+    pub error_hr: i32
+    pub max_element_depth: u32
+    pub max_entity_expansion: u32
+    pub entity_expansions: u32
+    pub enc: u8
+    pub hint: bool
+    pub bom_done: bool
+    pub pending_cr: bool
+    pub pending: Vec<u8>
+    pub chars: Vec<u32>
+    pub pos: u64
+    pub stream_end: bool
+    pub line: u32
+    pub col: u32
+    pub node_line: u32
+    pub node_col: u32
+    pub node_type: u32
+    pub is_empty: bool
+    pub pop_pending: bool
+    pub seen_root: bool
+    pub root_closed: bool
+    pub depth: u32
+    pub empty_va: u64
+    pub base_uri: XrlStrSpan
+    pub qname: XrlStrSpan
+    pub local: XrlStrSpan
+    pub prefix: XrlStrSpan
+    pub ns_uri: XrlStrSpan
+    pub value: XrlStrSpan
+    pub attrs: Vec<XrlAttr>
+    pub cur_attr: i32 // -1 = none
+    pub chunk_offset: i64
+    pub pool: Vec<u64>
+    pub elems: Vec<XrlElemFrame>
+    pub ns_stack: Vec<(str, str)>
+}
+
+priv fn xrl_guid_eq(a: Guid, b: Guid) -> bool { a.lo == b.lo && a.hi == b.hi }
+
+priv fn xrl_enc_from_cp(cp: u32) -> u8 {
+    match cp {
+        0u32 | 65001u32 => XRL_ENC_UTF8
+        1200u32 => XRL_ENC_UTF16LE
+        1201u32 => XRL_ENC_UTF16BE
+        20127u32 => XRL_ENC_ASCII
+        28591u32 | 1252u32 => XRL_ENC_LATIN1
+        _ => XRL_ENC_UNKNOWN
+    }
+}
+
+priv fn xrl_enc_from_name(name: str) -> u8 {
+    if eq_ascii_ci(name, "utf-8") || eq_ascii_ci(name, "utf8") { return XRL_ENC_UTF8 }
+    if eq_ascii_ci(name, "utf-16") || eq_ascii_ci(name, "utf-16le") || eq_ascii_ci(name, "unicode") {
+        return XRL_ENC_UTF16LE
+    }
+    if eq_ascii_ci(name, "utf-16be") { return XRL_ENC_UTF16BE }
+    if eq_ascii_ci(name, "us-ascii") || eq_ascii_ci(name, "ascii") { return XRL_ENC_ASCII }
+    if eq_ascii_ci(name, "iso-8859-1") || eq_ascii_ci(name, "latin1") || eq_ascii_ci(name, "windows-1252") {
+        return XRL_ENC_LATIN1
+    }
+    XRL_ENC_UNKNOWN
+}
+
+priv fn xrl_ensure_vtables(mut st: WebXml1State) -> bool needs { port_guest_mem.GuestMemSys } {
+    if st.xrl_vtbl_reader != 0u64 && st.xrl_vtbl_input != 0u64 { return true }
+    let vr = state_heap_alloc(mut st, INTERNAL_W26_XR_SLOT_COUNT * 8u64, true)
+    let vi = state_heap_alloc(mut st, INTERNAL_W26_XRI_SLOT_COUNT * 8u64, true)
+    if vr == 0u64 || vi == 0u64 {
+        if vr != 0u64 { state_heap_free(mut st, vr) }
+        if vi != 0u64 { state_heap_free(mut st, vi) }
+        return false
+    }
+    for i in 0u64..INTERNAL_W26_XR_SLOT_COUNT {
+        wr_u64(vr + i * 8u64, st.dispatch_base + (INTERNAL_W26_BASE_INDEX + INTERNAL_W26_XR_SLOT_BASE + i) * st.dispatch_stride)
+    }
+    for i in 0u64..INTERNAL_W26_XRI_SLOT_COUNT {
+        wr_u64(vi + i * 8u64, st.dispatch_base + (INTERNAL_W26_BASE_INDEX + INTERNAL_W26_XRI_SLOT_BASE + i) * st.dispatch_stride)
+    }
+    st.xrl_vtbl_reader = vr
+    st.xrl_vtbl_input = vi
+    true
+}
+
+priv fn xrl_empty_span(empty_va: u64) -> XrlStrSpan { XrlStrSpan { va: empty_va, cch: 0u32 } }
+
+priv fn xrl_reader_new(empty_va: u64) -> XrlReader {
+    let es = xrl_empty_span(empty_va)
+    XrlReader {
+        refs: 1u32
+        generation: 1u64
+        owner_unk: 0u64
+        stream_unk: 0u64
+        mlang_unk: 0u64
+        resolver_unk: 0u64
+        reading: false
+        conformance: 2i64
+        random_access: 0i64
+        dtd_processing: 0i64
+        read_state: XRL_RS_CLOSED
+        error_hr: S_OK
+        max_element_depth: 256u32
+        max_entity_expansion: 100_000u32
+        entity_expansions: 0u32
+        enc: XRL_ENC_AUTO
+        hint: false
+        bom_done: false
+        pending_cr: false
+        pending: Vec.new()
+        chars: Vec.new()
+        pos: 0u64
+        stream_end: false
+        line: 1u32
+        col: 1u32
+        node_line: 0u32
+        node_col: 0u32
+        node_type: XRL_NODE_NONE
+        is_empty: false
+        pop_pending: false
+        seen_root: false
+        root_closed: false
+        depth: 0u32
+        empty_va
+        base_uri: es
+        qname: es
+        local: es
+        prefix: es
+        ns_uri: es
+        value: es
+        attrs: Vec.new()
+        cur_attr: -1i32
+        chunk_offset: 0i64
+        pool: Vec.new()
+        elems: Vec.new()
+        ns_stack: Vec.new()
+    }
+}
+
+priv fn xrl_free_pool(mut st: WebXml1State, mut r: XrlReader) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..r.pool.len() {
+        let p = r.pool[i]
+        if p != 0u64 && p != r.empty_va { state_heap_free(mut st, p) }
+    }
+    r.pool.clear()
+}
+
+priv fn xrl_intern(mut st: WebXml1State, mut r: XrlReader, s: str) -> XrlStrSpan needs { port_guest_mem.GuestMemSys } {
+    if s.is_empty() { return xrl_empty_span(r.empty_va) }
+    let (va, cch) = alloc_heap_wstr(mut st, s)
+    if va == 0u64 { return xrl_empty_span(r.empty_va) }
+    r.pool.push(va)
+    XrlStrSpan { va, cch }
+}
+
+priv fn xrl_clear_node(mut st: WebXml1State, mut r: XrlReader) needs { port_guest_mem.GuestMemSys } {
+    xrl_free_pool(mut st, mut r)
+    let es = xrl_empty_span(r.empty_va)
+    r.node_type = XRL_NODE_NONE
+    r.is_empty = false
+    r.qname = es
+    r.local = es
+    r.prefix = es
+    r.ns_uri = es
+    r.value = es
+    r.attrs.clear()
+    r.cur_attr = -1i32
+    r.chunk_offset = 0i64
+}
+
+priv fn xrl_reset_parse(mut st: WebXml1State, mut r: XrlReader) needs { port_guest_mem.GuestMemSys } {
+    r.generation = wrapping_add_u64(r.generation, 1u64)
+    r.reading = false
+    r.read_state = XRL_RS_CLOSED
+    r.error_hr = S_OK
+    r.entity_expansions = 0u32
+    r.enc = XRL_ENC_AUTO
+    r.hint = false
+    r.bom_done = false
+    r.pending_cr = false
+    r.pending.clear()
+    r.chars.clear()
+    r.pos = 0u64
+    r.stream_end = false
+    r.line = 1u32
+    r.col = 1u32
+    r.node_line = 0u32
+    r.node_col = 0u32
+    r.pop_pending = false
+    r.seen_root = false
+    r.root_closed = false
+    r.depth = 0u32
+    r.elems.clear()
+    r.ns_stack.clear()
+    if r.base_uri.va != 0u64 && r.base_uri.va != r.empty_va {
+        state_heap_free(mut st, r.base_uri.va)
+    }
+    r.base_uri = xrl_empty_span(r.empty_va)
+    xrl_clear_node(mut st, mut r)
+}
+
+priv fn xrl_fail(mut st: WebXml1State, mut r: XrlReader, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    xrl_clear_node(mut st, mut r)
+    r.read_state = XRL_RS_ERROR
+    r.error_hr = hr
+    hr
+}
+
+priv fn xrl_write_str_out(sp: XrlStrSpan, out_ptr: u64, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if out_ptr == 0u64 { return E_INVALIDARG }
+    if !accessible_bytes(out_ptr, 8u64, true) { return E_POINTER }
+    wr_u64(out_ptr, sp.va)
+    if out_len != 0u64 {
+        if !accessible_bytes(out_len, 4u64, true) { return E_POINTER }
+        wr_u32(out_len, sp.cch)
+    }
+    S_OK
+}
+
+priv fn xrl_cur_span(r: XrlReader, field: u8) -> XrlStrSpan {
+    if r.cur_attr >= 0i32 && r.cur_attr.to_u64() < r.attrs.len() {
+        let a = r.attrs[r.cur_attr.to_u64()]
+        match field {
+            0u8 => a.qname
+            1u8 => a.ns_uri
+            2u8 => a.local
+            3u8 => a.prefix
+            _ => a.value
+        }
+    } else {
+        match field {
+            0u8 => r.qname
+            1u8 => r.ns_uri
+            2u8 => r.local
+            3u8 => r.prefix
+            _ => r.value
+        }
+    }
+}
+
+priv fn xrl_com_addref_u(obj: u64) needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    if obj <= 0xFFFFu64 { return }
+    if WebXml1StateLease.take() is .Some(st) {
+        if st.xrl_inputs.remove(obj) is .Some(inp) {
+            inp.refs += 1u32
+            st.xrl_inputs.insert(obj, move inp)
+            WebXml1StateLease.put(move st)
+            return
+        }
+        WebXml1StateLease.put(move st)
+    }
+    if wxml_watch_capture_u(obj, [1u64]) is .Ok(wc) {
+        if wxml_watch_target_u(wc, 1u64) is .Ok(f) { let _ = wxml_invoke_fn_u(f, [obj]) }
+    }
+}
+
+priv fn xrl_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    if obj <= 0xFFFFu64 { return }
+    if WebXml1StateLease.take() is .Some(st) {
+        if st.xrl_inputs.contains(obj) {
+            WebXml1StateLease.put(move st)
+            let _ = xrl_input_release_u(obj)
+            return
+        }
+        WebXml1StateLease.put(move st)
+    }
+    wxml_safe_release_fresh_u(obj)
+}
+
+priv fn xrl_com_qi_u(obj: u64, iid: Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    let .Ok(wc) = wxml_watch_capture_u(obj, [0u64]) else { return .Err(E_NOINTERFACE) }
+    let .Ok(qi_fn) = wxml_watch_target_u(wc, 0u64) else { return .Err(E_NOINTERFACE) }
+    let (sc, fh) = wxml_alloc_scratch_u(24u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    wr_guid(sc, iid)
+    wr_u64(sc + 16u64, 0u64)
+    let hr = match wxml_invoke_fn_u(qi_fn, [obj, sc, sc + 16u64]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_NOINTERFACE
+    }
+    let out = rd_u64(sc + 16u64)
+    wxml_free_scratch_u(sc, fh)
+    if hr == S_OK && out != 0u64 { .Ok(out) } else { .Err(if hr < 0i32 { hr } else { E_NOINTERFACE }) }
+}
+
+priv fn xrl_input_release_u(this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    let drop_stream: u64 = 0u64
+    let rem: u32 = 0u32
+    let .Some(st) = WebXml1StateLease.take() else { return 0u32 }
+    if st.xrl_inputs.remove(this_va) is .Some(inp) {
+        if inp.refs > 1u32 {
+            inp.refs -= 1u32
+            rem = inp.refs
+            st.xrl_inputs.insert(this_va, move inp)
+        } else {
+            drop_stream = inp.stream_unk
+            state_heap_free(mut st, this_va)
+        }
+    }
+    WebXml1StateLease.put(move st)
+    if drop_stream != 0u64 { xrl_com_release_u(drop_stream) }
+    rem
+}
+
+priv fn xrl_reader_release_u(this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    let d0: u64 = 0u64
+    let d1: u64 = 0u64
+    let d2: u64 = 0u64
+    let d3: u64 = 0u64
+    let rem: u32 = 0u32
+    let .Some(st) = WebXml1StateLease.take() else { return 0u32 }
+    if st.xrl_readers.remove(this_va) is .Some(r) {
+        if r.refs > 1u32 {
+            r.refs -= 1u32
+            rem = r.refs
+            st.xrl_readers.insert(this_va, move r)
+        } else {
+            d0 = r.stream_unk
+            d1 = r.owner_unk
+            d2 = r.mlang_unk
+            d3 = r.resolver_unk
+            xrl_reset_parse(mut st, mut r)
+            if r.empty_va != 0u64 { state_heap_free(mut st, r.empty_va) }
+            state_heap_free(mut st, this_va)
+        }
+    }
+    WebXml1StateLease.put(move st)
+    if d0 != 0u64 { xrl_com_release_u(d0) }
+    if d1 != 0u64 { xrl_com_release_u(d1) }
+    if d2 != 0u64 { xrl_com_release_u(d2) }
+    if d3 != 0u64 { xrl_com_release_u(d3) }
+    rem
+}
+
+priv fn xrl_create_reader_u(riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    if ppv == 0u64 { return E_INVALIDARG }
+    wr_null_out(ppv)
+    let .Some(iid) = read_guid_opt(riid_va) else { return E_INVALIDARG }
+    if !xrl_guid_eq(iid, IID_IUNKNOWN) && !xrl_guid_eq(iid, IID_IXMLREADER) { return E_NOINTERFACE }
+    let .Some(st) = WebXml1StateLease.take() else { return E_FAIL }
+    if st.destroyed || !xrl_ensure_vtables(mut st) {
+        WebXml1StateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    let obj = state_heap_alloc(mut st, 16u64, true)
+    let empty_va = state_heap_alloc(mut st, 4u64, true)
+    if obj == 0u64 || empty_va == 0u64 {
+        if obj != 0u64 { state_heap_free(mut st, obj) }
+        if empty_va != 0u64 { state_heap_free(mut st, empty_va) }
+        WebXml1StateLease.put(move st)
+        return E_OUTOFMEMORY
+    }
+    wr_u64(obj, st.xrl_vtbl_reader)
+    wr_u64(obj + 8u64, obj)
+    st.xrl_readers.insert(obj, xrl_reader_new(empty_va))
+    WebXml1StateLease.put(move st)
+    if !accessible_bytes(ppv, 8u64, true) {
+        let _ = xrl_reader_release_u(obj)
+        return E_POINTER
+    }
+    wr_u64(ppv, obj)
+    S_OK
+}
+
+priv fn xrl_create_input_u(
+    stream_unk: u64,
+    enc: u8,
+    hint: bool,
+    base_uri_va: u64,
+    pp_out: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    if stream_unk == 0u64 || pp_out == 0u64 { return E_INVALIDARG }
+    wr_null_out(pp_out)
+    let base_uri = read_wide_z_opt(base_uri_va, DEFAULT_MAX_STR_LEN) ?? ""
+    xrl_com_addref_u(stream_unk)
+    let .Some(st) = WebXml1StateLease.take() else {
+        xrl_com_release_u(stream_unk)
+        return E_FAIL
+    }
+    if st.destroyed || !xrl_ensure_vtables(mut st) {
+        WebXml1StateLease.put(move st)
+        xrl_com_release_u(stream_unk)
+        return E_OUTOFMEMORY
+    }
+    let obj = state_heap_alloc(mut st, 16u64, true)
+    if obj == 0u64 {
+        WebXml1StateLease.put(move st)
+        xrl_com_release_u(stream_unk)
+        return E_OUTOFMEMORY
+    }
+    wr_u64(obj, st.xrl_vtbl_input)
+    wr_u64(obj + 8u64, obj)
+    st.xrl_inputs.insert(obj, XrlInput { refs: 1u32, stream_unk, enc, hint, base_uri })
+    WebXml1StateLease.put(move st)
+    if !accessible_bytes(pp_out, 8u64, true) {
+        let _ = xrl_input_release_u(obj)
+        return E_POINTER
+    }
+    wr_u64(pp_out, obj)
+    S_OK
+}
+
+priv fn xrl_set_input_u(this_va: u64, input: u64) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    let old_stream: u64 = 0u64
+    let old_owner: u64 = 0u64
+    let generation: u64 = 0u64
+    let .Some(st) = WebXml1StateLease.take() else { return E_FAIL }
+    let .Some(r) = st.xrl_readers.remove(this_va) else {
+        WebXml1StateLease.put(move st)
+        return E_INVALIDARG
+    }
+    old_stream = r.stream_unk
+    old_owner = r.owner_unk
+    r.stream_unk = 0u64
+    r.owner_unk = 0u64
+    xrl_reset_parse(mut st, mut r)
+    generation = r.generation
+    st.xrl_readers.insert(this_va, move r)
+    WebXml1StateLease.put(move st)
+    if old_stream != 0u64 { xrl_com_release_u(old_stream) }
+    if old_owner != 0u64 { xrl_com_release_u(old_owner) }
+    if input == 0u64 { return S_OK }
+    let is_local_ri = false
+    let target: u64 = input
+    let enc: u8 = XRL_ENC_AUTO
+    let hint = false
+    let base_uri = ""
+    if WebXml1StateLease.take() is .Some(st2) {
+        if st2.xrl_inputs.remove(input) is .Some(inp) {
+            inp.refs += 1u32
+            target = inp.stream_unk
+            enc = inp.enc
+            hint = inp.hint
+            base_uri = inp.base_uri.clone()
+            is_local_ri = true
+            st2.xrl_inputs.insert(input, move inp)
+        }
+        WebXml1StateLease.put(move st2)
+    }
+    if !is_local_ri { xrl_com_addref_u(input) }
+    let stream_res = xrl_com_qi_u(target, IID_ISTREAM)
+    let stream = match stream_res {
+        .Ok(s) => s
+        .Err(_) => match xrl_com_qi_u(target, IID_ISEQUENTIAL_STREAM) {
+            .Ok(s) => s
+            .Err(hr) => {
+                xrl_com_release_u(input)
+                return hr
+            }
+        }
+    }
+    let .Some(st3) = WebXml1StateLease.take() else {
+        xrl_com_release_u(stream)
+        xrl_com_release_u(input)
+        return E_FAIL
+    }
+    let .Some(r3) = st3.xrl_readers.remove(this_va) else {
+        WebXml1StateLease.put(move st3)
+        xrl_com_release_u(stream)
+        xrl_com_release_u(input)
+        return XRL_E_ABORT
+    }
+    if r3.generation != generation {
+        st3.xrl_readers.insert(this_va, move r3)
+        WebXml1StateLease.put(move st3)
+        xrl_com_release_u(stream)
+        xrl_com_release_u(input)
+        return XRL_E_ABORT
+    }
+    r3.owner_unk = input
+    r3.stream_unk = stream
+    r3.enc = enc
+    r3.hint = hint
+    r3.read_state = XRL_RS_INITIAL
+    if !base_uri.is_empty() {
+        let (bva, bcch) = alloc_heap_wstr(mut st3, base_uri)
+        r3.base_uri = XrlStrSpan { va: bva, cch: bcch }
+    }
+    st3.xrl_readers.insert(this_va, move r3)
+    WebXml1StateLease.put(move st3)
+    S_OK
+}
+
+priv fn xrl_read_chunk_u(stream: u64) -> Result<(Vec<u8>, bool), i32> needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    let .Ok(wc) = wxml_watch_capture_u(stream, [3u64]) else { return .Err(E_FAIL) }
+    let .Ok(read_fn) = wxml_watch_target_u(wc, 3u64) else { return .Err(E_FAIL) }
+    let (sc, fh) = wxml_alloc_scratch_u(XRL_CHUNK_BYTES + 8u64)
+    if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
+    let cb_va = sc + XRL_CHUNK_BYTES
+    wr_u32(cb_va, 0u32)
+    let hr = match wxml_invoke_fn_u(read_fn, [stream, sc, XRL_CHUNK_BYTES, cb_va]) {
+        .Some(v) => low_u32(v).cast_signed()
+        .None => E_FAIL
+    }
+    let count = rd_u32(cb_va).to_u64()
+    if hr < 0i32 {
+        wxml_free_scratch_u(sc, fh)
+        return .Err(hr)
+    }
+    if count > XRL_CHUNK_BYTES {
+        wxml_free_scratch_u(sc, fh)
+        return .Err(E_FAIL)
+    }
+    let data = if count == 0u64 { Vec.new() } else { rd_bytes(sc, count) }
+    wxml_free_scratch_u(sc, fh)
+    .Ok((move data, hr == S_FALSE || count == 0u64))
+}
+
+priv fn xrl_read_u(this_va: u64, nt_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    if nt_out != 0u64 && accessible_bytes(nt_out, 4u64, true) { wr_u32(nt_out, XRL_NODE_NONE) }
+    loop {
+        let .Some(st) = WebXml1StateLease.take() else { return E_FAIL }
+        let .Some(r) = st.xrl_readers.remove(this_va) else {
+            WebXml1StateLease.put(move st)
+            return E_INVALIDARG
+        }
+        if r.read_state == XRL_RS_CLOSED || r.read_state == XRL_RS_EOF {
+            st.xrl_readers.insert(this_va, move r)
+            WebXml1StateLease.put(move st)
+            return S_FALSE
+        }
+        if r.read_state == XRL_RS_ERROR {
+            let ehr = r.error_hr
+            st.xrl_readers.insert(this_va, move r)
+            WebXml1StateLease.put(move st)
+            return ehr
+        }
+        if r.reading {
+            st.xrl_readers.insert(this_va, move r)
+            WebXml1StateLease.put(move st)
+            return XRL_E_PENDING
+        }
+        if r.stream_end || xrl_node_ready(r) {
+            let hr = xrl_parse_next(mut st, mut r)
+            let nt = r.node_type
+            st.xrl_readers.insert(this_va, move r)
+            WebXml1StateLease.put(move st)
+            if nt_out != 0u64 && accessible_bytes(nt_out, 4u64, true) { wr_u32(nt_out, nt) }
+            return hr
+        }
+        if r.stream_unk == 0u64 {
+            st.xrl_readers.insert(this_va, move r)
+            WebXml1StateLease.put(move st)
+            return S_FALSE
+        }
+        if r.pos > 0u64 {
+            let rem: Vec<u32> = Vec.with_capacity(r.chars.len() - r.pos)
+            for k in r.pos..r.chars.len() { rem.push(r.chars[k]) }
+            r.chars = move rem
+            r.pos = 0u64
+        }
+        r.reading = true
+        let stream = r.stream_unk
+        let gen = r.generation
+        st.xrl_readers.insert(this_va, move r)
+        WebXml1StateLease.put(move st)
+        let chunk_res = xrl_read_chunk_u(stream)
+        let .Some(st2) = WebXml1StateLease.take() else { return E_FAIL }
+        let .Some(r2) = st2.xrl_readers.remove(this_va) else {
+            WebXml1StateLease.put(move st2)
+            return XRL_E_ABORT
+        }
+        if r2.generation != gen {
+            st2.xrl_readers.insert(this_va, move r2)
+            WebXml1StateLease.put(move st2)
+            return XRL_E_ABORT
+        }
+        r2.reading = false
+        match chunk_res {
+            .Err(hr) => {
+                if hr == XRL_E_PENDING {
+                    st2.xrl_readers.insert(this_va, move r2)
+                    WebXml1StateLease.put(move st2)
+                    return XRL_E_PENDING
+                }
+                let fhr = xrl_fail(mut st2, mut r2, hr)
+                st2.xrl_readers.insert(this_va, move r2)
+                WebXml1StateLease.put(move st2)
+                return fhr
+            }
+            .Ok((bytes, end)) => {
+                let dhr = xrl_decode_feed(mut r2, bytes.view_of(), end)
+                if dhr < 0i32 {
+                    let fhr = xrl_fail(mut st2, mut r2, dhr)
+                    st2.xrl_readers.insert(this_va, move r2)
+                    WebXml1StateLease.put(move st2)
+                    return fhr
+                }
+                r2.stream_end = end
+                st2.xrl_readers.insert(this_va, move r2)
+                WebXml1StateLease.put(move st2)
+            }
+        }
+    }
+}
+
+priv fn xrl_reader_get_prop_u(this_va: u64, prop: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    if out_va == 0u64 { return E_INVALIDARG }
+    let .Some(st) = WebXml1StateLease.take() else { return E_FAIL }
+    let .Some(r) = st.xrl_readers.get_view(this_va) else {
+        WebXml1StateLease.put(move st)
+        return E_INVALIDARG
+    }
+    let val: i64 = 0i64
+    let addref_obj: u64 = 0u64
+    let ok = true
+    match prop {
+        0u32 => { val = r.mlang_unk.cast_signed(); addref_obj = r.mlang_unk }
+        1u32 => { val = r.conformance }
+        2u32 => { val = r.random_access }
+        3u32 => { val = r.resolver_unk.cast_signed(); addref_obj = r.resolver_unk }
+        4u32 => { val = r.dtd_processing }
+        5u32 => { val = r.read_state }
+        6u32 => { val = r.max_element_depth.to_i64() }
+        7u32 => { val = r.max_entity_expansion.to_i64() }
+        _ => { ok = false }
+    }
+    WebXml1StateLease.put(move st)
+    if !ok { return E_INVALIDARG }
+    if addref_obj != 0u64 { xrl_com_addref_u(addref_obj) }
+    if !accessible_bytes(out_va, 8u64, true) { return E_POINTER }
+    wr_i64(out_va, val)
+    S_OK
+}
+
+priv fn xrl_reader_set_prop_u(this_va: u64, prop: u32, val: i64) -> i32 needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    let new_com: u64 = if prop == 0u32 || prop == 3u32 { val.cast_unsigned() } else { 0u64 }
+    if new_com != 0u64 { xrl_com_addref_u(new_com) }
+    let drop_com: u64 = 0u64
+    let hr: i32 = S_OK
+    let .Some(st) = WebXml1StateLease.take() else {
+        if new_com != 0u64 { xrl_com_release_u(new_com) }
+        return E_FAIL
+    }
+    if st.xrl_readers.remove(this_va) is .Some(r) {
+        match prop {
+            0u32 => { drop_com = r.mlang_unk; r.mlang_unk = new_com }
+            1u32 => { if val >= 0i64 && val <= 2i64 { r.conformance = val } else { hr = E_INVALIDARG } }
+            2u32 => { r.random_access = if val != 0i64 { 1i64 } else { 0i64 } }
+            3u32 => { drop_com = r.resolver_unk; r.resolver_unk = new_com }
+            4u32 => { if val == 0i64 || val == 1i64 { r.dtd_processing = val } else { hr = E_INVALIDARG } }
+            6u32 => { if val < 0i64 { hr = E_INVALIDARG } else { r.max_element_depth = low_u32(val.cast_unsigned()) } }
+            7u32 => { if val < 0i64 { hr = E_INVALIDARG } else { r.max_entity_expansion = low_u32(val.cast_unsigned()) } }
+            _ => { hr = E_INVALIDARG }
+        }
+        st.xrl_readers.insert(this_va, move r)
+    } else {
+        drop_com = new_com
+        hr = E_INVALIDARG
+    }
+    WebXml1StateLease.put(move st)
+    if drop_com != 0u64 { xrl_com_release_u(drop_com) }
+    hr
+}
+
+priv fn xrl_reader_method_sync(
+    mut st: WebXml1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    let this_va = a.rcx
+    let .Some(r) = st.xrl_readers.remove(this_va) else { return .Some(ret_i32(E_INVALIDARG)) }
+    let out: u64 = match slot {
+        0u64 => { // QueryInterface
+            let ppv = a.r8
+            if ppv == 0u64 {
+                ret_i32(E_POINTER)
+            } else {
+                wr_null_out(ppv)
+                match read_guid_opt(a.rdx) {
+                    .Some(iid) if xrl_guid_eq(iid, IID_IUNKNOWN) || xrl_guid_eq(iid, IID_IXMLREADER) => {
+                        r.refs += 1u32
+                        wr_u64(ppv, this_va)
+                        ret_i32(S_OK)
+                    }
+                    .Some(_) => ret_i32(E_NOINTERFACE)
+                    .None => ret_i32(E_INVALIDARG)
+                }
+            }
+        }
+        1u64 => { r.refs += 1u32; r.refs.to_u64() } // AddRef
+        7u64 => { // GetNodeType
+            if a.rdx == 0u64 {
+                ret_i32(E_INVALIDARG)
+            } else {
+                let nt = if r.cur_attr >= 0i32 { XRL_NODE_ATTRIBUTE } else { r.node_type }
+                wr_u32(a.rdx, nt)
+                ret_i32(if r.read_state == XRL_RS_CLOSED { S_FALSE } else { S_OK })
+            }
+        }
+        8u64 => { // MoveToFirstAttribute
+            if r.attrs.is_empty() { ret_i32(S_FALSE) } else { r.cur_attr = 0i32; r.chunk_offset = 0i64; ret_i32(S_OK) }
+        }
+        9u64 => { // MoveToNextAttribute
+            let next = r.cur_attr + 1i32
+            if next.to_u64() < r.attrs.len() { r.cur_attr = next; r.chunk_offset = 0i64; ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+        }
+        10u64 => { // MoveToAttributeByName
+            if a.rdx == 0u64 {
+                ret_i32(E_INVALIDARG)
+            } else {
+                let wl = read_wide_z(a.rdx, DEFAULT_MAX_STR_LEN)
+                let wn = if a.r8 == 0u64 { "" } else { read_wide_z(a.r8, DEFAULT_MAX_STR_LEN) }
+                let found: i32 = -1i32
+                for i in 0u64..r.attrs.len() {
+                    if r.attrs[i].local_str == wl && r.attrs[i].ns_str == wn { found = i.to_i32(); break }
+                }
+                if found >= 0i32 { r.cur_attr = found; r.chunk_offset = 0i64; ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+            }
+        }
+        11u64 => { // MoveToElement
+            if r.cur_attr >= 0i32 { r.cur_attr = -1i32; r.chunk_offset = 0i64; ret_i32(S_OK) } else { ret_i32(S_FALSE) }
+        }
+        12u64 => ret_i32(xrl_write_str_out(xrl_cur_span(r, 0u8), a.rdx, a.r8)) // GetQualifiedName
+        13u64 => ret_i32(xrl_write_str_out(xrl_cur_span(r, 1u8), a.rdx, a.r8)) // GetNamespaceUri
+        14u64 => ret_i32(xrl_write_str_out(xrl_cur_span(r, 2u8), a.rdx, a.r8)) // GetLocalName
+        15u64 => ret_i32(xrl_write_str_out(xrl_cur_span(r, 3u8), a.rdx, a.r8)) // GetPrefix
+        16u64 => { // GetValue
+            let off: u64 = if r.chunk_offset < 0i64 { (0i64 - r.chunk_offset).cast_unsigned() } else { r.chunk_offset.cast_unsigned() }
+            r.chunk_offset = 0i64 - off.cast_signed()
+            let sp = xrl_cur_span(r, 4u8)
+            let clamp = min_u64(off, sp.cch.to_u64())
+            ret_i32(xrl_write_str_out(XrlStrSpan { va: sp.va + clamp * 2u64, cch: sp.cch - clamp.to_u32() }, a.rdx, a.r8))
+        }
+        17u64 => { // ReadValueChunk
+            let buf = a.rdx
+            let csz = a.u32(2u64).to_u64()
+            let rout = a.r9
+            if rout != 0u64 && accessible_bytes(rout, 4u64, true) { wr_u32(rout, 0u32) }
+            if csz == 0u64 {
+                ret_i32(S_OK)
+            } else if buf == 0u64 {
+                ret_i32(E_INVALIDARG)
+            } else if r.chunk_offset < 0i64 {
+                ret_i32(S_FALSE)
+            } else {
+                let sp = xrl_cur_span(r, 4u8)
+                let off = r.chunk_offset.cast_unsigned()
+                let total = sp.cch.to_u64()
+                if off >= total {
+                    ret_i32(S_FALSE)
+                } else {
+                    let take = min_u64(total - off, csz)
+                    for i in 0u64..take { wr_u16(buf + i * 2u64, rd_u16(sp.va + (off + i) * 2u64)) }
+                    r.chunk_offset += take.cast_signed()
+                    if rout != 0u64 && accessible_bytes(rout, 4u64, true) { wr_u32(rout, take.to_u32()) }
+                    ret_i32(S_OK)
+                }
+            }
+        }
+        18u64 => ret_i32(xrl_write_str_out(r.base_uri, a.rdx, a.r8)) // GetBaseUri
+        19u64 => 0u64 // IsDefault
+        20u64 => ret_bool(r.cur_attr < 0i32 && r.node_type == XRL_NODE_ELEMENT && r.is_empty) // IsEmptyElement
+        21u64 => { // GetLineNumber
+            if a.rdx == 0u64 { ret_i32(E_INVALIDARG) } else {
+                let ln = if r.cur_attr >= 0i32 { r.attrs[r.cur_attr.to_u64()].line } else { r.node_line }
+                wr_u32(a.rdx, ln)
+                ret_i32(S_OK)
+            }
+        }
+        22u64 => { // GetLinePosition
+            if a.rdx == 0u64 { ret_i32(E_INVALIDARG) } else {
+                let cl = if r.cur_attr >= 0i32 { r.attrs[r.cur_attr.to_u64()].col } else { r.node_col }
+                wr_u32(a.rdx, cl)
+                ret_i32(S_OK)
+            }
+        }
+        23u64 => { // GetAttributeCount
+            if a.rdx == 0u64 { ret_i32(E_INVALIDARG) } else { wr_u32(a.rdx, r.attrs.len().to_u32()); ret_i32(S_OK) }
+        }
+        24u64 => { // GetDepth
+            if a.rdx == 0u64 { ret_i32(E_INVALIDARG) } else {
+                wr_u32(a.rdx, if r.cur_attr >= 0i32 { r.depth + 1u32 } else { r.depth })
+                ret_i32(S_OK)
+            }
+        }
+        25u64 => ret_bool(r.read_state == XRL_RS_EOF) // IsEOF
+        _ => ret_i32(E_NOTIMPL)
+    }
+    st.xrl_readers.insert(this_va, move r)
+    .Some(out)
+}
+
+priv fn xrl_dispatch_unlocked(
+    slot: u64,
+    a: Win64Args,
+) -> WebXml1UnlockedResult needs { port_guest_mem.GuestMemSys, WebXml1Host, WebXml1StateLease } {
+    if slot == 0u64 { return .Handled(ret_i32(xrl_create_reader_u(a.rcx, a.rdx))) }
+    if slot == 1u64 {
+        return .Handled(ret_i32(xrl_create_input_u(a.rcx, xrl_enc_from_cp(a.u32(2u64)), a.u32(3u64) != 0u32, a.arg(4u64), a.arg(5u64))))
+    }
+    if slot == 2u64 {
+        let enc = match read_wide_z_opt(a.r8, 256u64) {
+            .Some(nm) => xrl_enc_from_name(nm)
+            .None => XRL_ENC_AUTO
+        }
+        return .Handled(ret_i32(xrl_create_input_u(a.rcx, enc, a.u32(3u64) != 0u32, a.arg(4u64), a.arg(5u64))))
+    }
+    if slot >= INTERNAL_W26_XRI_SLOT_BASE && slot < INTERNAL_W26_XRI_SLOT_BASE + INTERNAL_W26_XRI_SLOT_COUNT {
+        let m = slot - INTERNAL_W26_XRI_SLOT_BASE
+        if m == 2u64 { return .Handled(xrl_input_release_u(a.rcx).to_u64()) }
+        let .Some(st) = WebXml1StateLease.take() else { return .StateUnavailable }
+        let rv: u64 = if st.xrl_inputs.remove(a.rcx) is .Some(inp) {
+            let v: u64 = if m == 1u64 {
+                inp.refs += 1u32
+                inp.refs.to_u64()
+            } else {
+                let ppv = a.r8
+                if ppv == 0u64 {
+                    ret_i32(E_POINTER)
+                } else {
+                    wr_null_out(ppv)
+                    match read_guid_opt(a.rdx) {
+                        .Some(iid) if xrl_guid_eq(iid, IID_IUNKNOWN) || xrl_guid_eq(iid, IID_IXMLREADERINPUT) => {
+                            inp.refs += 1u32
+                            wr_u64(ppv, a.rcx)
+                            ret_i32(S_OK)
+                        }
+                        .Some(_) => ret_i32(E_NOINTERFACE)
+                        .None => ret_i32(E_INVALIDARG)
+                    }
+                }
+            }
+            st.xrl_inputs.insert(a.rcx, move inp)
+            v
+        } else {
+            ret_i32(E_INVALIDARG)
+        }
+        WebXml1StateLease.put(move st)
+        return .Handled(rv)
+    }
+    if slot >= INTERNAL_W26_XR_SLOT_BASE && slot < INTERNAL_W26_XR_SLOT_BASE + INTERNAL_W26_XR_SLOT_COUNT {
+        let m = slot - INTERNAL_W26_XR_SLOT_BASE
+        if m == 2u64 { return .Handled(xrl_reader_release_u(a.rcx).to_u64()) }
+        if m == 3u64 { return .Handled(ret_i32(xrl_set_input_u(a.rcx, a.rdx))) }
+        if m == 4u64 { return .Handled(ret_i32(xrl_reader_get_prop_u(a.rcx, a.u32(1u64), a.r8))) }
+        if m == 5u64 { return .Handled(ret_i32(xrl_reader_set_prop_u(a.rcx, a.u32(1u64), a.i64(2u64)))) }
+        if m == 6u64 { return .Handled(ret_i32(xrl_read_u(a.rcx, a.rdx))) }
+        let .Some(st) = WebXml1StateLease.take() else { return .StateUnavailable }
+        let res = xrl_reader_method_sync(mut st, m, a)
+        WebXml1StateLease.put(move st)
+        return match res { .Some(v) => .Handled(v), .None => .Fallback }
+    }
+    .Fallback
+}
+
+priv fn xrl_dispatch_locked(
+    mut st: WebXml1State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WebXml1Host } {
+    if slot >= INTERNAL_W26_XR_SLOT_BASE && slot < INTERNAL_W26_XR_SLOT_BASE + INTERNAL_W26_XR_SLOT_COUNT {
+        let m = slot - INTERNAL_W26_XR_SLOT_BASE
+        if m != 2u64 && m != 3u64 && m != 4u64 && m != 5u64 && m != 6u64 {
+            return xrl_reader_method_sync(mut st, m, a)
+        }
+    }
+    .Some(ret_i32(E_UNEXPECTED))
+}

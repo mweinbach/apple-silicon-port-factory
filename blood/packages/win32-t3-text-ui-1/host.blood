@@ -88,6 +88,15 @@ pub struct UspSsaInfo {
     pub vis_to_log: Vec<i32>
 }
 
+/// Default printer snapshot returned by `winspool_default_printer`.
+@derive(Default, Eq, Show)
+pub struct DefaultPrinterInfo {
+    pub driver_path: str = ""
+    pub device_name: str = ""
+    pub port_name: str = ""
+    pub devmode_w: Vec<u8> = []
+}
+
 /// Decoupled host bridge for `win32_t3_text_ui_1` (slot `0xAE`).
 pub service Win32T3TextUi1Host default Win32T3TextUi1Host.Unavailable {
     // Guest memory probing, heap, HGLOBAL, and kernel32 synchronization
@@ -225,6 +234,27 @@ pub service Win32T3TextUi1Host default Win32T3TextUi1Host.Unavailable {
     // RichEdit & Uniscribe interop with `win32_media_extra` / runner
     fn riched20_ensure_class(name: str, unicode: bool) -> u16
     fn usp_ssa_info(ssa: u64) -> Option<UspSsaInfo>
+
+    // CommDlg file/print dialog helpers
+    fn current_tid() -> u64
+    fn heap_block_size(ptr: u64) -> Option<u64>
+    fn global_alloc_moveable(bytes: u64) -> u64
+    fn global_free(handle: u64) -> bool
+    fn is_interactive_session() -> bool
+    fn user32_get_desktop_window() -> u64
+    fn user32_dialog_box_indirect_bytes(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> i64
+    fn user32_end_dialog(hwnd: u64, result: i64) -> bool
+    fn user32_send_dlg_item_str_w(parent: u64, id: i32, msg: u32, text: str) -> i64
+    fn vfs_current_dir() -> Option<str>
+    fn vfs_set_current_dir(dir: str) -> bool
+    fn vfs_list_dir(dir: str) -> Option<Vec<(str, bool)>>
+    fn vfs_file_attrs(path: str) -> Option<u32>
+    fn vfs_logical_drives() -> Vec<str>
+    fn winspool_default_printer() -> Result<DefaultPrinterInfo, u32>
+    fn gdi_create_ic_w(driver: str, device: str, port: str, devmode_w: [u8]) -> u64
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32
+    fn gdi_delete_dc(hdc: u64) -> bool
+    fn locale_imeasure() -> Option<u32>
 }
 
 priv fn probe_guest_span(addr: u64, len: u64, write: bool) -> bool needs { port_guest_mem.GuestMemSys } {
@@ -374,4 +404,24 @@ pub layer Win32T3TextUi1Host.Unavailable: Win32T3TextUi1Host needs { port_guest_
 
     fn riched20_ensure_class(_name: str, _unicode: bool) -> u16 { 0u16 }
     fn usp_ssa_info(_ssa: u64) -> Option<UspSsaInfo> { .None }
+
+    fn current_tid() -> u64 { 0u64 }
+    fn heap_block_size(_ptr: u64) -> Option<u64> { .None }
+    fn global_alloc_moveable(_bytes: u64) -> u64 { 0u64 }
+    fn global_free(_handle: u64) -> bool { false }
+    fn is_interactive_session() -> bool { false }
+    fn user32_get_desktop_window() -> u64 { 0u64 }
+    fn user32_dialog_box_indirect_bytes(_template: [u8], _owner: u64, _proc_va: u64, _init_param: i64) -> i64 { -1i64 }
+    fn user32_end_dialog(_hwnd: u64, _result: i64) -> bool { false }
+    fn user32_send_dlg_item_str_w(_parent: u64, _id: i32, _msg: u32, _text: str) -> i64 { -1i64 }
+    fn vfs_current_dir() -> Option<str> { .None }
+    fn vfs_set_current_dir(_dir: str) -> bool { false }
+    fn vfs_list_dir(_dir: str) -> Option<Vec<(str, bool)>> { .None }
+    fn vfs_file_attrs(_path: str) -> Option<u32> { .None }
+    fn vfs_logical_drives() -> Vec<str> { Vec.new() }
+    fn winspool_default_printer() -> Result<DefaultPrinterInfo, u32> { .Err(PDERR_NODEFAULTPRN) }
+    fn gdi_create_ic_w(_driver: str, _device: str, _port: str, _devmode_w: [u8]) -> u64 { 0u64 }
+    fn gdi_get_device_caps(_hdc: u64, _index: i32) -> i32 { 0i32 }
+    fn gdi_delete_dc(_hdc: u64) -> bool { false }
+    fn locale_imeasure() -> Option<u32> { .None }
 }

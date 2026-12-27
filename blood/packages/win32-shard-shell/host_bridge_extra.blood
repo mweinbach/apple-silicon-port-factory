@@ -626,7 +626,8 @@ priv fn wb_shc_oplock_open_handle(
     if wb_scratch_alloc(2048u64) is .Some(sc) {
         let n = wb_u32(wb_exp4("kernel32.dll", "GetFinalPathNameByHandleW", dup, sc.va, 1024u64, 0u64, 0u64))
         if n > 0u32 && n < 1024u32 {
-            let fp = wb_read_wstr_z(sc.va, n.to_u64() + 1u64)
+            let fp_raw = wb_read_wstr_z(sc.va, n.to_u64() + 1u64)
+            let fp = if fp_raw.starts_with("\\\\?\\") { fp_raw[4u64..fp_raw.len()].clone() } else { move fp_raw }
             let (perr, ph) = wb_create_file_w(fp, 0x8000_0000u32, 5u32, 3u32, 0x0200_0000u32)
             if ph != WB_INVALID_HANDLE_VALUE {
                 wb_close_handle_keep_err(ph)

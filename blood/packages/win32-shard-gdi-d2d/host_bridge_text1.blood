@@ -649,4 +649,206 @@ priv layer WaveWin32T3TextUi1Host: win32_t3_text_ui_1.Win32T3TextUi1Host needs {
     fn usp_ssa_info(ssa: u64) -> Option<win32_t3_text_ui_1.UspSsaInfo> {
         gd_w25_usp_ssa_info(ssa)
     }
+
+    fn current_tid() -> u64 { gd_w2f_cur_tid() }
+    fn heap_block_size(ptr: u64) -> Option<u64> { gd_heap_size(ptr) }
+    fn global_alloc_moveable(bytes: u64) -> u64 { gd_global_alloc_opt(2u32, bytes) ?? 0u64 }
+    fn global_free(handle: u64) -> bool { gd_global_free(handle) }
+    fn is_interactive_session() -> bool {
+        let empty: [u64; 0] = []
+        (gd_fwd(port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION, 0u64, empty) ?? 0u64) != 0u64
+    }
+    fn user32_get_desktop_window() -> u64 {
+        let empty: [u64; 0] = []
+        gd_call_dll("user32.dll", "GetDesktopWindow", empty) ?? 0u64
+    }
+    fn user32_dialog_box_indirect_bytes(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> i64 {
+        if template.is_empty() { return -1i64 }
+        let .Some(sc) = gd_scratch_alloc(template.len()) else { return -1i64 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, template) { return -1i64 }
+        let a: [u64; 5] = [0u64, sc.addr, owner, proc_va, init_param.cast_unsigned()]
+        (gd_call_dll_other(TU1_SLOT, "user32.dll", "DialogBoxIndirectParamW", a) ?? (-1i64).cast_unsigned()).cast_signed()
+    }
+    fn user32_end_dialog(hwnd: u64, result: i64) -> bool {
+        let a: [u64; 2] = [hwnd, result.cast_unsigned()]
+        (gd_call_dll("user32.dll", "EndDialog", a) ?? 0u64) != 0u64
+    }
+    fn user32_send_dlg_item_str_w(parent: u64, id: i32, msg: u32, text: str) -> i64 {
+        let raw = win32_rt_base.utf8_to_utf16le_z(text)
+        let .Some(sc) = gd_scratch_alloc(raw.len()) else { return -1i64 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, raw.view_of()) { return -1i64 }
+        let a: [u64; 5] = [parent, gd_i32_u64(id), msg.to_u64(), 0u64, sc.addr]
+        (gd_call_dll("user32.dll", "SendDlgItemMessageW", a) ?? (-1i64).cast_unsigned()).cast_signed()
+    }
+    fn vfs_current_dir() -> Option<str> {
+        let cap: u64 = 1024u64
+        let .Some(sc) = gd_scratch_alloc(cap * 2u64) else { return .None }
+        defer gd_scratch_free(sc)
+        let a: [u64; 2] = [cap, sc.addr]
+        let got = gd_lo32(gd_call_dll("kernel32.dll", "GetCurrentDirectoryW", a)?).to_u64()
+        if got == 0u64 || got >= cap { return .None }
+        (try win32_rt_base.read_wstr_u16_lossy(sc.addr, got)).ok()
+    }
+    fn vfs_set_current_dir(dir: str) -> bool {
+        let raw = win32_rt_base.utf8_to_utf16le_z(dir)
+        let .Some(sc) = gd_scratch_alloc(raw.len()) else { return false }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, raw.view_of()) { return false }
+        let a: [u64; 1] = [sc.addr]
+        (gd_call_dll("kernel32.dll", "SetCurrentDirectoryW", a) ?? 0u64) != 0u64
+    }
+    fn vfs_list_dir(dir: str) -> Option<Vec<(str, bool)>> {
+        let base = if dir.ends_with("\\") { dir.clone() } else { "$dir\\" }
+        let pat = "$base*"
+        let raw = win32_rt_base.utf8_to_utf16le_z(pat)
+        let .Some(sc) = gd_scratch_alloc(608u64 + raw.len()) else { return .None }
+        defer gd_scratch_free(sc)
+        let fd_va = sc.addr
+        let pat_va = sc.addr + 608u64
+        if !gd_stage_bytes(pat_va, raw.view_of()) { return .None }
+        let fa: [u64; 2] = [pat_va, fd_va]
+        let h = gd_call_dll("kernel32.dll", "FindFirstFileW", fa)?
+        if h == 0u64 || h == std.u64.MAX {
+            let err = gd_last_err()
+            if err == 2u32 || err == 18u32 { return .Some([]) }
+            return .None
+        }
+        let out: Vec<(str, bool)> = Vec.new()
+        loop {
+            let attrs = port_guest_mem.GuestMemSys.rd_u32(fd_va)
+            let nm = (try win32_rt_base.read_wstr_u16_lossy(fd_va + 44u64, 260u64)).ok() ?? ""
+            if !nm.is_empty() && nm != "." && nm != ".." {
+                out.push((move nm, (attrs & 0x10u32) != 0u32))
+            }
+            if out.len() >= 16_384u64 { break }
+            let na: [u64; 2] = [h, fd_va]
+            if (gd_call_dll("kernel32.dll", "FindNextFileW", na) ?? 0u64) == 0u64 { break }
+        }
+        let ca: [u64; 1] = [h]
+        let _ = gd_call_dll("kernel32.dll", "FindClose", ca)
+        .Some(move out)
+    }
+    fn vfs_file_attrs(path_in: str) -> Option<u32> {
+        let raw = win32_rt_base.utf8_to_utf16le_z(path_in)
+        let .Some(sc) = gd_scratch_alloc(raw.len()) else { return .None }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, raw.view_of()) { return .None }
+        let a: [u64; 1] = [sc.addr]
+        let r = gd_lo32(gd_call_dll("kernel32.dll", "GetFileAttributesW", a)?)
+        if r == 0xFFFF_FFFFu32 { .None } else { .Some(r) }
+    }
+    fn vfs_logical_drives() -> Vec<str> {
+        let out: Vec<str> = Vec.new()
+        let cap: u64 = 256u64
+        let .Some(sc) = gd_scratch_alloc(cap * 2u64) else { return move out }
+        defer gd_scratch_free(sc)
+        let a: [u64; 2] = [cap, sc.addr]
+        let got = gd_lo32(gd_call_dll("kernel32.dll", "GetLogicalDriveStringsW", a) ?? 0u64).to_u64()
+        let n = std.num.min(got, cap)
+        let i: u64 = 0u64
+        while i < n {
+            if port_guest_mem.GuestMemSys.rd_u16(sc.addr + i * 2u64) == 0u16 { break }
+            let s = (try win32_rt_base.read_wstr_u16_lossy(sc.addr + i * 2u64, n - i)).ok() ?? ""
+            if s.is_empty() { break }
+            let step = win32_rt_base.utf8_to_utf16_units(s).len() + 1u64
+            out.push(move s)
+            i += step
+        }
+        move out
+    }
+    fn winspool_default_printer() -> Result<win32_t3_text_ui_1.DefaultPrinterInfo, u32> {
+        let .Some(sc) = gd_scratch_alloc(1056u64) else { return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE) }
+        defer gd_scratch_free(sc)
+        let cch_va = sc.addr
+        let h_va = sc.addr + 8u64
+        let need_va = sc.addr + 16u64
+        let name_va = sc.addr + 32u64
+        port_guest_mem.GuestMemSys.wr_u32(cch_va, 512u32)
+        let da: [u64; 2] = [name_va, cch_va]
+        if (gd_call_dll("winspool.drv", "GetDefaultPrinterW", da) ?? 0u64) == 0u64 {
+            return .Err(win32_t3_text_ui_1.PDERR_NODEFAULTPRN)
+        }
+        let dev_name = (try win32_rt_base.read_wstr_u16_lossy(name_va, 512u64)).ok() ?? ""
+        if dev_name.is_empty() { return .Err(win32_t3_text_ui_1.PDERR_NODEFAULTPRN) }
+        port_guest_mem.GuestMemSys.wr_u64(h_va, 0u64)
+        let oa: [u64; 3] = [name_va, h_va, 0u64]
+        if (gd_call_dll("winspool.drv", "OpenPrinterW", oa) ?? 0u64) == 0u64 {
+            return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE)
+        }
+        let hp = port_guest_mem.GuestMemSys.rd_u64(h_va)
+        if hp == 0u64 { return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE) }
+        defer {
+            let ca: [u64; 1] = [hp]
+            let _ = gd_call_dll("winspool.drv", "ClosePrinter", ca)
+        }
+        let .Some(pb) = gd_scratch_alloc(8192u64) else { return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE) }
+        defer gd_scratch_free(pb)
+        port_guest_mem.GuestMemSys.wr_u32(need_va, 0u32)
+        let gpa: [u64; 5] = [hp, 2u64, pb.addr, 8192u64, need_va]
+        if (gd_call_dll("winspool.drv", "GetPrinterW", gpa) ?? 0u64) == 0u64 {
+            return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE)
+        }
+        let port_va = port_guest_mem.GuestMemSys.rd_u64(pb.addr + 24u64)
+        let dm_va = port_guest_mem.GuestMemSys.rd_u64(pb.addr + 56u64)
+        if port_va == 0u64 || dm_va == 0u64 { return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE) }
+        let port_name = (try win32_rt_base.read_wstr_u16_lossy(port_va, 512u64)).ok() ?? ""
+        let dmw = Vec.zeroed_u8(220u64)
+        if !gd_read_guest(dm_va, mut dmw.view_of_mut()) {
+            return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE)
+        }
+        let .Some(db) = gd_scratch_alloc(8192u64) else { return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE) }
+        defer gd_scratch_free(db)
+        port_guest_mem.GuestMemSys.wr_u32(need_va, 0u32)
+        let gda: [u64; 6] = [hp, 0u64, 2u64, db.addr, 8192u64, need_va]
+        if (gd_call_dll("winspool.drv", "GetPrinterDriverW", gda) ?? 0u64) == 0u64 {
+            return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE)
+        }
+        let drv_va = port_guest_mem.GuestMemSys.rd_u64(db.addr + 24u64)
+        if drv_va == 0u64 { return .Err(win32_t3_text_ui_1.PDERR_RETDEFFAILURE) }
+        let drv_path = (try win32_rt_base.read_wstr_u16_lossy(drv_va, 1024u64)).ok() ?? ""
+        .Ok(win32_t3_text_ui_1.DefaultPrinterInfo {
+            driver_path: drv_path
+            device_name: dev_name
+            port_name
+            devmode_w: move dmw
+        })
+    }
+    fn gdi_create_ic_w(driver: str, device: str, port: str, devmode_w: [u8]) -> u64 {
+        let d0 = win32_rt_base.utf8_to_utf16le_z(driver)
+        let d1 = win32_rt_base.utf8_to_utf16le_z(device)
+        let d2 = win32_rt_base.utf8_to_utf16le_z(port)
+        let o1 = (d0.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+        let o2 = (o1 + d1.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+        let o3 = (o2 + d2.len() + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+        let .Some(sc) = gd_scratch_alloc(o3 + devmode_w.len()) else { return 0u64 }
+        defer gd_scratch_free(sc)
+        if !gd_stage_bytes(sc.addr, d0.view_of())
+            || !gd_stage_bytes(sc.addr + o1, d1.view_of())
+            || !gd_stage_bytes(sc.addr + o2, d2.view_of())
+            || !gd_stage_bytes(sc.addr + o3, devmode_w)
+        {
+            return 0u64
+        }
+        let a: [u64; 4] = [sc.addr, sc.addr + o1, sc.addr + o2, sc.addr + o3]
+        gd_call_dll("gdi32.dll", "CreateICW", a) ?? 0u64
+    }
+    fn gdi_get_device_caps(hdc: u64, index: i32) -> i32 {
+        let a: [u64; 2] = [hdc, gd_i32_u64(index)]
+        gd_lo_i32(gd_call_dll("gdi32.dll", "GetDeviceCaps", a) ?? 0u64)
+    }
+    fn gdi_delete_dc(hdc: u64) -> bool {
+        let a: [u64; 1] = [hdc]
+        (gd_call_dll("gdi32.dll", "DeleteDC", a) ?? 0u64) != 0u64
+    }
+    fn locale_imeasure() -> Option<u32> {
+        let .Some(sc) = gd_scratch_alloc(8u64) else { return .None }
+        defer gd_scratch_free(sc)
+        port_guest_mem.GuestMemSys.wr_u32(sc.addr, 0u32)
+        let a: [u64; 4] = [0x0400u64, 0x2000_000Du64, sc.addr, 2u64]
+        let got = gd_lo32(gd_call_dll("kernel32.dll", "GetLocaleInfoW", a)?)
+        if got != 2u32 { return .None }
+        .Some(port_guest_mem.GuestMemSys.rd_u32(sc.addr))
+    }
 }

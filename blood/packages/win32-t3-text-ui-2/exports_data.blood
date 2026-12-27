@@ -543,10 +543,19 @@ pub fn vtable_target_from_va(base: u64, stride: u64, va: u64) -> Option<(u32, u6
     .None
 }
 
+pub fn internal_w26_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u64> {
+    let idx = decode_band_index(base, stride, va)?
+    if idx < INTERNAL_W26_BASE_INDEX || idx >= INTERNAL_W26_BASE_INDEX + INTERNAL_W26_COUNT { return .None }
+    .Some(idx - INTERNAL_W26_BASE_INDEX)
+}
+
 pub fn is_export_va(va: u64) -> bool { export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() }
 pub fn is_callback_va(va: u64) -> bool { callback_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() }
 pub fn is_vtable_va(va: u64) -> bool { vtable_target_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some() }
-pub fn is_dispatch_va(va: u64) -> bool { is_export_va(va) || is_callback_va(va) || is_vtable_va(va) }
+pub fn is_dispatch_va(va: u64) -> bool {
+    is_export_va(va) || is_callback_va(va) || is_vtable_va(va)
+        || internal_w26_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+}
 
 priv fn direct_concrete_target(
     reg: win32_abi_core.DllRegistry,

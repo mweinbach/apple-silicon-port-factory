@@ -1,0 +1,1282 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/comdlg32/wine_file.rs (adapted from
+// Wine 12.0-rc2 dlls/comdlg32/filedlg31.c and filedlg.c).
+// Copyright 1994 Martin Ayotte, 1996 Albrecht Kleine, 1999 Francois Boisvert,
+// 1999, 2000 Juergen Schmied, and the Wine project authors.
+
+/// Single-selection `GetOpenFileNameA/W` and `GetSaveFileNameA/W` dialogs on
+/// the guest VFS with synchronous old-style hook support, exposed on internal
+/// non-exported Wave 26 slots `0xFFFF_4000_AE02_0000..=0030` plus picker/confirm
+/// dialog-proc thunks `0x00A0`/`0x00B0` (slot `0xAE`, unlocked via
+/// `Win32T3TextUi1StateLease`).
+namespace win32_t3_text_ui_1
+
+priv const FNERR_INVALIDFILENAME: u32 = 0x3002u32
+priv const FNERR_BUFFERTOOSMALL: u32 = 0x3003u32
+
+priv const OFN_READONLY: u32 = 0x0000_0001u32
+priv const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002u32
+priv const OFN_HIDEREADONLY: u32 = 0x0000_0004u32
+priv const OFN_NOCHANGEDIR: u32 = 0x0000_0008u32
+priv const OFN_SHOWHELP: u32 = 0x0000_0010u32
+priv const OFN_ENABLEHOOK: u32 = 0x0000_0020u32
+priv const OFN_EXTENSIONDIFFERENT: u32 = 0x0000_0400u32
+priv const OFN_PATHMUSTEXIST: u32 = 0x0000_0800u32
+priv const OFN_FILEMUSTEXIST: u32 = 0x0000_1000u32
+priv const OFN_CREATEPROMPT: u32 = 0x0000_2000u32
+priv const OFN_NOREADONLYRETURN: u32 = 0x0000_8000u32
+priv const OFN_EXPLORER: u32 = 0x0008_0000u32
+priv const OFN_SUPPORTED_MASK: u32 = 0x023B_BC3Fu32
+
+priv const OFN_HELP_CTRL: i32 = 0x040Ei32
+priv const OFN_CHX1: i32 = 0x0410i32
+priv const OFN_STC1: i32 = 0x0440i32
+priv const OFN_STATUS: i32 = 0x0444i32
+priv const OFN_FILES: i32 = 0x0460i32
+priv const OFN_FOLDERS: i32 = 0x0461i32
+priv const OFN_FILTER: i32 = 0x0470i32
+priv const OFN_DRIVE: i32 = 0x0471i32
+priv const OFN_EDT1: i32 = 0x0480i32
+
+priv const OFN_EM_SETSEL: u32 = 0x00B1u32
+priv const OFN_CB_ADDSTRING: u32 = 0x0143u32
+priv const OFN_CB_GETCURSEL: u32 = 0x0147u32
+priv const OFN_CB_SETCURSEL: u32 = 0x014Eu32
+priv const OFN_LB_ADDSTRING: u32 = 0x0180u32
+priv const OFN_LB_RESETCONTENT: u32 = 0x0184u32
+priv const OFN_LB_GETCURSEL: u32 = 0x0188u32
+priv const OFN_WS_VSCROLL: u32 = 0x0020_0000u32
+priv const OFN_PATH_LIMIT: u64 = 32_768u64
+
+@derive(Copy, Default)
+priv struct OfnArgs {
+    size: u32 = 0u32
+    owner: u64 = 0u64
+    filter: u64 = 0u64
+    custom_filter: u64 = 0u64
+    index: u32 = 0u32
+    file: u64 = 0u64
+    capacity: u32 = 0u32
+    file_title: u64 = 0u64
+    title_capacity: u32 = 0u32
+    initial: u64 = 0u64
+    caption: u64 = 0u64
+    flags: u32 = 0u32
+    offset: u16 = 0u16
+    extension: u16 = 0u16
+    default_ext: u64 = 0u64
+    hook: u64 = 0u64
+}
+
+priv struct OfnFilter {
+    label: str
+    patterns: str
+}
+
+priv struct OfnFolder {
+    directory: str
+    files: Vec<str>
+    folders: Vec<str>
+}
+
+priv struct OfnPickerState {
+    id: u32
+    tid: u64
+    original: u64
+    args: OfnArgs
+    wide: bool
+    save: bool
+    caption: str
+    initial_name: str
+    has_default: bool
+    default_ext: str
+    filters: Vec<OfnFilter>
+    drives: Vec<str>
+    file_ok: u32
+    selection_msg: u32
+    help_msg: u32
+    folder: OfnFolder
+    index: u64
+    hwnd: u64
+    ready: bool
+    processing: bool
+    ended: bool
+    success: bool
+    error: u32
+}
+
+priv fn ofn_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ofn_eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if ofn_ascii_lower(a.byte(i)) != ofn_ascii_lower(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ofn_cmp_ascii_ci(a: str, b: str) -> i32 {
+    let n = min_u64(a.len(), b.len())
+    for i in 0u64..n {
+        let ca = ofn_ascii_lower(a.byte(i))
+        let cb = ofn_ascii_lower(b.byte(i))
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn ofn_sort_ci(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && ofn_cmp_ascii_ci(xs[j - 1u64], xs[j]) > 0i32 {
+            let tmp = xs[j - 1u64].clone()
+            xs[j - 1u64] = xs[j].clone()
+            xs[j] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn ofn_contains_byte(s: str, target: u8) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == target { return true }
+    }
+    false
+}
+
+priv fn ofn_local_drive(s: str) -> bool {
+    if s.len() < 3u64 { return false }
+    let c0 = s.byte(0u64)
+    let alpha = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+    let c2 = s.byte(2u64)
+    alpha && s.byte(1u64) == 58u8 && (c2 == 92u8 || c2 == 47u8)
+}
+
+priv fn ofn_valid_component(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    let last = s.byte(s.len() - 1u64)
+    if last == 32u8 || last == 46u8 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 60u8 || b == 62u8 || b == 58u8 || b == 34u8
+            || b == 47u8 || b == 92u8 || b == 124u8 || b == 63u8 || b == 42u8
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ofn_normalize_path(raw: str) -> str {
+    let drive = raw[0u64..2u64].clone()
+    let rest = raw[2u64..raw.len()].clone()
+    let parts = rest.split("\\")
+    let stack: Vec<str> = Vec.new()
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.is_empty() || p == "." { continue }
+        if p == ".." {
+            let _ = (try stack.pop()).is_ok()
+        } else {
+            stack.push(p.clone())
+        }
+    }
+    if stack.is_empty() { return "$drive\\" }
+    let out = drive
+    for i in 0u64..stack.len() {
+        out.push("\\")
+        out.push(stack[i])
+    }
+    move out
+}
+
+priv fn ofn_trim_end_bs(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 92u8 { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+priv fn ofn_qualify(base: str, name_in: str) -> Option<str> {
+    let name = name_in.replace("/", "\\")
+    if name.starts_with("\\") || ofn_contains_byte(name, 37u8) { return .None }
+    let abs = if ofn_local_drive(name) {
+        move name
+    } else if ofn_local_drive(base) && !ofn_contains_byte(name, 58u8) {
+        let b = ofn_trim_end_bs(base)
+        "$b\\$name"
+    } else {
+        return .None
+    }
+    let tail = abs[3u64..abs.len()].clone()
+    if ofn_contains_byte(tail, 58u8) || str_to_utf16_units(abs).len() >= OFN_PATH_LIMIT {
+        return .None
+    }
+    .Some(ofn_normalize_path(abs))
+}
+
+priv fn ofn_split_path(abs: str) -> Option<(str, str)> {
+    let pos: u64 = 0u64
+    let found = false
+    for i in 0u64..abs.len() {
+        if abs.byte(i) == 92u8 {
+            pos = i
+            found = true
+        }
+    }
+    if !found { return .None }
+    let dir = if pos == 2u64 {
+        let d = abs[0u64..2u64].clone()
+        "$d\\"
+    } else {
+        abs[0u64..pos].clone()
+    }
+    let leaf = abs[(pos + 1u64)..abs.len()].clone()
+    .Some((move dir, move leaf))
+}
+
+priv fn ofn_wildcard_match_one(pat: str, name: str) -> bool {
+    if pat == "*.*" || pat == "*" { return true }
+    let pi: u64 = 0u64
+    let ni: u64 = 0u64
+    let star_p: u64 = std.u64.MAX
+    let star_n: u64 = 0u64
+    let pn = pat.len()
+    let nn = name.len()
+    while ni < nn {
+        if pi < pn && pat.byte(pi) == 42u8 {
+            star_p = pi
+            pi += 1u64
+            star_n = ni
+        } else if pi < pn && (pat.byte(pi) == 63u8 || ofn_ascii_lower(pat.byte(pi)) == ofn_ascii_lower(name.byte(ni))) {
+            pi += 1u64
+            ni += 1u64
+        } else if star_p != std.u64.MAX {
+            pi = star_p + 1u64
+            star_n += 1u64
+            ni = star_n
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat.byte(pi) == 42u8 { pi += 1u64 }
+    pi == pn
+}
+
+priv fn ofn_filter_matches(patterns: str, name: str) -> bool {
+    let parts = patterns.split(";")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() && ofn_wildcard_match_one(p, name) { return true }
+    }
+    false
+}
+
+priv fn ofn_filter_ext(patterns: str, fallback: str) -> str {
+    let parts = patterns.split(";")
+    if parts.is_empty() { return fallback.clone() }
+    let first = parts[0u64].trim()
+    for i in 0u64..first.len() {
+        if first.byte(i) == 46u8 {
+            let ext = first[(i + 1u64)..first.len()].clone()
+            if !ext.is_empty() && ofn_valid_component(ext) { return move ext }
+            return fallback.clone()
+        }
+    }
+    fallback.clone()
+}
+
+priv fn ofn_rsplit_dot(leaf: str) -> Option<str> {
+    let i = leaf.len()
+    while i > 0u64 {
+        i -= 1u64
+        if leaf.byte(i) == 46u8 {
+            return .Some(leaf[(i + 1u64)..leaf.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn ofn_tchar_count(s: str, wide: bool) -> u64 {
+    if wide { str_to_utf16_units(s).len() } else { s.len() }
+}
+
+priv fn ofn_copy_name(out: u64, cap: u64, value: str, wide: bool) needs { port_guest_mem.GuestMemSys } {
+    if out == 0u64 || cap == 0u64 { return }
+    if wide {
+        let units = str_to_utf16_units(value)
+        let n = min_u64(units.len(), cap - 1u64)
+        if n > 0u64 && units[n - 1u64] >= 0xD800u16 && units[n - 1u64] <= 0xDBFFu16 { n -= 1u64 }
+        for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u16(out + i * 2u64, units[i]) }
+        port_guest_mem.GuestMemSys.wr_u16(out + n * 2u64, 0u16)
+    } else {
+        let n = min_u64(value.len(), cap - 1u64)
+        while n > 0u64 && !value.is_char_boundary(n) { n -= 1u64 }
+        for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u8(out + i, value.byte(i)) }
+        port_guest_mem.GuestMemSys.wr_u8(out + n, 0u8)
+    }
+}
+
+priv fn ofn_read_text(ptr: u64, wide: bool, limit_in: u64) -> Result<(str, u64), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let limit = min_u64(limit_in, OFN_PATH_LIMIT)
+    if wide {
+        let raw = std.bytes.Bytes.new()
+        let n: u64 = 0u64
+        while n < limit {
+            let .Some(va) = checked_add64(ptr, n * 2u64) else { return .Err(FNERR_INVALIDFILENAME) }
+            if !is_accessible(va, 2u64, false) { return .Err(FNERR_INVALIDFILENAME) }
+            let u = port_guest_mem.GuestMemSys.rd_u16(va)
+            if u == 0u16 {
+                let bytes = std.bytes.Bytes.into_vec(move raw)
+                let .Ok(s) = try port_bytes.decode_utf16_le(bytes.view_of()) else { return .Err(FNERR_INVALIDFILENAME) }
+                return .Ok((move s, n + 1u64))
+            }
+            raw.push_u16_le(u)
+            n += 1u64
+        }
+        .Err(FNERR_INVALIDFILENAME)
+    } else {
+        let buf: Vec<u8> = Vec.new()
+        let n: u64 = 0u64
+        while n < limit {
+            let .Some(va) = checked_add64(ptr, n) else { return .Err(FNERR_INVALIDFILENAME) }
+            if !is_accessible(va, 1u64, false) { return .Err(FNERR_INVALIDFILENAME) }
+            let b = port_guest_mem.GuestMemSys.rd_u8(va)
+            if b == 0u8 {
+                let .Ok(s) = try std.text.from_utf8(buf) else { return .Err(FNERR_INVALIDFILENAME) }
+                return .Ok((move s, n + 1u64))
+            }
+            buf.push(b)
+            n += 1u64
+        }
+        .Err(FNERR_INVALIDFILENAME)
+    }
+}
+
+priv fn ofn_optional_text(ptr: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if ptr == 0u64 { return .Ok(.None) }
+    match ofn_read_text(ptr, wide, OFN_PATH_LIMIT) {
+        .Ok((s, _)) => .Ok(.Some(move s))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn ofn_read_filters(raw: u64, wide: bool) -> Result<Vec<OfnFilter>, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let out: Vec<OfnFilter> = Vec.new()
+    if raw != 0u64 {
+        let width: u64 = if wide { 2u64 } else { 1u64 }
+        if !is_accessible(raw, width, false) { return .Err(FNERR_INVALIDFILENAME) }
+        let limit = match Win32T3TextUi1Host.heap_block_size(raw) {
+            .Some(bytes) => min_u64(OFN_PATH_LIMIT, bytes / width)
+            .None => OFN_PATH_LIMIT
+        }
+        let used: u64 = 0u64
+        loop {
+            let .Some(at_l) = checked_add64(raw, used * width) else { return .Err(FNERR_INVALIDFILENAME) }
+            let (label, cl) = match ofn_read_text(at_l, wide, limit - used) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            used += cl
+            if label.is_empty() { break }
+            let .Some(at_p) = checked_add64(raw, used * width) else { return .Err(FNERR_INVALIDFILENAME) }
+            let (patterns, cp) = match ofn_read_text(at_p, wide, limit - used) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            used += cp
+            if patterns.is_empty() { return .Err(FNERR_INVALIDFILENAME) }
+            let parts = patterns.split(";")
+            for i in 0u64..parts.len() {
+                let p = parts[i]
+                if str_to_utf16_units(p).len() > 256u64 || ofn_contains_byte(p, 92u8)
+                    || ofn_contains_byte(p, 47u8) || ofn_contains_byte(p, 58u8)
+                {
+                    return .Err(FNERR_INVALIDFILENAME)
+                }
+            }
+            out.push(OfnFilter { label, patterns })
+        }
+    }
+    if out.is_empty() {
+        out.push(OfnFilter { label: "All files (*.*)", patterns: "*.*" })
+    }
+    .Ok(move out)
+}
+
+priv fn ofn_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0u64 || blen == 0u64 { return false }
+    a < sat_add_u64(b, blen) && b < sat_add_u64(a, alen)
+}
+
+priv fn ofn_output_size(ptr: u64, count: u32, wide: bool) -> Result<u64, u32> needs { Win32T3TextUi1Host } {
+    let .Some(bytes) = checked_mul64(count.to_u64(), if wide { 2u64 } else { 1u64 }) else {
+        return .Err(CDERR_INITIALIZATION)
+    }
+    if count > std.i32.MAX.cast_unsigned() || !is_accessible(ptr, bytes, true) {
+        return .Err(CDERR_INITIALIZATION)
+    }
+    .Ok(bytes)
+}
+
+priv fn ofn_check_outputs(original: u64, args: OfnArgs, wide: bool) -> Result<(), u32> needs { Win32T3TextUi1Host } {
+    let sz = args.size.to_u64()
+    if !is_accessible(original, sz, true) || args.file == 0u64 || args.capacity == 0u32 {
+        return .Err(CDERR_INITIALIZATION)
+    }
+    let fbytes = match ofn_output_size(args.file, args.capacity, wide) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    if ofn_overlap(original, sz, args.file, fbytes) { return .Err(CDERR_INITIALIZATION) }
+    if args.file_title != 0u64 && args.title_capacity != 0u32 {
+        let tbytes = match ofn_output_size(args.file_title, args.title_capacity, wide) {
+            .Ok(b) => b
+            .Err(e) => return .Err(e)
+        }
+        if ofn_overlap(original, sz, args.file_title, tbytes) || ofn_overlap(args.file, fbytes, args.file_title, tbytes) {
+            return .Err(CDERR_INITIALIZATION)
+        }
+    }
+    .Ok(())
+}
+
+priv fn ofn_scan_folder(directory: str, patterns: str) -> Option<OfnFolder> needs { Win32T3TextUi1Host } {
+    let entries = Win32T3TextUi1Host.vfs_list_dir(directory)?
+    let files: Vec<str> = Vec.new()
+    let folders: Vec<str> = Vec.new()
+    for i in 0u64..entries.len() {
+        let nm = entries[i].0.clone()
+        if entries[i].1 {
+            folders.push(move nm)
+        } else if ofn_filter_matches(patterns, nm) {
+            files.push(move nm)
+        }
+    }
+    ofn_sort_ci(mut files)
+    ofn_sort_ci(mut folders)
+    if directory.len() > 3u64 {
+        let with_up: Vec<str> = Vec.with_capacity(folders.len() + 1u64)
+        with_up.push("..")
+        for i in 0u64..folders.len() { with_up.push(folders[i].clone()) }
+        folders = move with_up
+    }
+    .Some(OfnFolder { directory: directory.clone(), files: move files, folders: move folders })
+}
+
+priv fn ofn_node_kind(dir: str, name: str) -> Option<u8> needs { Win32T3TextUi1Host } {
+    // 0 = missing, 1 = file rw, 2 = file ro, 3 = dir
+    if !ofn_valid_component(name) { return .None }
+    let full = ofn_qualify(dir, name)?
+    match Win32T3TextUi1Host.vfs_file_attrs(full) {
+        .None => .Some(0u8)
+        .Some(attrs) => {
+            if (attrs & 0x10u32) != 0u32 {
+                .Some(3u8)
+            } else if (attrs & 0x01u32) != 0u32 {
+                .Some(2u8)
+            } else {
+                .Some(1u8)
+            }
+        }
+    }
+}
+
+priv fn ofn_build_template(caption: str, save: bool, flags: u32) -> Vec<u8> {
+    let btn: u16 = 0x80u16
+    let edt: u16 = 0x81u16
+    let stc: u16 = 0x82u16
+    let lbx: u16 = 0x83u16
+    let cbx: u16 = 0x85u16
+    let tab: u32 = WS_TABSTOP | WS_GROUP
+    let lst_st: u32 = tab | WS_BORDER | OFN_WS_VSCROLL | 1u32
+    let drp_st: u32 = tab | WS_BORDER | OFN_WS_VSCROLL | 3u32
+    let style: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | 0xC0u32
+    let words: Vec<u16> = [
+        (style & 0xFFFFu32).to_u16()
+        ((style >> 16u32) & 0xFFFFu32).to_u16()
+        0u16
+        0u16
+        0u16
+        36u16
+        24u16
+        320u16
+        160u16
+        0u16
+        0u16
+    ]
+    push_u16_str_z(mut words, caption)
+    words.push(8u16)
+    push_u16_str_z(mut words, "MS Shell Dlg")
+    add_dlg_ctrl(mut words, 0x442i32, stc, 0u32, 6u16, 5u16, 100u16, 10u16, "File &name:")
+    add_dlg_ctrl(mut words, OFN_EDT1, edt, tab | WS_BORDER | 0x80u32, 6u16, 16u16, 126u16, 14u16, "")
+    add_dlg_ctrl(mut words, -1i32, stc, 0u32, 141u16, 5u16, 103u16, 10u16, "&Directories:")
+    add_dlg_ctrl(mut words, OFN_STC1, stc, 0x80u32, 141u16, 17u16, 103u16, 12u16, "")
+    add_dlg_ctrl(mut words, OFN_FILES, lbx, lst_st, 6u16, 34u16, 126u16, 72u16, "")
+    add_dlg_ctrl(mut words, OFN_FOLDERS, lbx, lst_st, 141u16, 34u16, 103u16, 72u16, "")
+    add_dlg_ctrl(mut words, 0x441i32, stc, 0u32, 6u16, 110u16, 126u16, 10u16, "Files of &type:")
+    add_dlg_ctrl(mut words, OFN_FILTER, cbx, drp_st, 6u16, 121u16, 126u16, 65u16, "")
+    add_dlg_ctrl(mut words, 0x443i32, stc, 0u32, 141u16, 110u16, 103u16, 10u16, "Dri&ves:")
+    add_dlg_ctrl(mut words, OFN_DRIVE, cbx, drp_st, 141u16, 121u16, 103u16, 65u16, "")
+    add_dlg_ctrl(mut words, IDOK_CTRL, btn, tab | 1u32, 252u16, 6u16, 62u16, 15u16, if save { "&Save" } else { "&Open" })
+    add_dlg_ctrl(mut words, IDCANCEL_CTRL, btn, tab, 252u16, 25u16, 62u16, 15u16, "Cancel")
+    if (flags & OFN_SHOWHELP) != 0u32 {
+        add_dlg_ctrl(mut words, OFN_HELP_CTRL, btn, tab, 252u16, 44u16, 62u16, 15u16, "&Help")
+    }
+    if (flags & OFN_HIDEREADONLY) == 0u32 {
+        add_dlg_ctrl(mut words, OFN_CHX1, btn, tab | 3u32, 252u16, 69u16, 65u16, 12u16, "&Read only")
+    }
+    add_dlg_ctrl(mut words, OFN_STATUS, stc, 0x80u32, 6u16, 143u16, 307u16, 11u16, "")
+    let bytes: Vec<u8> = Vec.with_capacity(words.len() * 2u64)
+    for i in 0u64..words.len() { push_le_u16(mut bytes, words[i]) }
+    move bytes
+}
+
+priv fn ofn_find_idx(pickers: [OfnPickerState], id: u32) -> Option<u64> {
+    let i = pickers.len()
+    while i > 0u64 {
+        i -= 1u64
+        if pickers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ofn_is_ended_u(id: u32) -> bool needs { Win32T3TextUi1StateLease } {
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return true }
+    let ended = match ofn_find_idx(st.file_pickers.view_of(), id) {
+        .Some(i) => st.file_pickers[i].ended
+        .None => true
+    }
+    Win32T3TextUi1StateLease.put(move st)
+    ended
+}
+
+priv fn ofn_end_u(id: u32, hwnd: u64, success: bool, error: u32) needs { Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let should_end = false
+    if Win32T3TextUi1StateLease.take() is .Some(st) {
+        if ofn_find_idx(st.file_pickers.view_of(), id) is .Some(i) {
+            if !st.file_pickers[i].ended {
+                st.file_pickers[i].ended = true
+                st.file_pickers[i].success = success
+                st.file_pickers[i].error = error
+                should_end = true
+            }
+        }
+        Win32T3TextUi1StateLease.put(move st)
+    }
+    if should_end && hwnd != 0u64 {
+        let _ = Win32T3TextUi1Host.user32_end_dialog(hwnd, if success { 1i64 } else { 0i64 })
+    }
+}
+
+priv fn ofn_set_item_str(hwnd: u64, ctrl: i32, s: str) needs { Win32T3TextUi1Host } {
+    let u = str_to_utf16_units(s)
+    Win32T3TextUi1Host.user32_set_dlg_item_text_w(hwnd, ctrl, u.view_of())
+}
+
+priv fn ofn_call_hook(hook: u64, hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 needs { Win32T3TextUi1Host } {
+    if hook == 0u64 { return 0i64 }
+    Win32T3TextUi1Host.user32_dispatch_wndproc(hook, hwnd, msg, wp, lp)
+}
+
+priv fn ofn_refresh_u(id: u32, hwnd: u64) -> Result<(), u32> needs { Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return .Err(CDERR_INITIALIZATION) }
+    let .Some(idx) = ofn_find_idx(st.file_pickers.view_of(), id) else {
+        Win32T3TextUi1StateLease.put(move st)
+        return .Err(CDERR_INITIALIZATION)
+    }
+    let dir = st.file_pickers[idx].folder.directory.clone()
+    let files: Vec<str> = Vec.with_capacity(st.file_pickers[idx].folder.files.len())
+    for i in 0u64..st.file_pickers[idx].folder.files.len() { files.push(st.file_pickers[idx].folder.files[i].clone()) }
+    let folders: Vec<str> = Vec.with_capacity(st.file_pickers[idx].folder.folders.len())
+    for i in 0u64..st.file_pickers[idx].folder.folders.len() { folders.push(st.file_pickers[idx].folder.folders[i].clone()) }
+    let drv_idx: i64 = -1i64
+    for i in 0u64..st.file_pickers[idx].drives.len() {
+        if dir.starts_with(st.file_pickers[idx].drives[i]) {
+            drv_idx = i.to_i64()
+            break
+        }
+    }
+    Win32T3TextUi1StateLease.put(move st)
+    ofn_set_item_str(hwnd, OFN_STC1, dir)
+    ofn_set_item_str(hwnd, OFN_STATUS, "")
+    let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_FILES, OFN_LB_RESETCONTENT, 0u64, 0i64)
+    for i in 0u64..files.len() {
+        if Win32T3TextUi1Host.user32_send_dlg_item_str_w(hwnd, OFN_FILES, OFN_LB_ADDSTRING, files[i]) < 0i64 {
+            return .Err(CDERR_INITIALIZATION)
+        }
+    }
+    let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_FOLDERS, OFN_LB_RESETCONTENT, 0u64, 0i64)
+    for i in 0u64..folders.len() {
+        if Win32T3TextUi1Host.user32_send_dlg_item_str_w(hwnd, OFN_FOLDERS, OFN_LB_ADDSTRING, folders[i]) < 0i64 {
+            return .Err(CDERR_INITIALIZATION)
+        }
+    }
+    if drv_idx >= 0i64 {
+        let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_DRIVE, OFN_CB_SETCURSEL, drv_idx.cast_unsigned(), 0i64)
+    }
+    .Ok(())
+}
+
+priv fn ofn_setup_u(id: u32, hwnd: u64) -> Result<(), u32> needs { Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let req_ctrls: [i32; 7] = [OFN_FILES, OFN_FOLDERS, OFN_FILTER, OFN_DRIVE, OFN_EDT1, IDOK_CTRL, IDCANCEL_CTRL]
+    for i in 0u64..7u64 {
+        if Win32T3TextUi1Host.user32_get_dlg_item(hwnd, req_ctrls[i]) == 0u64 {
+            return .Err(CDERR_INITIALIZATION)
+        }
+    }
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return .Err(CDERR_INITIALIZATION) }
+    let .Some(idx) = ofn_find_idx(st.file_pickers.view_of(), id) else {
+        Win32T3TextUi1StateLease.put(move st)
+        return .Err(CDERR_INITIALIZATION)
+    }
+    let labels: Vec<str> = Vec.with_capacity(st.file_pickers[idx].filters.len())
+    for i in 0u64..st.file_pickers[idx].filters.len() { labels.push(st.file_pickers[idx].filters[i].label.clone()) }
+    let drives: Vec<str> = Vec.with_capacity(st.file_pickers[idx].drives.len())
+    for i in 0u64..st.file_pickers[idx].drives.len() { drives.push(st.file_pickers[idx].drives[i].clone()) }
+    let cur_index = st.file_pickers[idx].index
+    let flags = st.file_pickers[idx].args.flags
+    let init_name = st.file_pickers[idx].initial_name.clone()
+    Win32T3TextUi1StateLease.put(move st)
+    for i in 0u64..labels.len() {
+        if Win32T3TextUi1Host.user32_send_dlg_item_str_w(hwnd, OFN_FILTER, OFN_CB_ADDSTRING, labels[i]) < 0i64 {
+            return .Err(CDERR_INITIALIZATION)
+        }
+    }
+    let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_FILTER, OFN_CB_SETCURSEL, cur_index, 0i64)
+    for i in 0u64..drives.len() {
+        let _ = Win32T3TextUi1Host.user32_send_dlg_item_str_w(hwnd, OFN_DRIVE, OFN_CB_ADDSTRING, drives[i])
+    }
+    if ofn_refresh_u(id, hwnd) is .Err(e) { return .Err(e) }
+    if (flags & OFN_HIDEREADONLY) == 0u32 {
+        Win32T3TextUi1Host.user32_check_dlg_button(hwnd, OFN_CHX1, flags & OFN_READONLY)
+        if (flags & OFN_NOREADONLYRETURN) != 0u32 {
+            let ch = Win32T3TextUi1Host.user32_get_dlg_item(hwnd, OFN_CHX1)
+            if ch != 0u64 { Win32T3TextUi1Host.user32_enable_window(ch, false) }
+        }
+    }
+    let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_EDT1, EM_LIMITTEXT, OFN_PATH_LIMIT - 1u64, 0i64)
+    ofn_set_item_str(hwnd, OFN_EDT1, init_name)
+    let _ = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_EDT1, OFN_EM_SETSEL, 0u64, -1i64)
+    .Ok(())
+}
+
+priv fn ofn_navigate_u(
+    id: u32,
+    hwnd: u64,
+    target: str,
+    new_index: u64,
+    patterns: str,
+) -> Result<(), u32> needs { Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let .Some(folder) = ofn_scan_folder(target, patterns) else {
+        ofn_set_item_str(hwnd, OFN_STATUS, "That folder is unavailable.")
+        return .Ok(())
+    }
+    if Win32T3TextUi1StateLease.take() is .Some(st) {
+        if ofn_find_idx(st.file_pickers.view_of(), id) is .Some(i) {
+            st.file_pickers[i].folder = move folder
+            st.file_pickers[i].index = new_index
+        }
+        Win32T3TextUi1StateLease.put(move st)
+    }
+    ofn_refresh_u(id, hwnd)
+}
+
+priv fn ofn_confirm_u(owner: u64, caption: str, save: bool) -> Result<bool, u32> needs { Win32T3TextUi1Host } {
+    if !Win32T3TextUi1Host.is_interactive_session() { return .Err(CDERR_DIALOGFAILURE) }
+    let prompt = if save { "This file already exists. Replace it?" } else { "This file does not exist. Create it?" }
+    let btn: u16 = 0x80u16
+    let stc: u16 = 0x82u16
+    let tab: u32 = WS_TABSTOP | WS_GROUP
+    let style: u32 = WS_POPUP | WS_CAPTION | WS_SYSMENU | 0xC0u32
+    let words: Vec<u16> = [
+        (style & 0xFFFFu32).to_u16()
+        ((style >> 16u32) & 0xFFFFu32).to_u16()
+        0u16
+        0u16
+        0u16
+        36u16
+        24u16
+        226u16
+        57u16
+        0u16
+        0u16
+    ]
+    push_u16_str_z(mut words, caption)
+    words.push(8u16)
+    push_u16_str_z(mut words, "MS Shell Dlg")
+    add_dlg_ctrl(mut words, -1i32, stc, 0u32, 7u16, 8u16, 210u16, 12u16, prompt)
+    add_dlg_ctrl(mut words, 7i32, btn, tab | 1u32, 162u16, 32u16, 55u16, 15u16, "&No")
+    add_dlg_ctrl(mut words, 6i32, btn, tab, 100u16, 32u16, 55u16, 15u16, "&Yes")
+    let bytes: Vec<u8> = Vec.with_capacity(words.len() * 2u64)
+    for i in 0u64..words.len() { push_le_u16(mut bytes, words[i]) }
+    let r = Win32T3TextUi1Host.user32_dialog_box_indirect_bytes(bytes.view_of(), owner, INTERNAL_W26_OFN_QUESTION_PROC_VA, 0i64)
+    if r == -1i64 { .Err(CDERR_DIALOGFAILURE) } else { .Ok(r == 1i64) }
+}
+
+priv fn ofn_accept_u(id: u32, hwnd: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    let units = Win32T3TextUi1Host.user32_get_dlg_item_text_w(hwnd, OFN_EDT1, OFN_PATH_LIMIT)
+    let raw_bytes = std.bytes.Bytes.with_capacity(units.len() * 2u64)
+    for i in 0u64..units.len() { raw_bytes.push_u16_le(units[i]) }
+    let bv = std.bytes.Bytes.into_vec(move raw_bytes)
+    let .Ok(decoded) = try port_bytes.decode_utf16_le(bv.view_of()) else { return .Err(FNERR_INVALIDFILENAME) }
+    let trimmed = decoded.trim()
+    let input = if trimmed.len() >= 2u64 && trimmed.starts_with("\"") && trimmed.ends_with("\"") {
+        trimmed[1u64..(trimmed.len() - 1u64)].clone()
+    } else {
+        move trimmed
+    }
+    if input.is_empty() || ofn_is_ended_u(id) { return .Ok(()) }
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return .Err(CDERR_INITIALIZATION) }
+    let .Some(pi) = ofn_find_idx(st.file_pickers.view_of(), id) else {
+        Win32T3TextUi1StateLease.put(move st)
+        return .Err(CDERR_INITIALIZATION)
+    }
+    let original = st.file_pickers[pi].original
+    let args = st.file_pickers[pi].args
+    let wide = st.file_pickers[pi].wide
+    let save = st.file_pickers[pi].save
+    let caption = st.file_pickers[pi].caption.clone()
+    let has_def = st.file_pickers[pi].has_default
+    let def_ext = st.file_pickers[pi].default_ext.clone()
+    let index = st.file_pickers[pi].index
+    let patterns = st.file_pickers[pi].filters[index].patterns.clone()
+    let current = st.file_pickers[pi].folder.directory.clone()
+    let file_ok = st.file_pickers[pi].file_ok
+    Win32T3TextUi1StateLease.put(move st)
+    let .Some(full_in) = ofn_qualify(current, input) else {
+        ofn_set_item_str(hwnd, OFN_STATUS, "Choose a local file on a guest drive.")
+        return .Ok(())
+    }
+    let .Some((parent, leaf0)) = ofn_split_path(full_in) else { return .Err(FNERR_INVALIDFILENAME) }
+    if leaf0.is_empty() || ofn_node_kind(parent, leaf0) == .Some(3u8) {
+        if ofn_navigate_u(id, hwnd, full_in, index, patterns) is .Err(e) { return .Err(e) }
+        ofn_set_item_str(hwnd, OFN_EDT1, "")
+        return .Ok(())
+    }
+    if ofn_contains_byte(leaf0, 42u8) || ofn_contains_byte(leaf0, 63u8) {
+        if str_to_utf16_units(leaf0).len() > 256u64 {
+            ofn_set_item_str(hwnd, OFN_STATUS, "Choose a simpler file filter.")
+            return .Ok(())
+        }
+        return ofn_navigate_u(id, hwnd, parent, index, leaf0)
+    }
+    let leaf = leaf0
+    let .Some(node0) = ofn_node_kind(parent, leaf) else {
+        ofn_set_item_str(hwnd, OFN_STATUS, "Check the file name, folder and access permissions.")
+        return .Ok(())
+    }
+    let node = node0
+    if node == 3u8 {
+        ofn_set_item_str(hwnd, OFN_STATUS, "Check the file name, folder and access permissions.")
+        return .Ok(())
+    }
+    if !ofn_contains_byte(leaf, 46u8) && has_def {
+        let ext = ofn_filter_ext(patterns, def_ext)
+        if !ext.is_empty() {
+            let cand = "$leaf.$ext"
+            let .Some(cnode) = ofn_node_kind(parent, cand) else {
+                ofn_set_item_str(hwnd, OFN_STATUS, "Check the file name, folder and access permissions.")
+                return .Ok(())
+            }
+            if save || cnode == 1u8 || cnode == 2u8 {
+                leaf = move cand
+                node = cnode
+            }
+        }
+    }
+    let ask = false
+    if node == 3u8 {
+        ofn_set_item_str(hwnd, OFN_STATUS, "Check the file name, folder and access permissions.")
+        return .Ok(())
+    } else if node == 1u8 || node == 2u8 {
+        if node == 2u8 && (args.flags & OFN_NOREADONLYRETURN) != 0u32 {
+            ofn_set_item_str(hwnd, OFN_STATUS, "Check the file name, folder and access permissions.")
+            return .Ok(())
+        }
+        ask = save && (args.flags & OFN_OVERWRITEPROMPT) != 0u32
+    } else {
+        if !save && (args.flags & OFN_FILEMUSTEXIST) != 0u32 {
+            ofn_set_item_str(hwnd, OFN_STATUS, "Check the file name, folder and access permissions.")
+            return .Ok(())
+        }
+        ask = !save && (args.flags & OFN_CREATEPROMPT) != 0u32
+    }
+    let .Some(sel_full) = ofn_qualify(parent, leaf) else {
+        ofn_set_item_str(hwnd, OFN_STATUS, "Check the file name, folder and access permissions.")
+        return .Ok(())
+    }
+    if ask {
+        let ok = match ofn_confirm_u(hwnd, caption, save) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        if !ok { return .Ok(()) }
+    }
+    let readonly = if (args.flags & OFN_HIDEREADONLY) != 0u32 {
+        (args.flags & OFN_READONLY) != 0u32
+    } else {
+        Win32T3TextUi1Host.user32_is_dlg_button_checked(hwnd, OFN_CHX1) == 1u32
+    }
+    if ofn_is_ended_u(id) { return .Ok(()) }
+    if ofn_check_outputs(original, args, wide) is .Err(e) { return .Err(e) }
+    let needed = ofn_tchar_count(sel_full, wide) + 1u64
+    if needed > args.capacity.to_u64() {
+        if wide || args.capacity >= 2u32 {
+            let n16 = if needed > 0xFFFFu64 { 0xFFFFu16 } else { needed.to_u16() }
+            port_guest_mem.GuestMemSys.wr_u16(args.file, n16)
+        }
+        return .Err(FNERR_BUFFERTOOSMALL)
+    }
+    let prefix = needed - 1u64 - ofn_tchar_count(leaf, wide)
+    if prefix > 0xFFFFu64 { return .Err(FNERR_INVALIDFILENAME) }
+    let off16 = prefix.to_u16()
+    let ext_opt = ofn_rsplit_dot(leaf)
+    let ext16: u16 = match ext_opt {
+        .Some(ref_ext) => {
+            let ep = needed - 1u64 - ofn_tchar_count(ref_ext, wide)
+            if ep > 0xFFFFu64 { return .Err(FNERR_INVALIDFILENAME) }
+            ep.to_u16()
+        }
+        .None => 0u16
+    }
+    let out_flags = args.flags & bitnot32(OFN_READONLY | OFN_EXTENSIONDIFFERENT)
+    if readonly && (args.flags & OFN_NOREADONLYRETURN) == 0u32 { out_flags = out_flags | OFN_READONLY }
+    if has_def {
+        let got_ext = match ext_opt { .Some(s) => s, .None => "" }
+        if !ofn_eq_ascii_ci(got_ext, def_ext) { out_flags = out_flags | OFN_EXTENSIONDIFFERENT }
+    }
+    ofn_copy_name(args.file, args.capacity.to_u64(), sel_full, wide)
+    if args.file_title != 0u64 && args.title_capacity != 0u32 {
+        ofn_copy_name(args.file_title, args.title_capacity.to_u64(), leaf, wide)
+    }
+    port_guest_mem.GuestMemSys.wr_u16(original + 100u64, off16)
+    port_guest_mem.GuestMemSys.wr_u16(original + 102u64, ext16)
+    port_guest_mem.GuestMemSys.wr_u32(original + 96u64, out_flags)
+    if args.filter != 0u64 {
+        port_guest_mem.GuestMemSys.wr_u32(original + 44u64, (index + 1u64).to_u32())
+    }
+    let veto = ofn_call_hook(args.hook, hwnd, file_ok, 0u64, original.cast_signed()) != 0i64
+    if ofn_is_ended_u(id) { return .Ok(()) }
+    if veto {
+        if !is_accessible(original, args.size.to_u64(), true) { return .Err(CDERR_INITIALIZATION) }
+        port_guest_mem.GuestMemSys.wr_u32(original + 96u64, args.flags)
+        port_guest_mem.GuestMemSys.wr_u16(original + 100u64, args.offset)
+        port_guest_mem.GuestMemSys.wr_u16(original + 102u64, args.extension)
+        port_guest_mem.GuestMemSys.wr_u32(original + 44u64, args.index)
+        return .Ok(())
+    }
+    if (args.flags & OFN_NOCHANGEDIR) == 0u32 {
+        let _ = Win32T3TextUi1Host.vfs_set_current_dir(parent)
+    }
+    ofn_end_u(id, hwnd, true, 0u32)
+    .Ok(())
+}
+
+priv fn ofn_command_u(
+    id: u32,
+    hwnd: u64,
+    ctrl: i32,
+    notice: u16,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if ctrl == IDOK_CTRL && notice == 0u16 { return ofn_accept_u(id, hwnd) }
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return .Err(CDERR_INITIALIZATION) }
+    let .Some(pi) = ofn_find_idx(st.file_pickers.view_of(), id) else {
+        Win32T3TextUi1StateLease.put(move st)
+        return .Err(CDERR_INITIALIZATION)
+    }
+    let flags = st.file_pickers[pi].args.flags
+    let owner = st.file_pickers[pi].args.owner
+    let hook = st.file_pickers[pi].args.hook
+    let original = st.file_pickers[pi].original
+    let help_msg = st.file_pickers[pi].help_msg
+    let sel_msg = st.file_pickers[pi].selection_msg
+    let index = st.file_pickers[pi].index
+    let current = st.file_pickers[pi].folder.directory.clone()
+    let cur_pat = st.file_pickers[pi].filters[index].patterns.clone()
+    Win32T3TextUi1StateLease.put(move st)
+    if ctrl == OFN_HELP_CTRL && notice == 0u16 && (flags & OFN_SHOWHELP) != 0u32 {
+        if owner != 0u64 {
+            let _ = Win32T3TextUi1Host.user32_send_message_w(owner, help_msg, hwnd, original.cast_signed())
+        }
+        return .Ok(())
+    }
+    let sel_item: i64 = -1i64
+    if ctrl == OFN_FILES && (notice == 1u16 || notice == 2u16) {
+        let item = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_FILES, OFN_LB_GETCURSEL, 0u64, 0i64)
+        if item < 0i64 { return .Ok(()) }
+        let name_opt: Option<str> = if Win32T3TextUi1StateLease.take() is .Some(st2) {
+            let res = match ofn_find_idx(st2.file_pickers.view_of(), id) {
+                .Some(i) if item.cast_unsigned() < st2.file_pickers[i].folder.files.len() => {
+                    .Some(st2.file_pickers[i].folder.files[item.cast_unsigned()].clone())
+                }
+                _ => .None
+            }
+            Win32T3TextUi1StateLease.put(move st2)
+            res
+        } else { .None }
+        let .Some(nm) = name_opt else { return .Ok(()) }
+        ofn_set_item_str(hwnd, OFN_EDT1, nm)
+        if notice == 2u16 { return ofn_accept_u(id, hwnd) }
+        sel_item = item
+    } else if ctrl == OFN_FOLDERS && notice == 2u16 {
+        let item = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_FOLDERS, OFN_LB_GETCURSEL, 0u64, 0i64)
+        if item < 0i64 { return .Ok(()) }
+        let dir_opt: Option<str> = if Win32T3TextUi1StateLease.take() is .Some(st2) {
+            let res = match ofn_find_idx(st2.file_pickers.view_of(), id) {
+                .Some(i) if item.cast_unsigned() < st2.file_pickers[i].folder.folders.len() => {
+                    .Some(st2.file_pickers[i].folder.folders[item.cast_unsigned()].clone())
+                }
+                _ => .None
+            }
+            Win32T3TextUi1StateLease.put(move st2)
+            res
+        } else { .None }
+        let .Some(dn) = dir_opt else { return .Ok(()) }
+        let .Some(target) = ofn_qualify(current, dn) else { return .Ok(()) }
+        if ofn_navigate_u(id, hwnd, target, index, cur_pat) is .Err(e) { return .Err(e) }
+        sel_item = item
+    } else if ctrl == OFN_FILTER && notice == 1u16 {
+        let item = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_FILTER, OFN_CB_GETCURSEL, 0u64, 0i64)
+        if item < 0i64 { return .Ok(()) }
+        let pat_opt: Option<str> = if Win32T3TextUi1StateLease.take() is .Some(st2) {
+            let res = match ofn_find_idx(st2.file_pickers.view_of(), id) {
+                .Some(i) if item.cast_unsigned() < st2.file_pickers[i].filters.len() => {
+                    .Some(st2.file_pickers[i].filters[item.cast_unsigned()].patterns.clone())
+                }
+                _ => .None
+            }
+            Win32T3TextUi1StateLease.put(move st2)
+            res
+        } else { .None }
+        let .Some(pat) = pat_opt else { return .Ok(()) }
+        if ofn_navigate_u(id, hwnd, current, item.cast_unsigned(), pat) is .Err(e) { return .Err(e) }
+        sel_item = item
+    } else if ctrl == OFN_DRIVE && notice == 1u16 {
+        let item = Win32T3TextUi1Host.user32_send_dlg_item_message_w(hwnd, OFN_DRIVE, OFN_CB_GETCURSEL, 0u64, 0i64)
+        if item < 0i64 { return .Ok(()) }
+        let drv_opt: Option<str> = if Win32T3TextUi1StateLease.take() is .Some(st2) {
+            let res = match ofn_find_idx(st2.file_pickers.view_of(), id) {
+                .Some(i) if item.cast_unsigned() < st2.file_pickers[i].drives.len() => {
+                    .Some(st2.file_pickers[i].drives[item.cast_unsigned()].clone())
+                }
+                _ => .None
+            }
+            Win32T3TextUi1StateLease.put(move st2)
+            res
+        } else { .None }
+        let .Some(drv) = drv_opt else { return .Ok(()) }
+        if ofn_navigate_u(id, hwnd, drv, index, cur_pat) is .Err(e) { return .Err(e) }
+        sel_item = item
+    } else {
+        return .Ok(())
+    }
+    if sel_item >= 0i64 && !ofn_is_ended_u(id) {
+        let _ = ofn_call_hook(hook, hwnd, sel_msg, ctrl.cast_unsigned().to_u64(), (sel_item.cast_unsigned() & 0xFFFFu64).cast_signed())
+    }
+    .Ok(())
+}
+
+priv fn ofn_picker_proc_u(
+    hwnd: u64,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if hwnd == 0u64 || !Win32T3TextUi1Host.can_invoke_guest_hooks() { return .Handled(0u64) }
+    let tid = Win32T3TextUi1Host.current_tid()
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return .StateUnavailable }
+    let found: Option<u64> = .None
+    let k = st.file_pickers.len()
+    while k > 0u64 {
+        k -= 1u64
+        if st.file_pickers[k].tid != tid { continue }
+        if msg == WM_INITDIALOG {
+            if st.file_pickers[k].hwnd == 0u64 && st.file_pickers[k].original == lp.cast_unsigned() {
+                found = .Some(k)
+                break
+            }
+        } else if st.file_pickers[k].hwnd == hwnd {
+            found = .Some(k)
+            break
+        }
+    }
+    let .Some(pi) = found else {
+        Win32T3TextUi1StateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let id = st.file_pickers[pi].id
+    let hook = st.file_pickers[pi].args.hook
+    let ready = st.file_pickers[pi].ready
+    let ended = st.file_pickers[pi].ended
+    if msg == WM_INITDIALOG { st.file_pickers[pi].hwnd = hwnd }
+    if msg == WM_DESTROY || msg == WM_NCDESTROY { st.file_pickers[pi].ended = true }
+    Win32T3TextUi1StateLease.put(move st)
+
+    if msg == WM_INITDIALOG {
+        if ofn_setup_u(id, hwnd) is .Err(err) {
+            ofn_end_u(id, hwnd, false, err)
+            return .Handled(0u64)
+        }
+        if Win32T3TextUi1StateLease.take() is .Some(st2) {
+            if ofn_find_idx(st2.file_pickers.view_of(), id) is .Some(i) { st2.file_pickers[i].ready = true }
+            Win32T3TextUi1StateLease.put(move st2)
+        }
+        if hook == 0u64 { return .Handled(1u64) }
+        let res = ofn_call_hook(hook, hwnd, msg, wp, lp)
+        if !Win32T3TextUi1Host.is_interactive_session() && !ofn_is_ended_u(id) {
+            ofn_end_u(id, hwnd, false, CDERR_DIALOGFAILURE)
+        }
+        return .Handled(i64_to_rax(res))
+    }
+    if msg == WM_DESTROY || msg == WM_NCDESTROY {
+        if ready { return .Handled(i64_to_rax(ofn_call_hook(hook, hwnd, msg, wp, lp))) }
+        return .Handled(0u64)
+    }
+    if ended || !ready { return .Handled(0u64) }
+    let handled = ofn_call_hook(hook, hwnd, msg, wp, lp)
+    if handled != 0i64 || ofn_is_ended_u(id) { return .Handled(i64_to_rax(handled)) }
+    let ctrl = low_u16(wp).to_i32()
+    if msg == WM_CLOSE || (msg == WM_COMMAND && ctrl == IDCANCEL_CTRL) {
+        ofn_end_u(id, hwnd, false, 0u32)
+        return .Handled(1u64)
+    }
+    if msg != WM_COMMAND { return .Handled(0u64) }
+    let busy = true
+    if Win32T3TextUi1StateLease.take() is .Some(st3) {
+        if ofn_find_idx(st3.file_pickers.view_of(), id) is .Some(i) && !st3.file_pickers[i].processing {
+            st3.file_pickers[i].processing = true
+            busy = false
+        }
+        Win32T3TextUi1StateLease.put(move st3)
+    }
+    if busy { return .Handled(0u64) }
+    if ofn_command_u(id, hwnd, ctrl, low_u16(wp >> 16u64)) is .Err(code) {
+        ofn_end_u(id, hwnd, false, code)
+    }
+    if Win32T3TextUi1StateLease.take() is .Some(st4) {
+        if ofn_find_idx(st4.file_pickers.view_of(), id) is .Some(i) { st4.file_pickers[i].processing = false }
+        Win32T3TextUi1StateLease.put(move st4)
+    }
+    .Handled(1u64)
+}
+
+priv fn ofn_question_proc_u(hwnd: u64, msg: u32, wp: u64) -> TextUi1UnlockedResult needs { Win32T3TextUi1Host } {
+    if msg == WM_INITDIALOG { return .Handled(1u64) }
+    let cid = low_u16(wp)
+    if msg == WM_CLOSE || (msg == WM_COMMAND && (cid == 2u16 || cid == 6u16 || cid == 7u16)) {
+        let _ = Win32T3TextUi1Host.user32_end_dialog(hwnd, if msg == WM_COMMAND && cid == 6u16 { 1i64 } else { 0i64 })
+        return .Handled(1u64)
+    }
+    .Handled(0u64)
+}
+
+priv fn ofn_run_u(
+    original: u64,
+    wide: bool,
+    save: bool,
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if original == 0u64 { return .Err(CDERR_DIALOGFAILURE) }
+    if !is_accessible(original, 4u64, false) { return .Err(CDERR_INITIALIZATION) }
+    let size = port_guest_mem.GuestMemSys.rd_u32(original)
+    if size != 136u32 && size != 152u32 { return .Err(CDERR_STRUCTSIZE) }
+    if !is_accessible(original, size.to_u64(), false) { return .Err(CDERR_INITIALIZATION) }
+    let args = OfnArgs {
+        size
+        owner: port_guest_mem.GuestMemSys.rd_u64(original + 8u64)
+        filter: port_guest_mem.GuestMemSys.rd_u64(original + 24u64)
+        custom_filter: port_guest_mem.GuestMemSys.rd_u64(original + 32u64)
+        index: port_guest_mem.GuestMemSys.rd_u32(original + 44u64)
+        file: port_guest_mem.GuestMemSys.rd_u64(original + 48u64)
+        capacity: port_guest_mem.GuestMemSys.rd_u32(original + 56u64)
+        file_title: port_guest_mem.GuestMemSys.rd_u64(original + 64u64)
+        title_capacity: port_guest_mem.GuestMemSys.rd_u32(original + 72u64)
+        initial: port_guest_mem.GuestMemSys.rd_u64(original + 80u64)
+        caption: port_guest_mem.GuestMemSys.rd_u64(original + 88u64)
+        flags: port_guest_mem.GuestMemSys.rd_u32(original + 96u64)
+        offset: port_guest_mem.GuestMemSys.rd_u16(original + 100u64)
+        extension: port_guest_mem.GuestMemSys.rd_u16(original + 102u64)
+        default_ext: port_guest_mem.GuestMemSys.rd_u64(original + 104u64)
+        hook: port_guest_mem.GuestMemSys.rd_u64(original + 120u64)
+    }
+    let flags_ex: u32 = if size == 152u32 { port_guest_mem.GuestMemSys.rd_u32(original + 148u64) } else { 0u32 }
+    if args.owner != 0u64 && !Win32T3TextUi1Host.user32_is_window(args.owner) { return .Err(CDERR_DIALOGFAILURE) }
+    if (args.flags & OFN_ENABLEHOOK) != 0u32 {
+        if args.hook == 0u64
+            || args.hook == INTERNAL_W26_OFN_PICKER_PROC_VA
+            || !Win32T3TextUi1Host.user32_valid_dialog_proc(args.hook)
+            || !Win32T3TextUi1Host.can_invoke_guest_hooks()
+        {
+            return .Err(CDERR_NOHOOK)
+        }
+    } else {
+        args.hook = 0u64
+    }
+    if (args.flags & bitnot32(OFN_SUPPORTED_MASK)) != 0u32
+        || (flags_ex & bitnot32(1u32)) != 0u32
+        || args.custom_filter != 0u64
+        || ((args.flags & OFN_EXPLORER) != 0u32 && args.hook != 0u64)
+    {
+        return .Err(CDERR_DIALOGFAILURE)
+    }
+    if ofn_check_outputs(original, args, wide) is .Err(e) { return .Err(e) }
+    let (input, _) = match ofn_read_text(args.file, wide, args.capacity.to_u64()) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let caption = match ofn_optional_text(args.caption, wide) {
+        .Ok(.Some(s)) => move s
+        .Ok(.None) => if save { "Save As" } else { "Open" }
+        .Err(e) => return .Err(e)
+    }
+    let (has_default, default_ext) = match ofn_optional_text(args.default_ext, wide) {
+        .Ok(.Some(s)) => {
+            if !s.is_empty() && !ofn_valid_component(s) { return .Err(FNERR_INVALIDFILENAME) }
+            (true, move s)
+        }
+        .Ok(.None) => (false, "")
+        .Err(e) => return .Err(e)
+    }
+    let filters = match ofn_read_filters(args.filter, wide) {
+        .Ok(f) => move f
+        .Err(e) => return .Err(e)
+    }
+    let index: u64 = if args.index > 0u32 { (args.index - 1u32).to_u64() } else { 0u64 }
+    if index >= filters.len() { index = 0u64 }
+    let current = Win32T3TextUi1Host.vfs_current_dir() ?? "C:\\"
+    let directory = match ofn_optional_text(args.initial, wide) {
+        .Ok(.Some(d)) if !d.is_empty() => match ofn_qualify(current, d) {
+            .Some(q) => move q
+            .None => return .Err(FNERR_INVALIDFILENAME)
+        }
+        .Ok(_) => move current
+        .Err(e) => return .Err(e)
+    }
+    let initial_name = if ofn_contains_byte(input, 92u8) || ofn_contains_byte(input, 47u8) || ofn_contains_byte(input, 58u8) {
+        let .Some(q) = ofn_qualify(directory, input) else { return .Err(FNERR_INVALIDFILENAME) }
+        let .Some((parent, leaf)) = ofn_split_path(q) else { return .Err(FNERR_INVALIDFILENAME) }
+        if input.ends_with("\\") || input.ends_with("/") {
+            directory = move q
+            ""
+        } else {
+            directory = move parent
+            move leaf
+        }
+    } else {
+        move input
+    }
+    let .Some(folder) = ofn_scan_folder(directory, filters[index].patterns) else {
+        return .Err(FNERR_INVALIDFILENAME)
+    }
+    let drives = Win32T3TextUi1Host.vfs_logical_drives()
+    let file_ok = Win32T3TextUi1Host.user32_register_window_message_w("commdlg_FileNameOK")
+    let selection_msg = Win32T3TextUi1Host.user32_register_window_message_w("commdlg_LBSelChangedNotify")
+    let help_msg = Win32T3TextUi1Host.user32_register_window_message_w("commdlg_help")
+    if file_ok == 0u32 || selection_msg == 0u32 || help_msg == 0u32 { return .Err(CDERR_REGISTERMSGFAIL) }
+    if !save && (args.flags & OFN_FILEMUSTEXIST) != 0u32 {
+        args.flags = args.flags | OFN_PATHMUSTEXIST
+        port_guest_mem.GuestMemSys.wr_u32(original + 96u64, args.flags)
+    }
+    if !Win32T3TextUi1Host.can_invoke_guest_hooks()
+        || (!Win32T3TextUi1Host.is_interactive_session() && args.hook == 0u64)
+    {
+        return .Err(CDERR_DIALOGFAILURE)
+    }
+    let tmpl = ofn_build_template(caption, save, args.flags)
+    let tid = Win32T3TextUi1Host.current_tid()
+    let .Some(st) = Win32T3TextUi1StateLease.take() else { return .Err(CDERR_INITIALIZATION) }
+    let id = st.next_file_picker_id
+    st.next_file_picker_id = wrap_add32(id, 1u32)
+    if st.next_file_picker_id == 0u32 { st.next_file_picker_id = 1u32 }
+    st.file_pickers.push(OfnPickerState {
+        id
+        tid
+        original
+        args
+        wide
+        save
+        caption
+        initial_name
+        has_default
+        default_ext
+        filters: move filters
+        drives: move drives
+        file_ok
+        selection_msg
+        help_msg
+        folder: move folder
+        index
+        hwnd: 0u64
+        ready: false
+        processing: false
+        ended: false
+        success: false
+        error: 0u32
+    })
+    Win32T3TextUi1StateLease.put(move st)
+    let dlg_res = Win32T3TextUi1Host.user32_dialog_box_indirect_bytes(
+        tmpl.view_of(),
+        args.owner,
+        INTERNAL_W26_OFN_PICKER_PROC_VA,
+        original.cast_signed(),
+    )
+    let out_err: u32 = CDERR_DIALOGFAILURE
+    let out_ok = false
+    let had_hwnd = false
+    if Win32T3TextUi1StateLease.take() is .Some(st2) {
+        if ofn_find_idx(st2.file_pickers.view_of(), id) is .Some(pi) {
+            out_err = st2.file_pickers[pi].error
+            out_ok = st2.file_pickers[pi].success
+            had_hwnd = st2.file_pickers[pi].hwnd != 0u64
+            let _ = (try st2.file_pickers.remove(pi)).is_ok()
+        }
+        Win32T3TextUi1StateLease.put(move st2)
+    }
+    if out_err != 0u32 { return .Err(out_err) }
+    if dlg_res < 0i64 || !had_hwnd { return .Err(CDERR_DIALOGFAILURE) }
+    .Ok(dlg_res != 0i64 && out_ok)
+}
+
+priv fn comdlg_file_show_u(
+    ofn: u64,
+    wide: bool,
+    save: bool,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    comdlg_set_err_u(0u32)
+    match ofn_run_u(ofn, wide, save) {
+        .Ok(v) => {
+            comdlg_set_err_u(0u32)
+            .Handled(if v { 1u64 } else { 0u64 })
+        }
+        .Err(e) => {
+            comdlg_set_err_u(e)
+            .Handled(0u64)
+        }
+    }
+}
+
+priv fn comdlg_dispatch_internal_w26_u(
+    slot: u64,
+    a: Win64Args,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    match slot {
+        0u64 => comdlg_file_show_u(a.rcx, false, false)
+        1u64 => comdlg_file_show_u(a.rcx, true, false)
+        2u64 => comdlg_file_show_u(a.rcx, false, true)
+        3u64 => comdlg_file_show_u(a.rcx, true, true)
+        4u64 => comdlg_print_dlg_u(a.rcx, false)
+        5u64 => comdlg_print_dlg_u(a.rcx, true)
+        6u64 => comdlg_print_dlg_ex_u(a.rcx, false)
+        7u64 => comdlg_print_dlg_ex_u(a.rcx, true)
+        8u64 => comdlg_page_setup_dlg_u(a.rcx, false)
+        9u64 => comdlg_page_setup_dlg_u(a.rcx, true)
+        10u64 => ofn_picker_proc_u(a.rcx, a.u32(1u64), a.r8, a.i64(3u64))
+        11u64 => ofn_question_proc_u(a.rcx, a.u32(1u64), a.r8)
+        _ => .Fallback
+    }
+}

@@ -664,6 +664,21 @@ pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> WinstorageBUnlockedResult needs { port_guest_mem.GuestMemSys, WinstorageBHost, WinstorageBStateLease } {
+    if va == SCN_WNDPROC_VA && a.u32(1u64) == 0x0010u32 {
+        let hwnd = a.rcx
+        let cur_tid = WinstorageBHost.get_current_thread_id()
+        let .Some(st) = WinstorageBStateLease.take() else { return .StateUnavailable }
+        let owned = match st.scn_workers.get_view(hwnd) {
+            .Some(w) => w.tid != 0u32 && w.tid == cur_tid
+            .None => false
+        }
+        WinstorageBStateLease.put(move st)
+        if owned {
+            let _ = WinstorageBHost.destroy_window(hwnd)
+            return .Handled(0u64)
+        }
+        return .Handled(WinstorageBHost.def_window_proc_w(hwnd, 0x0010u32, a.r8, a.r9))
+    }
     if !is_com_vtable_va(va) { return .Fallback }
     let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
     match slot {

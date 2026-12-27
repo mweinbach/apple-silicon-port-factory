@@ -733,7 +733,9 @@ priv fn shc_opl_commit_unlocked(this: u64, hold: OplockHoldInfo, callback: u64) 
         phase: PHASE_ACTIVE, retired: e.retired, lease_id: lid,
         hold_token: hold.hold_token, event_handle: ev, weak_cb, ftm_va: e.ftm_va, refs: e.refs,
     })
+    let active_n = st.oplock_leases.len()
     ShcoreExtStateLease.put(move st)
+    ShcoreExtHost.oplock_set_active_count(active_n)
     S_OK
 }
 
@@ -820,7 +822,9 @@ priv fn shc_opl_release_unlocked(this: u64) -> ShcoreExtUnlockedResult needs {
         return .Handled(ret_u32(r))
     }
     unregister_lease(mut st, e.lease_id)
+    let active_n = st.oplock_leases.len()
     ShcoreExtStateLease.put(move st)
+    if e.lease_id != 0u64 { ShcoreExtHost.oplock_set_active_count(active_n) }
     if e.hold_token != 0u64 { ShcoreExtHost.oplock_release_hold(e.hold_token) }
     if e.event_handle != 0u64 { let _ = ShcoreExtHost.close_handle(e.event_handle) }
     if e.weak_cb != 0u64 { shc_release_weak_unlocked(e.weak_cb) }
@@ -912,11 +916,13 @@ priv fn shc_opl_relinquish_unlocked(this: u64) -> ShcoreExtUnlockedResult needs 
         return .Handled(ret_i32(S_OK))
     }
     unregister_lease(mut st, e.lease_id)
+    let active_n = st.oplock_leases.len()
     st.oplock_providers.insert(this, OplockProviderEntry {
         phase: PHASE_RELINQUISHED, retired: e.retired, lease_id: 0u64,
         hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: e.ftm_va, refs: e.refs,
     })
     ShcoreExtStateLease.put(move st)
+    if e.lease_id != 0u64 { ShcoreExtHost.oplock_set_active_count(active_n) }
     if e.hold_token != 0u64 { ShcoreExtHost.oplock_release_hold(e.hold_token) }
     if e.event_handle != 0u64 { let _ = ShcoreExtHost.close_handle(e.event_handle) }
     if e.weak_cb != 0u64 { shc_release_weak_unlocked(e.weak_cb) }
@@ -1319,6 +1325,36 @@ priv fn shc_create_placeholder_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult
     .Handled(ret_i32(hr))
 }
 
+priv fn shc_opl_has_conflict_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtStateLease
+} {
+    let (dev, ino, has_parent, pdev, pino, access, share) = oplock_decode_conflict_args(a)
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    let hit = !st.destroyed && has_conflicting_oplock(st, dev, ino, has_parent, pdev, pino, access, share)
+    ShcoreExtStateLease.put(move st)
+    .Handled(bool_u64(hit))
+}
+
+priv fn shc_opl_notify_conflict_unlocked(a: Win64Args) -> ShcoreExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
+} {
+    let (dev, ino, has_parent, pdev, pino, access, share) = oplock_decode_conflict_args(a)
+    let .Some(st) = ShcoreExtStateLease.take() else { return .StateUnavailable }
+    if st.destroyed {
+        ShcoreExtStateLease.put(move st)
+        return .Handled(0u64)
+    }
+    let (holds, events, cbs, broken, rem) = oplock_detach_conflicts(
+        mut st, dev, ino, has_parent, pdev, pino, access, share,
+    )
+    ShcoreExtStateLease.put(move st)
+    if broken > 0u64 { ShcoreExtHost.oplock_set_active_count(rem) }
+    for h in holds.view_of() { ShcoreExtHost.oplock_release_hold(h) }
+    for ev in events.view_of() { let _ = ShcoreExtHost.set_event(ev) }
+    for cb in cbs.view_of() { shc_release_weak_unlocked(cb) }
+    .Handled(broken)
+}
+
 /// Dispatch callback-invoking `win32_shcore_ext` tokens under `ShcoreExtStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -1326,6 +1362,11 @@ pub fn try_dispatch_unlocked(
 ) -> ShcoreExtUnlockedResult needs {
     port_guest_mem.GuestMemSys, ShcoreExtHost, ShcoreExtStateLease
 } {
+    if internal_w26_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(wslot) {
+        if wslot == 0u32 { return shc_opl_has_conflict_unlocked(a) }
+        if wslot == 1u32 { return shc_opl_notify_conflict_unlocked(a) }
+        return .Fallback
+    }
     if export_id_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 71u32 { return ras_copy_async_unlocked(a) }
         if id == 72u32 { return shc_create_placeholder_unlocked(a) }

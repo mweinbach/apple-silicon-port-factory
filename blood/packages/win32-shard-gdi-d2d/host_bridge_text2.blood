@@ -250,6 +250,10 @@ priv layer WaveTextUi2Host: win32_t3_text_ui_2.TextUi2Host needs {
         let a: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam.cast_unsigned()]
         (gd_fwd(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, a) ?? 0u64).cast_signed()
     }
+    fn user_def_window_proc_a(hwnd: u64, msg: u32, wparam: u64, lparam: i64) -> i64 {
+        let a: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam.cast_unsigned()]
+        (gd_fwd(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 6u64, a) ?? 0u64).cast_signed()
+    }
     fn user_is_window(hwnd: u64) -> bool {
         let a: [u64; 1] = [hwnd]
         (gd_fwd(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, a) ?? 0u64) != 0u64
@@ -289,7 +293,9 @@ priv layer WaveTextUi2Host: win32_t3_text_ui_2.TextUi2Host needs {
             return .None
         }
         let wp = port_guest_mem.GuestMemSys.rd_u64(sc.addr + 8u64)
-        if wp == 0u64 || gd_in_slot_band(wp, TU2_SLOT) { return .None }
+        if wp == 0u64 || (gd_in_slot_band(wp, TU2_SLOT) && wp != win32_t3_text_ui_2.INTERNAL_W26_RICHED_WIDE_VA) {
+            return .None
+        }
         let ca: [u64; 4] = [hwnd, msg.to_u64(), wparam, lparam.cast_unsigned()]
         let r = gd_call_va(wp, ca)?
         .Some(r.cast_signed())

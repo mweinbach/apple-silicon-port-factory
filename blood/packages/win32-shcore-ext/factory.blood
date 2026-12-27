@@ -52,7 +52,7 @@ pub fn has_conflicting_oplock(
     share: u32,
 ) -> bool {
     if st.oplock_leases.is_empty() { return false }
-    let file_c = conflicts_with_rh_oplock(access, share)
+    let file_c = (dev != 0u64 || ino != 0u64) && conflicts_with_rh_oplock(access, share)
     let dir_c = has_parent && is_mutating_access(access)
     if !file_c && !dir_c { return false }
     for l in st.oplock_leases.view_of() {
@@ -62,6 +62,22 @@ pub fn has_conflicting_oplock(
         }
     }
     false
+}
+
+/// Decode the 4-register internal Wave 26 oplock-conflict ABI.
+pub fn oplock_decode_conflict_args(a: Win64Args) -> (u64, u64, bool, u64, u64, u32, u32) needs {
+    port_guest_mem.GuestMemSys
+} {
+    let devs = a.arg(0u64)
+    let dev = devs & 0xFFFF_FFFFu64
+    let parent_dev = (devs >> 32u32) & 0xFFFF_FFFFu64
+    let ino = a.arg(1u64)
+    let parent_ino = a.arg(2u64)
+    let has_parent = parent_dev != 0u64 || parent_ino != 0u64
+    let mode = a.arg(3u64)
+    let access = low_u32(mode)
+    let share = low_u32(mode >> 32u32)
+    (dev, ino, has_parent, parent_dev, parent_ino, access, share)
 }
 
 priv fn unregister_lease(mut st: ShcoreExtState, lease_id: u64) {
@@ -83,7 +99,8 @@ priv fn release_validated_weak(
     }
 }
 
-pub fn notify_guest_file_conflict(
+/// Detach matching active oplock leases and return `(holds, events, weak_cbs, broken, remaining)`.
+pub fn oplock_detach_conflicts(
     mut st: ShcoreExtState,
     dev: u64,
     ino: u64,
@@ -92,11 +109,12 @@ pub fn notify_guest_file_conflict(
     parent_ino: u64,
     access: u32,
     share: u32,
-) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
-    if st.oplock_leases.is_empty() { return }
-    let file_c = conflicts_with_rh_oplock(access, share)
+) -> (Vec<u64>, Vec<u64>, Vec<u64>, u64, u64) {
+    let empty_rem = st.oplock_leases.len()
+    if st.oplock_leases.is_empty() { return ([], [], [], 0u64, 0u64) }
+    let file_c = (dev != 0u64 || ino != 0u64) && conflicts_with_rh_oplock(access, share)
     let dir_c = has_parent && is_mutating_access(access)
-    if !file_c && !dir_c { return }
+    if !file_c && !dir_c { return ([], [], [], 0u64, empty_rem) }
     let kept: Vec<ActiveOplockLease> = []
     let matched: Vec<ActiveOplockLease> = []
     for l in st.oplock_leases.view_of() {
@@ -104,7 +122,10 @@ pub fn notify_guest_file_conflict(
             || (dir_c && l.has_watch_dir && l.watch_dev == parent_dev && l.watch_ino == parent_ino)
         if hit { matched.push(l) } else { kept.push(l) }
     }
+    let broken = matched.len()
+    if broken == 0u64 { return ([], [], [], 0u64, empty_rem) }
     st.oplock_leases = move kept
+    let rem = st.oplock_leases.len()
     let holds: Vec<u64> = []
     let events: Vec<u64> = []
     let cbs: Vec<u64> = []
@@ -129,9 +150,48 @@ pub fn notify_guest_file_conflict(
             }
         }
     }
+    (move holds, move events, move cbs, broken, rem)
+}
+
+pub fn notify_guest_file_conflict(
+    mut st: ShcoreExtState,
+    dev: u64,
+    ino: u64,
+    has_parent: bool,
+    parent_dev: u64,
+    parent_ino: u64,
+    access: u32,
+    share: u32,
+) needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let (holds, events, cbs, broken, rem) = oplock_detach_conflicts(
+        mut st, dev, ino, has_parent, parent_dev, parent_ino, access, share,
+    )
+    if broken > 0u64 { ShcoreExtHost.oplock_set_active_count(rem) }
     for h in holds.view_of() { ShcoreExtHost.oplock_release_hold(h) }
     for ev in events.view_of() { let _ = ShcoreExtHost.set_event(ev) }
     for cb in cbs.view_of() { release_validated_weak(mut st, cb) }
+}
+
+pub fn opl_dispatch_internal_w26(
+    mut st: ShcoreExtState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, ShcoreExtHost } {
+    let (dev, ino, has_parent, pdev, pino, access, share) = oplock_decode_conflict_args(a)
+    if slot == 0u32 {
+        return .Some(bool_u64(has_conflicting_oplock(st, dev, ino, has_parent, pdev, pino, access, share)))
+    }
+    if slot == 1u32 {
+        let (holds, events, cbs, broken, rem) = oplock_detach_conflicts(
+            mut st, dev, ino, has_parent, pdev, pino, access, share,
+        )
+        if broken > 0u64 { ShcoreExtHost.oplock_set_active_count(rem) }
+        for h in holds.view_of() { ShcoreExtHost.oplock_release_hold(h) }
+        for ev in events.view_of() { let _ = ShcoreExtHost.set_event(ev) }
+        for cb in cbs.view_of() { release_validated_weak(mut st, cb) }
+        return .Some(broken)
+    }
+    .None
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +299,7 @@ priv fn opl_release_raw(
         return r
     }
     unregister_lease(mut st, e.lease_id)
+    if e.lease_id != 0u64 { ShcoreExtHost.oplock_set_active_count(st.oplock_leases.len()) }
     if e.hold_token != 0u64 { ShcoreExtHost.oplock_release_hold(e.hold_token) }
     if e.event_handle != 0u64 { let _ = ShcoreExtHost.close_handle(e.event_handle) }
     if e.weak_cb != 0u64 { release_validated_weak(mut st, e.weak_cb) }
@@ -396,6 +457,7 @@ priv fn opl_commit(
         phase: PHASE_ACTIVE, retired: e.retired, lease_id: lid,
         hold_token: hold.hold_token, event_handle: ev, weak_cb, ftm_va: e.ftm_va, refs: e.refs,
     })
+    ShcoreExtHost.oplock_set_active_count(st.oplock_leases.len())
     S_OK
 }
 
@@ -514,6 +576,7 @@ pub fn opl_relinquish(
         return ret_i32(S_OK)
     }
     unregister_lease(mut st, e.lease_id)
+    if e.lease_id != 0u64 { ShcoreExtHost.oplock_set_active_count(st.oplock_leases.len()) }
     st.oplock_providers.insert(this, OplockProviderEntry {
         phase: PHASE_RELINQUISHED, retired: e.retired, lease_id: 0u64,
         hold_token: 0u64, event_handle: 0u64, weak_cb: 0u64, ftm_va: e.ftm_va, refs: e.refs,

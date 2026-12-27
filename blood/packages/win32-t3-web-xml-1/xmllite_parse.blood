@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/xmllite.rs (adapted from Wine 11.23/12.0-rc2).
+// Copyright (C) the Wine project authors and Port Factory contributors.
+
+/// Streaming decoder and XML 1.0 pull-parser helpers for `xmllite_reader.blood`.
+namespace win32_t3_web_xml_1
+
+priv fn xrl_valid_xml_char(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+        || (cp >= 0x20u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xE000u32 && cp <= 0xFFFDu32)
+        || (cp >= 0x1_0000u32 && cp <= 0x10_FFFFu32)
+}
+
+priv fn xrl_push_cp(mut r: XrlReader, cp: u32) -> i32 {
+    if !xrl_valid_xml_char(cp) { return XRL_MX_E_ENCODING }
+    if r.chars.len() >= XRL_MAX_BUFFER_CHARS { return E_OUTOFMEMORY }
+    if cp == 0x0Du32 {
+        r.chars.push(0x0Au32)
+        r.pending_cr = true
+        return S_OK
+    }
+    if cp == 0x0Au32 && r.pending_cr {
+        r.pending_cr = false
+        return S_OK
+    }
+    r.pending_cr = false
+    r.chars.push(cp)
+    S_OK
+}
+
+priv fn xrl_decode_feed(mut r: XrlReader, chunk: [u8], eof: bool) -> i32 {
+    let data_vec = std.mem.replace(mut r.pending, Vec.new())
+    for i in 0u64..chunk.len() { data_vec.push(chunk[i]) }
+    let data = data_vec.view_of()
+    let n = data.len()
+    let off: u64 = 0u64
+    if !r.bom_done {
+        if !eof && n < 3u64 {
+            r.pending = move data_vec
+            return S_OK
+        }
+        if (r.enc == XRL_ENC_AUTO || r.hint) && n >= 2u64 {
+            if data[0u64] == 0xFFu8 && data[1u64] == 0xFEu8 {
+                r.enc = XRL_ENC_UTF16LE
+                off = 2u64
+            } else if data[0u64] == 0xFEu8 && data[1u64] == 0xFFu8 {
+                r.enc = XRL_ENC_UTF16BE
+                off = 2u64
+            } else if n >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+                r.enc = XRL_ENC_UTF8
+                off = 3u64
+            } else if r.enc == XRL_ENC_AUTO && data[0u64] == 0x3Cu8 && data[1u64] == 0x00u8 {
+                r.enc = XRL_ENC_UTF16LE
+            } else if r.enc == XRL_ENC_AUTO && data[0u64] == 0x00u8 && data[1u64] == 0x3Cu8 {
+                r.enc = XRL_ENC_UTF16BE
+            } else if r.enc == XRL_ENC_AUTO {
+                r.enc = XRL_ENC_UTF8
+            }
+        } else if r.enc == XRL_ENC_UTF8 && n >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+            off = 3u64
+        } else if r.enc == XRL_ENC_UTF16LE && n >= 2u64 && data[0u64] == 0xFFu8 && data[1u64] == 0xFEu8 {
+            off = 2u64
+        } else if r.enc == XRL_ENC_UTF16BE && n >= 2u64 && data[0u64] == 0xFEu8 && data[1u64] == 0xFFu8 {
+            off = 2u64
+        } else if r.enc == XRL_ENC_AUTO {
+            r.enc = XRL_ENC_UTF8
+        }
+        r.bom_done = true
+    }
+    if r.enc == XRL_ENC_UNKNOWN { return XRL_MX_E_ENCODING }
+    let consumed = off
+    if r.enc == XRL_ENC_UTF8 || r.enc == XRL_ENC_ASCII {
+        let i = off
+        while i < n {
+            let b0 = data[i].to_u32()
+            if b0 < 0x80u32 {
+                let hr = xrl_push_cp(mut r, b0)
+                if hr < 0i32 { return hr }
+                i += 1u64
+            } else if r.enc == XRL_ENC_ASCII {
+                return XRL_MX_E_ENCODING
+            } else if (b0 & 0xE0u32) == 0xC0u32 {
+                if i + 2u64 > n { if eof { return XRL_MX_E_ENCODING } else { break } }
+                let b1 = data[i + 1u64].to_u32()
+                if (b1 & 0xC0u32) != 0x80u32 { return XRL_MX_E_ENCODING }
+                let cp = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+                if cp < 0x80u32 { return XRL_MX_E_ENCODING }
+                let hr = xrl_push_cp(mut r, cp)
+                if hr < 0i32 { return hr }
+                i += 2u64
+            } else if (b0 & 0xF0u32) == 0xE0u32 {
+                if i + 3u64 > n { if eof { return XRL_MX_E_ENCODING } else { break } }
+                let b1 = data[i + 1u64].to_u32()
+                let b2 = data[i + 2u64].to_u32()
+                if (b1 & 0xC0u32) != 0x80u32 || (b2 & 0xC0u32) != 0x80u32 { return XRL_MX_E_ENCODING }
+                let cp = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+                if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return XRL_MX_E_ENCODING }
+                let hr = xrl_push_cp(mut r, cp)
+                if hr < 0i32 { return hr }
+                i += 3u64
+            } else if (b0 & 0xF8u32) == 0xF0u32 {
+                if i + 4u64 > n { if eof { return XRL_MX_E_ENCODING } else { break } }
+                let b1 = data[i + 1u64].to_u32()
+                let b2 = data[i + 2u64].to_u32()
+                let b3 = data[i + 3u64].to_u32()
+                if (b1 & 0xC0u32) != 0x80u32 || (b2 & 0xC0u32) != 0x80u32 || (b3 & 0xC0u32) != 0x80u32 {
+                    return XRL_MX_E_ENCODING
+                }
+                let cp = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32)
+                    | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32)
+                if cp < 0x1_0000u32 || cp > 0x10_FFFFu32 { return XRL_MX_E_ENCODING }
+                let hr = xrl_push_cp(mut r, cp)
+                if hr < 0i32 { return hr }
+                i += 4u64
+            } else {
+                return XRL_MX_E_ENCODING
+            }
+        }
+        consumed = i
+    } else if r.enc == XRL_ENC_LATIN1 {
+        for i in off..n {
+            let hr = xrl_push_cp(mut r, data[i].to_u32())
+            if hr < 0i32 { return hr }
+        }
+        consumed = n
+    } else {
+        let be = r.enc == XRL_ENC_UTF16BE
+        let i = off
+        while i + 1u64 < n {
+            let u = if be { be_u16(data, i) } else { le_u16(data, i) }
+            if u >= 0xD800u16 && u <= 0xDBFFu16 {
+                if i + 3u64 >= n { if eof { return XRL_MX_E_ENCODING } else { break } }
+                let lo = if be { be_u16(data, i + 2u64) } else { le_u16(data, i + 2u64) }
+                if lo < 0xDC00u16 || lo > 0xDFFFu16 { return XRL_MX_E_ENCODING }
+                let cp = 0x1_0000u32 + (((u.to_u32() - 0xD800u32) << 10u32) | (lo.to_u32() - 0xDC00u32))
+                let hr = xrl_push_cp(mut r, cp)
+                if hr < 0i32 { return hr }
+                i += 4u64
+            } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+                return XRL_MX_E_ENCODING
+            } else {
+                let hr = xrl_push_cp(mut r, u.to_u32())
+                if hr < 0i32 { return hr }
+                i += 2u64
+            }
+        }
+        if eof && i < n { return XRL_MX_E_ENCODING }
+        consumed = i
+    }
+    if consumed < n {
+        let rem: Vec<u8> = Vec.with_capacity(n - consumed)
+        for k in consumed..n { rem.push(data_vec[k]) }
+        r.pending = move rem
+    }
+    S_OK
+}
+
+priv fn xrl_is_ws(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32
+}
+
+priv fn xrl_is_name_start(cp: u32) -> bool {
+    cp == 58u32 || cp == 95u32
+        || (cp >= 65u32 && cp <= 90u32)
+        || (cp >= 97u32 && cp <= 122u32)
+        || cp >= 0xC0u32
+}
+
+priv fn xrl_is_name_char(cp: u32) -> bool {
+    xrl_is_name_start(cp) || cp == 45u32 || cp == 46u32
+        || (cp >= 48u32 && cp <= 57u32)
+        || cp == 0xB7u32
+}
+
+priv fn xrl_starts_ascii(cs: [u32], pos: u64, lit: str) -> bool {
+    if pos + lit.len() > cs.len() { return false }
+    for i in 0u64..lit.len() {
+        if cs[pos + i] != lit.byte(i).to_u32() { return false }
+    }
+    true
+}
+
+priv fn xrl_bump(mut r: XrlReader) -> u32 {
+    let ch = r.chars[r.pos]
+    r.pos += 1u64
+    if ch == 10u32 {
+        r.line += 1u32
+        r.col = 1u32
+    } else {
+        r.col += 1u32
+    }
+    ch
+}
+
+priv fn xrl_skip_n(mut r: XrlReader, n: u64) {
+    for _ in 0u64..n { let _ = xrl_bump(mut r) }
+}
+
+priv fn xrl_skip_ws(mut r: XrlReader) -> bool {
+    let any = false
+    while r.pos < r.chars.len() && xrl_is_ws(r.chars[r.pos]) {
+        let _ = xrl_bump(mut r)
+        any = true
+    }
+    any
+}
+
+priv fn xrl_read_name(mut r: XrlReader) -> Option<str> {
+    if r.pos >= r.chars.len() || !xrl_is_name_start(r.chars[r.pos]) { return .None }
+    let start = r.pos
+    let _ = xrl_bump(mut r)
+    while r.pos < r.chars.len() && xrl_is_name_char(r.chars[r.pos]) {
+        let _ = xrl_bump(mut r)
+    }
+    .Some(chars_slice_to_str(r.chars.view_of(), start, r.pos))
+}
+
+priv fn xrl_split_qname(qname: str) -> (str, str) {
+    match str_split_once(qname, ":") {
+        .Some((p, l)) => (p, l)
+        .None => ("", qname.clone())
+    }
+}
+
+priv fn xrl_lookup_ns(ns_stack: [(str, str)], prefix: str) -> Option<str> {
+    if prefix == "xml" { return .Some(XRL_XML_NS_URI) }
+    if prefix == "xmlns" { return .Some(XRL_XMLNS_NS_URI) }
+    let i = ns_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if ns_stack[i].0 == prefix { return .Some(ns_stack[i].1.clone()) }
+    }
+    if prefix.is_empty() { .Some("") } else { .None }
+}
+
+priv fn xrl_decode_entity(mut r: XrlReader, mut out: std.bytes.Bytes) -> i32 {
+    if r.max_entity_expansion > 0u32 && r.entity_expansions >= r.max_entity_expansion {
+        return XRL_WC_E_UNDECLAREDENTITY
+    }
+    r.entity_expansions += 1u32
+    let start = r.pos
+    let n = r.chars.len()
+    while r.pos < n && r.chars[r.pos] != 59u32 && (r.pos - start) < 64u64 {
+        let _ = xrl_bump(mut r)
+    }
+    if r.pos >= n || r.chars[r.pos] != 59u32 { return XRL_WC_E_SEMICOLON }
+    let body = chars_slice_to_str(r.chars.view_of(), start, r.pos)
+    let _ = xrl_bump(mut r) // ';'
+    if body == "amp" { out.push_byte(38u8); return S_OK }
+    if body == "lt" { out.push_byte(60u8); return S_OK }
+    if body == "gt" { out.push_byte(62u8); return S_OK }
+    if body == "quot" { out.push_byte(34u8); return S_OK }
+    if body == "apos" { out.push_byte(39u8); return S_OK }
+    if body.len() >= 2u64 && body.byte(0u64) == 35u8 { // '#'
+        let val: u32 = 0u32
+        if body.len() >= 3u64 && body.byte(1u64) == 120u8 { // 'x'
+            for k in 2u64..body.len() {
+                let c = body.byte(k)
+                let d: u32 = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u32() }
+                    else if c >= 65u8 && c <= 70u8 { (c - 55u8).to_u32() }
+                    else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u32() }
+                    else { return XRL_XML_E_INVALID_HEX }
+                if val > 0x10_FFFFu32 { return XRL_XML_E_INVALID_UNICODE }
+                val = val * 16u32 + d
+            }
+        } else {
+            for k in 1u64..body.len() {
+                let c = body.byte(k)
+                if c < 48u8 || c > 57u8 { return XRL_XML_E_INVALID_DECIMAL }
+                if val > 0x10_FFFFu32 { return XRL_XML_E_INVALID_UNICODE }
+                val = val * 10u32 + (c - 48u8).to_u32()
+            }
+        }
+        if !xrl_valid_xml_char(val) { return XRL_XML_E_INVALID_UNICODE }
+        push_utf8_cp(mut out, val)
+        return S_OK
+    }
+    XRL_WC_E_UNDECLAREDENTITY
+}
+
+priv fn xrl_read_attr_value(mut r: XrlReader) -> Result<str, i32> {
+    if r.pos >= r.chars.len() { return .Err(XRL_WC_E_QUOTE) }
+    let q = r.chars[r.pos]
+    if q != 34u32 && q != 39u32 { return .Err(XRL_WC_E_QUOTE) }
+    let _ = xrl_bump(mut r)
+    let out = std.bytes.Bytes.new()
+    while r.pos < r.chars.len() {
+        let ch = xrl_bump(mut r)
+        if ch == q {
+            return .Ok((try std.text.from_utf8(std.bytes.Bytes.into_vec(move out))).ok() ?? "")
+        }
+        if ch == 60u32 { return .Err(XRL_WC_E_SYNTAX) } // '<'
+        if ch == 38u32 { // '&'
+            let hr = xrl_decode_entity(mut r, mut out)
+            if hr < 0i32 { return .Err(hr) }
+        } else if ch == 9u32 || ch == 10u32 || ch == 13u32 {
+            out.push_byte(32u8)
+        } else {
+            push_utf8_cp(mut out, ch)
+        }
+    }
+    .Err(XRL_MX_E_INPUTEND)
+}
+
+priv fn xrl_node_ready(r: XrlReader) -> bool {
+    let cs = r.chars.view_of()
+    let n = cs.len()
+    let p = r.pos
+    if p >= n { return false }
+    if cs[p] != 60u32 { // not '<'
+        for i in (p + 1u64)..n {
+            if cs[i] == 60u32 { return true }
+        }
+        return false
+    }
+    if xrl_starts_ascii(cs, p, "<!--") {
+        let i = p + 4u64
+        while i + 2u64 < n {
+            if cs[i] == 45u32 && cs[i + 1u64] == 45u32 && cs[i + 2u64] == 62u32 { return true }
+            i += 1u64
+        }
+        return false
+    }
+    if xrl_starts_ascii(cs, p, "<![CDATA[") {
+        let i = p + 9u64
+        while i + 2u64 < n {
+            if cs[i] == 93u32 && cs[i + 1u64] == 93u32 && cs[i + 2u64] == 62u32 { return true }
+            i += 1u64
+        }
+        return false
+    }
+    if xrl_starts_ascii(cs, p, "<?") {
+        let i = p + 2u64
+        while i + 1u64 < n {
+            if cs[i] == 63u32 && cs[i + 1u64] == 62u32 { return true }
+            i += 1u64
+        }
+        return false
+    }
+    if xrl_starts_ascii(cs, p, "<!DOCTYPE") {
+        if r.dtd_processing == 0i64 { return true }
+        let depth: i32 = 0i32
+        let quote: u32 = 0u32
+        for i in (p + 9u64)..n {
+            let c = cs[i]
+            if quote != 0u32 {
+                if c == quote { quote = 0u32 }
+            } else if c == 34u32 || c == 39u32 {
+                quote = c
+            } else if c == 91u32 {
+                depth += 1i32
+            } else if c == 93u32 && depth > 0i32 {
+                depth -= 1i32
+            } else if c == 62u32 && depth == 0i32 {
+                return true
+            }
+        }
+        return false
+    }
+    let quote: u32 = 0u32
+    for i in (p + 1u64)..n {
+        let c = cs[i]
+        if quote != 0u32 {
+            if c == quote { quote = 0u32 }
+        } else if c == 34u32 || c == 39u32 {
+            quote = c
+        } else if c == 62u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn xrl_commit_attrs(
+    mut st: WebXml1State,
+    mut r: XrlReader,
+    raw: [XrlAttrRaw],
+) needs { port_guest_mem.GuestMemSys } {
+    for i in 0u64..raw.len() {
+        let a = raw[i]
+        let qn = xrl_intern(mut st, mut r, a.qname)
+        let lo = xrl_intern(mut st, mut r, a.local)
+        let px = xrl_intern(mut st, mut r, a.prefix)
+        let ns = xrl_intern(mut st, mut r, a.ns_uri)
+        let vl = xrl_intern(mut st, mut r, a.value)
+        r.attrs.push(XrlAttr {
+            local_str: a.local.clone()
+            ns_str: a.ns_uri.clone()
+            qname: qn
+            local: lo
+            prefix: px
+            ns_uri: ns
+            value: vl
+            line: a.line
+            col: a.col
+        })
+    }
+}
+
+priv fn xrl_parse_pi_or_decl(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let was_initial = r.read_state == XRL_RS_INITIAL && r.node_line == 1u32 && r.node_col == 1u32
+    xrl_skip_n(mut r, 2u64) // "<?"
+    let .Some(target) = xrl_read_name(mut r) else { return xrl_fail(mut st, mut r, XRL_WC_E_NAME) }
+    if eq_ascii_ci(target, "xml") {
+        if !was_initial || target != "xml" { return xrl_fail(mut st, mut r, XRL_WC_E_PI) }
+        let raw: Vec<XrlAttrRaw> = Vec.new()
+        loop {
+            let had_ws = xrl_skip_ws(mut r)
+            if xrl_starts_ascii(r.chars.view_of(), r.pos, "?>") {
+                xrl_skip_n(mut r, 2u64)
+                break
+            }
+            if !had_ws { return xrl_fail(mut st, mut r, XRL_WC_E_WHITESPACE) }
+            let al = r.line
+            let ac = r.col
+            let .Some(aname) = xrl_read_name(mut r) else { return xrl_fail(mut st, mut r, XRL_WC_E_NAME) }
+            let _ = xrl_skip_ws(mut r)
+            if r.pos >= r.chars.len() || r.chars[r.pos] != 61u32 { return xrl_fail(mut st, mut r, XRL_WC_E_EQUAL) }
+            let _ = xrl_bump(mut r)
+            let _ = xrl_skip_ws(mut r)
+            let val = match xrl_read_attr_value(mut r) {
+                .Ok(v) => move v
+                .Err(hr) => return xrl_fail(mut st, mut r, hr)
+            }
+            raw.push(XrlAttrRaw { qname: aname.clone(), local: aname, prefix: "", ns_uri: "", value: val, line: al, col: ac })
+        }
+        r.node_type = XRL_NODE_XML_DECL
+        r.qname = xrl_intern(mut st, mut r, "xml")
+        r.local = xrl_intern(mut st, mut r, "xml")
+        xrl_commit_attrs(mut st, mut r, raw.view_of())
+        return S_OK
+    }
+    if r.pos < r.chars.len() && !xrl_starts_ascii(r.chars.view_of(), r.pos, "?>") && !xrl_is_ws(r.chars[r.pos]) {
+        return xrl_fail(mut st, mut r, XRL_WC_E_WHITESPACE)
+    }
+    let _ = xrl_skip_ws(mut r)
+    let start = r.pos
+    while r.pos < r.chars.len() && !xrl_starts_ascii(r.chars.view_of(), r.pos, "?>") {
+        let _ = xrl_bump(mut r)
+    }
+    if !xrl_starts_ascii(r.chars.view_of(), r.pos, "?>") { return xrl_fail(mut st, mut r, XRL_MX_E_INPUTEND) }
+    let body = chars_slice_to_str(r.chars.view_of(), start, r.pos)
+    xrl_skip_n(mut r, 2u64)
+    r.node_type = XRL_NODE_PI
+    r.qname = xrl_intern(mut st, mut r, target)
+    r.local = xrl_intern(mut st, mut r, target)
+    r.value = xrl_intern(mut st, mut r, body)
+    S_OK
+}
+
+priv fn xrl_parse_comment(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+    xrl_skip_n(mut r, 4u64) // "<!--"
+    let start = r.pos
+    while r.pos < r.chars.len() && !xrl_starts_ascii(r.chars.view_of(), r.pos, "-->") {
+        if xrl_starts_ascii(r.chars.view_of(), r.pos, "--") { return xrl_fail(mut st, mut r, XRL_WC_E_COMMENT) }
+        let _ = xrl_bump(mut r)
+    }
+    if !xrl_starts_ascii(r.chars.view_of(), r.pos, "-->") { return xrl_fail(mut st, mut r, XRL_MX_E_INPUTEND) }
+    let body = chars_slice_to_str(r.chars.view_of(), start, r.pos)
+    xrl_skip_n(mut r, 3u64)
+    r.node_type = XRL_NODE_COMMENT
+    r.value = xrl_intern(mut st, mut r, body)
+    S_OK
+}
+
+priv fn xrl_parse_cdata(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+    xrl_skip_n(mut r, 9u64) // "<![CDATA["
+    let start = r.pos
+    while r.pos < r.chars.len() && !xrl_starts_ascii(r.chars.view_of(), r.pos, "]]>") {
+        let _ = xrl_bump(mut r)
+    }
+    if !xrl_starts_ascii(r.chars.view_of(), r.pos, "]]>") { return xrl_fail(mut st, mut r, XRL_WC_E_CDSECT) }
+    let body = chars_slice_to_str(r.chars.view_of(), start, r.pos)
+    xrl_skip_n(mut r, 3u64)
+    r.node_type = XRL_NODE_CDATA
+    r.value = xrl_intern(mut st, mut r, body)
+    S_OK
+}
+
+priv fn xrl_parse_doctype(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if r.dtd_processing == 0i64 { return xrl_fail(mut st, mut r, XRL_WC_E_DTDPROHIBITED) }
+    xrl_skip_n(mut r, 9u64)
+    let _ = xrl_skip_ws(mut r)
+    let name = xrl_read_name(mut r) ?? ""
+    let bdepth: i32 = 0i32
+    let quote: u32 = 0u32
+    while r.pos < r.chars.len() {
+        let c = xrl_bump(mut r)
+        if quote != 0u32 {
+            if c == quote { quote = 0u32 }
+        } else if c == 34u32 || c == 39u32 {
+            quote = c
+        } else if c == 91u32 {
+            bdepth += 1i32
+        } else if c == 93u32 && bdepth > 0i32 {
+            bdepth -= 1i32
+        } else if c == 62u32 && bdepth == 0i32 {
+            r.node_type = XRL_NODE_DOCTYPE
+            r.qname = xrl_intern(mut st, mut r, name)
+            r.local = xrl_intern(mut st, mut r, name)
+            return S_OK
+        }
+    }
+    xrl_fail(mut st, mut r, XRL_MX_E_INPUTEND)
+}
+
+priv fn xrl_parse_end_element(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+    xrl_skip_n(mut r, 2u64) // "</"
+    let .Some(qn) = xrl_read_name(mut r) else { return xrl_fail(mut st, mut r, XRL_WC_E_NAME) }
+    let _ = xrl_skip_ws(mut r)
+    if r.pos >= r.chars.len() || r.chars[r.pos] != 62u32 { return xrl_fail(mut st, mut r, XRL_WC_E_GREATERTHAN) }
+    let _ = xrl_bump(mut r)
+    let .Ok(frame) = try r.elems.pop() else { return xrl_fail(mut st, mut r, XRL_WC_E_ELEMENTMATCH) }
+    if frame.qname != qn { return xrl_fail(mut st, mut r, XRL_WC_E_ELEMENTMATCH) }
+    while r.ns_stack.len() > frame.ns_mark { let _ = (try r.ns_stack.pop()).is_ok() }
+    r.depth = r.elems.len().to_u32()
+    if r.elems.is_empty() { r.root_closed = true }
+    r.node_type = XRL_NODE_END_ELEMENT
+    r.qname = xrl_intern(mut st, mut r, frame.qname)
+    r.local = xrl_intern(mut st, mut r, frame.local)
+    r.prefix = xrl_intern(mut st, mut r, frame.prefix)
+    r.ns_uri = xrl_intern(mut st, mut r, frame.ns_uri)
+    S_OK
+}
+
+priv fn xrl_parse_start_element(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if r.conformance == 2i64 && r.root_closed { return xrl_fail(mut st, mut r, XRL_WC_E_ROOTELEMENT) }
+    let _ = xrl_bump(mut r) // '<'
+    let .Some(qn) = xrl_read_name(mut r) else { return xrl_fail(mut st, mut r, XRL_WC_E_NAME) }
+    let cur_depth = r.elems.len().to_u32()
+    if r.max_element_depth > 0u32 && cur_depth >= r.max_element_depth {
+        return xrl_fail(mut st, mut r, XRL_SC_E_MAXELEMENTDEPTH)
+    }
+    let ns_mark = r.ns_stack.len()
+    let raw: Vec<XrlAttrRaw> = Vec.new()
+    let empty = false
+    loop {
+        let had_ws = xrl_skip_ws(mut r)
+        if r.pos >= r.chars.len() { return xrl_fail(mut st, mut r, XRL_MX_E_INPUTEND) }
+        if xrl_starts_ascii(r.chars.view_of(), r.pos, "/>") {
+            xrl_skip_n(mut r, 2u64)
+            empty = true
+            break
+        }
+        if r.chars[r.pos] == 62u32 {
+            let _ = xrl_bump(mut r)
+            break
+        }
+        if !had_ws { return xrl_fail(mut st, mut r, XRL_WC_E_WHITESPACE) }
+        if raw.len() >= XRL_MAX_ATTRS { return xrl_fail(mut st, mut r, XRL_WC_E_SYNTAX) }
+        let al = r.line
+        let ac = r.col
+        let .Some(aqn) = xrl_read_name(mut r) else { return xrl_fail(mut st, mut r, XRL_WC_E_NAME) }
+        let _ = xrl_skip_ws(mut r)
+        if r.pos >= r.chars.len() || r.chars[r.pos] != 61u32 { return xrl_fail(mut st, mut r, XRL_WC_E_EQUAL) }
+        let _ = xrl_bump(mut r)
+        let _ = xrl_skip_ws(mut r)
+        let val = match xrl_read_attr_value(mut r) {
+            .Ok(v) => move v
+            .Err(hr) => return xrl_fail(mut st, mut r, hr)
+        }
+        let (apfx, aloc) = xrl_split_qname(aqn)
+        if aqn == "xmlns" {
+            r.ns_stack.push(("", val.clone()))
+        } else if apfx == "xmlns" {
+            r.ns_stack.push((aloc.clone(), val.clone()))
+        }
+        raw.push(XrlAttrRaw { qname: aqn, local: aloc, prefix: apfx, ns_uri: "", value: val, line: al, col: ac })
+    }
+    let resolved: Vec<XrlAttrRaw> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let a = raw[i]
+        let ans = if a.qname == "xmlns" || a.prefix == "xmlns" {
+            XRL_XMLNS_NS_URI
+        } else if a.prefix.is_empty() {
+            ""
+        } else {
+            match xrl_lookup_ns(r.ns_stack.view_of(), a.prefix) {
+                .Some(u) => move u
+                .None => return xrl_fail(mut st, mut r, XRL_NC_E_UNDECLAREDPREFIX)
+            }
+        }
+        for j in 0u64..resolved.len() {
+            if resolved[j].local == a.local && resolved[j].ns_uri == ans {
+                return xrl_fail(mut st, mut r, XRL_WC_E_UNIQUEATTRIBUTE)
+            }
+        }
+        resolved.push(XrlAttrRaw {
+            qname: a.qname.clone()
+            local: a.local.clone()
+            prefix: a.prefix.clone()
+            ns_uri: ans
+            value: a.value.clone()
+            line: a.line
+            col: a.col
+        })
+    }
+    let (epfx, eloc) = xrl_split_qname(qn)
+    let .Some(ens) = xrl_lookup_ns(r.ns_stack.view_of(), epfx) else {
+        return xrl_fail(mut st, mut r, XRL_NC_E_UNDECLAREDPREFIX)
+    }
+    r.seen_root = true
+    r.depth = cur_depth
+    r.node_type = XRL_NODE_ELEMENT
+    r.is_empty = empty
+    r.qname = xrl_intern(mut st, mut r, qn)
+    r.local = xrl_intern(mut st, mut r, eloc)
+    r.prefix = xrl_intern(mut st, mut r, epfx)
+    r.ns_uri = xrl_intern(mut st, mut r, ens)
+    xrl_commit_attrs(mut st, mut r, resolved.view_of())
+    r.elems.push(XrlElemFrame { qname: qn, local: eloc, prefix: epfx, ns_uri: ens, ns_mark })
+    r.pop_pending = empty
+    S_OK
+}
+
+priv fn xrl_parse_text(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let out = std.bytes.Bytes.new()
+    let all_ws = true
+    while r.pos < r.chars.len() && r.chars[r.pos] != 60u32 {
+        if xrl_starts_ascii(r.chars.view_of(), r.pos, "]]>") { return xrl_fail(mut st, mut r, XRL_WC_E_SYNTAX) }
+        let ch = xrl_bump(mut r)
+        if ch == 38u32 {
+            all_ws = false
+            let hr = xrl_decode_entity(mut r, mut out)
+            if hr < 0i32 { return xrl_fail(mut st, mut r, hr) }
+        } else {
+            if !xrl_is_ws(ch) { all_ws = false }
+            push_utf8_cp(mut out, ch)
+        }
+    }
+    if !all_ws && r.conformance == 2i64 && r.elems.is_empty() {
+        return xrl_fail(mut st, mut r, XRL_WC_E_SYNTAX)
+    }
+    let s = (try std.text.from_utf8(std.bytes.Bytes.into_vec(move out))).ok() ?? ""
+    r.node_type = if all_ws { XRL_NODE_WHITESPACE } else { XRL_NODE_TEXT }
+    r.value = xrl_intern(mut st, mut r, s)
+    S_OK
+}
+
+priv fn xrl_parse_next(mut st: WebXml1State, mut r: XrlReader) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if r.pop_pending {
+        r.pop_pending = false
+        if (try r.elems.pop()) is .Ok(frame) {
+            while r.ns_stack.len() > frame.ns_mark { let _ = (try r.ns_stack.pop()).is_ok() }
+            if r.elems.is_empty() { r.root_closed = true }
+        }
+    }
+    xrl_clear_node(mut st, mut r)
+    if r.pos >= r.chars.len() {
+        if !r.elems.is_empty() || (r.conformance == 2i64 && !r.seen_root) {
+            return xrl_fail(mut st, mut r, if !r.elems.is_empty() { XRL_MX_E_INPUTEND } else { XRL_WC_E_ROOTELEMENT })
+        }
+        r.read_state = XRL_RS_EOF
+        r.depth = 0u32
+        return S_FALSE
+    }
+    r.node_line = r.line
+    r.node_col = r.col
+    r.depth = r.elems.len().to_u32()
+    let cs = r.chars.view_of()
+    let hr = if xrl_starts_ascii(cs, r.pos, "<?") {
+        xrl_parse_pi_or_decl(mut st, mut r)
+    } else if xrl_starts_ascii(cs, r.pos, "<!--") {
+        xrl_parse_comment(mut st, mut r)
+    } else if xrl_starts_ascii(cs, r.pos, "<![CDATA[") {
+        xrl_parse_cdata(mut st, mut r)
+    } else if xrl_starts_ascii(cs, r.pos, "<!DOCTYPE") {
+        xrl_parse_doctype(mut st, mut r)
+    } else if xrl_starts_ascii(cs, r.pos, "</") {
+        xrl_parse_end_element(mut st, mut r)
+    } else if cs[r.pos] == 60u32 {
+        xrl_parse_start_element(mut st, mut r)
+    } else {
+        xrl_parse_text(mut st, mut r)
+    }
+    if hr >= 0i32 && r.read_state == XRL_RS_INITIAL { r.read_state = XRL_RS_INTERACTIVE }
+    hr
+}
+

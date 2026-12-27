@@ -649,7 +649,7 @@ priv fn runner_try_xthread_send_message(
     wp: u64,
     lp: u64,
     wide: bool,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers, std.sys.Clock } {
+) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers, std.sys.Clock, win32_user_gdi_advapi.GuestWndProc } {
     if hwnd == 0u64 { return .None }
     let cur_tid = win32_user_gdi_advapi.current_tid()
     let owner_tid: u64 = with_uga_slot(h) { mut slot =>
@@ -700,6 +700,7 @@ priv fn runner_try_xthread_send_message(
             let _ = w2d_shared_take(W25_SHK_XMSG_SLOT, req_id)
             return .Some(0u64)
         }
+        if runner_drain_xthread_send_msgs(h) { continue }
         sleep_brief_ns(200_000u64)
     }
 }

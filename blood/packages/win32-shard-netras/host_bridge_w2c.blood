@@ -14,6 +14,7 @@ priv const WB_KIND_MAPI_PIN: u64 = 0xA810u64
 priv const WB_KIND_INET_PIN: u64 = 0xA811u64
 priv const WB_KIND_MAPI_WATCH: u64 = 0xA812u64
 
+priv const WB_W2C_FILE_READ_ATTRIBUTES: u32 = 0x0080u32
 priv const WB_W2C_GENERIC_READ: u32 = 0x8000_0000u32
 priv const WB_W2C_GENERIC_RW: u32 = 0xC000_0000u32
 priv const WB_W2C_SHARE_READ: u32 = 1u32
@@ -136,7 +137,7 @@ priv fn wb_path_dev_ino(win_path: str) -> Option<(u32, u64, u64)> needs {
 } {
     let .Ok(fh) = wb_file_open(
         win_path,
-        WB_W2C_GENERIC_READ,
+        WB_W2C_FILE_READ_ATTRIBUTES,
         WB_W2C_SHARE_ALL,
         WB_W2C_OPEN_EXISTING,
         WB_W2C_ATTR_NORMAL | WB_W2C_FLAG_OPEN_REPARSE,
@@ -419,8 +420,38 @@ priv fn wb_inet_create_pinned(
         let _ = wb_file_delete(win_path)
         return .Err(wb_hr_win32(werr))
     }
+    // Re-open the newly created inode with `FILE_READ_ATTRIBUTES` while `fh` is
+    // still open (zero TOCTOU) so `pin_fh` holds a private POSIX fd preventing
+    // inode reuse across `IAttachmentExecute::Save()` without holding a Win32
+    // read/write share lock (matching `attachments307.rs` `PinnedNewFile`).
+    let pin_fh = match wb_file_open(
+        win_path,
+        WB_W2C_FILE_READ_ATTRIBUTES,
+        WB_W2C_SHARE_ALL,
+        WB_W2C_OPEN_EXISTING,
+        WB_W2C_ATTR_NORMAL | WB_W2C_FLAG_OPEN_REPARSE,
+    ) {
+        .Ok(h) => h
+        .Err(e) => {
+            let _ = wb_close_handle(fh)
+            let _ = wb_file_delete(win_path)
+            return .Err(wb_hr_win32(e))
+        }
+    }
+    let pin_ok = match wb_file_info_id(pin_fh) {
+        .Some((pattrs, pdev, pino, _)) => {
+            (pattrs & (WB_W2C_ATTR_DIR | WB_W2C_ATTR_REPARSE)) == 0u32 && pdev == dev && pino == ino
+        }
+        .None => false
+    }
+    let _ = wb_close_handle(fh)
+    if !pin_ok {
+        let _ = wb_close_handle(pin_fh)
+        let _ = wb_file_delete(win_path)
+        return .Err(WB_E_ACCESSDENIED)
+    }
     let .Some(tok) = wb_w2c_alloc_tok(WB_KIND_INET_PIN) else {
-        let _ = wb_close_handle(fh)
+        let _ = wb_close_handle(pin_fh)
         let _ = wb_file_delete(win_path)
         return .Err(WB_E_OUTOFMEMORY)
     }
@@ -430,8 +461,8 @@ priv fn wb_inet_create_pinned(
     pl.push_u64_le(ino)
     pl.push_bytes(pb.view_of())
     let raw = std.bytes.Bytes.into_vec(move pl)
-    if !wb_w2c_sh_reg(WB_KIND_INET_PIN, tok, fh, 0u64, raw.view_of()) {
-        let _ = wb_close_handle(fh)
+    if !wb_w2c_sh_reg(WB_KIND_INET_PIN, tok, pin_fh, 0u64, raw.view_of()) {
+        let _ = wb_close_handle(pin_fh)
         let _ = wb_file_delete(win_path)
         return .Err(WB_E_OUTOFMEMORY)
     }

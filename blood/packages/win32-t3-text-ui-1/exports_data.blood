@@ -544,10 +544,23 @@ pub fn internal_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u64> {
     .Some(slot)
 }
 
+/// Decode an internal non-exported Wave 26 slot (`0..12`).
+pub fn internal_w26_slot_from_va(base: u64, stride: u64, va: u64) -> Option<u64> {
+    if base == 0u64 || stride == 0u64 || va < base { return .None }
+    let delta = va - base
+    if (delta % stride) != 0u64 { return .None }
+    let idx = delta / stride
+    if idx < INTERNAL_W26_BASE_INDEX { return .None }
+    let slot = idx - INTERNAL_W26_BASE_INDEX
+    if slot >= INTERNAL_W26_COUNT { return .None }
+    .Some(slot)
+}
+
 /// True iff `va` is a primary export token or internal callback/vtable VA in slot `0xAE`.
 pub fn is_dispatch_va(va: u64) -> bool {
     export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
         || internal_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
+        || internal_w26_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va).is_some()
 }
 
 priv fn direct_concrete_target(

@@ -1139,3 +1139,61 @@ priv fn wdh_call_nt_power_info_exec_state(
     }
     win32_dbghelp_imm.STATUS_SUCCESS.cast_unsigned().to_u64()
 }
+
+priv const W26_TU1_COMDLG_BASE_VA: u64 = 0xFFFF_4000_AE02_0000u64
+priv const W26_WXML1_XMLLITE_BASE_VA: u64 = 0xFFFF_4000_AA02_0000u64
+priv const W26_TU2_RICHED_BASE_VA: u64 = 0xFFFF_4000_AF02_0000u64
+
+/// Unshadow `comdlg32.dll` `GetOpenFileName{A,W}`, `GetSaveFileName{A,W}`,
+/// `PrintDlg{A,W}`, `PrintDlgEx{A,W}`, and `PageSetupDlg{A,W}` from
+/// `win32-system-misc` into `win32-t3-text-ui-1` internal Wave 26 slots.
+priv fn try_dispatch_system_misc_comdlg_w26(
+    h: RunnerHandle, va: u64, rcx: u64, rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let base = win32_system_misc.DISPATCH_BASE
+    if va < base || ((va - base) % BAND_STRIDE) != 0u64 { return .None }
+    let idx = (va - base) / BAND_STRIDE
+    let slot: u64 = if idx >= 38u64 && idx <= 41u64 {
+        idx - 38u64
+    } else if idx >= 46u64 && idx <= 51u64 {
+        4u64 + (idx - 46u64)
+    } else {
+        return .None
+    }
+    let .Some(rax) = w25_unshadow_bind_call(h, rsp, W26_TU1_COMDLG_BASE_VA + slot * BAND_STRIDE, [rcx]) else {
+        return .None
+    }
+    .Some(.Continue { rax })
+}
+
+/// Unshadow `xmllite.dll` reader factories (`55, 57, 58`) into
+/// `win32-t3-web-xml-1` and `riched20.dll` exports (`64, 65, 66`) into
+/// `win32-t3-text-ui-2`.
+priv fn try_dispatch_media_extra_unshadow_w26(
+    h: RunnerHandle, va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+    let base = win32_media_extra.DISPATCH_BASE
+    if va < base || ((va - base) % BAND_STRIDE) != 0u64 { return .None }
+    let idx = (va - base) / BAND_STRIDE
+    if idx == 55u64 {
+        let .Some(rax) = w25_unshadow_bind_call(h, rsp, W26_WXML1_XMLLITE_BASE_VA, [rcx, rdx, r8]) else { return .None }
+        return .Some(.Continue { rax })
+    }
+    if idx == 57u64 || idx == 58u64 {
+        let target = W26_WXML1_XMLLITE_BASE_VA + (idx - 56u64) * BAND_STRIDE
+        let a: [u64; 6] = [rcx, rdx, r8, r9, w25_rd_stack_arg(rsp, 0u64), w25_rd_stack_arg(rsp, 1u64)]
+        let .Some(rax) = w25_unshadow_bind_call(h, rsp, target, a) else { return .None }
+        return .Some(.Continue { rax })
+    }
+    if idx == 64u64 {
+        let empty: [u64; 0] = []
+        let .Some(rax) = w25_unshadow_bind_call(h, rsp, W26_TU2_RICHED_BASE_VA, empty) else { return .None }
+        return .Some(.Continue { rax })
+    }
+    if idx == 65u64 || idx == 66u64 {
+        let target = W26_TU2_RICHED_BASE_VA + (idx - 64u64) * BAND_STRIDE
+        let .Some(rax) = w25_unshadow_bind_call(h, rsp, target, [rcx, rdx, r8, r9]) else { return .None }
+        return .Some(.Continue { rax })
+    }
+    .None
+}

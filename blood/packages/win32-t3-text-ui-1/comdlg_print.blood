@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/misc/comdlg32/wine_print.rs (adapted from
+// Wine 12.0-rc2 dlls/comdlg32/printdlg.c).
+// Copyright 1994 Martin Ayotte, 1996 Albrecht Kleine, 1999 Klaas van Gend,
+// 2000 Huw D M Davies, 2010 Vitaly Perov, and the Wine project authors.
+
+/// Noninteractive printer and page-setup default queries (`PrintDlgA/W`,
+/// `PrintDlgExA/W`, `PageSetupDlgA/W`) for `comdlg32.dll`, exposed on internal
+/// non-exported Wave 26 slots `0xFFFF_4000_AE02_0040..=0090` (slot `0xAE`,
+/// unlocked via `Win32T3TextUi1StateLease`).
+namespace win32_t3_text_ui_1
+
+priv const CDERR_MEMALLOCFAILURE: u32 = 9u32
+priv const CDERR_MEMLOCKFAILURE: u32 = 10u32
+pub const PDERR_RETDEFFAILURE: u32 = 0x1003u32
+pub const PDERR_NODEFAULTPRN: u32 = 0x1008u32
+priv const PDERR_CREATEICFAILURE: u32 = 0x100Au32
+
+priv const PRN_E_HANDLE: i32 = -2147024890i32 // 0x80070006
+priv const PRN_PD_NOPAGENUMS: u32 = 0x8u32
+priv const PRN_PD_RETURNDC: u32 = 0x100u32
+priv const PRN_PD_RETURNIC: u32 = 0x200u32
+priv const PRN_PD_RETURNDEFAULT: u32 = 0x400u32
+priv const PRN_PD_ENABLEPRINTHOOK: u32 = 0x1000u32
+priv const PRN_PD_ENABLESETUPHOOK: u32 = 0x2000u32
+priv const PRN_START_PAGE_GENERAL: u32 = 0xFFFF_FFFFu32
+
+priv const PRN_PSD_ININCHES: u32 = 4u32
+priv const PRN_PSD_INMM: u32 = 8u32
+priv const PRN_PSD_RETURNDEFAULT: u32 = 0x400u32
+priv const PRN_PSD_ENABLEPAGESETUPHOOK: u32 = 0x2000u32
+priv const PRN_PSD_ENABLEPAGEPAINTHOOK: u32 = 0x40000u32
+
+priv const PRN_DM_ORIENTATION: u32 = 1u32
+priv const PRN_DM_PAPERSIZE: u32 = 2u32
+priv const PRN_DM_PAPERLENGTH: u32 = 4u32
+priv const PRN_DM_PAPERWIDTH: u32 = 8u32
+priv const PRN_DMORIENT_LANDSCAPE: i16 = 2i16
+
+priv const PRN_DEVMODEA_SIZE: u64 = 156u64
+priv const PRN_DEVMODEW_SIZE: u64 = 220u64
+priv const PRN_SIZE_PRINT: u32 = 120u32
+priv const PRN_SIZE_PRINTEX: u32 = 136u32
+priv const PRN_SIZE_PAGESETUP: u32 = 128u32
+
+priv fn comdlg_set_err_u(code: u32) needs { Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if Win32T3TextUi1StateLease.take() is .Some(st) {
+        st.last_commdlg_err = code
+        Win32T3TextUi1StateLease.put(move st)
+    }
+    Win32T3TextUi1Host.set_commdlg_extended_error(code)
+}
+
+priv fn prn_check_struct(va: u64, expected: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if !is_accessible(va, 4u64, false) { return .Err(CDERR_INITIALIZATION) }
+    let sz = port_guest_mem.GuestMemSys.rd_u32(va)
+    if sz != expected { return .Err(CDERR_STRUCTSIZE) }
+    let n = expected.to_u64()
+    if !is_accessible(va, n, false) || !is_accessible(va, n, true) { return .Err(CDERR_INITIALIZATION) }
+    .Ok(())
+}
+
+priv fn prn_alloc_global(data: [u8]) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let h = Win32T3TextUi1Host.global_alloc_moveable(data.len())
+    if h == 0u64 { return .Err(CDERR_MEMALLOCFAILURE) }
+    let dst = Win32T3TextUi1Host.global_lock(h)
+    if dst == 0u64 {
+        let _ = Win32T3TextUi1Host.global_free(h)
+        return .Err(CDERR_MEMLOCKFAILURE)
+    }
+    let _ = guest_write_bytes(dst, data)
+    Win32T3TextUi1Host.global_unlock(h)
+    .Ok(h)
+}
+
+priv fn prn_driver_stem(driver_path: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..driver_path.len() {
+        let b = driver_path.byte(i)
+        if b == 92u8 || b == 47u8 { start = i + 1u64 }
+    }
+    let end = driver_path.len()
+    let j = end
+    while j > start {
+        j -= 1u64
+        if driver_path.byte(j) == 46u8 {
+            end = j
+            break
+        }
+    }
+    driver_path[start..end].clone()
+}
+
+priv fn prn_has_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn prn_build_devnames(info: DefaultPrinterInfo, wide: bool) -> Result<Vec<u8>, u32> {
+    let driver = prn_driver_stem(info.driver_path)
+    let names: [str; 3] = [driver, info.device_name.clone(), info.port_name.clone()]
+    let bytes: Vec<u8> = Vec.filled(8u64, 0u8)
+    let width: u64 = if wide { 2u64 } else { 1u64 }
+    for fi in 0u64..3u64 {
+        let nm = names[fi]
+        if nm.is_empty() || prn_has_nul(nm) { return .Err(PDERR_RETDEFFAILURE) }
+        let off = bytes.len() / width
+        if off > 0xFFFFu64 { return .Err(PDERR_RETDEFFAILURE) }
+        let o16 = off.to_u16()
+        bytes[fi * 2u64] = (o16 & 0xFFu16).to_u8()
+        bytes[fi * 2u64 + 1u64] = ((o16 >> 8u16) & 0xFFu16).to_u8()
+        if wide {
+            let units = str_to_utf16_z(nm)
+            for k in 0u64..units.len() { push_le_u16(mut bytes, units[k]) }
+        } else {
+            for k in 0u64..nm.len() { bytes.push(nm.byte(k)) }
+            bytes.push(0u8)
+        }
+    }
+    bytes[6u64] = 1u8 // DN_DEFAULTPRN
+    bytes[7u64] = 0u8
+    .Ok(move bytes)
+}
+
+priv fn prn_copy_wide_fixed_to_ansi(src: [u8], src_off: u64, mut dst: Vec<u8>, dst_off: u64) {
+    let units: Vec<u16> = Vec.new()
+    for i in 0u64..32u64 {
+        let u = le_u16(src, src_off + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+    }
+    let s = utf16_units_to_str_lossy(units.view_of())
+    let n = min_u64(s.len(), 31u64)
+    while n > 0u64 && !s.is_char_boundary(n) { n -= 1u64 }
+    for i in 0u64..n { dst[dst_off + i] = s.byte(i) }
+}
+
+priv fn prn_devmode_w_to_a(dmw: [u8]) -> Vec<u8> {
+    let dma: Vec<u8> = Vec.filled(PRN_DEVMODEA_SIZE, 0u8)
+    prn_copy_wide_fixed_to_ansi(dmw, 0u64, mut dma, 0u64)
+    for i in 0u64..38u64 { dma[32u64 + i] = dmw[64u64 + i] }
+    dma[36u64] = (PRN_DEVMODEA_SIZE & 0xFFu64).to_u8()
+    dma[37u64] = ((PRN_DEVMODEA_SIZE >> 8u64) & 0xFFu64).to_u8()
+    prn_copy_wide_fixed_to_ansi(dmw, 102u64, mut dma, 70u64)
+    for i in 0u64..54u64 { dma[102u64 + i] = dmw[166u64 + i] }
+    move dma
+}
+
+priv fn prn_paper_dims_tenth_mm(paper_id: i16) -> Option<(i32, i32)> {
+    match paper_id {
+        1i16 => .Some((2159i32, 2794i32)) // Letter
+        5i16 => .Some((2159i32, 3556i32)) // Legal
+        7i16 => .Some((1842i32, 2667i32)) // Executive
+        8i16 => .Some((2970i32, 4200i32)) // A3
+        9i16 => .Some((2100i32, 2970i32)) // A4
+        11i16 => .Some((1480i32, 2100i32)) // A5
+        12i16 => .Some((2570i32, 3640i32)) // B4 (JIS)
+        13i16 => .Some((1820i32, 2570i32)) // B5 (JIS)
+        _ => .None
+    }
+}
+
+priv fn prn_rd_i16(buf: [u8], off: u64) -> i16 {
+    let u = le_u16(buf, off)
+    if u >= 0x8000u16 { (u.to_i32() - 65536i32).to_i16() } else { u.to_i16() }
+}
+
+priv fn prn_paper_size(dmw: [u8], metric: bool) -> Result<(i32, i32), u32> {
+    if dmw.len() < PRN_DEVMODEW_SIZE { return .Err(PDERR_RETDEFFAILURE) }
+    let fields = le_u32(dmw, 72u64)
+    let orient = prn_rd_i16(dmw, 76u64)
+    let psize = prn_rd_i16(dmw, 78u64)
+    let plen = prn_rd_i16(dmw, 80u64)
+    let pwid = prn_rd_i16(dmw, 82u64)
+    let both = PRN_DM_PAPERLENGTH | PRN_DM_PAPERWIDTH
+    let w: i32 = 0i32
+    let h: i32 = 0i32
+    if (fields & both) == both {
+        if pwid <= 0i16 || plen <= 0i16 { return .Err(PDERR_RETDEFFAILURE) }
+        w = pwid.to_i32()
+        h = plen.to_i32()
+    } else if (fields & PRN_DM_PAPERSIZE) != 0u32 {
+        let .Some(d) = prn_paper_dims_tenth_mm(psize) else { return .Err(PDERR_RETDEFFAILURE) }
+        w = d.0
+        h = d.1
+    } else {
+        return .Err(PDERR_RETDEFFAILURE)
+    }
+    if (fields & PRN_DM_ORIENTATION) != 0u32 && orient == PRN_DMORIENT_LANDSCAPE {
+        let tmp = w
+        w = h
+        h = tmp
+    }
+    if metric {
+        .Ok((w * 10i32, h * 10i32))
+    } else {
+        .Ok((w * 1000i32 / 254i32, h * 1000i32 / 254i32))
+    }
+}
+
+priv fn prn_fetch_printer() -> Result<DefaultPrinterInfo, u32> needs { Win32T3TextUi1Host } {
+    let info = match Win32T3TextUi1Host.winspool_default_printer() {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    if info.port_name.starts_with("CUPS:") { return .Err(PDERR_RETDEFFAILURE) }
+    if info.devmode_w.len() < PRN_DEVMODEW_SIZE { return .Err(PDERR_RETDEFFAILURE) }
+    let dm_sz = le_u16(info.devmode_w.view_of(), 68u64)
+    let dm_ex = le_u16(info.devmode_w.view_of(), 70u64)
+    if dm_sz.to_u64() != PRN_DEVMODEW_SIZE || dm_ex != 0u16 { return .Err(PDERR_RETDEFFAILURE) }
+    .Ok(move info)
+}
+
+priv fn prn_publish(
+    info: DefaultPrinterInfo,
+    hdr_va: u64,
+    wide: bool,
+    want_ic: bool,
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    let dn_bytes = match prn_build_devnames(info, wide) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let h_names = match prn_alloc_global(dn_bytes.view_of()) {
+        .Ok(h) => h
+        .Err(e) => return .Err(e)
+    }
+    let mode_bytes = if wide {
+        info.devmode_w.slice(0u64, PRN_DEVMODEW_SIZE)
+    } else {
+        prn_devmode_w_to_a(info.devmode_w.view_of())
+    }
+    let h_mode = match prn_alloc_global(mode_bytes.view_of()) {
+        .Ok(h) => h
+        .Err(e) => {
+            let _ = Win32T3TextUi1Host.global_free(h_names)
+            return .Err(e)
+        }
+    }
+    let ic: u64 = 0u64
+    if want_ic {
+        ic = Win32T3TextUi1Host.gdi_create_ic_w(info.driver_path, info.device_name, info.port_name, info.devmode_w.view_of())
+        if ic == 0u64 || Win32T3TextUi1Host.gdi_get_device_caps(ic, 2i32) != 2i32 {
+            if ic != 0u64 { let _ = Win32T3TextUi1Host.gdi_delete_dc(ic) }
+            let _ = Win32T3TextUi1Host.global_free(h_mode)
+            let _ = Win32T3TextUi1Host.global_free(h_names)
+            return .Err(PDERR_CREATEICFAILURE)
+        }
+    }
+    port_guest_mem.GuestMemSys.wr_u64(hdr_va + 16u64, h_mode)
+    port_guest_mem.GuestMemSys.wr_u64(hdr_va + 24u64, h_names)
+    .Ok(ic)
+}
+
+priv fn prn_defaults(hdr_va: u64, dc_va: u64, flags: u32, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    if (flags & PRN_PD_RETURNDEFAULT) == 0u32 { return .Err(CDERR_DIALOGFAILURE) }
+    let h_mode = port_guest_mem.GuestMemSys.rd_u64(hdr_va + 16u64)
+    let h_names = port_guest_mem.GuestMemSys.rd_u64(hdr_va + 24u64)
+    if h_mode != 0u64 || h_names != 0u64 { return .Err(PDERR_RETDEFFAILURE) }
+    let info = match prn_fetch_printer() {
+        .Ok(p) => move p
+        .Err(e) => return .Err(e)
+    }
+    if (flags & PRN_PD_RETURNDC) != 0u32 { return .Err(PDERR_CREATEICFAILURE) }
+    let want_ic = (flags & PRN_PD_RETURNIC) != 0u32
+    let ic = match prn_publish(info, hdr_va, wide, want_ic) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    if want_ic { port_guest_mem.GuestMemSys.wr_u64(dc_va, ic) }
+    .Ok(())
+}
+
+priv fn comdlg_print_dlg_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if prn_check_struct(va, PRN_SIZE_PRINT) is .Err(e) {
+        comdlg_set_err_u(e)
+        return .Handled(0u64)
+    }
+    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
+    let phook = port_guest_mem.GuestMemSys.rd_u64(va + 72u64)
+    let shook = port_guest_mem.GuestMemSys.rd_u64(va + 80u64)
+    if (flags & PRN_PD_RETURNDEFAULT) == 0u32
+        && (((flags & PRN_PD_ENABLEPRINTHOOK) != 0u32 && phook == 0u64)
+            || ((flags & PRN_PD_ENABLESETUPHOOK) != 0u32 && shook == 0u64))
+    {
+        comdlg_set_err_u(CDERR_NOHOOK)
+        return .Handled(0u64)
+    }
+    match prn_defaults(va, va + 32u64, flags, wide) {
+        .Ok(()) => {
+            comdlg_set_err_u(0u32)
+            .Handled(1u64)
+        }
+        .Err(e) => {
+            comdlg_set_err_u(e)
+            .Handled(0u64)
+        }
+    }
+}
+
+priv fn comdlg_print_dlg_ex_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if prn_check_struct(va, PRN_SIZE_PRINTEX) is .Err(_) {
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    let owner = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+    let h_mode = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+    let h_names = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
+    let max_ranges = port_guest_mem.GuestMemSys.rd_u32(va + 56u64)
+    let ranges = port_guest_mem.GuestMemSys.rd_u64(va + 64u64)
+    let page_count = port_guest_mem.GuestMemSys.rd_u32(va + 112u64)
+    let pages = port_guest_mem.GuestMemSys.rd_u64(va + 120u64)
+    let start = port_guest_mem.GuestMemSys.rd_u32(va + 128u64)
+    if owner != Win32T3TextUi1Host.user32_get_desktop_window() && !Win32T3TextUi1Host.user32_is_window(owner) {
+        return .Handled(i32_to_rax(PRN_E_HANDLE))
+    }
+    if start != PRN_START_PAGE_GENERAL && (start >= page_count || pages == 0u64) {
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    if (flags & PRN_PD_NOPAGENUMS) == 0u32 && (max_ranges == 0u32 || ranges == 0u64) {
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    if (flags & PRN_PD_RETURNDEFAULT) != 0u32 && (h_mode != 0u64 || h_names != 0u64) {
+        comdlg_set_err_u(PDERR_RETDEFFAILURE)
+        return .Handled(i32_to_rax(E_INVALIDARG))
+    }
+    match prn_defaults(va, va + 32u64, flags, wide) {
+        .Ok(()) => {
+            comdlg_set_err_u(0u32)
+            .Handled(i32_to_rax(S_OK))
+        }
+        .Err(e) => {
+            comdlg_set_err_u(e)
+            .Handled(i32_to_rax(if e == CDERR_MEMALLOCFAILURE { E_OUTOFMEMORY } else { E_FAIL }))
+        }
+    }
+}
+
+priv fn comdlg_page_setup_dlg_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    if prn_check_struct(va, PRN_SIZE_PAGESETUP) is .Err(e) {
+        comdlg_set_err_u(e)
+        return .Handled(0u64)
+    }
+    let h_mode = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+    let h_names = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
+    let setup_hook = port_guest_mem.GuestMemSys.rd_u64(va + 96u64)
+    let paint_hook = port_guest_mem.GuestMemSys.rd_u64(va + 104u64)
+    if ((flags & PRN_PSD_ENABLEPAGEPAINTHOOK) != 0u32 && paint_hook == 0u64)
+        || ((flags & PRN_PSD_ENABLEPAGESETUPHOOK) != 0u32 && setup_hook == 0u64)
+    {
+        comdlg_set_err_u(CDERR_NOHOOK)
+        return .Handled(0u64)
+    }
+    if (flags & PRN_PSD_RETURNDEFAULT) == 0u32 {
+        comdlg_set_err_u(CDERR_DIALOGFAILURE)
+        return .Handled(0u64)
+    }
+    if h_mode != 0u64 || h_names != 0u64 {
+        comdlg_set_err_u(PDERR_RETDEFFAILURE)
+        return .Handled(0u64)
+    }
+    if (flags & (PRN_PSD_ININCHES | PRN_PSD_INMM)) == 0u32 {
+        let .Some(sys) = Win32T3TextUi1Host.locale_imeasure() else {
+            comdlg_set_err_u(CDERR_INITIALIZATION)
+            return .Handled(0u64)
+        }
+        flags = flags | (if sys == 0u32 { PRN_PSD_INMM } else { PRN_PSD_ININCHES })
+    }
+    let info = match prn_fetch_printer() {
+        .Ok(p) => move p
+        .Err(e) => {
+            comdlg_set_err_u(e)
+            return .Handled(0u64)
+        }
+    }
+    let paper = match prn_paper_size(info.devmode_w.view_of(), (flags & PRN_PSD_INMM) != 0u32) {
+        .Ok(p) => p
+        .Err(e) => {
+            comdlg_set_err_u(e)
+            return .Handled(0u64)
+        }
+    }
+    if prn_publish(info, va, wide, false) is .Err(e) {
+        comdlg_set_err_u(e)
+        return .Handled(0u64)
+    }
+    port_guest_mem.GuestMemSys.wr_u32(va + 32u64, flags)
+    port_guest_mem.GuestMemSys.wr_u32(va + 36u64, paper.0.cast_unsigned())
+    port_guest_mem.GuestMemSys.wr_u32(va + 40u64, paper.1.cast_unsigned())
+    comdlg_set_err_u(0u32)
+    .Handled(1u64)
+}
