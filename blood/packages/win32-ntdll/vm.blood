@@ -395,11 +395,50 @@ pub fn VmTable.register_mapped_with_path(
     true
 }
 
-/// Remove a previously registered `MEM_MAPPED` view at `base` and return its
-/// `host_len` for the caller to pass to `port_guest_mem.vm_free`.
+/// Return `true` iff `[base, base + len)` overlaps any tracked allocation
+/// (comparing host-mapped spans) or overflows `u64`.
+pub fn VmTable.has_overlap(t: VmTable, base: u64, len: u64) -> bool {
+    if base == 0u64 || len == 0u64 {
+        return false
+    }
+    if checked_add64(base, len).is_none() {
+        return true
+    }
+    for i in 0u64..t.allocs.len() {
+        let a = t.allocs[i]
+        if ranges_overlap(base, len, a.base, a.host_len) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_exec_win_protect(prot: u32) -> bool {
+    let base = prot & WIN_PAGE_BASE_MASK
+    base == PAGE_EXECUTE
+        || base == PAGE_EXECUTE_READ
+        || base == PAGE_EXECUTE_READWRITE
+        || base == PAGE_EXECUTE_WRITECOPY
+}
+
+priv fn alloc_may_hold_code(a: VmAllocation) -> bool {
+    if a.mem_type == MEM_IMAGE || is_exec_win_protect(a.alloc_protect) {
+        return true
+    }
+    for e in a.extents {
+        if is_exec_win_protect(e.protect) {
+            return true
+        }
+    }
+    false
+}
+
+/// Remove a previously registered `MEM_MAPPED` or `MEM_IMAGE` view at `base`
+/// and return its `host_len` for the caller to pass to `port_guest_mem.vm_free`.
 pub fn VmTable.unregister_mapped(mut t: VmTable, base: u64) -> Option<u64> {
     let .Some(idx) = find_alloc_index_at_base(t, base) else { return .None }
-    if t.allocs[idx].mem_type != MEM_MAPPED {
+    let mt = t.allocs[idx].mem_type
+    if mt != MEM_MAPPED && mt != MEM_IMAGE {
         return .None
     }
     let host_len = t.allocs[idx].host_len
@@ -407,6 +446,27 @@ pub fn VmTable.unregister_mapped(mut t: VmTable, base: u64) -> Option<u64> {
         return .None
     }
     .Some(host_len)
+}
+
+/// Remove a previously registered `MEM_MAPPED` or `MEM_IMAGE` view containing
+/// `addr` and return `(base, host_len, may_hold_code)` for `vm_free` and
+/// optional guest code invalidation.
+pub fn VmTable.unregister_view_containing(mut t: VmTable, addr: u64) -> Option<(u64, u64, bool)> {
+    if addr == 0u64 {
+        return .None
+    }
+    let .Some(idx) = find_alloc_index_containing(t, addr) else { return .None }
+    let mt = t.allocs[idx].mem_type
+    if mt != MEM_MAPPED && mt != MEM_IMAGE {
+        return .None
+    }
+    let base = t.allocs[idx].base
+    let host_len = t.allocs[idx].host_len
+    let has_code = alloc_may_hold_code(t.allocs[idx])
+    if (try t.allocs.swap_remove(idx)).is_err() {
+        return .None
+    }
+    .Some((base, host_len, has_code))
 }
 
 /// Register an externally owned `MEM_PRIVATE` RW data page (e.g. a builtin DLL
@@ -436,6 +496,32 @@ pub fn VmTable.register_private_rw(
         nt_path: ""
         alloc_gen
     })
+    true
+}
+
+/// Remove an externally owned `MEM_PRIVATE` mapping previously registered via
+/// `register_private_rw` (e.g. a worker guest stack) without unmapping its host
+/// pages, updating subpage restriction counters if protection was narrowed.
+pub fn VmTable.unregister_private_rw(
+    mut t: VmTable,
+    base: u64,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let .Some(idx) = find_alloc_index_at_base(t, base) else { return false }
+    if t.allocs[idx].mem_type != MEM_PRIVATE || t.allocs[idx].owns_mapping {
+        return false
+    }
+    let size = t.allocs[idx].size
+    let hp = t.host_page_size
+    let old_restricted = count_alloc_restricted_hpages(
+        t.allocs[idx].extents, size, hp, t.restrictive_subpage,
+    )
+    if (try t.allocs.remove(idx)).is_err() {
+        return false
+    }
+    if old_restricted > 0u64 {
+        note_hpage_prot_change_range(base, size, hp)
+        apply_restricted_delta(mut t, old_restricted, 0u64)
+    }
     true
 }
 
@@ -1529,7 +1615,10 @@ pub fn nt_free_virtual_memory(
             let alloc_end = alloc_base + alloc_size
             let hp = state.vm.host_page_size
             let gran = std.num.max(ALLOCATION_GRANULARITY, hp)
-            if state.vm.allocs[idx].mem_type == MEM_IMAGE || state.vm.allocs[idx].mem_type == MEM_MAPPED {
+            if state.vm.allocs[idx].mem_type == MEM_IMAGE
+                || state.vm.allocs[idx].mem_type == MEM_MAPPED
+                || !state.vm.allocs[idx].owns_mapping
+            {
                 return STATUS_UNABLE_TO_FREE_VM
             }
             if start < alloc_base || end > alloc_end {
@@ -1641,7 +1730,10 @@ pub fn nt_free_virtual_memory(
             }
             return STATUS_MEMORY_NOT_ALLOCATED
         }
-        if state.vm.allocs[idx].mem_type == MEM_IMAGE || state.vm.allocs[idx].mem_type == MEM_MAPPED {
+        if state.vm.allocs[idx].mem_type == MEM_IMAGE
+            || state.vm.allocs[idx].mem_type == MEM_MAPPED
+            || !state.vm.allocs[idx].owns_mapping
+        {
             return STATUS_UNABLE_TO_FREE_VM
         }
         let base = state.vm.allocs[idx].base

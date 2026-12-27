@@ -2267,3 +2267,95 @@ test "peer-fallback exports, Zw aliases, restore-context consolidate, dup -1/-2,
         assert !std.sys.Fs.exists(std.path.join(dir_host, "ephem.bin"))?
     }
 }
+
+test "section map preserves overlapping MEM_IMAGE and untracked host VM and unmaps MEM_IMAGE" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let saved_cg = code_gen()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let hps = state.vm.host_page_size()
+        let scratch = alloc_scratch_page(hps)
+        let raw = try { port_guest_mem.vm_alloc(0u64, hps * 2u64, port_guest_mem.PROT_RW, false)? } catch { _ => { assert false; return } }
+        let img_base = raw
+        let untracked = raw + hps
+        let img_still_mapped = true
+        defer {
+            if img_still_mapped { let _ = (try port_guest_mem.vm_free(img_base, hps)).is_ok() }
+            let _ = (try port_guest_mem.vm_free(untracked, hps)).is_ok()
+            free_scratch_page(scratch, hps)
+            state.destroy()
+            port_guest_mem.GuestMemSys.global_store(GLOBAL_SLOT_CODE_GEN, saved_cg)
+            restore_tls(tls)
+        }
+        assert guest_write_u32(img_base, 0x0090_5A4Du32)
+        assert guest_write_u32(untracked, 0xCAFE_BABEu32)
+        assert state.vm.register_mapped_image(img_base, GUEST_PAGE_SIZE, "\\Device\\HarddiskVolume1\\app.exe")
+
+        let sec_h_va = scratch + 0u64
+        let max_sz_va = scratch + 8u64
+        let base_va = scratch + 16u64
+        let view_sz_va = scratch + 24u64
+        assert guest_write_u64(max_sz_va, hps)
+        assert nt_create_section(
+            mut state, sec_h_va, 0u32, 0u64, max_sz_va, PAGE_EXECUTE_READWRITE, SEC_COMMIT, 0u64,
+        ) == STATUS_SUCCESS
+        let sec_h = guest_read_u64(sec_h_va) ?? 0u64
+        defer { let _ = nt_close(mut state, sec_h) }
+
+        // Overlapping tracked MEM_IMAGE must fail without unmapping or altering bytes.
+        assert guest_write_u64(base_va, img_base)
+        assert guest_write_u64(view_sz_va, hps)
+        assert nt_map_view_of_section(
+            mut state, sec_h, CURRENT_PROCESS_HANDLE, base_va, 0u64, 0u64, 0u64, view_sz_va, 1u32, 0u32, PAGE_READWRITE,
+        ) == STATUS_CONFLICTING_ADDRESSES
+        assert guest_read_u32(img_base) == .Some(0x0090_5A4Du32)
+
+        // Overlapping untracked host page must also fail (no MAP_FIXED overwrite).
+        assert guest_write_u64(base_va, untracked)
+        assert guest_write_u64(view_sz_va, hps)
+        assert nt_map_view_of_section(
+            mut state, sec_h, CURRENT_PROCESS_HANDLE, base_va, 0u64, 0u64, 0u64, view_sz_va, 1u32, 0u32, PAGE_READWRITE,
+        ) == STATUS_CONFLICTING_ADDRESSES
+        assert guest_read_u32(untracked) == .Some(0xCAFE_BABEu32)
+
+        // NtUnmapViewOfSection accepts interior address inside MEM_IMAGE and invalidates code.
+        let _ = state.take_code_invalidations()
+        assert nt_unmap_view_of_section(mut state, CURRENT_PROCESS_HANDLE, img_base + 0x123u64) == STATUS_SUCCESS
+        img_still_mapped = false
+        let inv = state.take_code_invalidations()
+        assert inv.len() == 1u64 && inv[0] == (img_base, hps)
+        assert nt_unmap_view_of_section(mut state, CURRENT_PROCESS_HANDLE, img_base) == STATUS_NOT_MAPPED_VIEW
+    }
+}
+
+test "register_private_rw handles access faults, rejects MEM_RELEASE, and unregisters cleanly" {
+    provide { port_guest_mem.GuestMemSys, std.sys.Fs.Empty } {
+        let tls = save_tls()
+        let state = try { NtdllState.with_drive_c("/tmp")? } catch { _ => { assert false; return } }
+        let hps = state.vm.host_page_size()
+        let ext = try { port_guest_mem.vm_alloc(0u64, hps, port_guest_mem.PROT_RW, false)? } catch { _ => { state.destroy(); restore_tls(tls); assert false; return } }
+        let scratch = alloc_scratch_page(hps)
+        defer {
+            let _ = (try port_guest_mem.vm_free(ext, hps)).is_ok()
+            free_scratch_page(scratch, hps)
+            state.destroy()
+            restore_tls(tls)
+        }
+        assert guest_write_u32(ext, 0x1234_5678u32)
+
+        assert handle_access_fault(mut state.vm, ext + 0x10u64, true) == .AccessViolation
+        assert state.vm.register_private_rw(ext, hps, hps)
+        assert handle_access_fault(mut state.vm, ext + 0x10u64, true) == .Resume
+        assert handle_access_fault(mut state.vm, ext + 0x10u64, false) == .Resume
+
+        assert guest_write_u64(scratch, ext)
+        assert guest_write_u64(scratch + 8u64, 0u64)
+        assert nt_free_virtual_memory(mut state, CURRENT_PROCESS_HANDLE, scratch, scratch + 8u64, MEM_RELEASE) == STATUS_UNABLE_TO_FREE_VM
+        assert guest_read_u32(ext) == .Some(0x1234_5678u32)
+
+        assert state.vm.unregister_private_rw(ext)
+        assert !state.vm.unregister_private_rw(ext)
+        assert handle_access_fault(mut state.vm, ext + 0x10u64, true) == .AccessViolation
+        assert guest_read_u32(ext) == .Some(0x1234_5678u32)
+    }
+}

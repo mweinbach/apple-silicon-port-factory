@@ -982,3 +982,75 @@ test "open process token validates handle and writes current process token pseud
         ) == .Return64(1u64)
     }
 }
+
+test "map view of file ex preserves overlapping MEM_IMAGE and untracked host VM and unmaps MEM_IMAGE" {
+    provide {
+        port_guest_mem.GuestMemSys,
+        std.sys.Fs.Empty,
+        std.sys.Clock.Fixed,
+        win32_abi_core.RuntimeClock.Zero,
+        win32_ntdll.LoaderHooks.Unavailable,
+        x86_eh.GuestDispatch.Unavailable,
+        x86_eh.ChainHooks.Default,
+        StdioSink.Noop,
+        ExternalHandleHook.None,
+        ModuleInfoHooks.Unavailable,
+        GuestCallbackRunner.Unavailable,
+    } {
+        let tls = save_tls()
+        let nt = win32_ntdll.NtdllState.with_drive_c("/tmp")?
+        let state = Kernel32State.with_cmdline("map.exe")
+        let gran: u64 = 65_536u64
+        let raw = port_guest_mem.vm_alloc(0u64, gran * 4u64, port_guest_mem.PROT_RW, false)?
+        let img_va = (raw + gran - 1u64) & (std.u64.MAX ^ (gran - 1u64))
+        let untracked_va = img_va + gran
+        if img_va > raw { let _ = (try port_guest_mem.vm_free(raw, img_va - raw)).is_ok() }
+        let tail = untracked_va + gran
+        if raw + gran * 4u64 > tail { let _ = (try port_guest_mem.vm_free(tail, raw + gran * 4u64 - tail)).is_ok() }
+        let img_mapped = true
+        let remapped = false
+        defer {
+            if remapped { let _ = unmap_view_of_file(mut nt, img_va) }
+            if img_mapped { let _ = (try port_guest_mem.vm_free(img_va, gran)).is_ok() }
+            let _ = (try port_guest_mem.vm_free(untracked_va, gran)).is_ok()
+            state.destroy()
+            nt.destroy()
+            restore_tls(tls)
+        }
+        assert guest_write_u32(img_va, 0x0090_5A4Du32)
+        assert guest_write_u32(untracked_va, 0xCAFE_BABEu32)
+        assert nt.vm.register_mapped_image(img_va, gran, "\\Device\\HarddiskVolume1\\app.exe")
+
+        let hmap = create_file_mapping_w(mut state, nt, std.u64.MAX, 0u64, win32_ntdll.PAGE_EXECUTE_READWRITE, 0u32, gran.to_u32(), 0u64)
+        assert hmap != 0u64
+        defer { let _ = close_file_mapping(mut state, hmap) }
+
+        // Overlapping tracked MEM_IMAGE fails without unmapping or clobbering.
+        set_last_error(0u32)
+        assert map_view_of_file_ex(state, mut nt, hmap, 0x000F_003Fu32, 0u32, 0u32, gran, img_va) == 0u64
+        assert get_last_error() == ERROR_INVALID_ADDRESS
+        assert guest_read_u32(img_va) == .Some(0x0090_5A4Du32)
+
+        // Overlapping untracked host allocation fails without clobbering.
+        set_last_error(0u32)
+        assert map_view_of_file_ex(state, mut nt, hmap, 0x000F_003Fu32, 0u32, 0u32, gran, untracked_va) == 0u64
+        assert get_last_error() == ERROR_INVALID_ADDRESS
+        assert guest_read_u32(untracked_va) == .Some(0xCAFE_BABEu32)
+
+        // UnmapViewOfFile unmaps MEM_IMAGE, records code invalidation, and allows remapping at img_va.
+        let _ = nt.take_code_invalidations()
+        assert unmap_view_of_file(mut nt, img_va) == 1u32
+        img_mapped = false
+        let inv = nt.take_code_invalidations()
+        assert inv.len() == 1u64 && inv[0] == (img_va, gran)
+        assert unmap_view_of_file(mut nt, img_va) == 0u32
+
+        let mapped = map_view_of_file_ex(state, mut nt, hmap, 0x000F_003Fu32, 0u32, 0u32, gran, img_va)
+        assert mapped == img_va
+        remapped = true
+        assert guest_write_u32(img_va, 0x1357_2468u32)
+        assert guest_read_u32(img_va) == .Some(0x1357_2468u32)
+        assert unmap_view_of_file(mut nt, img_va + 0x100u64) == 1u32
+        remapped = false
+    }
+}

@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Derived from crates/win32-rt/src/kernel32/console/{bitmap282,eudc369}.rs.
+// See THIRD_PARTY_NOTICES.md and LICENSE-LGPL-2.1.
+
+/// Ownership-transfer lease service and unlocked re-entrant dispatcher for
+/// `win32_kernel32_e` (slot `0x24`), releasing `Kernel32EState` across
+/// `USER32`/`GDI32` and mutex calls inside `CONSOLE_WNDPROC_VA` (such as
+/// `BeginPaint` -> synchronous `WM_ERASEBKGND` and `WM_SETCURSOR` ->
+/// `DefWindowProcW(WM_NCHITTEST)`) so re-entrant messages execute without `BUSY`.
+namespace win32_kernel32_e
+
+/// Ownership-transfer lease over `Kernel32EState` (matches `gen_win32_shards.py`
+/// `"lease_service": true` `SlotLease_kernel32_e` contract).
+pub service Kernel32EStateLease {
+    fn take() -> Option<Kernel32EState>
+    fn put(move st: Kernel32EState)
+}
+
+/// Outcome of `try_dispatch_unlocked`.
+@derive(Copy, Eq, Show)
+pub enum Kernel32EUnlockedResult {
+    Handled(u64)
+    StateUnavailable
+    Fallback
+}
+
+priv struct GfxPaintSnap {
+    sid: u32
+    x_dest: i32
+    y_dest: i32
+    dw_width: u32
+    dw_height: u32
+    x_src: i32
+    y_src: i32
+    scan_lines: u32
+    server_mutex: u64
+    bits_va: u64
+    bits_len: u64
+    bmi: Vec<u8>
+    usage: u32
+}
+
+priv fn snapshot_gfx_paint(state: Kernel32EState, sid: u32, rect: [i32; 4]) -> Option<GfxPaintSnap> {
+    let .Some(s) = state.console_screens.get_view(sid) else { return .None }
+    if !s.has_graphics { return .None }
+    let left = max_i32(max_i32(rect[0], s.win_l), 0i32)
+    let top = max_i32(max_i32(rect[1], s.win_t), 0i32)
+    let right = min_i32(min_i32(rect[2], s.win_r), s.gfx_width - 1i32)
+    let bottom = min_i32(min_i32(rect[3], s.win_b), s.gfx_height - 1i32)
+    if left > right || top > bottom { return .None }
+    .Some(GfxPaintSnap {
+        sid
+        x_dest: left - s.win_l
+        y_dest: top - s.win_t
+        dw_width: (right - left + 1i32).cast_unsigned()
+        dw_height: (bottom - top + 1i32).cast_unsigned()
+        x_src: left
+        y_src: s.gfx_height - 1i32 - bottom
+        scan_lines: s.gfx_height.cast_unsigned()
+        server_mutex: s.gfx_server_mutex
+        bits_va: s.gfx_bits_va
+        bits_len: s.gfx_bits_len
+        bmi: clone_u8_vec(s.gfx_bmi.view_of())
+        usage: s.gfx_usage
+    })
+}
+
+priv fn blit_gfx_snap_unlocked(
+    hwnd: u64,
+    snap: GfxPaintSnap,
+    target_dc: u64,
+) needs { Kernel32EHost, Kernel32EStateLease } {
+    if target_dc == 0u64 { return }
+    if !Kernel32EHost.wait_mutex(snap.server_mutex) { return }
+    let still_current = match Kernel32EStateLease.take() {
+        .Some(st) => {
+            let ok = st.console_attached
+                && st.console_window_hwnd == hwnd
+                && console_active_screen_id(st) == snap.sid
+            Kernel32EStateLease.put(move st)
+            ok
+        }
+        .None => false
+    }
+    if still_current && guest_accessible(snap.bits_va, snap.bits_len, false) {
+        let _ = Kernel32EHost.gdi_set_dibits_to_device(
+            target_dc,
+            snap.x_dest,
+            snap.y_dest,
+            snap.dw_width,
+            snap.dw_height,
+            snap.x_src,
+            snap.y_src,
+            0u32,
+            snap.scan_lines,
+            snap.bits_va,
+            snap.bmi.view_of(),
+            snap.usage,
+        )
+    }
+    let _ = Kernel32EHost.release_mutex(snap.server_mutex)
+}
+
+priv fn console_paint_target_unlocked(
+    hwnd: u64,
+    hdc: u64,
+    has_clip: bool,
+    clip_l: i32,
+    clip_t: i32,
+    clip_r: i32,
+    clip_b: i32,
+    ensure_bm: bool,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost, Kernel32EStateLease } {
+    if hdc == 0u64 { return }
+    let gfx_opt: Option<GfxPaintSnap> = .None
+    let text_opt: Option<(i32, i32, Vec<u8>)> = .None
+    if Kernel32EStateLease.take() is .Some(st) {
+        if st.console_attached {
+            let aid = console_active_screen_id(st)
+            if st.console_screens.get_view(aid) is .Some(s) {
+                if s.has_graphics {
+                    if !has_clip {
+                        gfx_opt = snapshot_gfx_paint(st, aid, [s.win_l, s.win_t, s.win_r, s.win_b])
+                    } else if clip_r > clip_l && clip_b > clip_t {
+                        let upd = [
+                            sat_add_i32(s.win_l, clip_l),
+                            sat_add_i32(s.win_t, clip_t),
+                            sat_add_i32(s.win_l, clip_r - 1i32),
+                            sat_add_i32(s.win_t, clip_b - 1i32),
+                        ]
+                        gfx_opt = snapshot_gfx_paint(st, aid, upd)
+                    }
+                } else {
+                    text_opt = render_text_console_pixels(st, aid)
+                }
+            }
+        }
+        Kernel32EStateLease.put(move st)
+    }
+    if move gfx_opt is .Some(snap) {
+        blit_gfx_snap_unlocked(hwnd, snap, hdc)
+    } else if move text_opt is .Some((px_w, px_h, pixels)) {
+        blit_text_console_pixels(hdc, px_w, px_h, pixels.view_of(), ensure_bm)
+    }
+}
+
+priv fn console_wndproc_unlocked(
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> Kernel32EUnlockedResult needs { port_guest_mem.GuestMemSys, Kernel32EHost, Kernel32EStateLease } {
+    if msg != 0x0020u32 && msg != 0x000Fu32 && msg != 0x0318u32 && msg != 0x0014u32 {
+        return .Handled(Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam))
+    }
+    let .Some(st0) = Kernel32EStateLease.take() else { return .StateUnavailable }
+    let destroying = st0.console_destroying_hwnd == hwnd
+    if destroying {
+        Kernel32EStateLease.put(move st0)
+        return .Handled(Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam))
+    }
+    if msg == 0x0014u32 { // WM_ERASEBKGND
+        let is_gfx = if st0.console_attached {
+            let aid = console_active_screen_id(st0)
+            if st0.console_screens.get_view(aid) is .Some(s) { s.has_graphics } else { false }
+        } else {
+            false
+        }
+        Kernel32EStateLease.put(move st0)
+        if is_gfx { return .Handled(1u64) }
+        return .Handled(Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam))
+    }
+    Kernel32EStateLease.put(move st0)
+
+    if msg == 0x0020u32 { // WM_SETCURSOR
+        let hit = lparam
+        if hit == 0xFFFF_FFFF_FFFF_FFFFu64 {
+            if Kernel32EHost.user_get_cursor_pos() is .Some(pt) {
+                if Kernel32EHost.user_window_from_point(pt.x, pt.y) == hwnd {
+                    let packed = pack_coord(pt.x, pt.y).cast_signed().to_i64().cast_unsigned()
+                    hit = Kernel32EHost.user_def_window_proc(hwnd, WM_NCHITTEST, 0u64, packed)
+                }
+            }
+        }
+        if low_u16(hit) == HTCLIENT {
+            let cur_info: Option<(i32, bool, u64)> = if Kernel32EStateLease.take() is .Some(st) {
+                let res = if st.console_attached {
+                    let aid = console_active_screen_id(st)
+                    if st.console_screens.get_view(aid) is .Some(s) {
+                        .Some((s.cur_show_count, s.has_graphics, s.gfx_cursor_handle))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+                Kernel32EStateLease.put(move st)
+                res
+            } else {
+                .None
+            }
+            if cur_info is .Some((show_cnt, has_gfx, gfx_cur)) {
+                if show_cnt < 0i32 {
+                    Kernel32EHost.user_set_cursor(0u64)
+                } else {
+                    let hc = if has_gfx && gfx_cur != 0u64 {
+                        gfx_cur
+                    } else {
+                        Kernel32EHost.user_load_arrow_cursor()
+                    }
+                    Kernel32EHost.user_set_cursor(hc)
+                }
+                return .Handled(1u64)
+            }
+        }
+        return .Handled(Kernel32EHost.user_def_window_proc(hwnd, msg, wparam, lparam))
+    }
+    if msg == 0x000Fu32 { // WM_PAINT
+        if Kernel32EHost.user_begin_paint(hwnd, 0u64) is .Some(pi) {
+            console_paint_target_unlocked(
+                hwnd, pi.hdc, true, pi.rc_paint.left, pi.rc_paint.top, pi.rc_paint.right, pi.rc_paint.bottom, true,
+            )
+            Kernel32EHost.user_end_paint(hwnd, 0u64)
+        }
+        return .Handled(0u64)
+    }
+    // WM_PRINTCLIENT (0x0318)
+    if wparam != 0u64 {
+        console_paint_target_unlocked(hwnd, wparam, false, 0i32, 0i32, 0i32, 0i32, false)
+    }
+    .Handled(0u64)
+}
+
+/// Dispatch `CONSOLE_WNDPROC_VA` without holding `Kernel32EState` across
+/// re-entrant `USER32`/`GDI32` or mutex-wait host calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Kernel32EUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    Kernel32EHost,
+    Kernel32EStateLease,
+} {
+    if va == CONSOLE_WNDPROC_VA {
+        return console_wndproc_unlocked(a.rcx, low_u32(a.rdx), a.r8, a.r9)
+    }
+    .Fallback
+}

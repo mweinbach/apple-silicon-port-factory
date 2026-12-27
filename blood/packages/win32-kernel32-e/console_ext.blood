@@ -741,14 +741,12 @@ pub fn console_window_hwnd(
     hwnd
 }
 
-priv fn paint_text_console(
+priv fn render_text_console_pixels(
     state: Kernel32EState,
     sid: u32,
-    hdc: u64,
-    ensure_bm: bool,
-) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
-    let .Some(s) = state.console_screens.get_view(sid) else { return }
-    if s.has_graphics || hdc == 0u64 { return }
+) -> Option<(i32, i32, Vec<u8>)> {
+    let .Some(s) = state.console_screens.get_view(sid) else { return .None }
+    if s.has_graphics { return .None }
     let cw: i32 = if !state.console_fonts.is_empty() && s.font < state.console_fonts.len() {
         max_i32(state.console_fonts[s.font].cell_w, 1i32)
     } else {
@@ -763,13 +761,10 @@ priv fn paint_text_console(
     let rows = clamp_i32(screen_win_h(s), 1i32, 128i32)
     let px_w = cols * cw
     let px_h = rows * ch
-    if px_w <= 0i32 || px_h <= 0i32 { return }
+    if px_w <= 0i32 || px_h <= 0i32 { return .None }
     let npx = px_w.to_u64() * px_h.to_u64()
-    if npx > 4_194_304u64 { return }
+    if npx > 4_194_304u64 { return .None }
     let nbytes = npx * 4u64
-    let buf_va = Kernel32EHost.heap_alloc(nbytes, false)
-    if buf_va == 0u64 { return }
-    defer { let _ = Kernel32EHost.heap_free(buf_va) }
     let pixels: Vec<u8> = Vec.with_capacity(nbytes)
     for _ in 0u64..nbytes { pixels.push(0u8) }
     let use_eudc = state.console_vdm_active && state.console_out_cp == 932u32
@@ -858,7 +853,22 @@ priv fn paint_text_console(
             }
         }
     }
-    port_guest_mem.GuestMemSys.write_from(buf_va, pixels.view_of(), nbytes)
+    .Some((px_w, px_h, move pixels))
+}
+
+priv fn blit_text_console_pixels(
+    hdc: u64,
+    px_w: i32,
+    px_h: i32,
+    pixels: [u8],
+    ensure_bm: bool,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if hdc == 0u64 || px_w <= 0i32 || px_h <= 0i32 || pixels.is_empty() { return }
+    let nbytes = pixels.len()
+    let buf_va = Kernel32EHost.heap_alloc(nbytes, false)
+    if buf_va == 0u64 { return }
+    defer { let _ = Kernel32EHost.heap_free(buf_va) }
+    port_guest_mem.GuestMemSys.write_from(buf_va, pixels, nbytes)
     let bmi = std.bytes.Bytes.with_capacity(40u64)
     bmi.push_u32_le(40u32)
     bmi.push_u32_le(px_w.cast_unsigned())
@@ -872,7 +882,7 @@ priv fn paint_text_console(
     bmi.push_u32_le(0u32)
     bmi.push_u32_le(0u32)
     let bmi_v = std.bytes.Bytes.into_vec(move bmi)
-    if ensure_bm { Kernel32EHost.gdi_ensure_window_bitmap(hdc, px_w, px_h) }
+    if ensure_bm { Kernel32EHost.gdi_ensure_window_bitmap(hdc, 0i32, 0i32) }
     let _ = Kernel32EHost.gdi_set_dibits_to_device(
         hdc,
         0i32,
@@ -887,6 +897,18 @@ priv fn paint_text_console(
         bmi_v.view_of(),
         0u32,
     )
+}
+
+priv fn paint_text_console(
+    state: Kernel32EState,
+    sid: u32,
+    hdc: u64,
+    ensure_bm: bool,
+) needs { port_guest_mem.GuestMemSys, Kernel32EHost } {
+    if hdc == 0u64 { return }
+    if render_text_console_pixels(state, sid) is .Some((px_w, px_h, pixels)) {
+        blit_text_console_pixels(hdc, px_w, px_h, pixels.view_of(), ensure_bm)
+    }
 }
 
 pub fn k32_vcon_screen_key(state: Kernel32EState, handle: u64) -> u64 needs { Kernel32EHost } {

@@ -1123,6 +1123,7 @@ priv struct SharedMeta {
     windowed: bool
     live_audio: bool
     trace_gpu: bool
+    trace_exceptions: bool
     v8_jitless: bool
     win_pump_active: bool
     pso_cache_root: Option<str>
@@ -1807,6 +1808,67 @@ priv fn meta_is_verbose(h: RunnerHandle) -> bool {
 
 priv fn meta_trace_gpu(h: RunnerHandle) -> bool {
     std.sync.Shared.with(h.inner) { ri => ri.atomics.trace_gpu.load(.Acquire) != 0u32 }
+}
+
+priv fn meta_trace_exceptions(h: RunnerHandle) -> bool {
+    std.sync.Shared.with(h.inner) { ri => ri.atomics.trace_exceptions.load(.Acquire) != 0u32 }
+}
+
+priv fn eh_trace_fault_addr(code: u32, num_args: u32, args: [u64; 15]) -> u64 {
+    if num_args >= 2u32
+        && (code == port_signals.EXCEPTION_ACCESS_VIOLATION
+            || code == port_signals.EXCEPTION_IN_PAGE_ERROR
+            || code == port_signals.EXCEPTION_GUARD_PAGE)
+    {
+        args[1]
+    } else {
+        0u64
+    }
+}
+
+priv fn eh_veh_disp_name(disp: u32) -> str {
+    if disp == win32_kernel32.EXCEPTION_CONTINUE_EXECUTION.cast_unsigned() {
+        "continue_execution"
+    } else if disp == 0u32 {
+        "continue_search"
+    } else {
+        win32_abi_core.format_hex_u64(disp.to_u64())
+    }
+}
+
+priv fn eh_seh_disp_name(disp: u32) -> str {
+    if disp == win32_abi_core.EXCEPTION_CONTINUE_EXECUTION_DISP {
+        "continue_execution"
+    } else if disp == win32_abi_core.EXCEPTION_CONTINUE_SEARCH_DISP {
+        "continue_search"
+    } else if disp == win32_abi_core.EXCEPTION_NESTED_EXCEPTION_DISP {
+        "nested_exception"
+    } else if disp == win32_abi_core.EXCEPTION_COLLIDED_UNWIND_DISP {
+        "collided_unwind"
+    } else {
+        win32_abi_core.format_hex_u64(disp.to_u64())
+    }
+}
+
+priv fn eh_trace_emit(
+    h: RunnerHandle,
+    stage: str,
+    code: u32,
+    rip: u64,
+    fault_addr: u64,
+    esr: u32,
+    handler: u64,
+    disposition: str,
+) needs { RunnerHostServices, OutputSink } {
+    let tid = port_guest_mem.thr_self_id()
+    let code_h = win32_abi_core.format_hex_u64(code.to_u64())
+    let rip_h = win32_abi_core.format_hex_u64(rip)
+    let sym = symbolize_addr(h, rip)
+    let fa_h = win32_abi_core.format_hex_u64(fault_addr)
+    let esr_h = win32_abi_core.format_hex_u64(esr.to_u64())
+    let h_h = win32_abi_core.format_hex_u64(handler)
+    let h_sym = if handler != 0u64 { symbolize_addr(h, handler) } else { "none" }
+    emit_stderr_line("[exc] tid=$tid stage=$stage code=$code_h rip=$rip_h module_rva=$sym fault_addr=$fa_h esr=$esr_h handler=$h_h handler_sym=$h_sym disposition=$disposition")
 }
 
 priv fn pending_stop_tag(stop: PendingStop) -> u32 {
@@ -5314,7 +5376,7 @@ priv fn read_and_verify_guest_dll(
     disk_name: str,
     explicit_host: Option<str>,
     base_name: str,
-) -> Result<Option<(Vec<u8>, bool)>, str> needs { std.sys.Fs } {
+) -> Result<Option<(Vec<u8>, bool)>, str> needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } {
     let pair: Option<(str, Vec<u8>)> = match explicit_host {
         .Some(hp) => match read_regular_dll_bounded(hp) {
             .Some(b) => .Some((hp.clone(), move b))
@@ -12763,7 +12825,25 @@ priv fn try_dispatch_runtime_exception(
     sentinel: u64,
     is_frame_setup: bool,
 ) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
+    try_dispatch_runtime_exception_esr(h, mut cpu, code, flags, num_args, args, orig_rsp, sentinel, is_frame_setup, 0u32)
+}
+
+priv fn try_dispatch_runtime_exception_esr(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: [u64; 15],
+    orig_rsp: u64,
+    sentinel: u64,
+    is_frame_setup: bool,
+    esr: u32,
+) -> RuntimeExcOutcome needs { RunnerHostServices, RunnerBaseLayers } {
     let os_tid = port_guest_mem.thr_self_id()
+    let trace = meta_trace_exceptions(h)
+    let entry_rip = cpu.rip
+    let fault_addr = eh_trace_fault_addr(code, num_args, args)
     let max_depth = if is_frame_setup { 1u32 } else { MAX_EH_FAULT_DEPTH }
     let cur_depth = with_meta(h) { mut m =>
         let d = m.eh_fault_depth.lookup(os_tid) ?? 0u32
@@ -12775,6 +12855,7 @@ priv fn try_dispatch_runtime_exception(
     if cur_depth >= max_depth {
         let code_hex = win32_abi_core.format_hex_u64(code.to_u64())
         emit_stderr_line("DOUBLE_FAULT depth=$cur_depth code=$code_hex rip=${symbolize_addr(h, cpu.rip)}")
+        if trace { eh_trace_emit(h, "double_fault", code, entry_rip, fault_addr, esr, 0u64, "unhandled") }
         return .Unhandled
     }
     defer {
@@ -12789,10 +12870,11 @@ priv fn try_dispatch_runtime_exception(
         }
     }
     let act = provide { RunnerGuestDispatch(h) } {
-        dispatch_guest_exception(h, mut cpu, code, flags, num_args, args)
+        dispatch_guest_exception_at_esr(h, mut cpu, code, flags, num_args, args, 0u64, esr)
     }
     match move act {
         .Continue { rax } => {
+            if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "continue") }
             cpu.write_gpr(.RAX, rax)
             if cpu.rip == sentinel {
                 cpu.write_gpr(.RSP, orig_rsp)
@@ -12802,6 +12884,7 @@ priv fn try_dispatch_runtime_exception(
             }
         }
         .ContinueCpu => {
+            if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, cpu.rip, "continue_execution") }
             if cpu.rip == sentinel {
                 cpu.write_gpr(.RSP, orig_rsp)
                 .Done(.Returned { rax: cpu.gpr[x86_cpu.GPR_RAX] })
@@ -12812,17 +12895,28 @@ priv fn try_dispatch_runtime_exception(
         .Stop(ps) => match move ps {
             .Unwind { target } => {
                 if target.target_frame == 0u64 || target.target_frame <= orig_rsp {
+                    if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, target.rip, "unwind_resumed") }
                     apply_unwind_target(mut cpu, target)
                     eh_free_temp_unwind_page(h)
                     meta_clear_pending(h)
                     .Resumed
                 } else {
+                    if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, target.rip, "unwind_propagate") }
                     .Done(.Stopped(.Unwind { target }))
                 }
             }
-            .Exit { code: c, reason } => .Done(.Stopped(.Exit { code: c, reason }))
-            .ThreadExit { code: c } => .Done(.Stopped(.ThreadExit { code: c }))
-            .Fault { .. } | .None => .Unhandled
+            .Exit { code: c, reason } => {
+                if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "exit") }
+                .Done(.Stopped(.Exit { code: c, reason }))
+            }
+            .ThreadExit { code: c } => {
+                if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "thread_exit") }
+                .Done(.Stopped(.ThreadExit { code: c }))
+            }
+            .Fault { .. } | .None => {
+                if trace { eh_trace_emit(h, "result", code, entry_rip, fault_addr, esr, 0u64, "unhandled") }
+                .Unhandled
+            }
         }
     }
 }
@@ -13792,7 +13886,10 @@ priv fn handle_guest_hw_fault(
                 gp_info[0] = fault.access_kind.to_raw()
                 gp_info[1] = fault.fault_addr
                 let gp_code = win32_abi_core.STATUS_GUARD_PAGE_VIOLATION.cast_unsigned()
-                match try_dispatch_runtime_exception(h, mut cpu, gp_code, 0u32, 2u32, gp_info, orig_rsp, sentinel, false) {
+                if meta_trace_exceptions(h) {
+                    eh_trace_emit(h, "hw_guard", gp_code, cpu.rip, fault.fault_addr, fault.esr, 0u64, "dispatch")
+                }
+                match try_dispatch_runtime_exception_esr(h, mut cpu, gp_code, 0u32, 2u32, gp_info, orig_rsp, sentinel, false, fault.esr) {
                     .Resumed => {
                         consec_faults = 0u32
                         return .None
@@ -13827,8 +13924,11 @@ priv fn handle_guest_hw_fault(
         }
     }
     let rec = eh_fault_record_from_signal(fault, cpu.rip)
+    if meta_trace_exceptions(h) {
+        eh_trace_emit(h, "hw", rec.code, cpu.rip, fault.fault_addr, fault.esr, 0u64, if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS { "dispatch" } else { "consec_limit" })
+    }
     if consec_faults < MAX_CONSEC_SAME_RIP_FAULTS {
-        match try_dispatch_runtime_exception(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp, sentinel, false) {
+        match try_dispatch_runtime_exception_esr(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp, sentinel, false, fault.esr) {
             .Resumed => return .None
             .Done(r) => return .Some(r)
             .Unhandled => {}
@@ -13950,7 +14050,10 @@ priv fn run_guest_call_ext_inner(
                 let rec = eh_fault_record_from_signal(fault, entry_rip)
                 let orig_rsp_fs = cpu.gpr[x86_cpu.GPR_RSP]
                 cpu.rip = entry_rip
-                match try_dispatch_runtime_exception(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp_fs, sentinel, true) {
+                if meta_trace_exceptions(h) {
+                    eh_trace_emit(h, "hw_frame_setup", rec.code, entry_rip, fault.fault_addr, fault.esr, 0u64, "dispatch")
+                }
+                match try_dispatch_runtime_exception_esr(h, mut cpu, rec.code, rec.flags, rec.number_parameters, rec.information, orig_rsp_fs, sentinel, true, fault.esr) {
                     .Done(r) => return r
                     .Resumed | .Unhandled => {}
                 }
@@ -14311,6 +14414,7 @@ priv fn make_empty_meta(
         windowed
         live_audio: false
         trace_gpu: false
+        trace_exceptions: false
         v8_jitless: false
         win_pump_active: false
         pso_cache_root: .None
@@ -15769,6 +15873,10 @@ priv fn run_config_inner(
             crt_opt = .Some(move cs)
         }
     }
+    // Register the committed main guest stack (above its `PROT_NONE` guard page)
+    // so `VirtualQuery` and subpage-fault probes recognize stack addresses as
+    // committed `MEM_PRIVATE` `PAGE_READWRITE` without taking mapping ownership.
+    let _ = nt_state.vm.register_private_rw(stack_limit, stack_bytes, stack_bytes)
     let _ = w25_write_env_block_to_peb(mut nt_state, k32_state.env.view_of(), teb_va, false)
     let main_tid = ((try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_THREAD)).ok() ?? 1u64).to_u32()
     let main_pid = ((try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_CLIENT_ID_PROCESS)).ok() ?? 1u64).to_u32()
@@ -15841,6 +15949,7 @@ priv fn run_config_inner(
     meta.synced_vm_images = mod_count
     meta.live_audio = live_audio
     meta.trace_gpu = env.trace_gpu ?? false
+    meta.trace_exceptions = cfg.trace_exceptions || (env.trace_exceptions ?? false)
     meta.pso_cache_root = env.pso_cache_root.clone()
     meta.pso_cache_fallback = match env.pso_cache_fallback {
         .Some(fb) if !fb.trim().is_empty() => .Some(fb.trim())

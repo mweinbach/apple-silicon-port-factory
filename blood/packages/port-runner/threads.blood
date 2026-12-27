@@ -183,6 +183,7 @@ priv struct RunnerAtomics {
     host_calls: std.sync.Atomic<u64>
     pending_stop_flag: std.sync.Atomic<u32>
     trace_gpu: std.sync.Atomic<u32>
+    trace_exceptions: std.sync.Atomic<u32>
     verbose: std.sync.Atomic<u32>
     jit_enabled: std.sync.Atomic<u32>
     aot_only: std.sync.Atomic<u32>
@@ -334,6 +335,7 @@ priv fn new_runner_atomics(
         host_calls: std.sync.Atomic.new(meta.host_calls)
         pending_stop_flag: std.sync.Atomic.new(0u32)
         trace_gpu: std.sync.Atomic.new(bool_to_u32(meta.trace_gpu))
+        trace_exceptions: std.sync.Atomic.new(bool_to_u32(meta.trace_exceptions))
         verbose: std.sync.Atomic.new(bool_to_u32(meta.verbose))
         jit_enabled: std.sync.Atomic.new(bool_to_u32(meta.jit_enabled))
         aot_only: std.sync.Atomic.new(bool_to_u32(meta.aot_only))
@@ -4018,6 +4020,12 @@ priv fn run_worker_task(
         }
         return
     }
+    let worker_stack_bytes = (stack_region + total_stack) - stack_limit
+    let stack_vm_reg = false
+    if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+        stack_vm_reg = nt.vm.register_private_rw(stack_limit, worker_stack_bytes, worker_stack_bytes)
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+    }
     let prev_teb = win32_rt_base.tls_get_teb()
     let prev_err = win32_rt_base.tls_get_last_error()
     win32_rt_base.tls_set_teb(teb_va)
@@ -4036,6 +4044,12 @@ priv fn run_worker_task(
         // Wait for any in-progress `attach_tls_to_all_live_threads` (which holds
         // `h.mapper` while populating live TEBs) before unmapping `teb_va`.
         with_mapper(h) { _ => {} }
+        if stack_vm_reg {
+            if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) is .Some(nt) {
+                let _ = nt.vm.unregister_private_rw(stack_limit)
+                put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            }
+        }
         let _ = (try port_guest_mem.vm_free(teb_va, teb_bytes)).is_ok()
         let _ = (try port_guest_mem.vm_free(stack_region, total_stack)).is_ok()
     }
@@ -7094,7 +7108,7 @@ priv fn w26_token_sec_on_unmap(h: RunnerHandle, base: u64) needs { port_guest_me
         .None => 0u64
     }
     if cur <= 1u64 {
-        com_shared_remove(W26_SHK_W32U_TOKEN_SEC_MAPS, sid)
+        let _ = com_shared_set(W26_SHK_W32U_TOKEN_SEC_MAPS, sid, 0u64, 0u64)
     } else {
         let _ = com_shared_set(W26_SHK_W32U_TOKEN_SEC_MAPS, sid, cur - 1u64, 0u64)
     }
@@ -8020,22 +8034,22 @@ priv fn w26_run_dir_watch_worker(
         status = 0x10Cu32 // STATUS_NOTIFY_ENUM_DIR
     } else {
         let out = std.bytes.Bytes.new()
-        let overflow = false
-        for i in 0u64..changes.len() {
+        let overflow = for i in 0u64..changes.len() {
             let (act, nm) = changes[i]
             let wbytes = w26_encode_utf16le(nm)
             let is_last = i + 1u64 == changes.len()
             let rec_len = 12u64 + wbytes.len()
             let pad = if is_last { 0u64 } else { (4u64 - (rec_len % 4u64)) % 4u64 }
             if out.len() + rec_len + pad > w.bsz.to_u64() {
-                overflow = true
-                break
+                break true
             }
             out.push_u32_le(if is_last { 0u32 } else { (rec_len + pad).to_u32() })
             out.push_u32_le(act)
             out.push_u32_le(wbytes.len().to_u32())
             out.push_bytes(wbytes.view_of())
             for _ in 0u64..pad { out.push_byte(0u8) }
+        } else {
+            false
         }
         if overflow {
             status = 0x10Cu32

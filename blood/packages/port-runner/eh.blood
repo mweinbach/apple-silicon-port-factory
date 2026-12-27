@@ -382,12 +382,36 @@ priv fn dispatch_guest_exception_at(
     RunnerBaseLayers,
     x86_eh.GuestDispatch,
 } {
+    dispatch_guest_exception_at_esr(h, mut cpu, code, flags, num_args, args, exc_addr_override, 0u32)
+}
+
+/// Like `dispatch_guest_exception_at`, carrying ARM64 `esr` for `--trace-exceptions`.
+priv fn dispatch_guest_exception_at_esr(
+    h: RunnerHandle,
+    mut cpu: x86_cpu.Cpu,
+    code: u32,
+    flags: u32,
+    num_args: u32,
+    args: [u64; 15],
+    exc_addr_override: u64,
+    esr: u32,
+) -> DispatchAction needs {
+    RunnerHostServices,
+    RunnerBaseLayers,
+    x86_eh.GuestDispatch,
+} {
+    let trace = meta_trace_exceptions(h)
+    let exc_rip = if exc_addr_override != 0u64 { exc_addr_override } else { cpu.rip }
+    let trace_fa = eh_trace_fault_addr(code, num_args, args)
     if code == win32_abi_core.MS_VC_EXCEPTION_SET_THREAD_NAME && flags == 0u32 {
+        if trace { eh_trace_emit(h, "enter", code, exc_rip, trace_fa, esr, 0u64, "ignored_thread_name") }
         return .Continue { rax: 0u64 }
     }
     if code == win32_abi_core.DBG_PRINTEXCEPTION_C || code == win32_abi_core.DBG_PRINTEXCEPTION_WIDE_C {
+        if trace { eh_trace_emit(h, "enter", code, exc_rip, trace_fa, esr, 0u64, "ignored_dbg_print") }
         return .Continue { rax: 0u64 }
     }
+    if trace { eh_trace_emit(h, "enter", code, exc_rip, trace_fa, esr, 0u64, "dispatch") }
 
     let ps = host_page_bytes()
     let .Ok(page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
@@ -437,9 +461,16 @@ priv fn dispatch_guest_exception_at(
         let prep_va = port_guest_mem.GuestMemSys.rd_u64(slot_va)
         if prep_va != 0u64 {
             match invoke_guest_callback_eh(h, prep_va, exc_va, orig_ctx_va, 0u64, 0u64) {
-                .Unwind { target } => return .Stop(.Unwind { target })
-                .Stopped { stop } => return .Stop(stop)
+                .Unwind { target } => {
+                    if trace { eh_trace_emit(h, "wow64", code, exc_rip, trace_fa, esr, prep_va, "unwind") }
+                    return .Stop(.Unwind { target })
+                }
+                .Stopped { stop } => {
+                    if trace { eh_trace_emit(h, "wow64", code, exc_rip, trace_fa, esr, prep_va, "stopped") }
+                    return .Stop(stop)
+                }
                 .Returned { .. } => {
+                    if trace { eh_trace_emit(h, "wow64", code, exc_rip, trace_fa, esr, prep_va, "returned") }
                     if (try x86_eh.read_context_raw(orig_ctx_va)) is .Ok(updated_ctx) {
                         orig_ctx = updated_ctx
                     }
@@ -467,9 +498,17 @@ priv fn dispatch_guest_exception_at(
         for veh_va in veh_list {
             if veh_va == 0u64 { continue }
             match invoke_guest_callback_eh(h, veh_va, exc_ptrs_va, 0u64, 0u64, 0u64) {
-                .Unwind { target } => return .Stop(.Unwind { target })
-                .Stopped { stop } => return .Stop(stop)
+                .Unwind { target } => {
+                    if trace { eh_trace_emit(h, "veh", code, exc_rip, trace_fa, esr, veh_va, "unwind") }
+                    return .Stop(.Unwind { target })
+                }
+                .Stopped { stop } => {
+                    if trace { eh_trace_emit(h, "veh", code, exc_rip, trace_fa, esr, veh_va, "stopped") }
+                    return .Stop(stop)
+                }
                 .Returned { rax } => {
+                    let vdisp = (rax & 0xFFFF_FFFFu64).to_u32()
+                    if trace { eh_trace_emit(h, "veh", code, exc_rip, trace_fa, esr, veh_va, eh_veh_disp_name(vdisp)) }
                     if (try x86_eh.read_exception_record_raw(exc_va)) is .Ok(updated_exc) {
                         exc = updated_exc
                     }
@@ -592,9 +631,16 @@ priv fn dispatch_guest_exception_at(
                     }
                     let _ = (try x86_eh.write_dispatcher_context_raw(dc_va, dc)).is_ok()
                     match invoke_guest_callback_eh(h, handler_va, exc_va, frame, orig_ctx_va, dc_va) {
-                        .Unwind { target } => return .Stop(.Unwind { target })
-                        .Stopped { stop } => return .Stop(stop)
+                        .Unwind { target } => {
+                            if trace { eh_trace_emit(h, "seh", code, exc_rip, trace_fa, esr, handler_va, "unwind") }
+                            return .Stop(.Unwind { target })
+                        }
+                        .Stopped { stop } => {
+                            if trace { eh_trace_emit(h, "seh", code, exc_rip, trace_fa, esr, handler_va, "stopped") }
+                            return .Stop(stop)
+                        }
                         .Returned { rax } => {
+                            if trace { eh_trace_emit(h, "seh", code, exc_rip, trace_fa, esr, handler_va, eh_seh_disp_name((rax & 0xFFFF_FFFFu64).to_u32())) }
                             if nested_frame == frame {
                                 exc.flags &= (std.u32.MAX ^ win32_abi_core.EXCEPTION_NESTED_CALL)
                                 nested_frame = 0u64
@@ -689,9 +735,16 @@ priv fn dispatch_guest_exception_at(
             port_guest_mem.GuestMemSys.wr_u64(exc_ptrs_va, exc_va)
             port_guest_mem.GuestMemSys.wr_u64(exc_ptrs_va + 8u64, orig_ctx_va)
             match invoke_guest_callback_eh(h, filter_va, exc_ptrs_va, 0u64, 0u64, 0u64) {
-                .Unwind { target } => return .Stop(.Unwind { target })
-                .Stopped { stop } => return .Stop(stop)
+                .Unwind { target } => {
+                    if trace { eh_trace_emit(h, "uef", code, exc_rip, trace_fa, esr, filter_va, "unwind") }
+                    return .Stop(.Unwind { target })
+                }
+                .Stopped { stop } => {
+                    if trace { eh_trace_emit(h, "uef", code, exc_rip, trace_fa, esr, filter_va, "stopped") }
+                    return .Stop(stop)
+                }
                 .Returned { rax } => {
+                    if trace { eh_trace_emit(h, "uef", code, exc_rip, trace_fa, esr, filter_va, eh_veh_disp_name((rax & 0xFFFF_FFFFu64).to_u32())) }
                     if (rax & 0xFFFF_FFFFu64).to_u32() == win32_kernel32.EXCEPTION_CONTINUE_EXECUTION.cast_unsigned()
                         && !orig_noncontinuable
                         && (exc.flags & win32_abi_core.EXCEPTION_NONCONTINUABLE) == 0u32

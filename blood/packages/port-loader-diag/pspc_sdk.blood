@@ -100,28 +100,28 @@ pub fn pspc_sdk_payload_specs() -> Vec<PspcSdkPayloadSpec> {
 
 /// Compute the lowercase hexadecimal SHA-256 digest of `bytes` via Apple
 /// `CommonCrypto` (`win32_bcrypt.sha256_bytes`).
-///
-/// Ready for the Wave 2 flip once `port-runner/diag_bridge.blood:{775,813}`
-/// and `port-runner/runtime.blood:5293` propagate `win32_bcrypt.BcryptAppleFfi`.
 pub fn pspc_sdk_sha256_hex_cc(bytes: [u8]) -> str needs { win32_bcrypt.BcryptAppleFfi } {
     let digest = win32_bcrypt.sha256_bytes(bytes)
     hex_encode_lower(digest)
 }
 
-/// Compute the lowercase hexadecimal SHA-256 digest of `bytes`.
-pub fn pspc_sdk_sha256_hex(bytes: [u8]) -> str {
-    let digest = std.crypto.sha256(bytes)
-    hex_encode_lower(digest)
+/// Compute the lowercase hexadecimal SHA-256 digest of `bytes` via Apple
+/// `CommonCrypto`.
+pub fn pspc_sdk_sha256_hex(bytes: [u8]) -> str needs { win32_bcrypt.BcryptAppleFfi } {
+    pspc_sdk_sha256_hex_cc(bytes)
 }
 
-priv fn spec_matches_bytes(spec: PspcSdkPayloadSpec, bytes: [u8]) -> bool {
+priv fn spec_matches_bytes(
+    spec: PspcSdkPayloadSpec,
+    bytes: [u8],
+) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
     bytes.len() == spec.size && ascii_eq_ci(pspc_sdk_sha256_hex(bytes), spec.sha256)
 }
 
 priv fn spec_cached_in_dir(
     spec: PspcSdkPayloadSpec,
     version_dir: str,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } {
     let path = std.path.join(version_dir, spec.name)
     let .Ok(st) = try std.sys.Fs.lstat(path) else { return false }
     if st.kind != .File || st.len != spec.size {
@@ -132,7 +132,10 @@ priv fn spec_cached_in_dir(
 }
 
 /// Recheck the exact image bytes the loader is about to map (including cache hits).
-pub fn pspc_sdk_matches_image(name: str, bytes: [u8]) -> bool {
+pub fn pspc_sdk_matches_image(
+    name: str,
+    bytes: [u8],
+) -> bool needs { win32_bcrypt.BcryptAppleFfi } {
     let specs = pspc_sdk_payload_specs()
     for i in 0u64..specs.len() {
         if ascii_eq_ci(specs[i].name, name) && spec_matches_bytes(specs[i], bytes) {
@@ -144,7 +147,9 @@ pub fn pspc_sdk_matches_image(name: str, bytes: [u8]) -> bool {
 
 /// True when `version_dir` already holds regular, non-symlink, digest-verified
 /// copies of both pinned SDK DLLs.
-pub fn pspc_sdk_matches_runtime(version_dir: str) -> bool needs { std.sys.Fs } {
+pub fn pspc_sdk_matches_runtime(
+    version_dir: str,
+) -> bool needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } {
     let .Ok(clean) = try validate_dir_path(version_dir) else { return false }
     if (try check_dir_nofollow(clean)).is_err() {
         return false
@@ -169,7 +174,7 @@ pub fn pspc_sdk_verify_loaded_image(
     name: str,
     host_path: str,
     bytes: [u8],
-) -> bool fails { DiagError } {
+) -> bool needs { win32_bcrypt.BcryptAppleFfi } fails { DiagError } {
     let lower = ascii_lower(name)
     if lower == "pspcsdk.dll" {
         let expected = std.path.join(plan.host_version_dir, PSPC_SDK_DLL_NAME)
@@ -253,7 +258,7 @@ pub fn find_pspc_msi_in_game_dir(game_dir: str) -> Option<str> needs { std.sys.F
 /// containing `<series_dir>/3.50.00.11/{PsPcSdk.dll,libScePad.dll}`.
 pub fn pspc_sdk_plan_from_existing(
     series_dir: str,
-) -> PspcMountPlan needs { std.sys.Fs } fails { DiagError } {
+) -> PspcMountPlan needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } fails { DiagError } {
     let clean_series = validate_dir_path(series_dir)?
     let version_dir = std.path.join(clean_series, PSPC_SDK_VERSION)
     if !pspc_sdk_matches_runtime(version_dir) {
@@ -432,7 +437,7 @@ priv fn open_verified_msi(
     expected_version: str,
     specs: [PspcSdkPayloadSpec],
     expected_msi_sha256: Option<str>,
-) -> VerifiedMsi needs { std.sys.Fs } fails { DiagError } {
+) -> VerifiedMsi needs { std.sys.Fs, win32_bcrypt.BcryptAppleFfi } fails { DiagError } {
     validate_file_path(msi_path)?
     let clean_out = validate_dir_path(out_dir)?
     validate_filename(expected_version)?
@@ -497,7 +502,7 @@ priv fn verify_extracted_bytes(
     spec: PspcSdkPayloadSpec,
     expected_version: str,
     bytes: [u8],
-) fails { DiagError } {
+) needs { win32_bcrypt.BcryptAppleFfi } fails { DiagError } {
     if !spec_matches_bytes(spec, bytes) {
         fail .InvalidInput {
             message: "unexpected contents for ${spec.name} in PlayStation PC SDK $expected_version"
@@ -567,7 +572,7 @@ pub fn extract_pspc_sdk_with_reader(
     expected_version: str,
     specs: [PspcSdkPayloadSpec],
     expected_msi_sha256: Option<str>,
-) -> PspcMountPlan needs { std.sys.Fs, PspcCabReader } fails { DiagError } {
+) -> PspcMountPlan needs { std.sys.Fs, PspcCabReader, win32_bcrypt.BcryptAppleFfi } fails { DiagError } {
     let vm = open_verified_msi(msi_path, out_dir, expected_version, specs, expected_msi_sha256)?
     let file_rows: Vec<Vec<factory_doctor.msi_cab.MsiCell>> = []
     let media_rows: Vec<Vec<factory_doctor.msi_cab.MsiCell>> = []
@@ -603,7 +608,7 @@ pub fn extract_pspc_sdk_with_specs(
     expected_version: str,
     specs: [PspcSdkPayloadSpec],
     expected_msi_sha256: Option<str>,
-) -> PspcMountPlan needs { std.sys.Fs, port_zlib.Zlib } fails { DiagError } {
+) -> PspcMountPlan needs { std.sys.Fs, port_zlib.Zlib, win32_bcrypt.BcryptAppleFfi } fails { DiagError } {
     let vm = open_verified_msi(msi_path, out_dir, expected_version, specs, expected_msi_sha256)?
     let file_rows: Vec<Vec<factory_doctor.msi_cab.MsiCell>> = []
     let media_rows: Vec<Vec<factory_doctor.msi_cab.MsiCell>> = []
@@ -639,7 +644,7 @@ pub fn extract_pspc_sdk_with_specs(
 pub fn extract_pspc_sdk(
     msi_path: str,
     out_dir: str,
-) -> PspcMountPlan needs { std.sys.Fs, port_zlib.Zlib } fails { DiagError } {
+) -> PspcMountPlan needs { std.sys.Fs, port_zlib.Zlib, win32_bcrypt.BcryptAppleFfi } fails { DiagError } {
     let specs = pspc_sdk_payload_specs()
     extract_pspc_sdk_with_specs(
         msi_path,

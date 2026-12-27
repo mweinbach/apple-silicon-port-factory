@@ -232,9 +232,18 @@ pub fn nt_map_view_of_section(
     let .Some(host_len) = align_up64(logical_len, host_ps) else {
         return STATUS_SECTION_TOO_BIG
     }
+    if req_base != 0u64 && state.vm.has_overlap(req_base, host_len) {
+        return STATUS_CONFLICTING_ADDRESSES
+    }
     let sharing = if is_copy { port_guest_mem.MapSharing.Private } else { port_guest_mem.MapSharing.Shared }
-    let va = match (try port_guest_mem.vm_map_fd(sec.fd, offset, host_len, host_prot, req_base, req_base != 0u64, sharing)) {
-        .Ok(p) => p
+    // Never pass `MAP_FIXED`: an occupied host VA must not be silently replaced or unmapped.
+    let va = match (try port_guest_mem.vm_map_fd(sec.fd, offset, host_len, host_prot, req_base, false, sharing)) {
+        .Ok(p) => if req_base != 0u64 && p != req_base {
+            let _ = (try port_guest_mem.vm_free(p, host_len)).is_ok()
+            return STATUS_CONFLICTING_ADDRESSES
+        } else {
+            p
+        }
         .Err(_) => return if req_base != 0u64 { STATUS_CONFLICTING_ADDRESSES } else { STATUS_NO_MEMORY }
     }
     let nt_path = lookup_extra_section_nt_path(state, section_handle)
@@ -246,6 +255,9 @@ pub fn nt_map_view_of_section(
         let _ = state.vm.unregister_mapped(va)
         let _ = (try port_guest_mem.vm_free(va, host_len)).is_ok()
         return STATUS_ACCESS_VIOLATION
+    }
+    if is_exec_win_protect(win32_protect) {
+        state.vm.record_code_invalidation(va, host_len)
     }
     state.vm.recompute_subpage_flag()
     STATUS_SUCCESS
@@ -265,10 +277,13 @@ pub fn nt_unmap_view_of_section(
     if base_addr == 0u64 {
         return STATUS_NOT_MAPPED_VIEW
     }
-    let .Some(host_len) = state.vm.unregister_mapped(base_addr) else {
+    let .Some((target, host_len, has_code)) = state.vm.unregister_view_containing(base_addr) else {
         return STATUS_NOT_MAPPED_VIEW
     }
-    let _ = (try port_guest_mem.vm_free(base_addr, host_len)).is_ok()
+    let _ = (try port_guest_mem.vm_free(target, host_len)).is_ok()
+    if has_code {
+        state.vm.record_code_invalidation(target, host_len)
+    }
     state.vm.recompute_subpage_flag()
     STATUS_SUCCESS
 }

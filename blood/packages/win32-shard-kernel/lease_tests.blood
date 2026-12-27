@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// Focused unit tests for `win32_shard_kernel` `SlotLease_{kernel32_c,kernel32_d}`
+/// Focused unit tests for `win32_shard_kernel` `SlotLease_{kernel32_c,kernel32_d,kernel32_e}`
 /// and `host_bridge_v3.blood` helpers.
 namespace win32_shard_kernel
 
@@ -29,6 +29,24 @@ priv fn nested_reacquire_k32d(
     let ok = provide { SlotLease_kernel32_d(move ctx) } {
         if win32_kernel32_d.Kernel32DStateLease.take() is .Some(st) {
             win32_kernel32_d.Kernel32DStateLease.put(move st)
+            true
+        } else {
+            false
+        }
+    }
+    let status = m.with { x => x.status.load(.Acquire) }
+    std.sync.Shared.release(move m)
+    (ok, status)
+}
+
+priv fn nested_reacquire_k32e(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+    let m = new_lease_meta()
+    let ctx = LeaseCtx_kernel32_e { sh: sh.share(), meta: m.share(), timeout_ns: 0u64 }
+    let ok = provide { SlotLease_kernel32_e(move ctx) } {
+        if win32_kernel32_e.Kernel32EStateLease.take() is .Some(st) {
+            win32_kernel32_e.Kernel32EStateLease.put(move st)
             true
         } else {
             false
@@ -80,6 +98,17 @@ test "wkernel_slot_leases_and_v3_helpers" {
             assert ok_f && st_f == LEASE_STATUS_OK
         }
         std.sync.Shared.release(move md)
+
+        let me = new_lease_meta()
+        provide { SlotLease_kernel32_e(LeaseCtx_kernel32_e { sh: sh.share(), meta: me.share(), timeout_ns: 0u64 }) } {
+            let .Some(st) = win32_kernel32_e.Kernel32EStateLease.take() else { assert false; return }
+            let (ok_h, st_h) = nested_reacquire_k32e(sh)
+            assert !ok_h && st_h == LEASE_STATUS_BUSY
+            win32_kernel32_e.Kernel32EStateLease.put(move st)
+            let (ok_f, st_f) = nested_reacquire_k32e(sh)
+            assert ok_f && st_f == LEASE_STATUS_OK
+        }
+        std.sync.Shared.release(move me)
 
         assert wb_v3_wer_get_flags(WB_CURRENT_PROCESS).is_none()
         assert !wb_v3_tp_is_valid_cleanup_group(0u64)
