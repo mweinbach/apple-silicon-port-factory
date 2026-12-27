@@ -5,6 +5,47 @@ namespace win32_shard_shell
 
 /// Shared-handle table kind for `win32_shell32_c` (`0x1B`) event objects.
 priv const WB_SHK_SHELL32_C_EVENT: u64 = 0x1B01u64
+/// Shared-handle table kind storing the saved `"Edit"` class `lpfnWndProc` for
+/// `msctls_netaddress` subclassing (reserved W25 `wshell` `0x2506_0020..=0x2506_003F`).
+priv const WB_SHK_W25_EDIT_WNDPROC: u64 = 0x2506_0020u64
+/// Key within `WB_SHK_W25_EDIT_WNDPROC` holding the `"Edit"` window procedure VA.
+priv const WB_W25_EDIT_WNDPROC_KEY: u64 = 1u64
+/// `NET_ADDRESS_INFO` Win64 byte size (`iphlpapi.h`).
+priv const WB_W25_NETADDR_INFO_SIZE: u64 = 528u64
+/// `WNDCLASSEXW` Win64 byte size.
+priv const WB_W25_WNDCLASSEXW_SIZE: u64 = 80u64
+/// `PAGE_EXECUTE*` mask in Win32 page protection flags (`0x10..=0x80`).
+priv const WB_W25_PAGE_EXEC_MASK: u32 = 0xF0u32
+
+priv fn wb_s32c2_dup_handle(src: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if src == 0u64 { return 0u64 }
+    let .Some(sc) = wb_scratch_alloc(8u64) else { return 0u64 }
+    defer wb_scratch_free(sc)
+    let a: [u64; 7] = [WB_CURRENT_PROCESS, src, WB_CURRENT_PROCESS, sc.va, 0u64, 0u64, 2u64]
+    if wb_fwd_r0(port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64, a, 0u64) != 0u64 {
+        port_guest_mem.GuestMemSys.rd_u64(sc.va)
+    } else {
+        0u64
+    }
+}
+
+priv fn wb_s32c2_shared_lookup(kind: u64, key: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    if port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 {
+        .Some(rep.r0)
+    } else {
+        .None
+    }
+}
 
 priv fn wb_s32c2_rect(r: (i32, i32, i32, i32)) -> win32_shell32_c.ShellRect {
     win32_shell32_c.ShellRect { left: r.0, top: r.1, right: r.2, bottom: r.3 }
@@ -68,6 +109,30 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     fn sh_lock_shared_waitop(hmem: u64, pid: u32) -> Result<(u64, u64), u32> {
         let view = wb_exp2("shlwapi.dll", "SHLockShared", hmem, pid.to_u64(), 0u64)
         if view == 0u64 { return .Err(WB_ERR_INVALID_HANDLE) }
+        if wb_scratch_alloc(48u64) is .Some(mbi) {
+            defer wb_scratch_free(mbi)
+            let vq = wb_exp3("kernel32.dll", "VirtualQuery", view, mbi.va, 48u64, 0u64)
+            if vq >= 40u64 {
+                let alloc_prot = port_guest_mem.GuestMemSys.rd_u32(mbi.va + 16u64)
+                let cur_prot = port_guest_mem.GuestMemSys.rd_u32(mbi.va + 36u64)
+                if ((alloc_prot | cur_prot) & WB_W25_PAGE_EXEC_MASK) != 0u32 {
+                    let _ = wb_exp1("shlwapi.dll", "SHUnlockShared", view, 0u64)
+                    return .Err(WB_ERR_INVALID_HANDLE)
+                }
+            }
+        }
+        let ms = wb3a_mapping_size(hmem)
+        if ms != std.u64.MAX {
+            if ms < 4u64 || view < 4u64 {
+                let _ = wb_exp1("shlwapi.dll", "SHUnlockShared", view, 0u64)
+                return .Err(WB_ERR_INVALID_DATA)
+            }
+            let pref = port_guest_mem.GuestMemSys.rd_u32(view - 4u64).to_u64()
+            if pref > ms - 4u64 {
+                let _ = wb_exp1("shlwapi.dll", "SHUnlockShared", view, 0u64)
+                return .Err(WB_ERR_INVALID_DATA)
+            }
+        }
         let a: [u64; 1] = [view]
         let sz = match wb_ord("shcore.dll", 185u16, a) { .Some(r) => r.r0, .None => 0u64 }
         .Ok((view, if sz > 0u64 { sz } else { wb_heap_size(view) ?? 0u64 }))
@@ -85,8 +150,13 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     fn create_auto_event() -> Option<(u64, u64)> {
         let h = wb_event_create(false, false)
         if h == 0u64 { return .None }
+        let priv_h = wb_s32c2_dup_handle(h)
+        if priv_h == 0u64 {
+            let _ = wb_close_handle(h)
+            return .None
+        }
         let oid = wb_event_query(h) ?? h
-        wb_s32c2_ev_reg(oid, h)
+        wb_s32c2_ev_reg(oid, priv_h)
         .Some((h, oid))
     }
     fn create_manual_wake_event() -> Option<u64> {
@@ -98,7 +168,10 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     }
     fn event_object_id(handle: u64) -> Option<u64> {
         let oid = wb_event_query(handle)?
-        wb_s32c2_ev_reg(oid, handle)
+        if wb_s32c2_ev_handle(oid).is_none() {
+            let dup = wb_s32c2_dup_handle(handle)
+            if dup != 0u64 { wb_s32c2_ev_reg(oid, dup) }
+        }
         .Some(oid)
     }
     fn set_event_by_id(obj_id: u64) {
@@ -108,16 +181,14 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     }
     fn insert_event_handle(obj_id: u64) -> u64 {
         let .Some(src) = wb_s32c2_ev_handle(obj_id) else { return 0u64 }
-        let .Some(sc) = wb_scratch_alloc(8u64) else { return 0u64 }
-        defer wb_scratch_free(sc)
-        let a: [u64; 7] = [WB_CURRENT_PROCESS, src, WB_CURRENT_PROCESS, sc.va, 0u64, 0u64, 2u64]
-        if wb_fwd_r0(port_wave_abi.WAVE_OP_HANDLE_DUP, 0u64, a, 0u64) != 0u64 {
-            port_guest_mem.GuestMemSys.rd_u64(sc.va)
-        } else { 0u64 }
+        wb_s32c2_dup_handle(src)
     }
     fn close_handle(handle: u64) { let _ = wb_close_handle(handle) }
     fn wait_for_event_or_cancel(event_id: u64, cancel_id: u64, timeout_ms: u32) -> u32 {
         let .Some(he) = wb_s32c2_ev_handle(event_id) else { return 0xFFFF_FFFFu32 }
+        if cancel_id == 0u64 {
+            return wb_u32(wb_fwd2(port_wave_abi.WAVE_OP_HANDLE_WAIT_SINGLE, 1u64, he, timeout_ms.to_u64(), 0xFFFF_FFFFu64))
+        }
         let .Some(hc) = wb_s32c2_ev_handle(cancel_id) else { return 0xFFFF_FFFFu32 }
         let .Some(sc) = wb_scratch_alloc(16u64) else { return 0xFFFF_FFFFu32 }
         defer wb_scratch_free(sc)
@@ -393,7 +464,22 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
         defer wb_scratch_free(sc)
         let _ = wb_stage_bytes(sc.va, pidl_bytes)
         let (hr, f, c) = wb_sh_bind_to_parent(sc.va, iid)
-        if hr >= 0i32 { .Ok((f, c)) } else { .Err(hr) }
+        if hr < 0i32 { return .Err(hr) }
+        let off = if c == 0u64 {
+            0u64
+        } else if c >= sc.va && c - sc.va <= pidl_bytes.len() {
+            c - sc.va
+        } else {
+            if f != 0u64 {
+                let vtbl = port_guest_mem.GuestMemSys.rd_u64(f)
+                if vtbl > 0xFFFFu64 {
+                    let rel = port_guest_mem.GuestMemSys.rd_u64(vtbl + 16u64)
+                    if rel != 0u64 { let _ = wb_call_guest(rel, [f]) }
+                }
+            }
+            return .Err(WB_E_FAIL)
+        }
+        .Ok((f, off))
     }
     fn cidl_data_create_from_id_array(pidl_bytes: [u8]) -> Result<u64, i32> {
         if pidl_bytes.is_empty() { return .Err(WB_E_INVALIDARG) }
@@ -517,27 +603,71 @@ priv layer WaveShell32CHost: win32_shell32_c.Shell32CHost needs {
     fn dialog_box_indirect_w(template: [u8], owner: u64, proc_va: u64, init_param: i64) -> i64 {
         wb_dlg_indirect_bytes(template, owner, proc_va, init_param.cast_unsigned())
     }
-    fn register_netaddr_class(proc_va: u64, _prev_class_id: Option<u64>) -> Result<u64, u32> {
-        let raw = wb_wbytes_z("msctls_netaddress")
-        let .Some(sc) = wb_scratch_alloc(72u64 + raw.len()) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+    fn register_netaddr_class(proc_va: u64, prev_class_id: Option<u64>) -> Result<u64, u32> {
+        let edit_raw = wb_wbytes_z("Edit")
+        let net_raw = wb_wbytes_z("msctls_netaddress")
+        let o_edit = WB_W25_WNDCLASSEXW_SIZE
+        let o_net = o_edit + wb_align8(edit_raw.len())
+        let .Some(sc) = wb_scratch_alloc(o_net + net_raw.len()) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
         defer wb_scratch_free(sc)
-        let _ = wb_stage_bytes(sc.va + 72u64, raw.view_of())
+        let _ = wb_stage_bytes(sc.va + o_edit, edit_raw.view_of())
+        let _ = wb_stage_bytes(sc.va + o_net, net_raw.view_of())
+        if prev_class_id is .Some(prev) {
+            let _ = (try port_guest_mem.zero(sc.va, WB_W25_WNDCLASSEXW_SIZE)).is_ok()
+            port_guest_mem.GuestMemSys.wr_u32(sc.va, WB_W25_WNDCLASSEXW_SIZE.to_u32())
+            if wb_exp3("user32.dll", "GetClassInfoExW", 0u64, sc.va + o_net, sc.va, 0u64) != 0u64 {
+                return .Ok(prev)
+            }
+        }
+        let _ = (try port_guest_mem.zero(sc.va, WB_W25_WNDCLASSEXW_SIZE)).is_ok()
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, WB_W25_WNDCLASSEXW_SIZE.to_u32())
+        let edit_extra: i32 = if wb_exp3("user32.dll", "GetClassInfoExW", 0u64, sc.va + o_edit, sc.va, 0u64) != 0u64 {
+            let edit_proc = port_guest_mem.GuestMemSys.rd_u64(sc.va + 8u64)
+            if edit_proc != 0u64 {
+                let empty: [u8; 0] = []
+                let _ = wbc_shared_reg(WB_SHK_W25_EDIT_WNDPROC, WB_W25_EDIT_WNDPROC_KEY, edit_proc, empty)
+            }
+            let ex = port_guest_mem.GuestMemSys.rd_u32(sc.va + 20u64).cast_signed()
+            if ex > 0i32 { ex } else { 0i32 }
+        } else {
+            let _ = (try port_guest_mem.zero(sc.va, WB_W25_WNDCLASSEXW_SIZE)).is_ok()
+            0i32
+        }
+        port_guest_mem.GuestMemSys.wr_u32(sc.va, WB_W25_WNDCLASSEXW_SIZE.to_u32())
         port_guest_mem.GuestMemSys.wr_u64(sc.va + 8u64, proc_va)
-        port_guest_mem.GuestMemSys.wr_u64(sc.va + 64u64, sc.va + 72u64)
-        let atom = wb_fwd1(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 2u64, sc.va, 0u64)
-        if atom != 0u64 { .Ok(atom) } else { .Err(WB_ERR_NOT_SUPPORTED) }
+        port_guest_mem.GuestMemSys.wr_u32(sc.va + 20u64, (edit_extra + 4i32).cast_unsigned())
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 56u64, 0u64)
+        port_guest_mem.GuestMemSys.wr_u64(sc.va + 64u64, sc.va + o_net)
+        let atom = wb_fwd1(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 0u64, sc.va, 0u64)
+        if atom != 0u64 {
+            .Ok(atom)
+        } else {
+            let e = wb_last_err()
+            .Err(if e == 0u32 { WB_ERR_NOT_SUPPORTED } else { e })
+        }
     }
     fn edit_wndproc(hwnd: u64, msg: u32, wp: u64, lp: u64) -> i64 {
+        let prev = wb_s32c2_shared_lookup(WB_SHK_W25_EDIT_WNDPROC, WB_W25_EDIT_WNDPROC_KEY) ?? 0u64
+        if prev != 0u64 {
+            let a: [u64; 5] = [prev, hwnd, msg.to_u64(), wp, lp]
+            return wb_fwd_r0(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 7u64, a, 0u64).cast_signed()
+        }
         wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, hwnd, msg.to_u64(), wp, lp, 0u64).cast_signed()
     }
     fn parse_network_string(text_units: [u16], mask: u32) -> Result<(Vec<u8>, u16, u8), u32> {
-        let .Some(sc) = wb_scratch_alloc(64u64 + (text_units.len() + 1u64) * 2u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
+        let hdr: u64 = 544u64
+        let .Some(sc) = wb_scratch_alloc(hdr + (text_units.len() + 1u64) * 2u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
         defer wb_scratch_free(sc)
-        wb_stage_wunits_z(sc.va + 64u64, text_units)
-        let a: [u64; 5] = [sc.va + 64u64, mask.to_u64(), sc.va, sc.va + 48u64, sc.va + 50u64]
+        let _ = (try port_guest_mem.zero(sc.va, hdr)).is_ok()
+        wb_stage_wunits_z(sc.va + hdr, text_units)
+        let a: [u64; 5] = [sc.va + hdr, mask.to_u64(), sc.va, sc.va + WB_W25_NETADDR_INFO_SIZE, sc.va + WB_W25_NETADDR_INFO_SIZE + 2u64]
         let st = wb_u32(wb_exp_r0("iphlpapi.dll", "ParseNetworkString", a, WB_ERR_NOT_SUPPORTED.to_u64()))
         if st != 0u32 { return .Err(st) }
-        .Ok((wb_read_bytes(sc.va, 48u64), port_guest_mem.GuestMemSys.rd_u16(sc.va + 48u64), port_guest_mem.GuestMemSys.rd_u8(sc.va + 50u64)))
+        .Ok((
+            wb_read_bytes(sc.va, WB_W25_NETADDR_INFO_SIZE),
+            port_guest_mem.GuestMemSys.rd_u16(sc.va + WB_W25_NETADDR_INFO_SIZE),
+            port_guest_mem.GuestMemSys.rd_u8(sc.va + WB_W25_NETADDR_INFO_SIZE + 2u64),
+        ))
     }
     fn dde_init_service(cb_va: u64, flags: u32) -> Result<u32, u32> {
         let .Some(sc) = wb_scratch_alloc(4u64) else { return .Err(0x4005u32) }

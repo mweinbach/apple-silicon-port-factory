@@ -4,6 +4,22 @@
 /// `win32-com-shell`, `win32-shell32-core` (`0x19`), or `win32-shell32-c` (`0x1B`).
 namespace win32_shard_shell
 
+priv const WB_S32B_HWND_TAG: u64 = 0x57u64 << 56u32
+
+/// Resolve a full `HWND` or a 32-bit `DWORD`-truncated `HWND` (as carried by
+/// `CHANGEREGISTRATION.hwnd`) by restoring `user32`'s `'W'` tag when live.
+priv fn wb_s32b_resolve_hwnd(hwnd: u64) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 || wb_is_window(hwnd) { return hwnd }
+    if hwnd <= 0xFFFF_FFFFu64 {
+        let tagged = hwnd | WB_S32B_HWND_TAG
+        if wb_is_window(tagged) { return tagged }
+    }
+    hwnd
+}
+
 priv fn wb_s32b_rect(r: (i32, i32, i32, i32)) -> win32_shell32_b.Rect {
     win32_shell32_b.Rect { left: r.0, top: r.1, right: r.2, bottom: r.3 }
 }
@@ -108,12 +124,21 @@ priv layer WaveShell32BHost(
     fn global_unlock(hglobal: u64) { let _ = wb_lg_unlock(hglobal) }
     fn sh_alloc_shared(data: [u8], pid: u32) -> u64 { wb_sh_alloc_shared(data, pid) }
     fn sh_free_shared(handle: u64, pid: u32) -> bool { wb_exp2("shlwapi.dll", "SHFreeShared", handle, pid.to_u64(), 0u64) != 0u64 }
-    fn sh_lock_shared_checked(handle: u64, pid: u32, _max_extent: u64, _require_output: bool) -> Option<(u64, u64)> {
+    fn sh_lock_shared_checked(handle: u64, pid: u32, max_extent: u64, _require_output: bool) -> Option<(u64, u64)> {
         let view = wb_exp2("shlwapi.dll", "SHLockShared", handle, pid.to_u64(), 0u64)
         if view == 0u64 { return .None }
-        let a: [u64; 1] = [view]
-        let sz = match wb_ord("shcore.dll", 185u16, a) { .Some(r) => r.r0, .None => 0u64 }
-        let eff = if sz > 0u64 { sz } else { wb_heap_size(view) ?? 0u64 }
+        let ms = wb3a_mapping_size(handle)
+        let eff = if ms != std.u64.MAX {
+            ms
+        } else {
+            let a: [u64; 1] = [view]
+            let sz = match wb_ord("shcore.dll", 185u16, a) { .Some(r) => r.r0, .None => 0u64 }
+            if sz > 0u64 { sz + 4u64 } else { wb_heap_size(view) ?? 0u64 }
+        }
+        if max_extent > 0u64 && eff > max_extent {
+            let _ = wb_exp1("shlwapi.dll", "SHUnlockShared", view, 0u64)
+            return .None
+        }
         .Some((view, eff))
     }
     fn sh_unlock_shared(view_va: u64) -> bool { wb_exp1("shlwapi.dll", "SHUnlockShared", view_va, 0u64) != 0u64 }
@@ -194,7 +219,7 @@ priv layer WaveShell32BHost(
         wb_reg_set_key_value_w(root, .Some(subkey.clone()), .Some(name.clone()), kind, data)
     }
     fn reg_open_key_ex_w(root: u64, subkey: str, access: u32) -> (u32, u64) { wb_reg_open_w(root, .Some(subkey.clone()), access) }
-    fn reg_create_inheriting_w(root: u64, subkey: str, access: u32) -> (u32, u64) { wb_reg_create_w(root, subkey, access, 0u32) }
+    fn reg_create_inheriting_w(root: u64, subkey: str, access: u32) -> (u32, u64) { wb_reg_create_inheriting_w(root, subkey, access, true) }
     fn reg_close_key(hkey: u64) -> u32 { wb_reg_close(hkey) }
     fn reg_enum_key_ex_w(hkey: u64, index: u32) -> win32_shell32_b.HostStrResult {
         let (st, u) = wb_reg_enum_key_w(hkey, index)
@@ -365,7 +390,7 @@ priv layer WaveShell32BHost(
     }
     fn next_change_id() -> u32 { wb4c_next_change_id() }
 
-    fn is_window(hwnd: u64) -> bool { wb_is_window(hwnd) }
+    fn is_window(hwnd: u64) -> bool { wb_is_window(wb_s32b_resolve_hwnd(hwnd)) }
     fn is_window_visible(hwnd: u64) -> bool { wb_exp1("user32.dll", "IsWindowVisible", hwnd, 0u64) != 0u64 }
     fn get_parent(hwnd: u64) -> u64 { wb_exp1("user32.dll", "GetParent", hwnd, 0u64) }
     fn get_window_rect(hwnd: u64) -> Option<win32_shell32_b.Rect> {
@@ -374,8 +399,11 @@ priv layer WaveShell32BHost(
     fn get_client_rect(hwnd: u64) -> Option<win32_shell32_b.Rect> {
         match wb_get_rect(hwnd, true) { .Some(r) => .Some(wb_s32b_rect(r)), .None => .None }
     }
-    fn get_window_thread_id(hwnd: u64) -> u64 { wb_get_wtpid(hwnd).0.to_u64() }
-    fn get_window_gen(hwnd: u64) -> u64 { if wb_is_window(hwnd) { hwnd } else { 0u64 } }
+    fn get_window_thread_id(hwnd: u64) -> u64 { wb_get_wtpid(wb_s32b_resolve_hwnd(hwnd)).0.to_u64() }
+    fn get_window_gen(hwnd: u64) -> u64 {
+        let resolved = wb_s32b_resolve_hwnd(hwnd)
+        if wb_is_window(resolved) { resolved } else { 0u64 }
+    }
     fn get_window_text_w(hwnd: u64) -> Option<Vec<u16>> { wb_get_window_text_units(hwnd, 4096u64) }
     fn get_focus() -> u64 { wb_fwd0(port_wave_abi.WAVE_OP_USER32_WINDOW_QUERY, 15u64, 0u64) }
     fn set_focus(hwnd: u64) -> u64 { wb_fwd1(port_wave_abi.WAVE_OP_USER32_WINDOW_MUTATE, 7u64, hwnd, 0u64) }
@@ -419,12 +447,12 @@ priv layer WaveShell32BHost(
         wb_u16(wb_fwd1(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 2u64, sc.va, 0u64))
     }
     fn unregister_class_atom(atom: u16) -> bool { wb_fwd2(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 4u64, atom.to_u64(), 0u64, 0u64) != 0u64 }
-    fn send_message_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 1u64, hwnd, msg.to_u64(), wp, lp.cast_unsigned(), 0u64).cast_signed() }
-    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, hwnd, msg.to_u64(), wp, lp.cast_unsigned(), 0u64).cast_signed() }
+    fn send_message_a(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 1u64, wb_s32b_resolve_hwnd(hwnd), msg.to_u64(), wp, lp.cast_unsigned(), 0u64).cast_signed() }
+    fn send_message_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 0u64, wb_s32b_resolve_hwnd(hwnd), msg.to_u64(), wp, lp.cast_unsigned(), 0u64).cast_signed() }
     fn send_message_timeout_w(hwnd: u64, msg: u32, wp: u64, lp: i64, flags: u32, timeout_ms: u32) -> i64 {
         let .Some(sc) = wb_scratch_alloc(8u64) else { return 0i64 }
         defer wb_scratch_free(sc)
-        let a: [u64; 7] = [hwnd, msg.to_u64(), wp, lp.cast_unsigned(), flags.to_u64(), timeout_ms.to_u64(), sc.va]
+        let a: [u64; 7] = [wb_s32b_resolve_hwnd(hwnd), msg.to_u64(), wp, lp.cast_unsigned(), flags.to_u64(), timeout_ms.to_u64(), sc.va]
         wb_exp_r0("user32.dll", "SendMessageTimeoutW", a, 0u64).cast_signed()
     }
     fn def_window_proc_w(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 { wb_fwd4(port_wave_abi.WAVE_OP_USER32_CLASS_OP, 5u64, hwnd, msg.to_u64(), wp, lp.cast_unsigned(), 0u64).cast_signed() }
@@ -690,9 +718,16 @@ priv layer WaveShell32BHost(
         let sf_in: u64 = if must_exist { 0x0100_0000u64 } else { 0u64 }
         let a: [u64; 5] = [sc.va + 16u64, 0u64, sc.va, sf_in, sc.va + 8u64]
         let hr = wb_i32(wb_exp_r0("shell32.dll", "SHParseDisplayName", a, WB_E_NOTIMPL.cast_unsigned().to_u64()))
-        if hr < 0i32 { return .Err(hr) }
-        let pidl_va = port_guest_mem.GuestMemSys.rd_u64(sc.va)
-        let attrs = port_guest_mem.GuestMemSys.rd_u32(sc.va + 8u64)
+        let pidl_va: u64 = if hr >= 0i32 {
+            port_guest_mem.GuestMemSys.rd_u64(sc.va)
+        } else if !must_exist {
+            let sp = wb_exp1("shell32.dll", "SHSimpleIDListFromPath", sc.va + 16u64, 0u64)
+            if sp == 0u64 { return .Err(hr) }
+            sp
+        } else {
+            return .Err(hr)
+        }
+        let attrs = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u32(sc.va + 8u64) } else { 0u32 }
         let bytes = wb_s32b_read_pidl_bytes(pidl_va)
         let _ = wb_exp1("shell32.dll", "ILFree", pidl_va, 0u64)
         if bytes.is_empty() { .Err(WB_E_FAIL) } else { .Ok { pidl: move bytes, attrs } }

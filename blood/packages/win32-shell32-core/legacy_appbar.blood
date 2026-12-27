@@ -321,6 +321,23 @@ pub fn forget_appbar(mut state: Shell32CoreState, hwnd: u64) needs { Shell32Core
     appbar_post(cbs, ABN_POSCHANGED)
 }
 
+/// Drop any registered appbar or autohide entry whose window has been destroyed.
+priv fn appbar_prune_dead(mut state: Shell32CoreState) needs { Shell32CoreHost } {
+    let dead: Vec<u64> = []
+    for i in 0u64..state.appbars.len() {
+        let h = state.appbars[i].hwnd
+        if !Shell32CoreHost.is_window(h) && !dead.contains(h) { dead.push(h) }
+    }
+    for i in 0u64..state.autohides.len() {
+        let h = state.autohides[i].hwnd
+        if !Shell32CoreHost.is_window(h) && !dead.contains(h) { dead.push(h) }
+    }
+    if state.active_appbar is .Some(a) {
+        if !Shell32CoreHost.is_window(a) && !dead.contains(a) { dead.push(a) }
+    }
+    for i in 0u64..dead.len() { forget_appbar(mut state, dead[i]) }
+}
+
 pub fn appbar_taskbar() -> Option<(u64, u32, ShellRect)> needs { Shell32CoreHost } {
     let hwnd = Shell32CoreHost.find_window_w("Shell_TrayWnd")
     if hwnd == 0u64 { return .None }
@@ -342,6 +359,7 @@ pub fn appbar_taskbar_message(
     msg: u32,
     data_va: u64,
 ) -> u64 needs { port_guest_mem.GuestMemSys, Shell32CoreHost } {
+    appbar_prune_dead(mut state)
     let .Some((hwnd, edge, rect)) = appbar_taskbar() else { return 0u64 }
     if msg == ABM_GETTASKBARPOS {
         if !writable(data_va + 20u64, 20u64) { return 0u64 }
@@ -381,6 +399,7 @@ pub fn shell_app_bar_message(
     if !readable(data_va, APPBARDATA_SIZE) || (rd_u32(data_va) ?? 0u32).to_u64() < APPBARDATA_SIZE {
         return 0u64
     }
+    appbar_prune_dead(mut state)
     if msg == ABM_GETTASKBARPOS || msg == ABM_GETSTATE || msg == ABM_SETSTATE {
         return appbar_taskbar_message(mut state, msg, data_va)
     }

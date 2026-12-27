@@ -1064,6 +1064,98 @@ priv fn s32c_link_remove_u(psl: u64, sig: u32) -> i32 needs {
     }
 }
 
+priv fn s32c_sh_wait_for_file_to_open_u(
+    pidl: u64,
+    flags: u32,
+    timeout: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Shell32CHost, Shell32CStateLease } {
+    if flags == 0u32 || (flags & ((WOPO_CREATE | WOPO_DEC | WOPO_INC) ^ 0xFFFF_FFFFu32)) != 0u32 {
+        set_last_error(ERR_INVALID_FLAGS)
+        return WIN32_FALSE
+    }
+    let .Some(pb) = read_pidl_checked(pidl, WAITOP_MAX_PIDL_BYTES) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(key) = wait_file_key_from_bytes(pb) else {
+        set_last_error(ERR_INVALID_PARAMETER)
+        return WIN32_FALSE
+    }
+    let .Some(st) = Shell32CStateLease.take() else {
+        set_last_error(ERR_NOT_FOUND)
+        return WIN32_FALSE
+    }
+    let event_id: u64 = 0u64
+    let cancel_id: u64 = 0u64
+    let lookup_err: u32 = 0u32
+    if st.open_files.get_view_str(key) is .Some(existing) {
+        event_id = existing.event_id
+        cancel_id = existing.cancel_id
+    } else if (flags & WOPO_CREATE) != 0u32 {
+        if st.open_files.len() >= MAX_PENDING_WAITS {
+            lookup_err = ERR_NOT_ENOUGH_QUOTA
+        } else {
+            match wait_create_entry() {
+                .Ok(e) => {
+                    event_id = e.event_id
+                    cancel_id = e.cancel_id
+                    st.open_files.insert(key.clone(), move e)
+                }
+                .Err(code) => { lookup_err = code }
+            }
+        }
+    } else {
+        lookup_err = ERR_NOT_FOUND
+    }
+    Shell32CStateLease.put(move st)
+    if lookup_err != 0u32 {
+        set_last_error(lookup_err)
+        return WIN32_FALSE
+    }
+
+    // Release `Shell32CStateLease` across the blocking wait so peer threads can
+    // call `SignalFileOpen` or `SHWaitOp_Operate` without hitting `BUSY`.
+    let outcome: u8 = if (flags & WOPO_INC) == 0u32 {
+        0u8
+    } else {
+        let wr = Shell32CHost.wait_for_event_or_cancel(event_id, cancel_id, timeout)
+        if wr == 0u32 {
+            0u8
+        } else if wr == 1u32 {
+            if Shell32CHost.wait_for_event_or_cancel(event_id, 0u64, 0u32) == 0u32 { 0u8 } else { 1u8 }
+        } else if wr == 0x0102u32 {
+            2u8
+        } else {
+            1u8
+        }
+    }
+
+    if (flags & WOPO_DEC) != 0u32 {
+        let removed: Option<WaitEntry> = .None
+        if Shell32CStateLease.take() is .Some(st2) {
+            if st2.open_files.remove(key) is .Some(entry) {
+                let e = entry
+                if e.event_id == event_id && e.cancel_id == cancel_id {
+                    if e.ref_count > 1u32 {
+                        e.ref_count -= 1u32
+                        st2.open_files.insert(key.clone(), e)
+                    } else {
+                        removed = .Some(e)
+                    }
+                } else {
+                    st2.open_files.insert(key.clone(), e)
+                }
+            }
+            Shell32CStateLease.put(move st2)
+        }
+        if removed is .Some(rem) { wait_finish_removed(rem) }
+    }
+
+    if outcome == 0u8 { return WIN32_TRUE }
+    set_last_error(if outcome == 2u8 { ERR_TIMEOUT } else { ERR_NOT_FOUND })
+    WIN32_FALSE
+}
+
 /// Dispatch callback-invoking `win32_shell32_c` tokens under `Shell32CStateLease`.
 pub fn try_dispatch_unlocked(
     va: u64,
@@ -1089,7 +1181,7 @@ pub fn try_dispatch_unlocked(
     }
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
     match id {
-        19u32 | 20u32 | 21u32 | 35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 57u32 | 62u32 | 67u32 | 69u32 | 70u32 | 89u32 | 92u32 | 93u32 => {
+        19u32 | 20u32 | 21u32 | 35u32 | 37u32 | 41u32 | 47u32 | 51u32 | 52u32 | 57u32 | 62u32 | 67u32 | 69u32 | 70u32 | 87u32 | 89u32 | 92u32 | 93u32 => {
             let .Some(probe) = Shell32CStateLease.take() else { return .StateUnavailable }
             let dead = probe.destroyed
             Shell32CStateLease.put(move probe)
@@ -1112,6 +1204,7 @@ pub fn try_dispatch_unlocked(
         67u32 => .Handled(s32c_psxa_collect_u(a.rcx, .Some(low_u32(a.rdx)), a.r8, a.r9).to_u64())
         69u32 => { s32c_sh_update_image_u(a.rcx, false, low_u32(a.rdx).cast_signed(), low_u32(a.r8), low_u32(a.r9).cast_signed()); .Handled(0u64) }
         70u32 => { s32c_sh_update_image_u(a.rcx, true, low_u32(a.rdx).cast_signed(), low_u32(a.r8), low_u32(a.r9).cast_signed()); .Handled(0u64) }
+        87u32 => .Handled(i32_to_u64(s32c_sh_wait_for_file_to_open_u(a.rcx, low_u32(a.rdx), low_u32(a.r8))))
         89u32 => .Handled(i32_to_u64(s32c_map_idlist_async_u(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64))))
         92u32 => .Handled(s32c_psxa_create_ex_u(a.rcx, a.rdx, low_u32(a.r8), a.r9))
         93u32 => .Handled(i32_to_u64(s32c_file_icon_init_u(low_u32(a.rcx).cast_signed())))

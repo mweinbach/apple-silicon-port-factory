@@ -203,19 +203,17 @@ priv fn repl_query_feature_state(
     if prod_va == 0u64 || feat_va == 0u64 { return INSTALLSTATE_INVALIDARG }
     let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
     let .Some(feat) = read_text_opt(feat_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
-    let .Some(code) = pack_guid(prod) else { return INSTALLSTATE_INVALIDARG }
-    let scope = match scope_locate(code) {
-        .Ok(s) => move s
-        .Err(e) => return if e == ERROR_UNKNOWN_PRODUCT { INSTALLSTATE_UNKNOWN } else { INSTALLSTATE_INVALIDARG }
-    }
-    match reg_feature_state(mut state, prod, .None, scope.context, feat) {
-        .Ok(st) => st
-        .Err(e) => {
-            if e == ERROR_UNKNOWN_PRODUCT || e == ERROR_UNKNOWN_FEATURE { INSTALLSTATE_UNKNOWN }
-            else if e == ERROR_BAD_CONFIGURATION { INSTALLSTATE_BADCONFIG }
-            else { INSTALLSTATE_INVALIDARG }
+    let .Some(_code) = pack_guid(prod) else { return INSTALLSTATE_INVALIDARG }
+    let contexts: [u32; 3] = [1u32, 2u32, 4u32]
+    for ctx in contexts {
+        match reg_feature_state(mut state, prod, .None, ctx, feat) {
+            .Ok(st) => return st
+            .Err(e) => {
+                if e == ERROR_BAD_CONFIGURATION { return INSTALLSTATE_BADCONFIG }
+            }
         }
     }
+    INSTALLSTATE_UNKNOWN
 }
 
 priv fn repl_get_user_info(

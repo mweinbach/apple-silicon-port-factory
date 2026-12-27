@@ -50,6 +50,19 @@ test "shlwapi_b_lease_dispatch_fallback_busy_and_put" {
             assert try_dispatch_unlocked(etw_va, zero) is .Handled(_)
             assert try_dispatch_unlocked(tramp_va, zero) is .Handled(0u64)
             assert try_dispatch_unlocked(work_va, zero) is .Handled(0u64)
+            let w25_ids: [u64; 5] = [113u64, 114u64, 123u64, 199u64, 200u64]
+            for i in 0u64..5u64 {
+                assert !(try_dispatch_unlocked(DISPATCH_BASE + w25_ids[i] * DISPATCH_STRIDE, zero) is .Fallback)
+            }
+            let wait_wrap_va = VTABLE_BASE + VT_WAIT_CB_WRAPPER.to_u64() * DISPATCH_STRIDE
+            let help_wrap_va = VTABLE_BASE + VT_HELP_WRAPPER_PROC.to_u64() * DISPATCH_STRIDE
+            let help_unm_va = VTABLE_BASE + VT_HELP_UNMATCHED_PROC.to_u64() * DISPATCH_STRIDE
+            assert try_dispatch_unlocked(wait_wrap_va, zero) is .Handled(0u64)
+            assert !(try_dispatch_unlocked(help_wrap_va, zero) is .Fallback)
+            assert !(try_dispatch_unlocked(help_unm_va, zero) is .Fallback)
+            let bogus_wait = Win64Args.from_host_call(WAIT_HANDLE_BASE | 99u64, 0u64, 0u64, 0u64, 0u64)
+            assert try_dispatch_unlocked(DISPATCH_BASE + 114u64 * DISPATCH_STRIDE, bogus_wait) is .Handled(0u64)
+            assert get_last_error() == ERR_OBJECT_NOT_FOUND
         }
         let rem = std.sync.Shared.with_mutex(box) { mut opt => std.mem.take(mut opt) }
         drop_lease_box(move box)

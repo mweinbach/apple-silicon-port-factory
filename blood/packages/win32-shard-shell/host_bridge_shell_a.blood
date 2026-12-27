@@ -12,6 +12,23 @@ priv fn wb_s32c_ascii_upper(b: u8) -> u8 {
     if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
 }
 
+priv fn wb_s32a_starts_with_ascii_ci(s: str, pfx: str) -> bool {
+    let plen = pfx.len()
+    if s.len() < plen { return false }
+    for i in 0u64..plen {
+        if wb_s32c_ascii_upper(s.byte(i)) != wb_s32c_ascii_upper(pfx.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn wb_s32a_is_host_root(root: str) -> bool {
+    if root.is_empty() { return true }
+    for i in 0u64..root.len() {
+        if root.byte(i) != 0x2Fu8 { return false }
+    }
+    true
+}
+
 priv fn wb_s32c_monitor_rect(hmon: u64) -> win32_shell32_core.ShellRect needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
@@ -175,9 +192,31 @@ priv layer WaveShell32CoreHost: win32_shell32_core.Shell32CoreHost needs {
     }
     fn list_mounts() -> Vec<(str, str)> { wbc_list_mounts() }
     fn check_local_mount(win_path: str, _for_output: bool) -> win32_shell32_core.HostMountCheck {
+        let mounts = wbc_list_mounts()
+        let best_len: u64 = 0u64
+        let best_pfx = ""
+        let best_root = ""
+        for m in mounts {
+            let pfx = m.0
+            let plen = pfx.len()
+            if plen == 0u64 || win_path.len() < plen || plen < best_len { continue }
+            if !wb_s32a_starts_with_ascii_ci(win_path, pfx) { continue }
+            if win_path.len() > plen && win_path.byte(plen) != 0x5Cu8 { continue }
+            best_len = plen
+            best_pfx = pfx.clone()
+            best_root = m.1.clone()
+        }
+        if best_len == 0u64 {
+            return win32_shell32_core.HostMountCheck { ok: false, win32_error: WB_ERR_PATH_NOT_FOUND }
+        }
+        if !best_root.starts_with("/") || wb_s32a_is_host_root(best_root) {
+            return win32_shell32_core.HostMountCheck { ok: false, win32_error: WB_ERR_ACCESS_DENIED }
+        }
         let (err, opt) = wb_vfs_resolve(win_path, 0u64)
         match opt {
-            .Some(host_path) => win32_shell32_core.HostMountCheck { ok: true, win32_error: 0u32, mount_prefix: "", host_path: move host_path }
+            .Some(host_path) => win32_shell32_core.HostMountCheck {
+                ok: true, win32_error: 0u32, mount_prefix: move best_pfx, host_path: move host_path,
+            }
             .None => win32_shell32_core.HostMountCheck { ok: false, win32_error: err }
         }
     }

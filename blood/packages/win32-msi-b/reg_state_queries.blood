@@ -156,16 +156,14 @@ pub fn reg_feature_state(
     }
     let pin = MsiBHost.offline_context_pin_acquire(false)
     if pin != ERROR_SUCCESS { return .Err(pin) }
-    let res = if cache_lookup(mut state, ctx, user, code, feature) is .Some(hit) {
-        .Ok(hit)
-    } else {
-        let snap_r = state.reg_gen
-        let snap_c = state.cfg_gen
-        let computed = read_feature_state_uncached(mode, user, code, feature)
-        if computed is .Ok(val) {
-            cache_store_if_fresh(mut state, ctx, user, code, feature, val, snap_r, snap_c)
-        }
-        computed
+    // Always query live registry state (matching MSI 3.1+ semantics and
+    // cross-shard `advapi32` mutations/overrides), while keeping the bounded
+    // FIFO cache populated for generation tracking.
+    let snap_r = state.reg_gen
+    let snap_c = state.cfg_gen
+    let res = read_feature_state_uncached(mode, user, code, feature)
+    if res is .Ok(val) {
+        cache_store_if_fresh(mut state, ctx, user, code, feature, val, snap_r, snap_c)
     }
     MsiBHost.offline_context_pin_release()
     res
