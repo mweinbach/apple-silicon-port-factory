@@ -16,7 +16,7 @@ priv fn w26_tid_key() -> u64 needs { port_guest_mem.GuestMemSys } {
 
 priv fn w26d_save_hw_dpi_once(
     h: RunnerHandle,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal } {
     if w25_shared_get(0x260E_0014u64, 0u64) is .Some((v, _)) && v != 0u64 { return }
     let mons = with_uga_slot(h) { mut slot =>
         if !slot.is_empty() { win32_user_gdi_advapi.get_monitors(slot[0]) } else { [] }
@@ -64,14 +64,14 @@ priv fn w26d_is_thread_alive(
     alive
 }
 
-priv fn w26d_flag_set(kind: u64, key: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26d_flag_set(kind: u64, key: u64) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     w25_shared_get(kind, key) is .Some((v, _)) && v != 0u64
 }
 
 priv fn w26d_has_pointer_wake(
     tid: u64,
     eff_mask: u32,
-) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     if (eff_mask & 0x1000u32) != 0u32
         && (w26d_flag_set(T4S_SHK_W26_DELEGATE_QUEUED, tid)
             || w26d_flag_set(T4S_SHK_W26_CAPTURE_PENDING, tid))
@@ -86,12 +86,12 @@ priv fn w26d_has_pointer_wake(
     false
 }
 
-priv fn w26d_peek_needs_post() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26d_peek_needs_post() -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     if w26d_flag_set(T4S_SHK_W26_DELEGATE_ACTIVE, 0u64) { return true }
     w25_with_t4s<bool>({ mut st => !st.ptr_msg_frames.is_empty() }) ?? false
 }
 
-priv fn w26d_flush_palm_expired(h: RunnerHandle) needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26d_flush_palm_expired(h: RunnerHandle) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !w26d_flag_set(T4S_SHK_W26_PALM_ACTIVE, 0u64) { return }
     let .Some(pg) = acquire_burst_page(h) else { return }
     defer release_burst_page(h, pg)
@@ -104,7 +104,7 @@ priv fn w26d_flush_palm_expired(h: RunnerHandle) needs { RunnerHostServices, Run
     }
 }
 
-priv fn w26d_sync_cap_pending_tids(tids: [u32]) needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26d_sync_cap_pending_tids(tids: [u32]) needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return }
     defer close_wave_host_ctx(move ctx)
     t4s_w26f_sync_cap_pending(ctx, tids)
@@ -174,7 +174,7 @@ priv fn w26d_pump_delegate(
     min_v: u32,
     max_v: u32,
     rm_u32: u32,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if out_msg_va == 0u64 { return .None }
     if !w26d_flag_set(T4S_SHK_W26_DELEGATE_QUEUED, tid32.to_u64()) { return .None }
     let has_normal = with_uga_slot(h) { mut slot =>
@@ -255,7 +255,7 @@ priv fn w26d_peek_pre(
 priv fn w26d_peek_pointer_removed(
     _h: RunnerHandle,
     msg_va: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let tid32 = w26_tid_key().to_u32()
     let hwnd = port_guest_mem.GuestMemSys.rd_u64(msg_va)
     let msg = port_guest_mem.GuestMemSys.rd_u32(msg_va + 8u64)
@@ -308,7 +308,7 @@ priv fn w26d_peek_pointer_removed(
 priv fn w26d_on_window_destroyed(
     h: RunnerHandle,
     hwnd: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let any_palm = w26d_flag_set(T4S_SHK_W26_PALM_ACTIVE, 0u64)
     let any_edgy = w26d_flag_set(T4S_SHK_W26_EDGY_ACTIVE, 0u64)
     let any_del = w26d_flag_set(T4S_SHK_W26_DELEGATE_ACTIVE, 0u64)

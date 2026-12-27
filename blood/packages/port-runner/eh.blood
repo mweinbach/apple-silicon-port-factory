@@ -131,7 +131,6 @@ priv fn eh_lookup_fn(
     hist_va: u64,
 ) -> Option<(u64, u64, u64, pe_image.RuntimeFunction)> needs {
     RunnerHostServices,
-    RunnerBaseLayers,
     x86_eh.GuestDispatch,
 } {
     let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) } else { return .None }
@@ -1051,7 +1050,7 @@ priv fn eh_on_cross_search_bridge(
 priv fn eh_on_cross_unwind_bridge(
     h: RunnerHandle,
     bva: u64,
-) needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+) needs { RunnerHostServices, win32_crt.CrtAllocator, x86_eh.GuestDispatch } {
     let info: Option<(i32, bool)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
         let r = win32_crt.crt_cxx_cross_catch_bridge_unwind(mut crt, bva)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }
@@ -1101,7 +1100,7 @@ priv fn eh_resolve_synth_copy_and_vtbl(
 priv fn eh_pop_and_destroy_active_cxx_mode(
     h: RunnerHandle,
     in_use: bool,
-) needs { RunnerHostServices, RunnerBaseLayers, x86_eh.GuestDispatch } {
+) needs { RunnerHostServices, win32_crt.CrtAllocator, x86_eh.GuestDispatch } {
     let popped: Option<(win32_crt.ActiveCxxException, bool)> = if std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_CRT, ri_h.crt) }) is .Some(crt) {
         let out = win32_crt.crt_cxx_pop_and_check_destroy(mut crt, in_use)
         put_slot_with(h, SLOT_CRT, move crt) { ri_h, sg_h => put_slot_staged(ri_h.crt, sg_h) }

@@ -16,7 +16,7 @@ priv fn wdh_ext_bcrypt(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> Option<u64> needs { RunnerBaseLayers } {
+) -> Option<u64> needs { ExtDispatch } {
     match ExtDispatch.call_ext_cold(.Bcrypt(va), rcx, rdx, r8, r9, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) {
         .Continue(rax) => .Some(rax)
         _ => .None
@@ -662,7 +662,7 @@ priv fn wdh_cab_file_id(h: RunnerHandle, win_path: str) -> Option<(u32, u64)> ne
     .Some((attrs, if id == 0u64 { 1u64 } else { id }))
 }
 
-priv fn wdh_cab_put_dir(tok: u64, win_dir: str) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn wdh_cab_put_dir(tok: u64, win_dir: str) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     let dh = rhc_direct_handle()
     if dh == 0u64 { return false }
     let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return false }
@@ -681,7 +681,7 @@ priv fn wdh_cab_put_dir(tok: u64, win_dir: str) -> bool needs { RunnerHostServic
     }
 }
 
-priv fn wdh_cab_get_dir(tok: u64) -> Option<str> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn wdh_cab_get_dir(tok: u64) -> Option<str> needs { RunnerHostServices, RunnerThreadLocal } {
     let dh = rhc_direct_handle()
     if dh == 0u64 { return .None }
     let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return .None }
@@ -1095,7 +1095,7 @@ priv layer RunnerCryptoSec3Host(
 /// mirror (written by `wkernel` at key `0`, value = `EXECUTION_STATE` `u32`).
 priv const WDH_SHK_SYS_EXEC_STATE: u64 = 0x2501_0022u64
 
-priv fn wdh_read_sys_exec_state() -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn wdh_read_sys_exec_state() -> u32 needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return 0u32 }
     defer close_wave_host_ctx(move ctx)
     let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
@@ -1115,7 +1115,7 @@ priv fn wdh_call_nt_power_info_exec_state(
     in_len_raw: u64,
     out_buf: u64,
     rsp: u64,
-) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u64 needs { RunnerHostServices, RunnerThreadLocal } {
     if in_buf != 0u64 || u32_lo(in_len_raw) != 0u32 {
         return win32_dbghelp_imm.STATUS_INVALID_PARAMETER.cast_unsigned().to_u64()
     }

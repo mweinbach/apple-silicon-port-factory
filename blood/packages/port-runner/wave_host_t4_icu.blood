@@ -534,7 +534,7 @@ priv fn runner_set_thread_description(
     h: RunnerHandle,
     th: u64,
     desc_va: u64,
-) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u64 needs { RunnerHostServices, RunnerThreadLocal } {
     let tid: u32 = if th == win32_abi_core.CURRENT_THREAD_HANDLE {
         win32_user_gdi_advapi.current_tid().to_u32()
     } else if is_thread_handle(th) {
@@ -607,7 +607,7 @@ priv fn runner_xmsg_enqueue(
     owner_tid: u64,
     cur_tid: u64,
     move payload: Vec<u8>,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
     defer close_wave_host_ctx(move ctx)
     let dh = shard_table_direct_handle(ctx.shards)
@@ -649,7 +649,7 @@ priv fn runner_try_xthread_send_message(
     wp: u64,
     lp: u64,
     wide: bool,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers, std.sys.Clock, win32_user_gdi_advapi.GuestWndProc } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch, std.sys.Clock, win32_user_gdi_advapi.GuestWndProc } {
     if hwnd == 0u64 { return .None }
     let cur_tid = win32_user_gdi_advapi.current_tid()
     let owner_tid: u64 = with_uga_slot(h) { mut slot =>
@@ -707,7 +707,7 @@ priv fn runner_try_xthread_send_message(
 
 priv fn runner_drain_xthread_send_msgs(
     h: RunnerHandle,
-) -> bool needs { RunnerHostServices, RunnerBaseLayers, win32_user_gdi_advapi.GuestWndProc } {
+) -> bool needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch, win32_user_gdi_advapi.GuestWndProc } {
     let cur_tid = win32_user_gdi_advapi.current_tid()
     if cur_tid == 0u64 { return false }
     let .Some((_, _, raw)) = w2d_shared_take(W25_SHK_XMSG_QUEUE, cur_tid) else { return false }

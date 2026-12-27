@@ -4704,7 +4704,7 @@ priv fn w25_is_reg_handle(h: u64) -> bool {
 
 priv fn w25_ntdll_c_internal(
     op: u64, a0: u64, a1: u64, a2: u64, a3: u64, rsp: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     for _ in 0u32..500u32 {
         if call_shard_internal(WSHARD_NTDLL, W25_SHK_NTDLL_C_GATE, W25_NTDLL_C_INTERNAL_BASE, op, a0, a1, a2, a3, rsp) is .Some(v) {
             return .Some(v)
@@ -4716,7 +4716,7 @@ priv fn w25_ntdll_c_internal(
 
 priv fn w25_k32e_internal(
     op: u64, a0: u64, a1: u64, a2: u64, a3: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     for _ in 0u32..500u32 {
         if call_shard_internal(WSHARD_KERNEL, W25_SHK_K32E_GATE, W25_K32E_INTERNAL_BASE, op, a0, a1, a2, a3, 0u64) is .Some(v) {
             return .Some(v)
@@ -4726,7 +4726,7 @@ priv fn w25_k32e_internal(
     .None
 }
 
-priv fn w25_ntdll_c_on_thread_exit(tid: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_ntdll_c_on_thread_exit(tid: u64) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let _ = w25_ntdll_c_internal(1u64, tid, 0u64, 0u64, 0u64, 0u64)
 }
 
@@ -4791,7 +4791,7 @@ priv fn w25_wait_lpc_port_unlocked(
     raw_h: u64,
     timeout_ms: u32,
     alertable: u32,
-) -> WaitResult needs { RunnerHostServices, RunnerBaseLayers } {
+) -> WaitResult needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let has_deadline = timeout_ms != INFINITE_MS
     let start_ns = if has_deadline && timeout_ms > 0u32 { std.sys.Clock.now() } else { 0u64 }
     let deadline_ns = std.u64.saturating_add(start_ns, std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
@@ -4828,7 +4828,7 @@ priv fn w25_nt_create_passive_image_section(
     page_protect: u32,
     alloc_attrs: u32,
     file_h: u64,
-) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u32 needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if out_va == 0u64 || (try port_guest_mem.rd_u64(out_va)).is_err() { return 0xC000_0005u32 }
     if (alloc_attrs & (0xFFFF_FFFFu32 ^ 0x0900_0000u32)) != 0u32 { return 0xC000_000Du32 }
     if file_h == 0u64 || file_h == std.u64.MAX { return 0xC000_0024u32 }
@@ -4894,7 +4894,7 @@ priv fn w25_nt_create_passive_image_section(
 
 priv fn w25_passive_duplicate(
     h: RunnerHandle, src_h: u64, desired: u32, inherit: bool, options: u32, dst_va: u64,
-) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u32 needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let .Some(page) = acquire_burst_page(h) else { return 0xC000_0017u32 }
     defer release_burst_page(h, page)
     port_guest_mem.GuestMemSys.wr_u64(page.0 + 0x20u64, dst_va)
@@ -4906,7 +4906,7 @@ priv fn w25_passive_duplicate(
 
 priv fn w25_passive_query_proc(
     h: RunnerHandle, proc_h: u64, class: u32, out_va: u64, len: u64, ret_va: u64,
-) -> Option<u32> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u32> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let page = acquire_burst_page(h)?
     defer release_burst_page(h, page)
     port_guest_mem.GuestMemSys.wr_u64(page.0 + 0x20u64, len)
@@ -4923,7 +4923,7 @@ priv fn w25_tp_pool_max(h: RunnerHandle, pool: u64) -> u32 needs { port_guest_me
     max_t
 }
 
-priv fn w25_tp_pool_acquire(h: RunnerHandle, pool: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_tp_pool_acquire(h: RunnerHandle, pool: u64) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     if pool == 0u64 { return true }
     let max_t = w25_tp_pool_max(h, pool)
     if max_t == 0u32 { return true }
@@ -4983,7 +4983,7 @@ priv fn w25_tp_may_run_long(
 
 priv fn wait_tp_work_inflight_ex(
     h: RunnerHandle, pwk: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if pwk == 0u64 { return }
     loop {
         if is_process_exiting(h) { return }
@@ -5020,7 +5020,7 @@ priv fn w25_run_tp_work_item(
     }
 }
 
-priv fn w25_spawn_tp_io_drain(h: RunnerHandle, pio: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_spawn_tp_io_drain(h: RunnerHandle, pio: u64) -> bool needs { RunnerHostServices } {
     runner_try_send_spawn(h, .TpWork { cb: 0u64, ctx: 0u64, pwk: pio, group: 0u64 })
 }
 
@@ -5074,7 +5074,7 @@ priv fn w25_run_tp_io_worker(
     }
 }
 
-priv fn w25_vcon_kbhit(sh: u64) -> Option<i32> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_vcon_kbhit(sh: u64) -> Option<i32> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !w25_is_vcon_handle(sh, true) { return .None }
     if com_shared_lookup(W25_SHK_VCON_TAIL_B, sh) is .Some((_, n)) && n > 0u64 { return .Some(1i32) }
     if com_shared_lookup(W25_SHK_VCON_TAIL_W, sh) is .Some((_, n)) && n > 0u64 { return .Some(1i32) }
@@ -5082,7 +5082,7 @@ priv fn w25_vcon_kbhit(sh: u64) -> Option<i32> needs { RunnerHostServices, Runne
     .Some(if v != 0u64 { 1i32 } else { 0i32 })
 }
 
-priv fn w25_vcon_read_byte(h: RunnerHandle, sh: u64) -> Option<Result<Option<u8>, i32>> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_vcon_read_byte(h: RunnerHandle, sh: u64) -> Option<Result<Option<u8>, i32>> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !w25_is_vcon_handle(sh, true) { return .None }
     if com_shared_lookup(W25_SHK_VCON_TAIL_B, sh) is .Some((packed, n)) && n > 0u64 {
         let b = (packed & 0xFFu64).to_u8()
@@ -5106,7 +5106,7 @@ priv fn w25_vcon_read_byte(h: RunnerHandle, sh: u64) -> Option<Result<Option<u8>
     .Some(.Ok(.Some(b0)))
 }
 
-priv fn w25_vcon_read_wide(h: RunnerHandle, sh: u64) -> Option<Result<Option<u16>, i32>> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_vcon_read_wide(h: RunnerHandle, sh: u64) -> Option<Result<Option<u16>, i32>> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !w25_is_vcon_handle(sh, true) { return .None }
     if com_shared_lookup(W25_SHK_VCON_TAIL_W, sh) is .Some((packed, n)) && n > 0u64 {
         let w = (packed & 0xFFFFu64).to_u16()
@@ -5126,7 +5126,7 @@ priv fn w25_vcon_read_wide(h: RunnerHandle, sh: u64) -> Option<Result<Option<u16
     .Some(.Ok(.Some(w0)))
 }
 
-priv fn w25_vcon_write_bytes(h: RunnerHandle, sh: u64, bytes: [u8]) -> Option<Result<u64, i32>> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_vcon_write_bytes(h: RunnerHandle, sh: u64, bytes: [u8]) -> Option<Result<u64, i32>> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !w25_is_vcon_handle(sh, false) { return .None }
     let .Some(page) = acquire_burst_page(h) else { return .Some(.Err(win32_crt.ENOMEM)) }
     defer release_burst_page(h, page)
@@ -5144,7 +5144,7 @@ priv fn w25_vcon_write_bytes(h: RunnerHandle, sh: u64, bytes: [u8]) -> Option<Re
     .Some(.Ok(off))
 }
 
-priv fn w25_vcon_write_wide(h: RunnerHandle, sh: u64, units: [u16]) -> Option<Result<u64, i32>> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_vcon_write_wide(h: RunnerHandle, sh: u64, units: [u16]) -> Option<Result<u64, i32>> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !w25_is_vcon_handle(sh, false) { return .None }
     let .Some(page) = acquire_burst_page(h) else { return .Some(.Err(win32_crt.ENOMEM)) }
     defer release_burst_page(h, page)
@@ -5184,7 +5184,7 @@ priv fn w25_is_debug_obj_handle(h: u64) -> bool {
     (h & W25_PFX_MASK) == W25_PFX_DEBUG_OBJ
 }
 
-priv fn w25_ntdll_core_close_debug(hobj: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_ntdll_core_close_debug(hobj: u64) -> bool needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     for _ in 0u32..500u32 {
         if call_shard_internal(WSHARD_NTDLL, W25_SHK_NTDLL_CORE_GATE, W25_NTDLL_CORE_INTERNAL_BASE, 0u64, hobj, 0u64, 0u64, 0u64, 0u64) is .Some(v) {
             return v != 0u64
@@ -5244,7 +5244,7 @@ priv fn w25_is_bind_io_tag(pwk: u64) -> bool {
 
 priv fn w25_spawn_bind_io_cb(
     h: RunnerHandle, cb: u64, nt_status: u64, bytes: u64, ov: u64,
-) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     if cb == 0u64 { return true }
     let seq_key = wave_shared_handle_key(W25_SHK_BIND_IO_SEQ, 0u64)
     let pwk: u64 = com_with_shared { mut tbl =>
@@ -5688,7 +5688,7 @@ priv fn t4_ke_duplicate(
     desired_access: u32,
     inherit: bool,
     options: u32,
-) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u32 needs { RunnerHostServices, RunnerThreadLocal } {
     if (options & (0xFFFF_FFFFu32 ^ 7u32)) != 0u32 { return 0xC000_000Du32 }
     let (src_ok, dst_ok) = with_nt_slot(h) { mut slot =>
         if slot is .Some(nt) {
@@ -5750,7 +5750,7 @@ priv const W25_SHK_K32_OBJ_HANDLE: u64 = 0x574B_0004u64
 priv const W25_K32_OBJ_KIND_POWER: u64 = 0x101u64
 priv const W25_K32D_CLOSE_HANDLE_VA: u64 = 0xFFFF_4000_2303_0030u64
 
-priv fn w25_try_close_power_handle(hobj: u64) -> Option<bool> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_try_close_power_handle(hobj: u64) -> Option<bool> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let .Some((kind, _)) = w25_shared_get(W25_SHK_K32_OBJ_HANDLE, hobj) else { return .None }
     if kind != W25_K32_OBJ_KIND_POWER { return .None }
     com_shared_remove(W25_SHK_K32_OBJ_HANDLE, hobj)
@@ -5898,7 +5898,7 @@ priv fn t4_ke_pair_direct(
     alertable: u8,
     timeout_va: u64,
     is_release: bool,
-) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u64 needs { RunnerHostServices, RunnerThreadLocal } {
     if (key & 1u64) != 0u64 { return 0xC000_00EFu64 }
     if alertable != 0u8 { return 0xC000_00BBu64 }
     let (has_to, to_ns): (bool, u64) = if timeout_va == 0u64 {
@@ -6130,7 +6130,7 @@ priv fn t4_exec_passive_read(
     buf: u64,
     sz: u64,
     out_ret: u64,
-) -> (u64, u64, u64) needs { RunnerHostServices, RunnerBaseLayers } {
+) -> (u64, u64, u64) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let .Some(page) = acquire_burst_page(ctx.h) else { return (0u64, 0u64, 0u64) }
     defer release_burst_page(ctx.h, page)
     port_guest_mem.GuestMemSys.wr_u64(page.0 + 0x20u64, out_ret)
@@ -6199,7 +6199,7 @@ priv fn w25_rtl_query_wnf_state_data(
     }
 }
 
-priv fn w25_sync_desktop_job_restriction(restricted: bool) needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25_sync_desktop_job_restriction(restricted: bool) needs { RunnerHostServices, RunnerThreadLocal } {
     let _ = w25_with_t4s({ mut st =>
         if restricted {
             let _ = st.job_restricted.insert(win32_user_gdi_advapi.HWND_DESKTOP_PSEUDO)
@@ -6499,7 +6499,7 @@ priv fn w25_record_unload_event(
     base: u64,
     size: u32,
     full_path: str,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if base == 0u64 || full_path.is_empty() { return }
     let pb = std.bytes.of_str(full_path)
     let .Some(bp) = acquire_burst_page(h) else { return }
@@ -6518,7 +6518,7 @@ priv fn w25_notify_tagged_heap(
     a2: u64,
     a3: u64,
     a4: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if hh == 0u64 || com_shared_lookup(W25_SHK_HEAP_TAGGED_RT, hh).is_none() { return }
     let saved = win32_rt_base.tls_get_last_error()
     if acquire_burst_page(h) is .Some(bp) {
@@ -6627,7 +6627,7 @@ priv fn w25_vcon_file_info(
     buf_va: u64,
     buf_sz: u32,
     is_set: bool,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !w25_is_vcon_handle(fh, false) && !w25_is_vcon_handle(fh, true) { return .None }
     if cls != 12u32 { return .None }
     let skey = w25_k32e_internal(9u64, fh, 0u64, 0u64, 0u64) ?? 0u64
@@ -7202,7 +7202,7 @@ priv fn w26_decode_utf16le_no_nul(raw: [u8]) -> Option<str> {
 
 priv fn w26_call_shard_va4(
     sid: u8, va: u64, rcx: u64, rdx: u64, r8: u64, r9: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !W2Dispatch.call_w2_shard_contains(sid, va) { return .None }
     let host_ctx = RunnerThreadLocal.get_wave_ctx()
     match W2Dispatch.call_w2_shard(
@@ -7214,7 +7214,7 @@ priv fn w26_call_shard_va4(
     }
 }
 
-priv fn w26_flip_on_event_destroyed(ev_oid: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_flip_on_event_destroyed(ev_oid: u64) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if ev_oid == 0u64 { return }
     if com_shared_lookup(W26_SHK_W32U_FLIP_ENTRY, ev_oid) is .Some((id, _)) {
         com_shared_remove(W26_SHK_W32U_FLIP_ENTRY, ev_oid)
@@ -7276,7 +7276,7 @@ priv fn w26_vol_serial(dev: u64) -> u64 {
 
 priv fn w26_break_oplocks_for_host_path(
     host_path: str, access: u32, share: u32,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if host_path.is_empty() { return }
     if !W2Dispatch.call_w2_shard_contains(WSHARD_SHELL, W26_VA_SHELL_OPLOCK_NOTIFY) { return }
     let dev_lo: u64 = 0u64
@@ -7306,7 +7306,7 @@ priv fn w26_break_oplocks_for_host_path(
 
 priv fn w26_break_oplocks_for_create(
     h: RunnerHandle, name_va: u64, wide: bool, access: u32, share: u32,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let .Some((cnt, _)) = com_shared_lookup(W26_SHK_SHELL_OPLOCK_COUNT, 0u64) else { return }
     if cnt == 0u64 { return }
     let .Some(wp) = w26_read_guest_str(name_va, wide, 2048u64) else { return }
@@ -7323,7 +7323,7 @@ priv fn w26_break_oplocks_for_create(
 
 priv fn w26_break_oplocks_for_nt_oa(
     h: RunnerHandle, oa_va: u64, access: u32, share: u32,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let .Some((cnt, _)) = com_shared_lookup(W26_SHK_SHELL_OPLOCK_COUNT, 0u64) else { return }
     if cnt == 0u64 || oa_va == 0u64 { return }
     let .Some(root_h) = (try port_guest_mem.rd_u64(oa_va + 8u64)).ok() else { return }
@@ -7406,7 +7406,7 @@ priv fn w26_refresh_unloaded_datafile(
 
 priv fn w26_open_passive_process(
     h: RunnerHandle, pid: u64, desired: u32, inherit: bool,
-) -> Option<(u32, u64)> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<(u32, u64)> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if pid == 0u64 || pid > 0xFFFF_FFFFu64 { return .None }
     let .Some(bp) = acquire_burst_page(h) else { return .None }
     defer release_burst_page(h, bp)
@@ -7651,7 +7651,7 @@ priv fn w26_wait_tp_group_inflight(h: RunnerHandle, group: u64, cancel_pending: 
 
 priv fn w26_set_threadpool_wait(
     h: RunnerHandle, pwa: u64, wait_h: u64, timeout_va: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, win32_abi_core.RuntimeClock } {
     if pwa == 0u64 { return }
     let timeout_ms = if wait_h == 0u64 {
         0u32
@@ -7688,7 +7688,7 @@ priv fn w26_set_threadpool_wait(
 
 priv fn w26_wait_tp_wait_callbacks(
     h: RunnerHandle, pwa: u64, cancel_pending: u32,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if pwa == 0u64 { return }
     if cancel_pending != 0u32 {
         let _ = w26_tp_wait_bump_gen(h, pwa)
@@ -8095,7 +8095,7 @@ priv fn w26_complete_dir_watch(
 
 priv fn w26_run_dir_watch_worker(
     h: RunnerHandle, tag: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices } {
     let info_opt: Option<(str, i32, i32, Map<str, (u64, u64)>)> = with_meta(h) { mut m =>
         if m.dir_watches.remove(tag) is .Some(w) {
             if !w.cancelled && !w.done {
@@ -8597,7 +8597,7 @@ priv fn w26_mm_complete_ov(h: RunnerHandle, ov: u64, status: u32, info: u64) nee
 
 priv fn w26_mm_ioctl(
     h: RunnerHandle, mh: u64, code: u32, inp: u64, in_len: u32, out: u64, out_len: u32, ret_va: u64, ov_va: u64,
-) -> u32 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u32 needs { RunnerHostServices, RunnerThreadLocal } {
     let acc_opt = with_meta(h) { m => m.mountmgr_handles.lookup(mh) }
     let .Some(acc) = acc_opt else {
         win32_rt_base.tls_set_last_error(6u32)
@@ -8887,7 +8887,7 @@ priv fn w26_wait_sync_mailslot_read(
 
 priv fn w26_signal_and_wait_passive(
     h: RunnerHandle, h_sig: u64, h_wait: u64, timeout_ms: u32, alertable: u32,
-) -> WaitResult needs { RunnerHostServices, RunnerBaseLayers } {
+) -> WaitResult needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     match w25_ntdll_c_internal(2u64, h_wait, 0u64, 0u64, 0u64, 0u64) {
         .Some(4u64) => {
             win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_ACCESS_DENIED)
@@ -8941,7 +8941,7 @@ priv fn w26_k32_should_notify_sync(id: u32, ok_nonzero: bool) -> bool {
 
 priv fn w26_check_msg_wait_passive(
     h: RunnerHandle, count: u32, handles_va: u64,
-) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+) -> bool needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     for pi in 0u64..count.to_u64() {
         let phb: [u8; 8] = [0u8; 8]
         let .Some(sva) = (try std.u64.checked_add(handles_va, pi * 8u64)).ok() else { break }

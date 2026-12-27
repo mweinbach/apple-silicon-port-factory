@@ -35,7 +35,7 @@ priv fn w26_dxva2_pre_dispatch(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal } {
     if did == 8u64 {
         if rdx == 0u64 || r8 == 0u64 || r9 == 0u64 {
             win32_rt_base.tls_set_last_error(87u32)
@@ -76,7 +76,7 @@ priv fn w26_dxva2_post_dispatch(
     rcx: u64,
     rdx: u64,
     r8: u64,
-) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(did) = w26_dxva2_id(va) else { return false }
     if (rax & 0xFFFF_FFFFu64) == 0u64 { return true }
     if did == 3u64 && (rdx & 0xFFFF_FFFFu64) >= 1u64 && r8 != 0u64 && rcx != 0u64 {
@@ -116,7 +116,7 @@ priv fn w3c_call_gdid2d(
     x1: u64,
     x2: u64,
     x3: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !W2Dispatch.call_w2_shard_contains(WSHARD_GDID2D, va) {
         return .None
     }
@@ -175,7 +175,7 @@ priv fn w3c_gdiplus_pre_dispatch(
     x1: u64,
     x2: u64,
     x3: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if w26_dxva2_id(va) is .Some(did) {
         return w26_dxva2_pre_dispatch(did, rcx, rdx, r8, r9)
     }
@@ -198,7 +198,7 @@ priv fn w3c_gdiplus_post_dispatch(
     rdx: u64,
     r8: u64,
     r9: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if w26_dxva2_post_dispatch(va, rax, rcx, rdx, r8) { return }
     if (rax & 0xFFFF_FFFFu64) != 0u64 { return }
     let .Some(id) = w3c_gdiplus_id(va) else { return }
@@ -216,7 +216,7 @@ priv fn w3c_usp10_pre_dispatch(
     r8: u64,
     r9: u64,
     rsp: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if va < win32_media_extra.DISPATCH_BASE { return .None }
     let delta = va - win32_media_extra.DISPATCH_BASE
     if (delta & (win32_media_extra.DISPATCH_STRIDE - 1u64)) != 0u64 { return .None }

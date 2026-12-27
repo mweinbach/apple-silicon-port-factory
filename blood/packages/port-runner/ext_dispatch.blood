@@ -2367,7 +2367,7 @@ priv fn take_or_init_msvcp(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> Result<win32_msvcp.MsvcpState, DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Result<win32_msvcp.MsvcpState, DispatchAction> needs { RunnerHostServices } {
     match std.sync.Shared.with(h.inner, { ri_h => take_lazy(ri_h.ext.msvcp) }) {
         .Ready(s) => .Ok(move s)
         .Init => {
@@ -2417,7 +2417,7 @@ priv fn dispatch_ext_msvcp_mtx_wait(
     r8: u64,
     r9: u64,
     is_timed: bool,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs { RunnerHostServices, win32_abi_core.RuntimeClock } {
     let st = move init_st
     let has_dl = false
     let target_hns: i64 = 0i64
@@ -2507,7 +2507,7 @@ priv fn dispatch_ext_msvcp_cnd_wait(
     r8: u64,
     r9: u64,
     is_timed: bool,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs { RunnerHostServices, win32_abi_core.RuntimeClock } {
     let st = move init_st
     let target_hns: i64 = 0i64
     if is_timed {
@@ -2612,7 +2612,7 @@ priv fn dispatch_ext_msvcp_direct_wait_loop(
     timeout_ms: u32,
     returns_bool: bool,
     timeout_reason: str,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs { RunnerHostServices } {
     let has_dl = timeout_ms != win32_abi_core.INFINITE
     let dl_ns = if has_dl {
         std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms.to_u64(), 1_000_000u64))
@@ -2667,7 +2667,7 @@ priv fn dispatch_ext_msvcp_atomic_wait(
     cmp: u64,
     size: u64,
     timeout_ms: u32,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs { RunnerHostServices } {
     let st = move init_st
     let prep = win32_msvcp.atomic_wait_direct_begin(mut st, storage, cmp, size, timeout_ms)
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
@@ -2687,7 +2687,7 @@ priv fn dispatch_ext_msvcp_exec_wait_uchar(
     move init_st: win32_msvcp.MsvcpState,
     addr: u64,
     val: u8,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs { RunnerHostServices } {
     let st = move init_st
     let prep = win32_msvcp.execution_wait_on_uchar_begin(mut st, addr, val)
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
@@ -2852,7 +2852,7 @@ priv fn dispatch_ext_msvcp_concrt_ev_wait(
     rdx: u64,
     r8: u64,
     r9: u64,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs { RunnerHostServices } {
     let timeout_ms = (rdx & 0xFFFF_FFFFu64).to_u32()
     let st = move init_st
     let first = win32_msvcp.concrt_event_try_wait(mut st, rcx, true)
@@ -2975,7 +2975,7 @@ priv fn dispatch_ext_msvcp_concrt_cv_wait(
     r8: u64,
     r9: u64,
     is_timed: bool,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs { RunnerHostServices } {
     let st = move init_st
     let prep_opt = win32_msvcp.concrt_cv_wait_begin(mut st, rcx, rdx)
     put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
@@ -3059,7 +3059,7 @@ priv fn dispatch_ext_msvcp_thrd_sleep(
     h: RunnerHandle,
     move init_st: win32_msvcp.MsvcpState,
     xt_va: u64,
-) -> DispatchAction needs { RunnerHostServices, RunnerBaseLayers } {
+) -> DispatchAction needs { RunnerHostServices, win32_abi_core.RuntimeClock } {
     let utc_off = win32_msvcp.msvcp_utc_offset_ticks(init_st)
     put_lazy_with(h, move init_st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.msvcp, sg_h) }
     let .Some((sec, nsec)) = read_msvcp_xtime(xt_va) else { return .Continue { rax: 0u64 } }

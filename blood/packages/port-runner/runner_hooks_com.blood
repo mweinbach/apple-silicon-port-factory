@@ -252,7 +252,7 @@ priv fn call_shard_internal(
     a2: u64,
     a3: u64,
     rsp: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let va = base_va + op * 16u64
     if !W2Dispatch.call_w2_shard_contains(sid, va) { return .None }
     let host_ctx = RunnerThreadLocal.get_wave_ctx()
@@ -279,7 +279,7 @@ priv fn call_combase_internal(
     a2: u64,
     a3: u64,
     rsp: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     call_shard_internal(WSHARD_COMBASE, COM_KIND_CB_HOST_GATE, COM_CB_INTERNAL_BASE, op, a0, a1, a2, a3, rsp)
 }
 
@@ -288,7 +288,7 @@ priv fn call_ole_internal(
     a0: u64,
     a1: u64,
     rsp: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     call_shard_internal(WSHARD_OLE, COM_KIND_OLE_HOST_GATE, COM_OLE_INTERNAL_BASE, op, a0, a1, 0u64, 0u64, rsp)
 }
 
@@ -736,7 +736,7 @@ priv fn com_try_surrogate_factory(
     local: bool,
     out_slot_va: u64,
     rsp: u64,
-) -> Result<u64, i32> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Result<u64, i32> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if !local || (clsctx & win32_com_shell.CLSCTX_LOCAL_SERVER) == 0u32 { return .Ok(0u64) }
     port_guest_mem.GuestMemSys.wr_u64(out_slot_va, 0u64)
     let local_u64: u64 = if local { 1u64 } else { 0u64 }
@@ -1017,7 +1017,7 @@ priv fn com_try_malloc_spy(
     rdx: u64,
     r8: u64,
     rsp: u64,
-) -> Option<DispatchAction> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<DispatchAction> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if com_shared_lookup(COM_KIND_CB_MALLOC_SPY, 0u64).is_none() { return .None }
     let is_exp = id == win32_com_shell.EXP_CO_TASK_MEM_ALLOC
         || id == win32_com_shell.EXP_CO_TASK_MEM_REALLOC

@@ -75,14 +75,14 @@ priv fn w26_monitor_work_origin(
     (wx, wy)
 }
 
-priv fn w26_sprite_is_active() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_sprite_is_active() -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     match w25_shared_get(W26_SHK_SPRITE_ACTIVE, 0u64) {
         .Some((sp, bm)) => sp != 0u64 || bm != 0u64
         .None => false
     }
 }
 
-priv fn w26_sprite_owns_bitmap(hbm: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_sprite_owns_bitmap(hbm: u64) -> bool needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if hbm == 0u64 { return false }
     let saved = win32_rt_base.tls_get_last_error()
     let owned = (w2d_call_gdi_a(W26_VA_WIN32U_SPRITE_OWNS_BM, hbm, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
@@ -215,7 +215,7 @@ priv fn w26_begin_paint_post(
     hwnd: u64,
     ps_va: u64,
     hdc: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let saved = win32_rt_base.tls_get_last_error()
     w2d_ensure_uga_surface(h, hdc)
     if !w2d_is_gdi_a_locked() {
@@ -240,13 +240,13 @@ priv fn w26_end_paint_post(
     win32_rt_base.tls_set_last_error(saved)
 }
 
-priv fn w26_on_msg_pump_entered() needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_on_msg_pump_entered() needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let saved = win32_rt_base.tls_get_last_error()
     let _ = w2d_call_gdi_a(W26_VA_WIN32U_ON_MSG_PUMP, 0u64, 0u64, 0u64, 0u64, 0u64)
     win32_rt_base.tls_set_last_error(saved)
 }
 
-priv fn w26_has_active_filter() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_has_active_filter() -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     if w25_shared_get(W26_SHK_ACT_FILTER_CNT, 0u64) is .Some((cnt, _)) {
         cnt > 0u64
     } else {
@@ -254,7 +254,7 @@ priv fn w26_has_active_filter() -> bool needs { RunnerHostServices, RunnerBaseLa
     }
 }
 
-priv fn w26_is_filtered_window(hwnd: u64) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_is_filtered_window(hwnd: u64) -> bool needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if hwnd == 0u64 || !w26_has_active_filter() { return false }
     let saved = win32_rt_base.tls_get_last_error()
     let skip = (w2d_call_gdi_a(W26_VA_WIN32U_FILTER_SKIP, hwnd, 0u64, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
@@ -266,7 +266,7 @@ priv fn w26_resolve_next_fg(
     h: RunnerHandle,
     exclude: u64,
     cur_nfg: u64,
-) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u64 needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let chosen = cur_nfg
     let saved = win32_rt_base.tls_get_last_error()
     let has_filter = w26_has_active_filter()
@@ -309,7 +309,7 @@ priv fn w26_destroy_window_post(
     h: RunnerHandle,
     hwnd: u64,
     was_fg: bool,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if hwnd == 0u64 { return }
     let saved = win32_rt_base.tls_get_last_error()
     let _ = w2d_shared_take(W26_SHK_WIN_BAND, hwnd)
@@ -333,7 +333,7 @@ priv fn w26_get_gui_thread_info_post(
     h: RunnerHandle,
     tid_arg: u64,
     gui_va: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if gui_va == 0u64 { return }
     let saved = win32_rt_base.tls_get_last_error()
     let cur_caret = port_guest_mem.GuestMemSys.rd_u64(gui_va + 48u64)
@@ -436,7 +436,7 @@ priv fn w26_signal_input_event(
 priv fn w26_on_xthread_send_enter(
     sender_tid_u64: u64,
     hwnd: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal } {
     let tid = (sender_tid_u64 & 0xFFFF_FFFFu64).to_u32()
     if tid == 0u32 { return .None }
     w25_with_t4s<Option<u64>>({ mut st =>
@@ -449,7 +449,7 @@ priv fn w26_on_xthread_send_enter(
 priv fn w26_on_xthread_send_exit(
     sender_tid_u64: u64,
     prev: Option<u64>,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal } {
     let tid = (sender_tid_u64 & 0xFFFF_FFFFu64).to_u32()
     if tid == 0u32 { return }
     let _ = w25_with_t4s<u64>({ mut st =>
@@ -479,7 +479,7 @@ priv fn w26_drain_retired_clipboard(
 
 priv fn w26_drain_send_input_moves(
     h: RunnerHandle,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let moves = with_uga_slot(h) { mut slot =>
         if !slot.is_empty() { win32_user_gdi_advapi.t4_drain_send_input_moves(mut slot[0]) } else { [] }
     }
@@ -501,12 +501,12 @@ priv fn w26_drain_send_input_moves(
     win32_rt_base.tls_set_last_error(saved)
 }
 
-priv fn w26_mip_is_enabled() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_mip_is_enabled() -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     w25_shared_get(W26_SHK_MIP_ENABLED, 0u64).is_some()
         || w25_shared_get(W26_SHK_PTR_TIMES_ACTIVE, 0u64).is_some()
 }
 
-priv fn w26a_clear_ptr_times_for_cur_tid() needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26a_clear_ptr_times_for_cur_tid() needs { RunnerHostServices, RunnerThreadLocal } {
     if w25_shared_get(W26_SHK_PTR_TIMES_ACTIVE, 0u64).is_none() { return }
     let tid = (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
     let pfx = "$tid:"
@@ -553,7 +553,7 @@ priv fn w26_peek_promote_mouse(
 priv fn w26_apply_window_band(
     h: RunnerHandle,
     hwnd: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal } {
     if hwnd == 0u64 { return }
     let info_opt = with_uga_slot(h) { mut slot =>
         if !slot.is_empty() { win32_user_gdi_advapi.t4_window_band_info(slot[0], hwnd) } else { Option.None }
@@ -576,7 +576,7 @@ priv fn w26_apply_window_band(
 priv fn w26_read_effective_wndproc(
     h: RunnerHandle,
     hwnd: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices } {
     let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
         return .None
     }
@@ -590,7 +590,7 @@ priv fn w26_handle_gwlp_wndproc(
     id: u32,
     hwnd: u64,
     new_val: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     w26_handle_gwlp_wndproc_ex(h, id == W25B_ID_SET_WLP_W, id == W25B_ID_GET_WLP_A, hwnd, new_val)
 }
 
@@ -600,7 +600,7 @@ priv fn w26_handle_gwlp_wndproc_ex(
     want_ansi: bool,
     hwnd: u64,
     new_val: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let old_proc = w26_read_effective_wndproc(h, hwnd) ?? 0u64
     if old_proc == 0u64 { return .None }
     let saved = win32_rt_base.tls_get_last_error()
@@ -684,7 +684,7 @@ priv fn w26_wave_op_dc_window(
     h: RunnerHandle,
     hdc: u64,
     mut rep: port_wave_abi.WaveHostRep,
-) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> i32 needs { RunnerHostServices } {
     let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
         return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
     }
@@ -698,7 +698,7 @@ priv fn w26_wave_op_create_outer_dc(
     h: RunnerHandle,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
-) -> i32 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> i32 needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let hwnd = req.a0
     let ow = (req.a1 & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let oh = ((req.a1 >> 32u32) & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -725,7 +725,7 @@ priv fn w26_try_wow_control_hook(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if proc == 0u64 || w25_shared_get(W26_SHK_WOW_ACTIVE, 0u64).is_none() { return .None }
     let pg = acquire_burst_page(h)?
     defer release_burst_page(h, pg)
@@ -787,7 +787,7 @@ priv fn w26_wave_op_push_raw_hid(
 
 priv fn w26_shared_norm_rect(
     hwnd: u64,
-) -> Option<T4sRect> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<T4sRect> needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some((lo, hi)) = w25_shared_get(W25_SHK_WIN_NORM_RECT, hwnd) else { return .None }
     .Some(T4sRect {
         l: (lo & 0xFFFF_FFFFu64).to_u32().cast_signed(),
@@ -801,7 +801,7 @@ priv fn w26_restore_rect_for(
     hwnd: u64,
     cmd: u32,
     was_min: bool,
-) -> Option<T4sRect> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<T4sRect> needs { RunnerHostServices, RunnerThreadLocal } {
     if was_min && cmd == 9u32 {
         let arr = w25_with_t4s<Option<T4sRect>>({ mut st =>
             if st.win_extra.get_view(hwnd) is .Some(w) && w.has_arranged && !w.restore_max {
@@ -872,7 +872,7 @@ priv fn w26a_def_wm_copy(
     0u64
 }
 
-priv fn w26a_retire_dead_classes_post() needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26a_retire_dead_classes_post() needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return }
     let active = t4s_with_state(ctx) { mut st =>
         st.proj.base != 0u64 && !st.proj.classes.is_empty()
@@ -889,7 +889,7 @@ priv fn w26a_send_input_if_blocked(
     h: RunnerHandle,
     cnt: u64,
     inputs_va: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal } {
     if cnt == 0u64 || inputs_va == 0u64 { return .None }
     let any = w25_with_t4s<bool>({ mut st => !st.input_blocked.is_empty() }) ?? false
     if !any { return .None }
@@ -905,7 +905,7 @@ priv fn w26a_send_input_if_blocked(
 priv fn w26a_apply_cursor_live_info(
     handle: u64,
     out_va: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal } {
     if handle == 0u64 || out_va == 0u64 { return }
     let .Some((v0, v1)) = w25_shared_get(W26A_SHK_CUR_LIVE_INFO, handle) else { return }
     port_guest_mem.GuestMemSys.wr_u32(out_va + 0u64, (v0 & 0xFFFF_FFFFu64).to_u32())
@@ -973,14 +973,14 @@ priv fn w26a_maximize_window_post(
 // Wave 26 Slice 14 helpers: hotkeys, WH_MOUSE_LL, input source, glass, DPI, sprite
 // ---------------------------------------------------------------------------
 
-priv fn w26_peek_needs_tag() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_peek_needs_tag() -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     match w25_shared_get(W26_SHK_INPUT_SRC_CNT, 0u64) {
         .Some((v, _)) => v != 0u64
         .None => false
     }
 }
 
-priv fn w26_on_cursor_state_changed() needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_on_cursor_state_changed() needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if w25_shared_get(W26_SHK_GLASS_USED, 0u64) is .Some((v, _)) && v != 0u64 {
         let saved = win32_rt_base.tls_get_last_error()
         let _ = w2d_call_gdi_a(W26_VA_WIN32U_CURSOR_CHG, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -991,7 +991,7 @@ priv fn w26_on_cursor_state_changed() needs { RunnerHostServices, RunnerBaseLaye
 priv fn w26_show_cursor_post(
     h: RunnerHandle,
     rax: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let cnt = (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let vis = cnt >= 0i32
     let seed = with_uga_slot(h) { mut slot =>
@@ -1013,7 +1013,7 @@ priv fn w26_register_hotkey(
     hk_id: i32,
     mods: u32,
     vk: u32,
-) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u64 needs { RunnerHostServices, RunnerThreadLocal } {
     if hwnd != 0u64 {
         let live = with_uga_slot(h) { mut slot => !slot.is_empty() && slot[0].user32.is_live_window(hwnd) }
         if !live {
@@ -1050,7 +1050,7 @@ priv fn w26_unregister_hotkey(
     h: RunnerHandle,
     hwnd: u64,
     hk_id: i32,
-) -> u64 needs { RunnerHostServices, RunnerBaseLayers } {
+) -> u64 needs { RunnerHostServices, RunnerThreadLocal } {
     if hwnd != 0u64 {
         let live = with_uga_slot(h) { mut slot => !slot.is_empty() && slot[0].user32.is_live_window(hwnd) }
         if !live {
@@ -1071,7 +1071,7 @@ priv fn w26_unregister_hotkey(
     1u64
 }
 
-priv fn w26_unregister_hotkeys_for_hwnd(hwnd: u64) needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w26_unregister_hotkeys_for_hwnd(hwnd: u64) needs { RunnerHostServices, RunnerThreadLocal } {
     if !(w25_shared_get(W26_SHK_HOTKEY_COUNT, 0u64) is .Some((n, _)) && n > 0u64) { return }
     let pfx = "$hwnd:"
     let cnt = w25_with_t4s<u64>({ mut st =>
@@ -1100,7 +1100,7 @@ priv fn w26_mouse_ll_hook_blocks(
     mdata: u32,
     mtime: u32,
     mextra: u64,
-) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+) -> bool needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let (cx, cy) = with_uga_slot(h) { mut slot =>
         if !slot.is_empty() { win32_user_gdi_advapi.t4_cursor_pos(slot[0]) } else { (0i32, 0i32) }
     }
@@ -1141,7 +1141,7 @@ priv fn w26_enqueue_input_src(
     msg: u32,
     dev: u32,
     org: u32,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal } {
     if target_tid == 0u32 { return }
     let _ = w25_with_t4s<u64>({ mut st =>
         let q = st.input_src_q.remove(target_tid) ?? []

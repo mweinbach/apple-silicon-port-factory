@@ -65,7 +65,7 @@ priv fn w25b_win_icons_swap(
     hwnd: u64,
     kind: u64,
     icon: u64,
-) -> Option<(u64, u64, u64)> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<(u64, u64, u64)> needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
     let dh = shard_table_direct_handle(ctx.shards)
     let out: Option<(u64, u64, u64)> = if dh != 0u64 {
@@ -110,7 +110,7 @@ priv fn w25b_win_icons_install_derived(
     hwnd: u64,
     source: u64,
     copy: u64,
-) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+) -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return false }
     let dh = shard_table_direct_handle(ctx.shards)
     let installed = if dh != 0u64 {
@@ -198,7 +198,7 @@ priv fn w25b_clear_win_icons(h: RunnerHandle, hwnd: u64) needs { RunnerHostServi
 priv fn w25b_shared_get_extra(
     kind: u64,
     guest_key: u64,
-) -> Option<Vec<u8>> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<Vec<u8>> needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return .None }
     let dh = shard_table_direct_handle(ctx.shards)
     let out: Option<Vec<u8>> = if dh != 0u64 {
@@ -224,7 +224,7 @@ priv fn w25b_shared_get_extra(
     move out
 }
 
-priv fn w25b_has_any_modal_hook() -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25b_has_any_modal_hook() -> bool needs { RunnerHostServices, RunnerThreadLocal } {
     let tid32 = (win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64).to_u32()
     w25_has_hook(-1i32, tid32)
         || w25_has_hook(3i32, tid32)
@@ -269,7 +269,7 @@ priv fn w25b_clamp_shell_clip_scan(
     false
 }
 
-priv fn w25b_clamp_shell_clip(x: i32, y: i32) -> Option<(i32, i32)> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25b_clamp_shell_clip(x: i32, y: i32) -> Option<(i32, i32)> needs { RunnerHostServices, RunnerThreadLocal } {
     let raw0 = w25b_shared_get_extra(W25B_SHK_SHELL_CLIP, 0u64)?
     if raw0.len() < 8u64 { return .None }
     let cnt = w25b_rd_i32_le(raw0.view_of(), 4u64)
@@ -306,7 +306,7 @@ priv fn w25b_try_set_wlp_a_dlgproc(
     hwnd: u64,
     idx: u64,
     val: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if (idx & 0xFFFF_FFFFu64) != W25B_DWLP_DLGPROC || hwnd == 0u64 { return .None }
     let .Some(pg) = acquire_burst_page(h) else { return .None }
     defer release_burst_page(h, pg)
@@ -323,7 +323,7 @@ priv fn w25b_try_set_wlp_a_dlgproc(
 priv fn w25b_init_gdi32_palette_exports(
     h: RunnerHandle,
     gdi_base: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if gdi_base == 0u64 { return }
     let (sel_va, rel_va, changed): (u64, u64, bool) = with_mapper(h) { mut slot =>
         let .Some(m) = std.mem.take(mut slot) else { return (0u64, 0u64, false) }
@@ -472,7 +472,7 @@ priv fn w25b_track_window_dc(
     rcx: u64,
     rdx: u64,
     rax: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if w2d_is_gdi_a_locked() { return }
     if id == W2D_ID_GET_DC && rax != 0u64 && rcx != 0u64 {
         let saved = win32_rt_base.tls_get_last_error()
@@ -493,7 +493,7 @@ priv fn w25b_send_text_thunk(
     wp: u64,
     lp: u64,
     wide: bool,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     if vp == 0u64 || (msg != 0x000Cu32 && msg != 0x000Du32) { return .None }
     let saved = win32_rt_base.tls_get_last_error()
     let target_wide = (w25_call_u32(31u64, 3u64, hwnd, 0u64, 0u64, 0u64) ?? 0u64) != 0u64
@@ -793,7 +793,7 @@ priv fn w25b_shared_set_u64_both(
     kind: u64,
     guest_key: u64,
     val: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal } {
     let .Some(ctx) = wave_host_ctx_clone(RunnerThreadLocal.get_wave_ctx()) else { return }
     let dh = shard_table_direct_handle(ctx.shards)
     if dh != 0u64 {
@@ -860,7 +860,7 @@ priv fn w25b_note_send_input_move(
     }
 }
 
-priv fn w25b_shell_clip_rotation() -> Option<u32> needs { RunnerHostServices, RunnerBaseLayers } {
+priv fn w25b_shell_clip_rotation() -> Option<u32> needs { RunnerHostServices, RunnerThreadLocal } {
     let raw0 = w25b_shared_get_extra(W25B_SHK_SHELL_CLIP, 0u64)?
     if raw0.len() < 8u64 { return .None }
     let cnt = w25b_rd_i32_le(raw0.view_of(), 4u64)
@@ -930,7 +930,7 @@ priv fn w25b_post_touch_message(
     hwnd: u64,
     wp: u64,
     handle: u64,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let target_tid = with_uga_slot(h) { mut slot =>
         if !slot.is_empty() {
             match slot[0].user32.get_window(hwnd) {
@@ -1000,7 +1000,7 @@ priv fn w25b_startup_show_override(
 priv fn w25b_notify_window_created(
     h: RunnerHandle,
     hwnd: u64,
-) needs { RunnerHostServices, RunnerBaseLayers } {
+) needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch } {
     let fg = with_uga_slot(h) { mut slot =>
         if !slot.is_empty() { win32_user_gdi_advapi.t4_get_fg_hwnd(slot[0]) } else { 0u64 }
     }
@@ -1040,7 +1040,7 @@ priv fn w25b_sync_commdlg_err(
     va: u64,
     res: Option<u64>,
     err: u32,
-) -> Option<u64> needs { RunnerHostServices, RunnerBaseLayers } {
+) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal } {
     let base = win32_system_misc.DISPATCH_BASE
     let tid = win32_user_gdi_advapi.current_tid() & 0xFFFF_FFFFu64
     let tkey = if tid != 0u64 { tid } else { 1u64 }
