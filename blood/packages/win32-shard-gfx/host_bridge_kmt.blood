@@ -44,6 +44,26 @@ priv fn wh_shared_lookup(
     }
 }
 
+priv fn wh_shared_lookup_extra(
+    kind: u64,
+    key: u64,
+    cap: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = wh_last_err()
+    defer wh_set_last_err(saved)
+    let buf = Vec.zeroed_u8(cap)
+    let empty: [u8; 0] = []
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SHARED_HANDLE_LOOKUP)
+    req.a0 = kind
+    req.a1 = key
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut())
+    if rc != port_wave_abi.WAVE_HOST_OK { return .None }
+    let need = rep.out_len.to_u64()
+    if need > buf.len() { return .None }
+    .Some(buf.slice(0u64, need))
+}
+
 priv fn wh_shared_remove(
     kind: u64,
     key: u64,
@@ -363,7 +383,10 @@ priv fn wh_gdi_draw_bgra(
         dc, i32_u64(target.left), i32_u64(target.top), i32_u64(dw), i32_u64(dh),
         memdc, 0u64, 0u64, i32_u64(w), i32_u64(h), blend,
     ]
-    let ok = (wh_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 4u64, aa) ?? 0u64) != 0u64
+    let ok = match wh_call_dll("gdi32.dll", "GdiAlphaBlend", aa) {
+        .Some(r) => r != 0u64
+        .None => (wh_fwd(port_wave_abi.WAVE_OP_GDI32_BLT_OP, 4u64, aa) ?? 0u64) != 0u64
+    }
     if old != 0u64 { let ra: [u64; 2] = [memdc, old]; let _ = wh_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 0u64, ra) }
     ok
 }

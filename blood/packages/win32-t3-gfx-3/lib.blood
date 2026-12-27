@@ -68,8 +68,11 @@ pub const INTERNAL_CB_COUNT: u64 = 1u64
 /// - slot `3`: `rollback_direct_if_identity(thumb_id, identity)`
 /// - slot `4`: `prune_dead_thumbnails_retired(out_va, cap_u64)`
 /// - slot `5`: `request_iconic_for_direct(param_va)`
+/// - slot `6`: `compose_client(hwnd, dest_dc)`
+/// - slot `7`: `publish_desktop_thumbnail(hwnd, dst_lt, dst_rb, src_lt, src_rb, opacity)`
+/// - slot `8`: `remove_desktop_thumbnail(hwnd)`
 pub const INTERNAL_W25_BASE: u64 = DISPATCH_BASE + 0x0002_0000u64
-pub const INTERNAL_W25_COUNT: u64 = 6u64
+pub const INTERNAL_W25_COUNT: u64 = 9u64
 
 /// Win64 stack argument offset at `InterpStop.HostCall` (`[RSP]` = shadow home).
 pub const WIN64_HOST_CALL_STACK_OFFSET: u64 = 0x20u64
@@ -168,6 +171,7 @@ pub const DWMWA_HAS_ICONIC_BITMAP: u32 = 10u32
 pub const DWMWA_DISALLOW_PEEK: u32 = 11u32
 pub const DWMWA_EXCLUDED_FROM_PEEK: u32 = 12u32
 pub const DWMWA_CLOAK: u32 = 13u32
+pub const DWMWA_CLOAKED: u32 = 14u32
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19u32
 pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20u32
 pub const DWMWA_CAPTION_COLOR: u32 = 35u32
@@ -763,11 +767,14 @@ pub fn compose_client(
     if st.destroyed || !composition_enabled() || st.composing {
         return true
     }
-    let .Some(win) = live_window(hwnd) else { return true }
+    let .Some(win) = live_window(hwnd) else {
+        prune_dead_thumbnails(mut st)
+        return true
+    }
     st.composing = true
     let saved = get_last_error()
     let sched_guard = enter_mmcss_override(st)
-    let ok = frame_compose(st, win, dest_dc)
+    let ok = frame_compose(mut st, win, dest_dc)
         && thumb_compose(mut st, win, dest_dc)
         && iconic_compose(st, win, dest_dc)
         && contact_compose(st, win, dest_dc)

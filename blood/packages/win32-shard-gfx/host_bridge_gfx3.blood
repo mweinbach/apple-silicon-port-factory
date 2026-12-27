@@ -51,10 +51,14 @@ priv fn gfx3_get_system_metrics(
     lo_i32(wh_fwd(port_wave_abi.WAVE_OP_USER32_METRICS_SPI, 0u64, a) ?? 0u64)
 }
 
-priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
+priv layer WaveWin32T3Gfx3Host(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+): win32_t3_gfx_3.Win32T3Gfx3Host needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
+
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
         wh_probe(addr, len, write)
     }
@@ -294,10 +298,11 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         port_wave_abi.host_call(mut req, mut rep) == port_wave_abi.WAVE_HOST_OK
     }
     fn dcomp_shared_visual_placement(visual_id: u64, thumb_handle: u64) -> Option<win32_t3_gfx_3.SharedPlacement> {
-        w25_dcomp_shared_visual_placement(visual_id, thumb_handle)
+        w25_dcomp_shared_visual_placement(sh, visual_id, thumb_handle)
     }
     fn dcomp_release_shared_visual(visual_id: u64, visual_com_va: u64) {
         if visual_id != 0u64 {
+            wh_shared_remove(WH_SHK_W25_SHARED_VIS_VA, visual_id)
             let saved = wh_last_err()
             let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GPU_KMT_OP)
             req.subop = 31u64
@@ -422,6 +427,8 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         let visible = (wh_call_dll("user32.dll", "IsWindowVisible", va) ?? 0u64) != 0u64
         let maximized = (style & 0x0100_0000u32) != 0u32
         let enabled = (style & 0x0800_0000u32) == 0u32
+        let destroying = wh_shared_lookup(WH_SHK_DESTROYING, hwnd).is_some()
+            || wh_shared_lookup(WH_SHK_U32_DESTROYING, hwnd).is_some()
         .Some(win32_t3_gfx_3.WindowInfo {
             hwnd
             generation: 0u64
@@ -438,7 +445,7 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
             enabled
             native: false
             message_only: false
-            destroying: false
+            destroying
             window_band: 1u32
         })
     }
@@ -848,6 +855,19 @@ priv layer WaveWin32T3Gfx3Host: win32_t3_gfx_3.Win32T3Gfx3Host needs {
         let a: [u64; 4] = [hwnd, attr.to_u64(), sc.addr, 4u64]
         let hr = lo_i32(wh_call_va(va, a)?)
         if hr < 0i32 { .None } else { .Some(port_guest_mem.GuestMemSys.rd_u32(sc.addr)) }
+    }
+
+    fn dwm_get_accent_policy(hwnd: u64) -> Option<[u32; 4]> {
+        if hwnd == 0u64 { return .None }
+        let .Some(raw) = wh_shared_lookup_extra(WH_SHK_U32_ACCENT, hwnd, 32u64) else { return .None }
+        if raw.len() < 16u64 { return .None }
+        let bv = raw.view_of()
+        .Some([
+            std.bytes.load_u32_le(bv, 0u64),
+            std.bytes.load_u32_le(bv, 4u64),
+            std.bytes.load_u32_le(bv, 8u64),
+            std.bytes.load_u32_le(bv, 12u64),
+        ])
     }
 
     fn dwm_notify_colorization_changed(argb: u32, opaque: bool) {

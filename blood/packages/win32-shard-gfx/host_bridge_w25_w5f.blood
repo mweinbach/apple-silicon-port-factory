@@ -226,19 +226,21 @@ priv fn gfx3_decode_thumb_opts(buf: [u8], off: u64) -> Option<win32_t3_gfx_3.Thu
 }
 
 priv fn gfx3_try_internal_bridge(
+    move sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_t3_gfx_3.Win32T3Gfx3State,
     req: port_wave_abi.WaveCallReq,
 ) -> Option<port_wave_abi.WaveCallReply> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
+    defer port_wave_abi.shared_table_release(move sh)
     let base = win32_t3_gfx_3.INTERNAL_W25_BASE
     let stride = win32_t3_gfx_3.DISPATCH_STRIDE
     if req.va < base || req.va >= base + win32_t3_gfx_3.INTERNAL_W25_COUNT * stride {
         return .None
     }
     let slot = (req.va - base) / stride
-    let rax: u64 = provide { WaveWin32T3Gfx3Host } {
+    let rax: u64 = provide { WaveWin32T3Gfx3Host(sh.share()) } {
         match slot {
             0u64 => {
                 // rcx=pack(x,y), rdx=pack(w,h), r8=bits_va
@@ -313,10 +315,42 @@ priv fn gfx3_try_internal_bridge(
                 }
                 1u64
             }
+            6u64 => {
+                if win32_t3_gfx_3.compose_client(mut st, req.rcx, req.rdx) { 1u64 } else { 0u64 }
+            }
+            7u64 => {
+                let a = win32_t3_gfx_3.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+                let src_rb = a.arg(4u64)
+                let opacity = (a.arg(5u64) & 0xFFu64).to_u8()
+                let dst = win32_t3_gfx_3.Rect {
+                    left: lo32(req.rdx).cast_signed()
+                    top: lo32(req.rdx >> 32u64).cast_signed()
+                    right: lo32(req.r8).cast_signed()
+                    bottom: lo32(req.r8 >> 32u64).cast_signed()
+                }
+                let src = win32_t3_gfx_3.Rect {
+                    left: lo32(req.r9).cast_signed()
+                    top: lo32(req.r9 >> 32u64).cast_signed()
+                    right: lo32(src_rb).cast_signed()
+                    bottom: lo32(src_rb >> 32u64).cast_signed()
+                }
+                gfx3_map_desk_thumb_err(win32_t3_gfx_3.publish_desktop_thumbnail(mut st, req.rcx, dst, src, opacity))
+            }
+            8u64 => gfx3_map_desk_thumb_err(win32_t3_gfx_3.remove_desktop_thumbnail(mut st, req.rcx))
             _ => 0u64
         }
     }
     .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+}
+
+priv fn gfx3_map_desk_thumb_err(e: Option<win32_t3_gfx_3.DesktopThumbError>) -> u64 {
+    match e {
+        .None => 0u64
+        .Some(.InvalidWindow) => 1u64
+        .Some(.InvalidHandle) => 2u64
+        .Some(.NotSupported) => 3u64
+        .Some(.OutOfMemory) => 4u64
+    }
 }
 
 priv fn gfx3_is_transition_va(va: u64) -> bool {

@@ -194,6 +194,33 @@ priv fn wave_t4g_gdi_bitmap_op(
         return port_wave_abi.WAVE_HOST_OK
     }
     if req.subop == 11u64 {
+        if (req.flags & 1u16) != 0u16 {
+            let hbm = req.a0
+            if hbm == 0u64 {
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let .Some(uga) = std.sync.Shared.with(h.inner) { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) } else {
+                return port_wave_abi.WAVE_HOST_BUSY_REENTRANT
+            }
+            let colors_opt = win32_user_gdi_advapi.get_dib_colors(uga[0u64].gdi32, hbm)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            let .Some(colors) = colors_opt else {
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            if colors.is_empty() {
+                rep.r0 = 0u64
+                return port_wave_abi.WAVE_HOST_OK
+            }
+            let cnt = std.num.min(colors.len(), 256u64)
+            let raw = std.bytes.Bytes.with_capacity(cnt * 4u64)
+            for i in 0u64..cnt {
+                raw.push_u32_le(colors[i])
+            }
+            rep.r0 = cnt
+            return t4g_wr_out(req, mut rep, raw.view_of())
+        }
         let hdc = req.a0
         let w = req.a1
         let ht = req.a2

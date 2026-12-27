@@ -308,18 +308,89 @@ priv fn wb_w2f_publish_shell_clip(rotation: u32, regs: [win32_win32u_c.Rect]) ->
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    if regs.len() > 250u64 { return false }
-    let b = std.bytes.Bytes.with_capacity(8u64 + regs.len() * 16u64)
+    if regs.len() > 4096u64 { return false }
+    // `WAVE_MAX_SHARED_EXTRA` is 4096 bytes: key 0 holds `[rotation, count]` + up to 255 rects;
+    // any overflow rects are chunked (256 rects/chunk) into keys `1, 2, ...`.
+    let head_n = std.num.min(regs.len(), 255u64)
+    let b = std.bytes.Bytes.with_capacity(8u64 + head_n * 16u64)
     b.push_u32_le(rotation)
     b.push_u32_le(regs.len().to_u32())
-    for r in regs {
+    for i in 0u64..head_n {
+        let r = regs[i]
         b.push_u32_le(r.left.cast_unsigned())
         b.push_u32_le(r.top.cast_unsigned())
         b.push_u32_le(r.right.cast_unsigned())
         b.push_u32_le(r.bottom.cast_unsigned())
     }
     let raw = std.bytes.Bytes.into_vec(move b)
-    wb_shared_reg_extra_le(WB_SHK_W2F_U32_SHELL_CLIP, 0u64, 0u64, 0u64, raw.view_of())
+    if !wb_shared_reg_extra_le(WB_SHK_W2F_U32_SHELL_CLIP, 0u64, regs.len(), rotation.to_u64(), raw.view_of()) {
+        return false
+    }
+    let off = head_n
+    let chunk: u64 = 1u64
+    while off < regs.len() {
+        let take = std.num.min(regs.len() - off, 256u64)
+        let cb = std.bytes.Bytes.with_capacity(take * 16u64)
+        for i in 0u64..take {
+            let r = regs[off + i]
+            cb.push_u32_le(r.left.cast_unsigned())
+            cb.push_u32_le(r.top.cast_unsigned())
+            cb.push_u32_le(r.right.cast_unsigned())
+            cb.push_u32_le(r.bottom.cast_unsigned())
+        }
+        let craw = std.bytes.Bytes.into_vec(move cb)
+        if !wb_shared_reg_extra_le(WB_SHK_W2F_U32_SHELL_CLIP, chunk, take, off, craw.view_of()) {
+            return false
+        }
+        off += take
+        chunk += 1u64
+    }
+    while chunk <= 16u64 && wb_shared_lookup_le(WB_SHK_W2F_U32_SHELL_CLIP, chunk).is_some() {
+        wb_shared_remove_le(WB_SHK_W2F_U32_SHELL_CLIP, chunk)
+        chunk += 1u64
+    }
+    if !regs.is_empty() {
+        wb_w2f_clamp_cursor_to_rects(regs)
+    }
+    true
+}
+
+priv fn wb_w2f_clamp_cursor_to_rects(regs: [win32_win32u_c.Rect]) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let va = wb_alloc(8u64)
+    if va == 0u64 { return }
+    defer wb_free(va, 8u64)
+    if wb_i32(wb_call("user32.dll", "GetCursorPos", [va]) ?? 0u64) == 0i32 { return }
+    let cx = port_guest_mem.GuestMemSys.rd_u32(va).cast_signed()
+    let cy = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).cast_signed()
+    let has_best = false
+    let best_d: i64 = 0i64
+    let best_x = cx
+    let best_y = cy
+    for r in regs {
+        if r.right <= r.left || r.bottom <= r.top { continue }
+        let qx = std.num.clamp(cx, r.left, r.right - 1i32)
+        let qy = std.num.clamp(cy, r.top, r.bottom - 1i32)
+        let dx = qx.to_i64() - cx.to_i64()
+        let dy = qy.to_i64() - cy.to_i64()
+        let ax = if dx < 0i64 { 0i64 - dx } else { dx }
+        let ay = if dy < 0i64 { 0i64 - dy } else { dy }
+        let d = ax + ay
+        if !has_best || d < best_d {
+            has_best = true
+            best_d = d
+            best_x = qx
+            best_y = qy
+            if d == 0i64 { return }
+        }
+    }
+    if has_best && (best_x != cx || best_y != cy) {
+        let _ = wb_call("user32.dll", "SetCursorPos", [wb_i32_u64(best_x), wb_i32_u64(best_y)])
+    }
 }
 
 priv fn wb_w2f_spi_cursor_size() -> Option<u32> needs {
@@ -367,6 +438,12 @@ priv fn wb_w2f_queue_attached(tid: u32) -> i32 needs {
 } {
     let eff = if tid == 0u32 { wb_tid(0u32) } else { tid }
     if eff == 0u32 { return 0i32 }
+    let saved = win32_rt_base.tls_get_last_error()
+    let attached = wb_call("user32.dll", "IsThreadMessageQueueAttached", [eff.to_u64()])
+    win32_rt_base.tls_set_last_error(saved)
+    if attached is .Some(v) && (v & 0xFFFF_FFFFu64) != 0u64 {
+        return 1i32
+    }
     if wb_shared_lookup_le(WB_SHK_THREAD_WAIT_ATTACH, eff.to_u64()) is .Some(p) && p.0 != 0u64 {
         1i32
     } else {

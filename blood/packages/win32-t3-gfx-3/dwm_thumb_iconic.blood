@@ -683,11 +683,14 @@ pub fn dwm_unregister_thumbnail(
 
 /// `HRESULT WINAPI DwmQueryThumbnailSourceSize(HTHUMBNAIL hThumbnail, PSIZE pSize)`.
 pub fn dwm_query_thumbnail_source_size(
-    st: Win32T3Gfx3State,
+    mut st: Win32T3Gfx3State,
     handle: u64,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
-    if !thumb_is_live(st, handle) { return E_INVALIDARG }
+    if !thumb_is_live(st, handle) {
+        prune_dead_thumbnails(mut st)
+        return E_INVALIDARG
+    }
     let .Some(t) = st.thumbnails.get_view(handle) else { return E_INVALIDARG }
     let .Some((w, h)) = ep_size(t.source, t.options.client_only) else { return E_INVALIDARG }
     if !rec_out_i32_2(out_va, w, h) { return E_INVALIDARG }
@@ -708,14 +711,30 @@ pub fn dwmp_query_window_thumbnail_source_size(
 
 /// `#114` `DwmpQueryThumbnailType(hThumbnail, pType) -> HRESULT`.
 pub fn dwmp_query_thumbnail_type(
-    st: Win32T3Gfx3State,
+    mut st: Win32T3Gfx3State,
     handle: u64,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
-    if !thumb_is_live(st, handle) { return E_INVALIDARG }
+    if !thumb_is_live(st, handle) {
+        prune_dead_thumbnails(mut st)
+        return E_INVALIDARG
+    }
     let .Some(t) = st.thumbnails.get_view(handle) else { return E_INVALIDARG }
-    let kind = match ep_window(t.source) {
-        .Some(sw) => iconic_thumbnail_type(st, sw)
+    let src_opt = ep_window(t.source)
+    let is_vis = t.options.visible && t.options.opacity != 0u8
+    let kind = match src_opt {
+        .Some(sw) => {
+            if is_vis && iconic_enabled(st, sw) {
+                let needs_req = match st.iconic_windows.get_view(sw.hwnd) {
+                    .Some(c) => c.generation != sw.generation || (!c.has_thumbnail && !c.has_requested)
+                    .None => true
+                }
+                if needs_req {
+                    thumb_refresh_iconic(mut st, sw)
+                }
+            }
+            iconic_thumbnail_type(st, sw)
+        }
         .None => 0u32
     }
     if !rec_out_u32(out_va, kind) { return E_INVALIDARG }
@@ -1131,6 +1150,7 @@ priv fn thumb_item_lt(a: ThumbDrawItem, b: ThumbDrawItem) -> bool {
 }
 
 priv fn thumb_compose(mut st: Win32T3Gfx3State, dest: WindowInfo, dc: u64) -> bool needs { Win32T3Gfx3Host } {
+    prune_dead_thumbnails(mut st)
     let items: Vec<ThumbDrawItem> = Vec.new()
     for handle in st.thumbnails.keys_view() {
         let .Some(t) = st.thumbnails.get_view(handle) else { continue }

@@ -73,15 +73,20 @@ priv fn nc_rendering(st: Win32T3Gfx3State, win: WindowInfo) -> bool needs { Win3
 }
 
 priv fn dwm_cloaked(st: Win32T3Gfx3State, win: WindowInfo) -> u32 needs { Win32T3Gfx3Host } {
-    if dwm_setting(st, win, DWMWA_CLOAK) is .Some(v) {
-        if v != 0u32 { return DWM_CLOAKED_APP }
+    if dwm_setting(st, win, DWMWA_CLOAK) is .Some(v) && v != 0u32 {
+        return DWM_CLOAKED_APP
+    }
+    if dwm_setting(st, win, DWMWA_CLOAKED) is .Some(v) && v != 0u32 {
+        return v
     }
     let parent = if (win.style & WS_CHILD) != 0u32 { win.parent } else { win.owner }
     for _ in 0u32..64u32 {
         if parent == 0u64 || parent == win.hwnd { break }
         let .Some(next) = Win32T3Gfx3Host.window_info(parent) else { break }
-        if dwm_setting(st, next, DWMWA_CLOAK) is .Some(v) {
-            if v != 0u32 { return DWM_CLOAKED_INHERITED }
+        if (dwm_setting(st, next, DWMWA_CLOAK) is .Some(v) && v != 0u32)
+            || (dwm_setting(st, next, DWMWA_CLOAKED) is .Some(v2) && v2 != 0u32)
+        {
+            return DWM_CLOAKED_INHERITED
         }
         parent = if (next.style & WS_CHILD) != 0u32 { next.parent } else { next.owner }
     }

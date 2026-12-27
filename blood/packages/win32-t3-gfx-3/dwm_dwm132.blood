@@ -455,14 +455,15 @@ priv fn prune_clocks_if_full(mut st: Win32T3Gfx3State, now: i64) needs { Win32T3
     }
 }
 
-priv fn elapsed_ms_within_window(target_qpc: i64, current_qpc: i64) -> bool {
+priv fn elapsed_ms_within_window(target_qpc: i64, current_qpc: i64) -> bool needs { Win32T3Gfx3Host } {
     let abs_diff = if target_qpc >= current_qpc {
         wrap_sub64(target_qpc.cast_unsigned(), current_qpc.cast_unsigned())
     } else {
         wrap_sub64(current_qpc.cast_unsigned(), target_qpc.cast_unsigned())
     }
-    // (diff * 1000) / QPC_FREQUENCY == diff / 10_000 (exact for 10 MHz QPC).
-    (abs_diff / 10_000u64) <= ANIM_CLOCK_SET_WINDOW_MS
+    let limit = ms_to_qpc_ticks(ANIM_CLOCK_SET_WINDOW_MS.cast_signed())
+    if limit <= 0i64 { return abs_diff == 0u64 }
+    abs_diff <= limit.cast_unsigned()
 }
 
 /// `#150` `DwmpCreateAnimationClock(id: *const GUID, timeout_ms: DWORD) -> HRESULT`.

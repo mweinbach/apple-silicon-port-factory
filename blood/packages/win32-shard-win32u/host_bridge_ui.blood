@@ -234,6 +234,10 @@ priv fn wb_mon_dpi(hmon: u64) -> Option<u32> needs {
     port_wave_abi.WaveHostSys,
 } {
     if hmon == 0u64 { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    let valid = wb_mon_info(hmon).is_some()
+    win32_rt_base.tls_set_last_error(saved)
+    if !valid { return .None }
     let va = wb_alloc(8u64)
     if va == 0u64 { return .None }
     let hr = wb_i32(wb_call(
@@ -367,6 +371,7 @@ priv fn wb_window_snap_ex(
         maximized: (style & 0x0100_0000u32) != 0u32
         topmost: (exstyle & 0x0000_0008u32) != 0u32
         message_only: msg_only
+        destroying: wb6_is_window_destroying(hwnd)
         top_level: !msg_only && (parent == 0u64 || parent == desk)
         rect
         client
@@ -801,6 +806,32 @@ priv fn wb_uga_bitmap_info(hbm: u64) -> Option<win32_gdi32_a.ExternalBitmapInfo>
         is_dib
         guest_bits_va: bits_va
     })
+}
+
+priv fn wb_uga_dib_colors(hbm: u64) -> Option<Vec<u32>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hbm == 0u64 || (hbm >> 56u32) != WB_TOP_HBITMAP { return .None }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_GDI32_BITMAP_OP)
+    req.subop = 11u64
+    req.flags = 1u16
+    req.a0 = hbm
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty: [u8; 0] = []
+    let buf = Vec.zeroed_u8(1024u64)
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, empty, mut buf.view_of_mut())
+    if rc != port_wave_abi.WAVE_HOST_OK || rep.r0 == 0u64 { return .None }
+    let cnt = std.num.min(rep.r0, rep.out_len.to_u64() / 4u64)
+    if cnt == 0u64 || cnt > 256u64 { return .None }
+    let bv = buf.view_of()
+    let out = Vec.with_capacity<u32>(cnt)
+    for i in 0u64..cnt {
+        out.push(std.bytes.load_u32_le(bv, i * 4u64))
+    }
+    .Some(move out)
 }
 
 priv fn wb_uga_bitmap_read(hbm: u64) -> Option<Vec<u8>> needs {

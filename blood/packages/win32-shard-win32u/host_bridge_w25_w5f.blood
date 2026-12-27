@@ -91,6 +91,17 @@ priv fn wb5f_win32u_f_try_internal(
             }
             3u64 => {
                 win32_win32u_f.on_window_destroyed(mut st, req.rcx)
+                sh.with { tbl =>
+                    match tbl.claim<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, WB_SIB_TIMEOUT_NS) {
+                        .Claimed { lease, value } => {
+                            if !value.is_empty() {
+                                win32_win32u_d.Win32uDState.on_window_destroyed(mut value[0u64], req.rcx)
+                            }
+                            tbl.release<Vec<win32_win32u_d.Win32uDState>>(SLOT_WIN32U_D, move lease, move value)
+                        }
+                        .Invalid | .Reentrant | .Contended => {}
+                    }
+                }
                 sib_iam_window_destroyed(sh, req.rcx)
                 1u64
             }

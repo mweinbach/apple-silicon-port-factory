@@ -14,6 +14,13 @@ priv const WH_SHK_W25_WINED3D_MUTEX: u64 = 0x250D_0003u64
 priv const WH_SHK_W25_WD_DEV_ADAPTER: u64 = 0x250D_0004u64
 priv const WH_SHK_W25_WD_BLOCK_DEV: u64 = 0x250D_0005u64
 priv const WH_SHK_W25_WD_BATCH: u64 = 0x250D_0006u64
+// Reserved W25-win32u-dxgi-2 key (`0x250D_0010..=0x250D_003F`): `visual_id -> (vis_va, thumb_handle)`.
+priv const WH_SHK_W25_SHARED_VIS_VA: u64 = 0x250D_0010u64
+
+// Coordinated cross-shard keys paired with `runner_hooks_gdi` / `wuser32`.
+priv const WH_SHK_DESTROYING: u64 = 0x4750_1037u64
+priv const WH_SHK_U32_DESTROYING: u64 = 0x4750_1020u64
+priv const WH_SHK_U32_ACCENT: u64 = 0x5755_0008u64
 
 // `WAVE_OP_WIN32_COMPOSITOR_STATE` (`0x1903`) subops consumed by `W25-2F`.
 priv const W25_COMP_GDI_ON_COMPOSED_FRAME: u64 = 0xD0u64
@@ -224,14 +231,49 @@ priv fn w25_dcomp_create_shared_visual(
     }
     let hr = lo_i32(rep.r0)
     if hr < 0i32 { return .Err(hr) }
+    if rep.r2 != 0u64 && rep.r1 != 0u64 {
+        let _ = wh_shared_reg(WH_SHK_W25_SHARED_VIS_VA, rep.r2, rep.r1, thumb_handle)
+    }
     .Ok { visual_com_va: rep.r1, visual_id: rep.r2 }
 }
 
 priv fn w25_dcomp_shared_visual_placement(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     visual_id: u64,
     thumb_handle: u64,
 ) -> Option<win32_t3_gfx_3.SharedPlacement> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     if visual_id == 0u64 { return .None }
+    if wh_shared_lookup(WH_SHK_W25_SHARED_VIS_VA, visual_id) is .Some((vis_va, stored_thumb)) {
+        if vis_va != 0u64 && (thumb_handle == 0u64 || stored_thumb == 0u64 || stored_thumb == thumb_handle) {
+            let live_pl: Option<win32_t3_gfx_1.SharedVisualPlacement> = sh.with { tbl =>
+                match tbl.claim<Vec<win32_t3_gfx_1.Gfx1State>>(SLOT_T3_GFX_1, 0u64) {
+                    .Claimed { lease, value } => {
+                        let out = if !value.is_empty() {
+                            win32_t3_gfx_1.Gfx1State.dcomp_shared_visual_placement(value[0u64], vis_va)
+                        } else { .None }
+                        tbl.release<Vec<win32_t3_gfx_1.Gfx1State>>(SLOT_T3_GFX_1, move lease, move value)
+                        out
+                    }
+                    .Invalid | .Reentrant | .Contended => .None
+                }
+            }
+            if live_pl is .Some(p) {
+                return .Some(win32_t3_gfx_3.SharedPlacement {
+                    hwnd: p.hwnd
+                    topmost: p.topmost
+                    order: p.order
+                    has_clip: p.has_clip
+                    clip: win32_t3_gfx_3.Rect {
+                        left: p.clip_left, top: p.clip_top, right: p.clip_right, bottom: p.clip_bottom,
+                    }
+                    offset_x: p.ox
+                    offset_y: p.oy
+                    scale_x: p.sx
+                    scale_y: p.sy
+                })
+            }
+        }
+    }
     let rep = port_wave_abi.WaveHostRep.zero()
     let (rc, buf) = wh_kmt_buf_grow(34u64, visual_id, thumb_handle, 0u16, 40u64, 128u64, mut rep)
     if rc != port_wave_abi.WAVE_HOST_OK || buf.len() < 36u64 {

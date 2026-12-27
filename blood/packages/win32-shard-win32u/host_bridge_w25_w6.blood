@@ -7,11 +7,14 @@
 /// Zero `layer` declarations; zero `provide` inside `sh.with`; zero bit-63 tags.
 namespace win32_shard_win32u
 
-// Reserved `wwin32u` W6 shared-handle kind ID (`0x2504_00E8..=0x2504_00FF`).
+// Reserved `wwin32u` W6 shared-handle kind IDs (`0x2504_00E8..=0x2504_00FF`).
 priv const WB6_SHK_DXVA2_VCP: u64 = 0x2504_00E8u64
+priv const WB6_SHK_STARTUP_INFO_FLAGS: u64 = 0x2504_00E9u64
 
-// Coordinated cross-shard key paired with `win32_shard_user32` (`host_bridge_v2.blood`).
+// Coordinated cross-shard keys paired with `win32_shard_user32` / `runner_hooks_gdi`.
 priv const WB6_SHK_U32_TSF_AWARE: u64 = 0x5755_0002u64
+priv const WB6_SHK_DESTROYING: u64 = 0x4750_1037u64
+priv const WB6_SHK_U32_DESTROYING: u64 = 0x4750_1020u64
 
 // Internal composition-input-sink ref tag for `win32-win32u-b` objects (bit 50, not bit 63).
 priv const WB6_SINK_B_BIT: u64 = 0x0004_0000_0000_0000u64
@@ -965,4 +968,127 @@ priv fn wb6_top_level_windows() -> Vec<u64> needs {
         }
     }
     move out
+}
+
+priv fn wb6_is_window_destroying(hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    hwnd != 0u64
+        && (wb_shared_lookup_le(WB6_SHK_DESTROYING, hwnd).is_some()
+            || wb_shared_lookup_le(WB6_SHK_U32_DESTROYING, hwnd).is_some())
+}
+
+priv fn wb6_modify_startup_info_flags(mask: u32, flags: u32) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let old: u32 = match wb_shared_lookup_le(WB6_SHK_STARTUP_INFO_FLAGS, 0u64) {
+        .Some((v, _)) => wb_u32(v)
+        .None => {
+            let peb = wb_peb_va()
+            if peb != 0u64 && wb_probe(peb + 0x20u64, 8u64, false) {
+                let pp = port_guest_mem.GuestMemSys.rd_u64(peb + 0x20u64)
+                if pp != 0u64 && wb_probe(pp + 0xA4u64, 4u64, false) {
+                    port_guest_mem.GuestMemSys.rd_u32(pp + 0xA4u64)
+                } else { 0u32 }
+            } else { 0u32 }
+        }
+    }
+    // Replacement bits are ORed after clearing `mask` (matches `user32::window::startup`).
+    let next = (old & (0xFFFF_FFFFu32 ^ mask)) | flags
+    let _ = wb_shared_reg_le(WB6_SHK_STARTUP_INFO_FLAGS, 0u64, next.to_u64(), 0u64)
+    1u64
+}
+
+priv fn wb6_win32u_e_try_internal(
+    sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
+    mut st: win32_win32u_e.Win32uEState,
+    req: port_wave_abi.WaveCallReq,
+) -> Option<port_wave_abi.WaveCallReply> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let base = win32_win32u_e.INTERNAL_W25_BASE
+    let stride = win32_win32u_e.DISPATCH_STRIDE
+    if req.va < base || req.va >= base + win32_win32u_e.INTERNAL_W25_COUNT * stride {
+        return .None
+    }
+    let slot = (req.va - base) / stride
+    let rax: u64 = provide { WaveWin32uEHost(sh.share()) } {
+        match slot {
+            0u64 => wb_i32_u64(win32_win32u_e.spi_get_touchpad_parameters(
+                mut st, wb_u32(req.rcx), req.rdx,
+            ))
+            1u64 => wb_i32_u64(win32_win32u_e.spi_set_touchpad_parameters(
+                mut st, wb_u32(req.rcx), req.rdx, wb_u32(req.r8),
+            ))
+            _ => 0u64
+        }
+    }
+    .Some(port_wave_abi.WaveCallReply.continue_rax(rax))
+}
+
+priv fn wb6_discard_pointer_frame(pid: u32) -> i32 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if pid == 0u32 {
+        win32_rt_base.tls_set_last_error(87u32)
+        return 0i32
+    }
+    let cap: u32 = 32u32
+    let frame_id: u32 = 0u32
+    let hwnd_target: u64 = 0u64
+    let sib_bytes = std.bytes.Bytes.new()
+    let got_frame = false
+    for _ in 0u64..2u64 {
+        let bytes = 8u64 + cap.to_u64() * 96u64
+        let va = wb_alloc(bytes)
+        if va == 0u64 {
+            win32_rt_base.tls_set_last_error(8u32)
+            return 0i32
+        }
+        port_guest_mem.GuestMemSys.wr_u32(va, cap)
+        win32_rt_base.tls_set_last_error(0u32)
+        let ok = wb_i32(wb_call("user32.dll", "GetPointerFrameInfo", [pid.to_u64(), va, va + 8u64]) ?? 0u64) != 0i32
+        let out_cnt = port_guest_mem.GuestMemSys.rd_u32(va)
+        let le = win32_rt_base.tls_get_last_error()
+        if ok && out_cnt > 0u32 && out_cnt <= cap {
+            let n = out_cnt.to_u64()
+            for i in 0u64..n {
+                let off = va + 8u64 + i * 96u64
+                let entry_pid = port_guest_mem.GuestMemSys.rd_u32(off + 4u64)
+                let entry_fid = port_guest_mem.GuestMemSys.rd_u32(off + 8u64)
+                let entry_hwnd = port_guest_mem.GuestMemSys.rd_u64(off + 24u64)
+                if entry_pid == pid || i == 0u64 {
+                    if frame_id == 0u32 || entry_pid == pid { frame_id = entry_fid }
+                    if hwnd_target == 0u64 || entry_pid == pid { hwnd_target = entry_hwnd }
+                }
+                if entry_pid != 0u32 && entry_pid != pid {
+                    sib_bytes.push_u32_le(entry_pid)
+                }
+            }
+            wb_free(va, bytes)
+            got_frame = true
+            break
+        }
+        wb_free(va, bytes)
+        if !ok && le == 122u32 && out_cnt > cap && out_cnt <= 256u32 {
+            cap = out_cnt
+            continue
+        }
+        win32_rt_base.tls_set_last_error(if le != 0u32 { le } else { 87u32 })
+        return 0i32
+    }
+    if !got_frame {
+        win32_rt_base.tls_set_last_error(87u32)
+        return 0i32
+    }
+    let raw = std.bytes.Bytes.into_vec(move sib_bytes)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = wb3e_comp_call_in(
+        0xE0u64, 0u16, [pid.to_u64(), hwnd_target, frame_id.to_u64()], raw.view_of(), mut rep,
+    )
+    if rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64 { 1i32 } else { 0i32 }
 }

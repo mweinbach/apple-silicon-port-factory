@@ -129,6 +129,30 @@ pub fn set_frame_margins(
     S_OK
 }
 
+priv fn sync_host_accent(
+    mut st: Win32T3Gfx3State,
+    win: WindowInfo,
+) needs { Win32T3Gfx3Host } {
+    if (win.style & WS_CHILD) != 0u32 { return }
+    let .Some(policy) = Win32T3Gfx3Host.dwm_get_accent_policy(win.hwnd) else { return }
+    if policy[0] > 1u32 || (policy[1] & bitnot32(USE_BLUR_RECT)) != 0u32 || policy[3] != 0u32 {
+        return
+    }
+    let f = frame_take_or_new(mut st, win)
+    let keep_clip = f.has_accent && f.accent.has_clip && (policy[1] & USE_BLUR_RECT) != 0u32
+    let old_clip = f.accent.clip
+    if policy[0] == 1u32 {
+        f.has_accent = true
+        f.accent = DwmGradient { policy, has_clip: keep_clip, clip: old_clip }
+    } else {
+        f.has_accent = false
+        f.accent = empty_dwm_gradient()
+    }
+    if !frame_is_empty(f) {
+        st.frames.insert(win.hwnd, move f)
+    }
+}
+
 /// `#159` `DwmpUpdateAccentBlurRect(hwnd, rect: *const RECT) -> HRESULT`.
 pub fn dwmp_update_accent_blur_rect(
     mut st: Win32T3Gfx3State,
@@ -137,6 +161,7 @@ pub fn dwmp_update_accent_blur_rect(
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
     let .Some(r) = rec_in_rect(rect_va) else { return E_INVALIDARG }
     let .Some(win) = live_window(hwnd) else { return S_OK }
+    sync_host_accent(mut st, win)
     let .Some(f) = st.frames.remove(win.hwnd) else { return S_OK }
     if f.generation != win.generation || !f.has_accent || (f.accent.policy[1] & USE_BLUR_RECT) == 0u32 {
         st.frames.insert(win.hwnd, move f)
@@ -228,10 +253,11 @@ priv fn frame_background(
 }
 
 priv fn frame_compose(
-    st: Win32T3Gfx3State,
+    mut st: Win32T3Gfx3State,
     win: WindowInfo,
     dc: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys, Win32T3Gfx3Host } {
+    sync_host_accent(mut st, win)
     let .Some(fv) = st.frames.get_view(win.hwnd) else { return true }
     if fv.generation != win.generation || !nc_rendering(st, win) { return true }
     if !fv.enabled && !fv.has_accent

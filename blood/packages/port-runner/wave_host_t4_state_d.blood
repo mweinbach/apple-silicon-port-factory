@@ -385,10 +385,7 @@ priv fn t4s_dispatch_d2(
             } ?? false
             t4_ok(mut rep, if live { 1u64 } else { 0u64 })
         }
-        0xE0u64 => {
-            let _ = t4s_with_state(ctx) { mut st => let _ = st.discarded_ptrs.insert(t4s_lo32_u(req.a0)) }
-            t4_ok(mut rep, 1u64)
-        }
+        0xE0u64 => t4s_discard_pointer_frame(ctx, req, mut rep)
         0xE1u64 => {
             let prev = t4s_with_state(ctx) { mut st =>
                 let p = st.numpad_force
@@ -421,7 +418,24 @@ priv fn t4s_dispatch_d2(
         0xE5u64 => t4s_input_inject_gesture(ctx, req, mut rep)
         0xE6u64 => t4s_input_ptr_devices(ctx, req, mut rep)
         0xE7u64 => {
-            let hit = t4s_with_state(ctx) { mut st => st.ptr_times.lookup(t4s_lo32_u(req.a0)) } ?? .None
+            let pid = t4s_lo32_u(req.a0)
+            if (req.flags & 1u16) != 0u16 {
+                let avail = std.num.max(t4s_lo32_u(req.a1), 1u32)
+                let _ = t4s_with_state(ctx) { mut st =>
+                    st.ptr_times.insert(pid, (avail, req.a2, req.a3, req.a4))
+                }
+                return t4_ok(mut rep, 1u64)
+            }
+            if (req.flags & 2u16) != 0u16 {
+                let updated = t4s_with_state(ctx) { mut st =>
+                    if st.ptr_times.lookup(pid) is .Some((avail, t0, t1, _)) {
+                        st.ptr_times.insert(pid, (avail, t0, t1, req.a1))
+                        true
+                    } else { false }
+                } ?? false
+                return t4_ok(mut rep, if updated { 1u64 } else { 0u64 })
+            }
+            let hit = t4s_with_state(ctx) { mut st => st.ptr_times.lookup(pid) } ?? .None
             let .Some((avail, t0, t1, t2)) = hit else { return t4_ok(mut rep, 0u64) }
             let b = std.bytes.Bytes.with_capacity(24u64)
             b.push_u64_le(t0)
@@ -710,4 +724,170 @@ priv fn t4s_input_publish_tp(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, m
         } else { false }
     } ?? false
     t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+}
+
+priv fn t4s_spi_touchpad(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { RunnerHostServices } {
+    let act = t4s_lo32_u(req.a0)
+    // Route `SPI_{GET,SET}TOUCHPADPARAMETERS` to `win32-win32u-e` `INTERNAL_W25_BASE`
+    // (`0xFFFF_4000_5402_0000` slot 0 = get, slot 1 = set).
+    if act == 0x00AEu32 || act == 0x00AFu32 {
+        let va: u64 = if act == 0x00AEu32 { 0xFFFF_4000_5402_0000u64 } else { 0xFFFF_4000_5402_0010u64 }
+        let res = if act == 0x00AEu32 {
+            t4_call_va_args(ctx, port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT, va, [req.a1 & 0xFFFF_FFFFu64, req.a2])
+        } else {
+            t4_call_va_args(
+                ctx,
+                port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+                va,
+                [req.a1 & 0xFFFF_FFFFu64, req.a2, req.a3 & 0xFFFF_FFFFu64],
+            )
+        }
+        if res is .Some(r) {
+            if (r & 0xFFFF_FFFFu64) != 0u64 {
+                return t4_ok(mut rep, 1u64)
+            }
+            let le = win32_rt_base.tls_get_last_error()
+            let err = if le != 0u32 { le } else { 87u32 }
+            if le == 0u32 { win32_rt_base.tls_set_last_error(err) }
+            rep.win32_err = err
+            return t4_ok2(mut rep, 0u64, err.to_u64())
+        }
+    }
+    let sz = t4s_lo32_u(req.a1).to_u64()
+    if req.a2 == 0u64 || sz < 4u64 || sz > 4096u64 { return t4_ok(mut rep, 0u64) }
+    if act == 0x00AFu32 {
+        let .Some(raw) = t4s_rd_guest(req.a2, sz) else { return t4_ok(mut rep, 0u64) }
+        let _ = t4s_with_state(ctx) { mut st => st.touchpad_params = raw.clone() }
+        return t4_ok(mut rep, 1u64)
+    }
+    if act == 0x00AEu32 {
+        let stored = t4s_with_state(ctx) { mut st => st.touchpad_params.clone() } ?? []
+        let out = Vec.zeroed_u8(sz)
+        let n = std.num.min(sz, stored.len())
+        for i in 0u64..n { out[i] = stored[i] }
+        let ok = t4s_wr_guest(req.a2, out.view_of())
+        return t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
+    }
+    t4_ok(mut rep, 0u64)
+}
+
+@derive(Copy)
+priv struct T4sQueuedMsg {
+    hwnd: u64
+    msg: u32
+    wparam: u64
+    lparam: u64
+    time: u32
+    pt_x: i32
+    pt_y: i32
+}
+
+priv fn t4s_is_pointer_frame_msg(msg: u32) -> bool {
+    // Core pointer frame transitions (`WM_POINTERUPDATE`, `WM_POINTERDOWN`, `WM_POINTERUP`).
+    // Un-popped `WM_POINTERENTER`/`WM_POINTERLEAVE` from prior frames must not
+    // prematurely terminate the scan or consume a sibling pointer slot.
+    msg >= 0x0245u32 && msg <= 0x0247u32
+}
+
+priv fn t4s_discard_pointer_frame(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let pid = t4s_lo32_u(req.a0)
+    if pid == 0u32 {
+        return t4_ok(mut rep, 0u64)
+    }
+    let hwnd_target = req.a1
+    let frame_id = t4s_lo32_u(req.a2)
+    let tid = t4_cur_tid(ctx.h)
+    let dkey = (tid.to_u64() << 32u32) | frame_id.to_u64()
+    if frame_id != 0u32 {
+        let already = t4s_with_state(ctx) { mut st => st.discarded_ptrs.contains(dkey) } ?? false
+        if already {
+            return t4_ok(mut rep, 1u64)
+        }
+    }
+    let siblings: Set<u32> = Set.new()
+    if t4_read_in(req, 4096u64) is .Some(raw) {
+        let bv = raw.view_of()
+        let cnt = raw.len() / 4u64
+        for i in 0u64..cnt {
+            let sp = wave_rd_u32_le(bv, i * 4u64) ?? 0u32
+            if sp != 0u32 && sp != pid {
+                let _ = siblings.insert(sp)
+            }
+        }
+    }
+    if !siblings.is_empty() && hwnd_target != 0u64 {
+        let .Some(page) = acquire_burst_page(ctx.h) else {
+            return t4_ok(mut rep, 0u64)
+        }
+        defer release_burst_page(ctx.h, page)
+        let va = page.0
+        let saved_le = win32_rt_base.tls_get_last_error()
+        let fallback_tid = if tid == 0u32 { 1u64 } else { tid.to_u64() }
+        let drained: Vec<T4sQueuedMsg> = []
+        let _ = t4s_with_uga(ctx.h) { mut u =>
+            let eff_tid = match u.user32.get_window(hwnd_target) {
+                .Some(w) => if w.owner_tid != 0u64 { w.owner_tid } else { fallback_tid }
+                .None => fallback_tid
+            }
+            for _ in 0u64..4096u64 {
+                if win32_user_gdi_advapi.peek_message_w_for_tid(
+                    mut u.user32, eff_tid, va, 0u64, 0x0245u32, 0x0254u32, 1u32,
+                ) == 0i32 {
+                    break
+                }
+                drained.push(T4sQueuedMsg {
+                    hwnd: port_guest_mem.GuestMemSys.rd_u64(va)
+                    msg: port_guest_mem.GuestMemSys.rd_u32(va + 8u64)
+                    wparam: port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
+                    lparam: port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
+                    time: port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
+                    pt_x: port_guest_mem.GuestMemSys.rd_u32(va + 36u64).cast_signed()
+                    pt_y: port_guest_mem.GuestMemSys.rd_u32(va + 40u64).cast_signed()
+                })
+            }
+            // Stop at the first queued message for `pid` itself so subsequent
+            // frames (e.g., already-injected `WM_POINTERUP` when `GetPointerFrameInfo`
+            // only retains the latest frame) are preserved intact.
+            let cut = drained.len()
+            for i in 0u64..drained.len() {
+                let m = drained[i]
+                if t4s_is_pointer_frame_msg(m.msg)
+                    && m.hwnd == hwnd_target
+                    && (m.wparam & 0xFFFFu64).to_u32() == pid
+                {
+                    cut = i
+                    break
+                }
+            }
+            for i in 0u64..drained.len() {
+                let m = drained[i]
+                let drop_it = if i < cut && t4s_is_pointer_frame_msg(m.msg) && m.hwnd == hwnd_target {
+                    let mpid = (m.wparam & 0xFFFFu64).to_u32()
+                    mpid != pid && siblings.remove(mpid)
+                } else {
+                    false
+                }
+                if !drop_it {
+                    let _ = win32_user_gdi_advapi.post_message_with_time_for_tid(
+                        mut u.user32, eff_tid, m.hwnd, m.msg, m.wparam, m.lparam, m.time, m.pt_x, m.pt_y,
+                    )
+                }
+            }
+        }
+        win32_rt_base.tls_set_last_error(saved_le)
+    }
+    if frame_id != 0u32 {
+        let _ = t4s_with_state(ctx) { mut st => let _ = st.discarded_ptrs.insert(dkey) }
+    } else {
+        let _ = t4s_with_state(ctx) { mut st => let _ = st.discarded_ptrs.insert(pid.to_u64()) }
+    }
+    t4_ok(mut rep, 1u64)
 }

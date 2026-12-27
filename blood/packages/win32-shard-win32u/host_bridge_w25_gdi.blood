@@ -23,6 +23,8 @@ priv const WB2D_SHK_UGA_COUNTS: u64 = 0x2504_00C0u64
 priv const WB2D_SHK_RESTORE_SYNC: u64 = 0x2504_00C2u64
 priv const WB2D_SHK_GDI_A_LOCKED: u64 = 0x2504_00C4u64
 
+priv const WB2D_GDI_A_ID_GET_DIB_COLOR_TABLE: u32 = 89u32
+priv const WB2D_GDI_A_ID_GET_DIBITS: u32 = 90u32
 priv const WB2D_GDI_A_ID_GET_OBJECT_TYPE: u32 = 99u32
 priv const WB2D_GDI_A_ID_RESTORE_DC: u32 = 155u32
 priv const WB2D_GDI_A_ID_SAVE_DC: u32 = 157u32
@@ -267,7 +269,14 @@ priv fn wb2d_on_gdi_a_post(
     if win32_gdi32_a.export_id_from_va(
         win32_gdi32_a.DISPATCH_BASE, win32_gdi32_a.DISPATCH_STRIDE, req.va,
     ) is .Some(id) {
-        if id == WB2D_GDI_A_ID_GET_OBJECT_TYPE && ok32 && wb2d_is_uga_dc(req.rcx) {
+        if id == WB2D_GDI_A_ID_GET_DIBITS && ok32 && (req.rdx >> 56u32) == WB_TOP_HBITMAP {
+            wb2d_patch_uga_get_dibits_colors(req)
+        } else if id == WB2D_GDI_A_ID_GET_DIB_COLOR_TABLE && !ok32 && wb2d_is_uga_dc(req.rcx) {
+            let n = wb2d_uga_get_dib_color_table(req.rcx, wb_u32(req.rdx), wb_u32(req.r8), req.r9)
+            if n > 0u32 {
+                rep.rax = n.to_u64()
+            }
+        } else if id == WB2D_GDI_A_ID_GET_OBJECT_TYPE && ok32 && wb2d_is_uga_dc(req.rcx) {
             if wb3c_printer_load(req.rcx).is_some() {
                 rep.rax = 3u64 // OBJ_DC for printer DCs backed by `0x44` handles
             }
@@ -307,6 +316,52 @@ priv fn wb2d_on_gdi_a_post(
             wb_shared_remove_le(WB_SHK_GDI_FONT_XFORM, req.rcx)
         }
     }
+}
+
+priv fn wb2d_patch_uga_get_dibits_colors(
+    req: port_wave_abi.WaveCallReq,
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let a = win32_gdi32_a.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
+    let lpbmi = a.arg(5u64)
+    let usage = wb_u32(a.arg(6u64))
+    if usage != 0u32 || lpbmi == 0u64 || !wb_probe(lpbmi, 40u64, false) { return }
+    let bi_size = port_guest_mem.GuestMemSys.rd_u32(lpbmi).to_u64()
+    let bi_bpp = port_guest_mem.GuestMemSys.rd_u16(lpbmi + 14u64)
+    if bi_size < 40u64 || bi_size > 256u64 || (bi_bpp != 1u16 && bi_bpp != 4u16 && bi_bpp != 8u16) {
+        return
+    }
+    let .Some(colors) = wb_uga_dib_colors(req.rdx) else { return }
+    let max_n = 1u64 << bi_bpp.to_u32()
+    let n = std.num.min(colors.len(), max_n)
+    let tbl_va = lpbmi + bi_size
+    if n == 0u64 || !wb_probe(tbl_va, n * 4u64, true) { return }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(tbl_va + i * 4u64, colors[i])
+    }
+}
+
+priv fn wb2d_uga_get_dib_color_table(
+    hdc: u64,
+    start: u32,
+    count: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if count == 0u32 || out_va == 0u64 { return 0u32 }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
+    // `OBJ_BITMAP = 7`
+    let hbm = wb_fwd(port_wave_abi.WAVE_OP_GDI32_OBJECT_OP, 5u64, [hdc, 7u64]) ?? 0u64
+    let .Some(colors) = wb_uga_dib_colors(hbm) else { return 0u32 }
+    let s = start.to_u64()
+    if s >= colors.len() { return 0u32 }
+    let n = std.num.min(count.to_u64(), colors.len() - s)
+    if n == 0u64 || !wb_probe(out_va, n * 4u64, true) { return 0u32 }
+    for i in 0u64..n {
+        port_guest_mem.GuestMemSys.wr_u32(out_va + i * 4u64, colors[s + i])
+    }
+    n.to_u32()
 }
 
 priv fn wb2d_on_gdi_b_post(

@@ -205,6 +205,50 @@ pub fn Gfx1State.dcomp_latest_frame_id(st: Gfx1State) -> u64 {
 // Shared visual placement graph (`shared.rs`)
 // ---------------------------------------------------------------------------
 
+/// Public committed placement snapshot for a DirectComposition shared visual.
+@derive(Copy, Default)
+pub struct SharedVisualPlacement {
+    pub hwnd: u64 = 0u64
+    pub topmost: bool = false
+    pub order: u64 = 0u64
+    pub has_clip: bool = false
+    pub clip_left: i32 = 0i32
+    pub clip_top: i32 = 0i32
+    pub clip_right: i32 = 0i32
+    pub clip_bottom: i32 = 0i32
+    pub ox: f32 = 0.0f32
+    pub oy: f32 = 0.0f32
+    pub sx: f32 = 1.0f32
+    pub sy: f32 = 1.0f32
+}
+
+/// Query the latest committed placement for a shared `IDCompositionVisual` COM VA.
+pub fn Gfx1State.dcomp_shared_visual_placement(st: Gfx1State, vis_va: u64) -> Option<SharedVisualPlacement> {
+    if vis_va == 0u64 { return .None }
+    let .Some(vfe) = com_lookup_kind(st, vis_va, CK_DCOMP_VISUAL) else { return .None }
+    let .Some(vis) = st.dcomp_visuals.get_view(vfe.obj_id) else { return .None }
+    let .Some(dev) = st.dcomp_devices.get_view(vis.owner_dev) else { return .None }
+    let hit: Option<DcompPlacement> = match dev.committed_shared.get_cloned(vis_va) {
+        .Some(p) => .Some(p)
+        .None => if vis.has_shared_handle { dev.committed.get_cloned(vis.shared_handle) } else { .None }
+    }
+    let .Some(p) = hit else { return .None }
+    .Some(SharedVisualPlacement {
+        hwnd: p.hwnd
+        topmost: p.topmost
+        order: p.order
+        has_clip: p.has_clip
+        clip_left: p.clip.left
+        clip_top: p.clip.top
+        clip_right: p.clip.right
+        clip_bottom: p.clip.bottom
+        ox: p.ox
+        oy: p.oy
+        sx: p.sx
+        sy: p.sy
+    })
+}
+
 @derive(Copy, Default)
 priv struct DcompPlacement {
     hwnd: u64 = 0u64
@@ -284,6 +328,7 @@ priv fn dcomp_commit_graph(mut st: Gfx1State, dev_id: u32, now: i64) -> i32 {
     }
     if !has_shared { return win32_abi_core.S_OK }
     let arranged: Map<u64, DcompPlacement> = Map.new()
+    let arranged_shared: Map<u64, DcompPlacement> = Map.new()
     let starts: Vec<u32> = Vec.new()
     for ti in 0u64..target_vas.len() {
         let tva = target_vas[ti]
@@ -348,9 +393,12 @@ priv fn dcomp_commit_graph(mut st: Gfx1State, dev_id: u32, now: i64) -> i32 {
             }
             if vis.has_shared_handle {
                 if !loc_ok { return win32_abi_core.E_NOTIMPL }
-                loc_pl.order = arranged.len()
+                loc_pl.order = arranged.len() + arranged_shared.len()
                 if arranged.contains(vis.shared_handle) { return win32_abi_core.E_INVALIDARG }
                 arranged.insert(vis.shared_handle, loc_pl)
+            } else if st.dcomp_shared_visual_owners.contains(vfe.obj_id) && loc_ok {
+                loc_pl.order = arranged.len() + arranged_shared.len()
+                arranged_shared.insert(cur_va, loc_pl)
             }
             let ci = vis.children.len()
             while ci > 0u64 {
@@ -370,6 +418,7 @@ priv fn dcomp_commit_graph(mut st: Gfx1State, dev_id: u32, now: i64) -> i32 {
     }
     if st.dcomp_devices.remove(dev_id) is .Some(d) {
         d.committed = move arranged
+        d.committed_shared = move arranged_shared
         st.dcomp_devices.insert(dev_id, move d)
     }
     win32_abi_core.S_OK
@@ -896,6 +945,10 @@ priv fn dcomp_ord_1041(
         return win32_abi_core.E_OUTOFMEMORY
     }
     st.dcomp_shared_visual_owners.insert(vis_id, dev_id)
+    if st.dcomp_devices.remove(dev_id) is .Some(d) {
+        d.has_shared = true
+        st.dcomp_devices.insert(dev_id, move d)
+    }
     let sv_id = next_u64_id(mut st)
     let .Some(h) = Gfx1Host.handle_alloc_dcomp(DCOMP_HANDLE_KIND_SHARED_VISUAL, sv_id) else {
         let _ = dcomp_visual_release(mut st, vis_id)

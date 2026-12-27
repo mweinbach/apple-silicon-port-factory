@@ -81,7 +81,18 @@ priv fn t4s_dispatch_b(
         0x29u64 => t4s_dwm_caption_style(ctx, req, mut rep)
         0x2Au64 => {
             let ok = t4s_with_uga(ctx.h) { mut u => win32_user_gdi_advapi.t4_blit_window_to_dc(mut u, req.a0, req.a1) } ?? false
-            let ok2 = if ok { t4s_compose_layered_onto(ctx, req.a0, req.a1) } else { false }
+            let ok2 = if ok {
+                // `win32-t3-gfx-3` `INTERNAL_W25_BASE` slot 6 (`compose_client`).
+                match t4_call_va_args(
+                    ctx,
+                    port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+                    0xFFFF_4000_9002_0060u64,
+                    [req.a0, req.a1],
+                ) {
+                    .Some(r) => (r & 0xFFFF_FFFFu64) != 0u64
+                    .None => t4s_compose_layered_onto(ctx, req.a0, req.a1)
+                }
+            } else { false }
             t4_ok(mut rep, if ok2 { 1u64 } else { 0u64 })
         }
         0x2Bu64 => {
@@ -121,8 +132,18 @@ priv fn t4s_dispatch_b(
         0x33u64 => t4s_dwm_publish_desk_thumb(ctx, req, mut rep)
         0x34u64 => {
             if req.a0 == 0u64 { return t4_ok(mut rep, 1u64) }
-            let ok = t4s_with_state(ctx) { mut st => st.desktop_thumbs.remove(req.a0).is_some() } ?? false
-            t4_ok(mut rep, if ok { 0u64 } else { 2u64 })
+            let ok_local = t4s_with_state(ctx) { mut st => st.desktop_thumbs.remove(req.a0).is_some() } ?? false
+            // `win32-t3-gfx-3` `INTERNAL_W25_BASE` slot 8 (`remove_desktop_thumbnail`).
+            let code: u64 = match t4_call_va_args(
+                ctx,
+                port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+                0xFFFF_4000_9002_0080u64,
+                [req.a0],
+            ) {
+                .Some(r) => r & 0xFFFF_FFFFu64
+                .None => if ok_local { 0u64 } else { 2u64 }
+            }
+            t4_ok(mut rep, code)
         }
         0x35u64 => {
             if (req.flags & 1u16) != 0u16 {
@@ -996,8 +1017,18 @@ priv fn t4s_dwm_request_iconic(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq,
     t4_ok(mut rep, if ok { 1u64 } else { 0u64 })
 }
 
-priv fn t4s_dwm_publish_desk_thumb(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn t4s_dwm_publish_desk_thumb(ctx: WaveHostCtx, req: port_wave_abi.WaveHostReq, mut rep: port_wave_abi.WaveHostRep) -> i32 needs { RunnerHostServices } {
     if req.a0 == 0u64 { return t4_ok(mut rep, 1u64) }
+    // `win32-t3-gfx-3` `INTERNAL_W25_BASE` slot 7 (`publish_desktop_thumbnail`).
+    let gfx_res = t4_call_va_args(
+        ctx,
+        port_wave_abi.WAVE_OP_DISPATCH_DLL_EXPORT,
+        0xFFFF_4000_9002_0070u64,
+        [req.a0, req.a1, req.a2, req.a3, req.a4, req.a5 & 0xFFu64],
+    )
+    if gfx_res is .Some(r) && (r & 0xFFFF_FFFFu64) != 0u64 {
+        return t4_ok(mut rep, r & 0xFFFF_FFFFu64)
+    }
     let dst = t4s_unpack_rect(req.a1, req.a2)
     let src = t4s_unpack_rect(req.a3, req.a4)
     let op = (req.a5 & 0xFFu64).to_u8()
