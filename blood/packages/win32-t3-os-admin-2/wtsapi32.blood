@@ -265,6 +265,45 @@ priv fn wts_encode_str_z(s: str, wide: bool) -> Vec<u8> {
     }
 }
 
+priv fn wts_enum_sessions(
+    mut state: OsAdmin2State,
+    server: u64,
+    reserved: u32,
+    version: u32,
+    pp_info_va: u64,
+    p_count_va: u64,
+    wide: bool,
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    if reserved != 0u32 || version != 1u32 || pp_info_va == 0u64 || p_count_va == 0u64 {
+        set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
+    }
+    if wts_validate_server(state, server) is .Err(e) {
+        set_last_error(e); return WIN32_FALSE
+    }
+    let console_id = wts_current_sid()
+    let svc_name = OsAdmin2Host.winstation_name(0u32) ?? "Services"
+    let con_name = OsAdmin2Host.winstation_name(console_id) ?? "Console"
+    let svc_b = wts_encode_str_z(svc_name, wide)
+    let con_b = wts_encode_str_z(con_name, wide)
+    let hdr_bytes: u64 = 2u64 * 24u64 // WTS_SESSION_INFO{A,W} = 24 bytes
+    let base = heap_alloc_mem(mut state, hdr_bytes + svc_b.len() + con_b.len(), true)
+    if base == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
+    let p_svc = base + hdr_bytes
+    let p_con = p_svc + svc_b.len()
+    let _ = guest_write_bytes(p_svc, svc_b.view_of())
+    let _ = guest_write_bytes(p_con, con_b.view_of())
+    let _ = guest_wr_u32(base, 0u32)
+    let _ = guest_wr_u64(base + 8u64, p_svc)
+    let _ = guest_wr_u32(base + 16u64, WTS_DISCONNECTED)
+    let _ = guest_wr_u32(base + 24u64, console_id)
+    let _ = guest_wr_u64(base + 32u64, p_con)
+    let _ = guest_wr_u32(base + 40u64, WTS_ACTIVE)
+    let _ = guest_wr_u64(pp_info_va, base)
+    let _ = guest_wr_u32(p_count_va, 2u32)
+    set_last_error(ERROR_SUCCESS)
+    WIN32_TRUE
+}
+
 priv fn wts_enum_sessions_ex(
     mut state: OsAdmin2State,
     server: u64,

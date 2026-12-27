@@ -124,6 +124,27 @@ priv fn dispatch_com_vtable(mut state: OsAdmin2State, tok: u64, a: Win64Args) ->
     }
 }
 
+priv fn dispatch_internal_w25(
+    mut state: OsAdmin2State,
+    slot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    match slot {
+        0u64 => .Some(bool_to_rax(wts_query_session_info(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), false)))
+        1u64 => .Some(bool_to_rax(wts_query_session_info(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), true)))
+        2u64 => {
+            if a.rcx != 0u64 { let _ = heap_free_mem(mut state, a.rcx) }
+            .Some(0u64)
+        }
+        3u64 => .Some(bool_to_rax(wts_register_notif_ex(mut state, 0u64, a.rcx, a.u32(1u64))))
+        4u64 => .Some(bool_to_rax(wts_unregister_notif_ex(mut state, 0u64, a.rcx)))
+        5u64 => .Some(bool_to_rax(wts_enum_sessions(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), false)))
+        6u64 => .Some(bool_to_rax(wts_enum_sessions(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), true)))
+        7u64 => .Some(tzres_internal_query_utf16(a.u16(0u64), a.rdx, a.r8, a.r9))
+        _ => .None
+    }
+}
+
 /// Dispatch a synthetic VA at `(base, stride)` (or an internal COM vtable token)
 /// using the caller-provided `OsAdmin2Host` service layer.
 pub fn dispatch_va_at_with_host(
@@ -140,6 +161,10 @@ pub fn dispatch_va_at_with_host(
     if is_com_vtable_va(va) {
         let tok = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
         return .Some(dispatch_com_vtable(mut state, tok, args))
+    }
+    if is_internal_w25_va(va) {
+        let slot = (va - INTERNAL_W25_BASE) / DISPATCH_STRIDE
+        return dispatch_internal_w25(mut state, slot, args)
     }
     .None
 }

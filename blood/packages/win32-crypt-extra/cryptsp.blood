@@ -1233,38 +1233,54 @@ pub fn crypt_destroy_hash(
 
 /// `CryptHashSessionKey(hHash, hKey, dwFlags) -> BOOL`.
 ///
-/// Only permitted when the key is marked `CRYPT_EXPORTABLE`; hashes raw AES key bytes.
+/// Runs inside the CSP, so non-exportable symmetric session keys are allowed.
+/// Hashes raw key bytes in big-endian order unless `CRYPT_LITTLE_ENDIAN` (`1`) is set.
 pub fn crypt_hash_session_key(
     state: CryptExtraState,
     h_hash: u64,
     h_key: u64,
     dw_flags: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_bcrypt.BcryptAppleFfi } {
-    if dw_flags != 0u32 {
-        set_last_error(NTE_BAD_FLAGS)
+    if resolve_hash_inner(state, h_hash).is_none() {
+        set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
     let .Some(k_inner) = resolve_key_inner(state, h_key) else {
-        set_last_error(ERROR_INVALID_HANDLE)
+        set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
     let .Some(k_entry) = state.keys.get(k_inner) else {
-        set_last_error(ERROR_INVALID_HANDLE)
+        set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
-    if k_entry.is_rsa || !k_entry.exportable {
-        set_last_error(NTE_BAD_KEY_STATE)
+    if k_entry.is_rsa {
+        set_last_error(NTE_BAD_KEY)
+        return WIN32_FALSE
+    }
+    if (dw_flags & (std.u32.MAX ^ 1u32)) != 0u32 {
+        set_last_error(NTE_BAD_FLAGS)
         return WIN32_FALSE
     }
     let raw = Vec.zeroed_u8(512)
     let raw_len: u32 = 0u32
     let rc = win32_bcrypt.BcryptAppleFfi.cipher_export_raw(k_entry.native_handle, mut raw.view_of_mut(), 512u32, mut raw_len)
-    if rc != win32_bcrypt.SHIM_OK {
+    let n = raw_len.to_u64()
+    if rc != win32_bcrypt.SHIM_OK || n > 512u64 {
         win32_bcrypt.secure_zero(mut raw.view_of_mut())
         set_last_error(NTE_BAD_KEY)
         return WIN32_FALSE
     }
-    let ok = feed_hash_bytes(state, h_hash, raw[0..raw_len.to_u64()])
+    if (dw_flags & 1u32) == 0u32 {
+        let i: u64 = 0u64
+        while i + i < n {
+            let j = n - 1u64 - i
+            let tmp = raw[i]
+            raw[i] = raw[j]
+            raw[j] = tmp
+            i += 1u64
+        }
+    }
+    let ok = feed_hash_bytes(state, h_hash, raw[0..n])
     win32_bcrypt.secure_zero(mut raw.view_of_mut())
     if !ok {
         set_last_error(NTE_BAD_HASH_STATE)

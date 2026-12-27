@@ -176,6 +176,7 @@ priv layer WaveOsAdmin1Host(
         let (ty, data) = ws_reg_query(h, .Some(value_name.clone())).ok()?
         if ty == 4u32 && data.len() >= 4u64 { .Some(ws_rd_u32_le(data.view_of(), 0u64)) } else { .None }
     }
+    fn policy_subtree_digest(machine: bool) -> Option<u64> { .Some(ws_policy_subtree_digest(machine)) }
 
     fn vfs_create_dir_all(win_path: str) -> bool { ws_create_dir_all(win_path) == 0u32 }
     fn vfs_file_exists(win_path: str) -> bool { ws_file_attrs(win_path) != WS_INVALID_ATTRS }
@@ -204,16 +205,13 @@ priv layer WaveOsAdmin1Host(
         .Ok(move full)
     }
 
-    fn is_window(hwnd: u64) -> bool {
-        if hwnd == 0u64 { return false }
-        let a: [u64; 1] = [hwnd]
-        if ws_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
-    }
+    fn is_window(hwnd: u64) -> bool { ws_resolve_hwnd(hwnd).is_some() }
     fn send_message_timeout(hwnd: u64, msg: u32, wparam: u64, lparam: u64, flags: u32, timeout_ms: u32) -> Option<u64> {
         let sc = ws_scratch_alloc(8u64)?
         defer ws_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-        let a: [u64; 7] = [hwnd, msg.to_u64(), wparam, lparam, flags.to_u64(), timeout_ms.to_u64(), sc.0]
+        let target = ws_resolve_hwnd(hwnd) ?? hwnd
+        let a: [u64; 7] = [target, msg.to_u64(), wparam, lparam, flags.to_u64(), timeout_ms.to_u64(), sc.0]
         let ok = ws_call_export("user32.dll", "SendMessageTimeoutW", a)?
         if ok != 0u64 { .Some(port_guest_mem.GuestMemSys.rd_u64(sc.0)) } else { .None }
     }
@@ -396,7 +394,7 @@ priv layer WaveOsAdmin2Host(
         let a: [u64; 2] = [sc.0, 1024u64]
         if ws_call_export("kernel32.dll", "GetSystemWindowsDirectoryW", a) is .Some(n_u) {
             let n = ws_u32(n_u)
-            return if n == 0u32 { .None } else { .Some(ws_read_wstr(sc.0, n.to_u64())) }
+            return if n == 0u32 || n >= 1024u32 { .None } else { .Some(ws_read_wstr(sc.0, n.to_u64() + 1u64)) }
         }
         ws_special_dir_w(0u64)
     }
@@ -414,7 +412,7 @@ priv layer WaveOsAdmin2Host(
         let a: [u64; 4] = [in_va, 1024u64, out_va, 0u64]
         let r = ws_op(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 4u64, a)?
         let n = ws_u32(r.r0)
-        if n == 0u32 { .None } else { .Some(ws_read_wstr(out_va, n.to_u64())) }
+        if n == 0u32 || n >= 1024u32 { .None } else { .Some(ws_read_wstr(out_va, n.to_u64() + 1u64)) }
     }
     fn search_path(filename: str) -> Option<str> {
         let sc = ws_scratch_alloc(2048u64 + filename.len() * 2u64 + 16u64)?
@@ -425,7 +423,7 @@ priv layer WaveOsAdmin2Host(
         let a: [u64; 6] = [0u64, in_va, 0u64, 1024u64, out_va, 0u64]
         let r = ws_op(port_wave_abi.WAVE_OP_LOADER_DLL_DIR, 6u64, a)?
         let n = ws_u32(r.r0)
-        if n == 0u32 { .None } else { .Some(ws_read_wstr(out_va, n.to_u64())) }
+        if n == 0u32 || n >= 1024u32 { .None } else { .Some(ws_read_wstr(out_va, n.to_u64() + 1u64)) }
     }
     fn get_locale_info(lcid: u32, lctype: u32) -> Option<str> { ws_locale_info(lcid, lctype) }
     fn is_valid_code_page(cp: u32) -> Option<bool> {
@@ -691,4 +689,100 @@ priv layer WaveOsAdmin2Host(
         let a: [u64; 2] = [id.to_u64(), args_va]
         ws_call_export_i32("wow64win.dll", "Wow64Win32Call", a)
     }
+}
+
+priv fn ws_is_live_hwnd_raw(hwnd: u64) -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if hwnd == 0u64 { return false }
+    let a: [u64; 1] = [hwnd]
+    if ws_op(port_wave_abi.WAVE_OP_USER32_WINDOW_LIFECYCLE, 3u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
+}
+
+/// Resolve a full `HWND` or a 32-bit `ULONG` `HWND` truncated by WinStation's
+/// `ULONG hWnd` ABI by restoring `win32_user_gdi_advapi.HWND_HANDLE_TAG` (`'W'`).
+priv fn ws_resolve_hwnd(hwnd: u64) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if ws_is_live_hwnd_raw(hwnd) { return .Some(hwnd) }
+    if hwnd != 0u64 && hwnd <= 0xFFFF_FFFFu64 {
+        let tagged = hwnd | (0x57u64 << 56u32)
+        if ws_is_live_hwnd_raw(tagged) { return .Some(tagged) }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn ws_fnv_u8(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 1099511628211u64 }
+
+@overflow(wrap)
+priv fn ws_wrap_add64(a: u64, b: u64) -> u64 { a + b }
+
+priv fn ws_fnv_u64(h: u64, v: u64) -> u64 {
+    let cur = h
+    for i in 0u32..8u32 {
+        cur = ws_fnv_u8(cur, ((v >> (i * 8u32)) & 0xFFu64).to_u8())
+    }
+    cur
+}
+
+priv fn ws_fnv_str_ci(h: u64, s: str) -> u64 {
+    let cur = h
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let lo = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        cur = ws_fnv_u8(cur, lo)
+    }
+    ws_fnv_u8(cur, 0u8)
+}
+
+priv fn ws_policy_subtree_digest(machine: bool) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let saved = ws_last_err()
+    defer win32_rt_base.tls_set_last_error(saved)
+    let root: u64 = if machine { 0x8000_0002u64 } else { 0x8000_0001u64 }
+    let stack: Vec<str> = []
+    stack.push("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies")
+    stack.push("SOFTWARE\\Policies")
+    let h: u64 = 14695981039346656037u64
+    let visited: u64 = 0u64
+    while !stack.is_empty() && visited < 256u64 {
+        let .Ok(sub) = (try stack.pop()) else { break }
+        visited += 1u64
+        h = ws_fnv_str_ci(ws_fnv_u8(h, 0x1Eu8), sub)
+        let .Ok(hk) = ws_reg_open(root, sub, WS_KEY_READ) else {
+            h = ws_fnv_u8(h, 0xA0u8)
+            continue
+        }
+        h = ws_fnv_u8(h, 0xA1u8)
+        if ws_reg_enum_values(hk, 256u32, 8192u32) is .Ok(vals) {
+            let acc: u64 = 0u64
+            for i in 0u64..vals.len() {
+                let vh = ws_fnv_str_ci(14695981039346656037u64, vals[i].0)
+                let dlen = vals[i].2.len()
+                vh = ws_fnv_u64(ws_fnv_u64(vh, vals[i].1.to_u64()), dlen)
+                for j in 0u64..dlen { vh = ws_fnv_u8(vh, vals[i].2[j]) }
+                acc = ws_wrap_add64(acc, vh)
+            }
+            h = ws_fnv_u64(ws_fnv_u64(h, vals.len()), acc)
+        }
+        if ws_reg_enum_subkeys(hk, 256u32) is .Ok(subs) {
+            subs.sort()
+            h = ws_fnv_u64(h, subs.len())
+            let k = subs.len()
+            while k > 0u64 {
+                k -= 1u64
+                let child = sub.clone()
+                child.push("\\")
+                child.push(subs[k])
+                stack.push(move child)
+            }
+        }
+        let _ = ws_reg_close(hk)
+    }
+    h
 }

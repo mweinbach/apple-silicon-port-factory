@@ -920,6 +920,36 @@ pub fn tzres_lookup_by_standard_name(standard_name: str) -> Option<(u16, str, st
     .None
 }
 
+priv fn tzres_internal_query_utf16(
+    id: u16,
+    out_va: u64,
+    cap: u64,
+    out_len_va: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    if tzres_load_resource_string(id) is .Some(text) {
+        let raw = win32_rt_base.utf8_to_utf16le(text)
+        if out_len_va != 0u64 {
+            let _ = guest_wr_u32(out_len_va, raw.len().to_u32())
+        }
+        if raw.len() > cap || (!raw.is_empty() && out_va == 0u64) {
+            return ERROR_INSUFFICIENT_BUFFER.to_u64()
+        }
+        if !raw.is_empty() {
+            let _ = guest_write_bytes(out_va, raw.view_of())
+        }
+        return ERROR_SUCCESS.to_u64()
+    }
+    let blk = id >> 4u16
+    let has_blk = for i in 0u64..TZRES_STRING_COUNT {
+        if (TZRES_IDS[i] >> 4u16) == blk {
+            break true
+        }
+    } else {
+        false
+    }
+    (if has_blk { ERROR_NOT_FOUND } else { ERROR_RESOURCE_NAME_NOT_FOUND }).to_u64()
+}
+
 priv fn tzres_dll_can_unload_now() -> i32 { S_OK }
 
 priv fn tzres_dll_get_class_object(rclsid: u64, riid: u64, ppv: u64) -> i32 needs {

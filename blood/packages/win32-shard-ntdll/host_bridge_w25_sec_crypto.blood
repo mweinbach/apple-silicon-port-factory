@@ -217,6 +217,50 @@ priv fn wh_w25_load_mui_builtin(
     guest_path: str,
     id: u16,
 ) -> Option<Result<Vec<u8>, u32>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    let norm = wh_ascii_lower(guest_path.replace("/", "\\"))
+    let abs_low = if norm == "c:\\windows\\system32\\tzres.dll" {
+        norm
+    } else {
+        let p_enc = win32_rt_base.utf8_to_utf16le_z(guest_path)
+        if wh_scratch_alloc(2048u64 + p_enc.len()) is .Some(psc) {
+            let resolved = if wh_stage_bytes(psc.0 + 2048u64, p_enc.view_of()) {
+                let ga: [u64; 4] = [psc.0 + 2048u64, 1024u64, psc.0, 0u64]
+                let gn = wh_u32(wh_call_fwd(port_wave_abi.WAVE_OP_VFS_RESOLVE_PATH, 4u64, ga) ?? 0u64)
+                if gn > 0u32 && gn < 1024u32 {
+                    wh_ascii_lower(wh_read_utf16z_raw(psc.0, gn.to_u64() + 1u64))
+                } else {
+                    norm.clone()
+                }
+            } else {
+                norm.clone()
+            }
+            wh_scratch_free(psc)
+            resolved
+        } else {
+            norm.clone()
+        }
+    }
+    if abs_low == "c:\\windows\\system32\\tzres.dll" {
+        if wh_scratch_alloc(4096u64) is .Some(tsc) {
+            defer wh_scratch_free(tsc)
+            port_guest_mem.GuestMemSys.wr_u32(tsc.0, 0u32)
+            let ta: [u64; 4] = [id.to_u64(), tsc.0 + 16u64, 4080u64, tsc.0]
+            // `win32_t3_os_admin_2.INTERNAL_W25_BASE + 7 * 16` (`tzres_internal_query_utf16`).
+            if wh_call_export_va(0xFFFF_4000_B602_0070u64, ta) is .Some(rc_u) {
+                let rc = wh_u32(rc_u)
+                if rc == 0u32 {
+                    let blen = port_guest_mem.GuestMemSys.rd_u32(tsc.0).to_u64()
+                    if blen <= 4080u64 {
+                        return .Some(.Ok(wh_read_raw_vec(tsc.0 + 16u64, blen)))
+                    }
+                } else if rc == 1168u32 || rc == 1814u32 {
+                    return .Some(.Err(rc))
+                }
+            }
+        }
+    }
     let enc = win32_rt_base.utf8_to_utf16le_z(guest_path)
     let .Some(sc) = wh_scratch_alloc(enc.len()) else { return .None }
     defer wh_scratch_free(sc)
@@ -645,23 +689,57 @@ priv fn wh_w25_install_devnode(
     id_units: [u16],
     inf_units: [u16],
 ) -> u32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if inf_units.is_empty() { return WH_ERR_NOT_SUPPORTED }
+    if inf_units.len() >= 260u64 { return WH_ERR_INVALID_PARAMETER }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     let id_b = wh_u16_to_le_bytes(id_units)
     let inf_b = wh_u16_to_le_bytes(inf_units)
-    let .Some(sc) = wh_scratch_alloc(16u64 + id_b.len() + 2u64 + inf_b.len() + 2u64) else {
+    let .Some(sc) = wh_scratch_alloc(640u64 + id_b.len() + 2u64) else {
         return WH_ERR_NOT_ENOUGH_MEMORY
     }
     defer wh_scratch_free(sc)
-    port_guest_mem.GuestMemSys.zero(sc.0, 16u64)
-    let id_va = sc.0 + 16u64
-    let inf_va = id_va + id_b.len() + 2u64
-    if !wh_stage_bytes(id_va, id_b.view_of()) || !wh_stage_bytes(inf_va, inf_b.view_of()) {
+    port_guest_mem.GuestMemSys.zero(sc.0, 640u64)
+    let dev_va = sc.0 // SP_DEVINFO_DATA (32 bytes)
+    let params_va = sc.0 + 48u64 // SP_DEVINSTALL_PARAMS_W (584 bytes)
+    let id_va = sc.0 + 640u64
+    if !wh_stage_bytes(id_va, id_b.view_of()) || !wh_stage_bytes(params_va + 60u64, inf_b.view_of()) {
         return WH_ERR_NOACCESS
     }
     port_guest_mem.GuestMemSys.wr_u16(id_va + id_b.len(), 0u16)
-    port_guest_mem.GuestMemSys.wr_u16(inf_va + inf_b.len(), 0u16)
-    let a: [u64; 5] = [0u64, id_va, inf_va, 0u64, sc.0]
-    let (ok, err) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "newdev.dll", "UpdateDriverForPlugAndPlayDevicesW", a, WH_ERR_NOT_SUPPORTED)
-    if ok { 0u32 } else { err }
+    port_guest_mem.GuestMemSys.wr_u32(dev_va, 32u32)
+    port_guest_mem.GuestMemSys.wr_u32(params_va, 584u32)
+    // DI_ENUMSINGLEINF (0x0001_0000) | DI_QUIETINSTALL (0x0080_0000).
+    port_guest_mem.GuestMemSys.wr_u32(params_va + 4u64, 0x0081_0000u32)
+    win32_rt_base.tls_set_last_error(0u32)
+    let ca: [u64; 2] = [0u64, 0u64]
+    let .Some(set) = wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupDiCreateDeviceInfoList", ca) else {
+        return WH_ERR_NOT_SUPPORTED
+    }
+    if set == 0u64 || set == WH_INVALID_HANDLE { return wh_last_err_or(31u32) }
+    defer {
+        let da: [u64; 1] = [set]
+        let _ = wh_call_ext_safe(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupDiDestroyDeviceInfoList", da)
+    }
+    win32_rt_base.tls_set_last_error(0u32)
+    let oa: [u64; 5] = [set, id_va, 0u64, 0u64, dev_va]
+    let (ok_o, err_o) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupDiOpenDeviceInfoW", oa, 31u32)
+    if !ok_o { return err_o }
+    win32_rt_base.tls_set_last_error(0u32)
+    let pa: [u64; 3] = [set, dev_va, params_va]
+    let (ok_p, err_p) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupDiSetDeviceInstallParamsW", pa, 31u32)
+    if !ok_p { return err_p }
+    win32_rt_base.tls_set_last_error(0u32)
+    let ba: [u64; 3] = [set, dev_va, 2u64] // SPDIT_COMPATDRIVER = 2
+    let (ok_b, err_b) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupDiBuildDriverInfoList", ba, 31u32)
+    if !ok_b { return err_b }
+    win32_rt_base.tls_set_last_error(0u32)
+    let sa: [u64; 2] = [set, dev_va]
+    let (ok_s, err_s) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupDiSelectBestCompatDrv", sa, 31u32)
+    if !ok_s { return err_s }
+    win32_rt_base.tls_set_last_error(0u32)
+    let (ok_i, err_i) = wh_call_ext_bool(WH_SLOT_SECHOST_EXT, "setupapi.dll", "SetupDiInstallDevice", sa, 31u32)
+    if ok_i { 0u32 } else { err_i }
 }
 
 priv fn wh_w25_setup_verify_staged_inf(

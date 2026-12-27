@@ -23,6 +23,8 @@ priv struct UserEnvState {
     held_machine: Vec<u64>
     pending_user: bool
     pending_machine: bool
+    digest_user: Option<u64>
+    digest_machine: Option<u64>
 }
 
 priv fn userenv_state_empty() -> UserEnvState {
@@ -33,6 +35,8 @@ priv fn userenv_state_empty() -> UserEnvState {
         held_machine: []
         pending_user: false
         pending_machine: false
+        digest_user: .None
+        digest_machine: .None
     }
 }
 
@@ -423,16 +427,26 @@ priv fn userenv_enter_critical_policy_section(
     let is_machine = machine != 0i32
     match OsAdmin1Host.acquire_policy_mutex(is_machine, USERENV_POLICY_TIMEOUT_MS) {
         .Acquired(h) => {
-            if is_machine { state.userenv.held_machine.push(h) } else { state.userenv.held_user.push(h) }
+            if is_machine {
+                let was_empty = state.userenv.held_machine.is_empty()
+                state.userenv.held_machine.push(h)
+                if was_empty { state.userenv.digest_machine = OsAdmin1Host.policy_subtree_digest(true) }
+            } else {
+                let was_empty = state.userenv.held_user.is_empty()
+                state.userenv.held_user.push(h)
+                if was_empty { state.userenv.digest_user = OsAdmin1Host.policy_subtree_digest(false) }
+            }
             h
         }
         .Abandoned(h) => {
             if is_machine {
                 state.userenv.held_machine.clear()
                 state.userenv.held_machine.push(h)
+                state.userenv.digest_machine = OsAdmin1Host.policy_subtree_digest(true)
             } else {
                 state.userenv.held_user.clear()
                 state.userenv.held_user.push(h)
+                state.userenv.digest_user = OsAdmin1Host.policy_subtree_digest(false)
             }
             h
         }
@@ -477,21 +491,41 @@ priv fn userenv_leave_critical_policy_section(
         let (rest, _) = remove_handle_once(state.userenv.held_user.view_of(), handle)
         let now_empty = rest.is_empty()
         state.userenv.held_user = move rest
-        if now_empty && state.userenv.pending_user {
+        if now_empty {
+            let changed = state.userenv.pending_user
             state.userenv.pending_user = false
-            let live = userenv_prune_events(state.userenv.events_user.view_of())
-            for i in 0u64..live.len() { to_signal.push(live[i]) }
-            state.userenv.events_user = move live
+            let prev = state.userenv.digest_user
+            state.userenv.digest_user = .None
+            if !changed && !state.userenv.events_user.is_empty() {
+                if prev is .Some(before) && OsAdmin1Host.policy_subtree_digest(false) is .Some(after) && before != after {
+                    changed = true
+                }
+            }
+            if changed {
+                let live = userenv_prune_events(state.userenv.events_user.view_of())
+                for i in 0u64..live.len() { to_signal.push(live[i]) }
+                state.userenv.events_user = move live
+            }
         }
     } else {
         let (rest, _) = remove_handle_once(state.userenv.held_machine.view_of(), handle)
         let now_empty = rest.is_empty()
         state.userenv.held_machine = move rest
-        if now_empty && state.userenv.pending_machine {
+        if now_empty {
+            let changed = state.userenv.pending_machine
             state.userenv.pending_machine = false
-            let live = userenv_prune_events(state.userenv.events_machine.view_of())
-            for i in 0u64..live.len() { to_signal.push(live[i]) }
-            state.userenv.events_machine = move live
+            let prev = state.userenv.digest_machine
+            state.userenv.digest_machine = .None
+            if !changed && !state.userenv.events_machine.is_empty() {
+                if prev is .Some(before) && OsAdmin1Host.policy_subtree_digest(true) is .Some(after) && before != after {
+                    changed = true
+                }
+            }
+            if changed {
+                let live = userenv_prune_events(state.userenv.events_machine.view_of())
+                for i in 0u64..live.len() { to_signal.push(live[i]) }
+                state.userenv.events_machine = move live
+            }
         }
     }
     OsAdmin1Host.close_handle(handle)

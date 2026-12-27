@@ -12,7 +12,14 @@ priv layer WaveNetRas1Host: win32_t3_net_ras_1.NetRas1Host needs {
     port_wave_abi.WaveHostSys,
 } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool { wb_probe(addr, len, write) }
-    fn same_allocation_generation(a: u64, b: u64) -> bool { wb_same_alloc_gen(a, b) }
+    fn same_allocation_generation(a: u64, b: u64) -> bool {
+        if wb_same_alloc_gen(a, b) { return true }
+        // Match Rust `allocation_generation(a) == allocation_generation(b)`: two untracked
+        // addresses (e.g. guest stack) both yield `None` (`0`), while tracked vs untracked rejects.
+        let .Some((ta, _)) = wb_runtime_gen(3u64, a, 0u64) else { return false }
+        let .Some((tb, _)) = wb_runtime_gen(3u64, b, 0u64) else { return false }
+        ta == 0u64 && tb == 0u64
+    }
     fn is_valid_callback(addr: u64) -> bool { wb_is_valid_cb(addr) }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> { wb_call_raw_va(fn_va, args) }
     fn now_filetime() -> u64 { wb_now_filetime() ?? 0u64 }
@@ -95,11 +102,13 @@ priv layer WaveNetRas1Host: win32_t3_net_ras_1.NetRas1Host needs {
     fn guest_neighbours_v4() -> Vec<win32_t3_net_ras_1.GuestNeighbour> { wb_w25_guest_neighbours_v4() }
 
     fn machine_security_snapshot(subkeys: [str]) -> Option<win32_t3_net_ras_1.RegSecuritySnapshot> {
+        let saved = wb_last_err()
+        defer win32_rt_base.tls_set_last_error(saved)
         for i in 0u64..subkeys.len() {
             if wb_reg_open(WB_HKLM, subkeys[i], WB_KEY_READ) is .Ok(hk) {
-                let q = wb_reg_query(hk, .Some("Security"))
+                let sd_opt = wb_w25_reg_key_sd_explicit(hk)
                 wb_reg_close(hk)
-                if q is .Ok((ty, data)) && ty == 3u32 && !data.is_empty() {
+                if sd_opt is .Some(data) {
                     return .Some(win32_t3_net_ras_1.RegSecuritySnapshot {
                         path: subkeys[i].clone(), descriptor: move data,
                     })
@@ -373,4 +382,33 @@ priv layer WaveNetRas2Host: win32_t3_net_ras_2.NetRas2Host needs {
         let a: [u64; 4] = [hwnd, msg.to_u64(), 0u64, text_va]
         if wb_op(port_wave_abi.WAVE_OP_USER32_MSG_SEND_POST, 2u64, a) is .Some(r) { r.r0 != 0u64 } else { false }
     }
+}
+
+priv fn wb_w25_reg_key_sd_explicit(hk: u64) -> Option<Vec<u8>> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let sc_len = wb_scratch_alloc(8u64)?
+    defer wb_scratch_free(sc_len)
+    port_guest_mem.GuestMemSys.wr_u32(sc_len.0, 0u32)
+    // OWNER | GROUP | DACL_SECURITY_INFORMATION = 1 | 2 | 4 = 7.
+    let q1: [u64; 4] = [hk, 7u64, 0u64, sc_len.0]
+    let _ = wb_call_export("advapi32.dll", "RegGetKeySecurity", q1)?
+    let need = port_guest_mem.GuestMemSys.rd_u32(sc_len.0).to_u64()
+    if need < 20u64 || need > 65_536u64 { return .None }
+    let sc_sd = wb_scratch_alloc(need)?
+    defer wb_scratch_free(sc_sd)
+    port_guest_mem.GuestMemSys.wr_u32(sc_len.0, need.to_u32())
+    let q2: [u64; 4] = [hk, 7u64, sc_sd.0, sc_len.0]
+    if wb_u32(wb_call_export("advapi32.dll", "RegGetKeySecurity", q2)?) != 0u32 { return .None }
+    let got = std.num.min(port_guest_mem.GuestMemSys.rd_u32(sc_len.0).to_u64(), need)
+    if got < 20u64 { return .None }
+    let data = wb_read_bytes(sc_sd.0, got)?
+    // Skip `win32-advapi32-b`'s unmodified synthesized default SD (`0x800F`, empty 0-ACE DACL).
+    let ctrl = wb_rd_u16_le(data.view_of(), 2u64)
+    let dacl_off = wb_rd_u32_le(data.view_of(), 16u64).to_u64()
+    if ctrl == 0x800Fu16 && dacl_off >= 20u64 && dacl_off + 8u64 <= data.len() {
+        if wb_rd_u16_le(data.view_of(), dacl_off + 4u64) == 0u16 { return .None }
+    }
+    .Some(move data)
 }

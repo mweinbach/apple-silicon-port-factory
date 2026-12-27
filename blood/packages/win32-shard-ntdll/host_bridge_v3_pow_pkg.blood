@@ -344,6 +344,7 @@ priv fn wh_v3_pkg_dos_target(canonical_c: str) -> str needs { port_guest_mem.Gue
     if n == 0u64 { return canonical_c.clone() }
     let target = wh_read_utf16z_raw(sc.0, 512u64)
     if target.is_empty() || canonical_c.len() < 2u64 { return canonical_c.clone() }
+    if wh_ascii_lower(target).starts_with("\\device\\harddiskvolume") { return canonical_c.clone() }
     let rb = std.bytes.of_str(canonical_c)
     let tail = std.text.from_utf8_lossy(rb.view_of()[2u64..rb.len()])
     "$target$tail"
@@ -542,7 +543,11 @@ priv fn wh_v3_pkg_write_file_exclusive(
     // CREATE_NEW = 1, GENERIC_WRITE = 0x4000_0000
     let h = match wh_file_open_w(full, 0x4000_0000u32, 0u32, 1u32, 0x80u32) {
         .Ok(v) => v
-        .Err(e) => fail win32_sechost_cfgmgr_ext.HostErr.of(e)
+        .Err(e) => {
+            // `CreateFileW(CREATE_NEW)` returns `ERROR_FILE_EXISTS` (80), while `cfgmgr_pkg` matches `ERROR_ALREADY_EXISTS` (183).
+            let mapped = if e == 80u32 { WH_ERR_ALREADY_EXISTS } else { e }
+            fail win32_sechost_cfgmgr_ext.HostErr.of(mapped)
+        }
     }
     let off: u64 = 0u64
     let werr: u32 = 0u32
