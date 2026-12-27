@@ -98,11 +98,12 @@ priv fn ws_fo_expand_source(spec: str, files_only: bool) -> Result<Vec<str>, u32
         .Some(d) => d
         .None => return .Err(WS_ERR_PATH_NOT_FOUND)
     }
-    let found = match ws_find_files(spec, WS_FO_MAX_ITEMS) {
-        .Ok(v) => move v
-        .Err(e) if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_NO_MORE_FILES => return .Ok([])
-        .Err(e) => return .Err(e)
+    let found_res = ws_find_files(spec, WS_FO_MAX_ITEMS)
+    if found_res is .Err(e) {
+        if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_NO_MORE_FILES { return .Ok([]) }
+        return .Err(e)
     }
+    let .Some(found) = Result.ok(move found_res) else { return .Ok([]) }
     let out: Vec<str> = []
     for i in 0u64..found.len() {
         let attrs = found[i].1
@@ -148,11 +149,12 @@ priv fn ws_fo_copy_entry(src: str, dst: str, no_rec: bool, files_only: bool, dep
         let mk = ws_create_dir_all(dst)
         if mk != WS_ERR_SUCCESS { return mk }
         if no_rec { return WS_ERR_SUCCESS }
-        let children = match ws_find_files(ws_join_win(src, "*"), WS_FO_MAX_ITEMS) {
-            .Ok(v) => move v
-            .Err(e) if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_NO_MORE_FILES => return WS_ERR_SUCCESS
-            .Err(e) => return e
+        let children_res = ws_find_files(ws_join_win(src, "*"), WS_FO_MAX_ITEMS)
+        if children_res is .Err(e) {
+            if e == WS_ERR_FILE_NOT_FOUND || e == WS_ERR_NO_MORE_FILES { return WS_ERR_SUCCESS }
+            return e
         }
+        let .Some(children) = Result.ok(move children_res) else { return WS_ERR_SUCCESS }
         for i in 0u64..children.len() {
             let leaf = ws_units_to_str(children[i].0.view_of())
             if leaf.is_empty() || ws_fo_is_dot(leaf) { continue }

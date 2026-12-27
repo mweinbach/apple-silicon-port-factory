@@ -923,23 +923,25 @@ pub fn audit_barriers(data: [u8], until: Option<u64>) -> TraceAuditReport fails 
                     .SetRootView { list, compute, param, kind, gpu_va } => {
                         if compute && kind == 2u8 {
                             let slot = ensure_list(mut lists, list)
-                            let vals = lists.values_view_mut()
-                            if gpu_va == 0 {
-                                let _ = vals[slot].current_uav_vas.remove(param)
-                            } else {
-                                vals[slot].current_uav_vas.insert(param, gpu_va)
-                            }
+                            lists.with_value_mut(slot, { entry =>
+                                if gpu_va == 0 {
+                                    let _ = entry.current_uav_vas.remove(param)
+                                } else {
+                                    entry.current_uav_vas.insert(param, gpu_va)
+                                }
+                            })
                         }
                     }
                     .SetRootDescriptorTable { list, compute, param, gpu_handle } => {
                         if compute {
                             let slot = ensure_list(mut lists, list)
-                            let vals = lists.values_view_mut()
-                            if gpu_handle == 0 {
-                                let _ = vals[slot].current_tables.remove(param)
-                            } else {
-                                vals[slot].current_tables.insert(param, gpu_handle)
-                            }
+                            lists.with_value_mut(slot, { entry =>
+                                if gpu_handle == 0 {
+                                    let _ = entry.current_tables.remove(param)
+                                } else {
+                                    entry.current_tables.insert(param, gpu_handle)
+                                }
+                            })
                         }
                     }
                     .SetComputeRootSignature { list, .. } => {

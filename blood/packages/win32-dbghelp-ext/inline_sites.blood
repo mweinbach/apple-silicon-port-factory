@@ -509,41 +509,44 @@ priv fn inline_table_remap(mut tbl: InlineTable, maps: OmapMaps) {
         return
     }
     let kept: Vec<InlineProcedure> = []
-    for proc in std.mem.replace(mut tbl.procedures, []) {
+    for proc in move std.mem.replace(mut tbl.procedures, []) {
         let .Some((img_lo, img_hi)) = inline_mapper_translate(maps, mapper, proc.start, proc.end) else {
             continue
         }
         let ok = true
-        if proc.sites is .Some(sites) {
-            let new_sites: Vec<InlineSite> = []
-            for s in sites {
-                let new_ranges: Vec<InlineLine> = []
-                for l in s.ranges {
-                    if l.rva < proc.start || l.rva >= l.end || l.end > proc.end {
-                        ok = false
-                        break
+        match move proc.sites {
+            .Some(sites) => {
+                let new_sites: Vec<InlineSite> = []
+                for s in move sites {
+                    let new_ranges: Vec<InlineLine> = []
+                    for l in s.ranges {
+                        if l.rva < proc.start || l.rva >= l.end || l.end > proc.end {
+                            ok = false
+                            break
+                        }
+                        new_ranges.push(InlineLine {
+                            rva: img_lo + (l.rva - proc.start)
+                            end: img_lo + (l.end - proc.start)
+                            file_idx: l.file_idx
+                            line: l.line
+                        })
                     }
-                    new_ranges.push(InlineLine {
-                        rva: img_lo + (l.rva - proc.start)
-                        end: img_lo + (l.end - proc.start)
-                        file_idx: l.file_idx
-                        line: l.line
+                    if !ok { break }
+                    new_sites.push(InlineSite {
+                        inlinee: s.inlinee
+                        parent: s.parent
+                        ranges: move new_ranges
+                        locals: move s.locals
+                        index: s.index
                     })
                 }
-                if !ok { break }
-                new_sites.push(InlineSite {
-                    inlinee: s.inlinee
-                    parent: s.parent
-                    ranges: move new_ranges
-                    locals: move s.locals
-                    index: s.index
-                })
+                if ok {
+                    kept.push(InlineProcedure { start: img_lo, end: img_hi, sites: .Some(move new_sites) })
+                }
             }
-            if ok {
-                kept.push(InlineProcedure { start: img_lo, end: img_hi, sites: .Some(move new_sites) })
+            .None => {
+                kept.push(InlineProcedure { start: img_lo, end: img_hi, sites: .None })
             }
-        } else {
-            kept.push(InlineProcedure { start: img_lo, end: img_hi, sites: .None })
         }
     }
     tbl.procedures = move kept

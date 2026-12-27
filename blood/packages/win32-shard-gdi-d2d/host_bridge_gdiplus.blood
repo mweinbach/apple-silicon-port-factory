@@ -101,11 +101,9 @@ priv layer WaveGdiplusCoreHost(
         let xr = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 16u64))
         let yr = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(sc.addr + 20u64))
         let flags = port_guest_mem.GuestMemSys.rd_u32(sc.addr + 24u64)
-        let locked = match gd_gdip_lock_read_rect(GPCORE_SELF_SLOT, handle, 0i32, 0i32, w, h, fmt.cast_signed()) {
-            .Ok(pair) => move pair
-            .Err(4u32) => return .Locked
-            .Err(_) => return .NotFound
-        }
+        let locked_res = gd_gdip_lock_read_rect(GPCORE_SELF_SLOT, handle, 0i32, 0i32, w, h, fmt.cast_signed())
+        if locked_res is .Err(4u32) { return .Locked }
+        let .Some(locked) = Result.ok(move locked_res) else { return .NotFound }
         let pal = gd_gdip_read_palette(GPCORE_SELF_SLOT, handle)
         .Bitmap(win32_gdiplus_core.ImageSnapshot {
             width: w
