@@ -1024,10 +1024,12 @@ test "amd_fidelityfx_loader_dx12 framegen swapchain passthrough, queries, and pN
         assert dispatch_sl_feature_fn(mut st, SL_FN_PCL_GET_STATE, Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 0u64
         assert (guest_rd_u32(out_va + 0x20u64) ?? 1u32) == 0u32
         assert guest_zero(out_va, 0x60u64)
+        let vp_va = out_va + 0x80u64
+        assert guest_zero(vp_va, 0x28u64)
         assert guest_wr_u64(out_va + 0x18u64, 2u64)
         assert guest_wr_u32(out_va + 0x34u64, 99u32)
-        assert dispatch_sl_feature_fn(mut st, SL_FN_DLSSG_GET_STATE, Win64Args.from_host_call(0x100u64, out_va, 0, 0, 0)) == 0u64
-        assert (guest_rd_u32(out_va + 0x34u64) ?? 1u32) == 0u32
+        assert dispatch_sl_feature_fn(mut st, SL_FN_DLSSG_GET_STATE, Win64Args.from_host_call(vp_va, out_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(out_va + 0x34u64) ?? 0u32) == 1u32
         assert (guest_rd_u32(out_va + 0x2Cu64) ?? 0u32) == 64u32
 
         st.destroy()
@@ -1044,7 +1046,7 @@ test "sl.interposer init, feature query, frame token, callbacks, evaluate, and D
     provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DStorageGpuCopyHook.Unsupported, DStorageCodecHook.Unsupported } {
         let st = GpuVendorState.new()
         assert call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
-        assert call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_REFLEX.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_OK)
+        assert call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_REFLEX.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
         assert call_exp(mut st, DLL_STREAMLINE, "CreateDXGIFactory", Win64Args.default()) == hresult_to_rax(E_NOTIMPL)
         assert call_exp(mut st, DLL_STREAMLINE, "D3D12CreateDevice", Win64Args.default()) == hresult_to_rax(E_NOTIMPL)
         st.destroy()
@@ -1083,7 +1085,7 @@ test "sl.interposer init, feature query, frame token, callbacks, evaluate, and D
         assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), 0, 0, 0, 0)) == 0u64
         assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS_RR.to_u64(), 0, 0, 0, 0)) == 0u64
         assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_DLSS_G.to_u64(), 0, 0, 0, 0)) == 0u64
-        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_PCL.to_u64(), 0, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_PCL.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
         assert ext_call_exp(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(9999u64, 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
 
         // Loaded flag toggle, requirements, version
@@ -1132,9 +1134,8 @@ test "sl.interposer init, feature query, frame token, callbacks, evaluate, and D
         assert ext_call_va(mut st, fn_set, Win64Args.from_host_call(0, opts_va, 0, 0, 0)) == 0u64
 
         write_cstr(str_va, "slPCLSetMarker")
-        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_PCL.to_u64(), str_va, out_va, 0, 0)) == 0u64
-        let fn_pcl = guest_rd_u64(out_va) ?? 0u64
-        assert ext_call_va(mut st, fn_pcl, Win64Args.from_host_call(2, tok77, 0, 0, 0)) == 0u64
+        assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_PCL.to_u64(), str_va, out_va, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+        assert (guest_rd_u64(out_va) ?? 1u64) == 0u64
 
         write_cstr(str_va, "slDoesNotExist")
         assert ext_call_exp(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), str_va, out_va, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_MISSING)

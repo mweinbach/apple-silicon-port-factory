@@ -793,46 +793,53 @@ priv fn dispatch_libxess_dx11_slot(
     i32_to_rax(rc)
 }
 
-priv fn dispatch_streamline_slot(
+priv fn dispatch_streamline_slot_with_host(
     mut state: GpuVendorState,
     sub: u32,
     args: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, D3dForwardHook } {
+) -> u64 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, D3dForwardHook, NgxDllHostHook } {
     if sub <= 10u32 {
         let name = STREAMLINE_EXPORT_NAMES[sub.to_u64()]
         let dll = if sub <= 2u32 || sub == 10u32 { "dxgi.dll" } else { "d3d12.dll" }
         return sl_forward_d3d(dll, name, args)
     }
     let rc: i32 = match sub {
-        11u32 => sl_allocate_resources(state, args.rcx, low_u32(args.rdx), args.r8)
-        12u32 => sl_evaluate_feature(
+        11u32 => sl_allocate_resources_with_ngx(state, args.rcx, low_u32(args.rdx), args.r8)
+        12u32 => sl_evaluate_feature_with_ngx(
             mut state, low_u32(args.rcx), args.rdx, args.r8, low_u32(args.r9), read_stack_arg(args.rsp, 0u64),
         )
-        13u32 => sl_free_resources(mut state, low_u32(args.rcx), args.rdx)
-        14u32 => sl_get_feature_function(state, low_u32(args.rcx), args.rdx, args.r8)
-        15u32 => sl_get_feature_requirements(mut state, low_u32(args.rcx), args.rdx)
-        16u32 => sl_get_feature_version(state, low_u32(args.rcx), args.rdx)
+        13u32 => sl_free_resources_with_ngx(mut state, low_u32(args.rcx), args.rdx)
+        14u32 => sl_get_feature_function_with_ngx(state, low_u32(args.rcx), args.rdx, args.r8)
+        15u32 => sl_get_feature_requirements_with_ngx(mut state, low_u32(args.rcx), args.rdx)
+        16u32 => sl_get_feature_version_with_ngx(state, low_u32(args.rcx), args.rdx)
         17u32 => sl_get_native_interface(args.rcx, args.rdx)
         18u32 => sl_get_new_frame_token(mut state, args.rcx, args.rdx)
-        19u32 => sl_init(mut state, args.rcx, args.rdx)
-        20u32 => sl_is_feature_loaded(state, low_u32(args.rcx), args.rdx)
-        21u32 => sl_is_feature_supported(state, low_u32(args.rcx), args.rdx)
+        19u32 => sl_init_with_ngx(mut state, args.rcx, args.rdx)
+        20u32 => sl_is_feature_loaded_with_ngx(state, low_u32(args.rcx), args.rdx)
+        21u32 => sl_is_feature_supported_with_ngx(state, low_u32(args.rcx), args.rdx)
         22u32 => sl_set_constants(mut state, args.rcx, args.rdx, args.r8)
-        23u32 => sl_set_d3d_device(mut state, args.rcx)
-        24u32 => sl_set_feature_loaded(mut state, low_u32(args.rcx), low_u8(args.rdx) != 0u8)
-        25u32 => sl_set_tag(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9)
-        26u32 => sl_shutdown(mut state)
+        23u32 => sl_set_d3d_device_with_ngx(mut state, args.rcx)
+        24u32 => sl_set_feature_loaded_with_ngx(mut state, low_u32(args.rcx), low_u8(args.rdx) != 0u8)
+        25u32 => sl_set_tag_with_ngx(mut state, args.rcx, args.rdx, low_u32(args.r8), args.r9)
+        26u32 => sl_shutdown_with_ngx(mut state)
         27u32 => sl_upgrade_interface(args.rcx)
         _ => SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }
     i32_to_rax(rc)
 }
 
-priv fn dispatch_export_slot(
+priv fn dispatch_export_slot_with_all_hooks(
     mut state: GpuVendorState,
     exp: u32,
     args: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DStorageCodecHook, UpscalerBackendHook, D3dForwardHook } {
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    DStorageCodecHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    CubinHostHook,
+    NgxDllHostHook,
+} {
     let e = exp.to_u64()
     if e >= LIBXESS_FIRST_SLOT && e < LIBXESS_DX11_FIRST_SLOT {
         return dispatch_libxess_slot(mut state, (e - LIBXESS_FIRST_SLOT).to_u32(), args)
@@ -841,7 +848,7 @@ priv fn dispatch_export_slot(
         return dispatch_libxess_dx11_slot(mut state, (e - LIBXESS_DX11_FIRST_SLOT).to_u32(), args)
     }
     if e >= NVNGX_DLSS_FIRST_SLOT && e < NRD_FIRST_SLOT {
-        return i32_to_rax(dispatch_ngx_export(mut state, (e - NVNGX_DLSS_FIRST_SLOT).to_u32(), args))
+        return i32_to_rax(dispatch_ngx_export_with_host(mut state, (e - NVNGX_DLSS_FIRST_SLOT).to_u32(), args))
     }
     if e >= FFX_FIRST_SLOT && e < STREAMLINE_FIRST_SLOT {
         let rc: u32 = match (e - FFX_FIRST_SLOT).to_u32() {
@@ -855,10 +862,10 @@ priv fn dispatch_export_slot(
         return rc.to_u64()
     }
     if e >= STREAMLINE_FIRST_SLOT && e < NVAPI_FIRST_SLOT {
-        return dispatch_streamline_slot(mut state, (e - STREAMLINE_FIRST_SLOT).to_u32(), args)
+        return dispatch_streamline_slot_with_host(mut state, (e - STREAMLINE_FIRST_SLOT).to_u32(), args)
     }
     if e >= NVAPI_FIRST_SLOT && e < ALL_EXPORT_COUNT {
-        return dispatch_nvapi_export(mut state, (e - NVAPI_FIRST_SLOT).to_u32(), args)
+        return dispatch_nvapi_export_with_cubin(mut state, (e - NVAPI_FIRST_SLOT).to_u32(), args)
     }
     match exp {
         // `dstorage.dll` (0..4)
@@ -920,9 +927,9 @@ priv fn dispatch_export_slot(
 }
 
 /// Dispatch a synthetic `win32_gpu_vendor` export VA, dynamic callback VA, or
-/// COM vtable thunk VA with full decoupling hooks (`DStorageSyncHook`,
-/// `UpscalerBackendHook`, `D3dForwardHook`, `DmlBufferHook`).
-pub fn dispatch_va_with_hooks(
+/// COM vtable thunk VA with all decoupling hooks, including `CubinHostHook` and
+/// `NgxDllHostHook`.
+pub fn dispatch_va_with_all_hooks(
     mut state: GpuVendorState,
     va: u64,
     args: Win64Args,
@@ -935,18 +942,25 @@ pub fn dispatch_va_with_hooks(
     UpscalerBackendHook,
     D3dForwardHook,
     DmlBufferHook,
+    CubinHostHook,
+    NgxDllHostHook,
 } {
     if va < DISPATCH_BASE || va >= DISPATCH_END {
         return .None
     }
     if decode_slot(va, DISPATCH_BASE, ALL_EXPORT_COUNT.to_u32()) is .Some(exp) {
-        return .Some(dispatch_export_slot(mut state, exp, args))
+        return .Some(dispatch_export_slot_with_all_hooks(mut state, exp, args))
     }
     if decode_slot(va, SL_FUNC_BASE, SL_FUNC_COUNT) is .Some(slot) {
-        return .Some(dispatch_sl_feature_fn(mut state, slot, args))
+        return .Some(dispatch_sl_feature_fn_with_host(mut state, slot, args))
+    }
+    if NgxDllHostHook.kind_enabled(.FrameGeneration)
+        && decode_slot(va, SL_FUNC_EXT_BASE, SL_FUNC_EXT_COUNT) is .Some(slot)
+    {
+        return .Some(dispatch_sl_ext_fn(mut state, slot, args))
     }
     if decode_slot(va, NVAPI_QI_BASE, NVAPI_QI_EXTRA_COUNT) is .Some(slot) {
-        return .Some(dispatch_nvapi_qi_extra(mut state, slot, args))
+        return .Some(dispatch_nvapi_qi_extra_with_cubin(mut state, slot, args))
     }
     if decode_slot(va, VTBL_DSTORAGE_FACTORY_BASE, IDSTORAGE_FACTORY_VTABLE_SLOTS) is .Some(slot) {
         return .Some(dispatch_com(mut state, .DStorageFactory, slot, args))
@@ -993,6 +1007,29 @@ pub fn dispatch_va_with_hooks(
     .None
 }
 
+/// Dispatch a synthetic `win32_gpu_vendor` export VA, dynamic callback VA, or
+/// COM vtable thunk VA with the standard 8-hook row (`CubinHostHook` and
+/// `NgxDllHostHook` default to fail-closed `.Unsupported` for backward
+/// compatibility with callers that do not yet provide them).
+pub fn dispatch_va_with_hooks(
+    mut state: GpuVendorState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+} {
+    provide { CubinHostHook.Unsupported, NgxDllHostHook.Unsupported } {
+        dispatch_va_with_all_hooks(mut state, va, args)
+    }
+}
+
 /// Dispatch a synthetic `win32_gpu_vendor` export VA or COM vtable thunk VA
 /// under the Win64 `HostCall` convention (preserves original `needs` row,
 /// defaulting new hooks to `.Unsupported`). Returns `.None` if `va` is outside
@@ -1037,4 +1074,24 @@ pub fn dispatch_context_with_hooks(
     DmlBufferHook,
 } {
     dispatch_va_with_hooks(mut state, va, Win64Args.from_context(ctx))
+}
+
+/// Dispatch `va` from a `win32_abi_core.Context` snapshot with all decoupling hooks.
+pub fn dispatch_context_with_all_hooks(
+    mut state: GpuVendorState,
+    va: u64,
+    ctx: win32_abi_core.Context,
+) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+    CubinHostHook,
+    NgxDllHostHook,
+} {
+    dispatch_va_with_all_hooks(mut state, va, Win64Args.from_context(ctx))
 }

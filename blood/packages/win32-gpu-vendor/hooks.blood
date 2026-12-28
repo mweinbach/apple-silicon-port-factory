@@ -76,7 +76,7 @@ pub const UPSCALER_FLAG_JITTERED_MV: u32 = 1u32 << 5
 pub const UPSCALER_FLAG_REACTIVE_MASK: u32 = 1u32 << 6
 pub const UPSCALER_FLAG_INTERNAL_HISTORY: u32 = 1u32 << 7
 
-/// Creation parameters for `UpscalerBackendHook` (56 bytes <= 64 B).
+/// Creation parameters for `UpscalerBackendHook` (64 bytes <= 64 B).
 @derive(Copy, Default, Eq, Show)
 pub struct UpscalerCreateDesc {
     pub input_width: u32 = 0
@@ -91,6 +91,7 @@ pub struct UpscalerCreateDesc {
     pub min_input_width: u32 = 0
     pub min_input_height: u32 = 0
     pub ui_format: u32 = 0
+    pub render_preset: u32 = 0
     pub device_va: u64 = 0
 }
 
@@ -127,6 +128,17 @@ pub struct UpscalerEvalDesc {
     pub far_plane_bits: u32 = 0
     pub fov_y_deg_bits: u32 = 0
     pub aspect_ratio_bits: u32 = 0
+    pub render_preset: u32 = 0
+    pub color_origin_x: u32 = 0
+    pub color_origin_y: u32 = 0
+    pub depth_origin_x: u32 = 0
+    pub depth_origin_y: u32 = 0
+    pub motion_origin_x: u32 = 0
+    pub motion_origin_y: u32 = 0
+    pub reactive_origin_x: u32 = 0
+    pub reactive_origin_y: u32 = 0
+    pub output_origin_x: u32 = 0
+    pub output_origin_y: u32 = 0
     pub reset: bool = false
     pub depth_reversed: bool = false
     pub is_hdr: bool = false
@@ -135,6 +147,7 @@ pub struct UpscalerEvalDesc {
     pub output_res_mv: bool = false
     pub jittered_mv: bool = false
     pub ui_composited: bool = false
+    pub auto_dlss45: bool = false
 }
 
 /// Reactive mask generation descriptor for FidelityFX (56 bytes <= 64 B).
@@ -223,6 +236,361 @@ pub fn GpuAdapterInfo.unavailable() -> GpuAdapterInfo {
         driver_version_num: 57216u32
         driver_branch: "r572_00"
     }
+}
+
+/// Optional host hook servicing NVAPI64 D3D12 cubin compute & CUDA interop
+/// (`nvapi.h`) and tracking scoped real-DLL NGX host calls without importing
+/// any GPU backend framework in `win32_gpu_vendor`.
+/// Last UAV captured during a scoped NGX host call (24 bytes <= 64 B).
+@derive(Copy, Default, Eq, Show)
+pub struct CapturedUavInfo {
+    pub cpu_handle: u64 = 0
+    pub gpu_va_start: u64 = 0
+    pub gpu_va_size: u64 = 0
+}
+
+pub service CubinHostHook default CubinHostHook.Unsupported {
+    /// Return `true` strictly while executing inside a hosted NGX snippet DLL
+    /// call (`nvngx_dlss*.dll`), unlocking NVAPI init, Blackwell `0x1B0`,
+    /// driver `580.88` / `r580_00`, and D3D12 graphics caps SM `12.0`.
+    fn in_ngx_host_call() -> bool
+    fn is_fatbin_ptx_supported(device_va: u64) -> bool
+    fn create_shader(
+        device_va: u64,
+        blob: [u8],
+        block_x: u32,
+        block_y: u32,
+        block_z: u32,
+        dyn_shared_mem_bytes: u32,
+        entry_name: Option<str>,
+    ) -> Result<u64, i32>
+    fn destroy_shader(device_va: u64, handle: u64) -> bool
+    fn launch_shader(
+        cmd_list_va: u64,
+        handle: u64,
+        grid_x: u32,
+        grid_y: u32,
+        grid_z: u32,
+        params: [u8],
+    ) -> i32
+    fn register_texture(device_va: u64, tex_desc_cpu: u64, smp_desc_cpu: u64) -> Result<u32, i32>
+    fn lookup_uav_format(uav_desc_cpu: u64) -> u32
+    fn register_surface_with_format(device_va: u64, uav_desc_cpu: u64, dxgi_format: u32) -> Result<u32, i32>
+    fn read_sampler_id(device_va: u64, smp_desc_cpu: u64) -> Result<u64, i32>
+    fn capture_last_uav(device_va: u64) -> Result<CapturedUavInfo, i32>
+}
+
+/// Default fail-closed `CubinHostHook`.
+pub layer CubinHostHook.Unsupported: CubinHostHook {
+    fn in_ngx_host_call() -> bool { false }
+    fn is_fatbin_ptx_supported(_device_va: u64) -> bool { false }
+    fn create_shader(
+        _device_va: u64,
+        _blob: [u8],
+        _block_x: u32,
+        _block_y: u32,
+        _block_z: u32,
+        _dyn_shared_mem_bytes: u32,
+        _entry_name: Option<str>,
+    ) -> Result<u64, i32> { .Err(NVAPI_NOT_SUPPORTED) }
+    fn destroy_shader(_device_va: u64, _handle: u64) -> bool { false }
+    fn launch_shader(
+        _cmd_list_va: u64,
+        _handle: u64,
+        _grid_x: u32,
+        _grid_y: u32,
+        _grid_z: u32,
+        _params: [u8],
+    ) -> i32 { NVAPI_NOT_SUPPORTED }
+    fn register_texture(_device_va: u64, _tex_desc_cpu: u64, _smp_desc_cpu: u64) -> Result<u32, i32> {
+        .Err(NVAPI_NOT_SUPPORTED)
+    }
+    fn lookup_uav_format(_uav_desc_cpu: u64) -> u32 { 0u32 }
+    fn register_surface_with_format(_device_va: u64, _uav_desc_cpu: u64, _dxgi_format: u32) -> Result<u32, i32> {
+        .Err(NVAPI_NOT_SUPPORTED)
+    }
+    fn read_sampler_id(_device_va: u64, _smp_desc_cpu: u64) -> Result<u64, i32> {
+        .Err(NVAPI_NOT_SUPPORTED)
+    }
+    fn capture_last_uav(_device_va: u64) -> Result<CapturedUavInfo, i32> {
+        .Err(NVAPI_NOT_SUPPORTED)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hosted real-DLL NGX snippet hook (`nvngx_dlss*.dll`, SR / RR / FG)
+// ---------------------------------------------------------------------------
+
+/// IEEE-754 `f32` bit pattern of a 4x4 identity matrix.
+pub const IDENTITY_MAT4_BITS: [u32; 16] = [
+    0x3F80_0000, 0, 0, 0,
+    0, 0x3F80_0000, 0, 0,
+    0, 0, 0x3F80_0000, 0,
+    0, 0, 0, 0x3F80_0000,
+]
+
+/// Which NVIDIA NGX snippet DLL / feature to discover and host.
+@derive(Copy, Eq, Hash, Show)
+pub enum NgxKind {
+    SuperResolution
+    RayReconstruction
+    FrameGeneration
+}
+
+/// Return the `NVSDK_NGX_Feature` numeric ID for `kind`.
+pub fn NgxKind.feature_id(kind: NgxKind) -> u32 {
+    match kind {
+        .SuperResolution => NVSDK_NGX_FEATURE_SUPER_SAMPLING
+        .RayReconstruction => NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION
+        .FrameGeneration => NVSDK_NGX_FEATURE_FRAME_GENERATION
+    }
+}
+
+/// Optional rectangular sub-region (`left, top, width, height`, 16 bytes <= 64 B).
+@derive(Copy, Default, Eq, Show)
+pub struct Subrect {
+    pub left: u32 = 0
+    pub top: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+/// Optimal and dynamic render-size bounds returned by a hosted NGX snippet
+/// `DLSS[D]OptimalSettingsCallback` (24 bytes <= 64 B).
+@derive(Copy, Default, Eq, Show)
+pub struct NgxOptimalBounds {
+    pub opt_width: u32 = 0
+    pub opt_height: u32 = 0
+    pub min_width: u32 = 0
+    pub min_height: u32 = 0
+    pub max_width: u32 = 0
+    pub max_height: u32 = 0
+}
+
+/// Inputs for Streamline `kFeatureDLSS` evaluated via `nvngx_dlss.dll` (> 64 B, non-`Copy`).
+@derive(Eq, Show)
+pub struct SrEvalInputs {
+    pub vp_id: u32 = 0
+    pub perf_quality: i32 = 2
+    pub render_preset: u32 = 0
+    pub optimal_render_width: u32 = 0
+    pub optimal_render_height: u32 = 0
+    pub render_width: u32 = 0
+    pub render_height: u32 = 0
+    pub out_width: u32 = 0
+    pub out_height: u32 = 0
+    pub color_va: u64 = 0
+    pub color_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub output_va: u64 = 0
+    pub output_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub depth_va: u64 = 0
+    pub depth_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub mvec_va: u64 = 0
+    pub mvec_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub exposure_va: u64 = 0
+    pub reactive_va: u64 = 0
+    pub reactive_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub jitter_x_bits: u32 = 0
+    pub jitter_y_bits: u32 = 0
+    pub mv_scale_x_bits: u32 = 0x3F80_0000
+    pub mv_scale_y_bits: u32 = 0x3F80_0000
+    pub pre_exposure_bits: u32 = 0x3F80_0000
+    pub exposure_scale_bits: u32 = 0x3F80_0000
+    pub is_hdr: bool = false
+    pub auto_exposure: bool = false
+    pub depth_inverted: bool = false
+    pub mv_low_res: bool = false
+    pub mv_jittered: bool = false
+    pub alpha_upscaling: bool = false
+    pub reset: bool = false
+}
+
+/// Construct a default `SrEvalInputs`.
+pub fn SrEvalInputs.empty() -> SrEvalInputs {
+    SrEvalInputs {}
+}
+
+/// Inputs for Streamline `kFeatureDLSS_RR` evaluated via `nvngx_dlssd.dll` (> 64 B, non-`Copy`).
+@derive(Eq, Show)
+pub struct RrEvalInputs {
+    pub base: SrEvalInputs
+    pub diffuse_albedo_va: u64 = 0
+    pub diffuse_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub specular_albedo_va: u64 = 0
+    pub specular_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub normals_va: u64 = 0
+    pub normals_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub roughness_va: u64 = 0
+    pub roughness_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub specular_hit_dist_va: u64 = 0
+    pub specular_hit_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub specular_mvec_va: u64 = 0
+    pub transparency_layer_va: u64 = 0
+    pub transparency_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub sss_guide_va: u64 = 0
+    pub sss_guide_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub dof_guide_va: u64 = 0
+    pub dof_guide_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub normal_roughness_mode: u32 = 0
+    pub use_hw_depth: bool = true
+    pub world_to_view_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    pub view_to_clip_bits: [u32; 16] = IDENTITY_MAT4_BITS
+}
+
+/// Camera and motion-vector constants forwarded to `nvngx_dlssg.dll` (> 64 B, non-`Copy`).
+@derive(Eq, Show)
+pub struct DlssgCamera {
+    pub view_to_clip_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    pub clip_to_view_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    pub clip_to_lens_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    pub clip_to_prev_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    pub prev_to_clip_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    pub pos_bits: [u32; 3] = [0, 0, 0]
+    pub up_bits: [u32; 3] = [0, 0x3F80_0000, 0]
+    pub right_bits: [u32; 3] = [0x3F80_0000, 0, 0]
+    pub fwd_bits: [u32; 3] = [0, 0, 0x3F80_0000]
+    pub pinhole_offset_bits: [u32; 2] = [0, 0]
+    pub jitter_bits: [u32; 2] = [0, 0]
+    pub mvec_scale_uv_bits: [u32; 2] = [0x3F80_0000, 0x3F80_0000]
+    pub mvec_invalid_value_bits: u32 = 0
+    pub near_bits: u32 = 0x3DCC_CCCD
+    pub far_bits: u32 = 0x447A_0000
+    pub fov_bits: u32 = 0x4270_0000
+    pub aspect_bits: u32 = 0x3FE3_8E39
+    pub depth_inverted: bool = false
+    pub camera_motion_included: bool = true
+    pub mvec_dilated: bool = false
+    pub ortho: bool = false
+    pub reset: bool = false
+}
+
+/// Construct a default `DlssgCamera`.
+pub fn DlssgCamera.empty() -> DlssgCamera {
+    DlssgCamera {}
+}
+
+/// Inputs for generating `1..=3` intermediate frames for one rendered frame (> 64 B, non-`Copy`).
+@derive(Eq, Show)
+pub struct DlssgEvalInputs {
+    pub vp_id: u32 = 0
+    pub frame_id: u64 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub backbuffer_format: u32 = 0
+    pub is_hdr: bool = false
+    pub dynamic_res: bool = false
+    pub backbuffer_va: u64 = 0
+    pub hudless_va: u64 = 0
+    pub ui_va: u64 = 0
+    pub depth_va: u64 = 0
+    pub mvecs_va: u64 = 0
+    pub backbuffer_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub hudless_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub ui_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub depth_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub mvecs_rect: Subrect = Subrect { left: 0, top: 0, width: 0, height: 0 }
+    pub mvecs_width: u32 = 0
+    pub mvecs_height: u32 = 0
+    pub depth_width: u32 = 0
+    pub depth_height: u32 = 0
+    pub camera: DlssgCamera
+}
+
+/// Pending `kFeatureDLSS_G` frame-generation job + pacing hint queued for
+/// `IDXGISwapChain::Present` (> 64 B, non-`Copy`).
+@derive(Eq, Show)
+pub struct PendingDlssgJob {
+    pub vp_id: u32 = 0
+    pub num_frames_to_generate: u32 = 1
+    pub use_real_dll: bool = false
+    pub log_first: bool = false
+    pub pacing_enabled: bool = false
+    pub target_frame_rate_bits: u32 = 0
+    pub min_duration_hint_bits: u64 = 0
+    pub dll_inputs: DlssgEvalInputs
+    pub mfx_desc: Option<UpscalerEvalDesc> = .None
+}
+
+/// Optional host hook delegating NGX / Streamline calls to user-supplied
+/// `nvngx_dlss.dll` / `nvngx_dlssd.dll` / `nvngx_dlssg.dll` snippets hosted by
+/// `port_runner` (fail-closed by default).
+pub service NgxDllHostHook default NgxDllHostHook.Unsupported {
+    fn kind_enabled(kind: NgxKind) -> bool
+    fn dlss45_enabled() -> bool
+    fn try_use_native_dlss45(render_preset: u32) -> bool
+    fn set_device(device_va: u64)
+    fn max_frames_to_generate() -> u32
+    fn multiplier_override() -> u32
+    fn pacing_enabled() -> bool
+    fn query_optimal_settings(
+        kind: NgxKind,
+        perf_quality: i32,
+        out_width: u32,
+        out_height: u32,
+    ) -> Option<NgxOptimalBounds>
+    fn create_feature(kind: NgxKind, cmd_list_va: u64, params_va: u64) -> Result<u64, i32>
+    fn evaluate_feature(
+        kind: NgxKind,
+        cmd_list_va: u64,
+        handle: u64,
+        params_va: u64,
+        callback_va: u64,
+    ) -> i32
+    fn release_feature(kind: NgxKind, handle: u64) -> i32
+    fn evaluate_streamline_sr(cmd_list_va: u64, inputs: SrEvalInputs) -> Result<(), i32>
+    fn evaluate_streamline_rr(cmd_list_va: u64, inputs: RrEvalInputs) -> Result<(), i32>
+    fn evaluate_streamline_fg(
+        cmd_list_va: u64,
+        inputs: DlssgEvalInputs,
+        outputs_va: [u64],
+    ) -> Result<u32, i32>
+    fn release_viewport(kind: NgxKind, vp_id: u32)
+    fn enqueue_present_dlssg_job(job: PendingDlssgJob) -> bool
+    fn current_present_epoch() -> u32
+}
+
+/// Default fail-closed `NgxDllHostHook`.
+pub layer NgxDllHostHook.Unsupported: NgxDllHostHook {
+    fn kind_enabled(_kind: NgxKind) -> bool { false }
+    fn dlss45_enabled() -> bool { false }
+    fn try_use_native_dlss45(_render_preset: u32) -> bool { false }
+    fn set_device(_device_va: u64) {}
+    fn max_frames_to_generate() -> u32 { 1u32 }
+    fn multiplier_override() -> u32 { 0u32 }
+    fn pacing_enabled() -> bool { false }
+    fn query_optimal_settings(
+        _kind: NgxKind,
+        _perf_quality: i32,
+        _out_width: u32,
+        _out_height: u32,
+    ) -> Option<NgxOptimalBounds> { .None }
+    fn create_feature(_kind: NgxKind, _cmd_list_va: u64, _params_va: u64) -> Result<u64, i32> {
+        .Err(NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED)
+    }
+    fn evaluate_feature(
+        _kind: NgxKind,
+        _cmd_list_va: u64,
+        _handle: u64,
+        _params_va: u64,
+        _callback_va: u64,
+    ) -> i32 { NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED }
+    fn release_feature(_kind: NgxKind, _handle: u64) -> i32 {
+        NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+    }
+    fn evaluate_streamline_sr(_cmd_list_va: u64, _inputs: SrEvalInputs) -> Result<(), i32> {
+        .Err(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+    }
+    fn evaluate_streamline_rr(_cmd_list_va: u64, _inputs: RrEvalInputs) -> Result<(), i32> {
+        .Err(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+    }
+    fn evaluate_streamline_fg(
+        _cmd_list_va: u64,
+        _inputs: DlssgEvalInputs,
+        _outputs_va: [u64],
+    ) -> Result<u32, i32> { .Err(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED) }
+    fn release_viewport(_kind: NgxKind, _vp_id: u32) {}
+    fn enqueue_present_dlssg_job(_job: PendingDlssgJob) -> bool { false }
+    fn current_present_epoch() -> u32 { 0u32 }
 }
 
 /// Optional host hook forwarding `sl.interposer.dll` D3D12/DXGI exports,

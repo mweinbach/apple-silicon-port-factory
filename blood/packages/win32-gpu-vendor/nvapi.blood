@@ -93,6 +93,29 @@ pub const ID_NVAPI_DRS_GET_BASE_PROFILE: u32 = 0xDA84_66A0
 pub const ID_NVAPI_DRS_DESTROY_SESSION: u32 = 0xDAD9_CFF8
 pub const ID_NVAPI_DRS_GET_SETTING: u32 = 0x73BF_8338
 
+// D3D12 Cubin / CUDA Interop IDs (`nvapi.h`)
+pub const ID_NVAPI_D3D12_CREATE_CUBIN_EX_V2: u32 = 0x299F_5FDC
+pub const ID_NVAPI_D3D12_CREATE_CUBIN: u32 = 0x2A2C_79E8
+pub const ID_NVAPI_D3D12_CREATE_CUBIN_EX: u32 = 0x3151_211B
+pub const ID_NVAPI_D3D12_CREATE_CUBIN_WITH_NAME: u32 = 0x1DC7_261F
+pub const ID_NVAPI_D3D12_LAUNCH_CUBIN: u32 = 0x5C52_BB86
+pub const ID_NVAPI_D3D12_DESTROY_CUBIN: u32 = 0x7FB7_85BA
+pub const ID_NVAPI_D3D12_GET_CUDA_TEXTURE_OBJECT: u32 = 0x8040_3FC9
+pub const ID_NVAPI_D3D12_GET_CUDA_SURFACE_OBJECT: u32 = 0x48F5_B2EE
+pub const ID_NVAPI_D3D12_GET_CUDA_MERGED_TEX_SMP: u32 = 0x329F_E6E0
+pub const ID_NVAPI_D3D12_GET_CUDA_INDEP_DESC: u32 = 0x0DDA_C234
+pub const ID_NVAPI_D3D12_IS_FATBIN_PTX_SUPPORTED: u32 = 0x70C0_7832
+pub const ID_NVAPI_D3D12_CAPTURE_UAV_INFO: u32 = 0x6E5E_A9DB
+
+/// Synthetic `HMODULE` returned during scoped NGX host calls (`0x00` top byte).
+pub const NGX_CORE_SYNTH_HMODULE: u64 = 0x0000_0000_4E56_4E58
+
+priv const MAX_CUBIN_BLOB_BYTES: u64 = 268_435_456
+priv const MAX_CUBIN_PARAM_BYTES: u64 = 65_536
+priv const NVAPI_CUBIN_EX_V2_SIZE: u64 = 80
+priv const NVAPI_CUDA_MERGED_TEX_SMP_SIZE: u64 = 48
+priv const NVAPI_CUDA_INDEP_DESC_SIZE: u64 = 48
+
 // Struct version tags (`MAKE_NVAPI_VERSION(type, ver) = (ver << 16) | sizeof(type)`)
 priv const NV_MEM_INFO_VER1: u32 = (1u32 << 16) | 20u32
 priv const NV_MEM_INFO_VER2: u32 = (2u32 << 16) | 24u32
@@ -108,7 +131,7 @@ priv const NV_MODIFIED_W_VER1: u32 = (1u32 << 16) | 8u32
 priv const NV_D3D12_GFX_CAPS_VER1: u32 = (1u32 << 16) | 32u32
 
 // Extra QI-only thunk slots (offset from `NVAPI_QI_BASE`)
-pub const NVAPI_QI_EXTRA_COUNT: u32 = 21
+pub const NVAPI_QI_EXTRA_COUNT: u32 = 33
 priv const NVQI_INIT_EX: u32 = 0
 priv const NVQI_ENUM_LOGICAL_GPUS: u32 = 1
 priv const NVQI_GET_LOGICAL_FROM_PHYS: u32 = 2
@@ -130,6 +153,18 @@ priv const NVQI_DRS_FIND_PROFILE: u32 = 17
 priv const NVQI_DRS_GET_BASE: u32 = 18
 priv const NVQI_DRS_GET_SETTING: u32 = 19
 priv const NVQI_NO_IMPL: u32 = 20
+priv const NVQI_D3D12_CREATE_CUBIN_EX_V2: u32 = 21
+priv const NVQI_D3D12_CREATE_CUBIN: u32 = 22
+priv const NVQI_D3D12_CREATE_CUBIN_EX: u32 = 23
+priv const NVQI_D3D12_CREATE_CUBIN_WITH_NAME: u32 = 24
+priv const NVQI_D3D12_LAUNCH_CUBIN: u32 = 25
+priv const NVQI_D3D12_DESTROY_CUBIN: u32 = 26
+priv const NVQI_D3D12_GET_CUDA_TEXTURE_OBJECT: u32 = 27
+priv const NVQI_D3D12_GET_CUDA_SURFACE_OBJECT: u32 = 28
+priv const NVQI_D3D12_GET_CUDA_MERGED_TEX_SMP: u32 = 29
+priv const NVQI_D3D12_GET_CUDA_INDEP_DESC: u32 = 30
+priv const NVQI_D3D12_IS_FATBIN_PTX_SUPPORTED: u32 = 31
+priv const NVQI_D3D12_CAPTURE_UAV_INFO: u32 = 32
 
 priv fn nvqi_va(slot: u32) -> u64 {
     NVAPI_QI_BASE + slot.to_u64() * DISPATCH_STRIDE
@@ -170,8 +205,21 @@ priv struct NvapiState {
     ext_space: u32 = 0
 }
 
-priv fn is_nvapi_enabled(state: GpuVendorState) -> bool needs { D3dForwardHook } {
-    state.nvapi.enabled_override || D3dForwardHook.adapter_info().nvapi_enabled
+priv fn is_nvapi_enabled_with_cubin(state: GpuVendorState) -> bool needs { D3dForwardHook, CubinHostHook } {
+    CubinHostHook.in_ngx_host_call() || state.nvapi.enabled_override || D3dForwardHook.adapter_info().nvapi_enabled
+}
+
+priv fn nvapi_note_sl_sleep(mut state: GpuVendorState) {
+    state.nvapi.sleep_count += 1u64
+}
+
+priv fn nvapi_set_reflex_options_raw(mut state: GpuVendorState, low_latency: bool, min_interval_us: u32) {
+    state.nvapi.low_latency_mode = low_latency
+    state.nvapi.min_interval_us = min_interval_us
+}
+
+priv fn nvapi_note_reflex_marker(mut state: GpuVendorState, frame_id: u64) {
+    state.nvapi.last_marker_frame = frame_id
 }
 
 /// Return the current NVAPI D3D12 shader-extension slot provenance recorded
@@ -257,12 +305,16 @@ priv fn bytes_to_kb_u32(b: u64) -> u32 {
 //  18: nvapi_QueryInterface
 // ---------------------------------------------------------------------------
 
-pub fn nvapi_initialize(mut state: GpuVendorState) -> i32 needs { D3dForwardHook } {
-    if state.destroyed || !is_nvapi_enabled(state) {
+pub fn nvapi_initialize_with_cubin(mut state: GpuVendorState) -> i32 needs { D3dForwardHook, CubinHostHook } {
+    if state.destroyed || !is_nvapi_enabled_with_cubin(state) {
         return NVAPI_NVIDIA_DEVICE_NOT_FOUND
     }
     state.nvapi.initialized = true
     NVAPI_OK
+}
+
+pub fn nvapi_initialize(mut state: GpuVendorState) -> i32 needs { D3dForwardHook } {
+    provide { CubinHostHook.Unsupported } { nvapi_initialize_with_cubin(mut state) }
 }
 
 pub fn nvapi_unload(mut state: GpuVendorState) -> i32 {
@@ -288,15 +340,15 @@ pub fn nvapi_get_interface_version_string(out_va: u64) -> i32 needs { port_guest
     NVAPI_OK
 }
 
-pub fn nvapi_enum_physical_gpus(
+pub fn nvapi_enum_physical_gpus_with_cubin(
     state: GpuVendorState,
     handles_out_va: u64,
     count_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook, CubinHostHook } {
     if handles_out_va == 0u64 || count_out_va == 0u64 {
         return NVAPI_INVALID_ARGUMENT
     }
-    if !is_nvapi_enabled(state) {
+    if !is_nvapi_enabled_with_cubin(state) {
         let _ = guest_wr_u32(count_out_va, 0u32)
         return NVAPI_NVIDIA_DEVICE_NOT_FOUND
     }
@@ -305,13 +357,21 @@ pub fn nvapi_enum_physical_gpus(
     NVAPI_OK
 }
 
-pub fn nvapi_gpu_get_full_name(
+pub fn nvapi_enum_physical_gpus(
+    state: GpuVendorState,
+    handles_out_va: u64,
+    count_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    provide { CubinHostHook.Unsupported } { nvapi_enum_physical_gpus_with_cubin(state, handles_out_va, count_out_va) }
+}
+
+pub fn nvapi_gpu_get_full_name_with_cubin(
     state: GpuVendorState,
     gpu: u64,
     name_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook, CubinHostHook } {
     if name_out_va == 0u64 { return NVAPI_INVALID_ARGUMENT }
-    if !is_nvapi_enabled(state) { return NVAPI_NVIDIA_DEVICE_NOT_FOUND }
+    if !is_nvapi_enabled_with_cubin(state) { return NVAPI_NVIDIA_DEVICE_NOT_FOUND }
     if gpu != NVAPI_PHYS_GPU_HANDLE { return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE }
     let info = D3dForwardHook.adapter_info()
     let label = if info.available && !info.name.is_empty() {
@@ -323,13 +383,21 @@ pub fn nvapi_gpu_get_full_name(
     NVAPI_OK
 }
 
-pub fn nvapi_gpu_get_memory_info(
+pub fn nvapi_gpu_get_full_name(
+    state: GpuVendorState,
+    gpu: u64,
+    name_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    provide { CubinHostHook.Unsupported } { nvapi_gpu_get_full_name_with_cubin(state, gpu, name_out_va) }
+}
+
+pub fn nvapi_gpu_get_memory_info_with_cubin(
     state: GpuVendorState,
     gpu: u64,
     mem_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook, CubinHostHook } {
     if mem_va == 0u64 { return NVAPI_INVALID_ARGUMENT }
-    if !is_nvapi_enabled(state) { return NVAPI_NVIDIA_DEVICE_NOT_FOUND }
+    if !is_nvapi_enabled_with_cubin(state) { return NVAPI_NVIDIA_DEVICE_NOT_FOUND }
     if gpu != NVAPI_PHYS_GPU_HANDLE { return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE }
     let .Some(ver) = guest_rd_u32(mem_va) else { return NVAPI_INVALID_ARGUMENT }
     if ver != NV_MEM_INFO_VER1 && ver != NV_MEM_INFO_VER2 && ver != NV_MEM_INFO_VER3 {
@@ -352,21 +420,57 @@ pub fn nvapi_gpu_get_memory_info(
     NVAPI_OK
 }
 
-pub fn nvapi_gpu_get_arch_info(
+pub fn nvapi_gpu_get_memory_info(
+    state: GpuVendorState,
+    gpu: u64,
+    mem_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    provide { CubinHostHook.Unsupported } { nvapi_gpu_get_memory_info_with_cubin(state, gpu, mem_va) }
+}
+
+pub fn nvapi_gpu_get_arch_info_with_cubin(
     state: GpuVendorState,
     gpu: u64,
     arch_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook, CubinHostHook } {
     if arch_va == 0u64 { return NVAPI_INVALID_ARGUMENT }
-    if !is_nvapi_enabled(state) { return NVAPI_NVIDIA_DEVICE_NOT_FOUND }
+    if !is_nvapi_enabled_with_cubin(state) { return NVAPI_NVIDIA_DEVICE_NOT_FOUND }
     if gpu != NVAPI_PHYS_GPU_HANDLE { return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE }
     let .Some(ver) = guest_rd_u32(arch_va) else { return NVAPI_INVALID_ARGUMENT }
     if ver != NV_ARCH_INFO_VER1 && ver != NV_ARCH_INFO_VER2 {
         return NVAPI_INCOMPATIBLE_STRUCT_VERSION
     }
-    let _ = guest_wr_u32(arch_va + 4u64, 0x0000_0190u32)
+    let arch = if CubinHostHook.in_ngx_host_call() { 0x0000_01B0u32 } else { 0x0000_0190u32 }
+    let _ = guest_wr_u32(arch_va + 4u64, arch)
     let _ = guest_wr_u32(arch_va + 8u64, 0x0000_0002u32)
     let _ = guest_wr_u32(arch_va + 12u64, 0u32)
+    NVAPI_OK
+}
+
+pub fn nvapi_gpu_get_arch_info(
+    state: GpuVendorState,
+    gpu: u64,
+    arch_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+    provide { CubinHostHook.Unsupported } { nvapi_gpu_get_arch_info_with_cubin(state, gpu, arch_va) }
+}
+
+pub fn nvapi_sys_get_driver_and_branch_version_with_cubin(
+    state: GpuVendorState,
+    ver_out_va: u64,
+    branch_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook, CubinHostHook } {
+    if !is_nvapi_enabled_with_cubin(state) { return NVAPI_NVIDIA_DEVICE_NOT_FOUND }
+    let (ver, branch) = if CubinHostHook.in_ngx_host_call() {
+        (58088u32, "r580_00")
+    } else {
+        let info = D3dForwardHook.adapter_info()
+        let v = if info.driver_version_num != 0u32 { info.driver_version_num } else { 57216u32 }
+        let b = if !info.driver_branch.is_empty() { info.driver_branch } else { "r572_00" }
+        (v, move b)
+    }
+    if ver_out_va != 0u64 { let _ = guest_wr_u32(ver_out_va, ver) }
+    if branch_out_va != 0u64 { let _ = guest_write_cstr_truncated(branch_out_va, NVAPI_SHORT_STRING_MAX, branch) }
     NVAPI_OK
 }
 
@@ -375,13 +479,9 @@ pub fn nvapi_sys_get_driver_and_branch_version(
     ver_out_va: u64,
     branch_out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
-    if !is_nvapi_enabled(state) { return NVAPI_NVIDIA_DEVICE_NOT_FOUND }
-    let info = D3dForwardHook.adapter_info()
-    let ver = if info.driver_version_num != 0u32 { info.driver_version_num } else { 57216u32 }
-    let branch = if !info.driver_branch.is_empty() { info.driver_branch } else { "r572_00" }
-    if ver_out_va != 0u64 { let _ = guest_wr_u32(ver_out_va, ver) }
-    if branch_out_va != 0u64 { let _ = guest_write_cstr_truncated(branch_out_va, NVAPI_SHORT_STRING_MAX, branch) }
-    NVAPI_OK
+    provide { CubinHostHook.Unsupported } {
+        nvapi_sys_get_driver_and_branch_version_with_cubin(state, ver_out_va, branch_out_va)
+    }
 }
 
 pub fn nvapi_d3d_set_sleep_mode(
@@ -518,7 +618,216 @@ pub fn nvapi_d3d12_get_raytracing_caps(
     NVAPI_OK
 }
 
-pub fn nvapi_query_interface(state: GpuVendorState, id: u32) -> u64 needs { D3dForwardHook } {
+priv fn nvapi_create_cubin_impl(
+    dev_va: u64,
+    p_cubin: u64,
+    size: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    dyn_smem: u32,
+    p_name: u64,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, CubinHostHook } {
+    if p_cubin == 0u64 || size == 0u32 {
+        return .Err(NVAPI_ERROR)
+    }
+    if size.to_u64() > MAX_CUBIN_BLOB_BYTES {
+        return .Err(NVAPI_INVALID_ARGUMENT)
+    }
+    let .Some(blob) = guest_read_bytes(p_cubin, size.to_u64()) else {
+        return .Err(NVAPI_INVALID_ARGUMENT)
+    }
+    let name_opt: Option<str> = if p_name == 0u64 {
+        .None
+    } else {
+        match guest_read_cstr_lossy(p_name, MAX_GUEST_CSTR_BYTES) {
+            .Some(s) => if s.is_empty() { .None } else { .Some(move s) }
+            .None => .None
+        }
+    }
+    CubinHostHook.create_shader(dev_va, blob.view_of(), bx, by, bz, dyn_smem, name_opt)
+}
+
+priv fn nvapi_create_cubin_out(
+    dev_va: u64,
+    p_cubin: u64,
+    size: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    dyn_smem: u32,
+    p_name: u64,
+    out_h_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, CubinHostHook } {
+    if out_h_va == 0u64 {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    match nvapi_create_cubin_impl(dev_va, p_cubin, size, bx, by, bz, dyn_smem, p_name) {
+        .Ok(h) => {
+            if !guest_wr_u64(out_h_va, h) { return NVAPI_INVALID_ARGUMENT }
+            NVAPI_OK
+        }
+        .Err(e) => {
+            let _ = guest_wr_u64(out_h_va, 0u64)
+            e
+        }
+    }
+}
+
+priv fn nvapi_d3d12_create_cubin_ex_v2(params_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CubinHostHook } {
+    if params_va == 0u64 || !check_guest_span(params_va, NVAPI_CUBIN_EX_V2_SIZE) {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    let .Some(sz_in) = guest_rd_u64(params_va + 0x00u64) else { return NVAPI_INVALID_ARGUMENT }
+    if sz_in < NVAPI_CUBIN_EX_V2_SIZE {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    let .Some(p_device) = guest_rd_u64(params_va + 0x10u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(p_cubin) = guest_rd_u64(params_va + 0x18u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(size) = guest_rd_u32(params_va + 0x20u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(bx) = guest_rd_u32(params_va + 0x24u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(by) = guest_rd_u32(params_va + 0x28u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(bz) = guest_rd_u32(params_va + 0x2Cu64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(dyn_smem) = guest_rd_u32(params_va + 0x30u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(p_name) = guest_rd_u64(params_va + 0x38u64) else { return NVAPI_INVALID_ARGUMENT }
+    match nvapi_create_cubin_impl(p_device, p_cubin, size, bx, by, bz, dyn_smem, p_name) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(params_va + 0x08u64, NVAPI_CUBIN_EX_V2_SIZE)
+            let _ = guest_wr_u64(params_va + 0x48u64, h)
+            NVAPI_OK
+        }
+        .Err(e) => {
+            let _ = guest_wr_u64(params_va + 0x48u64, 0u64)
+            e
+        }
+    }
+}
+
+priv fn nvapi_d3d12_launch_cubin(
+    cmd_list_va: u64,
+    h_shader: u64,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    p_params: u64,
+    param_size: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, CubinHostHook } {
+    if cmd_list_va == 0u64 {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    if p_params == 0u64 || param_size == 0u32 {
+        let empty: Vec<u8> = Vec.new()
+        return CubinHostHook.launch_shader(cmd_list_va, h_shader, gx, gy, gz, empty.view_of())
+    }
+    if param_size.to_u64() > MAX_CUBIN_PARAM_BYTES {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    let .Some(buf) = guest_read_bytes(p_params, param_size.to_u64()) else {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    CubinHostHook.launch_shader(cmd_list_va, h_shader, gx, gy, gz, buf.view_of())
+}
+
+priv fn nvapi_d3d12_get_cuda_merged_tex_smp(params_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CubinHostHook } {
+    if params_va == 0u64 || !check_guest_span(params_va, NVAPI_CUDA_MERGED_TEX_SMP_SIZE) {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    let .Some(sz_in) = guest_rd_u64(params_va + 0x00u64) else { return NVAPI_INVALID_ARGUMENT }
+    if sz_in != 0u64 && sz_in < NVAPI_CUDA_MERGED_TEX_SMP_SIZE {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    let .Some(p_device) = guest_rd_u64(params_va + 0x10u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(tex_desc) = guest_rd_u64(params_va + 0x18u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(smp_desc) = guest_rd_u64(params_va + 0x20u64) else { return NVAPI_INVALID_ARGUMENT }
+    match CubinHostHook.register_texture(p_device, tex_desc, smp_desc) {
+        .Ok(h) => {
+            let _ = guest_wr_u64(params_va + 0x08u64, NVAPI_CUDA_MERGED_TEX_SMP_SIZE)
+            let _ = guest_wr_u64(params_va + 0x28u64, h.to_u64())
+            NVAPI_OK
+        }
+        .Err(e) => {
+            let _ = guest_wr_u64(params_va + 0x28u64, 0u64)
+            e
+        }
+    }
+}
+
+priv fn nvapi_d3d12_get_cuda_indep_desc(params_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CubinHostHook } {
+    if params_va == 0u64 || !check_guest_span(params_va, NVAPI_CUDA_INDEP_DESC_SIZE) {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    let .Some(sz_in) = guest_rd_u64(params_va + 0x00u64) else { return NVAPI_INVALID_ARGUMENT }
+    if sz_in != 0u64 && sz_in < NVAPI_CUDA_INDEP_DESC_SIZE {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    let .Some(p_device) = guest_rd_u64(params_va + 0x10u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(kind) = guest_rd_u32(params_va + 0x18u64) else { return NVAPI_INVALID_ARGUMENT }
+    let .Some(desc) = guest_rd_u64(params_va + 0x20u64) else { return NVAPI_INVALID_ARGUMENT }
+    let res: Result<u64, i32> = match kind {
+        0u32 => {
+            let fmt = CubinHostHook.lookup_uav_format(desc)
+            match CubinHostHook.register_surface_with_format(p_device, desc, fmt) {
+                .Ok(h) => .Ok(h.to_u64())
+                .Err(e) => .Err(e)
+            }
+        }
+        1u32 => match CubinHostHook.register_texture(p_device, desc, 0u64) {
+            .Ok(h) => .Ok(h.to_u64())
+            .Err(e) => .Err(e)
+        }
+        2u32 => CubinHostHook.read_sampler_id(p_device, desc)
+        _ => .Err(NVAPI_ERROR)
+    }
+    match res {
+        .Ok(h) => {
+            let _ = guest_wr_u64(params_va + 0x08u64, NVAPI_CUDA_INDEP_DESC_SIZE)
+            let _ = guest_wr_u64(params_va + 0x28u64, h)
+            NVAPI_OK
+        }
+        .Err(e) => {
+            let _ = guest_wr_u64(params_va + 0x28u64, 0u64)
+            e
+        }
+    }
+}
+
+priv fn nvapi_d3d12_capture_uav_info(dev_va: u64, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, CubinHostHook } {
+    if info_va == 0u64 {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    let .Some(ver) = guest_rd_u32(info_va + 0x00u64) else { return NVAPI_INVALID_ARGUMENT }
+    let is_v2 = (ver >> 16) >= 2u32
+    let need = if is_v2 { 32u64 } else { 24u64 }
+    if !check_guest_span(info_va, need) {
+        return NVAPI_INVALID_ARGUMENT
+    }
+    match CubinHostHook.capture_last_uav(dev_va) {
+        .Ok(uav) => {
+            let surf = if uav.gpu_va_start == 0u64 && uav.cpu_handle != 0u64 {
+                let fmt = CubinHostHook.lookup_uav_format(uav.cpu_handle)
+                match CubinHostHook.register_surface_with_format(dev_va, uav.cpu_handle, fmt) {
+                    .Ok(h) => h
+                    .Err(_) => 0u32
+                }
+            } else {
+                0u32
+            }
+            let _ = guest_wr_u32(info_va + 0x04u64, surf)
+            let _ = guest_wr_u64(info_va + 0x08u64, uav.gpu_va_start)
+            let _ = guest_wr_u64(info_va + 0x10u64, uav.gpu_va_size)
+            if is_v2 {
+                let _ = guest_wr_u64(info_va + 0x18u64, 0u64)
+            }
+            NVAPI_OK
+        }
+        .Err(e) => {
+            let _ = guest_zero(info_va + 0x04u64, need - 4u64)
+            e
+        }
+    }
+}
+
+pub fn nvapi_query_interface_with_cubin(state: GpuVendorState, id: u32) -> u64 needs { D3dForwardHook, CubinHostHook } {
     match id {
         ID_NVAPI_INITIALIZE => return nvapi_export_va(14u64)
         ID_NVAPI_INITIALIZE_EX => return nvqi_va(NVQI_INIT_EX)
@@ -527,7 +836,7 @@ pub fn nvapi_query_interface(state: GpuVendorState, id: u32) -> u64 needs { D3dF
         ID_NVAPI_GET_INTERFACE_VERSION_STRING => return nvapi_export_va(13u64)
         _ => {}
     }
-    if !is_nvapi_enabled(state) {
+    if !is_nvapi_enabled_with_cubin(state) {
         return 0u64
     }
     match id {
@@ -564,20 +873,36 @@ pub fn nvapi_query_interface(state: GpuVendorState, id: u32) -> u64 needs { D3dF
         ID_NVAPI_DRS_FIND_PROFILE_BY_NAME => nvqi_va(NVQI_DRS_FIND_PROFILE)
         ID_NVAPI_DRS_GET_BASE_PROFILE => nvqi_va(NVQI_DRS_GET_BASE)
         ID_NVAPI_DRS_GET_SETTING => nvqi_va(NVQI_DRS_GET_SETTING)
+        ID_NVAPI_D3D12_CREATE_CUBIN_EX_V2 => nvqi_va(NVQI_D3D12_CREATE_CUBIN_EX_V2)
+        ID_NVAPI_D3D12_CREATE_CUBIN => nvqi_va(NVQI_D3D12_CREATE_CUBIN)
+        ID_NVAPI_D3D12_CREATE_CUBIN_EX => nvqi_va(NVQI_D3D12_CREATE_CUBIN_EX)
+        ID_NVAPI_D3D12_CREATE_CUBIN_WITH_NAME => nvqi_va(NVQI_D3D12_CREATE_CUBIN_WITH_NAME)
+        ID_NVAPI_D3D12_LAUNCH_CUBIN => nvqi_va(NVQI_D3D12_LAUNCH_CUBIN)
+        ID_NVAPI_D3D12_DESTROY_CUBIN => nvqi_va(NVQI_D3D12_DESTROY_CUBIN)
+        ID_NVAPI_D3D12_GET_CUDA_TEXTURE_OBJECT => nvqi_va(NVQI_D3D12_GET_CUDA_TEXTURE_OBJECT)
+        ID_NVAPI_D3D12_GET_CUDA_SURFACE_OBJECT => nvqi_va(NVQI_D3D12_GET_CUDA_SURFACE_OBJECT)
+        ID_NVAPI_D3D12_GET_CUDA_MERGED_TEX_SMP => nvqi_va(NVQI_D3D12_GET_CUDA_MERGED_TEX_SMP)
+        ID_NVAPI_D3D12_GET_CUDA_INDEP_DESC => nvqi_va(NVQI_D3D12_GET_CUDA_INDEP_DESC)
+        ID_NVAPI_D3D12_IS_FATBIN_PTX_SUPPORTED => nvqi_va(NVQI_D3D12_IS_FATBIN_PTX_SUPPORTED)
+        ID_NVAPI_D3D12_CAPTURE_UAV_INFO => nvqi_va(NVQI_D3D12_CAPTURE_UAV_INFO)
         _ => 0u64
     }
 }
 
-priv fn dispatch_nvapi_export(
+pub fn nvapi_query_interface(state: GpuVendorState, id: u32) -> u64 needs { D3dForwardHook } {
+    provide { CubinHostHook.Unsupported } { nvapi_query_interface_with_cubin(state, id) }
+}
+
+priv fn dispatch_nvapi_export_with_cubin(
     mut state: GpuVendorState,
     sub: u32,
     args: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+) -> u64 needs { port_guest_mem.GuestMemSys, D3dForwardHook, CubinHostHook } {
     if sub == 17u32 {
         return 0u64
     }
     if sub == 18u32 {
-        return nvapi_query_interface(state, low_u32(args.rcx))
+        return nvapi_query_interface_with_cubin(state, low_u32(args.rcx))
     }
     let rc: i32 = match sub {
         0u32 => nvapi_d3d12_get_raytracing_caps(args.rcx, low_u32(args.rdx), args.r8, args.r9)
@@ -588,30 +913,30 @@ priv fn dispatch_nvapi_export(
         5u32 => nvapi_d3d_set_latency_marker(mut state, args.rcx, args.rdx)
         6u32 => nvapi_d3d_set_sleep_mode(mut state, args.rcx, args.rdx)
         7u32 => nvapi_d3d_sleep(mut state, args.rcx)
-        8u32 => nvapi_enum_physical_gpus(state, args.rcx, args.rdx)
-        9u32 => nvapi_gpu_get_arch_info(state, args.rcx, args.rdx)
-        10u32 => nvapi_gpu_get_full_name(state, args.rcx, args.rdx)
-        11u32 => nvapi_gpu_get_memory_info(state, args.rcx, args.rdx)
+        8u32 => nvapi_enum_physical_gpus_with_cubin(state, args.rcx, args.rdx)
+        9u32 => nvapi_gpu_get_arch_info_with_cubin(state, args.rcx, args.rdx)
+        10u32 => nvapi_gpu_get_full_name_with_cubin(state, args.rcx, args.rdx)
+        11u32 => nvapi_gpu_get_memory_info_with_cubin(state, args.rcx, args.rdx)
         12u32 => nvapi_get_error_message(low_u32(args.rcx).cast_signed(), args.rdx)
         13u32 => nvapi_get_interface_version_string(args.rcx)
-        14u32 => nvapi_initialize(mut state)
-        15u32 => nvapi_sys_get_driver_and_branch_version(state, args.rcx, args.rdx)
+        14u32 => nvapi_initialize_with_cubin(mut state)
+        15u32 => nvapi_sys_get_driver_and_branch_version_with_cubin(state, args.rcx, args.rdx)
         16u32 => nvapi_unload(mut state)
         _ => NVAPI_NO_IMPLEMENTATION
     }
     i32_to_rax(rc)
 }
 
-priv fn dispatch_nvapi_qi_extra(
+priv fn dispatch_nvapi_qi_extra_with_cubin(
     mut state: GpuVendorState,
     slot: u32,
     args: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, D3dForwardHook } {
+) -> u64 needs { port_guest_mem.GuestMemSys, D3dForwardHook, CubinHostHook } {
     let rc: i32 = match slot {
-        NVQI_INIT_EX => nvapi_initialize(mut state)
+        NVQI_INIT_EX => nvapi_initialize_with_cubin(mut state)
         NVQI_ENUM_LOGICAL_GPUS => {
             if args.rcx == 0u64 || args.rdx == 0u64 { NVAPI_INVALID_ARGUMENT }
-            else if !is_nvapi_enabled(state) { NVAPI_NVIDIA_DEVICE_NOT_FOUND }
+            else if !is_nvapi_enabled_with_cubin(state) { NVAPI_NVIDIA_DEVICE_NOT_FOUND }
             else {
                 let _ = guest_wr_u64(args.rcx, NVAPI_LOG_GPU_HANDLE)
                 let _ = guest_wr_u32(args.rdx, 1u32)
@@ -673,11 +998,12 @@ priv fn dispatch_nvapi_qi_extra(
             if args.rcx == 0u64 || args.r8 == 0u64 { NVAPI_INVALID_ARGUMENT }
             else if low_u32(args.rdx) != NV_D3D12_GFX_CAPS_VER1 { NVAPI_INCOMPATIBLE_STRUCT_VERSION }
             else {
+                let (maj, min) = if CubinHostHook.in_ngx_host_call() { (12u16, 0u16) } else { (8u16, 9u16) }
                 let _ = guest_zero(args.r8, 32u64)
-                let _ = guest_wr_u16(args.r8 + 4u64, 8u16)
-                let _ = guest_wr_u16(args.r8 + 6u64, 9u16)
-                let _ = guest_wr_u16(args.r8 + 8u64, 8u16)
-                let _ = guest_wr_u16(args.r8 + 10u64, 9u16)
+                let _ = guest_wr_u16(args.r8 + 4u64, maj)
+                let _ = guest_wr_u16(args.r8 + 6u64, min)
+                let _ = guest_wr_u16(args.r8 + 8u64, maj)
+                let _ = guest_wr_u16(args.r8 + 10u64, min)
                 NVAPI_OK
             }
         }
@@ -735,6 +1061,82 @@ priv fn dispatch_nvapi_qi_extra(
         }
         NVQI_DRS_GET_SETTING => NVAPI_SETTING_NOT_FOUND
         NVQI_NO_IMPL => NVAPI_NO_IMPLEMENTATION
+        NVQI_D3D12_CREATE_CUBIN_EX_V2 => nvapi_d3d12_create_cubin_ex_v2(args.rcx)
+        NVQI_D3D12_CREATE_CUBIN => nvapi_create_cubin_out(
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8),
+            low_u32(args.r9),
+            low_u32(read_stack_arg(args.rsp, 0u64)),
+            low_u32(read_stack_arg(args.rsp, 1u64)),
+            0u32,
+            0u64,
+            read_stack_arg(args.rsp, 2u64),
+        )
+        NVQI_D3D12_CREATE_CUBIN_EX => nvapi_create_cubin_out(
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8),
+            low_u32(args.r9),
+            low_u32(read_stack_arg(args.rsp, 0u64)),
+            low_u32(read_stack_arg(args.rsp, 1u64)),
+            low_u32(read_stack_arg(args.rsp, 2u64)),
+            read_stack_arg(args.rsp, 3u64),
+            read_stack_arg(args.rsp, 4u64),
+        )
+        NVQI_D3D12_CREATE_CUBIN_WITH_NAME => nvapi_create_cubin_out(
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8),
+            low_u32(args.r9),
+            low_u32(read_stack_arg(args.rsp, 0u64)),
+            low_u32(read_stack_arg(args.rsp, 1u64)),
+            0u32,
+            read_stack_arg(args.rsp, 2u64),
+            read_stack_arg(args.rsp, 3u64),
+        )
+        NVQI_D3D12_LAUNCH_CUBIN => nvapi_d3d12_launch_cubin(
+            args.rcx,
+            args.rdx,
+            low_u32(args.r8),
+            low_u32(args.r9),
+            low_u32(read_stack_arg(args.rsp, 0u64)),
+            read_stack_arg(args.rsp, 1u64),
+            low_u32(read_stack_arg(args.rsp, 2u64)),
+        )
+        NVQI_D3D12_DESTROY_CUBIN => {
+            if CubinHostHook.destroy_shader(args.rcx, args.rdx) { NVAPI_OK } else { NVAPI_INVALID_ARGUMENT }
+        }
+        NVQI_D3D12_GET_CUDA_TEXTURE_OBJECT => {
+            if args.r9 == 0u64 { NVAPI_INVALID_ARGUMENT }
+            else {
+                match CubinHostHook.register_texture(args.rcx, args.rdx, args.r8) {
+                    .Ok(h) => { let _ = guest_wr_u32(args.r9, h); NVAPI_OK }
+                    .Err(e) => { let _ = guest_wr_u32(args.r9, 0u32); e }
+                }
+            }
+        }
+        NVQI_D3D12_GET_CUDA_SURFACE_OBJECT => {
+            if args.r8 == 0u64 { NVAPI_INVALID_ARGUMENT }
+            else {
+                let fmt = CubinHostHook.lookup_uav_format(args.rdx)
+                match CubinHostHook.register_surface_with_format(args.rcx, args.rdx, fmt) {
+                    .Ok(h) => { let _ = guest_wr_u32(args.r8, h); NVAPI_OK }
+                    .Err(e) => { let _ = guest_wr_u32(args.r8, 0u32); e }
+                }
+            }
+        }
+        NVQI_D3D12_GET_CUDA_MERGED_TEX_SMP => nvapi_d3d12_get_cuda_merged_tex_smp(args.rcx)
+        NVQI_D3D12_GET_CUDA_INDEP_DESC => nvapi_d3d12_get_cuda_indep_desc(args.rcx)
+        NVQI_D3D12_IS_FATBIN_PTX_SUPPORTED => {
+            if args.rdx == 0u64 { NVAPI_INVALID_ARGUMENT }
+            else {
+                let sup: u8 = if CubinHostHook.is_fatbin_ptx_supported(args.rcx) { 1u8 } else { 0u8 }
+                let _ = guest_wr_u8(args.rdx, sup)
+                NVAPI_OK
+            }
+        }
+        NVQI_D3D12_CAPTURE_UAV_INFO => nvapi_d3d12_capture_uav_info(args.rcx, args.rdx)
         _ => NVAPI_NO_IMPLEMENTATION
     }
     i32_to_rax(rc)

@@ -1,0 +1,1379 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and integration tests for Wave 28A Slice `28A-5`:
+/// - `NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE` (`1 << 6`) vs `DO_SHARPENING` (`1 << 5`)
+///   bugfix, `MV_JITTERED` / `MV_LOW_RES`, subrect base origins, and
+///   `DLSS.Hint.Render.Preset.*` / `RayReconstruction.Hint.Render.Preset.*`.
+/// - Unshifted VA layout (`SL_FUNC_BASE`, `NVAPI_QI_BASE`, `SL_FUNC_EXT_BASE`)
+///   and all 12 NVAPI64 D3D12 cubin/CUDA interop `nvapi_QueryInterface` IDs
+///   (slots `21..33`), plus scoped `CubinHostHook.in_ngx_host_call()` overrides
+///   (enable NVAPI, Blackwell `0x1B0`, driver `580.88` / `r580_00`, SM `12.0`).
+/// - All 12 cubin/CUDA interop thunks (7/8/9-arg Win64 stack args, 80 B
+///   `CreateCubinExV2`, 48 B `MergedTexSmp` / `IndepDesc`, `CaptureUAVInfo`
+///   V1 24 B vs V2 32 B, `+1` unaligned buffers, fail-closed `Unsupported`).
+/// - `NVSDK_NGX_Parameter` raw-block host helpers, `Init*` device forwarding,
+///   and `NgxDllHostHook` delegation (including `try_use_native_dlss45`).
+/// - Streamline Reflex (`3`) & PCL (`4`) gating on `NgxDllHostHook.kind_enabled(.FrameGeneration)`
+///   with `SL_FUNC_EXT_BASE` thunks syncing into `state.nvapi`.
+/// - Streamline version-bounded parsing (`SL_DLSSOptions` v1–v3, `SL_DLSSDOptions`
+///   v1–v3, `SL_DLSSGOptions` v1–v5) and `SL_DLSSGState` v1–v4 output bounds.
+/// - Streamline `slSetD3DDevice`, SR/RR/FG routing, pending FG job queue +
+///   pacing hint, present lifecycle helpers, and `dispatch_va` / `dispatch_va_with_hooks`
+///   backward compatibility.
+namespace win32_gpu_vendor
+
+// ---------------------------------------------------------------------------
+// Recording mock layers backed by caller-owned `GuestMemSys` scratch pages
+// ---------------------------------------------------------------------------
+
+priv const DC_UP_CREATE_CNT: u64 = 0x000
+priv const DC_UP_CREATE_FLAGS: u64 = 0x004
+priv const DC_UP_CREATE_PRESET: u64 = 0x008
+priv const DC_UP_EVAL_CNT: u64 = 0x00C
+priv const DC_UP_EVAL_FLAGS: u64 = 0x010
+priv const DC_UP_EVAL_PRESET: u64 = 0x014
+priv const DC_UP_COL_X: u64 = 0x018
+priv const DC_UP_COL_Y: u64 = 0x01C
+priv const DC_UP_DEP_X: u64 = 0x020
+priv const DC_UP_DEP_Y: u64 = 0x024
+priv const DC_UP_MV_X: u64 = 0x028
+priv const DC_UP_MV_Y: u64 = 0x02C
+priv const DC_UP_REA_X: u64 = 0x030
+priv const DC_UP_REA_Y: u64 = 0x034
+priv const DC_UP_OUT_X: u64 = 0x038
+priv const DC_UP_OUT_Y: u64 = 0x03C
+priv const DC_UP_DESTROY_CNT: u64 = 0x040
+
+priv const DC_EF_HDR: u32 = 1u32 << 0
+priv const DC_EF_DEPTH_REV: u32 = 1u32 << 1
+priv const DC_EF_AUTO_EXP: u32 = 1u32 << 2
+priv const DC_EF_OUT_RES_MV: u32 = 1u32 << 3
+priv const DC_EF_JITTER_MV: u32 = 1u32 << 4
+priv const DC_EF_AUTO_DLSS45: u32 = 1u32 << 5
+
+priv layer DcUpscalerProbe(log_va: u64): UpscalerBackendHook needs { port_guest_mem.GuestMemSys } {
+    fn is_available(_mode: UpscalerMode) -> bool { true }
+    fn create_spatial(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_UP_CREATE_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_FLAGS, desc.flags)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_PRESET, desc.render_preset)
+        .Ok(0x5100u64 + c.to_u64())
+    }
+    fn create_temporal(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_UP_CREATE_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_FLAGS, desc.flags)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_PRESET, desc.render_preset)
+        .Ok(0x5200u64 + c.to_u64())
+    }
+    fn create_temporal_denoised(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_UP_CREATE_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_FLAGS, desc.flags)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_PRESET, desc.render_preset)
+        .Ok(0x5300u64 + c.to_u64())
+    }
+    fn create_frame_interp(desc: UpscalerCreateDesc) -> Result<u64, i32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_UP_CREATE_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_FLAGS, desc.flags)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_CREATE_PRESET, desc.render_preset)
+        .Ok(0x5400u64 + c.to_u64())
+    }
+    fn destroy(_handle: u64) {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_UP_DESTROY_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_DESTROY_CNT, c)
+    }
+    fn evaluate(_handle: u64, desc: UpscalerEvalDesc) -> i32 {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_UP_EVAL_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_EVAL_CNT, c)
+        let bits = (if desc.is_hdr { DC_EF_HDR } else { 0u32 })
+            | (if desc.depth_reversed { DC_EF_DEPTH_REV } else { 0u32 })
+            | (if desc.auto_exposure { DC_EF_AUTO_EXP } else { 0u32 })
+            | (if desc.output_res_mv { DC_EF_OUT_RES_MV } else { 0u32 })
+            | (if desc.jittered_mv { DC_EF_JITTER_MV } else { 0u32 })
+            | (if desc.auto_dlss45 { DC_EF_AUTO_DLSS45 } else { 0u32 })
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_EVAL_FLAGS, bits)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_EVAL_PRESET, desc.render_preset)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_COL_X, desc.color_origin_x)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_COL_Y, desc.color_origin_y)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_DEP_X, desc.depth_origin_x)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_DEP_Y, desc.depth_origin_y)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_MV_X, desc.motion_origin_x)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_MV_Y, desc.motion_origin_y)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_REA_X, desc.reactive_origin_x)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_REA_Y, desc.reactive_origin_y)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_OUT_X, desc.output_origin_x)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_UP_OUT_Y, desc.output_origin_y)
+        S_OK
+    }
+    fn generate_reactive_mask(_desc: UpscalerReactiveMaskDesc) -> i32 { E_NOTIMPL }
+    fn resource_dxgi_format(_resource_va: u64) -> u32 { 10u32 }
+}
+
+priv layer DcDisabledNvapiD3d: D3dForwardHook {
+    fn is_available() -> bool { true }
+    fn adapter_info() -> GpuAdapterInfo {
+        GpuAdapterInfo {
+            available: true
+            name: "Disabled NVAPI Adapter"
+            vendor_id: 0x106Bu32
+            nvapi_enabled: false
+            driver_version_num: 57216u32
+            driver_branch: "r572_00"
+        }
+    }
+    fn forward_export(_dll: str, _name: str, _args: Win64Args) -> Option<u64> { .None }
+    fn add_ref_com(_obj_va: u64) -> Option<u32> { .None }
+    fn release_com(_obj_va: u64) -> Option<u32> { .None }
+}
+
+// `DcCubinProbe` scratch layout:
+//   +0x000: in_ngx_host_call (u32)
+//   +0x004: capture_uav_mode (u32: 0 = gpu_va nonzero, 1 = gpu_va zero + cpu_handle)
+//   +0x008: create_count (u32)
+//   +0x00C: last_blob_len (u32)
+//   +0x010: last_bx (u32), +0x014: by, +0x018: bz, +0x01C: dyn_smem
+//   +0x020: last_name_len (u32), +0x024: last_name_present (u32)
+//   +0x028: last_dev (u64)
+//   +0x030: launch_count (u32), +0x034: gx, +0x038: gy, +0x03C: gz, +0x040: param_len
+//   +0x048: last_launch_cmd (u64), +0x050: last_launch_h (u64)
+//   +0x058: destroy_count (u32), +0x060: last_destroy_h (u64)
+//   +0x068: last_tex_cpu (u64), +0x070: last_smp_cpu (u64)
+//   +0x078: last_uav_cpu (u64), +0x080: last_uav_fmt (u32), +0x088: last_sampler_cpu (u64)
+priv const DC_CB_IN_NGX: u64 = 0x000
+priv const DC_CB_UAV_MODE: u64 = 0x004
+priv const DC_CB_CREATE_CNT: u64 = 0x008
+priv const DC_CB_BLOB_LEN: u64 = 0x00C
+priv const DC_CB_BX: u64 = 0x010
+priv const DC_CB_BY: u64 = 0x014
+priv const DC_CB_BZ: u64 = 0x018
+priv const DC_CB_SMEM: u64 = 0x01C
+priv const DC_CB_NAME_LEN: u64 = 0x020
+priv const DC_CB_NAME_PRES: u64 = 0x024
+priv const DC_CB_DEV: u64 = 0x028
+priv const DC_CB_LAUNCH_CNT: u64 = 0x030
+priv const DC_CB_GX: u64 = 0x034
+priv const DC_CB_GY: u64 = 0x038
+priv const DC_CB_GZ: u64 = 0x03C
+priv const DC_CB_PARAM_LEN: u64 = 0x040
+priv const DC_CB_LAUNCH_CMD: u64 = 0x048
+priv const DC_CB_LAUNCH_H: u64 = 0x050
+priv const DC_CB_DESTROY_CNT: u64 = 0x058
+priv const DC_CB_DESTROY_H: u64 = 0x060
+priv const DC_CB_TEX_CPU: u64 = 0x068
+priv const DC_CB_SMP_CPU: u64 = 0x070
+priv const DC_CB_UAV_CPU: u64 = 0x078
+priv const DC_CB_UAV_FMT: u64 = 0x080
+priv const DC_CB_SAMPLER_CPU: u64 = 0x088
+
+priv layer DcCubinProbe(log_va: u64): CubinHostHook needs { port_guest_mem.GuestMemSys } {
+    fn in_ngx_host_call() -> bool {
+        port_guest_mem.GuestMemSys.rd_u32(log_va + DC_CB_IN_NGX) != 0u32
+    }
+    fn is_fatbin_ptx_supported(_device_va: u64) -> bool { true }
+    fn create_shader(
+        device_va: u64,
+        blob: [u8],
+        block_x: u32,
+        block_y: u32,
+        block_z: u32,
+        dyn_shared_mem_bytes: u32,
+        entry_name: Option<str>,
+    ) -> Result<u64, i32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_CB_CREATE_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_CREATE_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_BLOB_LEN, blob.len().to_u32())
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_BX, block_x)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_BY, block_y)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_BZ, block_z)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_SMEM, dyn_shared_mem_bytes)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_CB_DEV, device_va)
+        match entry_name {
+            .Some(s) => {
+                port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_NAME_PRES, 1u32)
+                port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_NAME_LEN, s.len().to_u32())
+            }
+            .None => {
+                port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_NAME_PRES, 0u32)
+                port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_NAME_LEN, 0u32)
+            }
+        }
+        .Ok(0xC000u64 + c.to_u64())
+    }
+    fn destroy_shader(_device_va: u64, handle: u64) -> bool {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_CB_DESTROY_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_DESTROY_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_CB_DESTROY_H, handle)
+        handle >= 0xC001u64 && handle < 0xD000u64
+    }
+    fn launch_shader(
+        cmd_list_va: u64,
+        handle: u64,
+        grid_x: u32,
+        grid_y: u32,
+        grid_z: u32,
+        params: [u8],
+    ) -> i32 {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_CB_LAUNCH_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_LAUNCH_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_CB_LAUNCH_CMD, cmd_list_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_CB_LAUNCH_H, handle)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_GX, grid_x)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_GY, grid_y)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_GZ, grid_z)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_PARAM_LEN, params.len().to_u32())
+        NVAPI_OK
+    }
+    fn register_texture(_device_va: u64, tex_desc_cpu: u64, smp_desc_cpu: u64) -> Result<u32, i32> {
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_CB_TEX_CPU, tex_desc_cpu)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_CB_SMP_CPU, smp_desc_cpu)
+        .Ok(77u32)
+    }
+    fn lookup_uav_format(uav_desc_cpu: u64) -> u32 {
+        if uav_desc_cpu == 0x2222u64 { 10u32 } else if uav_desc_cpu == 0x3333u64 { 28u32 } else { 42u32 }
+    }
+    fn register_surface_with_format(_device_va: u64, uav_desc_cpu: u64, dxgi_format: u32) -> Result<u32, i32> {
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_CB_UAV_CPU, uav_desc_cpu)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_CB_UAV_FMT, dxgi_format)
+        .Ok(88u32 + dxgi_format)
+    }
+    fn read_sampler_id(_device_va: u64, smp_desc_cpu: u64) -> Result<u64, i32> {
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_CB_SAMPLER_CPU, smp_desc_cpu)
+        .Ok(0x5555_6666u64)
+    }
+    fn capture_last_uav(_device_va: u64) -> Result<CapturedUavInfo, i32> {
+        let mode = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_CB_UAV_MODE)
+        if mode == 0u32 {
+            .Ok(CapturedUavInfo { cpu_handle: 0x3333u64, gpu_va_start: 0x1_0000_2000u64, gpu_va_size: 4096u64 })
+        } else {
+            .Ok(CapturedUavInfo { cpu_handle: 0x3333u64, gpu_va_start: 0u64, gpu_va_size: 0u64 })
+        }
+    }
+}
+
+// `DcNgxProbe` scratch layout:
+//   +0x000: enabled_mask (u32: bit0=SR, bit1=RR, bit2=FG, bit3=dlss45, bit4=native45_preset13, bit5=fail_eval_fg, bit6=accept_enqueue, bit7=pacing)
+//   +0x004: max_mfg (u32)
+//   +0x008: mult_override (u32)
+//   +0x00C: epoch (u32)
+//   +0x010: last_device (u64)
+//   +0x018: create_cnt (u32), +0x01C: eval_cnt (u32), +0x020: rel_cnt (u32), +0x024: opt_cnt (u32)
+//   +0x028: last_rel_handle (u64), +0x030: last_opt_kind (u32)
+//   +0x034: sl_sr_cnt (u32), +0x038: sl_sr_preset (u32), +0x03C: sl_sr_flags (u32)
+//   +0x040: sl_sr_col_left (u32), +0x044: sl_sr_col_top (u32), +0x048: sl_sr_out_left (u32), +0x04C: sl_sr_out_top (u32)
+//   +0x050: sl_rr_cnt (u32), +0x054: sl_rr_preset (u32), +0x058: sl_rr_nr_mode (u32)
+//   +0x05C: enq_cnt (u32), +0x060: enq_num_frames (u32), +0x064: enq_pacing (u32)
+//   +0x068: enq_hint_bits (u64)
+//   +0x070: rel_vp_cnt (u32), +0x074: rel_vp_id (u32)
+priv const DC_NGX_MASK: u64 = 0x000
+priv const DC_NGX_MAX_MFG: u64 = 0x004
+priv const DC_NGX_MULT_OVER: u64 = 0x008
+priv const DC_NGX_EPOCH: u64 = 0x00C
+priv const DC_NGX_DEV: u64 = 0x010
+priv const DC_NGX_CREATE_CNT: u64 = 0x018
+priv const DC_NGX_EVAL_CNT: u64 = 0x01C
+priv const DC_NGX_REL_CNT: u64 = 0x020
+priv const DC_NGX_OPT_CNT: u64 = 0x024
+priv const DC_NGX_REL_H: u64 = 0x028
+priv const DC_NGX_OPT_KIND: u64 = 0x030
+priv const DC_NGX_SL_SR_CNT: u64 = 0x034
+priv const DC_NGX_SL_SR_PRESET: u64 = 0x038
+priv const DC_NGX_SL_SR_FLAGS: u64 = 0x03C
+priv const DC_NGX_SL_SR_CL: u64 = 0x040
+priv const DC_NGX_SL_SR_CT: u64 = 0x044
+priv const DC_NGX_SL_SR_OL: u64 = 0x048
+priv const DC_NGX_SL_SR_OT: u64 = 0x04C
+priv const DC_NGX_SL_RR_CNT: u64 = 0x050
+priv const DC_NGX_SL_RR_PRESET: u64 = 0x054
+priv const DC_NGX_SL_RR_NR: u64 = 0x058
+priv const DC_NGX_ENQ_CNT: u64 = 0x05C
+priv const DC_NGX_ENQ_NF: u64 = 0x060
+priv const DC_NGX_ENQ_PACE: u64 = 0x064
+priv const DC_NGX_ENQ_HINT: u64 = 0x068
+priv const DC_NGX_REL_VP_CNT: u64 = 0x070
+priv const DC_NGX_REL_VP_ID: u64 = 0x074
+
+priv const DC_M_SR: u32 = 1u32 << 0
+priv const DC_M_RR: u32 = 1u32 << 1
+priv const DC_M_FG: u32 = 1u32 << 2
+priv const DC_M_DLSS45: u32 = 1u32 << 3
+priv const DC_M_NATIVE45_P13: u32 = 1u32 << 4
+priv const DC_M_FAIL_FG_EVAL: u32 = 1u32 << 5
+priv const DC_M_ACCEPT_ENQ: u32 = 1u32 << 6
+priv const DC_M_PACING: u32 = 1u32 << 7
+
+priv layer DcNgxProbe(log_va: u64): NgxDllHostHook needs { port_guest_mem.GuestMemSys } {
+    fn kind_enabled(kind: NgxKind) -> bool {
+        let m = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_MASK)
+        match kind {
+            .SuperResolution => (m & DC_M_SR) != 0u32
+            .RayReconstruction => (m & DC_M_RR) != 0u32
+            .FrameGeneration => (m & DC_M_FG) != 0u32
+        }
+    }
+    fn dlss45_enabled() -> bool {
+        (port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_MASK) & DC_M_DLSS45) != 0u32
+    }
+    fn try_use_native_dlss45(render_preset: u32) -> bool {
+        let m = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_MASK)
+        (m & DC_M_NATIVE45_P13) != 0u32 && render_preset == 13u32
+    }
+    fn set_device(device_va: u64) {
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_NGX_DEV, device_va)
+    }
+    fn max_frames_to_generate() -> u32 {
+        let v = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_MAX_MFG)
+        if v == 0u32 { 1u32 } else { v }
+    }
+    fn multiplier_override() -> u32 {
+        port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_MULT_OVER)
+    }
+    fn pacing_enabled() -> bool {
+        (port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_MASK) & DC_M_PACING) != 0u32
+    }
+    fn query_optimal_settings(
+        kind: NgxKind,
+        _perf_quality: i32,
+        _out_width: u32,
+        _out_height: u32,
+    ) -> Option<NgxOptimalBounds> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_OPT_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_OPT_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_OPT_KIND, kind.feature_id())
+        if kind == .RayReconstruction {
+            .Some(NgxOptimalBounds { opt_width: 1111u32, opt_height: 625u32, min_width: 640u32, min_height: 360u32, max_width: 1920u32, max_height: 1080u32 })
+        } else {
+            .Some(NgxOptimalBounds { opt_width: 1234u32, opt_height: 694u32, min_width: 640u32, min_height: 360u32, max_width: 1920u32, max_height: 1080u32 })
+        }
+    }
+    fn create_feature(_kind: NgxKind, _cmd_list_va: u64, _params_va: u64) -> Result<u64, i32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_CREATE_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_CREATE_CNT, c)
+        .Ok(0x9000u64 + c.to_u64())
+    }
+    fn evaluate_feature(
+        kind: NgxKind,
+        _cmd_list_va: u64,
+        _handle: u64,
+        _params_va: u64,
+        _callback_va: u64,
+    ) -> i32 {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_EVAL_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_EVAL_CNT, c)
+        let m = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_MASK)
+        if kind == .FrameGeneration && (m & DC_M_FAIL_FG_EVAL) != 0u32 {
+            return NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
+        }
+        NVSDK_NGX_RESULT_SUCCESS
+    }
+    fn release_feature(_kind: NgxKind, handle: u64) -> i32 {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_REL_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_REL_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_NGX_REL_H, handle)
+        NVSDK_NGX_RESULT_SUCCESS
+    }
+    fn evaluate_streamline_sr(_cmd_list_va: u64, inputs: SrEvalInputs) -> Result<(), i32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_SL_SR_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_SR_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_SR_PRESET, inputs.render_preset)
+        let fl = (if inputs.auto_exposure { 1u32 } else { 0u32 })
+            | (if inputs.alpha_upscaling { 2u32 } else { 0u32 })
+            | (if inputs.mv_low_res { 4u32 } else { 0u32 })
+            | (if inputs.mv_jittered { 8u32 } else { 0u32 })
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_SR_FLAGS, fl)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_SR_CL, inputs.color_rect.left)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_SR_CT, inputs.color_rect.top)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_SR_OL, inputs.output_rect.left)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_SR_OT, inputs.output_rect.top)
+        .Ok(())
+    }
+    fn evaluate_streamline_rr(_cmd_list_va: u64, inputs: RrEvalInputs) -> Result<(), i32> {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_SL_RR_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_RR_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_RR_PRESET, inputs.base.render_preset)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_SL_RR_NR, inputs.normal_roughness_mode)
+        .Ok(())
+    }
+    fn evaluate_streamline_fg(
+        _cmd_list_va: u64,
+        _inputs: DlssgEvalInputs,
+        _outputs_va: [u64],
+    ) -> Result<u32, i32> { .Ok(1u32) }
+    fn release_viewport(_kind: NgxKind, vp_id: u32) {
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_REL_VP_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_REL_VP_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_REL_VP_ID, vp_id)
+    }
+    fn enqueue_present_dlssg_job(job: PendingDlssgJob) -> bool {
+        let m = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_MASK)
+        if (m & DC_M_ACCEPT_ENQ) == 0u32 {
+            return false
+        }
+        let c = port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_ENQ_CNT) + 1u32
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_ENQ_CNT, c)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_ENQ_NF, job.num_frames_to_generate)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + DC_NGX_ENQ_PACE, if job.pacing_enabled { 1u32 } else { 0u32 })
+        port_guest_mem.GuestMemSys.wr_u64(log_va + DC_NGX_ENQ_HINT, job.min_duration_hint_bits)
+        true
+    }
+    fn current_present_epoch() -> u32 {
+        port_guest_mem.GuestMemSys.rd_u32(log_va + DC_NGX_EPOCH)
+    }
+}
+
+priv fn dc_call_exp_all(
+    mut state: GpuVendorState,
+    dll: str,
+    name: str,
+    args: Win64Args,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+    CubinHostHook,
+    NgxDllHostHook,
+} {
+    let .Some(va) = export_va_for_dll(dll, name) else { assert false; return 0u64 }
+    let .Some(rax) = dispatch_va_with_all_hooks(mut state, va, args) else { assert false; return 0u64 }
+    rax
+}
+
+priv fn dc_call_va_all(
+    mut state: GpuVendorState,
+    va: u64,
+    args: Win64Args,
+) -> u64 needs {
+    port_guest_mem.GuestMemSys,
+    std.sys.Fs,
+    DStorageGpuCopyHook,
+    DStorageCodecHook,
+    DStorageSyncHook,
+    UpscalerBackendHook,
+    D3dForwardHook,
+    DmlBufferHook,
+    CubinHostHook,
+    NgxDllHostHook,
+} {
+    let .Some(rax) = dispatch_va_with_all_hooks(mut state, va, args) else { assert false; return 0u64 }
+    rax
+}
+
+priv fn dc_write_sl_res(res_va: u64, native: u64, w: u32, h: u32) needs { port_guest_mem.GuestMemSys } {
+    assert guest_zero(res_va, 0x50u64)
+    assert guest_wr_u64(res_va + 0x28u64, native)
+    assert guest_wr_u32(res_va + 0x44u64, w)
+    assert guest_wr_u32(res_va + 0x48u64, h)
+}
+
+priv fn dc_write_sl_tag(
+    tag_va: u64,
+    res_va: u64,
+    buf_ty: u32,
+    lifecycle: u32,
+    rect: Subrect,
+) needs { port_guest_mem.GuestMemSys } {
+    assert guest_zero(tag_va, 0x40u64)
+    assert guest_write_guid(tag_va + 0x08u64, SL_GUID_RESOURCE_TAG)
+    assert guest_wr_u64(tag_va + 0x18u64, 1u64)
+    assert guest_wr_u64(tag_va + 0x20u64, res_va)
+    assert guest_wr_u32(tag_va + 0x28u64, buf_ty)
+    assert guest_wr_u32(tag_va + 0x2Cu64, lifecycle)
+    assert guest_wr_u32(tag_va + 0x30u64, rect.top)
+    assert guest_wr_u32(tag_va + 0x34u64, rect.left)
+    assert guest_wr_u32(tag_va + 0x38u64, rect.width)
+    assert guest_wr_u32(tag_va + 0x3Cu64, rect.height)
+}
+
+// ---------------------------------------------------------------------------
+// 1. NGX AUTO_EXPOSURE bitfix, MV flags, subrects, and render presets
+// ---------------------------------------------------------------------------
+
+test "ngx dlss auto_exposure bitfix, mv flags, subrect origins, and render presets" {
+    assert NVSDK_NGX_DLSS_FLAG_DO_SHARPENING == (1u32 << 5)
+    assert NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE == (1u32 << 6)
+    assert NVSDK_NGX_DLSS_FLAG_ALPHA_UPSCALING == (1u32 << 7)
+
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        defer free_scratch(base, len)
+        assert guest_zero(base, len)
+        let up_log = base
+        let out_va = base + 0x200u64
+        provide {
+            std.sys.MemFs,
+            DStorageGpuCopyHook.Unsupported,
+            DStorageCodecHook.Unsupported,
+            DStorageSyncHook.Unsupported,
+            DcUpscalerProbe(up_log),
+            D3dForwardHook.Unsupported,
+            DmlBufferHook.Unsupported,
+            CubinHostHook.Unsupported,
+            NgxDllHostHook.Unsupported,
+        } {
+            let st = GpuVendorState.new()
+            defer st.destroy()
+            let .Some(pva) = alloc_raw_params(mut st, false) else { assert false; return }
+            param_set_ui(mut st, pva, "Width", 1280u32)
+            param_set_ui(mut st, pva, "Height", 720u32)
+            param_set_ui(mut st, pva, "OutWidth", 1920u32)
+            param_set_ui(mut st, pva, "OutHeight", 1080u32)
+            param_set_ptr(mut st, pva, "Color", 0xA1u64)
+            param_set_ptr(mut st, pva, "Depth", 0xA2u64)
+            param_set_ptr(mut st, pva, "MotionVectors", 0xA3u64)
+            param_set_ptr(mut st, pva, "Output", 0xA4u64)
+
+            // `DO_SHARPENING` (`1 << 5`) alone MUST NOT set `AUTO_EXPOSURE`.
+            param_set_i(mut st, pva, "DLSS.Feature.Create.Flags", NVSDK_NGX_DLSS_FLAG_DO_SHARPENING.cast_signed())
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), pva, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let h1 = guest_rd_u64(out_va) ?? 0u64
+            let cf1 = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_FLAGS)
+            assert (cf1 & UPSCALER_FLAG_AUTO_EXPOSURE) == 0u32
+            // Non-zero create flags without `MV_LOW_RES` -> `OUTPUT_RES_MV`.
+            assert (cf1 & UPSCALER_FLAG_OUTPUT_RES_MV) != 0u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h1, pva, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let ef1 = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_FLAGS)
+            assert (ef1 & DC_EF_AUTO_EXP) == 0u32
+            assert (ef1 & DC_EF_OUT_RES_MV) != 0u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_ReleaseFeature", Win64Args.from_host_call(h1, 0, 0, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+
+            // `AUTO_EXPOSURE` (`1 << 6`) + `MV_JITTERED` + `MV_LOW_RES` + all 5 subrect origins.
+            let flags2 = NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE | NVSDK_NGX_DLSS_FLAG_MV_JITTERED | NVSDK_NGX_DLSS_FLAG_MV_LOW_RES
+            param_set_i(mut st, pva, "DLSS.Feature.Create.Flags", flags2.cast_signed())
+            param_set_i(mut st, pva, "PerfQualityValue", 2i32)
+            param_set_ui(mut st, pva, "DLSS.Hint.Render.Preset.Quality", 11u32)
+            param_set_ui(mut st, pva, "DLSS.Input.Color.Subrect.Base.X", 11u32)
+            param_set_ui(mut st, pva, "DLSS.Input.Color.Subrect.Base.Y", 12u32)
+            param_set_ui(mut st, pva, "DLSS.Input.Depth.Subrect.Base.X", 13u32)
+            param_set_ui(mut st, pva, "DLSS.Input.Depth.Subrect.Base.Y", 14u32)
+            param_set_ui(mut st, pva, "DLSS.Input.MV.Subrect.Base.X", 15u32)
+            param_set_ui(mut st, pva, "DLSS.Input.MV.Subrect.Base.Y", 16u32)
+            param_set_ui(mut st, pva, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", 17u32)
+            param_set_ui(mut st, pva, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 18u32)
+            param_set_ui(mut st, pva, "DLSS.Output.Subrect.Base.X", 19u32)
+            param_set_ui(mut st, pva, "DLSS.Output.Subrect.Base.Y", 20u32)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), pva, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let h2 = guest_rd_u64(out_va) ?? 0u64
+            let cf2 = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_FLAGS)
+            assert (cf2 & UPSCALER_FLAG_AUTO_EXPOSURE) != 0u32
+            assert (cf2 & UPSCALER_FLAG_JITTERED_MV) != 0u32
+            assert (cf2 & UPSCALER_FLAG_OUTPUT_RES_MV) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_PRESET) == 11u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h2, pva, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let ef2 = port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_FLAGS)
+            assert (ef2 & DC_EF_AUTO_EXP) != 0u32
+            assert (ef2 & DC_EF_JITTER_MV) != 0u32
+            assert (ef2 & DC_EF_OUT_RES_MV) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_PRESET) == 11u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_COL_X) == 11u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_COL_Y) == 12u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_DEP_X) == 13u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_DEP_Y) == 14u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_MV_X) == 15u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_MV_Y) == 16u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_REA_X) == 17u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_REA_Y) == 18u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_OUT_X) == 19u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_OUT_Y) == 20u32
+
+            // All remaining `PerfQualityValue` preset hints + RR fallback.
+            param_set_ui(mut st, pva, "DLSS.Hint.Render.Preset.Performance", 1u32)
+            param_set_ui(mut st, pva, "DLSS.Hint.Render.Preset.Balanced", 2u32)
+            param_set_ui(mut st, pva, "DLSS.Hint.Render.Preset.UltraPerformance", 4u32)
+            param_set_ui(mut st, pva, "DLSS.Hint.Render.Preset.UltraQuality", 5u32)
+            param_set_ui(mut st, pva, "DLSS.Hint.Render.Preset.DLAA", 6u32)
+            let pqs: [i32; 5] = [0i32, 1i32, 3i32, 4i32, 5i32]
+            let want: [u32; 5] = [1u32, 2u32, 4u32, 5u32, 6u32]
+            for i in 0u64..5u64 {
+                param_set_i(mut st, pva, "PerfQualityValue", pqs[i])
+                assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h2, pva, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+                assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_PRESET) == want[i]
+            }
+
+            param_reset(mut st, pva)
+            param_set_ui(mut st, pva, "Width", 1280u32)
+            param_set_ui(mut st, pva, "Height", 720u32)
+            param_set_ui(mut st, pva, "OutWidth", 1920u32)
+            param_set_ui(mut st, pva, "OutHeight", 1080u32)
+            param_set_i(mut st, pva, "PerfQualityValue", 2i32)
+            param_set_ui(mut st, pva, "RayReconstruction.Hint.Render.Preset.Quality", 7u32)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION.to_u64(), pva, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_PRESET) == 7u32
+            destroy_raw_params(mut st, pva)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Unshifted VA layout, 12 cubin QI IDs, and backward compatibility
+// ---------------------------------------------------------------------------
+
+test "nvapi va layout unshifted, 12 cubin qi slots 21..33, and fail-closed compat" {
+    assert SL_FUNC_BASE == DISPATCH_BASE + 0x0B00u64
+    assert NVAPI_QI_BASE == DISPATCH_BASE + 0x0C00u64
+    assert SL_FUNC_EXT_BASE == DISPATCH_BASE + 0x0F00u64
+    assert SL_FUNC_COUNT == 15u32
+    assert SL_FUNC_EXT_COUNT == 8u32
+    assert NVAPI_QI_EXTRA_COUNT == 33u32
+    assert NGX_CORE_SYNTH_HMODULE == 0x0000_0000_4E56_4E58u64
+
+    // Existing export VAs unchanged.
+    assert export_va_for_dll(DLL_DSTORAGE, "DStorageCreateCompressionCodec") == .Some(DISPATCH_BASE)
+    assert export_va_for_dll(DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_AllocateParameters") == .Some(DISPATCH_BASE + 87u64 * DISPATCH_STRIDE)
+    assert export_va_for_dll(DLL_NVAPI, "NvAPI_Initialize") == .Some(DISPATCH_BASE + 167u64 * DISPATCH_STRIDE)
+    assert export_va_for_dll(DLL_NVAPI, "nvapi_QueryInterface") == .Some(DISPATCH_BASE + 171u64 * DISPATCH_STRIDE)
+
+    let cubin_ids: [u32; 12] = [
+        0x299F_5FDCu32,
+        0x2A2C_79E8u32,
+        0x3151_211Bu32,
+        0x1DC7_261Fu32,
+        0x5C52_BB86u32,
+        0x7FB7_85BAu32,
+        0x8040_3FC9u32,
+        0x48F5_B2EEu32,
+        0x329F_E6E0u32,
+        0x0DDA_C234u32,
+        0x70C0_7832u32,
+        0x6E5E_A9DBu32,
+    ]
+
+    provide { port_guest_mem.GuestMemSys, std.sys.MemFs, DStorageGpuCopyHook.Unsupported, DStorageCodecHook.Unsupported } {
+        let .Ok((base, len)) = try alloc_scratch(1u64) else { assert false; return }
+        defer free_scratch(base, len)
+        let st = GpuVendorState.new()
+        defer st.destroy()
+
+        // Disabled -> all 12 cubin QI IDs return 0.
+        provide { DStorageSyncHook.Unsupported, UpscalerBackendHook.Unsupported, DcDisabledNvapiD3d, DmlBufferHook.Unsupported } {
+            for i in 0u64..12u64 {
+                assert nvapi_query_interface(st, cubin_ids[i]) == 0u64
+            }
+        }
+
+        // Enabled -> existing QI slots 0..20 unshifted; 12 cubin IDs land on slots 21..32.
+        st.set_nvapi_enabled(true)
+        provide { DStorageSyncHook.Unsupported, UpscalerBackendHook.Unsupported, DcDisabledNvapiD3d, DmlBufferHook.Unsupported } {
+            assert nvapi_query_interface(st, ID_NVAPI_INITIALIZE_EX) == NVAPI_QI_BASE
+            assert nvapi_query_interface(st, ID_NVAPI_D3D12_GET_GRAPHICS_CAPS) == NVAPI_QI_BASE + 8u64 * DISPATCH_STRIDE
+            assert nvapi_query_interface(st, ID_NVAPI_DRS_GET_SETTING) == NVAPI_QI_BASE + 19u64 * DISPATCH_STRIDE
+            for i in 0u64..12u64 {
+                assert nvapi_query_interface(st, cubin_ids[i]) == NVAPI_QI_BASE + (21u64 + i) * DISPATCH_STRIDE
+            }
+            // `dispatch_va` and `dispatch_va_with_hooks` keep `SL_FUNC_EXT_BASE` unmapped and fail cubin QI closed.
+            assert dispatch_va(mut st, SL_FUNC_EXT_BASE, Win64Args.default()).is_none()
+            assert dispatch_va_with_hooks(mut st, SL_FUNC_EXT_BASE, Win64Args.default()).is_none()
+            assert dispatch_va(mut st, NVAPI_QI_BASE + 25u64 * DISPATCH_STRIDE, Win64Args.from_host_call(0x10u64, 1, 1, 1, 0)) == .Some(i32_to_rax(NVAPI_NOT_SUPPORTED))
+            assert guest_wr_u8(base, 0xFFu8)
+            assert dispatch_va_with_hooks(mut st, NVAPI_QI_BASE + 31u64 * DISPATCH_STRIDE, Win64Args.from_host_call(0x10u64, base, 0, 0, 0)) == .Some(i32_to_rax(NVAPI_OK))
+            assert (guest_rd_u8(base) ?? 1u8) == 0u8
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Scoped `in_ngx_host_call()` overrides and all 12 cubin/CUDA thunks
+// ---------------------------------------------------------------------------
+
+test "nvapi scoped ngx host overrides and all 12 cubin thunks" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        defer free_scratch(base, len)
+        assert guest_zero(base, len)
+        let cb_log = base
+        let work = base + 0x200u64
+        let rsp = base + 0x800u64
+        let blob_va = base + 0xA00u64
+        let name_va = base + 0xA80u64
+        let param_va = base + 0xB00u64
+        let out_va = base + 0xB80u64
+        assert guest_write_bytes(blob_va, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+        write_cstr(name_va, "k_main")
+        assert guest_write_bytes(param_va, [9u8, 8u8, 7u8, 6u8])
+
+        provide {
+            std.sys.MemFs,
+            DStorageGpuCopyHook.Unsupported,
+            DStorageCodecHook.Unsupported,
+            DStorageSyncHook.Unsupported,
+            UpscalerBackendHook.Unsupported,
+            DcDisabledNvapiD3d,
+            DmlBufferHook.Unsupported,
+            DcCubinProbe(cb_log),
+            NgxDllHostHook.Unsupported,
+        } {
+            let st = GpuVendorState.new()
+            defer st.destroy()
+
+            // Outside `in_ngx_host_call()` with `nvapi_enabled == false`: disabled.
+            assert dc_call_exp_all(mut st, DLL_NVAPI, "NvAPI_Initialize", Win64Args.default()) == i32_to_rax(NVAPI_NVIDIA_DEVICE_NOT_FOUND)
+            assert dc_call_exp_all(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(ID_NVAPI_D3D12_CREATE_CUBIN_EX_V2.to_u64(), 0, 0, 0, 0)) == 0u64
+
+            // Enabled normally (outside NGX call): Ada `0x190`, `57216` / `r572_00`, SM `8.9`.
+            st.set_nvapi_enabled(true)
+            assert guest_wr_u32(work, (1u32 << 16) | 16u32)
+            assert dc_call_exp_all(mut st, DLL_NVAPI, "NvAPI_GPU_GetArchInfo", Win64Args.from_host_call(NVAPI_PHYS_GPU_HANDLE, work, 0, 0, 0)) == 0u64
+            assert (guest_rd_u32(work + 4u64) ?? 0u32) == 0x190u32
+            assert dc_call_exp_all(mut st, DLL_NVAPI, "NvAPI_SYS_GetDriverAndBranchVersion", Win64Args.from_host_call(work, work + 16u64, 0, 0, 0)) == 0u64
+            assert (guest_rd_u32(work) ?? 0u32) == 57216u32
+            assert guest_read_cstr_lossy(work + 16u64, 64u64) == .Some("r572_00")
+            let caps_va = dc_call_exp_all(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(ID_NVAPI_D3D12_GET_GRAPHICS_CAPS.to_u64(), 0, 0, 0, 0))
+            assert dc_call_va_all(mut st, caps_va, Win64Args.from_host_call(0x10u64, ((1u32 << 16) | 32u32).to_u64(), work, 0, 0)) == 0u64
+            assert (guest_rd_u16(work + 4u64) ?? 0u16) == 8u16 && (guest_rd_u16(work + 6u64) ?? 0u16) == 9u16
+
+            // Inside `in_ngx_host_call()` even with `nvapi_enabled == false`: Blackwell `0x1B0`, `58088` / `r580_00`, SM `12.0`.
+            st.set_nvapi_enabled(false)
+            port_guest_mem.GuestMemSys.wr_u32(cb_log + DC_CB_IN_NGX, 1u32)
+            assert dc_call_exp_all(mut st, DLL_NVAPI, "NvAPI_Initialize", Win64Args.default()) == 0u64
+            assert guest_wr_u32(work, (1u32 << 16) | 16u32)
+            assert dc_call_exp_all(mut st, DLL_NVAPI, "NvAPI_GPU_GetArchInfo", Win64Args.from_host_call(NVAPI_PHYS_GPU_HANDLE, work, 0, 0, 0)) == 0u64
+            assert (guest_rd_u32(work + 4u64) ?? 0u32) == 0x1B0u32
+            assert dc_call_exp_all(mut st, DLL_NVAPI, "NvAPI_SYS_GetDriverAndBranchVersion", Win64Args.from_host_call(work, work + 16u64, 0, 0, 0)) == 0u64
+            assert (guest_rd_u32(work) ?? 0u32) == 58088u32
+            assert guest_read_cstr_lossy(work + 16u64, 64u64) == .Some("r580_00")
+            assert dc_call_va_all(mut st, caps_va, Win64Args.from_host_call(0x10u64, ((1u32 << 16) | 32u32).to_u64(), work, 0, 0)) == 0u64
+            assert (guest_rd_u16(work + 4u64) ?? 0u16) == 12u16 && (guest_rd_u16(work + 6u64) ?? 0u16) == 0u16
+
+            // 1) `CreateCubinExV2` (80 B) at `+1` unaligned.
+            let q_v2 = dc_call_exp_all(mut st, DLL_NVAPI, "nvapi_QueryInterface", Win64Args.from_host_call(ID_NVAPI_D3D12_CREATE_CUBIN_EX_V2.to_u64(), 0, 0, 0, 0))
+            let p_v2 = work + 1u64
+            assert guest_zero(p_v2, 80u64)
+            assert guest_wr_u64(p_v2, 72u64)
+            assert dc_call_va_all(mut st, q_v2, Win64Args.from_host_call(p_v2, 0, 0, 0, 0)) == i32_to_rax(NVAPI_INVALID_ARGUMENT)
+            assert guest_wr_u64(p_v2 + 0x00u64, 80u64)
+            assert guest_wr_u64(p_v2 + 0x10u64, 0xD12u64)
+            assert guest_wr_u64(p_v2 + 0x18u64, blob_va)
+            assert guest_wr_u32(p_v2 + 0x20u64, 6u32)
+            assert guest_wr_u32(p_v2 + 0x24u64, 32u32)
+            assert guest_wr_u32(p_v2 + 0x28u64, 4u32)
+            assert guest_wr_u32(p_v2 + 0x2Cu64, 2u32)
+            assert guest_wr_u32(p_v2 + 0x30u64, 1024u32)
+            assert guest_wr_u64(p_v2 + 0x38u64, name_va)
+            assert dc_call_va_all(mut st, q_v2, Win64Args.from_host_call(p_v2, 0, 0, 0, 0)) == 0u64
+            assert (guest_rd_u64(p_v2 + 0x08u64) ?? 0u64) == 80u64
+            let h_v2 = guest_rd_u64(p_v2 + 0x48u64) ?? 0u64
+            assert h_v2 == 0xC001u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cb_log + DC_CB_DEV) == 0xD12u64
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_BLOB_LEN) == 6u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_BX) == 32u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_BY) == 4u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_BZ) == 2u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_SMEM) == 1024u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_NAME_PRES) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_NAME_LEN) == 6u32
+
+            // 2) `CreateCubin` (7 args).
+            let q_cc = NVAPI_QI_BASE + 22u64 * DISPATCH_STRIDE
+            assert guest_wr_u64(rsp + 0x20u64, 8u64)
+            assert guest_wr_u64(rsp + 0x28u64, 1u64)
+            assert guest_wr_u64(rsp + 0x30u64, out_va)
+            assert dc_call_va_all(mut st, q_cc, Win64Args.from_host_call(0xD1u64, blob_va, 6, 16, rsp)) == 0u64
+            assert (guest_rd_u64(out_va) ?? 0u64) == 0xC002u64
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_SMEM) == 0u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_NAME_PRES) == 0u32
+
+            // 3) `CreateCubinEx` (9 args).
+            let q_ex = NVAPI_QI_BASE + 23u64 * DISPATCH_STRIDE
+            assert guest_wr_u64(rsp + 0x20u64, 2u64)
+            assert guest_wr_u64(rsp + 0x28u64, 3u64)
+            assert guest_wr_u64(rsp + 0x30u64, 2048u64)
+            assert guest_wr_u64(rsp + 0x38u64, name_va)
+            assert guest_wr_u64(rsp + 0x40u64, out_va)
+            assert dc_call_va_all(mut st, q_ex, Win64Args.from_host_call(0xD2u64, blob_va, 6, 64, rsp)) == 0u64
+            assert (guest_rd_u64(out_va) ?? 0u64) == 0xC003u64
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_SMEM) == 2048u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_NAME_PRES) == 1u32
+
+            // 4) `CreateCubinWithName` (8 args).
+            let q_wn = NVAPI_QI_BASE + 24u64 * DISPATCH_STRIDE
+            assert guest_wr_u64(rsp + 0x20u64, 5u64)
+            assert guest_wr_u64(rsp + 0x28u64, 6u64)
+            assert guest_wr_u64(rsp + 0x30u64, name_va)
+            assert guest_wr_u64(rsp + 0x38u64, out_va)
+            assert dc_call_va_all(mut st, q_wn, Win64Args.from_host_call(0xD3u64, blob_va, 6, 7, rsp)) == 0u64
+            assert (guest_rd_u64(out_va) ?? 0u64) == 0xC004u64
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_BY) == 5u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_NAME_PRES) == 1u32
+
+            // 5) `LaunchCubin` (7 args).
+            let q_ln = NVAPI_QI_BASE + 25u64 * DISPATCH_STRIDE
+            assert guest_wr_u64(rsp + 0x20u64, 9u64)
+            assert guest_wr_u64(rsp + 0x28u64, param_va)
+            assert guest_wr_u64(rsp + 0x30u64, 4u64)
+            assert dc_call_va_all(mut st, q_ln, Win64Args.from_host_call(0xC100u64, h_v2, 3, 4, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cb_log + DC_CB_LAUNCH_CMD) == 0xC100u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cb_log + DC_CB_LAUNCH_H) == h_v2
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_GZ) == 9u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_PARAM_LEN) == 4u32
+
+            // 6) `DestroyCubin`.
+            let q_ds = NVAPI_QI_BASE + 26u64 * DISPATCH_STRIDE
+            assert dc_call_va_all(mut st, q_ds, Win64Args.from_host_call(0xD12u64, h_v2, 0, 0, 0)) == 0u64
+            assert dc_call_va_all(mut st, q_ds, Win64Args.from_host_call(0xD12u64, 0x99u64, 0, 0, 0)) == i32_to_rax(NVAPI_INVALID_ARGUMENT)
+
+            // 7) `GetCudaTextureObject`.
+            let q_tx = NVAPI_QI_BASE + 27u64 * DISPATCH_STRIDE
+            assert dc_call_va_all(mut st, q_tx, Win64Args.from_host_call(0xD12u64, 0x1111u64, 0x2220u64, out_va, 0)) == 0u64
+            assert (guest_rd_u32(out_va) ?? 0u32) == 77u32
+            assert port_guest_mem.GuestMemSys.rd_u64(cb_log + DC_CB_TEX_CPU) == 0x1111u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cb_log + DC_CB_SMP_CPU) == 0x2220u64
+
+            // 8) `GetCudaSurfaceObject` passes `lookup_uav_format`.
+            let q_sf = NVAPI_QI_BASE + 28u64 * DISPATCH_STRIDE
+            assert dc_call_va_all(mut st, q_sf, Win64Args.from_host_call(0xD12u64, 0x2222u64, out_va, 0, 0)) == 0u64
+            assert (guest_rd_u32(out_va) ?? 0u32) == 98u32
+            assert port_guest_mem.GuestMemSys.rd_u32(cb_log + DC_CB_UAV_FMT) == 10u32
+
+            // 9) `GetCudaMergedTextureSamplerObject` (48 B) at `+1` unaligned.
+            let q_mg = NVAPI_QI_BASE + 29u64 * DISPATCH_STRIDE
+            let p_mg = work + 0x101u64
+            assert guest_zero(p_mg, 48u64)
+            assert guest_wr_u64(p_mg, 40u64)
+            assert dc_call_va_all(mut st, q_mg, Win64Args.from_host_call(p_mg, 0, 0, 0, 0)) == i32_to_rax(NVAPI_INVALID_ARGUMENT)
+            assert guest_wr_u64(p_mg, 48u64)
+            assert guest_wr_u64(p_mg + 0x18u64, 0x4444u64)
+            assert guest_wr_u64(p_mg + 0x20u64, 0x5555u64)
+            assert dc_call_va_all(mut st, q_mg, Win64Args.from_host_call(p_mg, 0, 0, 0, 0)) == 0u64
+            assert (guest_rd_u64(p_mg + 0x08u64) ?? 0u64) == 48u64
+            assert (guest_rd_u64(p_mg + 0x28u64) ?? 0u64) == 77u64
+
+            // 10) `GetCudaIndependentDescriptorObject` (48 B): kinds 0, 1, 2, invalid 99.
+            let q_id = NVAPI_QI_BASE + 30u64 * DISPATCH_STRIDE
+            let p_id = work + 0x181u64
+            assert guest_zero(p_id, 48u64)
+            assert guest_wr_u64(p_id, 48u64)
+            assert guest_wr_u32(p_id + 0x18u64, 0u32)
+            assert guest_wr_u64(p_id + 0x20u64, 0x3333u64)
+            assert dc_call_va_all(mut st, q_id, Win64Args.from_host_call(p_id, 0, 0, 0, 0)) == 0u64
+            assert (guest_rd_u64(p_id + 0x28u64) ?? 0u64) == 116u64
+            assert guest_wr_u32(p_id + 0x18u64, 1u32)
+            assert guest_wr_u64(p_id + 0x20u64, 0x6666u64)
+            assert dc_call_va_all(mut st, q_id, Win64Args.from_host_call(p_id, 0, 0, 0, 0)) == 0u64
+            assert (guest_rd_u64(p_id + 0x28u64) ?? 0u64) == 77u64
+            assert port_guest_mem.GuestMemSys.rd_u64(cb_log + DC_CB_SMP_CPU) == 0u64
+            assert guest_wr_u32(p_id + 0x18u64, 2u32)
+            assert guest_wr_u64(p_id + 0x20u64, 0x7777u64)
+            assert dc_call_va_all(mut st, q_id, Win64Args.from_host_call(p_id, 0, 0, 0, 0)) == 0u64
+            assert (guest_rd_u64(p_id + 0x28u64) ?? 0u64) == 0x5555_6666u64
+            assert guest_wr_u32(p_id + 0x18u64, 99u32)
+            assert dc_call_va_all(mut st, q_id, Win64Args.from_host_call(p_id, 0, 0, 0, 0)) == i32_to_rax(NVAPI_ERROR)
+            assert (guest_rd_u64(p_id + 0x28u64) ?? 1u64) == 0u64
+
+            // 11) `IsFatbinPTXSupported`.
+            let q_ptx = NVAPI_QI_BASE + 31u64 * DISPATCH_STRIDE
+            assert dc_call_va_all(mut st, q_ptx, Win64Args.from_host_call(0xD12u64, out_va, 0, 0, 0)) == 0u64
+            assert (guest_rd_u8(out_va) ?? 0u8) == 1u8
+
+            // 12) `CaptureUAVInfo` V1 (24 B) vs V2 (32 B) at `+1` unaligned.
+            let q_uav = NVAPI_QI_BASE + 32u64 * DISPATCH_STRIDE
+            let p_uav = work + 0x201u64
+            assert guest_zero(p_uav, 40u64)
+            assert guest_wr_u32(p_uav, (1u32 << 16) | 24u32)
+            assert guest_wr_u8(p_uav + 0x18u64, 0xA5u8)
+            assert dc_call_va_all(mut st, q_uav, Win64Args.from_host_call(0xD12u64, p_uav, 0, 0, 0)) == 0u64
+            assert (guest_rd_u32(p_uav + 0x04u64) ?? 1u32) == 0u32
+            assert (guest_rd_u64(p_uav + 0x08u64) ?? 0u64) == 0x1_0000_2000u64
+            assert (guest_rd_u64(p_uav + 0x10u64) ?? 0u64) == 4096u64
+            assert (guest_rd_u8(p_uav + 0x18u64) ?? 0u8) == 0xA5u8
+
+            port_guest_mem.GuestMemSys.wr_u32(cb_log + DC_CB_UAV_MODE, 1u32)
+            assert guest_wr_u32(p_uav, (2u32 << 16) | 32u32)
+            assert guest_wr_u64(p_uav + 0x18u64, 0xDEAD_BEEFu64)
+            assert dc_call_va_all(mut st, q_uav, Win64Args.from_host_call(0xD12u64, p_uav, 0, 0, 0)) == 0u64
+            assert (guest_rd_u32(p_uav + 0x04u64) ?? 0u32) == 116u32
+            assert (guest_rd_u64(p_uav + 0x08u64) ?? 1u64) == 0u64
+            assert (guest_rd_u64(p_uav + 0x18u64) ?? 1u64) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. NGX raw-block helpers, `Init*` device forwarding, and host delegation
+// ---------------------------------------------------------------------------
+
+test "ngx raw parameter helpers, init device args, and host delegation" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        defer free_scratch(base, len)
+        assert guest_zero(base, len)
+        let up_log = base
+        let ngx_log = base + 0x100u64
+        let out_va = base + 0x300u64
+        let rsp = base + 0x400u64
+        port_guest_mem.GuestMemSys.wr_u32(ngx_log + DC_NGX_MASK, DC_M_SR | DC_M_RR | DC_M_FG | DC_M_NATIVE45_P13)
+
+        provide {
+            std.sys.MemFs,
+            DStorageGpuCopyHook.Unsupported,
+            DStorageCodecHook.Unsupported,
+            DStorageSyncHook.Unsupported,
+            DcUpscalerProbe(up_log),
+            D3dForwardHook.Unsupported,
+            DmlBufferHook.Unsupported,
+            CubinHostHook.Unsupported,
+            DcNgxProbe(ngx_log),
+        } {
+            let st = GpuVendorState.new()
+            defer st.destroy()
+
+            // Raw param helpers (empty & populated caps, both callback names).
+            let .Some(pe) = alloc_raw_params(mut st, false) else { assert false; return }
+            assert param_get_i(st, pe, "SuperSampling.Available").is_none()
+            param_set_i(mut st, pe, "ki", -42i32)
+            param_set_ui(mut st, pe, "kui", 3_000_000_000u32)
+            param_set_ull(mut st, pe, "kull", 0xFEDC_BA98_7654_3210u64)
+            param_set_f(mut st, pe, "kf", 1.25f32)
+            param_set_d(mut st, pe, "kd", 2.5f64)
+            param_set_ptr(mut st, pe, "kp", 0x1234_5678u64)
+            assert param_get_i(st, pe, "ki") == .Some(-42i32)
+            assert param_get_ui(st, pe, "kui") == .Some(3_000_000_000u32)
+            assert param_get_ull(st, pe, "kull") == .Some(0xFEDC_BA98_7654_3210u64)
+            assert param_get_f(st, pe, "kf") == .Some(1.25f32)
+            assert param_get_d(st, pe, "kd") == .Some(2.5f64)
+            assert param_get_ptr(st, pe, "kp") == .Some(0x1234_5678u64)
+            param_reset(mut st, pe)
+            assert param_get_i(st, pe, "ki").is_none()
+            assert param_get_f(st, pe, "kf").is_none()
+            assert param_get_ptr(st, pe, "kp").is_none()
+            destroy_raw_params(mut st, pe)
+            assert param_get_i(st, pe, "ki").is_none()
+
+            let .Some(pc) = alloc_raw_params(mut st, true) else { assert false; return }
+            let cb_va = export_va_for_dll(DLL_NVNGX_DLSS, "ngx_dlss_optimal_settings_callback")
+            assert param_get_ptr(st, pc, "DLSS.GetOptimalSettingsCallback") == cb_va
+            assert param_get_ptr(st, pc, "DLSSOptimalSettingsCallback") == cb_va
+            assert param_get_ptr(st, pc, "DLSSD.GetOptimalSettingsCallback") == cb_va
+            assert param_get_ptr(st, pc, "DLSSDOptimalSettingsCallback") == cb_va
+            destroy_raw_params(mut st, pc)
+
+            let .Some(pcustom) = alloc_raw_params_with_caps(mut st, true, false, true, true) else { assert false; return }
+            assert param_get_i(st, pcustom, "SuperSampling.Available") == .Some(0i32)
+            assert param_get_i(st, pcustom, "DLSSD.Available") == .Some(1i32)
+            assert param_get_i(st, pcustom, "DLSSG.Available") == .Some(1i32)
+            destroy_raw_params(mut st, pcustom)
+
+            // `Init` (`r8`), `Init_Ext` (`r8`, not `rdx`), `Init_ProjectID` (`stack[0]`, not `stack[1]`).
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Init", Win64Args.from_host_call(1, 0xBADu64, 0xD001u64, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u64(ngx_log + DC_NGX_DEV) == 0xD001u64
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Init_Ext", Win64Args.from_host_call(1, 0xBADu64, 0xD002u64, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u64(ngx_log + DC_NGX_DEV) == 0xD002u64
+            assert guest_wr_u64(rsp + 0x20u64, 0xD003u64)
+            assert guest_wr_u64(rsp + 0x28u64, 0xBADu64)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Init_ProjectID", Win64Args.from_host_call(1, 2, 3, 4, rsp)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u64(ngx_log + DC_NGX_DEV) == 0xD003u64
+
+            // `GetOptimalSettingsCallback` delegates to host for SR & RR, skips host when `try_use_native_dlss45` triggers.
+            let .Some(po) = alloc_raw_params(mut st, false) else { assert false; return }
+            param_set_ui(mut st, po, "Width", 1920u32)
+            param_set_ui(mut st, po, "Height", 1080u32)
+            param_set_i(mut st, po, "PerfQualityValue", 2i32)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "ngx_dlss_optimal_settings_callback", Win64Args.from_host_call(po, 0, 0, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert param_get_ui(st, po, "OutWidth") == .Some(1234u32)
+            param_set_i(mut st, po, "DLSS.Denoise.Mode", 1i32)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "ngx_dlss_optimal_settings_callback", Win64Args.from_host_call(po, 0, 0, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert param_get_ui(st, po, "OutWidth") == .Some(1111u32)
+            param_set_i(mut st, po, "DLSS.Denoise.Mode", 0i32)
+            param_set_ui(mut st, po, "DLSS.Hint.Render.Preset.Quality", 13u32)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "ngx_dlss_optimal_settings_callback", Win64Args.from_host_call(po, 0, 0, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert param_get_ui(st, po, "OutWidth") == .Some(1280u32)
+            destroy_raw_params(mut st, po)
+
+            // Hosted SR (preset 5) -> delegates create/eval/release.
+            let .Some(pf) = alloc_raw_params(mut st, false) else { assert false; return }
+            param_set_ui(mut st, pf, "Width", 1280u32)
+            param_set_ui(mut st, pf, "Height", 720u32)
+            param_set_ui(mut st, pf, "OutWidth", 1920u32)
+            param_set_ui(mut st, pf, "OutHeight", 1080u32)
+            param_set_i(mut st, pf, "PerfQualityValue", 2i32)
+            param_set_ui(mut st, pf, "DLSS.Hint.Render.Preset.Quality", 5u32)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), pf, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let h_sr = guest_rd_u64(out_va) ?? 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_CREATE_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 0u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h_sr, pf, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_EVAL_CNT) == 1u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_ReleaseFeature", Win64Args.from_host_call(h_sr, 0, 0, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_REL_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u64(ngx_log + DC_NGX_REL_H) == 0x9001u64
+
+            // SR with preset 13 -> `try_use_native_dlss45` bypasses hosted DLL, sets `auto_dlss45`.
+            param_set_ui(mut st, pf, "DLSS.Hint.Render.Preset.Quality", 13u32)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_SUPER_SAMPLING.to_u64(), pf, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let h_45 = guest_rd_u64(out_va) ?? 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_CREATE_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_CREATE_CNT) == 1u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h_45, pf, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert (port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_FLAGS) & DC_EF_AUTO_DLSS45) != 0u32
+
+            // Hosted FG failure propagates honestly (no silent MetalFX fallback); `Shutdown1` releases hosted handle.
+            port_guest_mem.GuestMemSys.wr_u32(ngx_log + DC_NGX_MASK, DC_M_SR | DC_M_RR | DC_M_FG | DC_M_FAIL_FG_EVAL)
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_CreateFeature", Win64Args.from_host_call(0x10u64, NVSDK_NGX_FEATURE_FRAME_GENERATION.to_u64(), pf, out_va, 0)) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            let h_fg = guest_rd_u64(out_va) ?? 0u64
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_EvaluateFeature", Win64Args.from_host_call(0x10u64, h_fg, pf, 0, 0)) == i32_to_rax(NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR)
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_CNT) == 1u32
+            assert dc_call_exp_all(mut st, DLL_NVNGX_DLSS, "NVSDK_NGX_D3D12_Shutdown1", Win64Args.default()) == i32_to_rax(NVSDK_NGX_RESULT_SUCCESS)
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_REL_CNT) == 2u32
+            assert port_guest_mem.GuestMemSys.rd_u64(ngx_log + DC_NGX_REL_H) == 0x9002u64
+            destroy_raw_params(mut st, pf)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Streamline Reflex & PCL gating and `SL_FUNC_EXT_BASE` thunks
+// ---------------------------------------------------------------------------
+
+test "streamline reflex and pcl gated on fg host via sl_func_ext_base" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(1u64) else { assert false; return }
+        defer free_scratch(base, len)
+        assert guest_zero(base, len)
+        let ngx_log = base
+        let str_va = base + 0x100u64
+        let out_va = base + 0x180u64
+        let opt_va = base + 0x200u64
+        let tok_out = base + 0x280u64
+        let idx_va = base + 0x290u64
+
+        provide {
+            std.sys.MemFs,
+            DStorageGpuCopyHook.Unsupported,
+            DStorageCodecHook.Unsupported,
+            DStorageSyncHook.Unsupported,
+            MockFullUpscaler,
+            D3dForwardHook.Unsupported,
+            DmlBufferHook.Unsupported,
+            CubinHostHook.Unsupported,
+            DcNgxProbe(ngx_log),
+        } {
+            let st = GpuVendorState.new()
+            defer st.destroy()
+
+            // FG host off -> Reflex & PCL unsupported, `SL_FUNC_EXT_BASE` unmapped.
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_REFLEX.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_PCL.to_u64(), 0, 0, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+            write_cstr(str_va, "slReflexSleep")
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_REFLEX.to_u64(), str_va, out_va, 0, 0)) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+            assert (guest_rd_u64(out_va) ?? 1u64) == 0u64
+            assert dispatch_va_with_all_hooks(mut st, SL_FUNC_EXT_BASE, Win64Args.default()).is_none()
+
+            // FG host on -> all 8 thunks map to `SL_FUNC_EXT_BASE + (0..8)*16` and sync into `state.nvapi`.
+            port_guest_mem.GuestMemSys.wr_u32(ngx_log + DC_NGX_MASK, DC_M_FG)
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_REFLEX.to_u64(), 0, 0, 0, 0)) == 0u64
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slIsFeatureSupported", Win64Args.from_host_call(SL_FEATURE_PCL.to_u64(), 0, 0, 0, 0)) == 0u64
+            let names: [str; 8] = [
+                "slReflexGetState",
+                "slReflexSleep",
+                "slReflexSetOptions",
+                "slReflexSetCameraData",
+                "slReflexGetPredictedCameraData",
+                "slPCLGetState",
+                "slPCLSetMarker",
+                "slPCLSetOptions",
+            ]
+            for i in 0u64..8u64 {
+                let feat = if i < 5u64 { SL_FEATURE_REFLEX } else { SL_FEATURE_PCL }
+                write_cstr(str_va, names[i])
+                assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(feat.to_u64(), str_va, out_va, 0, 0)) == 0u64
+                assert (guest_rd_u64(out_va) ?? 0u64) == SL_FUNC_EXT_BASE + i * DISPATCH_STRIDE
+            }
+            // Existing `SL_FUNC_BASE` slot untouched.
+            write_cstr(str_va, "slDLSSGetOptimalSettings")
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slGetFeatureFunction", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), str_va, out_va, 0, 0)) == 0u64
+            assert (guest_rd_u64(out_va) ?? 0u64) == SL_FUNC_BASE
+
+            assert dc_call_va_all(mut st, SL_FUNC_EXT_BASE + 0u64 * DISPATCH_STRIDE, Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 0u64
+            assert (guest_rd_u8(out_va + 0x20u64) ?? 0u8) == 1u8
+            assert dc_call_va_all(mut st, SL_FUNC_EXT_BASE + 1u64 * DISPATCH_STRIDE, Win64Args.default()) == 0u64
+            assert st.nvapi_sleep_count() == 1u64
+            assert guest_wr_u32(opt_va + 0x20u64, 1u32)
+            assert guest_wr_u32(opt_va + 0x24u64, 8333u32)
+            assert dc_call_va_all(mut st, SL_FUNC_EXT_BASE + 2u64 * DISPATCH_STRIDE, Win64Args.from_host_call(opt_va, 0, 0, 0, 0)) == 0u64
+            assert st.nvapi_low_latency_mode()
+            assert dc_call_va_all(mut st, SL_FUNC_EXT_BASE + 3u64 * DISPATCH_STRIDE, Win64Args.default()) == 0u64
+            assert dc_call_va_all(mut st, SL_FUNC_EXT_BASE + 4u64 * DISPATCH_STRIDE, Win64Args.default()) == i32_to_rax(SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED)
+            assert dc_call_va_all(mut st, SL_FUNC_EXT_BASE + 5u64 * DISPATCH_STRIDE, Win64Args.from_host_call(out_va, 0, 0, 0, 0)) == 0u64
+            assert guest_wr_u32(idx_va, 321u32)
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slGetNewFrameToken", Win64Args.from_host_call(tok_out, idx_va, 0, 0, 0)) == 0u64
+            let tok = guest_rd_u64(tok_out) ?? 0u64
+            assert dc_call_va_all(mut st, SL_FUNC_EXT_BASE + 6u64 * DISPATCH_STRIDE, Win64Args.from_host_call(2, tok, 0, 0, 0)) == 0u64
+            assert st.nvapi_last_marker_frame() == 321u64
+            assert dc_call_va_all(mut st, SL_FUNC_EXT_BASE + 7u64 * DISPATCH_STRIDE, Win64Args.from_host_call(opt_va, 0, 0, 0, 0)) == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Streamline version-bounded options v1–v3 / v5 and DLSSGState v1–v4
+// ---------------------------------------------------------------------------
+
+test "streamline versioned options presets and dlssg state bounds" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        defer free_scratch(base, len)
+        assert guest_zero(base, len)
+        let ngx_log = base
+        let vp_va = base + 0x100u64
+        let opt_va = base + 0x201u64
+        let st_va = base + 0x401u64
+        assert guest_write_guid(vp_va + 0x08u64, SL_GUID_VIEWPORT_HANDLE)
+        assert guest_wr_u32(vp_va + 0x20u64, 7u32)
+
+        // `SL_DLSSOptions` v1/v2/v3 + all 6 per-mode presets at `+1` unaligned.
+        assert guest_wr_u32(opt_va + 0x3Cu64, 10u32)
+        assert guest_wr_u32(opt_va + 0x40u64, 20u32)
+        assert guest_wr_u32(opt_va + 0x44u64, 30u32)
+        assert guest_wr_u32(opt_va + 0x48u64, 40u32)
+        assert guest_wr_u32(opt_va + 0x4Cu64, 50u32)
+        assert guest_wr_u32(opt_va + 0x50u64, 60u32)
+        assert guest_wr_u8(opt_va + 0x54u64, 1u8)
+        assert guest_wr_u8(opt_va + 0x55u64, 1u8)
+        let modes: [u32; 6] = [6u32, 3u32, 2u32, 1u32, 4u32, 5u32]
+        let expected: [u32; 6] = [10u32, 20u32, 30u32, 40u32, 50u32, 60u32]
+        for i in 0u64..6u64 {
+            assert guest_wr_u64(opt_va + 0x18u64, 1u64)
+            assert guest_wr_u32(opt_va + 0x20u64, modes[i])
+            let o1 = sl_read_dlss_options(opt_va)
+            assert o1.render_preset == expected[i] && !o1.use_auto_exposure && !o1.alpha_upscaling
+        }
+        assert guest_wr_u64(opt_va + 0x18u64, 2u64)
+        let o2 = sl_read_dlss_options(opt_va)
+        assert o2.use_auto_exposure && !o2.alpha_upscaling
+        assert guest_wr_u64(opt_va + 0x18u64, 3u64)
+        let o3 = sl_read_dlss_options(opt_va)
+        assert o3.use_auto_exposure && o3.alpha_upscaling
+
+        // `SL_DLSSDOptions` v1/v2/v3 (v1/v2 ignore `0xC4..0xD8`, v3 reads all 6).
+        let d_va = base + 0x601u64
+        assert guest_zero(d_va, 0xE0u64)
+        assert guest_wr_u8(d_va + 0xC0u64, 1u8)
+        assert guest_wr_u32(d_va + 0xC4u64, 11u32)
+        assert guest_wr_u32(d_va + 0xC8u64, 12u32)
+        assert guest_wr_u32(d_va + 0xCCu64, 13u32)
+        assert guest_wr_u32(d_va + 0xD0u64, 14u32)
+        assert guest_wr_u32(d_va + 0xD4u64, 15u32)
+        assert guest_wr_u32(d_va + 0xD8u64, 16u32)
+        assert guest_wr_u32(d_va + 0x20u64, 3u32)
+        assert guest_wr_u64(d_va + 0x18u64, 1u64)
+        let d1 = sl_read_dlssd_options(d_va)
+        assert !d1.alpha_upscaling && d1.render_preset == 0u32
+        assert guest_wr_u64(d_va + 0x18u64, 2u64)
+        let d2 = sl_read_dlssd_options(d_va)
+        assert d2.alpha_upscaling && d2.render_preset == 0u32
+        let d_exp: [u32; 6] = [11u32, 12u32, 13u32, 14u32, 15u32, 16u32]
+        assert guest_wr_u64(d_va + 0x18u64, 3u64)
+        for i in 0u64..6u64 {
+            assert guest_wr_u32(d_va + 0x20u64, modes[i])
+            let d3 = sl_read_dlssd_options(d_va)
+            assert d3.render_preset == d_exp[i] && d3.alpha_upscaling
+        }
+
+        // `SL_DLSSGOptions` v1–v5.
+        let g_va = base + 0x801u64
+        assert guest_zero(g_va, 0x80u64)
+        assert guest_wr_u8(g_va + 0x70u64, 1u8)
+        let fps120 = std.f32.to_bits(120.0f32)
+        assert guest_wr_u32(g_va + 0x74u64, fps120)
+        assert guest_wr_u64(g_va + 0x18u64, 3u64)
+        assert guest_wr_u32(g_va + 0x24u64, 0u32)
+        let g3 = sl_read_dlssg_options(g_va)
+        assert g3.num_frames_to_generate == 1u32 && !g3.enable_ui_recomposition && g3.dynamic_target_frame_rate_bits == 0u32
+        assert guest_wr_u32(g_va + 0x24u64, 6u32)
+        assert sl_read_dlssg_options(g_va).num_frames_to_generate == 1u32
+        assert guest_wr_u64(g_va + 0x18u64, 4u64)
+        let g4 = sl_read_dlssg_options(g_va)
+        assert g4.enable_ui_recomposition && g4.dynamic_target_frame_rate_bits == 0u32
+        assert guest_wr_u64(g_va + 0x18u64, 5u64)
+        assert guest_wr_u32(g_va + 0x24u64, 2u32)
+        let g5 = sl_read_dlssg_options(g_va)
+        assert g5.num_frames_to_generate == 2u32 && g5.enable_ui_recomposition && g5.dynamic_target_frame_rate_bits == fps120
+
+        // `SL_DLSSGState` v1–v4 output bounds + `numFramesToGenerateMax` + presented reset.
+        let st = GpuVendorState.new()
+        defer st.destroy()
+        let ends: [u64; 4] = [0x34u64, 0x3Au64, 0x50u64, 0x58u64]
+        port_guest_mem.GuestMemSys.wr_u32(ngx_log + DC_NGX_MAX_MFG, 3u32)
+        provide { DcNgxProbe(ngx_log) } {
+            for i in 0u64..4u64 {
+                assert guest_zero(st_va, 0x60u64)
+                assert guest_wr_u64(st_va + 0x18u64, i + 1u64)
+                assert guest_wr_u8(st_va + ends[i], 0xA5u8)
+                assert dispatch_sl_feature_fn_with_host(mut st, SL_FN_DLSSG_GET_STATE, Win64Args.from_host_call(vp_va, st_va, 0, 0, 0)) == 0u64
+                assert (guest_rd_u8(st_va + ends[i]) ?? 0u8) == 0xA5u8
+                if i >= 1u64 {
+                    assert (guest_rd_u32(st_va + 0x34u64) ?? 0u32) == 3u32
+                }
+            }
+            st.sl_record_dlssg_presented(7u32, 2u32)
+            assert guest_wr_u64(st_va + 0x18u64, 2u64)
+            assert dispatch_sl_feature_fn_with_host(mut st, SL_FN_DLSSG_GET_STATE, Win64Args.from_host_call(vp_va, st_va, 0, 0, 0)) == 0u64
+            assert (guest_rd_u32(st_va + 0x30u64) ?? 0u32) == 2u32
+            assert dispatch_sl_feature_fn_with_host(mut st, SL_FN_DLSSG_GET_STATE, Win64Args.from_host_call(vp_va, st_va, 0, 0, 0)) == 0u64
+            assert (guest_rd_u32(st_va + 0x30u64) ?? 1u32) == 0u32
+        }
+        // Under `Unsupported`, `numFramesToGenerateMax` is 1.
+        assert guest_wr_u64(st_va + 0x18u64, 2u64)
+        assert dispatch_sl_feature_fn(mut st, SL_FN_DLSSG_GET_STATE, Win64Args.from_host_call(vp_va, st_va, 0, 0, 0)) == 0u64
+        assert (guest_rd_u32(st_va + 0x34u64) ?? 0u32) == 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Streamline `slSetD3DDevice`, SR/RR/FG routing, and present lifecycle
+// ---------------------------------------------------------------------------
+
+test "streamline device forward, sr rr fg routing, and present lifecycle" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok((base, len)) = try alloc_scratch(2u64) else { assert false; return }
+        defer free_scratch(base, len)
+        assert guest_zero(base, len)
+        let up_log = base
+        let ngx_log = base + 0x100u64
+        let vp_va = base + 0x200u64
+        let res_col = base + 0x240u64
+        let res_out = base + 0x2A0u64
+        let res_dep = base + 0x300u64
+        let res_mv = base + 0x360u64
+        let res_bb = base + 0x3C0u64
+        let res_hud = base + 0x420u64
+        let tags_va = base + 0x500u64
+        let opt_va = base + 0x700u64
+        let dopt_va = base + 0x780u64
+        let gopt_va = base + 0x880u64
+        let consts_va = base + 0x940u64
+        let tok_out = base + 0xB80u64
+        let inputs_va = base + 0xB90u64
+        let rsp = base + 0xBC0u64
+
+        assert guest_write_guid(vp_va + 0x08u64, SL_GUID_VIEWPORT_HANDLE)
+        assert guest_wr_u32(vp_va + 0x20u64, 3u32)
+        dc_write_sl_res(res_col, 0x1001u64, 1280u32, 720u32)
+        dc_write_sl_res(res_out, 0x1002u64, 1920u32, 1080u32)
+        dc_write_sl_res(res_dep, 0x1003u64, 1280u32, 720u32)
+        dc_write_sl_res(res_mv, 0x1004u64, 1280u32, 720u32)
+        dc_write_sl_res(res_bb, 0x1005u64, 1920u32, 1080u32)
+        dc_write_sl_res(res_hud, 0x1006u64, 1920u32, 1080u32)
+
+        dc_write_sl_tag(tags_va + 0x00u64, res_col, SL_BUF_SCALING_INPUT_COLOR, SL_LIFECYCLE_VALID_UNTIL_PRESENT, Subrect { left: 4u32, top: 8u32, width: 1280u32, height: 720u32 })
+        dc_write_sl_tag(tags_va + 0x40u64, res_out, SL_BUF_SCALING_OUTPUT_COLOR, SL_LIFECYCLE_VALID_UNTIL_PRESENT, Subrect { left: 2u32, top: 6u32, width: 1920u32, height: 1080u32 })
+        dc_write_sl_tag(tags_va + 0x80u64, res_dep, SL_BUF_DEPTH, SL_LIFECYCLE_VALID_UNTIL_PRESENT, Subrect.default())
+        dc_write_sl_tag(tags_va + 0xC0u64, res_mv, SL_BUF_MOTION_VECTORS, SL_LIFECYCLE_VALID_UNTIL_PRESENT, Subrect.default())
+        dc_write_sl_tag(tags_va + 0x100u64, res_bb, SL_BUF_BACKBUFFER, SL_LIFECYCLE_VALID_UNTIL_PRESENT, Subrect.default())
+        dc_write_sl_tag(tags_va + 0x140u64, res_hud, SL_BUF_HUDLESS_COLOR, SL_LIFECYCLE_VALID_UNTIL_PRESENT, Subrect { left: 10u32, top: 20u32, width: 1900u32, height: 1040u32 })
+
+        assert guest_wr_u64(inputs_va, vp_va)
+        assert guest_wr_u64(rsp + 0x20u64, 0xC0DEu64)
+
+        port_guest_mem.GuestMemSys.wr_u32(ngx_log + DC_NGX_MASK, DC_M_SR | DC_M_RR | DC_M_FG | DC_M_NATIVE45_P13 | DC_M_PACING | DC_M_ACCEPT_ENQ)
+        port_guest_mem.GuestMemSys.wr_u32(ngx_log + DC_NGX_MAX_MFG, 3u32)
+        port_guest_mem.GuestMemSys.wr_u32(ngx_log + DC_NGX_MULT_OVER, 4u32)
+
+        provide {
+            std.sys.MemFs,
+            DStorageGpuCopyHook.Unsupported,
+            DStorageCodecHook.Unsupported,
+            DStorageSyncHook.Unsupported,
+            DcUpscalerProbe(up_log),
+            D3dForwardHook.Unsupported,
+            DmlBufferHook.Unsupported,
+            CubinHostHook.Unsupported,
+            DcNgxProbe(ngx_log),
+        } {
+            let st = GpuVendorState.new()
+            defer st.destroy()
+
+            // `slSetD3DDevice` forwards device VA.
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slSetD3DDevice", Win64Args.from_host_call(0xD312_9999u64, 0, 0, 0, 0)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u64(ngx_log + DC_NGX_DEV) == 0xD312_9999u64
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slGetNewFrameToken", Win64Args.from_host_call(tok_out, 0, 0, 0, 0)) == 0u64
+            let tok = guest_rd_u64(tok_out) ?? 0u64
+            assert guest_wr_u8(consts_va + 0x1C2u64, 1u8)
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slSetConstants", Win64Args.from_host_call(consts_va, tok, vp_va, 0, 0)) == 0u64
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slSetTag", Win64Args.from_host_call(vp_va, tags_va, 6, 0xC0DEu64, 0)) == 0u64
+
+            // SR preset 5 -> hosted `evaluate_streamline_sr`.
+            assert guest_wr_u64(opt_va + 0x18u64, 3u64)
+            assert guest_wr_u32(opt_va + 0x20u64, 3u32)
+            assert guest_wr_u32(opt_va + 0x24u64, 1920u32)
+            assert guest_wr_u32(opt_va + 0x28u64, 1080u32)
+            assert guest_wr_u32(opt_va + 0x40u64, 5u32)
+            assert guest_wr_u8(opt_va + 0x54u64, 1u8)
+            assert guest_wr_u8(opt_va + 0x55u64, 1u8)
+            assert dc_call_va_all(mut st, SL_FUNC_BASE + SL_FN_DLSS_SET_OPT.to_u64() * DISPATCH_STRIDE, Win64Args.from_host_call(vp_va, opt_va, 0, 0, 0)) == 0u64
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slEvaluateFeature", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), tok, inputs_va, 1, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_SR_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_SR_PRESET) == 5u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_SR_FLAGS) == (1u32 | 2u32 | 4u32 | 8u32)
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_SR_CL) == 4u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_SR_CT) == 8u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_SR_OL) == 2u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_SR_OT) == 6u32
+
+            // SR preset 13 -> native DLSS 4.5 route via `UpscalerBackendHook`.
+            assert guest_wr_u32(opt_va + 0x40u64, 13u32)
+            assert dc_call_va_all(mut st, SL_FUNC_BASE + SL_FN_DLSS_SET_OPT.to_u64() * DISPATCH_STRIDE, Win64Args.from_host_call(vp_va, opt_va, 0, 0, 0)) == 0u64
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slEvaluateFeature", Win64Args.from_host_call(SL_FEATURE_DLSS.to_u64(), tok, inputs_va, 1, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_SR_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_PRESET) == 13u32
+            assert (port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_EVAL_FLAGS) & DC_EF_AUTO_DLSS45) != 0u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_COL_X) == 4u32
+            assert port_guest_mem.GuestMemSys.rd_u32(up_log + DC_UP_COL_Y) == 8u32
+
+            // RR v3 preset -> hosted `evaluate_streamline_rr`.
+            assert guest_wr_u64(dopt_va + 0x18u64, 3u64)
+            assert guest_wr_u32(dopt_va + 0x20u64, 3u32)
+            assert guest_wr_u32(dopt_va + 0x3Cu64, 1u32)
+            assert guest_wr_u32(dopt_va + 0xC8u64, 9u32)
+            assert dc_call_va_all(mut st, SL_FUNC_BASE + SL_FN_DLSSD_SET_OPT.to_u64() * DISPATCH_STRIDE, Win64Args.from_host_call(vp_va, dopt_va, 0, 0, 0)) == 0u64
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slEvaluateFeature", Win64Args.from_host_call(SL_FEATURE_DLSS_RR.to_u64(), tok, inputs_va, 1, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_RR_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_RR_PRESET) == 9u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_SL_RR_NR) == 1u32
+
+            // FG v5: multiplier override 4 -> 3 generated frames; pacing hint at 120 FPS.
+            let fps120 = std.f32.to_bits(120.0f32)
+            let want_hint = sl_pacing_min_duration_hint(true, fps120)
+            assert want_hint != 0u64
+            assert guest_wr_u64(gopt_va + 0x18u64, 5u64)
+            assert guest_wr_u32(gopt_va + 0x20u64, 1u32)
+            assert guest_wr_u32(gopt_va + 0x24u64, 1u32)
+            assert guest_wr_u32(gopt_va + 0x74u64, fps120)
+            assert dc_call_va_all(mut st, SL_FUNC_BASE + SL_FN_DLSSG_SET_OPT.to_u64() * DISPATCH_STRIDE, Win64Args.from_host_call(vp_va, gopt_va, 0, 0, 0)) == 0u64
+            assert st.sl_has_active_dlssg()
+
+            // Hook accepts enqueue directly.
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slEvaluateFeature", Win64Args.from_host_call(SL_FEATURE_DLSS_G.to_u64(), tok, inputs_va, 1, rsp)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_ENQ_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_ENQ_NF) == 3u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_ENQ_PACE) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u64(ngx_log + DC_NGX_ENQ_HINT) == want_hint
+
+            // Hook declines enqueue -> falls back to internal pending queue + `sl_take_pending_fg_job`.
+            port_guest_mem.GuestMemSys.wr_u32(ngx_log + DC_NGX_MASK, DC_M_SR | DC_M_RR | DC_M_FG | DC_M_PACING)
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slEvaluateFeature", Win64Args.from_host_call(SL_FEATURE_DLSS_G.to_u64(), tok, inputs_va, 1, rsp)) == 0u64
+            let .Some(job) = st.sl_take_pending_fg_job() else { assert false; return }
+            assert job.vp_id == 3u32 && job.num_frames_to_generate == 3u32 && job.use_real_dll && job.pacing_enabled
+            assert job.min_duration_hint_bits == want_hint
+            assert job.dll_inputs.hudless_rect.left == 10u32 && job.dll_inputs.hudless_rect.top == 20u32
+            assert st.sl_take_pending_fg_job().is_none()
+
+            // `sl_take_present_dlssg_job` synthesizes present-time job from active viewport tags, and `sl_on_present` expires present-scoped tags.
+            let .Some(pjob) = st.sl_take_present_dlssg_job(0x1005u64, 1920u32, 1080u32, 28u32, 0x5C01u64, true) else { assert false; return }
+            assert pjob.vp_id == 3u32 && pjob.num_frames_to_generate == 3u32
+            st.sl_on_present()
+            assert st.sl_take_present_dlssg_job(0x1005u64, 1920u32, 1080u32, 28u32, 0x5C01u64, true).is_none()
+            st.sl_on_swapchain_destroyed(0x5C01u64)
+
+            // `slFreeResources` invokes `release_viewport`.
+            assert dc_call_exp_all(mut st, DLL_STREAMLINE, "slFreeResources", Win64Args.from_host_call(SL_FEATURE_DLSS_G.to_u64(), vp_va, 0, 0, 0)) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_REL_VP_CNT) == 1u32
+            assert port_guest_mem.GuestMemSys.rd_u32(ngx_log + DC_NGX_REL_VP_ID) == 3u32
+        }
+    }
+}

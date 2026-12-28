@@ -3,10 +3,16 @@
 /// 11 D3D12/DXGI forwarding exports).
 ///
 /// - `kFeatureDLSS` (`0`), `kFeatureDLSS_RR` (`1001`), and `kFeatureDLSS_G`
-///   (`1000`) delegate strictly to `UpscalerBackendHook` when the corresponding
-///   mode is reported available.
-/// - `kFeatureReflex` (`3`) and `kFeaturePCL` (`4`) record real frame-pacing
-///   options and latency markers on D3D12.
+///   (`1000`) delegate to `NgxDllHostHook` when enabled (respecting native
+///   DLSS 4.5 for `kFeatureDLSS`) and fall back to `UpscalerBackendHook`.
+/// - `kFeatureReflex` (`3`) and `kFeaturePCL` (`4`) are gated on
+///   `NgxDllHostHook.kind_enabled(.FrameGeneration)` (matching `slstub.rs`),
+///   returning thunks inside `SL_FUNC_EXT_BASE` (`DISPATCH_BASE + 0x0F00`)
+///   without shifting existing `SL_FUNC_BASE` or `NVAPI_QI_BASE` VAs.
+/// - Parses versioned `SL_DLSSOptions` v1–v3 (per-mode `render_preset` at
+///   `0x3C..0x50`), `SL_DLSSDOptions` v1–v3 (`0xC4..0xD8`), `SL_DLSSGOptions`
+///   v1–v5, and writes version-bounded `SL_DLSSGState` v1–v4 (including
+///   `numFramesToGenerateMax` at `+0x34`).
 /// - All unsupported features return honest `SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED` (`32`).
 /// - The 11 D3D12/DXGI forwarding exports delegate through `D3dForwardHook`.
 /// - `slGetNewFrameToken` hands out pointers into a lazy 64-slot `PROT_RW`
@@ -44,11 +50,28 @@ pub const SL_BUF_NORMALS: u32 = 5
 pub const SL_BUF_ROUGHNESS: u32 = 6
 pub const SL_BUF_ALBEDO: u32 = 7
 pub const SL_BUF_SPECULAR_ALBEDO: u32 = 8
+pub const SL_BUF_SPECULAR_MOTION_VECTORS: u32 = 10
 pub const SL_BUF_EXPOSURE: u32 = 13
+pub const SL_BUF_NORMAL_ROUGHNESS: u32 = 14
 pub const SL_BUF_UI_COLOR_AND_ALPHA: u32 = 23
+pub const SL_BUF_BIAS_CURRENT_COLOR_HINT: u32 = 29
 pub const SL_BUF_REACTIVE_MASK_HINT: u32 = 36
+pub const SL_BUF_SPECULAR_HIT_DISTANCE: u32 = 42
 pub const SL_BUF_LINEAR_DEPTH: u32 = 49
+pub const SL_BUF_BIDIRECTIONAL_DISTORTION: u32 = 50
+pub const SL_BUF_TRANSPARENCY_LAYER: u32 = 51
 pub const SL_BUF_BACKBUFFER: u32 = 53
+pub const SL_BUF_SSS_GUIDE: u32 = 58
+pub const SL_BUF_DOF_GUIDE: u32 = 64
+pub const SL_BUF_UI_ALPHA: u32 = 69
+
+pub const SL_LIFECYCLE_ONLY_VALID_NOW: u32 = 0
+pub const SL_LIFECYCLE_VALID_UNTIL_PRESENT: u32 = 1
+pub const SL_LIFECYCLE_VALID_UNTIL_EVALUATE: u32 = 2
+
+priv const SL_BOOL_FALSE: u8 = 0
+priv const SL_BOOL_TRUE: u8 = 1
+priv const MAX_PENDING_FG_JOBS: u64 = 16
 
 pub const SL_FRAME_TOKEN_RING_LEN: u64 = 64
 pub const SL_FRAME_TOKEN_STRIDE: u64 = 48
@@ -64,7 +87,34 @@ pub const SL_GUID_VIEWPORT_HANDLE: port_bytes.Guid = port_bytes.Guid {
     data4: [0x99, 0x94, 0xFB, 0xE5, 0x25, 0x69, 0xAA, 0xA4],
 }
 
+pub const SL_GUID_RESOURCE_TAG: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x4C6A_5AAD, data2: 0xB445, data3: 0x496C,
+    data4: [0x87, 0xFF, 0x1A, 0xF3, 0x84, 0x5B, 0xE6, 0x53],
+}
+
+pub const SL_GUID_CONSTANTS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xDCD3_5AD7, data2: 0x4E4A, data3: 0x4BAD,
+    data4: [0xA9, 0x0C, 0xE0, 0xC4, 0x9E, 0xB2, 0x3A, 0xFE],
+}
+
+pub const SL_GUID_DLSS_OPTIONS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x6AC8_26E4, data2: 0x4C61, data3: 0x4101,
+    data4: [0xA9, 0x2D, 0x63, 0x8D, 0x42, 0x10, 0x57, 0xB8],
+}
+
+pub const SL_GUID_DLSS_D_OPTIONS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0x0AD8_7504, data2: 0x774E, data3: 0x4BF3,
+    data4: [0x96, 0x33, 0xA4, 0x4D, 0x1F, 0x7F, 0x9C, 0xB8],
+}
+
+pub const SL_GUID_DLSS_G_OPTIONS: port_bytes.Guid = port_bytes.Guid {
+    data1: 0xFAC5_F1CB, data2: 0x2DFD, data3: 0x4F36,
+    data4: [0xA1, 0xE6, 0x3A, 0x9E, 0x86, 0x52, 0x56, 0xC5],
+}
+
 /// Internal `slGetFeatureFunction` thunk slot indices (offset from `SL_FUNC_BASE`).
+/// Never renumber or extend past slot 15 so `SL_FUNC_BASE` and `NVAPI_QI_BASE`
+/// remain completely unshifted.
 pub const SL_FUNC_COUNT: u32 = 15
 priv const SL_FN_DLSS_GET_OPT: u32 = 0
 priv const SL_FN_DLSS_SET_OPT: u32 = 1
@@ -82,42 +132,199 @@ priv const SL_FN_PCL_SET_MARKER: u32 = 12
 priv const SL_FN_PCL_SET_OPT: u32 = 13
 priv const SL_FN_SET_TAG_FOR_FRAME: u32 = 14
 
+/// Extended Reflex (`3`) & PCL (`4`) thunk slots (offset from `SL_FUNC_EXT_BASE`,
+/// gated on `NgxDllHostHook.kind_enabled(.FrameGeneration)`).
+pub const SL_FUNC_EXT_COUNT: u32 = 8
+priv const SL_FN_EXT_REFLEX_GET_STATE: u32 = 0
+priv const SL_FN_EXT_REFLEX_SLEEP: u32 = 1
+priv const SL_FN_EXT_REFLEX_SET_OPT: u32 = 2
+priv const SL_FN_EXT_REFLEX_SET_CAMERA_DATA: u32 = 3
+priv const SL_FN_EXT_REFLEX_GET_PREDICTED_CAMERA_DATA: u32 = 4
+priv const SL_FN_EXT_PCL_GET_STATE: u32 = 5
+priv const SL_FN_EXT_PCL_SET_MARKER: u32 = 6
+priv const SL_FN_EXT_PCL_SET_OPT: u32 = 7
+
 priv fn sl_func_va(slot: u32) -> u64 {
     SL_FUNC_BASE + slot.to_u64() * DISPATCH_STRIDE
+}
+
+priv fn sl_func_ext_va(slot: u32) -> u64 {
+    SL_FUNC_EXT_BASE + slot.to_u64() * DISPATCH_STRIDE
 }
 
 // ---------------------------------------------------------------------------
 // Internal Streamline state stored in `GpuVendorState`
 // ---------------------------------------------------------------------------
 
-@derive(Copy, Default, Eq)
+/// Parsed `sl::DLSSOptions` v1–v3 (32 bytes <= 64 B, `@derive(Copy)` safe).
+@derive(Copy, Eq)
 priv struct SlViewportOptions {
-    mode: u32 = 0
+    mode: u32 = 3
     output_w: u32 = 0
     output_h: u32 = 0
     sharpness_bits: u32 = 0
     pre_exposure_bits: u32 = 0x3F80_0000
     exposure_scale_bits: u32 = 0x3F80_0000
-    is_hdr: bool = false
+    render_preset: u32 = 0
+    is_hdr: bool = true
+    use_auto_exposure: bool = false
+    alpha_upscaling: bool = false
 }
 
+priv fn sl_default_dlss_opts() -> SlViewportOptions {
+    SlViewportOptions {}
+}
+
+/// Parsed `sl::DLSSDOptions` v1–v3 (> 64 B, non-`Copy`).
+@derive(Eq)
+priv struct SlDlssDOptions {
+    mode: u32 = 3
+    output_w: u32 = 0
+    output_h: u32 = 0
+    sharpness_bits: u32 = 0
+    pre_exposure_bits: u32 = 0x3F80_0000
+    exposure_scale_bits: u32 = 0x3F80_0000
+    normal_roughness_mode: u32 = 0
+    render_preset: u32 = 0
+    is_hdr: bool = true
+    alpha_upscaling: bool = false
+    world_to_camera_view_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    camera_view_to_world_bits: [u32; 16] = IDENTITY_MAT4_BITS
+}
+
+priv fn sl_default_dlssd_opts() -> SlDlssDOptions {
+    SlDlssDOptions {}
+}
+
+priv fn sl_clone_dlssd_opts(o: SlDlssDOptions) -> SlDlssDOptions {
+    SlDlssDOptions {
+        mode: o.mode
+        output_w: o.output_w
+        output_h: o.output_h
+        sharpness_bits: o.sharpness_bits
+        pre_exposure_bits: o.pre_exposure_bits
+        exposure_scale_bits: o.exposure_scale_bits
+        normal_roughness_mode: o.normal_roughness_mode
+        render_preset: o.render_preset
+        is_hdr: o.is_hdr
+        alpha_upscaling: o.alpha_upscaling
+        world_to_camera_view_bits: o.world_to_camera_view_bits
+        camera_view_to_world_bits: o.camera_view_to_world_bits
+    }
+}
+
+/// Parsed `sl::DLSSGOptions` v1–v5 (48 bytes <= 64 B, `@derive(Copy)` safe).
 @derive(Copy, Default, Eq)
+priv struct SlDlssGOptions {
+    mode: u32 = 0
+    num_frames_to_generate: u32 = 1
+    flags: u32 = 0
+    dynamic_res_width: u32 = 0
+    dynamic_res_height: u32 = 0
+    num_back_buffers: u32 = 0
+    mvec_depth_width: u32 = 0
+    mvec_depth_height: u32 = 0
+    color_width: u32 = 0
+    color_height: u32 = 0
+    dynamic_target_frame_rate_bits: u32 = 0
+    enable_ui_recomposition: bool = false
+}
+
+/// Parsed `sl::Constants` (> 64 B, non-`Copy`).
+@derive(Eq)
 priv struct SlViewportConsts {
+    view_to_clip_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    clip_to_view_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    clip_to_lens_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    clip_to_prev_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    prev_to_clip_bits: [u32; 16] = IDENTITY_MAT4_BITS
+    pos_bits: [u32; 3] = [0, 0, 0]
+    up_bits: [u32; 3] = [0, 0x3F80_0000, 0]
+    right_bits: [u32; 3] = [0x3F80_0000, 0, 0]
+    fwd_bits: [u32; 3] = [0, 0, 0x3F80_0000]
+    pinhole_offset_bits: [u32; 2] = [0, 0]
     jitter_x_bits: u32 = 0
     jitter_y_bits: u32 = 0
     mv_scale_x_bits: u32 = 0x3F80_0000
     mv_scale_y_bits: u32 = 0x3F80_0000
-    camera_near_bits: u32 = 0
-    camera_far_bits: u32 = 0
-    camera_fov_bits: u32 = 0
-    camera_aspect_bits: u32 = 0
+    mv_scale_valid: bool = false
+    mv_invalid_value_bits: u32 = 0
+    camera_near_bits: u32 = 0x3DCC_CCCD
+    camera_far_bits: u32 = 0x447A_0000
+    camera_fov_bits: u32 = 0x4270_0000
+    camera_aspect_bits: u32 = 0x3FE3_8E39
     depth_inverted: bool = false
+    /// `0` = `eFalse`, `1` = `eTrue`, `2` = unset/invalid.
+    camera_motion_included: u8 = 2
     reset: bool = false
+    ortho: bool = false
+    mv_dilated: bool = false
     mv_jittered: bool = false
 }
 
+priv fn sl_default_consts() -> SlViewportConsts {
+    SlViewportConsts {}
+}
+
+priv fn sl_clone_consts(c: SlViewportConsts) -> SlViewportConsts {
+    SlViewportConsts {
+        view_to_clip_bits: c.view_to_clip_bits
+        clip_to_view_bits: c.clip_to_view_bits
+        clip_to_lens_bits: c.clip_to_lens_bits
+        clip_to_prev_bits: c.clip_to_prev_bits
+        prev_to_clip_bits: c.prev_to_clip_bits
+        pos_bits: c.pos_bits
+        up_bits: c.up_bits
+        right_bits: c.right_bits
+        fwd_bits: c.fwd_bits
+        pinhole_offset_bits: c.pinhole_offset_bits
+        jitter_x_bits: c.jitter_x_bits
+        jitter_y_bits: c.jitter_y_bits
+        mv_scale_x_bits: c.mv_scale_x_bits
+        mv_scale_y_bits: c.mv_scale_y_bits
+        mv_scale_valid: c.mv_scale_valid
+        mv_invalid_value_bits: c.mv_invalid_value_bits
+        camera_near_bits: c.camera_near_bits
+        camera_far_bits: c.camera_far_bits
+        camera_fov_bits: c.camera_fov_bits
+        camera_aspect_bits: c.camera_aspect_bits
+        depth_inverted: c.depth_inverted
+        camera_motion_included: c.camera_motion_included
+        reset: c.reset
+        ortho: c.ortho
+        mv_dilated: c.mv_dilated
+        mv_jittered: c.mv_jittered
+    }
+}
+
+/// Tagged Streamline resource with extent and lifecycle metadata (40 B <= 64 B).
+@derive(Copy, Default, Eq)
+priv struct SlTaggedBuf {
+    native: u64 = 0
+    res_w: u32 = 0
+    res_h: u32 = 0
+    extent_top: u32 = 0
+    extent_left: u32 = 0
+    extent_w: u32 = 0
+    extent_h: u32 = 0
+    lifecycle: u32 = 0
+    present_epoch: u32 = 0
+}
+
+priv fn SlTaggedBuf.eff_size(b: SlTaggedBuf) -> (u32, u32) {
+    if b.extent_w != 0u32 && b.extent_h != 0u32 {
+        (b.extent_w, b.extent_h)
+    } else {
+        (b.res_w, b.res_h)
+    }
+}
+
+priv fn SlTaggedBuf.subrect(b: SlTaggedBuf) -> Subrect {
+    Subrect { left: b.extent_left, top: b.extent_top, width: b.extent_w, height: b.extent_h }
+}
+
 priv struct SlViewportTags {
-    entries: Map<u32, (u64, u32, u32)>
+    entries: Map<u32, SlTaggedBuf>
 }
 
 priv fn SlViewportTags.new() -> SlViewportTags {
@@ -134,10 +341,22 @@ priv struct StreamlineState {
     reflex_loaded: bool
     pcl_loaded: bool
     next_frame_index: u32
+    dlssg_frame_counter: u64
     token_ring_va: u64
     tags: Map<u32, SlViewportTags>
+    fg_tags: Map<u32, SlViewportTags>
     dlss_opts: Map<u32, SlViewportOptions>
+    dlss_d_opts: Map<u32, SlDlssDOptions>
+    dlss_g_opts: Map<u32, SlDlssGOptions>
     dlss_consts: Map<u32, SlViewportConsts>
+    latest_frame_idx: Map<u32, u32>
+    dlss_first_eval: Map<u32, bool>
+    fg_first_present: Map<u32, bool>
+    fg_logged_first: Map<u32, bool>
+    fg_swapchain_ids: Map<u32, u64>
+    fg_presented: Map<u32, u32>
+    pending_fg_jobs: Vec<PendingDlssgJob>
+    pending_fg_head: u64
     dlss_handles: Map<u32, u64>
     dlss_rr_handles: Map<u32, u64>
     dlss_g_handles: Map<u32, u64>
@@ -158,10 +377,22 @@ priv fn new_streamline_state() -> StreamlineState {
         reflex_loaded: true
         pcl_loaded: true
         next_frame_index: 1u32
+        dlssg_frame_counter: 1u64
         token_ring_va: 0u64
         tags: Map.new()
+        fg_tags: Map.new()
         dlss_opts: Map.new()
+        dlss_d_opts: Map.new()
+        dlss_g_opts: Map.new()
         dlss_consts: Map.new()
+        latest_frame_idx: Map.new()
+        dlss_first_eval: Map.new()
+        fg_first_present: Map.new()
+        fg_logged_first: Map.new()
+        fg_swapchain_ids: Map.new()
+        fg_presented: Map.new()
+        pending_fg_jobs: Vec.new()
+        pending_fg_head: 0u64
         dlss_handles: Map.new()
         dlss_rr_handles: Map.new()
         dlss_g_handles: Map.new()
@@ -172,15 +403,25 @@ priv fn new_streamline_state() -> StreamlineState {
     }
 }
 
-priv fn sl_feature_supported_for_api(feature: u32, api: u32) -> bool needs { UpscalerBackendHook } {
+priv fn sl_any_ngx_host_enabled() -> bool needs { NgxDllHostHook } {
+    NgxDllHostHook.kind_enabled(.FrameGeneration)
+        || NgxDllHostHook.kind_enabled(.SuperResolution)
+        || NgxDllHostHook.kind_enabled(.RayReconstruction)
+}
+
+priv fn sl_feature_supported_for_api_with_ngx(feature: u32, api: u32) -> bool needs { UpscalerBackendHook, NgxDllHostHook } {
     if api != SL_RENDER_API_D3D12 {
         return false
     }
     match feature {
         SL_FEATURE_DLSS => any_upscaler_available()
+            || NgxDllHostHook.kind_enabled(.SuperResolution)
+            || NgxDllHostHook.dlss45_enabled()
         SL_FEATURE_DLSS_RR => UpscalerBackendHook.is_available(.TemporalDenoised)
+            || NgxDllHostHook.kind_enabled(.RayReconstruction)
         SL_FEATURE_DLSS_G => UpscalerBackendHook.is_available(.FrameInterp)
-        SL_FEATURE_REFLEX | SL_FEATURE_PCL => true
+            || NgxDllHostHook.kind_enabled(.FrameGeneration)
+        SL_FEATURE_REFLEX | SL_FEATURE_PCL => NgxDllHostHook.kind_enabled(.FrameGeneration)
         _ => false
     }
 }
@@ -196,6 +437,316 @@ priv fn sl_dlss_mode_scale(mode: u32) -> f32 {
         6u32 => 1.0f32
         _ => 1.5f32
     }
+}
+
+priv fn sl_compute_optimal_bounds(mode: u32, ow: u32, oh: u32) -> NgxOptimalBounds {
+    if mode == 0u32 || ow == 0u32 || oh == 0u32 || ow == std.u32.MAX || oh == std.u32.MAX {
+        return NgxOptimalBounds.default()
+    }
+    let scale = sl_dlss_mode_scale(mode)
+    let rw = scale_dim_f32_round(ow, scale)
+    let rh = scale_dim_f32_round(oh, scale)
+    if mode == 6u32 {
+        return NgxOptimalBounds {
+            opt_width: ow, opt_height: oh, min_width: ow, min_height: oh, max_width: ow, max_height: oh,
+        }
+    }
+    let min_w0 = scale_dim_f32_round(ow, 3.0f32)
+    let min_h0 = scale_dim_f32_round(oh, 3.0f32)
+    NgxOptimalBounds {
+        opt_width: rw
+        opt_height: rh
+        min_width: if min_w0 <= rw { min_w0 } else { rw }
+        min_height: if min_h0 <= rh { min_h0 } else { rh }
+        max_width: ow
+        max_height: oh
+    }
+}
+
+priv fn sl_resolve_optimal_bounds(
+    kind: NgxKind,
+    mode: u32,
+    render_preset: u32,
+    ow: u32,
+    oh: u32,
+) -> NgxOptimalBounds needs { NgxDllHostHook } {
+    if mode == 0u32 || ow == 0u32 || oh == 0u32 || ow == std.u32.MAX || oh == std.u32.MAX {
+        return NgxOptimalBounds.default()
+    }
+    let use_native_45 = kind == .SuperResolution
+        && (NgxDllHostHook.dlss45_enabled() || NgxDllHostHook.try_use_native_dlss45(render_preset))
+    if !use_native_45 && NgxDllHostHook.kind_enabled(kind) {
+        let pq_u = mode - 1u32
+        let pq = if pq_u > 5u32 { 5i32 } else { pq_u.to_i32() }
+        if NgxDllHostHook.query_optimal_settings(kind, pq, ow, oh) is .Some(b) {
+            return b
+        }
+    }
+    sl_compute_optimal_bounds(mode, ow, oh)
+}
+
+priv fn sl_is_valid_f32_bits(bits: u32) -> bool {
+    let v = std.f32.from_bits(bits)
+    std.f32.is_finite(v) && std.f32.abs(v) < 1.0e30f32
+}
+
+priv fn sl_sanitize_pos_f32_bits(bits: u32, fallback_bits: u32) -> u32 {
+    if sl_is_valid_f32_bits(bits) && std.f32.from_bits(bits) > 0.0f32 {
+        bits
+    } else {
+        fallback_bits
+    }
+}
+
+priv fn sl_sanitize_f32_bits(bits: u32, fallback_bits: u32) -> u32 {
+    if sl_is_valid_f32_bits(bits) { bits } else { fallback_bits }
+}
+
+priv fn sl_select_preset_for_mode(
+    mode: u32,
+    base_va: u64,
+    first_preset_off: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys } {
+    // Field order in `SL_DLSSOptions` (`+0x3C..+0x50`) and `SL_DLSSDOptions` (`+0xC4..+0xD8`):
+    //   +0x00 dlaa, +0x04 quality, +0x08 balanced, +0x0C performance,
+    //   +0x10 ultra_performance, +0x14 ultra_quality
+    let rel: u64 = match mode {
+        6u32 => 0x00u64
+        3u32 => 0x04u64
+        2u32 => 0x08u64
+        1u32 => 0x0Cu64
+        4u32 => 0x10u64
+        5u32 => 0x14u64
+        _ => return 0u32
+    }
+    guest_rd_u32(base_va + first_preset_off + rel) ?? 0u32
+}
+
+/// Parse `sl::DLSSOptions` v1–v3 without reading past the declared struct version.
+priv fn sl_read_dlss_options(ptr: u64) -> SlViewportOptions needs { port_guest_mem.GuestMemSys } {
+    let raw_ver = guest_rd_u64(ptr + 0x18u64) ?? 1u64
+    let ver = if raw_ver == 0u64 { 1u64 } else { raw_ver }
+    let mode = guest_rd_u32(ptr + 0x20u64) ?? 0u32
+    let raw_ow = guest_rd_u32(ptr + 0x24u64) ?? 0u32
+    let raw_oh = guest_rd_u32(ptr + 0x28u64) ?? 0u32
+    let sharpness_bits = guest_rd_u32(ptr + 0x2Cu64) ?? 0u32
+    let pre_exp = sl_sanitize_pos_f32_bits(guest_rd_u32(ptr + 0x30u64) ?? 0x3F80_0000u32, 0x3F80_0000u32)
+    let exp_scale = sl_sanitize_pos_f32_bits(guest_rd_u32(ptr + 0x34u64) ?? 0x3F80_0000u32, 0x3F80_0000u32)
+    let is_hdr = (guest_rd_u8(ptr + 0x38u64) ?? SL_BOOL_FALSE) != SL_BOOL_FALSE
+    let render_preset = sl_select_preset_for_mode(mode, ptr, 0x3Cu64)
+    let use_auto_exposure = if ver >= 2u64 {
+        (guest_rd_u8(ptr + 0x54u64) ?? SL_BOOL_FALSE) == SL_BOOL_TRUE
+    } else {
+        false
+    }
+    let alpha_upscaling = if ver >= 3u64 {
+        (guest_rd_u8(ptr + 0x55u64) ?? SL_BOOL_FALSE) == SL_BOOL_TRUE
+    } else {
+        false
+    }
+    SlViewportOptions {
+        mode
+        output_w: if raw_ow == std.u32.MAX { 0u32 } else { raw_ow }
+        output_h: if raw_oh == std.u32.MAX { 0u32 } else { raw_oh }
+        sharpness_bits
+        pre_exposure_bits: pre_exp
+        exposure_scale_bits: exp_scale
+        render_preset
+        is_hdr
+        use_auto_exposure
+        alpha_upscaling
+    }
+}
+
+priv fn sl_read_mat4_zero_invalid(ptr: u64) -> [u32; 16] needs { port_guest_mem.GuestMemSys } {
+    let out: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        let bits = guest_rd_u32(ptr + i * 4u64) ?? 0u32
+        out[i] = if sl_is_valid_f32_bits(bits) { bits } else { 0u32 }
+    }
+    out
+}
+
+priv fn sl_read_mat4_ident_invalid(ptr: u64) -> [u32; 16] needs { port_guest_mem.GuestMemSys } {
+    let out: [u32; 16] = [0u32; 16]
+    for i in 0u64..16u64 {
+        let bits = guest_rd_u32(ptr + i * 4u64) ?? 0u32
+        if !sl_is_valid_f32_bits(bits) {
+            return IDENTITY_MAT4_BITS
+        }
+        out[i] = bits
+    }
+    out
+}
+
+priv fn sl_read_vec3_fallback(ptr: u64, fallback: [u32; 3]) -> [u32; 3] needs { port_guest_mem.GuestMemSys } {
+    let out: [u32; 3] = [0u32; 3]
+    for i in 0u64..3u64 {
+        let bits = guest_rd_u32(ptr + i * 4u64) ?? fallback[i]
+        if !sl_is_valid_f32_bits(bits) {
+            return fallback
+        }
+        out[i] = bits
+    }
+    out
+}
+
+/// Parse `sl::DLSSDOptions` v1–v3 without reading past the declared struct version.
+priv fn sl_read_dlssd_options(ptr: u64) -> SlDlssDOptions needs { port_guest_mem.GuestMemSys } {
+    let raw_ver = guest_rd_u64(ptr + 0x18u64) ?? 1u64
+    let ver = if raw_ver == 0u64 { 1u64 } else { raw_ver }
+    let mode = guest_rd_u32(ptr + 0x20u64) ?? 0u32
+    let raw_ow = guest_rd_u32(ptr + 0x24u64) ?? 0u32
+    let raw_oh = guest_rd_u32(ptr + 0x28u64) ?? 0u32
+    let sharpness_bits = guest_rd_u32(ptr + 0x2Cu64) ?? 0u32
+    let pre_exp = sl_sanitize_pos_f32_bits(guest_rd_u32(ptr + 0x30u64) ?? 0x3F80_0000u32, 0x3F80_0000u32)
+    let exp_scale = sl_sanitize_pos_f32_bits(guest_rd_u32(ptr + 0x34u64) ?? 0x3F80_0000u32, 0x3F80_0000u32)
+    let is_hdr = (guest_rd_u8(ptr + 0x38u64) ?? SL_BOOL_FALSE) != SL_BOOL_FALSE
+    let normal_roughness_mode = guest_rd_u32(ptr + 0x3Cu64) ?? 0u32
+    let w2c = sl_read_mat4_zero_invalid(ptr + 0x40u64)
+    let c2w = sl_read_mat4_zero_invalid(ptr + 0x80u64)
+    let alpha_upscaling = if ver >= 2u64 {
+        (guest_rd_u8(ptr + 0xC0u64) ?? SL_BOOL_FALSE) == SL_BOOL_TRUE
+    } else {
+        false
+    }
+    let render_preset = if ver >= 3u64 {
+        sl_select_preset_for_mode(mode, ptr, 0xC4u64)
+    } else {
+        0u32
+    }
+    SlDlssDOptions {
+        mode
+        output_w: if raw_ow == std.u32.MAX { 0u32 } else { raw_ow }
+        output_h: if raw_oh == std.u32.MAX { 0u32 } else { raw_oh }
+        sharpness_bits
+        pre_exposure_bits: pre_exp
+        exposure_scale_bits: exp_scale
+        normal_roughness_mode
+        render_preset
+        is_hdr
+        alpha_upscaling
+        world_to_camera_view_bits: w2c
+        camera_view_to_world_bits: c2w
+    }
+}
+
+/// Parse `sl::DLSSGOptions` v1–v5 without reading past the declared struct version.
+priv fn sl_read_dlssg_options(ptr: u64) -> SlDlssGOptions needs { port_guest_mem.GuestMemSys } {
+    let raw_ver = guest_rd_u64(ptr + 0x18u64) ?? 1u64
+    let ver = if raw_ver == 0u64 { 1u64 } else { raw_ver }
+    let mode = guest_rd_u32(ptr + 0x20u64) ?? 0u32
+    let raw_n = guest_rd_u32(ptr + 0x24u64) ?? 0u32
+    let num_frames = if raw_n == 0u32 || raw_n > 5u32 { 1u32 } else { raw_n }
+    let flags = guest_rd_u32(ptr + 0x28u64) ?? 0u32
+    let raw_dw = guest_rd_u32(ptr + 0x2Cu64) ?? 0u32
+    let raw_dh = guest_rd_u32(ptr + 0x30u64) ?? 0u32
+    let enable_ui_recomposition = if ver >= 4u64 {
+        (guest_rd_u8(ptr + 0x70u64) ?? SL_BOOL_FALSE) == SL_BOOL_TRUE
+    } else {
+        false
+    }
+    let dyn_fps_bits = if ver >= 5u64 {
+        let raw_fps = guest_rd_u32(ptr + 0x74u64) ?? 0u32
+        if sl_is_valid_f32_bits(raw_fps) && std.f32.from_bits(raw_fps) >= 0.0f32 {
+            raw_fps
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    SlDlssGOptions {
+        mode
+        num_frames_to_generate: num_frames
+        flags
+        dynamic_res_width: if raw_dw == std.u32.MAX { 0u32 } else { raw_dw }
+        dynamic_res_height: if raw_dh == std.u32.MAX { 0u32 } else { raw_dh }
+        num_back_buffers: guest_rd_u32(ptr + 0x34u64) ?? 0u32
+        mvec_depth_width: guest_rd_u32(ptr + 0x38u64) ?? 0u32
+        mvec_depth_height: guest_rd_u32(ptr + 0x3Cu64) ?? 0u32
+        color_width: guest_rd_u32(ptr + 0x40u64) ?? 0u32
+        color_height: guest_rd_u32(ptr + 0x44u64) ?? 0u32
+        dynamic_target_frame_rate_bits: dyn_fps_bits
+        enable_ui_recomposition
+    }
+}
+
+priv fn sl_read_constants(values_va: u64) -> SlViewportConsts needs { port_guest_mem.GuestMemSys } {
+    let raw_mvsx = guest_rd_u32(values_va + 0x168u64) ?? 0x3F80_0000u32
+    let raw_mvsy = guest_rd_u32(values_va + 0x16Cu64) ?? 0x3F80_0000u32
+    let mvs_valid = sl_is_valid_f32_bits(raw_mvsx) && sl_is_valid_f32_bits(raw_mvsy)
+    let raw_inv = guest_rd_u32(values_va + 0x1B8u64) ?? 0u32
+    let inv_bits = if std.f32.is_finite(std.f32.from_bits(raw_inv)) { raw_inv } else { 0u32 }
+    let cam_mv_raw = guest_rd_u8(values_va + 0x1BDu64) ?? 2u8
+    let cam_mv = if cam_mv_raw == SL_BOOL_FALSE {
+        0u8
+    } else if cam_mv_raw == SL_BOOL_TRUE {
+        1u8
+    } else {
+        2u8
+    }
+    SlViewportConsts {
+        view_to_clip_bits: sl_read_mat4_ident_invalid(values_va + 0x020u64)
+        clip_to_view_bits: sl_read_mat4_ident_invalid(values_va + 0x060u64)
+        clip_to_lens_bits: sl_read_mat4_ident_invalid(values_va + 0x0A0u64)
+        clip_to_prev_bits: sl_read_mat4_ident_invalid(values_va + 0x0E0u64)
+        prev_to_clip_bits: sl_read_mat4_ident_invalid(values_va + 0x120u64)
+        jitter_x_bits: sl_sanitize_f32_bits(guest_rd_u32(values_va + 0x160u64) ?? 0u32, 0u32)
+        jitter_y_bits: sl_sanitize_f32_bits(guest_rd_u32(values_va + 0x164u64) ?? 0u32, 0u32)
+        mv_scale_x_bits: if mvs_valid { raw_mvsx } else { 0x3F80_0000u32 }
+        mv_scale_y_bits: if mvs_valid { raw_mvsy } else { 0x3F80_0000u32 }
+        mv_scale_valid: mvs_valid
+        pinhole_offset_bits: [
+            sl_sanitize_f32_bits(guest_rd_u32(values_va + 0x170u64) ?? 0u32, 0u32),
+            sl_sanitize_f32_bits(guest_rd_u32(values_va + 0x174u64) ?? 0u32, 0u32),
+        ]
+        pos_bits: sl_read_vec3_fallback(values_va + 0x178u64, [0u32, 0u32, 0u32])
+        up_bits: sl_read_vec3_fallback(values_va + 0x184u64, [0u32, 0x3F80_0000u32, 0u32])
+        right_bits: sl_read_vec3_fallback(values_va + 0x190u64, [0x3F80_0000u32, 0u32, 0u32])
+        fwd_bits: sl_read_vec3_fallback(values_va + 0x19Cu64, [0u32, 0u32, 0x3F80_0000u32])
+        camera_near_bits: sl_sanitize_pos_f32_bits(guest_rd_u32(values_va + 0x1A8u64) ?? 0u32, 0x3DCC_CCCDu32)
+        camera_far_bits: sl_sanitize_pos_f32_bits(guest_rd_u32(values_va + 0x1ACu64) ?? 0u32, 0x447A_0000u32)
+        camera_fov_bits: sl_sanitize_pos_f32_bits(guest_rd_u32(values_va + 0x1B0u64) ?? 0u32, 0x4270_0000u32)
+        camera_aspect_bits: sl_sanitize_pos_f32_bits(guest_rd_u32(values_va + 0x1B4u64) ?? 0u32, 0x3FE3_8E39u32)
+        mv_invalid_value_bits: inv_bits
+        depth_inverted: (guest_rd_u8(values_va + 0x1BCu64) ?? 0u8) == SL_BOOL_TRUE
+        camera_motion_included: cam_mv
+        reset: (guest_rd_u8(values_va + 0x1BFu64) ?? 0u8) == SL_BOOL_TRUE
+        ortho: (guest_rd_u8(values_va + 0x1C0u64) ?? 0u8) == SL_BOOL_TRUE
+        mv_dilated: (guest_rd_u8(values_va + 0x1C1u64) ?? 0u8) == SL_BOOL_TRUE
+        mv_jittered: (guest_rd_u8(values_va + 0x1C2u64) ?? 0u8) == SL_BOOL_TRUE
+    }
+}
+
+priv fn sl_read_resource_tag(tag_va: u64, epoch: u32) -> (u32, Option<SlTaggedBuf>) needs { port_guest_mem.GuestMemSys } {
+    let res_va = guest_rd_u64(tag_va + 0x20u64) ?? 0u64
+    let buf_ty = guest_rd_u32(tag_va + 0x28u64) ?? std.u32.MAX
+    let lifecycle = guest_rd_u32(tag_va + 0x2Cu64) ?? 0u32
+    if res_va == 0u64 {
+        return (buf_ty, .None)
+    }
+    let native = guest_rd_u64(res_va + 0x28u64) ?? 0u64
+    if native == 0u64 {
+        return (buf_ty, .None)
+    }
+    let rw = guest_rd_u32(res_va + 0x44u64) ?? 0u32
+    let rh = guest_rd_u32(res_va + 0x48u64) ?? 0u32
+    let ext_top = guest_rd_u32(tag_va + 0x30u64) ?? 0u32
+    let ext_left = guest_rd_u32(tag_va + 0x34u64) ?? 0u32
+    let ext_w = guest_rd_u32(tag_va + 0x38u64) ?? 0u32
+    let ext_h = guest_rd_u32(tag_va + 0x3Cu64) ?? 0u32
+    (buf_ty, .Some(SlTaggedBuf {
+        native
+        res_w: rw
+        res_h: rh
+        extent_top: ext_top
+        extent_left: ext_left
+        extent_w: ext_w
+        extent_h: ext_h
+        lifecycle
+        present_epoch: epoch
+    }))
 }
 
 priv fn sl_read_viewport_id(vp_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
@@ -250,11 +801,61 @@ pub fn sl_frame_token_value(this_va: u64) -> u32 needs { port_guest_mem.GuestMem
     guest_rd_u32(this_va + 0x28u64) ?? 0u32
 }
 
+priv fn sl_destroy_handle_map(mut m: Map<u32, u64>) needs { UpscalerBackendHook } {
+    let keys: Vec<u32> = Vec.with_capacity(m.len())
+    let kv = m.keys_view()
+    for i in 0u64..kv.len() { keys.push(kv[i]) }
+    for i in 0u64..keys.len() {
+        if m.remove(keys[i]) is .Some(h) && h != 0u64 {
+            UpscalerBackendHook.destroy(h)
+        }
+    }
+}
+
+priv fn sl_release_all_viewports(mut state: GpuVendorState) needs { UpscalerBackendHook, NgxDllHostHook } {
+    let vps: Vec<u32> = Vec.new()
+    let kv1 = state.sl.dlss_opts.keys_view()
+    for i in 0u64..kv1.len() { if !vps.contains(kv1[i]) { vps.push(kv1[i]) } }
+    let kv2 = state.sl.dlss_d_opts.keys_view()
+    for i in 0u64..kv2.len() { if !vps.contains(kv2[i]) { vps.push(kv2[i]) } }
+    let kv3 = state.sl.dlss_g_opts.keys_view()
+    for i in 0u64..kv3.len() { if !vps.contains(kv3[i]) { vps.push(kv3[i]) } }
+    let kv4 = state.sl.tags.keys_view()
+    for i in 0u64..kv4.len() { if !vps.contains(kv4[i]) { vps.push(kv4[i]) } }
+    for i in 0u64..vps.len() {
+        let vp = vps[i]
+        NgxDllHostHook.release_viewport(.FrameGeneration, vp)
+        NgxDllHostHook.release_viewport(.SuperResolution, vp)
+        NgxDllHostHook.release_viewport(.RayReconstruction, vp)
+    }
+    sl_destroy_handle_map(mut state.sl.dlss_handles)
+    sl_destroy_handle_map(mut state.sl.dlss_rr_handles)
+    sl_destroy_handle_map(mut state.sl.dlss_g_handles)
+    state.sl.tags.clear()
+    state.sl.fg_tags.clear()
+    state.sl.dlss_opts.clear()
+    state.sl.dlss_d_opts.clear()
+    state.sl.dlss_g_opts.clear()
+    state.sl.dlss_consts.clear()
+    state.sl.latest_frame_idx.clear()
+    state.sl.dlss_first_eval.clear()
+    state.sl.fg_first_present.clear()
+    state.sl.fg_logged_first.clear()
+    state.sl.fg_swapchain_ids.clear()
+    state.sl.fg_presented.clear()
+    state.sl.pending_fg_jobs.clear()
+    state.sl.pending_fg_head = 0u64
+}
+
 // ---------------------------------------------------------------------------
 // 17 exported `sl*` functions (`sl.interposer.dll`)
 // ---------------------------------------------------------------------------
 
-pub fn sl_init(mut state: GpuVendorState, pref_va: u64, _sdk_version: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn sl_init_with_ngx(
+    mut state: GpuVendorState,
+    pref_va: u64,
+    _sdk_version: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
     if state.destroyed {
         return SL_RESULT_ERROR_D3D_API
     }
@@ -285,8 +886,10 @@ pub fn sl_init(mut state: GpuVendorState, pref_va: u64, _sdk_version: u64) -> i3
                     _ => {}
                 }
             }
+            if reflex_l { pcl_l = true }
         }
     }
+    sl_release_all_viewports(mut state)
     state.sl.initialized = true
     state.sl.render_api = api
     state.sl.dlss_loaded = dlss_l
@@ -297,24 +900,14 @@ pub fn sl_init(mut state: GpuVendorState, pref_va: u64, _sdk_version: u64) -> i3
     SL_RESULT_OK
 }
 
-priv fn sl_destroy_handle_map(mut m: Map<u32, u64>) needs { UpscalerBackendHook } {
-    let keys: Vec<u32> = Vec.with_capacity(m.len())
-    let kv = m.keys_view()
-    for i in 0u64..kv.len() { keys.push(kv[i]) }
-    for i in 0u64..keys.len() {
-        if m.remove(keys[i]) is .Some(h) && h != 0u64 {
-            UpscalerBackendHook.destroy(h)
-        }
+pub fn sl_init(mut state: GpuVendorState, pref_va: u64, sdk_version: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { UpscalerBackendHook.Unsupported, NgxDllHostHook.Unsupported } {
+        sl_init_with_ngx(mut state, pref_va, sdk_version)
     }
 }
 
-pub fn sl_shutdown(mut state: GpuVendorState) -> i32 needs { UpscalerBackendHook } {
-    sl_destroy_handle_map(mut state.sl.dlss_handles)
-    sl_destroy_handle_map(mut state.sl.dlss_rr_handles)
-    sl_destroy_handle_map(mut state.sl.dlss_g_handles)
-    state.sl.tags.clear()
-    state.sl.dlss_opts.clear()
-    state.sl.dlss_consts.clear()
+pub fn sl_shutdown_with_ngx(mut state: GpuVendorState) -> i32 needs { UpscalerBackendHook, NgxDllHostHook } {
+    sl_release_all_viewports(mut state)
     state.sl.initialized = false
     state.sl.dlss_loaded = false
     state.sl.dlss_rr_loaded = false
@@ -324,23 +917,35 @@ pub fn sl_shutdown(mut state: GpuVendorState) -> i32 needs { UpscalerBackendHook
     SL_RESULT_OK
 }
 
-pub fn sl_is_feature_supported(state: GpuVendorState, feature: u32, _adapter_va: u64) -> i32 needs { UpscalerBackendHook } {
-    if sl_feature_supported_for_api(feature, state.sl.render_api) {
+pub fn sl_shutdown(mut state: GpuVendorState) -> i32 needs { UpscalerBackendHook } {
+    provide { NgxDllHostHook.Unsupported } { sl_shutdown_with_ngx(mut state) }
+}
+
+pub fn sl_is_feature_supported_with_ngx(
+    state: GpuVendorState,
+    feature: u32,
+    _adapter_va: u64,
+) -> i32 needs { UpscalerBackendHook, NgxDllHostHook } {
+    if sl_feature_supported_for_api_with_ngx(feature, state.sl.render_api) {
         SL_RESULT_OK
     } else {
         SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }
 }
 
-pub fn sl_is_feature_loaded(
+pub fn sl_is_feature_supported(state: GpuVendorState, feature: u32, adapter_va: u64) -> i32 needs { UpscalerBackendHook } {
+    provide { NgxDllHostHook.Unsupported } { sl_is_feature_supported_with_ngx(state, feature, adapter_va) }
+}
+
+pub fn sl_is_feature_loaded_with_ngx(
     state: GpuVendorState,
     feature: u32,
     loaded_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
     if loaded_out_va == 0u64 {
         return SL_RESULT_ERROR_INVALID_PARAMETER
     }
-    if !sl_feature_supported_for_api(feature, state.sl.render_api) {
+    if !sl_feature_supported_for_api_with_ngx(feature, state.sl.render_api) {
         let _ = guest_wr_u8(loaded_out_va, 0u8)
         return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }
@@ -356,18 +961,31 @@ pub fn sl_is_feature_loaded(
     SL_RESULT_OK
 }
 
-pub fn sl_set_feature_loaded(
+pub fn sl_is_feature_loaded(
+    state: GpuVendorState,
+    feature: u32,
+    loaded_out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    provide { NgxDllHostHook.Unsupported } { sl_is_feature_loaded_with_ngx(state, feature, loaded_out_va) }
+}
+
+pub fn sl_set_feature_loaded_with_ngx(
     mut state: GpuVendorState,
     feature: u32,
     loaded: bool,
-) -> i32 needs { UpscalerBackendHook } {
-    if !sl_feature_supported_for_api(feature, state.sl.render_api) {
+) -> i32 needs { UpscalerBackendHook, NgxDllHostHook } {
+    if !sl_feature_supported_for_api_with_ngx(feature, state.sl.render_api) {
         return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }
     match feature {
         SL_FEATURE_DLSS => state.sl.dlss_loaded = loaded
         SL_FEATURE_DLSS_RR => state.sl.dlss_rr_loaded = loaded
-        SL_FEATURE_DLSS_G => state.sl.dlss_g_loaded = loaded
+        SL_FEATURE_DLSS_G => {
+            state.sl.dlss_g_loaded = loaded
+            if !loaded {
+                state.sl.fg_swapchain_ids.clear()
+            }
+        }
         SL_FEATURE_REFLEX => state.sl.reflex_loaded = loaded
         SL_FEATURE_PCL => state.sl.pcl_loaded = loaded
         _ => return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
@@ -375,16 +993,80 @@ pub fn sl_set_feature_loaded(
     SL_RESULT_OK
 }
 
-pub fn sl_allocate_resources(
+pub fn sl_set_feature_loaded(
+    mut state: GpuVendorState,
+    feature: u32,
+    loaded: bool,
+) -> i32 needs { UpscalerBackendHook } {
+    provide { NgxDllHostHook.Unsupported } { sl_set_feature_loaded_with_ngx(mut state, feature, loaded) }
+}
+
+pub fn sl_allocate_resources_with_ngx(
     state: GpuVendorState,
     _cmd_va: u64,
     feature: u32,
     _vp_va: u64,
-) -> i32 needs { UpscalerBackendHook } {
-    if !sl_feature_supported_for_api(feature, state.sl.render_api) {
+) -> i32 needs { UpscalerBackendHook, NgxDllHostHook } {
+    if !sl_feature_supported_for_api_with_ngx(feature, state.sl.render_api) {
         return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }
     SL_RESULT_OK
+}
+
+pub fn sl_allocate_resources(
+    state: GpuVendorState,
+    cmd_va: u64,
+    feature: u32,
+    vp_va: u64,
+) -> i32 needs { UpscalerBackendHook } {
+    provide { NgxDllHostHook.Unsupported } { sl_allocate_resources_with_ngx(state, cmd_va, feature, vp_va) }
+}
+
+pub fn sl_free_resources_with_ngx(
+    mut state: GpuVendorState,
+    feature: u32,
+    vp_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
+    let vp_id = sl_read_viewport_id(vp_va)
+    match feature {
+        SL_FEATURE_DLSS => {
+            if state.sl.dlss_handles.remove(vp_id) is .Some(h) && h != 0u64 {
+                UpscalerBackendHook.destroy(h)
+            }
+            NgxDllHostHook.release_viewport(.SuperResolution, vp_id)
+            let _ = state.sl.dlss_opts.remove(vp_id)
+            state.sl.dlss_first_eval.insert(vp_id, true)
+            SL_RESULT_OK
+        }
+        SL_FEATURE_DLSS_RR => {
+            if state.sl.dlss_rr_handles.remove(vp_id) is .Some(h) && h != 0u64 {
+                UpscalerBackendHook.destroy(h)
+            }
+            NgxDllHostHook.release_viewport(.RayReconstruction, vp_id)
+            let _ = state.sl.dlss_d_opts.remove(vp_id)
+            state.sl.dlss_first_eval.insert(vp_id, true)
+            SL_RESULT_OK
+        }
+        SL_FEATURE_DLSS_G => {
+            if state.sl.dlss_g_handles.remove(vp_id) is .Some(h) && h != 0u64 {
+                UpscalerBackendHook.destroy(h)
+            }
+            NgxDllHostHook.release_viewport(.FrameGeneration, vp_id)
+            let _ = state.sl.dlss_g_opts.remove(vp_id)
+            let _ = state.sl.fg_swapchain_ids.remove(vp_id)
+            let _ = state.sl.fg_tags.remove(vp_id)
+            state.sl.fg_first_present.insert(vp_id, true)
+            SL_RESULT_OK
+        }
+        SL_FEATURE_REFLEX | SL_FEATURE_PCL => {
+            if NgxDllHostHook.kind_enabled(.FrameGeneration) {
+                SL_RESULT_OK
+            } else {
+                SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+            }
+        }
+        _ => SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+    }
 }
 
 pub fn sl_free_resources(
@@ -392,42 +1074,21 @@ pub fn sl_free_resources(
     feature: u32,
     vp_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
-    let vp_id = sl_read_viewport_id(vp_va)
-    match feature {
-        SL_FEATURE_DLSS => {
-            if state.sl.dlss_handles.remove(vp_id) is .Some(h) && h != 0u64 {
-                UpscalerBackendHook.destroy(h)
-            }
-            SL_RESULT_OK
-        }
-        SL_FEATURE_DLSS_RR => {
-            if state.sl.dlss_rr_handles.remove(vp_id) is .Some(h) && h != 0u64 {
-                UpscalerBackendHook.destroy(h)
-            }
-            SL_RESULT_OK
-        }
-        SL_FEATURE_DLSS_G => {
-            if state.sl.dlss_g_handles.remove(vp_id) is .Some(h) && h != 0u64 {
-                UpscalerBackendHook.destroy(h)
-            }
-            SL_RESULT_OK
-        }
-        SL_FEATURE_REFLEX | SL_FEATURE_PCL => SL_RESULT_OK
-        _ => SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
-    }
+    provide { NgxDllHostHook.Unsupported } { sl_free_resources_with_ngx(mut state, feature, vp_va) }
 }
 
-pub fn sl_set_tag(
+pub fn sl_set_tag_with_ngx(
     mut state: GpuVendorState,
     vp_va: u64,
     tags_va: u64,
     num_tags: u32,
     _cmd_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NgxDllHostHook } {
     if num_tags > 0u32 && tags_va == 0u64 {
         return SL_RESULT_ERROR_INVALID_PARAMETER
     }
     let vp_id = sl_read_viewport_id(vp_va)
+    let epoch = NgxDllHostHook.current_present_epoch()
     let bucket = match state.sl.tags.remove(vp_id) {
         .Some(b) => move b
         .None => SlViewportTags.new()
@@ -435,27 +1096,24 @@ pub fn sl_set_tag(
     let cap = if num_tags <= 256u32 { num_tags } else { 256u32 }
     for i in 0u32..cap {
         let tag_va = tags_va + i.to_u64() * 0x40u64
-        let res_va = guest_rd_u64(tag_va + 0x20u64) ?? 0u64
-        let buf_ty = guest_rd_u32(tag_va + 0x28u64) ?? std.u32.MAX
-        let ext_w = guest_rd_u32(tag_va + 0x38u64) ?? 0u32
-        let ext_h = guest_rd_u32(tag_va + 0x3Cu64) ?? 0u32
-        if res_va == 0u64 {
-            let _ = bucket.entries.remove(buf_ty)
-        } else {
-            let native = guest_rd_u64(res_va + 0x28u64) ?? 0u64
-            let rw = guest_rd_u32(res_va + 0x44u64) ?? 0u32
-            let rh = guest_rd_u32(res_va + 0x48u64) ?? 0u32
-            let w = if ext_w != 0u32 { ext_w } else { rw }
-            let h = if ext_h != 0u32 { ext_h } else { rh }
-            if native == 0u64 {
-                let _ = bucket.entries.remove(buf_ty)
-            } else {
-                bucket.entries.insert(buf_ty, (native, w, h))
-            }
+        let (buf_ty, tb_opt) = sl_read_resource_tag(tag_va, epoch)
+        match tb_opt {
+            .Some(tb) => bucket.entries.insert(buf_ty, tb)
+            .None => { let _ = bucket.entries.remove(buf_ty) }
         }
     }
     state.sl.tags.insert(vp_id, move bucket)
     SL_RESULT_OK
+}
+
+pub fn sl_set_tag(
+    mut state: GpuVendorState,
+    vp_va: u64,
+    tags_va: u64,
+    num_tags: u32,
+    cmd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { NgxDllHostHook.Unsupported } { sl_set_tag_with_ngx(mut state, vp_va, tags_va, num_tags, cmd_va) }
 }
 
 /// `slSetTagForFrame(const FrameToken& frame, const ViewportHandle& vp, const ResourceTag* tags, uint32_t n, CommandBuffer* cmd)`.
@@ -480,32 +1138,22 @@ pub fn sl_set_constants(
         return SL_RESULT_ERROR_INVALID_PARAMETER
     }
     let vp_id = sl_read_viewport_id(vp_va)
-    let c = SlViewportConsts {
-        jitter_x_bits: guest_rd_u32(values_va + 0x160u64) ?? 0u32
-        jitter_y_bits: guest_rd_u32(values_va + 0x164u64) ?? 0u32
-        mv_scale_x_bits: guest_rd_u32(values_va + 0x168u64) ?? 0x3F80_0000u32
-        mv_scale_y_bits: guest_rd_u32(values_va + 0x16Cu64) ?? 0x3F80_0000u32
-        camera_near_bits: guest_rd_u32(values_va + 0x1A8u64) ?? 0u32
-        camera_far_bits: guest_rd_u32(values_va + 0x1ACu64) ?? 0u32
-        camera_fov_bits: guest_rd_u32(values_va + 0x1B0u64) ?? 0u32
-        camera_aspect_bits: guest_rd_u32(values_va + 0x1B4u64) ?? 0u32
-        depth_inverted: (guest_rd_u8(values_va + 0x1BCu64) ?? 0u8) != 0u8
-        reset: (guest_rd_u8(values_va + 0x1BFu64) ?? 0u8) != 0u8
-        mv_jittered: (guest_rd_u8(values_va + 0x1C2u64) ?? 0u8) != 0u8
-    }
-    state.sl.dlss_consts.insert(vp_id, c)
+    let frame_idx = sl_read_frame_index(frame_va)
+    let c = sl_read_constants(values_va)
+    state.sl.dlss_consts.insert(vp_id, move c)
+    state.sl.latest_frame_idx.insert(vp_id, frame_idx)
     SL_RESULT_OK
 }
 
-pub fn sl_get_feature_requirements(
+pub fn sl_get_feature_requirements_with_ngx(
     mut state: GpuVendorState,
     feature: u32,
     req_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
     if req_va == 0u64 {
         return SL_RESULT_ERROR_INVALID_PARAMETER
     }
-    if !sl_feature_supported_for_api(feature, state.sl.render_api) {
+    if !sl_feature_supported_for_api_with_ngx(feature, state.sl.render_api) {
         return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }
     let (tags_va, tags_n) = ro_sl_required_tags_va(mut state, feature)
@@ -531,25 +1179,49 @@ pub fn sl_get_feature_requirements(
     SL_RESULT_OK
 }
 
+pub fn sl_get_feature_requirements(
+    mut state: GpuVendorState,
+    feature: u32,
+    req_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    provide { NgxDllHostHook.Unsupported } { sl_get_feature_requirements_with_ngx(mut state, feature, req_va) }
+}
+
+pub fn sl_get_feature_version_with_ngx(
+    state: GpuVendorState,
+    feature: u32,
+    ver_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
+    if ver_va == 0u64 {
+        return SL_RESULT_ERROR_INVALID_PARAMETER
+    }
+    if !sl_feature_supported_for_api_with_ngx(feature, state.sl.render_api) {
+        return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+    }
+    if sl_any_ngx_host_enabled() {
+        let _ = guest_wr_u32(ver_va + 0x20u64, 2u32)
+        let _ = guest_wr_u32(ver_va + 0x24u64, 14u32)
+        let _ = guest_wr_u32(ver_va + 0x28u64, 16u32)
+        let _ = guest_wr_u32(ver_va + 0x2Cu64, 3u32)
+        let _ = guest_wr_u32(ver_va + 0x30u64, 10u32)
+        let _ = guest_wr_u32(ver_va + 0x34u64, 0u32)
+    } else {
+        let _ = guest_wr_u32(ver_va + 0x20u64, 2u32)
+        let _ = guest_wr_u32(ver_va + 0x24u64, 7u32)
+        let _ = guest_wr_u32(ver_va + 0x28u64, 0u32)
+        let _ = guest_wr_u32(ver_va + 0x2Cu64, 3u32)
+        let _ = guest_wr_u32(ver_va + 0x30u64, 7u32)
+        let _ = guest_wr_u32(ver_va + 0x34u64, 0u32)
+    }
+    SL_RESULT_OK
+}
+
 pub fn sl_get_feature_version(
     state: GpuVendorState,
     feature: u32,
     ver_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
-    if ver_va == 0u64 {
-        return SL_RESULT_ERROR_INVALID_PARAMETER
-    }
-    if !sl_feature_supported_for_api(feature, state.sl.render_api) {
-        return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
-    }
-    // versionSL = 2.7.0, versionNGX = 3.7.0
-    let _ = guest_wr_u32(ver_va + 0x20u64, 2u32)
-    let _ = guest_wr_u32(ver_va + 0x24u64, 7u32)
-    let _ = guest_wr_u32(ver_va + 0x28u64, 0u32)
-    let _ = guest_wr_u32(ver_va + 0x2Cu64, 3u32)
-    let _ = guest_wr_u32(ver_va + 0x30u64, 7u32)
-    let _ = guest_wr_u32(ver_va + 0x34u64, 0u32)
-    SL_RESULT_OK
+    provide { NgxDllHostHook.Unsupported } { sl_get_feature_version_with_ngx(state, feature, ver_va) }
 }
 
 pub fn sl_upgrade_interface(base_ptr_va: u64) -> i32 {
@@ -571,9 +1243,14 @@ pub fn sl_get_native_interface(
     SL_RESULT_OK
 }
 
-pub fn sl_set_d3d_device(mut state: GpuVendorState, dev_va: u64) -> i32 {
+pub fn sl_set_d3d_device_with_ngx(mut state: GpuVendorState, dev_va: u64) -> i32 needs { NgxDllHostHook } {
     state.sl.d3d_device_va = dev_va
+    NgxDllHostHook.set_device(dev_va)
     SL_RESULT_OK
+}
+
+pub fn sl_set_d3d_device(mut state: GpuVendorState, dev_va: u64) -> i32 {
+    provide { NgxDllHostHook.Unsupported } { sl_set_d3d_device_with_ngx(mut state, dev_va) }
 }
 
 pub fn sl_get_new_frame_token(
@@ -604,12 +1281,12 @@ pub fn sl_get_new_frame_token(
     SL_RESULT_OK
 }
 
-pub fn sl_get_feature_function(
+pub fn sl_get_feature_function_with_ngx(
     state: GpuVendorState,
     feature: u32,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
     zero_out_ptr(out_va)
     if out_va == 0u64 {
         return SL_RESULT_ERROR_INVALID_PARAMETER
@@ -619,8 +1296,30 @@ pub fn sl_get_feature_function(
         let _ = guest_wr_u64(out_va, sl_func_va(SL_FN_SET_TAG_FOR_FRAME))
         return SL_RESULT_OK
     }
-    if !sl_feature_supported_for_api(feature, state.sl.render_api) {
+    if !sl_feature_supported_for_api_with_ngx(feature, state.sl.render_api) {
         return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+    }
+    if feature == SL_FEATURE_REFLEX {
+        let ext_slot: Option<u32> = if name == "slReflexGetState" { .Some(SL_FN_EXT_REFLEX_GET_STATE) }
+            else if name == "slReflexSleep" { .Some(SL_FN_EXT_REFLEX_SLEEP) }
+            else if name == "slReflexSetOptions" { .Some(SL_FN_EXT_REFLEX_SET_OPT) }
+            else if name == "slReflexSetCameraData" { .Some(SL_FN_EXT_REFLEX_SET_CAMERA_DATA) }
+            else if name == "slReflexGetPredictedCameraData" { .Some(SL_FN_EXT_REFLEX_GET_PREDICTED_CAMERA_DATA) }
+            else { .None }
+        return match ext_slot {
+            .Some(s) => { let _ = guest_wr_u64(out_va, sl_func_ext_va(s)); SL_RESULT_OK }
+            .None => SL_RESULT_ERROR_FEATURE_MISSING
+        }
+    }
+    if feature == SL_FEATURE_PCL {
+        let ext_slot: Option<u32> = if name == "slPCLGetState" { .Some(SL_FN_EXT_PCL_GET_STATE) }
+            else if name == "slPCLSetMarker" { .Some(SL_FN_EXT_PCL_SET_MARKER) }
+            else if name == "slPCLSetOptions" { .Some(SL_FN_EXT_PCL_SET_OPT) }
+            else { .None }
+        return match ext_slot {
+            .Some(s) => { let _ = guest_wr_u64(out_va, sl_func_ext_va(s)); SL_RESULT_OK }
+            .None => SL_RESULT_ERROR_FEATURE_MISSING
+        }
     }
     let slot: Option<u32> = match feature {
         SL_FEATURE_DLSS => if name == "slDLSSGetOptimalSettings" { .Some(SL_FN_DLSS_GET_OPT) }
@@ -634,14 +1333,6 @@ pub fn sl_get_feature_function(
         SL_FEATURE_DLSS_G => if name == "slDLSSGSetOptions" { .Some(SL_FN_DLSSG_SET_OPT) }
             else if name == "slDLSSGGetState" { .Some(SL_FN_DLSSG_GET_STATE) }
             else { .None }
-        SL_FEATURE_REFLEX => if name == "slReflexGetState" { .Some(SL_FN_REFLEX_GET_STATE) }
-            else if name == "slReflexSleep" { .Some(SL_FN_REFLEX_SLEEP) }
-            else if name == "slReflexSetOptions" { .Some(SL_FN_REFLEX_SET_OPT) }
-            else { .None }
-        SL_FEATURE_PCL => if name == "slPCLGetState" { .Some(SL_FN_PCL_GET_STATE) }
-            else if name == "slPCLSetMarker" { .Some(SL_FN_PCL_SET_MARKER) }
-            else if name == "slPCLSetOptions" { .Some(SL_FN_PCL_SET_OPT) }
-            else { .None }
         _ => .None
     }
     match slot {
@@ -653,112 +1344,658 @@ pub fn sl_get_feature_function(
     }
 }
 
-priv fn sl_extract_viewport_from_inputs(inputs_va: u64, n: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
-    if inputs_va == 0u64 || n == 0u32 {
-        return 0u32
-    }
-    let cap = if n <= 32u32 { n } else { 32u32 }
-    for i in 0u32..cap {
-        let item_va = guest_rd_u64(inputs_va + i.to_u64() * 8u64) ?? 0u64
-        if item_va != 0u64 && guest_read_guid(item_va + 8u64) is .Some(g) && g == SL_GUID_VIEWPORT_HANDLE {
-            return guest_rd_u32(item_va + 0x20u64) ?? 0u32
-        }
-    }
-    0u32
+pub fn sl_get_feature_function(
+    state: GpuVendorState,
+    feature: u32,
+    name_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    provide { NgxDllHostHook.Unsupported } { sl_get_feature_function_with_ngx(state, feature, name_va, out_va) }
 }
 
-priv fn sl_lookup_tag(state: GpuVendorState, vp_id: u32, buf_ty: u32) -> (u64, u32, u32) {
+// ---------------------------------------------------------------------------
+// Tag snapshotting, camera conversion, and pending FG job helpers
+// ---------------------------------------------------------------------------
+
+priv fn sl_lookup_map_tag(tags: Map<u32, SlTaggedBuf>, buf_ty: u32) -> SlTaggedBuf {
+    tags.lookup(buf_ty) ?? SlTaggedBuf.default()
+}
+
+priv fn sl_is_fg_tag_type(bt: u32) -> bool {
+    match bt {
+        SL_BUF_DEPTH | SL_BUF_LINEAR_DEPTH | SL_BUF_MOTION_VECTORS | SL_BUF_HUDLESS_COLOR
+        | SL_BUF_UI_COLOR_AND_ALPHA | SL_BUF_UI_ALPHA | SL_BUF_BACKBUFFER
+        | SL_BUF_BIDIRECTIONAL_DISTORTION => true
+        _ => false
+    }
+}
+
+priv fn sl_consts_to_dlssg_camera(c: SlViewportConsts, first: bool) -> DlssgCamera {
+    let mvsx = if c.mv_scale_valid { c.mv_scale_x_bits } else { 0x3F80_0000u32 }
+    let mvsy = if c.mv_scale_valid { c.mv_scale_y_bits } else { 0x3F80_0000u32 }
+    DlssgCamera {
+        view_to_clip_bits: c.view_to_clip_bits
+        clip_to_view_bits: c.clip_to_view_bits
+        clip_to_lens_bits: c.clip_to_lens_bits
+        clip_to_prev_bits: c.clip_to_prev_bits
+        prev_to_clip_bits: c.prev_to_clip_bits
+        pos_bits: c.pos_bits
+        up_bits: c.up_bits
+        right_bits: c.right_bits
+        fwd_bits: c.fwd_bits
+        pinhole_offset_bits: c.pinhole_offset_bits
+        jitter_bits: [c.jitter_x_bits, c.jitter_y_bits]
+        mvec_scale_uv_bits: [mvsx, mvsy]
+        mvec_invalid_value_bits: c.mv_invalid_value_bits
+        near_bits: c.camera_near_bits
+        far_bits: c.camera_far_bits
+        fov_bits: c.camera_fov_bits
+        aspect_bits: c.camera_aspect_bits
+        depth_inverted: c.depth_inverted
+        camera_motion_included: c.camera_motion_included != 0u8
+        mvec_dilated: c.mv_dilated
+        ortho: c.ortho
+        reset: c.reset || first
+    }
+}
+
+/// Compute the effective interpolated-frame count (`1..=3`) honoring
+/// `NgxDllHostHook.max_frames_to_generate` and `multiplier_override`.
+pub fn sl_effective_num_frames_to_generate(requested: u32, use_real_dll: bool) -> u32 needs { NgxDllHostHook } {
+    let raw_max = NgxDllHostHook.max_frames_to_generate()
+    let max_mfg = if raw_max < 1u32 { 1u32 } else if raw_max > 3u32 { 3u32 } else { raw_max }
+    let mult_over = NgxDllHostHook.multiplier_override()
+    let want = if use_real_dll && mult_over >= 2u32 {
+        mult_over - 1u32
+    } else if requested == 0u32 {
+        1u32
+    } else {
+        requested
+    }
+    if want < 1u32 { 1u32 } else if want > max_mfg { max_mfg } else { want }
+}
+
+/// Compute the optional `presentAfterMinimumDuration` pacing hint (IEEE-754
+/// `f64` seconds bit pattern, or `0` when pacing is off / target FPS unset).
+pub fn sl_pacing_min_duration_hint(pacing_enabled: bool, target_fps_bits: u32) -> u64 {
+    if !pacing_enabled {
+        return 0u64
+    }
+    let fps = std.f32.from_bits(target_fps_bits)
+    if !std.f32.is_finite(fps) || fps <= 0.0f32 {
+        return 0u64
+    }
+    let dur = (1.0f64 / fps.to_f64()) * 0.9f64
+    if dur <= 0.0f64 { 0u64 } else { std.f64.to_bits(dur) }
+}
+
+priv fn sl_next_dlssg_frame_id(mut state: GpuVendorState, vp_id: u32, frame_idx: u32) -> u64 {
+    if frame_idx != 0u32 {
+        return frame_idx.to_u64()
+    }
+    if state.sl.latest_frame_idx.lookup(vp_id) is .Some(latest) && latest != 0u32 {
+        return latest.to_u64()
+    }
+    let cur = state.sl.dlssg_frame_counter
+    state.sl.dlssg_frame_counter += 1u64
+    cur
+}
+
+priv fn sl_push_pending_fg_job(mut state: GpuVendorState, move job: PendingDlssgJob) {
+    let queued = state.sl.pending_fg_jobs.len() - state.sl.pending_fg_head
+    if queued >= MAX_PENDING_FG_JOBS {
+        state.sl.pending_fg_head += 1u64
+    }
+    state.sl.pending_fg_jobs.push(move job)
+    if state.sl.pending_fg_head >= 16u64 && state.sl.pending_fg_head * 2u64 >= state.sl.pending_fg_jobs.len() {
+        let kept: Vec<PendingDlssgJob> = Vec.with_capacity(state.sl.pending_fg_jobs.len() - state.sl.pending_fg_head)
+        for i in state.sl.pending_fg_head..state.sl.pending_fg_jobs.len() {
+            let empty_job = PendingDlssgJob {
+                dll_inputs: DlssgEvalInputs { camera: DlssgCamera.empty() }
+            }
+            if (try state.sl.pending_fg_jobs.replace(i, move empty_job)) is .Ok(item) {
+                kept.push(move item)
+            }
+        }
+        state.sl.pending_fg_jobs = move kept
+        state.sl.pending_fg_head = 0u64
+    }
+}
+
+priv fn sl_build_pending_fg_job(
+    mut state: GpuVendorState,
+    vp_id: u32,
+    frame_idx: u32,
+    backbuffer_va: u64,
+    bb_w: u32,
+    bb_h: u32,
+    bb_fmt: u32,
+    bb_rect: Subrect,
+    hudless: SlTaggedBuf,
+    ui: SlTaggedBuf,
+    depth: SlTaggedBuf,
+    mvec: SlTaggedBuf,
+    opts_g: SlDlssGOptions,
+    consts: SlViewportConsts,
+    use_real_dll: bool,
+    move mfx_desc: Option<UpscalerEvalDesc>,
+) -> PendingDlssgJob needs { UpscalerBackendHook, NgxDllHostHook } {
+    let first = state.sl.fg_first_present.lookup(vp_id) ?? true
+    state.sl.fg_first_present.insert(vp_id, false)
+    let log_first = !(state.sl.fg_logged_first.lookup(vp_id) ?? false)
+    state.sl.fg_logged_first.insert(vp_id, true)
+    let frame_id = sl_next_dlssg_frame_id(mut state, vp_id, frame_idx)
+    let num_frames = sl_effective_num_frames_to_generate(opts_g.num_frames_to_generate, use_real_dll)
+    let pacing = NgxDllHostHook.pacing_enabled()
+    let hint_bits = sl_pacing_min_duration_hint(pacing, opts_g.dynamic_target_frame_rate_bits)
+    let hud_fmt = if hudless.native != 0u64 { UpscalerBackendHook.resource_dxgi_format(hudless.native) } else { 0u32 }
+    let color_fmt = if hud_fmt != 0u32 { hud_fmt } else { bb_fmt }
+    let is_hdr = color_fmt == 10u32 || color_fmt == 26u32
+    let dynamic_res = (opts_g.flags & (1u32 << 1)) != 0u32
+        || (opts_g.dynamic_res_width > 0u32 && opts_g.dynamic_res_height > 0u32)
+    let (dw, dh) = depth.eff_size()
+    let (mw, mh) = mvec.eff_size()
+    PendingDlssgJob {
+        vp_id
+        num_frames_to_generate: num_frames
+        use_real_dll
+        log_first
+        pacing_enabled: pacing
+        target_frame_rate_bits: opts_g.dynamic_target_frame_rate_bits
+        min_duration_hint_bits: hint_bits
+        dll_inputs: DlssgEvalInputs {
+            vp_id
+            frame_id
+            width: bb_w
+            height: bb_h
+            backbuffer_format: bb_fmt
+            is_hdr
+            dynamic_res
+            backbuffer_va
+            hudless_va: hudless.native
+            ui_va: ui.native
+            depth_va: depth.native
+            mvecs_va: mvec.native
+            backbuffer_rect: bb_rect
+            hudless_rect: hudless.subrect()
+            ui_rect: ui.subrect()
+            depth_rect: depth.subrect()
+            mvecs_rect: mvec.subrect()
+            mvecs_width: if mvec.res_w != 0u32 { mvec.res_w } else { mw }
+            mvecs_height: if mvec.res_h != 0u32 { mvec.res_h } else { mh }
+            depth_width: if depth.res_w != 0u32 { depth.res_w } else { dw }
+            depth_height: if depth.res_h != 0u32 { depth.res_h } else { dh }
+            camera: sl_consts_to_dlssg_camera(consts, first)
+        }
+        mfx_desc: move mfx_desc
+    }
+}
+
+/// Return `true` iff any Streamline viewport has active `kFeatureDLSS_G`
+/// (`mode != 0` and `dlss_g_loaded`) or a pending FG job already queued.
+pub fn GpuVendorState.sl_has_active_dlssg(state: GpuVendorState) -> bool {
+    if state.sl.pending_fg_jobs.len() > state.sl.pending_fg_head {
+        return true
+    }
+    if !state.sl.dlss_g_loaded {
+        return false
+    }
+    let kv = state.sl.dlss_g_opts.keys_view()
+    for i in 0u64..kv.len() {
+        if state.sl.dlss_g_opts.lookup(kv[i]) is .Some(o) && o.mode != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Pop the oldest queued `PendingDlssgJob` enqueued by `slEvaluateFeature(DLSS_G)`
+/// (when `NgxDllHostHook.enqueue_present_dlssg_job` returned `false`).
+pub fn GpuVendorState.sl_take_pending_fg_job(mut state: GpuVendorState) -> Option<PendingDlssgJob> {
+    if state.sl.pending_fg_head >= state.sl.pending_fg_jobs.len() {
+        return .None
+    }
+    let idx = state.sl.pending_fg_head
+    state.sl.pending_fg_head += 1u64
+    let empty_job = PendingDlssgJob {
+        dll_inputs: DlssgEvalInputs { camera: DlssgCamera.empty() }
+    }
+    let out = (try state.sl.pending_fg_jobs.replace(idx, move empty_job)).ok()
+    if state.sl.pending_fg_head >= state.sl.pending_fg_jobs.len() {
+        state.sl.pending_fg_jobs.clear()
+        state.sl.pending_fg_head = 0u64
+    }
+    out
+}
+
+priv fn sl_lookup_present_tag(state: GpuVendorState, vp_id: u32, buf_ty: u32, cur_epoch: u32) -> SlTaggedBuf {
     if state.sl.tags.get_view(vp_id) is .Some(bucket) {
-        if bucket.entries.lookup(buf_ty) is .Some(e) {
-            return e
+        if bucket.entries.lookup(buf_ty) is .Some(tb) {
+            if tb.lifecycle == SL_LIFECYCLE_VALID_UNTIL_EVALUATE || tb.present_epoch == cur_epoch {
+                return tb
+            }
         }
     }
-    (0u64, 0u32, 0u32)
+    if state.sl.fg_tags.get_view(vp_id) is .Some(fb) {
+        if fb.entries.lookup(buf_ty) is .Some(tb) {
+            return tb
+        }
+    }
+    SlTaggedBuf.default()
 }
 
-pub fn sl_evaluate_feature(
+priv fn sl_select_present_dlssg_viewport(
+    state: GpuVendorState,
+    bb_va: u64,
+    cur_epoch: u32,
+    swapchain_id: u64,
+    sole_swapchain: bool,
+) -> Option<u32> {
+    let kv = state.sl.dlss_g_opts.keys_view()
+    let exact: Option<u32> = .None
+    let exact_count: u64 = 0u64
+    let untagged: Option<u32> = .None
+    let untagged_count: u64 = 0u64
+    for i in 0u64..kv.len() {
+        let vp_id = kv[i]
+        let .Some(og) = state.sl.dlss_g_opts.lookup(vp_id) else { continue }
+        if og.mode == 0u32 { continue }
+        let bb = sl_lookup_present_tag(state, vp_id, SL_BUF_BACKBUFFER, cur_epoch)
+        if bb.native != 0u64 {
+            if bb.native == bb_va {
+                exact = .Some(vp_id)
+                exact_count += 1u64
+            }
+            continue
+        }
+        let matches_sc = match state.sl.fg_swapchain_ids.lookup(vp_id) {
+            .Some(id) => id == swapchain_id
+            .None => sole_swapchain
+        }
+        if matches_sc {
+            untagged = .Some(vp_id)
+            untagged_count += 1u64
+        }
+    }
+    if exact_count > 0u64 {
+        return if exact_count == 1u64 { exact } else { .None }
+    }
+    if untagged_count == 1u64 { untagged } else { .None }
+}
+
+/// Inspect active Streamline `kFeatureDLSS_G` viewports and return the next
+/// present-time interpolation job (consuming any explicitly queued job first).
+pub fn GpuVendorState.sl_take_present_dlssg_job(
+    mut state: GpuVendorState,
+    backbuffer_va: u64,
+    bb_w: u32,
+    bb_h: u32,
+    bb_fmt: u32,
+    swapchain_id: u64,
+    sole_swapchain: bool,
+) -> Option<PendingDlssgJob> needs { UpscalerBackendHook, NgxDllHostHook } {
+    if state.sl_take_pending_fg_job() is .Some(job) {
+        return .Some(move job)
+    }
+    if !state.sl.dlss_g_loaded || backbuffer_va == 0u64 || bb_w == 0u32 || bb_h == 0u32 {
+        return .None
+    }
+    let cur_epoch = NgxDllHostHook.current_present_epoch()
+    let .Some(vp_id) = sl_select_present_dlssg_viewport(state, backbuffer_va, cur_epoch, swapchain_id, sole_swapchain) else {
+        return .None
+    }
+    let .Some(opts_g) = state.sl.dlss_g_opts.lookup(vp_id) else { return .None }
+    let hw_depth = sl_lookup_present_tag(state, vp_id, SL_BUF_DEPTH, cur_epoch)
+    let depth = if hw_depth.native != 0u64 { hw_depth } else { sl_lookup_present_tag(state, vp_id, SL_BUF_LINEAR_DEPTH, cur_epoch) }
+    let mvec = sl_lookup_present_tag(state, vp_id, SL_BUF_MOTION_VECTORS, cur_epoch)
+    if depth.native == 0u64 || mvec.native == 0u64 {
+        return .None
+    }
+    let hudless = sl_lookup_present_tag(state, vp_id, SL_BUF_HUDLESS_COLOR, cur_epoch)
+    let ui0 = sl_lookup_present_tag(state, vp_id, SL_BUF_UI_COLOR_AND_ALPHA, cur_epoch)
+    let ui = if ui0.native != 0u64 { ui0 } else { sl_lookup_present_tag(state, vp_id, SL_BUF_UI_ALPHA, cur_epoch) }
+    let tagged_bb = sl_lookup_present_tag(state, vp_id, SL_BUF_BACKBUFFER, cur_epoch)
+    let consts = match state.sl.dlss_consts.get_view(vp_id) {
+        .Some(c) => sl_clone_consts(c)
+        .None => sl_default_consts()
+    }
+    state.sl.fg_swapchain_ids.insert(vp_id, swapchain_id)
+    let use_real_dll = NgxDllHostHook.kind_enabled(.FrameGeneration)
+    let mfx_desc: Option<UpscalerEvalDesc> = if !use_real_dll && UpscalerBackendHook.is_available(.FrameInterp) {
+        let first = state.sl.fg_first_present.lookup(vp_id) ?? true
+        let (dw, dh) = depth.eff_size()
+        let in_w = if dw != 0u32 { dw } else if opts_g.mvec_depth_width != 0u32 { opts_g.mvec_depth_width } else { bb_w }
+        let in_h = if dh != 0u32 { dh } else if opts_g.mvec_depth_height != 0u32 { opts_g.mvec_depth_height } else { bb_h }
+        .Some(UpscalerEvalDesc {
+            context_id: vp_id.to_u64()
+            color_va: if hudless.native != 0u64 { hudless.native } else { backbuffer_va }
+            depth_va: depth.native
+            motion_va: mvec.native
+            output_va: backbuffer_va
+            ui_color_va: ui.native
+            render_width: in_w
+            render_height: in_h
+            output_width: bb_w
+            output_height: bb_h
+            jitter_x_bits: consts.jitter_x_bits
+            jitter_y_bits: consts.jitter_y_bits
+            mv_scale_x_bits: consts.mv_scale_x_bits
+            mv_scale_y_bits: consts.mv_scale_y_bits
+            near_plane_bits: consts.camera_near_bits
+            far_plane_bits: consts.camera_far_bits
+            fov_y_deg_bits: consts.camera_fov_bits
+            aspect_ratio_bits: consts.camera_aspect_bits
+            reset: consts.reset || first
+            depth_reversed: consts.depth_inverted
+            ui_composited: hudless.native == 0u64 && ui.native != 0u64
+            ..UpscalerEvalDesc.default()
+        })
+    } else {
+        .None
+    }
+    .Some(sl_build_pending_fg_job(
+        mut state, vp_id, 0u32, backbuffer_va, bb_w, bb_h, bb_fmt,
+        tagged_bb.subrect(), hudless, ui, depth, mvec, opts_g, consts, use_real_dll, move mfx_desc,
+    ))
+}
+
+/// Record how many frames (generated + real) were presented for `vp_id`.
+pub fn GpuVendorState.sl_record_dlssg_presented(mut state: GpuVendorState, vp_id: u32, count: u32) {
+    let cur = state.sl.fg_presented.lookup(vp_id) ?? 0u32
+    let next = if cur > std.u32.MAX - count { std.u32.MAX } else { cur + count }
+    state.sl.fg_presented.insert(vp_id, next)
+}
+
+/// Expire present-scoped Streamline tags when a swapchain finishes presenting.
+pub fn GpuVendorState.sl_on_present(mut state: GpuVendorState) {
+    let vp_keys: Vec<u32> = Vec.with_capacity(state.sl.tags.len())
+    let kv = state.sl.tags.keys_view()
+    for i in 0u64..kv.len() { vp_keys.push(kv[i]) }
+    for i in 0u64..vp_keys.len() {
+        let vp_id = vp_keys[i]
+        let .Some(bucket) = state.sl.tags.remove(vp_id) else { continue }
+        let kept = SlViewportTags.new()
+        let bkeys = bucket.entries.keys_view()
+        for j in 0u64..bkeys.len() {
+            let bt = bkeys[j]
+            if bucket.entries.lookup(bt) is .Some(tb) && tb.lifecycle == SL_LIFECYCLE_VALID_UNTIL_EVALUATE {
+                kept.entries.insert(bt, tb)
+            }
+        }
+        state.sl.tags.insert(vp_id, move kept)
+    }
+    state.sl.fg_tags.clear()
+}
+
+/// Clear any present-time DLSS-G viewport association pinned to `swapchain_id`.
+pub fn GpuVendorState.sl_on_swapchain_destroyed(mut state: GpuVendorState, swapchain_id: u64) {
+    let drop_vps: Vec<u32> = Vec.new()
+    let kv = state.sl.fg_swapchain_ids.keys_view()
+    for i in 0u64..kv.len() {
+        let vp_id = kv[i]
+        if state.sl.fg_swapchain_ids.lookup(vp_id) == .Some(swapchain_id) {
+            drop_vps.push(vp_id)
+        }
+    }
+    for i in 0u64..drop_vps.len() {
+        let _ = state.sl.fg_swapchain_ids.remove(drop_vps[i])
+    }
+}
+
+priv fn sl_compute_pixel_mv_scale(consts: SlViewportConsts, ref_w: u32, ref_h: u32) -> (u32, u32) {
+    if consts.mv_scale_valid && ref_w > 0u32 && ref_h > 0u32 {
+        let sx = std.f32.from_bits(consts.mv_scale_x_bits) * ref_w.to_f32()
+        let sy = std.f32.from_bits(consts.mv_scale_y_bits) * ref_h.to_f32()
+        if std.f32.is_finite(sx) && std.f32.is_finite(sy) {
+            return (std.f32.to_bits(sx), std.f32.to_bits(sy))
+        }
+    }
+    (0x3F80_0000u32, 0x3F80_0000u32)
+}
+
+priv fn sl_is_out_res_mv(mvec: SlTaggedBuf, rw: u32, rh: u32, ow: u32, oh: u32) -> bool {
+    if mvec.native == 0u64 || ow == 0u32 || oh == 0u32 || (rw == ow && rh == oh) {
+        return false
+    }
+    let (mw, mh) = mvec.eff_size()
+    mw > rw || mh > rh
+}
+
+pub fn sl_evaluate_feature_with_ngx(
     mut state: GpuVendorState,
     feature: u32,
-    _frame_va: u64,
+    frame_va: u64,
     inputs_va: u64,
     num_inputs: u32,
     cmd_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
-    if !sl_feature_supported_for_api(feature, state.sl.render_api) {
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
+    if (feature != SL_FEATURE_DLSS && feature != SL_FEATURE_DLSS_RR && feature != SL_FEATURE_DLSS_G)
+        || !sl_feature_supported_for_api_with_ngx(feature, state.sl.render_api)
+    {
         return SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+    }
+    let epoch = NgxDllHostHook.current_present_epoch()
+    let vp_id = 0u32
+    let local_tags: Map<u32, Option<SlTaggedBuf>> = Map.new()
+    let local_opts: Option<SlViewportOptions> = .None
+    let local_dlssd: Option<SlDlssDOptions> = .None
+    let local_dlssg: Option<SlDlssGOptions> = .None
+    let local_consts: Option<SlViewportConsts> = .None
+    if inputs_va != 0u64 && num_inputs > 0u32 {
+        let cap = if num_inputs <= 64u32 { num_inputs } else { 64u32 }
+        for i in 0u32..cap {
+            let cur = guest_rd_u64(inputs_va + i.to_u64() * 8u64) ?? 0u64
+            let hops = 0u32
+            while cur != 0u64 && hops < 32u32 {
+                hops += 1u32
+                let next_va = guest_rd_u64(cur + 0x00u64) ?? 0u64
+                if guest_read_guid(cur + 0x08u64) is .Some(g) {
+                    if g == SL_GUID_VIEWPORT_HANDLE {
+                        vp_id = guest_rd_u32(cur + 0x20u64) ?? 0u32
+                    } else if g == SL_GUID_RESOURCE_TAG {
+                        let (bt, tb) = sl_read_resource_tag(cur, epoch)
+                        local_tags.insert(bt, tb)
+                    } else if g == SL_GUID_DLSS_OPTIONS {
+                        local_opts = .Some(sl_read_dlss_options(cur))
+                    } else if g == SL_GUID_DLSS_D_OPTIONS {
+                        local_dlssd = .Some(sl_read_dlssd_options(cur))
+                    } else if g == SL_GUID_DLSS_G_OPTIONS {
+                        local_dlssg = .Some(sl_read_dlssg_options(cur))
+                    } else if g == SL_GUID_CONSTANTS {
+                        local_consts = .Some(sl_read_constants(cur))
+                    }
+                }
+                cur = next_va
+            }
+        }
+    }
+
+    let opts = local_opts ?? (state.sl.dlss_opts.lookup(vp_id) ?? sl_default_dlss_opts())
+    let opts_d = match move local_dlssd {
+        .Some(o) => move o
+        .None => match state.sl.dlss_d_opts.get_view(vp_id) {
+            .Some(o) => sl_clone_dlssd_opts(o)
+            .None => sl_default_dlssd_opts()
+        }
+    }
+    let opts_g_opt: Option<SlDlssGOptions> = match local_dlssg {
+        .Some(o) => .Some(o)
+        .None => state.sl.dlss_g_opts.lookup(vp_id)
+    }
+    let opts_g = opts_g_opt ?? SlDlssGOptions.default()
+    let consts = match move local_consts {
+        .Some(c) => move c
+        .None => match state.sl.dlss_consts.get_view(vp_id) {
+            .Some(c) => sl_clone_consts(c)
+            .None => sl_default_consts()
+        }
+    }
+    let first_eval = state.sl.dlss_first_eval.lookup(vp_id) ?? true
+
+    // Snapshot global tags and consume `SL_LIFECYCLE_VALID_UNTIL_EVALUATE` entries.
+    let tags: Map<u32, SlTaggedBuf> = Map.new()
+    if state.sl.tags.remove(vp_id) is .Some(bucket) {
+        let kept = SlViewportTags.new()
+        let fg_bucket = match state.sl.fg_tags.remove(vp_id) {
+            .Some(fb) => move fb
+            .None => SlViewportTags.new()
+        }
+        let bkeys = bucket.entries.keys_view()
+        for i in 0u64..bkeys.len() {
+            let bt = bkeys[i]
+            let .Some(tb) = bucket.entries.lookup(bt) else { continue }
+            if tb.lifecycle == SL_LIFECYCLE_VALID_UNTIL_EVALUATE || tb.present_epoch == epoch {
+                tags.insert(bt, tb)
+                if tb.lifecycle == SL_LIFECYCLE_VALID_UNTIL_EVALUATE {
+                    if opts_g.mode != 0u32 && feature != SL_FEATURE_DLSS_G && sl_is_fg_tag_type(bt) {
+                        fg_bucket.entries.insert(bt, tb)
+                    }
+                } else {
+                    kept.entries.insert(bt, tb)
+                }
+            }
+        }
+        state.sl.fg_tags.insert(vp_id, move fg_bucket)
+        state.sl.tags.insert(vp_id, move kept)
+    }
+    let lkeys = local_tags.keys_view()
+    for i in 0u64..lkeys.len() {
+        let bt = lkeys[i]
+        match local_tags.lookup(bt) {
+            .Some(.Some(tb)) => tags.insert(bt, tb)
+            .Some(.None) => { let _ = tags.remove(bt) }
+            .None => {}
+        }
+    }
+
+    if (feature == SL_FEATURE_DLSS && opts.mode == 0u32)
+        || (feature == SL_FEATURE_DLSS_RR && opts_d.mode == 0u32)
+    {
+        return SL_RESULT_OK
+    }
+    if feature == SL_FEATURE_DLSS_G {
+        if opts_g_opt is .Some(og) && og.mode == 0u32 {
+            return SL_RESULT_OK
+        }
     }
     if cmd_va == 0u64 {
         return SL_RESULT_ERROR_INVALID_PARAMETER
     }
-    let vp_id = sl_extract_viewport_from_inputs(inputs_va, num_inputs)
-    let (color_va, cw, ch) = sl_lookup_tag(state, vp_id, SL_BUF_SCALING_INPUT_COLOR)
-    let (out_va, ow0, oh0) = sl_lookup_tag(state, vp_id, SL_BUF_SCALING_OUTPUT_COLOR)
-    let (depth_va, dw, dh) = sl_lookup_tag(state, vp_id, SL_BUF_DEPTH)
-    let (mv_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_MOTION_VECTORS)
-    let (exp_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_EXPOSURE)
-    let (react_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_REACTIVE_MASK_HINT)
-    let (albedo_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_ALBEDO)
-    let (spec_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_SPECULAR_ALBEDO)
-    let (norm_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_NORMALS)
-    let (rough_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_ROUGHNESS)
-    let (hudless_va, hw, hh) = sl_lookup_tag(state, vp_id, SL_BUF_HUDLESS_COLOR)
-    let (ui_va, _, _) = sl_lookup_tag(state, vp_id, SL_BUF_UI_COLOR_AND_ALPHA)
 
-    let opts = state.sl.dlss_opts.lookup(vp_id) ?? SlViewportOptions.default()
-    let consts = state.sl.dlss_consts.lookup(vp_id) ?? SlViewportConsts.default()
-    let ow = if opts.output_w != 0u32 { opts.output_w } else { ow0 }
-    let oh = if opts.output_h != 0u32 { opts.output_h } else { oh0 }
-
-    let eval = UpscalerEvalDesc {
-        context_id: vp_id.to_u64()
-        cmd_list_va: cmd_va
-        color_va
-        depth_va
-        motion_va: mv_va
-        exposure_va: exp_va
-        reactive_va: react_va
-        output_va: out_va
-        diffuse_albedo_va: albedo_va
-        specular_albedo_va: spec_va
-        normal_va: norm_va
-        roughness_va: rough_va
-        prev_color_va: hudless_va
-        ui_color_va: ui_va
-        render_width: cw
-        render_height: ch
-        output_width: ow
-        output_height: oh
-        jitter_x_bits: consts.jitter_x_bits
-        jitter_y_bits: consts.jitter_y_bits
-        mv_scale_x_bits: consts.mv_scale_x_bits
-        mv_scale_y_bits: consts.mv_scale_y_bits
-        pre_exposure_bits: opts.pre_exposure_bits
-        exposure_scale_bits: opts.exposure_scale_bits
-        sharpness_bits: opts.sharpness_bits
-        reset: consts.reset
-        depth_reversed: consts.depth_inverted
-        is_hdr: opts.is_hdr
-        jittered_mv: consts.mv_jittered
-        ..UpscalerEvalDesc.default()
+    let color_t = sl_lookup_map_tag(tags, SL_BUF_SCALING_INPUT_COLOR)
+    let out_t = sl_lookup_map_tag(tags, SL_BUF_SCALING_OUTPUT_COLOR)
+    let hw_depth_t = sl_lookup_map_tag(tags, SL_BUF_DEPTH)
+    let lin_depth_t = sl_lookup_map_tag(tags, SL_BUF_LINEAR_DEPTH)
+    let mv_t = sl_lookup_map_tag(tags, SL_BUF_MOTION_VECTORS)
+    let exp_t = sl_lookup_map_tag(tags, SL_BUF_EXPOSURE)
+    let react0 = sl_lookup_map_tag(tags, SL_BUF_REACTIVE_MASK_HINT)
+    let react_t = if react0.native != 0u64 { react0 } else { sl_lookup_map_tag(tags, SL_BUF_BIAS_CURRENT_COLOR_HINT) }
+    let albedo_t = sl_lookup_map_tag(tags, SL_BUF_ALBEDO)
+    let spec_t = sl_lookup_map_tag(tags, SL_BUF_SPECULAR_ALBEDO)
+    let norm0 = sl_lookup_map_tag(tags, SL_BUF_NORMALS)
+    let nr_t = sl_lookup_map_tag(tags, SL_BUF_NORMAL_ROUGHNESS)
+    let norm_t = if opts_d.normal_roughness_mode != 0u32 {
+        if nr_t.native != 0u64 { nr_t } else { norm0 }
+    } else {
+        if norm0.native != 0u64 { norm0 } else { nr_t }
     }
-    let cdesc = UpscalerCreateDesc {
-        input_width: cw
-        input_height: ch
-        output_width: ow
-        output_height: oh
-        flags: (if opts.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
-            | (if consts.depth_inverted { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
-        device_va: state.sl.d3d_device_va
-        ..UpscalerCreateDesc.default()
-    }
+    let rough_t = sl_lookup_map_tag(tags, SL_BUF_ROUGHNESS)
+    let hit_t = sl_lookup_map_tag(tags, SL_BUF_SPECULAR_HIT_DISTANCE)
+    let spec_mv_t = sl_lookup_map_tag(tags, SL_BUF_SPECULAR_MOTION_VECTORS)
+    let transp_t = sl_lookup_map_tag(tags, SL_BUF_TRANSPARENCY_LAYER)
+    let sss_t = sl_lookup_map_tag(tags, SL_BUF_SSS_GUIDE)
+    let dof_t = sl_lookup_map_tag(tags, SL_BUF_DOF_GUIDE)
+    let hudless_t = sl_lookup_map_tag(tags, SL_BUF_HUDLESS_COLOR)
+    let ui0 = sl_lookup_map_tag(tags, SL_BUF_UI_COLOR_AND_ALPHA)
+    let ui_t = if ui0.native != 0u64 { ui0 } else { sl_lookup_map_tag(tags, SL_BUF_UI_ALPHA) }
 
     match feature {
         SL_FEATURE_DLSS => {
-            if color_va == 0u64 || out_va == 0u64 { return SL_RESULT_ERROR_INVALID_PARAMETER }
+            if color_t.native == 0u64 || out_t.native == 0u64 { return SL_RESULT_ERROR_INVALID_PARAMETER }
+            let (cw, ch) = color_t.eff_size()
+            let (ow0, oh0) = out_t.eff_size()
+            let ow = if out_t.extent_w != 0u32 && out_t.extent_h != 0u32 {
+                out_t.extent_w
+            } else if opts.output_w != 0u32 {
+                opts.output_w
+            } else {
+                ow0
+            }
+            let oh = if out_t.extent_w != 0u32 && out_t.extent_h != 0u32 {
+                out_t.extent_h
+            } else if opts.output_h != 0u32 {
+                opts.output_h
+            } else {
+                oh0
+            }
+            let out_res_mv = sl_is_out_res_mv(mv_t, cw, ch, ow, oh)
+            let (mvsx, mvsy) = sl_compute_pixel_mv_scale(consts, cw, ch)
+            let has_temporal = hw_depth_t.native != 0u64 && mv_t.native != 0u64
+            let real_sr = NgxDllHostHook.kind_enabled(.SuperResolution)
+            let use_native_45 = NgxDllHostHook.dlss45_enabled()
+                || (real_sr && NgxDllHostHook.try_use_native_dlss45(opts.render_preset))
+            if has_temporal && !use_native_45 && real_sr {
+                let pq_u = opts.mode - 1u32
+                let pq = if pq_u > 5u32 { 5i32 } else { pq_u.to_i32() }
+                let ob = sl_resolve_optimal_bounds(.SuperResolution, opts.mode, opts.render_preset, ow, oh)
+                let sr_in = SrEvalInputs {
+                    vp_id
+                    perf_quality: pq
+                    render_preset: opts.render_preset
+                    optimal_render_width: if ob.opt_width > 0u32 { ob.opt_width } else { cw }
+                    optimal_render_height: if ob.opt_height > 0u32 { ob.opt_height } else { ch }
+                    render_width: cw
+                    render_height: ch
+                    out_width: ow
+                    out_height: oh
+                    color_va: color_t.native
+                    color_rect: color_t.subrect()
+                    output_va: out_t.native
+                    output_rect: out_t.subrect()
+                    depth_va: hw_depth_t.native
+                    depth_rect: hw_depth_t.subrect()
+                    mvec_va: mv_t.native
+                    mvec_rect: mv_t.subrect()
+                    exposure_va: exp_t.native
+                    reactive_va: react_t.native
+                    reactive_rect: react_t.subrect()
+                    jitter_x_bits: consts.jitter_x_bits
+                    jitter_y_bits: consts.jitter_y_bits
+                    mv_scale_x_bits: mvsx
+                    mv_scale_y_bits: mvsy
+                    pre_exposure_bits: opts.pre_exposure_bits
+                    exposure_scale_bits: opts.exposure_scale_bits
+                    is_hdr: opts.is_hdr
+                    auto_exposure: opts.use_auto_exposure
+                    depth_inverted: consts.depth_inverted
+                    mv_low_res: !out_res_mv
+                    mv_jittered: consts.mv_jittered
+                    alpha_upscaling: opts.alpha_upscaling
+                    reset: consts.reset || first_eval
+                }
+                if NgxDllHostHook.evaluate_streamline_sr(cmd_va, sr_in).is_ok() {
+                    state.sl.dlss_first_eval.insert(vp_id, false)
+                    return SL_RESULT_OK
+                }
+            }
+            let cdesc = UpscalerCreateDesc {
+                input_width: cw
+                input_height: ch
+                output_width: ow
+                output_height: oh
+                flags: (if opts.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
+                    | (if consts.depth_inverted { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+                    | (if opts.use_auto_exposure { UPSCALER_FLAG_AUTO_EXPOSURE } else { 0u32 })
+                    | (if out_res_mv { UPSCALER_FLAG_OUTPUT_RES_MV } else { 0u32 })
+                    | (if consts.mv_jittered { UPSCALER_FLAG_JITTERED_MV } else { 0u32 })
+                render_preset: opts.render_preset
+                device_va: state.sl.d3d_device_va
+                ..UpscalerCreateDesc.default()
+            }
             let bh = match state.sl.dlss_handles.lookup(vp_id) {
                 .Some(h) => h
                 .None => {
-                    let res: Result<u64, i32> = if UpscalerBackendHook.is_available(.Temporal) && depth_va != 0u64 && mv_va != 0u64 {
+                    let res: Result<u64, i32> = if UpscalerBackendHook.is_available(.Temporal) && has_temporal {
                         UpscalerBackendHook.create_temporal(cdesc)
                     } else if UpscalerBackendHook.is_available(.Spatial) {
                         UpscalerBackendHook.create_spatial(cdesc)
@@ -770,10 +2007,145 @@ pub fn sl_evaluate_feature(
                     nh
                 }
             }
-            if UpscalerBackendHook.evaluate(bh, eval) >= 0i32 { SL_RESULT_OK } else { SL_RESULT_ERROR_D3D_API }
+            let eval = UpscalerEvalDesc {
+                context_id: vp_id.to_u64()
+                cmd_list_va: cmd_va
+                color_va: color_t.native
+                depth_va: hw_depth_t.native
+                motion_va: mv_t.native
+                exposure_va: exp_t.native
+                reactive_va: react_t.native
+                output_va: out_t.native
+                render_width: cw
+                render_height: ch
+                output_width: ow
+                output_height: oh
+                jitter_x_bits: consts.jitter_x_bits
+                jitter_y_bits: consts.jitter_y_bits
+                mv_scale_x_bits: mvsx
+                mv_scale_y_bits: mvsy
+                pre_exposure_bits: opts.pre_exposure_bits
+                exposure_scale_bits: opts.exposure_scale_bits
+                sharpness_bits: opts.sharpness_bits
+                render_preset: opts.render_preset
+                color_origin_x: color_t.extent_left
+                color_origin_y: color_t.extent_top
+                depth_origin_x: hw_depth_t.extent_left
+                depth_origin_y: hw_depth_t.extent_top
+                motion_origin_x: mv_t.extent_left
+                motion_origin_y: mv_t.extent_top
+                reactive_origin_x: react_t.extent_left
+                reactive_origin_y: react_t.extent_top
+                output_origin_x: out_t.extent_left
+                output_origin_y: out_t.extent_top
+                reset: consts.reset || first_eval
+                depth_reversed: consts.depth_inverted
+                is_hdr: opts.is_hdr
+                auto_exposure: opts.use_auto_exposure
+                output_res_mv: out_res_mv
+                jittered_mv: consts.mv_jittered
+                auto_dlss45: use_native_45
+                ..UpscalerEvalDesc.default()
+            }
+            if UpscalerBackendHook.evaluate(bh, eval) >= 0i32 {
+                state.sl.dlss_first_eval.insert(vp_id, false)
+                SL_RESULT_OK
+            } else {
+                SL_RESULT_ERROR_D3D_API
+            }
         }
         SL_FEATURE_DLSS_RR => {
-            if color_va == 0u64 || out_va == 0u64 { return SL_RESULT_ERROR_INVALID_PARAMETER }
+            if color_t.native == 0u64 || out_t.native == 0u64 { return SL_RESULT_ERROR_INVALID_PARAMETER }
+            let (cw, ch) = color_t.eff_size()
+            let (ow0, oh0) = out_t.eff_size()
+            let ow = if opts_d.output_w != 0u32 { opts_d.output_w } else if opts.output_w != 0u32 { opts.output_w } else { ow0 }
+            let oh = if opts_d.output_h != 0u32 { opts_d.output_h } else if opts.output_h != 0u32 { opts.output_h } else { oh0 }
+            let rr_depth_t = if lin_depth_t.native != 0u64 { lin_depth_t } else { hw_depth_t }
+            let use_hw_depth = lin_depth_t.native == 0u64
+            let mfx_depth_t = if hw_depth_t.native != 0u64 { hw_depth_t } else { lin_depth_t }
+            let has_temporal = rr_depth_t.native != 0u64 && mv_t.native != 0u64
+            let out_res_mv = sl_is_out_res_mv(mv_t, cw, ch, ow, oh)
+            let (mvsx, mvsy) = sl_compute_pixel_mv_scale(consts, cw, ch)
+            if has_temporal && NgxDllHostHook.kind_enabled(.RayReconstruction) {
+                let pq_u = opts_d.mode - 1u32
+                let pq = if pq_u > 5u32 { 5i32 } else { pq_u.to_i32() }
+                let ob = sl_resolve_optimal_bounds(.RayReconstruction, opts_d.mode, opts_d.render_preset, ow, oh)
+                let rr_in = RrEvalInputs {
+                    base: SrEvalInputs {
+                        vp_id
+                        perf_quality: pq
+                        render_preset: opts_d.render_preset
+                        optimal_render_width: if ob.opt_width > 0u32 { ob.opt_width } else { cw }
+                        optimal_render_height: if ob.opt_height > 0u32 { ob.opt_height } else { ch }
+                        render_width: cw
+                        render_height: ch
+                        out_width: ow
+                        out_height: oh
+                        color_va: color_t.native
+                        color_rect: color_t.subrect()
+                        output_va: out_t.native
+                        output_rect: out_t.subrect()
+                        depth_va: rr_depth_t.native
+                        depth_rect: rr_depth_t.subrect()
+                        mvec_va: mv_t.native
+                        mvec_rect: mv_t.subrect()
+                        exposure_va: exp_t.native
+                        reactive_va: react_t.native
+                        reactive_rect: react_t.subrect()
+                        jitter_x_bits: consts.jitter_x_bits
+                        jitter_y_bits: consts.jitter_y_bits
+                        mv_scale_x_bits: mvsx
+                        mv_scale_y_bits: mvsy
+                        pre_exposure_bits: opts_d.pre_exposure_bits
+                        exposure_scale_bits: opts_d.exposure_scale_bits
+                        is_hdr: opts_d.is_hdr
+                        auto_exposure: false
+                        depth_inverted: consts.depth_inverted
+                        mv_low_res: !out_res_mv
+                        mv_jittered: consts.mv_jittered
+                        alpha_upscaling: opts_d.alpha_upscaling
+                        reset: consts.reset || first_eval
+                    }
+                    diffuse_albedo_va: albedo_t.native
+                    diffuse_rect: albedo_t.subrect()
+                    specular_albedo_va: spec_t.native
+                    specular_rect: spec_t.subrect()
+                    normals_va: norm_t.native
+                    normals_rect: norm_t.subrect()
+                    roughness_va: if opts_d.normal_roughness_mode != 0u32 { 0u64 } else { rough_t.native }
+                    roughness_rect: rough_t.subrect()
+                    specular_hit_dist_va: hit_t.native
+                    specular_hit_rect: hit_t.subrect()
+                    specular_mvec_va: spec_mv_t.native
+                    transparency_layer_va: transp_t.native
+                    transparency_rect: transp_t.subrect()
+                    sss_guide_va: sss_t.native
+                    sss_guide_rect: sss_t.subrect()
+                    dof_guide_va: dof_t.native
+                    dof_guide_rect: dof_t.subrect()
+                    normal_roughness_mode: opts_d.normal_roughness_mode
+                    use_hw_depth
+                    world_to_view_bits: opts_d.world_to_camera_view_bits
+                    view_to_clip_bits: consts.view_to_clip_bits
+                }
+                if NgxDllHostHook.evaluate_streamline_rr(cmd_va, rr_in).is_ok() {
+                    state.sl.dlss_first_eval.insert(vp_id, false)
+                    return SL_RESULT_OK
+                }
+            }
+            let cdesc = UpscalerCreateDesc {
+                input_width: cw
+                input_height: ch
+                output_width: ow
+                output_height: oh
+                flags: (if opts_d.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
+                    | (if consts.depth_inverted { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+                    | (if out_res_mv { UPSCALER_FLAG_OUTPUT_RES_MV } else { 0u32 })
+                    | (if consts.mv_jittered { UPSCALER_FLAG_JITTERED_MV } else { 0u32 })
+                render_preset: opts_d.render_preset
+                device_va: state.sl.d3d_device_va
+                ..UpscalerCreateDesc.default()
+            }
             let bh = match state.sl.dlss_rr_handles.lookup(vp_id) {
                 .Some(h) => h
                 .None => {
@@ -784,30 +2156,133 @@ pub fn sl_evaluate_feature(
                     nh
                 }
             }
-            if UpscalerBackendHook.evaluate(bh, eval) >= 0i32 { SL_RESULT_OK } else { SL_RESULT_ERROR_D3D_API }
+            let eval = UpscalerEvalDesc {
+                context_id: vp_id.to_u64()
+                cmd_list_va: cmd_va
+                color_va: color_t.native
+                depth_va: mfx_depth_t.native
+                motion_va: mv_t.native
+                exposure_va: exp_t.native
+                reactive_va: react_t.native
+                output_va: out_t.native
+                diffuse_albedo_va: albedo_t.native
+                specular_albedo_va: spec_t.native
+                normal_va: norm_t.native
+                roughness_va: if opts_d.normal_roughness_mode != 0u32 { 0u64 } else { rough_t.native }
+                render_width: cw
+                render_height: ch
+                output_width: ow
+                output_height: oh
+                jitter_x_bits: consts.jitter_x_bits
+                jitter_y_bits: consts.jitter_y_bits
+                mv_scale_x_bits: mvsx
+                mv_scale_y_bits: mvsy
+                pre_exposure_bits: opts_d.pre_exposure_bits
+                exposure_scale_bits: opts_d.exposure_scale_bits
+                sharpness_bits: opts_d.sharpness_bits
+                render_preset: opts_d.render_preset
+                color_origin_x: color_t.extent_left
+                color_origin_y: color_t.extent_top
+                depth_origin_x: mfx_depth_t.extent_left
+                depth_origin_y: mfx_depth_t.extent_top
+                motion_origin_x: mv_t.extent_left
+                motion_origin_y: mv_t.extent_top
+                reactive_origin_x: react_t.extent_left
+                reactive_origin_y: react_t.extent_top
+                output_origin_x: out_t.extent_left
+                output_origin_y: out_t.extent_top
+                reset: consts.reset || first_eval
+                depth_reversed: consts.depth_inverted
+                is_hdr: opts_d.is_hdr
+                output_res_mv: out_res_mv
+                jittered_mv: consts.mv_jittered
+                ..UpscalerEvalDesc.default()
+            }
+            if UpscalerBackendHook.evaluate(bh, eval) >= 0i32 {
+                state.sl.dlss_first_eval.insert(vp_id, false)
+                SL_RESULT_OK
+            } else {
+                SL_RESULT_ERROR_D3D_API
+            }
         }
         SL_FEATURE_DLSS_G => {
-            let (bb_va, bbw, bbh) = sl_lookup_tag(state, vp_id, SL_BUF_BACKBUFFER)
-            let (ld_va, ldw, ldh) = sl_lookup_tag(state, vp_id, SL_BUF_LINEAR_DEPTH)
-            let fg_color_va = if hudless_va != 0u64 { hudless_va } else if color_va != 0u64 { color_va } else { bb_va }
-            let fg_out_va = if out_va != 0u64 { out_va } else if bb_va != 0u64 { bb_va } else { color_va }
-            let fg_depth_va = if depth_va != 0u64 { depth_va } else { ld_va }
-            let fg_in_w = if dw != 0u32 { dw } else if ldw != 0u32 { ldw } else if hw != 0u32 { hw } else if cw != 0u32 { cw } else { bbw }
-            let fg_in_h = if dh != 0u32 { dh } else if ldh != 0u32 { ldh } else if hh != 0u32 { hh } else if ch != 0u32 { ch } else { bbh }
-            let fg_out_w = if ow != 0u32 { ow } else if bbw != 0u32 { bbw } else if hw != 0u32 { hw } else { cw }
-            let fg_out_h = if oh != 0u32 { oh } else if bbh != 0u32 { bbh } else if hh != 0u32 { hh } else { ch }
+            let bb_t = sl_lookup_map_tag(tags, SL_BUF_BACKBUFFER)
+            let depth_t = if hw_depth_t.native != 0u64 { hw_depth_t } else { lin_depth_t }
+            let fg_color_va = if hudless_t.native != 0u64 {
+                hudless_t.native
+            } else if color_t.native != 0u64 {
+                color_t.native
+            } else {
+                bb_t.native
+            }
+            let fg_out_va = if out_t.native != 0u64 {
+                out_t.native
+            } else if bb_t.native != 0u64 {
+                bb_t.native
+            } else {
+                color_t.native
+            }
+            let (dw, dh) = depth_t.eff_size()
+            let (hw, hh) = hudless_t.eff_size()
+            let (cw, ch) = color_t.eff_size()
+            let (bbw, bbh) = bb_t.eff_size()
+            let (ow0, oh0) = out_t.eff_size()
+            let fg_in_w = if dw != 0u32 { dw } else if hw != 0u32 { hw } else if cw != 0u32 { cw } else { bbw }
+            let fg_in_h = if dh != 0u32 { dh } else if hh != 0u32 { hh } else if ch != 0u32 { ch } else { bbh }
+            let fg_out_w = if opts.output_w != 0u32 {
+                opts.output_w
+            } else if ow0 != 0u32 {
+                ow0
+            } else if bbw != 0u32 {
+                bbw
+            } else if hw != 0u32 {
+                hw
+            } else {
+                cw
+            }
+            let fg_out_h = if opts.output_h != 0u32 {
+                opts.output_h
+            } else if oh0 != 0u32 {
+                oh0
+            } else if bbh != 0u32 {
+                bbh
+            } else if hh != 0u32 {
+                hh
+            } else {
+                ch
+            }
+            if NgxDllHostHook.kind_enabled(.FrameGeneration) {
+                let bb_va = if bb_t.native != 0u64 { bb_t.native } else { fg_out_va }
+                if bb_va == 0u64 {
+                    return SL_RESULT_ERROR_INVALID_PARAMETER
+                }
+                let bb_fmt = UpscalerBackendHook.resource_dxgi_format(bb_va)
+                let frame_idx = sl_read_frame_index(frame_va)
+                let job = sl_build_pending_fg_job(
+                    mut state, vp_id, frame_idx, bb_va, fg_out_w, fg_out_h, bb_fmt,
+                    bb_t.subrect(), hudless_t, ui_t, depth_t, mv_t, opts_g, consts, true, .None,
+                )
+                if !NgxDllHostHook.enqueue_present_dlssg_job(job) {
+                    sl_push_pending_fg_job(mut state, move job)
+                }
+                state.sl.dlss_first_eval.insert(vp_id, false)
+                return SL_RESULT_OK
+            }
             let fg_cdesc = UpscalerCreateDesc {
                 input_width: fg_in_w
                 input_height: fg_in_h
                 output_width: fg_out_w
                 output_height: fg_out_h
                 color_format: UpscalerBackendHook.resource_dxgi_format(fg_color_va)
-                depth_format: UpscalerBackendHook.resource_dxgi_format(fg_depth_va)
-                motion_format: UpscalerBackendHook.resource_dxgi_format(mv_va)
+                depth_format: UpscalerBackendHook.resource_dxgi_format(depth_t.native)
+                motion_format: UpscalerBackendHook.resource_dxgi_format(mv_t.native)
                 output_format: UpscalerBackendHook.resource_dxgi_format(fg_out_va)
-                ui_format: UpscalerBackendHook.resource_dxgi_format(ui_va)
-                flags: cdesc.flags | UPSCALER_FLAG_INTERNAL_HISTORY
-                ..cdesc
+                ui_format: UpscalerBackendHook.resource_dxgi_format(ui_t.native)
+                flags: (if opts.is_hdr { UPSCALER_FLAG_HDR } else { 0u32 })
+                    | (if consts.depth_inverted { UPSCALER_FLAG_DEPTH_REVERSED } else { 0u32 })
+                    | UPSCALER_FLAG_INTERNAL_HISTORY
+                device_va: state.sl.d3d_device_va
+                ..UpscalerCreateDesc.default()
             }
             let bh = match state.sl.dlss_g_handles.lookup(vp_id) {
                 .Some(h) => h
@@ -823,24 +2298,37 @@ pub fn sl_evaluate_feature(
                     }
                 }
             }
+            let (mvsx, mvsy) = sl_compute_pixel_mv_scale(consts, fg_in_w, fg_in_h)
             let fg_eval = UpscalerEvalDesc {
+                context_id: vp_id.to_u64()
+                cmd_list_va: cmd_va
                 color_va: fg_color_va
-                depth_va: fg_depth_va
+                depth_va: depth_t.native
+                motion_va: mv_t.native
                 output_va: fg_out_va
+                ui_color_va: ui_t.native
                 prev_color_va: 0u64
                 render_width: fg_in_w
                 render_height: fg_in_h
                 output_width: fg_out_w
                 output_height: fg_out_h
+                jitter_x_bits: consts.jitter_x_bits
+                jitter_y_bits: consts.jitter_y_bits
+                mv_scale_x_bits: mvsx
+                mv_scale_y_bits: mvsy
                 near_plane_bits: consts.camera_near_bits
                 far_plane_bits: consts.camera_far_bits
                 fov_y_deg_bits: consts.camera_fov_bits
                 aspect_ratio_bits: consts.camera_aspect_bits
-                ui_composited: hudless_va == 0u64 && ui_va != 0u64
-                ..eval
+                reset: consts.reset || first_eval
+                depth_reversed: consts.depth_inverted
+                is_hdr: opts.is_hdr
+                ui_composited: hudless_t.native == 0u64 && ui_t.native != 0u64
+                ..UpscalerEvalDesc.default()
             }
             let hr = UpscalerBackendHook.evaluate(bh, fg_eval)
             if hr >= 0i32 {
+                state.sl.dlss_first_eval.insert(vp_id, false)
                 SL_RESULT_OK
             } else if hr == E_INVALIDARG {
                 SL_RESULT_ERROR_INVALID_PARAMETER
@@ -852,55 +2340,152 @@ pub fn sl_evaluate_feature(
     }
 }
 
+pub fn sl_evaluate_feature(
+    mut state: GpuVendorState,
+    feature: u32,
+    frame_va: u64,
+    inputs_va: u64,
+    num_inputs: u32,
+    cmd_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    provide { NgxDllHostHook.Unsupported } {
+        sl_evaluate_feature_with_ngx(mut state, feature, frame_va, inputs_va, num_inputs, cmd_va)
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Internal feature-function callbacks (`slGetFeatureFunction`)
+// Internal feature-function callbacks (`SL_FUNC_BASE` & `SL_FUNC_EXT_BASE`)
 // ---------------------------------------------------------------------------
 
-priv fn dispatch_sl_feature_fn(
+priv fn sl_write_optimal_settings(out_va: u64, b: NgxOptimalBounds) needs { port_guest_mem.GuestMemSys } {
+    let _ = guest_wr_u32(out_va + 0x20u64, b.opt_width)
+    let _ = guest_wr_u32(out_va + 0x24u64, b.opt_height)
+    let _ = guest_wr_u32(out_va + 0x28u64, 0u32)
+    let _ = guest_wr_u32(out_va + 0x2Cu64, b.min_width)
+    let _ = guest_wr_u32(out_va + 0x30u64, b.min_height)
+    let _ = guest_wr_u32(out_va + 0x34u64, b.max_width)
+    let _ = guest_wr_u32(out_va + 0x38u64, b.max_height)
+}
+
+priv fn sl_handle_reflex_get_state(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 {
+        return SL_RESULT_ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_zero(out_va + 0x20u64, 24u64)
+    let _ = guest_wr_u8(out_va + 0x20u64, 1u8)
+    SL_RESULT_OK
+}
+
+priv fn sl_handle_reflex_sleep(mut state: GpuVendorState) -> i32 {
+    nvapi_note_sl_sleep(mut state)
+    SL_RESULT_OK
+}
+
+priv fn sl_handle_reflex_set_opt(mut state: GpuVendorState, opts_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if opts_va == 0u64 {
+        return SL_RESULT_ERROR_INVALID_PARAMETER
+    }
+    let mode = guest_rd_u32(opts_va + 0x20u64) ?? 0u32
+    let limit = guest_rd_u32(opts_va + 0x24u64) ?? 0u32
+    state.sl.reflex_mode = mode
+    state.sl.reflex_frame_limit_us = limit
+    nvapi_set_reflex_options_raw(mut state, mode != 0u32, limit)
+    SL_RESULT_OK
+}
+
+priv fn sl_handle_pcl_get_state(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    if out_va == 0u64 {
+        return SL_RESULT_ERROR_INVALID_PARAMETER
+    }
+    let _ = guest_wr_u32(out_va + 0x20u64, 0u32)
+    SL_RESULT_OK
+}
+
+priv fn sl_handle_pcl_set_marker(mut state: GpuVendorState, marker: u32, frame_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    let idx = sl_read_frame_index(frame_va)
+    state.sl.pcl_last_marker = marker
+    state.sl.pcl_last_frame = idx
+    nvapi_note_reflex_marker(mut state, idx.to_u64())
+    SL_RESULT_OK
+}
+
+priv fn dispatch_sl_ext_fn(
     mut state: GpuVendorState,
     slot: u32,
     args: Win64Args,
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
     let rc: i32 = match slot {
-        SL_FN_DLSS_GET_OPT | SL_FN_DLSSD_GET_OPT => {
-            let opts_va = args.rcx
-            let out_va = args.rdx
-            if opts_va == 0u64 || out_va == 0u64 {
+        SL_FN_EXT_REFLEX_GET_STATE => sl_handle_reflex_get_state(args.rcx)
+        SL_FN_EXT_REFLEX_SLEEP => sl_handle_reflex_sleep(mut state)
+        SL_FN_EXT_REFLEX_SET_OPT => sl_handle_reflex_set_opt(mut state, args.rcx)
+        SL_FN_EXT_REFLEX_SET_CAMERA_DATA => SL_RESULT_OK
+        SL_FN_EXT_REFLEX_GET_PREDICTED_CAMERA_DATA => SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+        SL_FN_EXT_PCL_GET_STATE => sl_handle_pcl_get_state(args.rcx)
+        SL_FN_EXT_PCL_SET_MARKER => sl_handle_pcl_set_marker(mut state, low_u32(args.rcx), args.rdx)
+        SL_FN_EXT_PCL_SET_OPT => if args.rcx == 0u64 { SL_RESULT_ERROR_INVALID_PARAMETER } else { SL_RESULT_OK }
+        _ => SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
+    }
+    i32_to_rax(rc)
+}
+
+priv fn dispatch_sl_feature_fn_with_host(
+    mut state: GpuVendorState,
+    slot: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys, NgxDllHostHook } {
+    let rc: i32 = match slot {
+        SL_FN_DLSS_GET_OPT => {
+            if args.rcx == 0u64 || args.rdx == 0u64 {
                 SL_RESULT_ERROR_INVALID_PARAMETER
             } else {
-                let mode = guest_rd_u32(opts_va + 0x20u64) ?? 3u32
-                let ow = guest_rd_u32(opts_va + 0x24u64) ?? 0u32
-                let oh = guest_rd_u32(opts_va + 0x28u64) ?? 0u32
-                let scale = sl_dlss_mode_scale(mode)
-                let rw = scale_dim_f32_round(ow, scale)
-                let rh = scale_dim_f32_round(oh, scale)
-                let min_w = scale_dim_f32_round(ow, 3.0f32)
-                let min_h = scale_dim_f32_round(oh, 3.0f32)
-                let _ = guest_wr_u32(out_va + 0x20u64, rw)
-                let _ = guest_wr_u32(out_va + 0x24u64, rh)
-                let _ = guest_wr_u32(out_va + 0x28u64, 0u32)
-                let _ = guest_wr_u32(out_va + 0x2Cu64, min_w)
-                let _ = guest_wr_u32(out_va + 0x30u64, min_h)
-                let _ = guest_wr_u32(out_va + 0x34u64, ow)
-                let _ = guest_wr_u32(out_va + 0x38u64, oh)
+                let opts = sl_read_dlss_options(args.rcx)
+                let b = sl_resolve_optimal_bounds(.SuperResolution, opts.mode, opts.render_preset, opts.output_w, opts.output_h)
+                sl_write_optimal_settings(args.rdx, b)
                 SL_RESULT_OK
             }
         }
-        SL_FN_DLSS_SET_OPT | SL_FN_DLSSD_SET_OPT => {
+        SL_FN_DLSSD_GET_OPT => {
+            if args.rcx == 0u64 || args.rdx == 0u64 {
+                SL_RESULT_ERROR_INVALID_PARAMETER
+            } else {
+                let opts = sl_read_dlssd_options(args.rcx)
+                let b = sl_resolve_optimal_bounds(.RayReconstruction, opts.mode, opts.render_preset, opts.output_w, opts.output_h)
+                sl_write_optimal_settings(args.rdx, b)
+                SL_RESULT_OK
+            }
+        }
+        SL_FN_DLSS_SET_OPT => {
             if args.rdx == 0u64 {
                 SL_RESULT_ERROR_INVALID_PARAMETER
             } else {
                 let vp_id = sl_read_viewport_id(args.rcx)
-                let o = SlViewportOptions {
-                    mode: guest_rd_u32(args.rdx + 0x20u64) ?? 0u32
-                    output_w: guest_rd_u32(args.rdx + 0x24u64) ?? 0u32
-                    output_h: guest_rd_u32(args.rdx + 0x28u64) ?? 0u32
-                    sharpness_bits: guest_rd_u32(args.rdx + 0x2Cu64) ?? 0u32
-                    pre_exposure_bits: guest_rd_u32(args.rdx + 0x30u64) ?? 0x3F80_0000u32
-                    exposure_scale_bits: guest_rd_u32(args.rdx + 0x34u64) ?? 0x3F80_0000u32
-                    is_hdr: (guest_rd_u8(args.rdx + 0x38u64) ?? 0u8) != 0u8
+                let o = sl_read_dlss_options(args.rdx)
+                let prev = state.sl.dlss_opts.lookup(vp_id) ?? sl_default_dlss_opts()
+                if prev.mode != o.mode || prev.output_w != o.output_w || prev.output_h != o.output_h || prev.render_preset != o.render_preset {
+                    state.sl.dlss_first_eval.insert(vp_id, true)
                 }
                 state.sl.dlss_opts.insert(vp_id, o)
+                SL_RESULT_OK
+            }
+        }
+        SL_FN_DLSSD_SET_OPT => {
+            if args.rdx == 0u64 {
+                SL_RESULT_ERROR_INVALID_PARAMETER
+            } else {
+                let vp_id = sl_read_viewport_id(args.rcx)
+                let o = sl_read_dlssd_options(args.rdx)
+                let reset_eval = match state.sl.dlss_d_opts.get_view(vp_id) {
+                    .Some(prev) => prev.mode != o.mode
+                        || prev.output_w != o.output_w
+                        || prev.output_h != o.output_h
+                        || prev.normal_roughness_mode != o.normal_roughness_mode
+                        || prev.render_preset != o.render_preset
+                    .None => true
+                }
+                if reset_eval {
+                    state.sl.dlss_first_eval.insert(vp_id, true)
+                }
+                state.sl.dlss_d_opts.insert(vp_id, move o)
                 SL_RESULT_OK
             }
         }
@@ -912,67 +2497,98 @@ priv fn dispatch_sl_feature_fn(
                 SL_RESULT_OK
             }
         }
-        SL_FN_DLSSG_SET_OPT => if args.rdx == 0u64 { SL_RESULT_ERROR_INVALID_PARAMETER } else { SL_RESULT_OK }
+        SL_FN_DLSSG_SET_OPT => {
+            if args.rdx == 0u64 {
+                SL_RESULT_ERROR_INVALID_PARAMETER
+            } else {
+                let vp_id = sl_read_viewport_id(args.rcx)
+                let o = sl_read_dlssg_options(args.rdx)
+                let was_on = match state.sl.dlss_g_opts.lookup(vp_id) {
+                    .Some(prev) => prev.mode != 0u32
+                    .None => false
+                }
+                state.sl.dlss_g_opts.insert(vp_id, o)
+                if o.mode == 0u32 {
+                    let _ = state.sl.fg_swapchain_ids.remove(vp_id)
+                } else if !was_on {
+                    state.sl.fg_first_present.insert(vp_id, true)
+                    state.sl.fg_logged_first.insert(vp_id, false)
+                }
+                SL_RESULT_OK
+            }
+        }
         SL_FN_DLSSG_GET_STATE => {
             // `slDLSSGGetState(const ViewportHandle&, DLSSGState& state, const DLSSGOptions*)`
             if args.rcx == 0u64 || args.rdx == 0u64 {
                 SL_RESULT_ERROR_INVALID_PARAMETER
             } else {
-                let ver = guest_rd_u64(args.rdx + 0x18u64) ?? 1u64
-                let payload_len: u64 = if ver <= 1u64 {
-                    0x14u64
-                } else if ver == 2u64 {
-                    0x20u64
-                } else if ver == 3u64 {
-                    0x30u64
+                let vp_id = sl_read_viewport_id(args.rcx)
+                let req_estimate = if args.r8 != 0u64 {
+                    (sl_read_dlssg_options(args.r8).flags & (1u32 << 2)) != 0u32
                 } else {
-                    0x38u64
+                    false
                 }
-                let _ = guest_zero(args.rdx + 0x20u64, payload_len)
+                let presented = state.sl.fg_presented.remove(vp_id) ?? 0u32
+                let est_bytes: u64 = if req_estimate {
+                    let sr_o = state.sl.dlss_opts.lookup(vp_id) ?? sl_default_dlss_opts()
+                    let fg_o = state.sl.dlss_g_opts.lookup(vp_id) ?? SlDlssGOptions.default()
+                    let w0 = if sr_o.output_w > fg_o.color_width { sr_o.output_w } else { fg_o.color_width }
+                    let h0 = if sr_o.output_h > fg_o.color_height { sr_o.output_h } else { fg_o.color_height }
+                    let w = if w0 > 1920u32 { w0 } else { 1920u32 }
+                    let h = if h0 > 1080u32 { h0 } else { 1080u32 }
+                    w.to_u64() * h.to_u64() * 32u64
+                } else {
+                    0u64
+                }
+                let raw_ver = guest_rd_u64(args.rdx + 0x18u64) ?? 1u64
+                let ver = if raw_ver == 0u64 { 1u64 } else { raw_ver }
+                let max_gen = NgxDllHostHook.max_frames_to_generate()
+                // v1 payload: `[0x20, 0x34)` (20 B)
+                let _ = guest_wr_u64(args.rdx + 0x20u64, est_bytes)
+                let _ = guest_wr_u32(args.rdx + 0x28u64, 0u32)
                 let _ = guest_wr_u32(args.rdx + 0x2Cu64, 64u32)
-                let _ = guest_wr_u32(args.rdx + 0x30u64, 1u32)
+                let _ = guest_wr_u32(args.rdx + 0x30u64, presented)
+                // v2 payload: `[0x34, 0x3A)` (6 B)
+                if ver >= 2u64 {
+                    let _ = guest_wr_u32(args.rdx + 0x34u64, max_gen)
+                    let _ = guest_wr_u8(args.rdx + 0x38u64, SL_BOOL_FALSE)
+                    let _ = guest_wr_u8(args.rdx + 0x39u64, SL_BOOL_TRUE)
+                }
+                // v3 payload: `[0x3A, 0x50)` (22 B)
+                if ver >= 3u64 {
+                    let _ = guest_zero(args.rdx + 0x3Au64, 6u64)
+                    let _ = guest_wr_u64(args.rdx + 0x40u64, 0u64)
+                    let _ = guest_wr_u64(args.rdx + 0x48u64, 0u64)
+                }
+                // v4+ payload: `[0x50, 0x58)` (8 B)
+                if ver >= 4u64 {
+                    let _ = guest_zero(args.rdx + 0x50u64, 8u64)
+                }
                 SL_RESULT_OK
             }
         }
-        SL_FN_REFLEX_GET_STATE => {
-            if args.rcx == 0u64 {
-                SL_RESULT_ERROR_INVALID_PARAMETER
-            } else {
-                let _ = guest_zero(args.rcx + 0x20u64, 24u64)
-                let _ = guest_wr_u8(args.rcx + 0x20u64, 1u8)
-                SL_RESULT_OK
-            }
-        }
-        SL_FN_REFLEX_SLEEP => SL_RESULT_OK
-        SL_FN_REFLEX_SET_OPT => {
-            if args.rcx == 0u64 {
-                SL_RESULT_ERROR_INVALID_PARAMETER
-            } else {
-                state.sl.reflex_mode = guest_rd_u32(args.rcx + 0x20u64) ?? 0u32
-                state.sl.reflex_frame_limit_us = guest_rd_u32(args.rcx + 0x24u64) ?? 0u32
-                SL_RESULT_OK
-            }
-        }
-        SL_FN_PCL_GET_STATE => {
-            if args.rcx == 0u64 {
-                SL_RESULT_ERROR_INVALID_PARAMETER
-            } else {
-                let _ = guest_wr_u32(args.rcx + 0x20u64, 0u32)
-                SL_RESULT_OK
-            }
-        }
-        SL_FN_PCL_SET_MARKER => {
-            state.sl.pcl_last_marker = low_u32(args.rcx)
-            state.sl.pcl_last_frame = sl_read_frame_index(args.rdx)
-            SL_RESULT_OK
-        }
+        SL_FN_REFLEX_GET_STATE => sl_handle_reflex_get_state(args.rcx)
+        SL_FN_REFLEX_SLEEP => sl_handle_reflex_sleep(mut state)
+        SL_FN_REFLEX_SET_OPT => sl_handle_reflex_set_opt(mut state, args.rcx)
+        SL_FN_PCL_GET_STATE => sl_handle_pcl_get_state(args.rcx)
+        SL_FN_PCL_SET_MARKER => sl_handle_pcl_set_marker(mut state, low_u32(args.rcx), args.rdx)
         SL_FN_PCL_SET_OPT => if args.rcx == 0u64 { SL_RESULT_ERROR_INVALID_PARAMETER } else { SL_RESULT_OK }
-        SL_FN_SET_TAG_FOR_FRAME => sl_set_tag_for_frame(
-            mut state, args.rcx, args.rdx, args.r8, low_u32(args.r9), read_stack_arg(args.rsp, 0u64),
+        SL_FN_SET_TAG_FOR_FRAME => sl_set_tag_with_ngx(
+            mut state, args.rdx, args.r8, low_u32(args.r9), read_stack_arg(args.rsp, 0u64),
         )
         _ => SL_RESULT_ERROR_FEATURE_NOT_SUPPORTED
     }
     i32_to_rax(rc)
+}
+
+priv fn dispatch_sl_feature_fn(
+    mut state: GpuVendorState,
+    slot: u32,
+    args: Win64Args,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { NgxDllHostHook.Unsupported } {
+        dispatch_sl_feature_fn_with_host(mut state, slot, args)
+    }
 }
 
 /// Forward one of the 11 D3D12/DXGI exports on `sl.interposer.dll` via `D3dForwardHook`.

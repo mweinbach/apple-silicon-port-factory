@@ -46,7 +46,9 @@ pub const NVSDK_NGX_DLSS_FLAG_IS_HDR: u32 = 1u32 << 0
 pub const NVSDK_NGX_DLSS_FLAG_MV_LOW_RES: u32 = 1u32 << 1
 pub const NVSDK_NGX_DLSS_FLAG_MV_JITTERED: u32 = 1u32 << 2
 pub const NVSDK_NGX_DLSS_FLAG_DEPTH_INVERTED: u32 = 1u32 << 3
-pub const NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE: u32 = 1u32 << 5
+pub const NVSDK_NGX_DLSS_FLAG_DO_SHARPENING: u32 = 1u32 << 5
+pub const NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE: u32 = 1u32 << 6
+pub const NVSDK_NGX_DLSS_FLAG_ALPHA_UPSCALING: u32 = 1u32 << 7
 
 priv struct NgxParamBody {
     alive: bool
@@ -59,17 +61,41 @@ priv fn NgxParamBody.empty() -> NgxParamBody {
     NgxParamBody { alive: false, ints: Map.new(), floats: Map.new(), ptrs: Map.new() }
 }
 
+/// Active NGX feature record (56 bytes <= 64 B, `@derive(Copy)` safe).
+/// `hosted_kind`: `0` = local `UpscalerBackendHook`, `1` = SR, `2` = RR, `3` = FG.
 @derive(Copy, Default, Eq)
 priv struct NgxFeatureBody {
-    alive: bool = false
-    feature_id: u32 = 0
     guest_handle_va: u64 = 0
     backend_handle: u64 = 0
+    hosted_handle: u64 = 0
+    feature_id: u32 = 0
     width: u32 = 0
     height: u32 = 0
     out_width: u32 = 0
     out_height: u32 = 0
     create_flags: u32 = 0
+    render_preset: u32 = 0
+    hosted_kind: u8 = 0
+    alive: bool = false
+    has_create_flags: bool = false
+    first_eval: bool = false
+}
+
+priv fn ngx_kind_to_u8(kind: NgxKind) -> u8 {
+    match kind {
+        .SuperResolution => 1u8
+        .RayReconstruction => 2u8
+        .FrameGeneration => 3u8
+    }
+}
+
+priv fn ngx_u8_to_kind(code: u8) -> Option<NgxKind> {
+    match code {
+        1u8 => .Some(.SuperResolution)
+        2u8 => .Some(.RayReconstruction)
+        3u8 => .Some(.FrameGeneration)
+        _ => .None
+    }
 }
 
 priv fn take_ngx_param(mut state: GpuVendorState, idx: u32) -> NgxParamBody {
@@ -98,23 +124,41 @@ pub fn ngx_dlss_quality_scale(pq: i64) -> f32 {
     }
 }
 
-priv fn ngx_alloc_param_obj(
+/// Allocate a raw `NVSDK_NGX_Parameter` block (with its 17-slot MSVC vtable in
+/// guest memory), optionally populated with explicit capability flags.
+priv fn alloc_raw_params_with_caps(
     mut state: GpuVendorState,
     populate_caps: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+    ss_avail: bool,
+    rr_avail: bool,
+    fg_avail: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     let body = NgxParamBody { alive: true, ints: Map.new(), floats: Map.new(), ptrs: Map.new() }
     if populate_caps {
-        let ss = if any_upscaler_available() { 1i64 } else { 0i64 }
-        let rr = if UpscalerBackendHook.is_available(.TemporalDenoised) { 1i64 } else { 0i64 }
-        let fg = if UpscalerBackendHook.is_available(.FrameInterp) { 1i64 } else { 0i64 }
+        let ss = if ss_avail { 1i64 } else { 0i64 }
+        let rr = if rr_avail { 1i64 } else { 0i64 }
+        let fg = if fg_avail { 1i64 } else { 0i64 }
+        let ss_res = if ss_avail { NVSDK_NGX_RESULT_SUCCESS.to_i64() } else { NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED.to_i64() }
+        let rr_res = if rr_avail { NVSDK_NGX_RESULT_SUCCESS.to_i64() } else { NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED.to_i64() }
+        let fg_res = if fg_avail { NVSDK_NGX_RESULT_SUCCESS.to_i64() } else { NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED.to_i64() }
         body.ints.insert("SuperSampling.Available", ss)
         body.ints.insert("SuperSampling.NeedsUpdatedDriver", 0i64)
         body.ints.insert("SuperSampling.MinDriverVersionMajor", 531i64)
         body.ints.insert("SuperSampling.MinDriverVersionMinor", 0i64)
+        body.ints.insert("SuperSampling.FeatureInitResult", ss_res)
         body.ints.insert("DLSS.FeatureInitResult", if ss != 0i64 { 1i64 } else { 0i64 })
         body.ints.insert("SuperSamplingDenoising.Available", rr)
+        body.ints.insert("SuperSamplingDenoising.NeedsUpdatedDriver", 0i64)
+        body.ints.insert("SuperSamplingDenoising.MinDriverVersionMajor", 531i64)
+        body.ints.insert("SuperSamplingDenoising.MinDriverVersionMinor", 0i64)
+        body.ints.insert("SuperSamplingDenoising.FeatureInitResult", rr_res)
         body.ints.insert("RayReconstruction.Available", rr)
+        body.ints.insert("DLSSD.Available", rr)
         body.ints.insert("FrameGeneration.Available", fg)
+        body.ints.insert("FrameInterpolation.Available", fg)
+        body.ints.insert("FrameInterpolation.FeatureInitResult", fg_res)
+        body.ints.insert("DLSSG.Available", fg)
+        body.ints.insert("DeepDVC.Available", 0i64)
         body.ints.insert("FreeMemOnReleaseFeature", 1i64)
         body.floats.insert("SuperSampling.ScaleFactor.UltraQuality", 0.77f64)
         body.floats.insert("SuperSampling.ScaleFactor.MaxQuality", 0.6667f64)
@@ -124,6 +168,8 @@ priv fn ngx_alloc_param_obj(
         if export_va_for_dll(DLL_NVNGX_DLSS, "ngx_dlss_optimal_settings_callback") is .Some(cb_va) {
             body.ptrs.insert("DLSS.GetOptimalSettingsCallback", cb_va)
             body.ptrs.insert("DLSSD.GetOptimalSettingsCallback", cb_va)
+            body.ptrs.insert("DLSSOptimalSettingsCallback", cb_va)
+            body.ptrs.insert("DLSSDOptimalSettingsCallback", cb_va)
         }
     }
     let body_idx = match state.free_ngx_params.try_pop() {
@@ -142,6 +188,129 @@ priv fn ngx_alloc_param_obj(
         return .None
     }
     .Some(va)
+}
+
+/// Allocate a raw `NVSDK_NGX_Parameter` block for hosted NGX snippet calls.
+/// When `populate_caps` is `false`, returns an empty parameter block.
+pub fn alloc_raw_params(mut state: GpuVendorState, populate_caps: bool) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+    alloc_raw_params_with_caps(mut state, populate_caps, true, true, false)
+}
+
+/// Destroy a raw `NVSDK_NGX_Parameter` block previously allocated via `alloc_raw_params*`.
+pub fn destroy_raw_params(mut state: GpuVendorState, params_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if params_va != 0u64 && resolve_kind(state, params_va, .NgxParameter).is_some() {
+        let _ = com_release(mut state, params_va)
+    }
+}
+
+/// Clear all keys stored in an `NVSDK_NGX_Parameter` block.
+pub fn param_reset(mut state: GpuVendorState, params_va: u64) {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return }
+    let b = take_ngx_param(mut state, cslot.body_idx)
+    b.ints.clear()
+    b.floats.clear()
+    b.ptrs.clear()
+    put_ngx_param(mut state, cslot.body_idx, move b)
+}
+
+pub fn param_set_i(mut state: GpuVendorState, params_va: u64, key: str, val: i32) {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return }
+    let b = take_ngx_param(mut state, cslot.body_idx)
+    b.ints.insert(key.clone(), val.to_i64())
+    put_ngx_param(mut state, cslot.body_idx, move b)
+}
+
+pub fn param_set_ui(mut state: GpuVendorState, params_va: u64, key: str, val: u32) {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return }
+    let b = take_ngx_param(mut state, cslot.body_idx)
+    b.ints.insert(key.clone(), val.to_i64())
+    put_ngx_param(mut state, cslot.body_idx, move b)
+}
+
+pub fn param_set_ull(mut state: GpuVendorState, params_va: u64, key: str, val: u64) {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return }
+    let b = take_ngx_param(mut state, cslot.body_idx)
+    b.ints.insert(key.clone(), val.cast_signed())
+    put_ngx_param(mut state, cslot.body_idx, move b)
+}
+
+pub fn param_set_f(mut state: GpuVendorState, params_va: u64, key: str, val: f32) {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return }
+    let b = take_ngx_param(mut state, cslot.body_idx)
+    b.floats.insert(key.clone(), val.to_f64())
+    put_ngx_param(mut state, cslot.body_idx, move b)
+}
+
+pub fn param_set_d(mut state: GpuVendorState, params_va: u64, key: str, val: f64) {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return }
+    let b = take_ngx_param(mut state, cslot.body_idx)
+    b.floats.insert(key.clone(), val)
+    put_ngx_param(mut state, cslot.body_idx, move b)
+}
+
+pub fn param_set_ptr(mut state: GpuVendorState, params_va: u64, key: str, val: u64) {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return }
+    let b = take_ngx_param(mut state, cslot.body_idx)
+    b.ptrs.insert(key.clone(), val)
+    put_ngx_param(mut state, cslot.body_idx, move b)
+}
+
+pub fn param_get_i(state: GpuVendorState, params_va: u64, key: str) -> Option<i32> {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return .None }
+    let .Some(b) = state.ngx_params.get_view(cslot.body_idx.to_u64()) else { return .None }
+    match b.ints.lookup(key) {
+        .Some(v) => .Some(low_u32(v.cast_unsigned()).cast_signed())
+        .None => .None
+    }
+}
+
+pub fn param_get_ui(state: GpuVendorState, params_va: u64, key: str) -> Option<u32> {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return .None }
+    let .Some(b) = state.ngx_params.get_view(cslot.body_idx.to_u64()) else { return .None }
+    match b.ints.lookup(key) {
+        .Some(v) => .Some(low_u32(v.cast_unsigned()))
+        .None => .None
+    }
+}
+
+pub fn param_get_ull(state: GpuVendorState, params_va: u64, key: str) -> Option<u64> {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return .None }
+    let .Some(b) = state.ngx_params.get_view(cslot.body_idx.to_u64()) else { return .None }
+    match b.ints.lookup(key) {
+        .Some(v) => .Some(v.cast_unsigned())
+        .None => .None
+    }
+}
+
+pub fn param_get_f(state: GpuVendorState, params_va: u64, key: str) -> Option<f32> {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return .None }
+    let .Some(b) = state.ngx_params.get_view(cslot.body_idx.to_u64()) else { return .None }
+    match b.floats.lookup(key) {
+        .Some(v) => .Some(v.to_f32())
+        .None => .None
+    }
+}
+
+pub fn param_get_d(state: GpuVendorState, params_va: u64, key: str) -> Option<f64> {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return .None }
+    let .Some(b) = state.ngx_params.get_view(cslot.body_idx.to_u64()) else { return .None }
+    b.floats.lookup(key)
+}
+
+pub fn param_get_ptr(state: GpuVendorState, params_va: u64, key: str) -> Option<u64> {
+    let .Some(cslot) = resolve_kind(state, params_va, .NgxParameter) else { return .None }
+    let .Some(b) = state.ngx_params.get_view(cslot.body_idx.to_u64()) else { return .None }
+    b.ptrs.lookup(key)
+}
+
+priv fn ngx_alloc_param_obj(
+    mut state: GpuVendorState,
+    populate_caps: bool,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
+    let ss = any_upscaler_available() || NgxDllHostHook.kind_enabled(.SuperResolution) || NgxDllHostHook.dlss45_enabled()
+    let rr = UpscalerBackendHook.is_available(.TemporalDenoised) || NgxDllHostHook.kind_enabled(.RayReconstruction)
+    let fg = UpscalerBackendHook.is_available(.FrameInterp) || NgxDllHostHook.kind_enabled(.FrameGeneration)
+    alloc_raw_params_with_caps(mut state, populate_caps, ss, rr, fg)
 }
 
 /// Dispatch `NVSDK_NGX_Parameter` MSVC Win64 vtable slot (`0..=16`, reverse
@@ -227,15 +396,118 @@ priv fn ngx_param_get_f32_bits(b: NgxParamBody, key: str, fallback_bits: u32) ->
     }
 }
 
+priv fn ngx_param_get_u32_clamped(b: NgxParamBody, key: str, fallback: u32) -> u32 {
+    match b.ints.lookup(key) {
+        .Some(v) => if v <= 0i64 { 0u32 } else { low_u32(v.cast_unsigned()) }
+        .None => fallback
+    }
+}
+
 priv fn ngx_param_get_ptr(b: NgxParamBody, key: str) -> u64 {
     b.ptrs.lookup(key) ?? 0u64
 }
 
-priv fn ngx_feature_mode_available(feature_id: u32) -> bool needs { UpscalerBackendHook } {
+priv fn ngx_param_get_ptr_any(b: NgxParamBody, k0: str, k1: str, k2: str) -> u64 {
+    let v0 = ngx_param_get_ptr(b, k0)
+    if v0 != 0u64 { return v0 }
+    let v1 = ngx_param_get_ptr(b, k1)
+    if v1 != 0u64 { return v1 }
+    ngx_param_get_ptr(b, k2)
+}
+
+priv fn read_ngx_render_preset(b: NgxParamBody, feature_id: u32) -> u32 {
+    let pq = ngx_param_get_i64(b, "PerfQualityValue", 2i64)
+    let dlss_key = match pq {
+        0i64 => "DLSS.Hint.Render.Preset.Performance"
+        1i64 => "DLSS.Hint.Render.Preset.Balanced"
+        2i64 => "DLSS.Hint.Render.Preset.Quality"
+        3i64 => "DLSS.Hint.Render.Preset.UltraPerformance"
+        4i64 => "DLSS.Hint.Render.Preset.UltraQuality"
+        5i64 => "DLSS.Hint.Render.Preset.DLAA"
+        _ => "DLSS.Hint.Render.Preset.Quality"
+    }
+    let dlss_val = ngx_param_get_u32_clamped(b, dlss_key, 0u32)
+    if dlss_val != 0u32 || feature_id != NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION {
+        return dlss_val
+    }
+    let rr_key = match pq {
+        0i64 => "RayReconstruction.Hint.Render.Preset.Performance"
+        1i64 => "RayReconstruction.Hint.Render.Preset.Balanced"
+        2i64 => "RayReconstruction.Hint.Render.Preset.Quality"
+        3i64 => "RayReconstruction.Hint.Render.Preset.UltraPerformance"
+        4i64 => "RayReconstruction.Hint.Render.Preset.UltraQuality"
+        5i64 => "RayReconstruction.Hint.Render.Preset.DLAA"
+        _ => "RayReconstruction.Hint.Render.Preset.Quality"
+    }
+    ngx_param_get_u32_clamped(b, rr_key, 0u32)
+}
+
+priv fn ngx_create_flags_to_upscaler(cflags: u32, has_create_flags: bool) -> u32 {
+    let uflags = 0u32
+    if (cflags & NVSDK_NGX_DLSS_FLAG_IS_HDR) != 0u32 { uflags = uflags | UPSCALER_FLAG_HDR }
+    if (cflags & NVSDK_NGX_DLSS_FLAG_DEPTH_INVERTED) != 0u32 { uflags = uflags | UPSCALER_FLAG_DEPTH_REVERSED }
+    if (cflags & NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE) != 0u32 { uflags = uflags | UPSCALER_FLAG_AUTO_EXPOSURE }
+    if (cflags & NVSDK_NGX_DLSS_FLAG_MV_JITTERED) != 0u32 { uflags = uflags | UPSCALER_FLAG_JITTERED_MV }
+    if has_create_flags && cflags != 0u32 && (cflags & NVSDK_NGX_DLSS_FLAG_MV_LOW_RES) == 0u32 {
+        uflags = uflags | UPSCALER_FLAG_OUTPUT_RES_MV
+    }
+    uflags
+}
+
+priv fn ngx_create_backend_upscaler(
+    fid: u32,
+    w: u32,
+    h: u32,
+    ow: u32,
+    oh: u32,
+    cflags: u32,
+    has_create_flags: bool,
+    render_preset: u32,
+    device_va: u64,
+) -> Result<u64, i32> needs { UpscalerBackendHook } {
+    let cdesc = UpscalerCreateDesc {
+        input_width: w
+        input_height: h
+        output_width: ow
+        output_height: oh
+        flags: ngx_create_flags_to_upscaler(cflags, has_create_flags)
+        render_preset
+        device_va
+        ..UpscalerCreateDesc.default()
+    }
+    match fid {
+        NVSDK_NGX_FEATURE_SUPER_SAMPLING => if UpscalerBackendHook.is_available(.Temporal) {
+            UpscalerBackendHook.create_temporal(cdesc)
+        } else {
+            UpscalerBackendHook.create_spatial(cdesc)
+        }
+        NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => UpscalerBackendHook.create_temporal_denoised(cdesc)
+        NVSDK_NGX_FEATURE_FRAME_GENERATION => if UpscalerBackendHook.is_available(.FrameInterp) {
+            .Ok(0u64)
+        } else {
+            .Err(E_NOTIMPL)
+        }
+        _ => .Err(E_NOTIMPL)
+    }
+}
+
+priv fn ngx_any_available() -> bool needs { UpscalerBackendHook, NgxDllHostHook } {
+    any_upscaler_available()
+        || NgxDllHostHook.kind_enabled(.SuperResolution)
+        || NgxDllHostHook.kind_enabled(.RayReconstruction)
+        || NgxDllHostHook.kind_enabled(.FrameGeneration)
+        || NgxDllHostHook.dlss45_enabled()
+}
+
+priv fn ngx_feature_mode_available(feature_id: u32) -> bool needs { UpscalerBackendHook, NgxDllHostHook } {
     match feature_id {
         NVSDK_NGX_FEATURE_SUPER_SAMPLING => any_upscaler_available()
+            || NgxDllHostHook.kind_enabled(.SuperResolution)
+            || NgxDllHostHook.dlss45_enabled()
         NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => UpscalerBackendHook.is_available(.TemporalDenoised)
+            || NgxDllHostHook.kind_enabled(.RayReconstruction)
         NVSDK_NGX_FEATURE_FRAME_GENERATION => UpscalerBackendHook.is_available(.FrameInterp)
+            || NgxDllHostHook.kind_enabled(.FrameGeneration)
         _ => false
     }
 }
@@ -247,10 +519,15 @@ priv fn ngx_alloc_guest_handle(mut state: GpuVendorState, id: u32) -> Option<u64
     .Some(va)
 }
 
-priv fn ngx_shutdown_all(mut state: GpuVendorState) needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+priv fn ngx_shutdown_all(mut state: GpuVendorState) needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
     for i in 0u64..state.ngx_features.len() {
         let f = state.ngx_features[i]
         if f.alive {
+            if f.hosted_handle != 0u64 {
+                if ngx_u8_to_kind(f.hosted_kind) is .Some(kind) {
+                    let _ = NgxDllHostHook.release_feature(kind, f.hosted_handle)
+                }
+            }
             if f.backend_handle != 0u64 {
                 UpscalerBackendHook.destroy(f.backend_handle)
             }
@@ -265,11 +542,11 @@ priv fn ngx_shutdown_all(mut state: GpuVendorState) needs { port_guest_mem.Guest
     state.ngx_device_va = 0u64
 }
 
-priv fn dispatch_ngx_export(
+priv fn dispatch_ngx_export_with_host(
     mut state: GpuVendorState,
     sub: u32,
     args: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook } {
+) -> i32 needs { port_guest_mem.GuestMemSys, UpscalerBackendHook, NgxDllHostHook } {
     // Sub-indices 0..20 match `NVNGX_DLSS_EXPORT_NAMES`:
     //  0: D3D12_AllocateParameters, 1: D3D12_CreateFeature, 2: D3D12_DestroyParameters,
     //  3: D3D12_EvaluateFeature, 4: D3D12_GetCapabilityParameters, 5: D3D12_GetFeatureRequirements,
@@ -280,7 +557,7 @@ priv fn dispatch_ngx_export(
         if sub == 13u32 { return ngx_unsupported_with_out_ptr(args.r9) }
         return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
     }
-    if !any_upscaler_available() {
+    if !ngx_any_available() {
         return match sub {
             0u32 | 4u32 => ngx_unsupported_with_out_ptr(args.rcx)
             1u32 => ngx_unsupported_with_out_ptr(args.r9)
@@ -324,27 +601,29 @@ priv fn dispatch_ngx_export(
             // `NVSDK_NGX_FeatureDiscoveryInfo`: SDKVersion (4) + FeatureID (4) at +0x04.
             let fid = guest_rd_u32(args.rdx + 4u64) ?? 0u32
             if ngx_feature_mode_available(fid) {
+                let min_arch = if fid == NVSDK_NGX_FEATURE_FRAME_GENERATION { 0x0190u32 } else { 0x0140u32 }
                 let _ = guest_wr_u32(args.r8 + 0u64, NGX_FEATURE_SUPPORT_SUPPORTED)
-                let _ = guest_wr_u32(args.r8 + 4u64, 0x140u32)
+                let _ = guest_wr_u32(args.r8 + 4u64, min_arch)
+                let _ = guest_write_cstr_truncated(args.r8 + 8u64, 255u64, "10.0.19041.0")
                 NVSDK_NGX_RESULT_SUCCESS
             } else {
                 let _ = guest_wr_u32(args.r8 + 0u64, NGX_FEATURE_SUPPORT_ADAPTER_UNSUPPORTED)
                 NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
             }
         }
-        6u32 => {
+        6u32 | 7u32 => {
+            // Both `Init` and `Init_Ext` take `ID3D12Device*` in arg 3 (`r8`).
             state.ngx_initialized = true
             state.ngx_device_va = args.r8
-            NVSDK_NGX_RESULT_SUCCESS
-        }
-        7u32 => {
-            state.ngx_initialized = true
-            state.ngx_device_va = args.rdx
+            NgxDllHostHook.set_device(args.r8)
             NVSDK_NGX_RESULT_SUCCESS
         }
         8u32 => {
+            // `Init_ProjectID` takes `ID3D12Device*` in arg 5 (`[rsp + 0x20]`).
+            let dev_va = read_stack_arg(args.rsp, 0u64)
             state.ngx_initialized = true
-            state.ngx_device_va = read_stack_arg(args.rsp, 1u64)
+            state.ngx_device_va = dev_va
+            NgxDllHostHook.set_device(dev_va)
             NVSDK_NGX_RESULT_SUCCESS
         }
         10u32 | 11u32 => {
@@ -361,54 +640,85 @@ priv fn dispatch_ngx_export(
                 return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
             }
             let pb = take_ngx_param(mut state, pslot.body_idx)
-            let w = ngx_param_get_i64(pb, "Width", 0i64).cast_unsigned().to_u32()
-            let h = ngx_param_get_i64(pb, "Height", 0i64).cast_unsigned().to_u32()
-            let ow = ngx_param_get_i64(pb, "OutWidth", w.to_i64()).cast_unsigned().to_u32()
-            let oh = ngx_param_get_i64(pb, "OutHeight", h.to_i64()).cast_unsigned().to_u32()
-            let cflags = ngx_param_get_i64(pb, "DLSS.Feature.Create.Flags", 0i64).cast_unsigned().to_u32()
+            let w = ngx_param_get_u32_clamped(pb, "Width", 0u32)
+            let h = ngx_param_get_u32_clamped(pb, "Height", 0u32)
+            let ow = ngx_param_get_u32_clamped(pb, "OutWidth", w)
+            let oh = ngx_param_get_u32_clamped(pb, "OutHeight", h)
+            let raw_flags = pb.ints.lookup("DLSS.Feature.Create.Flags")
+            let has_create_flags = raw_flags.is_some()
+            let cflags = low_u32((raw_flags ?? 0i64).cast_unsigned())
+            let render_preset = read_ngx_render_preset(pb, fid)
             put_ngx_param(mut state, pslot.body_idx, move pb)
-            let uflags = 0u32
-            if (cflags & NVSDK_NGX_DLSS_FLAG_IS_HDR) != 0u32 { uflags = uflags | UPSCALER_FLAG_HDR }
-            if (cflags & NVSDK_NGX_DLSS_FLAG_DEPTH_INVERTED) != 0u32 { uflags = uflags | UPSCALER_FLAG_DEPTH_REVERSED }
-            if (cflags & NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE) != 0u32 { uflags = uflags | UPSCALER_FLAG_AUTO_EXPOSURE }
-            if (cflags & NVSDK_NGX_DLSS_FLAG_MV_JITTERED) != 0u32 { uflags = uflags | UPSCALER_FLAG_JITTERED_MV }
-            if (cflags & NVSDK_NGX_DLSS_FLAG_MV_LOW_RES) == 0u32 { uflags = uflags | UPSCALER_FLAG_OUTPUT_RES_MV }
-            let cdesc = UpscalerCreateDesc {
-                input_width: w
-                input_height: h
-                output_width: ow
-                output_height: oh
-                flags: uflags
-                device_va: state.ngx_device_va
-                ..UpscalerCreateDesc.default()
+
+            let want_kind: Option<NgxKind> = if args.rcx == 0u64 {
+                .None
+            } else if fid == NVSDK_NGX_FEATURE_FRAME_GENERATION && NgxDllHostHook.kind_enabled(.FrameGeneration) {
+                .Some(.FrameGeneration)
+            } else if fid == NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION && NgxDllHostHook.kind_enabled(.RayReconstruction) {
+                .Some(.RayReconstruction)
+            } else if fid == NVSDK_NGX_FEATURE_SUPER_SAMPLING
+                && NgxDllHostHook.kind_enabled(.SuperResolution)
+                && !NgxDllHostHook.dlss45_enabled()
+                && !NgxDllHostHook.try_use_native_dlss45(render_preset)
+            {
+                .Some(.SuperResolution)
+            } else {
+                .None
             }
-            let created: Result<u64, i32> = match fid {
-                NVSDK_NGX_FEATURE_SUPER_SAMPLING => if UpscalerBackendHook.is_available(.Temporal) {
-                    UpscalerBackendHook.create_temporal(cdesc)
-                } else {
-                    UpscalerBackendHook.create_spatial(cdesc)
+            let hosted_kind: u8 = 0u8
+            let hosted_handle: u64 = 0u64
+            let hosted_err: Option<i32> = .None
+            if want_kind is .Some(kind) {
+                match NgxDllHostHook.create_feature(kind, args.rcx, args.r8) {
+                    .Ok(hh) => if hh != 0u64 {
+                        hosted_kind = ngx_kind_to_u8(kind)
+                        hosted_handle = hh
+                    } else {
+                        hosted_err = .Some(NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR)
+                    }
+                    .Err(code) => hosted_err = .Some(code)
                 }
-                NVSDK_NGX_FEATURE_RAY_RECONSTRUCTION => UpscalerBackendHook.create_temporal_denoised(cdesc)
-                NVSDK_NGX_FEATURE_FRAME_GENERATION => .Ok(0u64)
-                _ => .Err(E_NOTIMPL)
             }
-            let .Ok(bh) = created else { return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED }
+            let bh: u64 = 0u64
+            if hosted_handle == 0u64 {
+                match ngx_create_backend_upscaler(
+                    fid, w, h, ow, oh, cflags, has_create_flags, render_preset, state.ngx_device_va,
+                ) {
+                    .Ok(nh) => bh = nh
+                    .Err(_) => {
+                        if hosted_err is .Some(code) && code != NVSDK_NGX_RESULT_SUCCESS {
+                            return code
+                        }
+                        return NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
+                    }
+                }
+            }
             let id = state.ngx_next_feature_id
             state.ngx_next_feature_id += 1u32
             let .Some(hva) = ngx_alloc_guest_handle(mut state, id) else {
-                UpscalerBackendHook.destroy(bh)
+                if hosted_handle != 0u64 {
+                    if ngx_u8_to_kind(hosted_kind) is .Some(kind) {
+                        let _ = NgxDllHostHook.release_feature(kind, hosted_handle)
+                    }
+                }
+                if bh != 0u64 { UpscalerBackendHook.destroy(bh) }
                 return NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
             }
             state.ngx_features.push(NgxFeatureBody {
-                alive: true
-                feature_id: fid
                 guest_handle_va: hva
                 backend_handle: bh
+                hosted_handle
+                feature_id: fid
                 width: w
                 height: h
                 out_width: ow
                 out_height: oh
                 create_flags: cflags
+                render_preset
+                hosted_kind
+                alive: true
+                has_create_flags
+                first_eval: true
             })
             if !guest_wr_u64(args.r9, hva) {
                 return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
@@ -420,6 +730,11 @@ priv fn dispatch_ngx_export(
             for i in 0u64..state.ngx_features.len() {
                 let f = state.ngx_features[i]
                 if f.alive && f.guest_handle_va == args.rcx {
+                    if f.hosted_handle != 0u64 {
+                        if ngx_u8_to_kind(f.hosted_kind) is .Some(kind) {
+                            let _ = NgxDllHostHook.release_feature(kind, f.hosted_handle)
+                        }
+                    }
                     if f.backend_handle != 0u64 { UpscalerBackendHook.destroy(f.backend_handle) }
                     retire_com_header(mut state, f.guest_handle_va)
                     state.ngx_features[i] = NgxFeatureBody.default()
@@ -443,9 +758,21 @@ priv fn dispatch_ngx_export(
                 return NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
             }
             let f = state.ngx_features[found_idx]
+            if f.hosted_handle != 0u64 {
+                if ngx_u8_to_kind(f.hosted_kind) is .Some(kind) {
+                    let rc = NgxDllHostHook.evaluate_feature(kind, args.rcx, f.hosted_handle, args.r8, args.r9)
+                    if rc == NVSDK_NGX_RESULT_SUCCESS {
+                        state.ngx_features[found_idx].first_eval = false
+                        return NVSDK_NGX_RESULT_SUCCESS
+                    }
+                    if kind == .FrameGeneration {
+                        return rc
+                    }
+                }
+            }
             let pb = take_ngx_param(mut state, pslot.body_idx)
-            let rw = ngx_param_get_i64(pb, "DLSS.Render.Subrect.Dimensions.Width", f.width.to_i64()).cast_unsigned().to_u32()
-            let rh = ngx_param_get_i64(pb, "DLSS.Render.Subrect.Dimensions.Height", f.height.to_i64()).cast_unsigned().to_u32()
+            let rw = ngx_param_get_u32_clamped(pb, "DLSS.Render.Subrect.Dimensions.Width", f.width)
+            let rh = ngx_param_get_u32_clamped(pb, "DLSS.Render.Subrect.Dimensions.Height", f.height)
             let is_fg = f.feature_id == NVSDK_NGX_FEATURE_FRAME_GENERATION
             let color_va = ngx_param_get_ptr(pb, "Color")
             if is_fg && color_va == 0u64 { color_va = ngx_param_get_ptr(pb, "HUDLessColor") }
@@ -454,6 +781,23 @@ priv fn dispatch_ngx_export(
             let output_va = ngx_param_get_ptr(pb, "Output")
             let prev_color_va = if is_fg { ngx_param_get_ptr(pb, "PrevColor") } else { 0u64 }
             let ui_color_va = if is_fg { ngx_param_get_ptr(pb, "UI") } else { 0u64 }
+            let eval_preset = read_ngx_render_preset(pb, f.feature_id)
+            let render_preset = if eval_preset != 0u32 { eval_preset } else { f.render_preset }
+            let pre_exp_fallback = ngx_param_get_f32_bits(pb, "Pre.Exposure", 0x3F80_0000u32)
+            let exp_scale_fallback = ngx_param_get_f32_bits(pb, "Exposure.Scale", 0x3F80_0000u32)
+            let roughness_packed = ngx_param_get_i64(pb, "DLSS.Roughness.Mode", 0i64) != 0i64
+            let roughness_va = if roughness_packed {
+                0u64
+            } else {
+                ngx_param_get_ptr_any(pb, "GBuffer.Roughness", "DLSS.Input.Roughness", "Roughness")
+            }
+            let out_res_mv = f.has_create_flags
+                && f.create_flags != 0u32
+                && (f.create_flags & NVSDK_NGX_DLSS_FLAG_MV_LOW_RES) == 0u32
+            let auto_dlss45 = f.feature_id == NVSDK_NGX_FEATURE_SUPER_SAMPLING
+                && (NgxDllHostHook.dlss45_enabled()
+                    || (NgxDllHostHook.kind_enabled(.SuperResolution)
+                        && NgxDllHostHook.try_use_native_dlss45(render_preset)))
             let eval = UpscalerEvalDesc {
                 context_id: f.guest_handle_va
                 cmd_list_va: args.rcx
@@ -463,10 +807,10 @@ priv fn dispatch_ngx_export(
                 exposure_va: ngx_param_get_ptr(pb, "ExposureTexture")
                 reactive_va: ngx_param_get_ptr(pb, "DLSS.Input.Bias.Current.Color.Mask")
                 output_va
-                diffuse_albedo_va: ngx_param_get_ptr(pb, "DiffuseAlbedo")
-                specular_albedo_va: ngx_param_get_ptr(pb, "SpecularAlbedo")
-                normal_va: ngx_param_get_ptr(pb, "Normals")
-                roughness_va: ngx_param_get_ptr(pb, "Roughness")
+                diffuse_albedo_va: ngx_param_get_ptr_any(pb, "DLSS.Input.DiffuseAlbedo", "GBuffer.DiffuseAlbedo", "DiffuseAlbedo")
+                specular_albedo_va: ngx_param_get_ptr_any(pb, "DLSS.Input.SpecularAlbedo", "GBuffer.SpecularAlbedo", "SpecularAlbedo")
+                normal_va: ngx_param_get_ptr_any(pb, "GBuffer.Normals", "DLSS.Input.Normals", "Normals")
+                roughness_va
                 prev_color_va
                 ui_color_va
                 render_width: rw
@@ -477,13 +821,27 @@ priv fn dispatch_ngx_export(
                 jitter_y_bits: ngx_param_get_f32_bits(pb, "Jitter.Offset.Y", 0u32)
                 mv_scale_x_bits: ngx_param_get_f32_bits(pb, "MV.Scale.X", 0x3F80_0000u32)
                 mv_scale_y_bits: ngx_param_get_f32_bits(pb, "MV.Scale.Y", 0x3F80_0000u32)
-                pre_exposure_bits: ngx_param_get_f32_bits(pb, "Pre.Exposure", 0x3F80_0000u32)
-                exposure_scale_bits: ngx_param_get_f32_bits(pb, "Exposure.Scale", 0x3F80_0000u32)
-                reset: ngx_param_get_i64(pb, "Reset", 0i64) != 0i64
+                pre_exposure_bits: ngx_param_get_f32_bits(pb, "DLSS.Pre.Exposure", pre_exp_fallback)
+                exposure_scale_bits: ngx_param_get_f32_bits(pb, "DLSS.Exposure.Scale", exp_scale_fallback)
+                render_preset
+                color_origin_x: ngx_param_get_u32_clamped(pb, "DLSS.Input.Color.Subrect.Base.X", 0u32)
+                color_origin_y: ngx_param_get_u32_clamped(pb, "DLSS.Input.Color.Subrect.Base.Y", 0u32)
+                depth_origin_x: ngx_param_get_u32_clamped(pb, "DLSS.Input.Depth.Subrect.Base.X", 0u32)
+                depth_origin_y: ngx_param_get_u32_clamped(pb, "DLSS.Input.Depth.Subrect.Base.Y", 0u32)
+                motion_origin_x: ngx_param_get_u32_clamped(pb, "DLSS.Input.MV.Subrect.Base.X", 0u32)
+                motion_origin_y: ngx_param_get_u32_clamped(pb, "DLSS.Input.MV.Subrect.Base.Y", 0u32)
+                reactive_origin_x: ngx_param_get_u32_clamped(pb, "DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0u32)
+                reactive_origin_y: ngx_param_get_u32_clamped(pb, "DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0u32)
+                output_origin_x: ngx_param_get_u32_clamped(pb, "DLSS.Output.Subrect.Base.X", 0u32)
+                output_origin_y: ngx_param_get_u32_clamped(pb, "DLSS.Output.Subrect.Base.Y", 0u32)
+                reset: ngx_param_get_i64(pb, "Reset", 0i64) != 0i64 || f.first_eval
                 depth_reversed: (f.create_flags & NVSDK_NGX_DLSS_FLAG_DEPTH_INVERTED) != 0u32
                 is_hdr: (f.create_flags & NVSDK_NGX_DLSS_FLAG_IS_HDR) != 0u32
                 auto_exposure: (f.create_flags & NVSDK_NGX_DLSS_FLAG_AUTO_EXPOSURE) != 0u32
+                dynamic_res: rw != 0u32 && rh != 0u32 && (rw != f.width || rh != f.height)
+                output_res_mv: out_res_mv
                 jittered_mv: (f.create_flags & NVSDK_NGX_DLSS_FLAG_MV_JITTERED) != 0u32
+                auto_dlss45
                 ..UpscalerEvalDesc.default()
             }
             put_ngx_param(mut state, pslot.body_idx, move pb)
@@ -516,9 +874,21 @@ priv fn dispatch_ngx_export(
                         NVSDK_NGX_RESULT_FAIL_FEATURE_NOT_SUPPORTED
                     }
                 }
+            } else if bh == 0u64 {
+                match ngx_create_backend_upscaler(
+                    f.feature_id, f.width, f.height, f.out_width, f.out_height,
+                    f.create_flags, f.has_create_flags, render_preset, state.ngx_device_va,
+                ) {
+                    .Ok(nh) => {
+                        bh = nh
+                        state.ngx_features[found_idx].backend_handle = nh
+                    }
+                    .Err(_) => return NVSDK_NGX_RESULT_FAIL_PLATFORM_ERROR
+                }
             }
             let hr = UpscalerBackendHook.evaluate(bh, eval)
             if hr >= 0i32 {
+                state.ngx_features[found_idx].first_eval = false
                 NVSDK_NGX_RESULT_SUCCESS
             } else if hr == E_INVALIDARG {
                 NVSDK_NGX_RESULT_FAIL_INVALID_PARAMETER
@@ -533,20 +903,34 @@ priv fn dispatch_ngx_export(
             let pb = take_ngx_param(mut state, pslot.body_idx)
             let raw_w = ngx_param_get_i64(pb, "Width", 1920i64)
             let raw_h = ngx_param_get_i64(pb, "Height", 1080i64)
-            let ow = if raw_w < 64i64 { 64u32 } else { raw_w.cast_unsigned().to_u32() }
-            let oh = if raw_h < 64i64 { 64u32 } else { raw_h.cast_unsigned().to_u32() }
+            let ow = if raw_w < 64i64 { 64u32 } else { low_u32(raw_w.cast_unsigned()) }
+            let oh = if raw_h < 64i64 { 64u32 } else { low_u32(raw_h.cast_unsigned()) }
             let pq = ngx_param_get_i64(pb, "PerfQualityValue", 2i64)
-            let scale = ngx_dlss_quality_scale(pq)
-            let rw = scale_dim_f32_round(ow, scale)
-            let rh = scale_dim_f32_round(oh, scale)
-            let min_w = scale_dim_f32_round(ow, 3.0f32)
-            let min_h = scale_dim_f32_round(oh, 3.0f32)
+            let is_rr = ngx_param_get_i64(pb, "DLSS.Denoise.Mode", 0i64) != 0i64
+            let kind = if is_rr { NgxKind.RayReconstruction } else { NgxKind.SuperResolution }
+            let preset = read_ngx_render_preset(pb, kind.feature_id())
+            let use_native_45 = !is_rr
+                && (NgxDllHostHook.dlss45_enabled() || NgxDllHostHook.try_use_native_dlss45(preset))
+            let host_bounds: Option<NgxOptimalBounds> = if !use_native_45 && NgxDllHostHook.kind_enabled(kind) {
+                NgxDllHostHook.query_optimal_settings(kind, low_u32(pq.cast_unsigned()).cast_signed(), ow, oh)
+            } else {
+                .None
+            }
+            let (rw, rh, min_w, min_h, max_w, max_h) = match host_bounds {
+                .Some(b) => (b.opt_width, b.opt_height, b.min_width, b.min_height, b.max_width, b.max_height)
+                .None => {
+                    let scale = ngx_dlss_quality_scale(pq)
+                    let rw0 = scale_dim_f32_round(ow, scale)
+                    let rh0 = scale_dim_f32_round(oh, scale)
+                    (rw0, rh0, scale_dim_f32_round(ow, 3.0f32), scale_dim_f32_round(oh, 3.0f32), ow, oh)
+                }
+            }
             pb.ints.insert("OutWidth", rw.to_i64())
             pb.ints.insert("OutHeight", rh.to_i64())
             pb.ints.insert("DLSS.Render.Subrect.Dimensions.Width", rw.to_i64())
             pb.ints.insert("DLSS.Render.Subrect.Dimensions.Height", rh.to_i64())
-            pb.ints.insert("DLSS.Get.Dynamic.Max.Render.Width", ow.to_i64())
-            pb.ints.insert("DLSS.Get.Dynamic.Max.Render.Height", oh.to_i64())
+            pb.ints.insert("DLSS.Get.Dynamic.Max.Render.Width", max_w.to_i64())
+            pb.ints.insert("DLSS.Get.Dynamic.Max.Render.Height", max_h.to_i64())
             pb.ints.insert("DLSS.Get.Dynamic.Min.Render.Width", min_w.to_i64())
             pb.ints.insert("DLSS.Get.Dynamic.Min.Render.Height", min_h.to_i64())
             pb.ints.insert("DLSS.JitterPhaseCount", jitter_phase_count(rw, ow).to_i64())
