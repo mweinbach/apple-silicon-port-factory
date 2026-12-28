@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Clean-room native Metal 4 DLSS 4.5 (rrlite preset M / L) backend.
+///
+/// Extracts model weights, scalar constants, and the 4 KiB dither table
+/// dynamically from user-supplied `nvngx_dlss.dll` bytes (zero embedded NVIDIA
+/// weights, binaries, or version-locked RVAs) and evaluates the complete Super
+/// Resolution pipeline on Metal 4 compute:
+/// - `numeric.blood`: IEEE binary16, OCP E4M3FN, and CommonCrypto `CC_SHA256` helpers.
+/// - `shaders_{common,stages,net}.blood`: verbatim clean-room MSL sources.
+/// - `model.blood`: `Preset`, `PresetMode`, `Precision`, `ExposureMode`,
+///   `ModelConstants`, `GpuLayer`, `Dlss45Weights`, `DllInspection`, and the
+///   dynamic PE32+ descriptor scanner (`inspect_bytes`, `load_bytes`, `load_bytes_both`).
+/// - `params.blood`: 1,664-byte `Dlss45Params` little-endian serializer,
+///   lifetime-aliased `ScratchLayout`, `exposure_grid`, and `compute_motion_offset`.
+/// - `engine.blood`: caller-owned `Engine` (zero global/TLS slots, idempotent
+///   `.destroy(dev)`), 3-tier `Kernels`, `MAX_CONTEXTS = 8` LRU cache, and
+///   dynamic-resolution `RenderSurfaces`.
+/// - `session.blood`: synchronous `Session` runner (`bench`, `run_sequence`,
+///   `compare_precision`).
+namespace dlss45_metal
+
+/// Typed error returned by `dlss45_metal` operations.
+@derive(Eq, Show)
+pub enum Dlss45Error {
+    InvalidPe { message: str }
+    MissingModel { message: str }
+    InvalidWeight { message: str }
+    InvalidArgument { message: str }
+    Overflow { message: str }
+    Unavailable { message: str }
+    UnsupportedPrecision { message: str }
+    Metal { message: str }
+    Destroyed { message: str }
+}
+
+/// Return a human-readable diagnostic string for `e`.
+pub fn Dlss45Error.message(e: Dlss45Error) -> str {
+    match e {
+        .InvalidPe { message } => message.clone()
+        .MissingModel { message } => message.clone()
+        .InvalidWeight { message } => message.clone()
+        .InvalidArgument { message } => message.clone()
+        .Overflow { message } => message.clone()
+        .Unavailable { message } => message.clone()
+        .UnsupportedPrecision { message } => message.clone()
+        .Metal { message } => message.clone()
+        .Destroyed { message } => message.clone()
+    }
+}
+
+/// Service bundle combining `port_metal4.Metal4Ffi`, `port_guest_mem.GuestMemSys`
+/// (required by `metal_core.device.Device`), and `Dlss45Sha256Ffi`.
+pub bundle Dlss45Sys = {
+    port_metal4.Metal4Ffi,
+    port_guest_mem.GuestMemSys,
+    Dlss45Sha256Ffi,
+}
+
+/// Convert a `port_metal4.MetalError` into `Dlss45Error`.
+priv fn err_from_metal(ctx: str, e: port_metal4.MetalError) -> Dlss45Error {
+    let detail = match e {
+        .Unavailable { message } => message.clone()
+        .InvalidArgument { message } => message.clone()
+        .OutOfBounds => "out of bounds"
+        .Failed { message } => message.clone()
+    }
+    .Metal { message: "dlss45: $ctx: $detail" }
+}
+
+/// Convert a `metal_core.CoreError` into `Dlss45Error`.
+priv fn err_from_core(ctx: str, e: metal_core.CoreError) -> Dlss45Error {
+    .Metal { message: "dlss45: $ctx: ${e.message()}" }
+}
+
+/// Concatenate the three clean-room MSL sources (`common + "\n" + stages + "\n" + net`).
+pub fn combined_msl_source() -> str {
+    let out = std.bytes.Bytes.with_capacity(160_000u64)
+    append_msl_common(mut out)
+    out.push_byte('\n')
+    append_msl_stages(mut out)
+    out.push_byte('\n')
+    append_msl_net(mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Overflow-free unsigned 32-bit ceiling division (`b` must be non-zero).
+priv fn div_ceil_u32(a: u32, b: u32) -> u32 {
+    if a == 0u32 { 0u32 } else { (a - 1u32) / b + 1u32 }
+}
+
+/// Overflow-free unsigned 64-bit ceiling division (`b` must be non-zero).
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 { 0u64 } else { (a - 1u64) / b + 1u64 }
+}
+
+/// Convert a string to trimmed ASCII lowercase (non-ASCII bytes preserved).
+priv fn trim_ascii_lower(raw: str) -> str {
+    let t = raw.trim()
+    let n = t.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b = t.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => t.clone()
+    }
+}

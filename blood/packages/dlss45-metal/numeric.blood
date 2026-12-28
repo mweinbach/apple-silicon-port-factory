@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Exact IEEE binary16, OCP E4M3FN, and Apple CommonCrypto SHA-256 helpers
+/// ported from the five helpers imported by `crates/d3d12-metal/src/metal/dlss45`
+/// (`f16_bits`, `f16_to_f32`, `e4m3_to_f32_zero_nan`, `e4m3_from_f16_bits`,
+/// `sha256_hex`). Uses Apple's `CommonCrypto` `CC_SHA256` (`libSystem`); zero
+/// `std.crypto` usage.
+namespace dlss45_metal
+
+/// Raw C-ABI service wrapping Apple `CommonCrypto` `CC_SHA256` (`libSystem`).
+pub shareable extern service Dlss45Sha256Ffi {
+    fn sha256(@ptr data: [u8], len: u64, @ptr mut out: [u8]) = "aspf_dlss45_sha256"
+}
+
+/// Shift `value` right by `shift` bits with round-to-nearest-even (RNE).
+priv fn round_shift_right_even(value: u32, shift: u32) -> u32 {
+    if shift == 0u32 {
+        return value
+    }
+    if shift > 31u32 {
+        return 0u32
+    }
+    let quotient = value >> shift
+    let remainder = value & ((1u32 << shift) - 1u32)
+    let halfway = 1u32 << (shift - 1u32)
+    let inc: u32 = if remainder > halfway || (remainder == halfway && (quotient & 1u32) != 0u32) {
+        1u32
+    } else {
+        0u32
+    }
+    quotient + inc
+}
+
+/// Return exact `2^e` as `f32` for `e` clamped to `[-126, 127]`.
+priv fn pow2_f32(e: i32) -> f32 {
+    let clamped = std.num.clamp(e, -126i32, 127i32)
+    std.f32.from_bits((clamped + 127i32).to_u32() << 23u32)
+}
+
+/// Round an `f32` to IEEE binary16 bits using round-to-nearest-even (RNE).
+pub fn f16_bits(value: f32) -> u16 {
+    let bits = std.f32.to_bits(value)
+    let sign = (bits >> 16u32) & 0x8000u32
+    let exponent = (bits >> 23u32) & 0xFFu32
+    let mantissa = bits & 0x7F_FFFFu32
+    if exponent == 0xFFu32 {
+        let payload: u32 = if mantissa != 0u32 { 0x7E00u32 } else { 0x7C00u32 }
+        return (sign | payload).to_u16()
+    }
+    let half_exp = exponent.to_i32() - 112i32
+    if half_exp >= 31i32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    if half_exp <= 0i32 {
+        if half_exp < -10i32 {
+            return sign.to_u16()
+        }
+        let normalized = mantissa | 0x80_0000u32
+        let shift = (14i32 - half_exp).to_u32()
+        let rounded = round_shift_right_even(normalized, shift)
+        return (sign | rounded).to_u16()
+    }
+    let rounded = round_shift_right_even(mantissa, 13u32)
+    if rounded == 0x400u32 {
+        rounded = 0u32
+        half_exp += 1i32
+    }
+    if half_exp >= 31i32 {
+        return (sign | 0x7C00u32).to_u16()
+    }
+    (sign | (half_exp.to_u32() << 10u32) | rounded).to_u16()
+}
+
+/// Convert IEEE binary16 bits to `f32` without altering sign or NaN payload.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = (bits & 0x8000u16).to_u32() << 16u32
+    let exponent = ((bits >> 10u16) & 0x1Fu16).to_u32()
+    let mantissa = (bits & 0x03FFu16).to_u32()
+    if exponent == 0u32 {
+        if mantissa == 0u32 {
+            return std.f32.from_bits(sign)
+        }
+        let shift: u32 = 0u32
+        while (mantissa & 0x400u32) == 0u32 {
+            mantissa <<= 1u32
+            shift += 1u32
+        }
+        mantissa &= 0x03FFu32
+        return std.f32.from_bits(sign | ((113u32 - shift) << 23u32) | (mantissa << 13u32))
+    }
+    if exponent == 31u32 {
+        return std.f32.from_bits(sign | 0x7F80_0000u32 | (mantissa << 13u32))
+    }
+    std.f32.from_bits(sign | ((exponent + 112u32) << 23u32) | (mantissa << 13u32))
+}
+
+/// Decode an OCP E4M3FN byte to `f32`. NaN codes (`0x7f`/`0xff`) decode to `0.0`.
+pub fn e4m3_to_f32_zero_nan(byte: u8) -> f32 {
+    let negative = (byte & 0x80u8) != 0u8
+    let exponent = ((byte >> 3u8) & 0x0Fu8).to_i32()
+    let mantissa = (byte & 0x07u8).to_u32()
+    let value: f32 = if exponent == 0i32 {
+        mantissa.to_f32() * (1.0f32 / 512.0f32)
+    } else if exponent == 0x0Fi32 && mantissa == 0x07u32 {
+        0.0f32
+    } else {
+        (1.0f32 + mantissa.to_f32() * 0.125f32) * pow2_f32(exponent - 7i32)
+    }
+    if negative && value != 0.0f32 {
+        -value
+    } else {
+        value
+    }
+}
+
+/// Encode an already-half-rounded bit pattern to OCP E4M3FN: RNE, finite
+/// saturation at `+-448` (`0x7e`), `NaN -> +0`, preserving signed zero (`-0 -> 0x80`).
+pub fn e4m3_from_f16_bits(half: u16) -> u8 {
+    let is_nan = (half & 0x7C00u16) == 0x7C00u16 && (half & 0x03FFu16) != 0u16
+    if is_nan {
+        return 0u8
+    }
+    if (half & 0x7FFFu16) == 0u16 {
+        return ((half >> 8u16) & 0x80u16).to_u8()
+    }
+    let negative: u32 = if (half & 0x8000u16) != 0u16 { 0x80u32 } else { 0u32 }
+    let exponent = ((half >> 10u16) & 0x1Fu16).to_u32()
+    let mantissa = (half & 0x03FFu16).to_u32()
+    let code: u32 = if exponent == 31u32 {
+        0x7Eu32
+    } else if exponent <= 8u32 {
+        let significand = if exponent == 0u32 { mantissa } else { 1024u32 + mantissa }
+        let shift = if exponent == 0u32 { 15u32 } else { 16u32 - exponent }
+        std.num.min(round_shift_right_even(significand, shift), 8u32)
+    } else {
+        let e4_exp = exponent - 8u32
+        let e4_man = round_shift_right_even(mantissa, 7u32)
+        if e4_man == 8u32 {
+            e4_man = 0u32
+            e4_exp += 1u32
+        }
+        if e4_exp > 15u32 || (e4_exp == 15u32 && e4_man > 6u32) {
+            0x7Eu32
+        } else {
+            (e4_exp << 3u32) | e4_man
+        }
+    }
+    (negative | code).to_u8()
+}
+
+/// Format a byte slice as lowercase 2-hex-digit-per-byte text.
+priv fn bytes_to_hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        std.text.push_hex_u64(mut out, bytes[i].to_u64(), 2u64)
+    }
+    out
+}
+
+/// Compute lowercase 64-character SHA-256 hex digest of `data` via Apple
+/// `CommonCrypto` (`CC_SHA256` in `libSystem`).
+pub fn sha256_hex(data: [u8]) -> str needs { Dlss45Sha256Ffi } {
+    let digest: [u8; 32] = [0u8; 32]
+    let dummy: [u8; 1] = [0u8]
+    let src: [u8] = if data.is_empty() { dummy } else { data }
+    Dlss45Sha256Ffi.sha256(src, data.len(), mut digest)
+    bytes_to_hex(digest)
+}

@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// `dlss45_metal`: clean-room native Metal 4 DLSS 4.5 (rrlite preset M / L)
+/// dynamic PE weight extractor, validator, and 3-tier compute inference backend
+/// (`Fast` Metal 4.1 MPP FP8 E4M3, `Half` Metal 4.0+ MPP FP16, `Exact` scalar
+/// IEEE binary16 K32-rounded reference).
+///
+/// Zero embedded NVIDIA weights, binaries, or version-locked RVAs. Accepts raw
+/// `[u8]` DLL bytes in its production API so `caps: []` holds (`test_caps` adds
+/// `.Fs` and `.Env` strictly for gated unit tests). Uses a minimal C11
+/// `CommonCrypto` `CC_SHA256` shim (`libSystem`, zero extra frameworks or
+/// dylibs; zero `std.crypto`, zero private Apple SPI, zero global/TLS slots).
+///
+/// `port_guest_mem` is listed strictly to forward `metal_core.device.Device`'s
+/// `GuestMemSys` effect row for device-wide residency registration; this
+/// package allocates and accesses zero global or TLS slots of its own.
+Package {
+    name: "dlss45_metal"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "port_bytes" }
+        Dep { name: "pe_image" }
+        Dep { name: "port_metal4", allow_ffi: true }
+        Dep { name: "port_guest_mem", allow_ffi: true }
+        Dep { name: "metal_core", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["aspf_dlss45_*"]
+        // Place C sources under `common: Link` so `--target ios-arm64` compiles
+        // `native/sha256_apple.c` instead of silently dropping a `macos:`-only `Link`.
+        common: Link {
+            include_dirs: ["native"]
+            c_sources: ["native/sha256_apple.c"]
+            c_flags: ["-O2", "-std=c11", "-Wall", "-Wextra", "-Wstrict-prototypes", "-fno-common"]
+        }
+    }
+}

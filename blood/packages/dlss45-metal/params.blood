@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Little-endian 1,664-byte `Dlss45Params` serializer (matching `dlss45_common.metal`
+/// field-for-field without `@derive(Copy)` on structs `> 64 B`), lifetime-aliased
+/// `ScratchLayout`, NGX exposure grid sizing, and `MVJittered` motion-offset math.
+namespace dlss45_metal
+
+/// Byte size of one serialized `GpuLayer` (20 x `u32`).
+pub const GPU_LAYER_BYTES: u64 = 80u64
+
+/// Byte size of one serialized `Dlss45Params` (416 x 4 B).
+pub const DLSS45_PARAMS_BYTES: u64 = 1664u64
+
+/// Constant-buffer upload alignment required by Metal 4 bindings.
+pub const PARAM_STRIDE: u64 = 256u64
+
+/// Maximum number of cached `(context_id, out_w, out_h)` temporal contexts.
+pub const MAX_CONTEXTS: u64 = 8u64
+
+/// Host-side representation of `Dlss45Params` in `dlss45_common.metal` (1,664 B;
+/// intentionally omits `@derive(Copy)`). `layers` must contain 12 entries.
+pub struct Dlss45Params {
+    pub render_w: u32
+    pub render_h: u32
+    pub out_w: u32
+    pub out_h: u32
+    pub max_rw: u32
+    pub max_rh: u32
+    pub gw: u32
+    pub gh: u32
+    pub tw: u32
+    pub th: u32
+    pub hi_w: u32
+    pub hi_h: u32
+    pub half_w: u32
+    pub half_h: u32
+    pub frame: u32
+    pub reset: u32
+    pub depth_flag: u32
+    pub hdr: u32
+    pub preset_l: u32
+    pub display_mv: u32
+    pub color_origin_x: i32
+    pub color_origin_y: i32
+    pub depth_origin_x: i32
+    pub depth_origin_y: i32
+    pub motion_origin_x: i32
+    pub motion_origin_y: i32
+    pub out_origin_x: i32
+    pub out_origin_y: i32
+    pub mv_w: u32
+    pub mv_h: u32
+    pub sw: u32
+    pub sh: u32
+    pub exp_blocks_x: u32
+    pub exp_blocks: u32
+    pub jitter: [f32; 2]
+    pub prev_jitter: [f32; 2]
+    pub motion_scale: [f32; 2]
+    pub motion_offset: [f32; 2]
+    pub fx: [f32; 2]
+    pub hi2rnd: [f32; 2]
+    pub half_inv: [f32; 2]
+    pub render_inv: [f32; 2]
+    pub change_scale: f32
+    pub change_gain: f32
+    pub dec0_sigma: f32
+    pub dec0_rho: f32
+    pub post_gain: f32
+    pub o_state: u32
+    pub o_exp_partials: u32
+    pub o_packed: u32
+    pub enc0_w: u32
+    pub enc0_b: u32
+    pub dec0_w: u32
+    pub dec0_b: u32
+    pub emb_w1: u32
+    pub emb_b1: u32
+    pub emb_w2: u32
+    pub emb_b2: u32
+    pub dither: u32
+    pub o_tokens0: u32
+    pub o_dec1: u32
+    pub o_skipl: u32
+    pub srgb_out: u32
+    pub layers: Vec<GpuLayer>
+    pub layer_in: [u32; 12]
+    pub layer_skip: [u32; 12]
+    pub layer_out: [u32; 12]
+    pub layer_merged: [u32; 12]
+    pub layer_w: [u32; 12]
+    pub layer_h: [u32; 12]
+    pub layer_sx: [u32; 12]
+    pub layer_sy: [u32; 12]
+    pub pre_exposure: f32
+    pub exposure_scale: f32
+    pub use_game_exposure: u32
+    pub has_exposure: u32
+    pub has_reactive: u32
+    pub reactive_w: u32
+    pub reactive_h: u32
+    pub reactive_origin_x: i32
+    pub reactive_origin_y: i32
+}
+
+/// Construct a zero-initialized `Dlss45Params` with 12 zeroed `GpuLayer` entries.
+pub fn Dlss45Params.zero() -> Dlss45Params {
+    let layers: Vec<GpuLayer> = Vec.with_capacity(12u64)
+    for _ in 0u64..12u64 {
+        layers.push(GpuLayer.zero())
+    }
+    Dlss45Params {
+        render_w: 0u32, render_h: 0u32, out_w: 0u32, out_h: 0u32
+        max_rw: 0u32, max_rh: 0u32
+        gw: 0u32, gh: 0u32, tw: 0u32, th: 0u32
+        hi_w: 0u32, hi_h: 0u32, half_w: 0u32, half_h: 0u32
+        frame: 0u32, reset: 0u32, depth_flag: 0u32, hdr: 0u32, preset_l: 0u32, display_mv: 0u32
+        color_origin_x: 0i32, color_origin_y: 0i32
+        depth_origin_x: 0i32, depth_origin_y: 0i32
+        motion_origin_x: 0i32, motion_origin_y: 0i32
+        out_origin_x: 0i32, out_origin_y: 0i32
+        mv_w: 0u32, mv_h: 0u32
+        sw: 0u32, sh: 0u32, exp_blocks_x: 0u32, exp_blocks: 0u32
+        jitter: [0.0f32, 0.0f32]
+        prev_jitter: [0.0f32, 0.0f32]
+        motion_scale: [0.0f32, 0.0f32]
+        motion_offset: [0.0f32, 0.0f32]
+        fx: [0.0f32, 0.0f32]
+        hi2rnd: [0.0f32, 0.0f32]
+        half_inv: [0.0f32, 0.0f32]
+        render_inv: [0.0f32, 0.0f32]
+        change_scale: 0.0f32, change_gain: 0.0f32
+        dec0_sigma: 0.0f32, dec0_rho: 0.0f32, post_gain: 0.0f32
+        o_state: 0u32, o_exp_partials: 0u32, o_packed: 0u32
+        enc0_w: 0u32, enc0_b: 0u32, dec0_w: 0u32, dec0_b: 0u32
+        emb_w1: 0u32, emb_b1: 0u32, emb_w2: 0u32, emb_b2: 0u32, dither: 0u32
+        o_tokens0: 0u32, o_dec1: 0u32, o_skipl: 0u32
+        srgb_out: 0u32
+        layers: layers
+        layer_in: [0u32; 12]
+        layer_skip: [0u32; 12]
+        layer_out: [0u32; 12]
+        layer_merged: [0u32; 12]
+        layer_w: [0u32; 12]
+        layer_h: [0u32; 12]
+        layer_sx: [0u32; 12]
+        layer_sy: [0u32; 12]
+        pre_exposure: 0.0f32, exposure_scale: 0.0f32
+        use_game_exposure: 0u32, has_exposure: 0u32
+        has_reactive: 0u32, reactive_w: 0u32, reactive_h: 0u32
+        reactive_origin_x: 0i32, reactive_origin_y: 0i32
+    }
+}
+
+priv fn append_f32_pair_le(mut out: std.bytes.Bytes, v: [f32; 2]) {
+    port_bytes.append_f32_le(mut out, v[0])
+    port_bytes.append_f32_le(mut out, v[1])
+}
+
+priv fn append_u32_12_le(mut out: std.bytes.Bytes, v: [u32; 12]) {
+    for i in 0u64..12u64 {
+        port_bytes.append_u32_le(mut out, v[i])
+    }
+}
+
+/// Append one `GpuLayer` (80 B little-endian) to `out`.
+pub fn append_gpu_layer_le(mut out: std.bytes.Bytes, l: GpuLayer) {
+    port_bytes.append_u32_le(mut out, l.c)
+    port_bytes.append_u32_le(mut out, l.heads)
+    port_bytes.append_u32_le(mut out, l.nc)
+    port_bytes.append_u32_le(mut out, l.npm)
+    port_bytes.append_u32_le(mut out, l.cin)
+    port_bytes.append_u32_le(mut out, l.q)
+    port_bytes.append_u32_le(mut out, l.v)
+    port_bytes.append_u32_le(mut out, l.wo)
+    port_bytes.append_u32_le(mut out, l.w1)
+    port_bytes.append_u32_le(mut out, l.w2)
+    port_bytes.append_u32_le(mut out, l.merge_w)
+    port_bytes.append_u32_le(mut out, l.expand_w)
+    port_bytes.append_u32_le(mut out, l.g1)
+    port_bytes.append_u32_le(mut out, l.bo)
+    port_bytes.append_u32_le(mut out, l.g2)
+    port_bytes.append_u32_le(mut out, l.b2)
+    port_bytes.append_u32_le(mut out, l.attn_bias)
+    port_bytes.append_u32_le(mut out, l.b1)
+    port_bytes.append_u32_le(mut out, l.merge_b)
+    port_bytes.append_u32_le(mut out, l.expand_b)
+}
+
+/// Serialize `p` into a little-endian 1,664-byte buffer matching `Dlss45Params`
+/// in `dlss45_common.metal` byte-for-byte.
+pub fn pack_params(p: Dlss45Params) -> Vec<u8> fails { Dlss45Error } {
+    if p.layers.len() != 12u64 {
+        fail .InvalidArgument { message: "dlss45: Dlss45Params.layers must have length 12" }
+    }
+    let out = std.bytes.Bytes.with_capacity(DLSS45_PARAMS_BYTES)
+    port_bytes.append_u32_le(mut out, p.render_w)
+    port_bytes.append_u32_le(mut out, p.render_h)
+    port_bytes.append_u32_le(mut out, p.out_w)
+    port_bytes.append_u32_le(mut out, p.out_h)
+    port_bytes.append_u32_le(mut out, p.max_rw)
+    port_bytes.append_u32_le(mut out, p.max_rh)
+    port_bytes.append_u32_le(mut out, p.gw)
+    port_bytes.append_u32_le(mut out, p.gh)
+    port_bytes.append_u32_le(mut out, p.tw)
+    port_bytes.append_u32_le(mut out, p.th)
+    port_bytes.append_u32_le(mut out, p.hi_w)
+    port_bytes.append_u32_le(mut out, p.hi_h)
+    port_bytes.append_u32_le(mut out, p.half_w)
+    port_bytes.append_u32_le(mut out, p.half_h)
+    port_bytes.append_u32_le(mut out, p.frame)
+    port_bytes.append_u32_le(mut out, p.reset)
+    port_bytes.append_u32_le(mut out, p.depth_flag)
+    port_bytes.append_u32_le(mut out, p.hdr)
+    port_bytes.append_u32_le(mut out, p.preset_l)
+    port_bytes.append_u32_le(mut out, p.display_mv)
+    port_bytes.append_u32_le(mut out, p.color_origin_x.to_u32())
+    port_bytes.append_u32_le(mut out, p.color_origin_y.to_u32())
+    port_bytes.append_u32_le(mut out, p.depth_origin_x.to_u32())
+    port_bytes.append_u32_le(mut out, p.depth_origin_y.to_u32())
+    port_bytes.append_u32_le(mut out, p.motion_origin_x.to_u32())
+    port_bytes.append_u32_le(mut out, p.motion_origin_y.to_u32())
+    port_bytes.append_u32_le(mut out, p.out_origin_x.to_u32())
+    port_bytes.append_u32_le(mut out, p.out_origin_y.to_u32())
+    port_bytes.append_u32_le(mut out, p.mv_w)
+    port_bytes.append_u32_le(mut out, p.mv_h)
+    port_bytes.append_u32_le(mut out, p.sw)
+    port_bytes.append_u32_le(mut out, p.sh)
+    port_bytes.append_u32_le(mut out, p.exp_blocks_x)
+    port_bytes.append_u32_le(mut out, p.exp_blocks)
+    append_f32_pair_le(mut out, p.jitter)
+    append_f32_pair_le(mut out, p.prev_jitter)
+    append_f32_pair_le(mut out, p.motion_scale)
+    append_f32_pair_le(mut out, p.motion_offset)
+    append_f32_pair_le(mut out, p.fx)
+    append_f32_pair_le(mut out, p.hi2rnd)
+    append_f32_pair_le(mut out, p.half_inv)
+    append_f32_pair_le(mut out, p.render_inv)
+    port_bytes.append_f32_le(mut out, p.change_scale)
+    port_bytes.append_f32_le(mut out, p.change_gain)
+    port_bytes.append_f32_le(mut out, p.dec0_sigma)
+    port_bytes.append_f32_le(mut out, p.dec0_rho)
+    port_bytes.append_f32_le(mut out, p.post_gain)
+    port_bytes.append_u32_le(mut out, p.o_state)
+    port_bytes.append_u32_le(mut out, p.o_exp_partials)
+    port_bytes.append_u32_le(mut out, p.o_packed)
+    port_bytes.append_u32_le(mut out, p.enc0_w)
+    port_bytes.append_u32_le(mut out, p.enc0_b)
+    port_bytes.append_u32_le(mut out, p.dec0_w)
+    port_bytes.append_u32_le(mut out, p.dec0_b)
+    port_bytes.append_u32_le(mut out, p.emb_w1)
+    port_bytes.append_u32_le(mut out, p.emb_b1)
+    port_bytes.append_u32_le(mut out, p.emb_w2)
+    port_bytes.append_u32_le(mut out, p.emb_b2)
+    port_bytes.append_u32_le(mut out, p.dither)
+    port_bytes.append_u32_le(mut out, p.o_tokens0)
+    port_bytes.append_u32_le(mut out, p.o_dec1)
+    port_bytes.append_u32_le(mut out, p.o_skipl)
+    port_bytes.append_u32_le(mut out, p.srgb_out)
+    for i in 0u64..12u64 {
+        append_gpu_layer_le(mut out, p.layers[i])
+    }
+    append_u32_12_le(mut out, p.layer_in)
+    append_u32_12_le(mut out, p.layer_skip)
+    append_u32_12_le(mut out, p.layer_out)
+    append_u32_12_le(mut out, p.layer_merged)
+    append_u32_12_le(mut out, p.layer_w)
+    append_u32_12_le(mut out, p.layer_h)
+    append_u32_12_le(mut out, p.layer_sx)
+    append_u32_12_le(mut out, p.layer_sy)
+    port_bytes.append_f32_le(mut out, p.pre_exposure)
+    port_bytes.append_f32_le(mut out, p.exposure_scale)
+    port_bytes.append_u32_le(mut out, p.use_game_exposure)
+    port_bytes.append_u32_le(mut out, p.has_exposure)
+    port_bytes.append_u32_le(mut out, p.has_reactive)
+    port_bytes.append_u32_le(mut out, p.reactive_w)
+    port_bytes.append_u32_le(mut out, p.reactive_h)
+    port_bytes.append_u32_le(mut out, p.reactive_origin_x.to_u32())
+    port_bytes.append_u32_le(mut out, p.reactive_origin_y.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Lifetime-aliased byte offsets inside a context's single private scratch buffer
+/// (60 B, `Copy`). Transient network buffers share disjoint stage lifetimes and
+/// `o_packed` overlays the entire network arena after `dec0` completes.
+@derive(Copy, Eq, Show)
+pub struct ScratchLayout {
+    pub total: u64
+    pub o_state: u32
+    pub o_exp_partials: u32
+    pub o_skip1: u32
+    pub o_tokens0: u32
+    pub o_merged1: u32
+    pub o_skip2: u32
+    pub o_merged2: u32
+    pub o_tube_a: u32
+    pub o_tube_b: u32
+    pub o_dec2: u32
+    pub o_dec1: u32
+    pub o_skipl: u32
+    pub o_packed: u32
+}
+
+priv fn checked_add_off(a: u64, b: u64) -> u64 fails { Dlss45Error } {
+    try { port_bytes.checked_add_u64(a, b)? } catch {
+        _ => fail .Overflow { message: "dlss45: scratch offset overflow" }
+    }
+}
+
+priv fn checked_mul_off(a: u64, b: u64) -> u64 fails { Dlss45Error } {
+    try { port_bytes.checked_mul_u64(a, b)? } catch {
+        _ => fail .Overflow { message: "dlss45: scratch size overflow" }
+    }
+}
+
+priv fn align256(v: u64) -> u64 fails { Dlss45Error } {
+    try { port_bytes.align_up_u64(v, 256u64)? } catch {
+        _ => fail .Overflow { message: "dlss45: scratch offset overflow" }
+    }
+}
+
+priv fn to_u32_off(v: u64) -> u32 fails { Dlss45Error } {
+    if v > 0xFFFF_FFFFu64 {
+        fail .Overflow { message: "dlss45: scratch offset $v exceeds 4 GiB" }
+    }
+    v.to_u32()
+}
+
+/// Compute a 256-byte-aligned, lifetime-aliased `ScratchLayout` for the given
+/// maximum render dimensions, output dimensions, and preset-L `skipL` flag.
+pub fn ScratchLayout.new(
+    max_rw: u32,
+    max_rh: u32,
+    ow: u32,
+    oh: u32,
+    include_skip_l: bool,
+) -> ScratchLayout fails { Dlss45Error } {
+    let gw = checked_mul_off(div_ceil_u64(max_rw.to_u64(), 32u64), 32u64)?
+    let gh = checked_mul_off(div_ceil_u64(max_rh.to_u64(), 32u64), 32u64)?
+    let tw = gw / 2u64
+    let th = gh / 2u64
+    let gw4 = gw / 4u64
+    let gh4 = gh / 4u64
+    let gw8 = gw / 8u64
+    let gh8 = gh / 8u64
+    let eval_ow = checked_mul_off(div_ceil_u64(ow.to_u64(), 2u64), 2u64)?
+    let eval_oh = checked_mul_off(div_ceil_u64(oh.to_u64(), 2u64), 2u64)?
+    let hi_w = checked_mul_off(eval_ow / 2u64, 3u64)?
+    let hi_h = checked_mul_off(eval_oh / 2u64, 3u64)?
+
+    let s_tw = align256(checked_mul_off(checked_mul_off(tw, th)?, 64u64)?)?
+    let s_gw4 = align256(checked_mul_off(checked_mul_off(gw4, gh4)?, 96u64)?)?
+    let s_gw8 = align256(checked_mul_off(checked_mul_off(gw8, gh8)?, 128u64)?)?
+    let s_skipl: u64 = if include_skip_l {
+        align256(checked_mul_off(checked_mul_off(gw, gh)?, 32u64)?)?
+    } else {
+        0u64
+    }
+    let s_packed = align256(checked_mul_off(checked_mul_off(hi_w, hi_h)?, 4u64)?)?
+
+    let max_sw = std.num.max(eval_ow / 2u64, 256u64)
+    let max_sh = std.num.max(eval_oh / 2u64, 256u64)
+    let exp_blocks = checked_mul_off(div_ceil_u64(max_sw, 32u64), div_ceil_u64(max_sh, 32u64))?
+    let exp_bytes = align256(checked_mul_off(exp_blocks, 4u64)?)?
+
+    let o_state: u64 = 0u64
+    let o_exp_partials: u64 = 256u64
+    let arena = checked_add_off(o_exp_partials, exp_bytes)?
+
+    let o_skip1 = arena
+    let o_tokens0 = checked_add_off(o_skip1, s_tw)?
+    let o_merged1 = checked_add_off(o_tokens0, s_tw)?
+    let o_skip2 = o_tokens0
+    let o_merged2 = checked_add_off(o_skip2, s_gw4)?
+    let o_tube_a = checked_add_off(o_merged2, s_gw8)?
+    let o_tube_b = o_merged2
+    let o_dec2 = o_merged1
+    let o_dec1 = o_tokens0
+    let net_base_end = checked_add_off(o_merged1, s_gw4)?
+    let o_skipl: u64 = if include_skip_l { net_base_end } else { 0u64 }
+    let net_end: u64 = if include_skip_l {
+        checked_add_off(net_base_end, s_skipl)?
+    } else {
+        net_base_end
+    }
+    let o_packed = arena
+    let packed_end = checked_add_off(arena, s_packed)?
+    let total = align256(std.num.max(std.num.max(net_end, packed_end), 256u64))?
+    let _ = to_u32_off(total)?
+
+    ScratchLayout {
+        total: total
+        o_state: to_u32_off(o_state)?
+        o_exp_partials: to_u32_off(o_exp_partials)?
+        o_skip1: to_u32_off(o_skip1)?
+        o_tokens0: to_u32_off(o_tokens0)?
+        o_merged1: to_u32_off(o_merged1)?
+        o_skip2: to_u32_off(o_skip2)?
+        o_merged2: to_u32_off(o_merged2)?
+        o_tube_a: to_u32_off(o_tube_a)?
+        o_tube_b: to_u32_off(o_tube_b)?
+        o_dec2: to_u32_off(o_dec2)?
+        o_dec1: to_u32_off(o_dec1)?
+        o_skipl: to_u32_off(o_skipl)?
+        o_packed: to_u32_off(o_packed)?
+    }
+}
+
+/// NGX's endpoint-aligned exposure sampling grid extent.
+pub fn exposure_grid(render: u32, output: u32) -> u32 {
+    if output / 2u32 <= render {
+        std.num.max(output / 2u32, 1u32)
+    } else {
+        std.num.max(render / 2u32, 256u32)
+    }
+}
+
+priv fn motion_offset_axis(j: f32, pj: f32, s: f32) -> f32 {
+    if std.f32.is_finite(s) && std.f32.abs(s) > 1.0e-12f32 {
+        let d = (j - pj) / s
+        if std.f32.is_finite(d) { d } else { 0.0f32 }
+    } else {
+        0.0f32
+    }
+}
+
+/// Jitter-removal offset added to raw motion vectors before `motion_scale`
+/// when `MVJittered` is active and temporal history is valid (`!reset && !resize`).
+pub fn compute_motion_offset(
+    jitter: [f32; 2],
+    prev_jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    active: bool,
+) -> [f32; 2] {
+    if !active {
+        return [0.0f32, 0.0f32]
+    }
+    [
+        motion_offset_axis(jitter[0], prev_jitter[0], motion_scale[0]),
+        motion_offset_axis(jitter[1], prev_jitter[1], motion_scale[1]),
+    ]
+}

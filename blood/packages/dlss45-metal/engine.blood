@@ -1,0 +1,2001 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Caller-owned Metal 4 DLSS 4.5 (rrlite preset M / L) inference engine.
+///
+/// Zero global or TLS slots: every Metal object (pipelines, weights, dummy
+/// textures, layer-index constant buffer, and per-context history/scratch
+/// surfaces) is owned by `Engine` and released via idempotent `.destroy(dev)`.
+namespace dlss45_metal
+
+// Verified `MTLPixelFormat` values (identical across macOS & iOS Metal SDKs)
+// not re-exported by `port_metal4.consts`.
+priv const PIXEL_FORMAT_RGBA8_SNORM: u32 = 72u32
+priv const PIXEL_FORMAT_RGB10A2_UNORM: u32 = 90u32
+
+// ---------------------------------------------------------------------------
+// Resident Metal resource helpers
+// ---------------------------------------------------------------------------
+
+priv fn alloc_private_buf(
+    dev: metal_core.device.Device,
+    len: u64,
+    label: str,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let want = std.num.max(len, 256u64)
+    let opts = port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try { port_metal4.Buffer.new(dev.dev, want, opts, label)? } catch {
+        e => fail err_from_metal("allocate $len B buffer $label", e)
+    }
+    dev.add_resident(buf.handle())
+    buf
+}
+
+priv fn alloc_shared_buf(
+    dev: metal_core.device.Device,
+    bytes: [u8],
+    label: str,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let want = std.num.max(bytes.len(), 256u64)
+    let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+    let buf = try { port_metal4.Buffer.new(dev.dev, want, opts, label)? } catch {
+        e => fail err_from_metal("allocate $want B shared buffer $label", e)
+    }
+    if !bytes.is_empty() {
+        let wr = try buf.write(0u64, bytes)
+        if wr is .Err(e) {
+            port_metal4.release(buf.handle())
+            fail err_from_metal("write shared buffer $label", e)
+        }
+    }
+    dev.add_resident(buf.handle())
+    buf
+}
+
+priv fn alloc_tex2d(
+    dev: metal_core.device.Device,
+    w: u32,
+    h: u32,
+    fmt: u32,
+    storage: u32,
+    usage: u32,
+    label: str,
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let desc = port_metal4.TextureDesc {
+        texture_type: port_metal4.TEXTURE_TYPE_2D
+        pixel_format: fmt
+        width: std.num.max(w, 1u32)
+        height: std.num.max(h, 1u32)
+        depth: 1u32
+        mipmap_level_count: 1u32
+        sample_count: 1u32
+        array_length: 1u32
+        storage_mode: storage
+        usage: usage
+        hazard_tracking_mode: port_metal4.HAZARD_TRACKING_UNTRACKED
+        swizzle_rgba_packed: port_metal4.SWIZZLE_IDENTITY
+        has_swizzle: 0u32
+    }
+    let tex = try { port_metal4.Texture.new(dev.dev, desc, label)? } catch {
+        e => fail err_from_metal("allocate ${w}x${h} fmt=$fmt texture $label", e)
+    }
+    dev.add_resident(tex.handle())
+    tex
+}
+
+priv fn alloc_private_rw_tex(
+    dev: metal_core.device.Device,
+    w: u32,
+    h: u32,
+    fmt: u32,
+    label: str,
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    alloc_tex2d(
+        dev, w, h, fmt,
+        port_metal4.STORAGE_MODE_PRIVATE,
+        port_metal4.TEXTURE_USAGE_SHADER_READ | port_metal4.TEXTURE_USAGE_SHADER_WRITE,
+        label,
+    )?
+}
+
+priv fn retire_resident(
+    dev: metal_core.device.Device,
+    h: port_metal4.MtlHandle,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if !h.is_null() {
+        dev.remove_resident(h)
+        port_metal4.release(h)
+    }
+}
+
+priv fn retire_resident_list(
+    dev: metal_core.device.Device,
+    handles: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    for i in 0u64..handles.len() {
+        retire_resident(dev, handles[i])
+    }
+}
+
+priv fn release_list(handles: [port_metal4.MtlHandle]) needs { port_metal4.Metal4Ffi } {
+    for i in 0u64..handles.len() {
+        if !handles[i].is_null() {
+            port_metal4.release(handles[i])
+        }
+    }
+}
+
+/// Create an argument table sized for DLSS 4.5 kernels (`buffer(0..=4)`, `texture(0..=11)`).
+pub fn new_dlss45_table(
+    dev: port_metal4.Device,
+    label: str,
+) -> port_metal4.ArgumentTable needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    let flags = port_metal4.ArgumentTableFlags {
+        init_bindings: true
+        support_attr_strides: false
+    }
+    try { port_metal4.ArgumentTable.new_v2(dev, 5u32, 12u32, 0u32, flags, label)? } catch {
+        e => fail err_from_metal("newArgumentTable", e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-context temporal surfaces & LRU entry
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct CtxKey {
+    context_id: u64
+    out_w: u32
+    out_h: u32
+}
+
+priv struct RenderSurfaces {
+    max_rw: u32
+    max_rh: u32
+    mv_a: [port_metal4.Texture; 2]
+    mv_b: port_metal4.Texture
+    mv_c: port_metal4.Texture
+    feat: [port_metal4.Texture; 2]
+    gates: port_metal4.Texture
+    mix: port_metal4.Texture
+    cov: port_metal4.Texture
+}
+
+priv fn mk_tracked_rw_tex(
+    dev: metal_core.device.Device,
+    w: u32,
+    h: u32,
+    fmt: u32,
+    label: str,
+    mut created: Vec<port_metal4.MtlHandle>,
+) -> port_metal4.Texture needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let t = alloc_private_rw_tex(dev, w, h, fmt, label)?
+    created.push(t.handle())
+    t
+}
+
+priv fn RenderSurfaces.new(
+    dev: metal_core.device.Device,
+    max_rw: u32,
+    max_rh: u32,
+) -> RenderSurfaces needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(9u64)
+    let res = try {
+        let ma0 = mk_tracked_rw_tex(dev, max_rw, max_rh, port_metal4.PIXEL_FORMAT_RG16_FLOAT, "dlss45_mva0", mut created)?
+        let ma1 = mk_tracked_rw_tex(dev, max_rw, max_rh, port_metal4.PIXEL_FORMAT_RG16_FLOAT, "dlss45_mva1", mut created)?
+        let mvb = mk_tracked_rw_tex(dev, max_rw, max_rh, port_metal4.PIXEL_FORMAT_RG16_FLOAT, "dlss45_mvb", mut created)?
+        let mvc = mk_tracked_rw_tex(dev, max_rw, max_rh, port_metal4.PIXEL_FORMAT_RG16_FLOAT, "dlss45_mvc", mut created)?
+        let f0 = mk_tracked_rw_tex(dev, max_rw, max_rh, PIXEL_FORMAT_RGBA8_SNORM, "dlss45_feat0", mut created)?
+        let f1 = mk_tracked_rw_tex(dev, max_rw, max_rh, PIXEL_FORMAT_RGBA8_SNORM, "dlss45_feat1", mut created)?
+        let gates = mk_tracked_rw_tex(dev, max_rw, max_rh, port_metal4.PIXEL_FORMAT_RGBA8_UNORM, "dlss45_gates", mut created)?
+        let mix = mk_tracked_rw_tex(dev, max_rw, max_rh, port_metal4.PIXEL_FORMAT_RGBA8_UNORM, "dlss45_mix", mut created)?
+        let cov = mk_tracked_rw_tex(dev, max_rw, max_rh, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, "dlss45_cov", mut created)?
+        RenderSurfaces {
+            max_rw: max_rw
+            max_rh: max_rh
+            mv_a: [ma0, ma1]
+            mv_b: mvb
+            mv_c: mvc
+            feat: [f0, f1]
+            gates: gates
+            mix: mix
+            cov: cov
+        }
+    }
+    match res {
+        .Ok(s) => s
+        .Err(e) => {
+            retire_resident_list(dev, created)
+            fail e
+        }
+    }
+}
+
+priv fn RenderSurfaces.retire(
+    s: RenderSurfaces,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    retire_resident(dev, s.mv_a[0u64].handle())
+    retire_resident(dev, s.mv_a[1u64].handle())
+    retire_resident(dev, s.mv_b.handle())
+    retire_resident(dev, s.mv_c.handle())
+    retire_resident(dev, s.feat[0u64].handle())
+    retire_resident(dev, s.feat[1u64].handle())
+    retire_resident(dev, s.gates.handle())
+    retire_resident(dev, s.mix.handle())
+    retire_resident(dev, s.cov.handle())
+}
+
+priv struct Ctx {
+    key: CtxKey
+    scratch: port_metal4.Buffer
+    layout: ScratchLayout
+    has_skip_l: bool
+    render: RenderSurfaces
+    hist: [port_metal4.Texture; 2]
+    half: [port_metal4.Texture; 2]
+    hi_w: u32
+    hi_h: u32
+    half_w: u32
+    half_h: u32
+    flip: u64
+    initialized: bool
+    prev_jitter: [f32; 2]
+    frame: u32
+    last_render_size: [u32; 2]
+    last_preset: Preset
+    last_hdr: bool
+    last_game_exposure: bool
+    last_used: u64
+}
+
+priv fn Ctx.new(
+    dev: metal_core.device.Device,
+    key: CtxKey,
+    rw: u32,
+    rh: u32,
+    include_skip_l: bool,
+    tick: u64,
+) -> Ctx needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let eval_ow = div_ceil_u32(key.out_w, 2u32) * 2u32
+    let eval_oh = div_ceil_u32(key.out_h, 2u32) * 2u32
+    let hi_w = (eval_ow / 2u32) * 3u32
+    let hi_h = (eval_oh / 2u32) * 3u32
+    let half_w = div_ceil_u32(hi_w, 2u32)
+    let half_h = div_ceil_u32(hi_h, 2u32)
+    let layout = ScratchLayout.new(rw, rh, key.out_w, key.out_h, include_skip_l)?
+    let scratch = alloc_private_buf(dev, layout.total, "dlss45_scratch")?
+    let render = match (try RenderSurfaces.new(dev, rw, rh)) {
+        .Ok(r) => r
+        .Err(e) => {
+            retire_resident(dev, scratch.handle())
+            fail e
+        }
+    }
+    let htex: Vec<port_metal4.MtlHandle> = Vec.with_capacity(4u64)
+    let hi_res = try {
+        let h0 = mk_tracked_rw_tex(dev, hi_w, hi_h, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, "dlss45_hist0", mut htex)?
+        let h1 = mk_tracked_rw_tex(dev, hi_w, hi_h, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, "dlss45_hist1", mut htex)?
+        let q0 = mk_tracked_rw_tex(dev, half_w, half_h, PIXEL_FORMAT_RGB10A2_UNORM, "dlss45_half0", mut htex)?
+        let q1 = mk_tracked_rw_tex(dev, half_w, half_h, PIXEL_FORMAT_RGB10A2_UNORM, "dlss45_half1", mut htex)?
+        ([h0, h1], [q0, q1])
+    }
+    let (hist, half) = match hi_res {
+        .Ok(pair) => pair
+        .Err(e) => {
+            retire_resident_list(dev, htex)
+            render.retire(dev)
+            retire_resident(dev, scratch.handle())
+            fail e
+        }
+    }
+    Ctx {
+        key: key
+        scratch: scratch
+        layout: layout
+        has_skip_l: include_skip_l
+        render: render
+        hist: hist
+        half: half
+        hi_w: hi_w
+        hi_h: hi_h
+        half_w: half_w
+        half_h: half_h
+        flip: 0u64
+        initialized: false
+        prev_jitter: [0.0f32, 0.0f32]
+        frame: 0u32
+        last_render_size: [rw, rh]
+        last_preset: .M
+        last_hdr: true
+        last_game_exposure: false
+        last_used: tick
+    }
+}
+
+priv fn Ctx.retire(
+    c: Ctx,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    c.render.retire(dev)
+    retire_resident(dev, c.hist[0u64].handle())
+    retire_resident(dev, c.hist[1u64].handle())
+    retire_resident(dev, c.half[0u64].handle())
+    retire_resident(dev, c.half[1u64].handle())
+    retire_resident(dev, c.scratch.handle())
+}
+
+priv struct FrameBindings {
+    scratch: port_metal4.Buffer
+    layout: ScratchLayout
+    max_rw: u32
+    max_rh: u32
+    hi_w: u32
+    hi_h: u32
+    half_w: u32
+    half_h: u32
+    mv_a_prev: port_metal4.Texture
+    mv_a_curr: port_metal4.Texture
+    mv_b: port_metal4.Texture
+    mv_c: port_metal4.Texture
+    feat_prev: port_metal4.Texture
+    feat_curr: port_metal4.Texture
+    gates: port_metal4.Texture
+    mix: port_metal4.Texture
+    cov: port_metal4.Texture
+    hist_prev: port_metal4.Texture
+    hist_curr: port_metal4.Texture
+    half_prev: port_metal4.Texture
+    half_curr: port_metal4.Texture
+    reset_now: bool
+    frame_now: u32
+    prev_jitter: [f32; 2]
+    motion_offset: [f32; 2]
+}
+
+// ---------------------------------------------------------------------------
+// Compiled Metal 4 compute pipelines (MSL 4.1 -> 4.0 -> default, Safe/Precise)
+// ---------------------------------------------------------------------------
+
+priv struct CommonKernels {
+    exposure_reduce: port_metal4.ComputePipeline
+    exposure_final: port_metal4.ComputePipeline
+    enc0_m_exact_f: port_metal4.ComputePipeline
+    enc0_m_exact_d: port_metal4.ComputePipeline
+    dec0_m_exact: port_metal4.ComputePipeline
+    enc0_l_exact_f: port_metal4.ComputePipeline
+    enc0_l_exact_d: port_metal4.ComputePipeline
+    dec0_l_exact: port_metal4.ComputePipeline
+    layer_exact: port_metal4.ComputePipeline
+    post: port_metal4.ComputePipeline
+    down: port_metal4.ComputePipeline
+}
+
+priv fn CommonKernels.release_all(k: CommonKernels) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(k.exposure_reduce.handle())
+    port_metal4.release(k.exposure_final.handle())
+    port_metal4.release(k.enc0_m_exact_f.handle())
+    port_metal4.release(k.enc0_m_exact_d.handle())
+    port_metal4.release(k.dec0_m_exact.handle())
+    port_metal4.release(k.enc0_l_exact_f.handle())
+    port_metal4.release(k.enc0_l_exact_d.handle())
+    port_metal4.release(k.dec0_l_exact.handle())
+    port_metal4.release(k.layer_exact.handle())
+    port_metal4.release(k.post.handle())
+    port_metal4.release(k.down.handle())
+}
+
+@derive(Copy, Eq)
+priv struct LayerSet {
+    enc1: port_metal4.ComputePipeline
+    enc2: port_metal4.ComputePipeline
+    tube: port_metal4.ComputePipeline
+    dec2: port_metal4.ComputePipeline
+    dec1: port_metal4.ComputePipeline
+}
+
+priv fn LayerSet.for_index(ls: LayerSet, l: u64) -> port_metal4.ComputePipeline {
+    if l == 0u64 {
+        ls.enc1
+    } else if l == 1u64 {
+        ls.enc2
+    } else if l <= 7u64 {
+        ls.tube
+    } else if l == 8u64 {
+        ls.dec2
+    } else {
+        ls.dec1
+    }
+}
+
+priv struct MppKernels {
+    enc0_m_f: port_metal4.ComputePipeline
+    enc0_m_d: port_metal4.ComputePipeline
+    dec0_m: port_metal4.ComputePipeline
+    enc0_l_f: port_metal4.ComputePipeline
+    enc0_l_d: port_metal4.ComputePipeline
+    dec0_l: port_metal4.ComputePipeline
+    layers: LayerSet
+}
+
+priv fn MppKernels.release_all(k: MppKernels) needs { port_metal4.Metal4Ffi } {
+    port_metal4.release(k.enc0_m_f.handle())
+    port_metal4.release(k.enc0_m_d.handle())
+    port_metal4.release(k.dec0_m.handle())
+    port_metal4.release(k.enc0_l_f.handle())
+    port_metal4.release(k.enc0_l_d.handle())
+    port_metal4.release(k.dec0_l.handle())
+    port_metal4.release(k.layers.enc1.handle())
+    port_metal4.release(k.layers.enc2.handle())
+    port_metal4.release(k.layers.tube.handle())
+    port_metal4.release(k.layers.dec2.handle())
+    port_metal4.release(k.layers.dec1.handle())
+}
+
+priv struct Kernels {
+    common: CommonKernels
+    fast: Option<MppKernels>
+    fast_err: str
+    half: Option<MppKernels>
+    half_err: str
+    dummy_exposure_one: port_metal4.Texture
+    dummy_reactive_zero: port_metal4.Texture
+    layer_idx_buf: port_metal4.Buffer
+}
+
+priv fn Kernels.resolve_precision(
+    ks: Kernels,
+    req: Precision,
+    prefer_fp8: bool,
+) -> Precision fails { Dlss45Error } {
+    match req {
+        .Auto => {
+            if prefer_fp8 && ks.fast.is_some() {
+                .Fast
+            } else if ks.half.is_some() {
+                .Half
+            } else if ks.fast.is_some() {
+                .Fast
+            } else {
+                .Exact
+            }
+        }
+        .Fast => {
+            if ks.fast.is_some() {
+                .Fast
+            } else {
+                fail .UnsupportedPrecision { message: ks.fast_err.clone() }
+            }
+        }
+        .Half => {
+            if ks.half.is_some() {
+                .Half
+            } else {
+                fail .UnsupportedPrecision { message: ks.half_err.clone() }
+            }
+        }
+        .Exact => .Exact
+    }
+}
+
+priv fn Kernels.destroy(
+    ks: Kernels,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    ks.common.release_all()
+    if ks.fast is .Some(fk) { fk.release_all() }
+    if ks.half is .Some(hk) { hk.release_all() }
+    retire_resident(dev, ks.dummy_exposure_one.handle())
+    retire_resident(dev, ks.dummy_reactive_zero.handle())
+    retire_resident(dev, ks.layer_idx_buf.handle())
+}
+
+priv fn mk_pso_tg(
+    compiler: port_metal4.Compiler,
+    lib: port_metal4.Library,
+    name: str,
+    tx: u32,
+    ty: u32,
+    tz: u32,
+    mut created: Vec<port_metal4.MtlHandle>,
+) -> port_metal4.ComputePipeline needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    let total = tx * ty * tz
+    let opts = port_metal4.ComputePipelineOpts.defaults()
+    opts.max_total_threads_per_tg = total
+    opts.req_tg_x = tx
+    opts.req_tg_y = ty
+    opts.req_tg_z = tz
+    opts.tg_size_mult_exec_width = if (total % 32u32) == 0u32 { 1u32 } else { 0u32 }
+    let pso = try {
+        port_metal4.ComputePipeline.new_v2(
+            compiler,
+            port_metal4.Archive.null(),
+            port_metal4.PipelineSerializer.null(),
+            lib,
+            name,
+            opts,
+            name,
+        )?
+    } catch {
+        e => fail err_from_metal("PSO $name", e)
+    }
+    created.push(pso.handle())
+    pso
+}
+
+priv fn lib_has_function(
+    lib: port_metal4.Library,
+    name: str,
+) -> bool needs { port_metal4.Metal4Ffi } {
+    match (try lib.new_function(name)) {
+        .Ok(probe_fn) => {
+            port_metal4.release(probe_fn.handle())
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn compile_msl_library(
+    dev: port_metal4.Device,
+    src: str,
+) -> port_metal4.Library needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    // Explicitly force Safe/Precise math and IEEE RNE (`round_to_zero = false`)
+    // so Metal 4's default Relaxed/Fast mode cannot drop NaN/Inf guards,
+    // contract dithering, or fold `float(half(x))` round-trips.
+    let v41 = try port_metal4.Library.from_source(
+        dev, src, port_metal4.LANG_VERSION_4_1, port_metal4.MATH_MODE_SAFE, false,
+    )
+    if v41 is .Ok(lib) { return lib }
+    let v40 = try port_metal4.Library.from_source(
+        dev, src, port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false,
+    )
+    if v40 is .Ok(lib) { return lib }
+    try {
+        port_metal4.Library.from_source(
+            dev, src, port_metal4.LANG_VERSION_DEFAULT, port_metal4.MATH_MODE_SAFE, false,
+        )?
+    } catch {
+        e => fail err_from_metal("compile MSL failed", e)
+    }
+}
+
+priv fn compile_mpp_tier(
+    compiler: port_metal4.Compiler,
+    lib: port_metal4.Library,
+    is_fast: bool,
+) -> MppKernels needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(11u64)
+    let res = if is_fast {
+        try {
+            let e_mf = mk_pso_tg(compiler, lib, "dlss45_enc0_m_fast_f", 128u32, 1u32, 1u32, mut created)?
+            let e_md = mk_pso_tg(compiler, lib, "dlss45_enc0_m_fast_d", 128u32, 1u32, 1u32, mut created)?
+            let d_m = mk_pso_tg(compiler, lib, "dlss45_dec0_m_fast", 128u32, 1u32, 1u32, mut created)?
+            let e_lf = mk_pso_tg(compiler, lib, "dlss45_enc0_l_fast_f", 128u32, 1u32, 1u32, mut created)?
+            let e_ld = mk_pso_tg(compiler, lib, "dlss45_enc0_l_fast_d", 128u32, 1u32, 1u32, mut created)?
+            let d_l = mk_pso_tg(compiler, lib, "dlss45_dec0_l_fast", 128u32, 1u32, 1u32, mut created)?
+            let l_e1 = mk_pso_tg(compiler, lib, "dlss45_layer_fast_enc1", 128u32, 1u32, 1u32, mut created)?
+            let l_e2 = mk_pso_tg(compiler, lib, "dlss45_layer_fast_enc2", 128u32, 1u32, 1u32, mut created)?
+            let l_tb = mk_pso_tg(compiler, lib, "dlss45_layer_fast_tube", 128u32, 1u32, 1u32, mut created)?
+            let l_d2 = mk_pso_tg(compiler, lib, "dlss45_layer_fast_dec2", 128u32, 1u32, 1u32, mut created)?
+            let l_d1 = mk_pso_tg(compiler, lib, "dlss45_layer_fast_dec1", 128u32, 1u32, 1u32, mut created)?
+            MppKernels {
+                enc0_m_f: e_mf, enc0_m_d: e_md, dec0_m: d_m
+                enc0_l_f: e_lf, enc0_l_d: e_ld, dec0_l: d_l
+                layers: LayerSet { enc1: l_e1, enc2: l_e2, tube: l_tb, dec2: l_d2, dec1: l_d1 }
+            }
+        }
+    } else {
+        try {
+            let e_mf = mk_pso_tg(compiler, lib, "dlss45_enc0_m_half_f", 128u32, 1u32, 1u32, mut created)?
+            let e_md = mk_pso_tg(compiler, lib, "dlss45_enc0_m_half_d", 128u32, 1u32, 1u32, mut created)?
+            let d_m = mk_pso_tg(compiler, lib, "dlss45_dec0_m_half", 128u32, 1u32, 1u32, mut created)?
+            let e_lf = mk_pso_tg(compiler, lib, "dlss45_enc0_l_half_f", 128u32, 1u32, 1u32, mut created)?
+            let e_ld = mk_pso_tg(compiler, lib, "dlss45_enc0_l_half_d", 128u32, 1u32, 1u32, mut created)?
+            let d_l = mk_pso_tg(compiler, lib, "dlss45_dec0_l_half", 128u32, 1u32, 1u32, mut created)?
+            let l_e1 = mk_pso_tg(compiler, lib, "dlss45_layer_half_enc1", 128u32, 1u32, 1u32, mut created)?
+            let l_e2 = mk_pso_tg(compiler, lib, "dlss45_layer_half_enc2", 128u32, 1u32, 1u32, mut created)?
+            let l_tb = mk_pso_tg(compiler, lib, "dlss45_layer_half_tube", 64u32, 1u32, 1u32, mut created)?
+            let l_d2 = mk_pso_tg(compiler, lib, "dlss45_layer_half_dec2", 128u32, 1u32, 1u32, mut created)?
+            let l_d1 = mk_pso_tg(compiler, lib, "dlss45_layer_half_dec1", 128u32, 1u32, 1u32, mut created)?
+            MppKernels {
+                enc0_m_f: e_mf, enc0_m_d: e_md, dec0_m: d_m
+                enc0_l_f: e_lf, enc0_l_d: e_ld, dec0_l: d_l
+                layers: LayerSet { enc1: l_e1, enc2: l_e2, tube: l_tb, dec2: l_d2, dec1: l_d1 }
+            }
+        }
+    }
+    match res {
+        .Ok(k) => k
+        .Err(e) => {
+            release_list(created)
+            fail e
+        }
+    }
+}
+
+priv fn build_layer_idx_bytes() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(10u64 * PARAM_STRIDE)
+    for i in 0u64..10u64 {
+        out.push_u32_le(i.to_u32())
+        push_zero_bytes(mut out, PARAM_STRIDE - 4u64)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn Kernels.compile(
+    dev: metal_core.device.Device,
+) -> Kernels needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let pool = port_metal4.pool_push()
+    defer port_metal4.pool_pop(pool)
+
+    let src = combined_msl_source()
+    let lib = compile_msl_library(dev.dev, src)?
+    defer port_metal4.release(lib.handle())
+    let compiler = try { port_metal4.Compiler.new(dev.dev)? } catch {
+        e => fail err_from_metal("newCompiler", e)
+    }
+    defer port_metal4.release(compiler.handle())
+
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(11u64)
+    let common_res = try {
+        let er = mk_pso_tg(compiler, lib, "dlss45_exposure_reduce", 256u32, 1u32, 1u32, mut created)?
+        let ef = mk_pso_tg(compiler, lib, "dlss45_exposure_final", 256u32, 1u32, 1u32, mut created)?
+        let e_mf = mk_pso_tg(compiler, lib, "dlss45_enc0_m_exact_f", 64u32, 1u32, 1u32, mut created)?
+        let e_md = mk_pso_tg(compiler, lib, "dlss45_enc0_m_exact_d", 64u32, 1u32, 1u32, mut created)?
+        let d_m = mk_pso_tg(compiler, lib, "dlss45_dec0_m_exact", 64u32, 1u32, 1u32, mut created)?
+        let e_lf = mk_pso_tg(compiler, lib, "dlss45_enc0_l_exact_f", 256u32, 1u32, 1u32, mut created)?
+        let e_ld = mk_pso_tg(compiler, lib, "dlss45_enc0_l_exact_d", 256u32, 1u32, 1u32, mut created)?
+        let d_l = mk_pso_tg(compiler, lib, "dlss45_dec0_l_exact", 256u32, 1u32, 1u32, mut created)?
+        let le = mk_pso_tg(compiler, lib, "dlss45_layer_exact", 256u32, 1u32, 1u32, mut created)?
+        let post = mk_pso_tg(compiler, lib, "dlss45_post", 128u32, 1u32, 1u32, mut created)?
+        let down = mk_pso_tg(compiler, lib, "dlss45_down", 16u32, 16u32, 1u32, mut created)?
+        CommonKernels {
+            exposure_reduce: er, exposure_final: ef
+            enc0_m_exact_f: e_mf, enc0_m_exact_d: e_md, dec0_m_exact: d_m
+            enc0_l_exact_f: e_lf, enc0_l_exact_d: e_ld, dec0_l_exact: d_l
+            layer_exact: le, post: post, down: down
+        }
+    }
+    let common = match common_res {
+        .Ok(c) => c
+        .Err(e) => {
+            release_list(created)
+            fail e
+        }
+    }
+    let (fast, fast_err): (Option<MppKernels>, str) = if lib_has_function(lib, "dlss45_layer_fast_enc1") {
+        match (try compile_mpp_tier(compiler, lib, true)) {
+            .Ok(k) => (.Some(k), "")
+            .Err(e) => (.None, e.message())
+        }
+    } else {
+        (.None, "dlss45: fast MPP FP8 E4M3 kernels require Metal 4.1 (macOS/iOS 27+)")
+    }
+    let (half, half_err): (Option<MppKernels>, str) = if lib_has_function(lib, "dlss45_layer_half_enc1") {
+        match (try compile_mpp_tier(compiler, lib, false)) {
+            .Ok(k) => (.Some(k), "")
+            .Err(e) => (.None, e.message())
+        }
+    } else {
+        (.None, "dlss45: half MPP kernels require Metal 4.0+ (__HAVE_TENSOR__)")
+    }
+
+    let aux: Vec<port_metal4.MtlHandle> = Vec.with_capacity(3u64)
+    let aux_res = try {
+        let dummy_exp = alloc_tex2d(
+            dev, 1u32, 1u32, port_metal4.PIXEL_FORMAT_R16_FLOAT,
+            port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ,
+            "dlss45_dummy_exposure_one",
+        )?
+        aux.push(dummy_exp.handle())
+        let one_h = f16_bits(1.0f32)
+        let one_bytes: [u8; 2] = [(one_h & 0xFFu16).to_u8(), (one_h >> 8u16).to_u8()]
+        try { dummy_exp.replace_region(0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 0u32, 0u32, one_bytes, 2u64, 0u64)? } catch {
+            e => fail err_from_metal("upload dummy exposure", e)
+        }
+        let dummy_react = alloc_tex2d(
+            dev, 1u32, 1u32, port_metal4.PIXEL_FORMAT_R8_UNORM,
+            port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ,
+            "dlss45_dummy_reactive_zero",
+        )?
+        aux.push(dummy_react.handle())
+        let zero_byte: [u8; 1] = [0u8]
+        try { dummy_react.replace_region(0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 0u32, 0u32, zero_byte, 1u64, 0u64)? } catch {
+            e => fail err_from_metal("upload dummy reactive", e)
+        }
+        let idx_bytes = build_layer_idx_bytes()
+        let idx_buf = alloc_shared_buf(dev, idx_bytes, "dlss45_layer_idx")?
+        aux.push(idx_buf.handle())
+        (dummy_exp, dummy_react, idx_buf)
+    }
+    let (dummy_exp, dummy_react, idx_buf) = match aux_res {
+        .Ok(triple) => triple
+        .Err(e) => {
+            retire_resident_list(dev, aux)
+            common.release_all()
+            if fast is .Some(fk) { fk.release_all() }
+            if half is .Some(hk) { hk.release_all() }
+            fail e
+        }
+    }
+    Kernels {
+        common: common
+        fast: fast
+        fast_err: fast_err
+        half: half
+        half_err: half_err
+        dummy_exposure_one: dummy_exp
+        dummy_reactive_zero: dummy_react
+        layer_idx_buf: idx_buf
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Uploaded GPU preset weights (lazy `w16x` widening for `Precision.Half`)
+// ---------------------------------------------------------------------------
+
+priv struct GpuPreset {
+    preset: Preset
+    constants: ModelConstants
+    layers: Vec<GpuLayer>
+    enc0_w: u32
+    enc0_b: u32
+    dec0_w: u32
+    dec0_b: u32
+    emb_w1: u32
+    emb_b1: u32
+    emb_w2: u32
+    emb_b2: u32
+    dither: u32
+    w8_len: u64
+    w16_len: u64
+    w8_buf: port_metal4.Buffer
+    w16_buf: port_metal4.Buffer
+    w16x_buf: port_metal4.Buffer
+}
+
+priv fn GpuPreset.from_weights(
+    dev: metal_core.device.Device,
+    w: Dlss45Weights,
+) -> GpuPreset needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    if w.layers.len() != 12u64 {
+        fail .InvalidArgument { message: "dlss45: weights.layers must have length 12" }
+    }
+    let tag = w.preset.as_str()
+    let w8_buf = alloc_shared_buf(dev, w.w8, "dlss45_${tag}_w8")?
+    let w16_bytes = u16_slice_to_le_bytes(w.w16)
+    let w16_buf = match (try alloc_shared_buf(dev, w16_bytes, "dlss45_${tag}_w16")) {
+        .Ok(b) => b
+        .Err(e) => {
+            retire_resident(dev, w8_buf.handle())
+            fail e
+        }
+    }
+    GpuPreset {
+        preset: w.preset
+        constants: w.constants
+        layers: w.layers.clone()
+        enc0_w: w.enc0_w
+        enc0_b: w.enc0_b
+        dec0_w: w.dec0_w
+        dec0_b: w.dec0_b
+        emb_w1: w.emb_w1
+        emb_b1: w.emb_b1
+        emb_w2: w.emb_w2
+        emb_b2: w.emb_b2
+        dither: w.dither
+        w8_len: w.w8.len()
+        w16_len: w16_bytes.len()
+        w8_buf: w8_buf
+        w16_buf: w16_buf
+        w16x_buf: port_metal4.Buffer.null()
+    }
+}
+
+priv fn GpuPreset.ensure_w16x(
+    mut gp: GpuPreset,
+    dev: metal_core.device.Device,
+) -> port_metal4.Buffer needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    if !gp.w16x_buf.is_null() {
+        return gp.w16x_buf
+    }
+    let src_b = std.bytes.Bytes.with_capacity(gp.w8_len)
+    push_zero_bytes(mut src_b, gp.w8_len)
+    let src = std.bytes.Bytes.into_vec(move src_b)
+    if gp.w8_len > 0u64 {
+        try { gp.w8_buf.read(0u64, mut src)? } catch {
+            e => fail err_from_metal("read w8 for FP16 widening", e)
+        }
+    }
+    let wide_bytes = widen_w8_slice_to_f16_le_bytes(src)
+    let buf = alloc_shared_buf(dev, wide_bytes, "dlss45_${gp.preset.as_str()}_w16x")?
+    gp.w16x_buf = buf
+    buf
+}
+
+priv fn GpuPreset.retire(
+    gp: GpuPreset,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    retire_resident(dev, gp.w8_buf.handle())
+    retire_resident(dev, gp.w16_buf.handle())
+    retire_resident(dev, gp.w16x_buf.handle())
+}
+
+// ---------------------------------------------------------------------------
+// Public configuration, frame input, prepared frame, and Engine
+// ---------------------------------------------------------------------------
+
+/// Runtime DLSS 4.5 configuration (zero paths / zero env reads so `caps: []` holds).
+@derive(Copy, Eq, Show)
+pub struct Dlss45Config {
+    pub preset_mode: PresetMode
+    pub precision: Precision
+    pub exposure_mode: ExposureMode
+    pub use_reactive: bool
+}
+
+pub fn Dlss45Config.defaults() -> Dlss45Config {
+    Dlss45Config {
+        preset_mode: .Auto
+        precision: .Auto
+        exposure_mode: .Auto
+        use_reactive: true
+    }
+}
+
+/// Per-frame GPU inputs passed to `Engine.prepare_frame` / `Engine.encode_frame`.
+/// Intentionally omits `@derive(Copy)` (`> 64 B`).
+pub struct FrameInput {
+    pub context_id: u64
+    pub render_w: u32
+    pub render_h: u32
+    pub out_w: u32
+    pub out_h: u32
+    pub color: port_metal4.Texture
+    pub depth: port_metal4.Texture
+    pub depth_is_depth: bool
+    pub motion: port_metal4.Texture
+    pub exposure: Option<port_metal4.Texture>
+    pub reactive: Option<port_metal4.Texture>
+    pub out_tex: port_metal4.Texture
+    pub color_origin: [i32; 2]
+    pub depth_origin: [i32; 2]
+    pub motion_origin: [i32; 2]
+    pub reactive_origin: [i32; 2]
+    pub reactive_size: [u32; 2]
+    pub out_origin: [i32; 2]
+    pub jitter: [f32; 2]
+    pub motion_scale: [f32; 2]
+    pub pre_exposure: f32
+    pub exposure_scale: f32
+    pub auto_exposure: bool
+    pub reset: bool
+    pub depth_reversed: bool
+    pub display_motion: bool
+    pub jittered_motion: bool
+    pub hdr: bool
+    pub srgb_out: bool
+    pub render_preset: u32
+    pub preset_override: Option<Preset>
+}
+
+/// Prepared frame state returned by `Engine.prepare_frame` so callers (such as
+/// `d3d12_extras`) can upload `params_bytes` (1,664 B, 256-byte aligned) using
+/// their own command-list upload ring before calling `Engine.encode_prepared`.
+pub struct PreparedFrame {
+    pub params_bytes: Vec<u8>
+    pub preset: Preset
+    pub precision: Precision
+    priv render_w: u32
+    priv render_h: u32
+    priv out_w: u32
+    priv out_h: u32
+    priv gw: u32
+    priv gh: u32
+    priv tw: u32
+    priv th: u32
+    priv exp_bx: u32
+    priv exp_by: u32
+    priv hdr: bool
+    priv depth_is_depth: bool
+    priv has_exposure: bool
+    priv has_reactive: bool
+    priv layer_w: [u32; 12]
+    priv layer_h: [u32; 12]
+    priv layer_sx: [u32; 12]
+    priv layer_sy: [u32; 12]
+    priv color: port_metal4.Texture
+    priv depth: port_metal4.Texture
+    priv motion: port_metal4.Texture
+    priv exposure: port_metal4.Texture
+    priv reactive: port_metal4.Texture
+    priv out_tex: port_metal4.Texture
+    priv w8_buf: port_metal4.Buffer
+    priv w16_buf: port_metal4.Buffer
+    priv w_layer_buf: port_metal4.Buffer
+    priv fb: FrameBindings
+}
+
+/// Caller-owned DLSS 4.5 Metal 4 inference engine (zero global/TLS slots).
+///
+/// Call `engine.destroy(dev)` once the referencing GPU work completes (idempotent).
+pub struct Engine {
+    priv dll_sha256: str
+    priv preset_mode: PresetMode
+    priv precision: Precision
+    pub exposure_mode: ExposureMode
+    pub use_reactive: bool
+    priv prefer_fp8: bool
+    priv kernels: Option<Kernels>
+    priv preset_m: Option<GpuPreset>
+    priv preset_l: Option<GpuPreset>
+    priv pending_l: Option<Dlss45Weights>
+    priv contexts: Vec<Ctx>
+    priv use_tick: u64
+    priv destroyed: bool
+}
+
+/// Validate `dll_bytes` eagerly, compile Metal 4 pipelines, and upload the
+/// initial preset (`M` when `preset_mode` is `.Auto`). For `.Auto`, preset `L`
+/// weights are extracted in the same scan (~1.6 MiB) and uploaded lazily to GPU
+/// memory on first request so callers do not need to retain the ~71 MiB DLL.
+pub fn Engine.from_bytes(
+    dev: metal_core.device.Device,
+    dll_bytes: [u8],
+    cfg: Dlss45Config,
+) -> Engine needs { Dlss45Sys } fails { Dlss45Error } {
+    let ks = Kernels.compile(dev)?
+    let prefer_fp8 = dev.has_neural_accelerators()
+    if (try ks.resolve_precision(cfg.precision, prefer_fp8)) is .Err(e) {
+        ks.destroy(dev)
+        fail e
+    }
+    let load_res: Result<(str, Option<GpuPreset>, Option<GpuPreset>, Option<Dlss45Weights>), Dlss45Error> = match cfg.preset_mode {
+        .Fixed(p) => {
+            try {
+                let w = load_bytes(dll_bytes, p)?
+                let sha = w.dll_sha256.clone()
+                let gp = GpuPreset.from_weights(dev, w)?
+                match p {
+                    .M => (sha, .Some(gp), .None, .None)
+                    .L => (sha, .None, .Some(gp), .None)
+                }
+            }
+        }
+        .Auto => {
+            try {
+                let (wm, wl) = load_bytes_both(dll_bytes)?
+                let sha = wm.dll_sha256.clone()
+                let gpm = GpuPreset.from_weights(dev, wm)?
+                (sha, .Some(gpm), .None, .Some(wl))
+            }
+        }
+    }
+    let (sha, pm, pl, pending_l) = match load_res {
+        .Ok(tuple) => tuple
+        .Err(e) => {
+            ks.destroy(dev)
+            fail e
+        }
+    }
+    Engine {
+        dll_sha256: sha
+        preset_mode: cfg.preset_mode
+        precision: cfg.precision
+        exposure_mode: cfg.exposure_mode
+        use_reactive: cfg.use_reactive
+        prefer_fp8: prefer_fp8
+        kernels: .Some(ks)
+        preset_m: pm
+        preset_l: pl
+        pending_l: pending_l
+        contexts: []
+        use_tick: 1u64
+        destroyed: false
+    }
+}
+
+/// Construct an `Engine` from pre-extracted (or synthetic) CPU-side weights.
+pub fn Engine.from_weights(
+    dev: metal_core.device.Device,
+    m_opt: Option<Dlss45Weights>,
+    l_opt: Option<Dlss45Weights>,
+    preset_mode: PresetMode,
+    precision: Precision,
+) -> Engine needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let ks = Kernels.compile(dev)?
+    let prefer_fp8 = dev.has_neural_accelerators()
+    if (try ks.resolve_precision(precision, prefer_fp8)) is .Err(e) {
+        ks.destroy(dev)
+        fail e
+    }
+    let pm: Option<GpuPreset> = match m_opt {
+        .Some(w) => {
+            match (try GpuPreset.from_weights(dev, w)) {
+                .Ok(gp) => .Some(gp)
+                .Err(e) => {
+                    ks.destroy(dev)
+                    fail e
+                }
+            }
+        }
+        .None => .None
+    }
+    let pl: Option<GpuPreset> = match l_opt {
+        .Some(w) => {
+            match (try GpuPreset.from_weights(dev, w)) {
+                .Ok(gp) => .Some(gp)
+                .Err(e) => {
+                    if pm is .Some(gpm) { gpm.retire(dev) }
+                    ks.destroy(dev)
+                    fail e
+                }
+            }
+        }
+        .None => .None
+    }
+    Engine {
+        dll_sha256: "synthetic"
+        preset_mode: preset_mode
+        precision: precision
+        exposure_mode: .Auto
+        use_reactive: true
+        prefer_fp8: prefer_fp8
+        kernels: .Some(ks)
+        preset_m: pm
+        preset_l: pl
+        pending_l: .None
+        contexts: []
+        use_tick: 1u64
+        destroyed: false
+    }
+}
+
+/// Idempotently release every Metal pipeline, buffer, texture, and cached
+/// context owned by `e`. Caller must ensure referencing GPU work has finished.
+pub fn Engine.destroy(
+    mut e: Engine,
+    dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if e.destroyed { return }
+    e.destroyed = true
+    let empty_ctxs: Vec<Ctx> = []
+    let ctxs = std.mem.replace(mut e.contexts, move empty_ctxs)
+    for i in 0u64..ctxs.len() {
+        ctxs[i].retire(dev)
+    }
+    if std.mem.replace(mut e.preset_m, .None) is .Some(pm) {
+        pm.retire(dev)
+    }
+    if std.mem.replace(mut e.preset_l, .None) is .Some(pl) {
+        pl.retire(dev)
+    }
+    e.pending_l = .None
+    if std.mem.replace(mut e.kernels, .None) is .Some(ks) {
+        ks.destroy(dev)
+    }
+}
+
+pub fn Engine.is_destroyed(e: Engine) -> bool {
+    e.destroyed
+}
+
+pub fn Engine.dll_sha256(e: Engine) -> str {
+    e.dll_sha256.clone()
+}
+
+pub fn Engine.preset_mode(e: Engine) -> PresetMode {
+    e.preset_mode
+}
+
+pub fn Engine.precision(e: Engine) -> Precision {
+    e.precision
+}
+
+pub fn Engine.set_preset_mode(mut e: Engine, mode: PresetMode) {
+    e.preset_mode = mode
+}
+
+pub fn Engine.set_precision(mut e: Engine, precision: Precision) {
+    e.precision = precision
+}
+
+pub fn Engine.has_fast_kernels(e: Engine) -> bool {
+    if e.kernels is .Some(ks) { ks.fast.is_some() } else { false }
+}
+
+pub fn Engine.has_half_kernels(e: Engine) -> bool {
+    if e.kernels is .Some(ks) { ks.half.is_some() } else { false }
+}
+
+pub fn Engine.resolve_precision(e: Engine, req: Precision) -> Precision fails { Dlss45Error } {
+    if e.destroyed {
+        fail .Destroyed { message: "dlss45: engine has been destroyed" }
+    }
+    let .Some(ks) = e.kernels else {
+        fail .Destroyed { message: "dlss45: engine has been destroyed" }
+    }
+    ks.resolve_precision(req, e.prefer_fp8)?
+}
+
+pub fn Engine.effective_precision(e: Engine) -> Precision fails { Dlss45Error } {
+    e.resolve_precision(e.precision)?
+}
+
+/// Upload (or replace) CPU-side weights for `weights.preset`.
+pub fn Engine.load_preset_weights(
+    mut e: Engine,
+    dev: metal_core.device.Device,
+    weights: Dlss45Weights,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    if e.destroyed {
+        fail .Destroyed { message: "dlss45: engine has been destroyed" }
+    }
+    let preset = weights.preset
+    let gp = GpuPreset.from_weights(dev, weights)?
+    match preset {
+        .M => {
+            if std.mem.replace(mut e.preset_m, .Some(gp)) is .Some(old) {
+                old.retire(dev)
+            }
+        }
+        .L => {
+            e.pending_l = .None
+            if std.mem.replace(mut e.preset_l, .Some(gp)) is .Some(old) {
+                old.retire(dev)
+            }
+        }
+    }
+}
+
+priv fn ensure_preset_uploaded(
+    mut e: Engine,
+    dev: metal_core.device.Device,
+    preset: Preset,
+    need_w16x: bool,
+) -> (GpuPresetSnapshot, port_metal4.Buffer) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    match preset {
+        .M => {
+            let .Some(gp) = std.mem.replace(mut e.preset_m, .None) else {
+                fail .MissingModel { message: "dlss45: preset M weights not loaded" }
+            }
+            let w16x_res: Result<port_metal4.Buffer, Dlss45Error> = if need_w16x {
+                try gp.ensure_w16x(dev)
+            } else {
+                .Ok(port_metal4.Buffer.null())
+            }
+            let snap = GpuPresetSnapshot.from(gp)
+            e.preset_m = .Some(gp)
+            match w16x_res {
+                .Ok(b) => (snap, b)
+                .Err(err) => fail err
+            }
+        }
+        .L => {
+            if e.preset_l.is_none() {
+                if std.mem.replace(mut e.pending_l, .None) is .Some(wl) {
+                    let uploaded = try GpuPreset.from_weights(dev, wl)
+                    match uploaded {
+                        .Ok(gp) => { e.preset_l = .Some(gp) }
+                        .Err(err) => { fail err }
+                    }
+                }
+            }
+            let .Some(gp) = std.mem.replace(mut e.preset_l, .None) else {
+                fail .MissingModel { message: "dlss45: preset L weights not loaded" }
+            }
+            let w16x_res: Result<port_metal4.Buffer, Dlss45Error> = if need_w16x {
+                try gp.ensure_w16x(dev)
+            } else {
+                .Ok(port_metal4.Buffer.null())
+            }
+            let snap = GpuPresetSnapshot.from(gp)
+            e.preset_l = .Some(gp)
+            match w16x_res {
+                .Ok(b) => (snap, b)
+                .Err(err) => fail err
+            }
+        }
+    }
+}
+
+priv struct GpuPresetSnapshot {
+    constants: ModelConstants
+    layers: Vec<GpuLayer>
+    enc0_w: u32
+    enc0_b: u32
+    dec0_w: u32
+    dec0_b: u32
+    emb_w1: u32
+    emb_b1: u32
+    emb_w2: u32
+    emb_b2: u32
+    dither: u32
+    w8_len: u64
+    w16_len: u64
+    w8_buf: port_metal4.Buffer
+    w16_buf: port_metal4.Buffer
+}
+
+priv fn GpuPresetSnapshot.from(gp: GpuPreset) -> GpuPresetSnapshot {
+    GpuPresetSnapshot {
+        constants: gp.constants
+        layers: gp.layers.clone()
+        enc0_w: gp.enc0_w
+        enc0_b: gp.enc0_b
+        dec0_w: gp.dec0_w
+        dec0_b: gp.dec0_b
+        emb_w1: gp.emb_w1
+        emb_b1: gp.emb_b1
+        emb_w2: gp.emb_w2
+        emb_b2: gp.emb_b2
+        dither: gp.dither
+        w8_len: gp.w8_len
+        w16_len: gp.w16_len
+        w8_buf: gp.w8_buf
+        w16_buf: gp.w16_buf
+    }
+}
+
+/// Ensure `preset` is uploaded and return its resident weight footprint in bytes
+/// for the given resolved `eff_prec`.
+pub fn Engine.preset_weight_bytes(
+    mut e: Engine,
+    dev: metal_core.device.Device,
+    preset: Preset,
+    eff_prec: Precision,
+) -> u64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    if e.destroyed {
+        fail .Destroyed { message: "dlss45: engine has been destroyed" }
+    }
+    let (snap, _) = ensure_preset_uploaded(mut e, dev, preset, eff_prec == .Half)?
+    let extra: u64 = if eff_prec == .Half { snap.w8_len * 2u64 } else { 0u64 }
+    snap.w8_len + snap.w16_len + extra
+}
+
+/// Evict all cached temporal history and scratch surfaces for `context_id`.
+pub fn Engine.evict_context(
+    mut e: Engine,
+    dev: metal_core.device.Device,
+    context_id: u64,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    let i: u64 = 0u64
+    while i < e.contexts.len() {
+        if e.contexts[i].key.context_id == context_id {
+            if (try e.contexts.swap_remove(i)) is .Ok(old) {
+                old.retire(dev)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Number of currently cached `(context_id, out_w, out_h)` contexts (`<= MAX_CONTEXTS`).
+pub fn Engine.context_count(e: Engine) -> u64 {
+    e.contexts.len()
+}
+
+/// Return `(max_rw, max_rh, scratch_bytes)` for a cached context, or `.None`.
+pub fn Engine.context_capacity(
+    e: Engine,
+    context_id: u64,
+    ow: u32,
+    oh: u32,
+) -> Option<(u32, u32, u64)> {
+    let key = CtxKey { context_id: context_id, out_w: ow, out_h: oh }
+    for i in 0u64..e.contexts.len() {
+        if e.contexts[i].key == key {
+            return .Some((e.contexts[i].render.max_rw, e.contexts[i].render.max_rh, e.contexts[i].layout.total))
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn wrapping_inc_u32(v: u32) -> u32 {
+    v + 1u32
+}
+
+priv fn acquire_context(
+    mut e: Engine,
+    dev: metal_core.device.Device,
+    context_id: u64,
+    rw: u32,
+    rh: u32,
+    ow: u32,
+    oh: u32,
+    preset: Preset,
+    hdr: bool,
+    use_game_exposure: bool,
+    reset: bool,
+    jitter: [f32; 2],
+    motion_scale: [f32; 2],
+    jittered_motion: bool,
+) -> FrameBindings needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let include_skip_l = preset == .L
+    let key = CtxKey { context_id: context_id, out_w: ow, out_h: oh }
+    let tick = e.use_tick
+    e.use_tick += 1u64
+
+    let found_idx: Option<u64> = .None
+    for i in 0u64..e.contexts.len() {
+        if e.contexts[i].key == key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+
+    let idx: u64 = match found_idx {
+        .Some(i) => {
+            let grow_render = rw > e.contexts[i].render.max_rw || rh > e.contexts[i].render.max_rh
+            let need_skip_l_upgrade = include_skip_l && !e.contexts[i].has_skip_l
+            if grow_render || need_skip_l_upgrade {
+                let new_max_rw = std.num.max(e.contexts[i].render.max_rw, rw)
+                let new_max_rh = std.num.max(e.contexts[i].render.max_rh, rh)
+                let new_skip_l = e.contexts[i].has_skip_l || include_skip_l
+                let new_layout = ScratchLayout.new(new_max_rw, new_max_rh, ow, oh, new_skip_l)?
+                if new_layout.total > e.contexts[i].scratch.length() {
+                    let new_buf = alloc_private_buf(dev, new_layout.total, "dlss45_scratch")?
+                    let old_buf = std.mem.replace(mut e.contexts[i].scratch, new_buf)
+                    retire_resident(dev, old_buf.handle())
+                }
+                if grow_render {
+                    let new_render = RenderSurfaces.new(dev, new_max_rw, new_max_rh)?
+                    let old_render = std.mem.replace(mut e.contexts[i].render, move new_render)
+                    old_render.retire(dev)
+                    e.contexts[i].initialized = false
+                }
+                e.contexts[i].layout = new_layout
+                e.contexts[i].has_skip_l = new_skip_l
+            }
+            i
+        }
+        .None => {
+            while e.contexts.len() >= MAX_CONTEXTS {
+                let lru_idx: u64 = 0u64
+                let lru_tick = e.contexts[0u64].last_used
+                for j in 1u64..e.contexts.len() {
+                    if e.contexts[j].last_used < lru_tick {
+                        lru_tick = e.contexts[j].last_used
+                        lru_idx = j
+                    }
+                }
+                if (try e.contexts.swap_remove(lru_idx)) is .Ok(old) {
+                    old.retire(dev)
+                }
+            }
+            let fresh = Ctx.new(dev, key, rw, rh, include_skip_l, tick)?
+            e.contexts.push(move fresh)
+            e.contexts.len() - 1u64
+        }
+    }
+
+    let resized = e.contexts[idx].last_render_size[0u64] != rw || e.contexts[idx].last_render_size[1u64] != rh
+    let mode_changed = e.contexts[idx].last_preset != preset
+        || e.contexts[idx].last_hdr != hdr
+        || e.contexts[idx].last_game_exposure != use_game_exposure
+    let reset_now = reset || !e.contexts[idx].initialized || resized || mode_changed
+    let frame_now = e.contexts[idx].frame & 7u32
+    let prev_jitter = e.contexts[idx].prev_jitter
+    let motion_offset = compute_motion_offset(jitter, prev_jitter, motion_scale, jittered_motion && !reset_now)
+    let prev = e.contexts[idx].flip
+    let curr = prev ^ 1u64
+
+    e.contexts[idx].prev_jitter = jitter
+    e.contexts[idx].frame = wrapping_inc_u32(e.contexts[idx].frame)
+    e.contexts[idx].flip = curr
+    e.contexts[idx].initialized = true
+    e.contexts[idx].last_render_size = [rw, rh]
+    e.contexts[idx].last_preset = preset
+    e.contexts[idx].last_hdr = hdr
+    e.contexts[idx].last_game_exposure = use_game_exposure
+    e.contexts[idx].last_used = tick
+
+    FrameBindings {
+        scratch: e.contexts[idx].scratch
+        layout: e.contexts[idx].layout
+        max_rw: e.contexts[idx].render.max_rw
+        max_rh: e.contexts[idx].render.max_rh
+        hi_w: e.contexts[idx].hi_w
+        hi_h: e.contexts[idx].hi_h
+        half_w: e.contexts[idx].half_w
+        half_h: e.contexts[idx].half_h
+        mv_a_prev: e.contexts[idx].render.mv_a[prev]
+        mv_a_curr: e.contexts[idx].render.mv_a[curr]
+        mv_b: e.contexts[idx].render.mv_b
+        mv_c: e.contexts[idx].render.mv_c
+        feat_prev: e.contexts[idx].render.feat[prev]
+        feat_curr: e.contexts[idx].render.feat[curr]
+        gates: e.contexts[idx].render.gates
+        mix: e.contexts[idx].render.mix
+        cov: e.contexts[idx].render.cov
+        hist_prev: e.contexts[idx].hist[prev]
+        hist_curr: e.contexts[idx].hist[curr]
+        half_prev: e.contexts[idx].half[prev]
+        half_curr: e.contexts[idx].half[curr]
+        reset_now: reset_now
+        frame_now: frame_now
+        prev_jitter: prev_jitter
+        motion_offset: motion_offset
+    }
+}
+
+priv fn bool_u32(v: bool) -> u32 {
+    if v { 1u32 } else { 0u32 }
+}
+
+/// Validate dimensions, acquire/grow the LRU temporal context, ensure weights
+/// (and `w16x` for `Half`) are resident, and serialize the 1,664-byte `Dlss45Params`.
+pub fn Engine.prepare_frame(
+    mut e: Engine,
+    dev: metal_core.device.Device,
+    input: FrameInput,
+    precision_override: Option<Precision>,
+) -> PreparedFrame needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    if e.destroyed {
+        fail .Destroyed { message: "dlss45: engine has been destroyed" }
+    }
+    let rw = input.render_w
+    let rh = input.render_h
+    let ow = input.out_w
+    let oh = input.out_h
+    let eval_ow = div_ceil_u32(ow, 2u32) * 2u32
+    let eval_oh = div_ceil_u32(oh, 2u32) * 2u32
+    if rw == 0u32
+        || rh == 0u32
+        || ow == 0u32
+        || oh == 0u32
+        || rw > 16384u32
+        || rh > 16384u32
+        || (eval_ow / 2u32) * 3u32 > 16384u32
+        || (eval_oh / 2u32) * 3u32 > 16384u32
+    {
+        fail .InvalidArgument { message: "dlss45: unsupported dimensions ${rw}x${rh} -> ${ow}x${oh}" }
+    }
+    let req_prec = precision_override ?? e.precision
+    let eff_prec = e.resolve_precision(req_prec)?
+    let preset = input.preset_override ?? e.preset_mode.resolve(input.render_preset, rw, rh, ow, oh)
+    let (gpu, w16x_buf) = ensure_preset_uploaded(mut e, dev, preset, eff_prec == .Half)?
+
+    let pre_exposure = if std.f32.is_finite(input.pre_exposure) && input.pre_exposure > 1.0e-6f32 {
+        input.pre_exposure
+    } else {
+        1.0f32
+    }
+    let exposure_scale = if std.f32.is_finite(input.exposure_scale) && input.exposure_scale > 1.0e-6f32 {
+        input.exposure_scale
+    } else {
+        1.0f32
+    }
+    let use_game_exposure = input.hdr && match e.exposure_mode {
+        .Internal => false
+        .Game => true
+        .Auto => {
+            (!input.auto_exposure && input.exposure.is_some())
+                || std.f32.abs(pre_exposure - 1.0f32) > 1.0e-4f32
+                || std.f32.abs(exposure_scale - 1.0f32) > 1.0e-4f32
+        }
+    }
+    let has_exposure = use_game_exposure && !input.auto_exposure && input.exposure.is_some()
+    let has_reactive = e.use_reactive && input.reactive.is_some()
+
+    let fb = acquire_context(
+        mut e, dev, input.context_id, rw, rh, ow, oh, preset,
+        input.hdr, use_game_exposure, input.reset, input.jitter,
+        input.motion_scale, input.jittered_motion,
+    )?
+    let lay = fb.layout
+    let gw = div_ceil_u32(rw, 32u32) * 32u32
+    let gh = div_ceil_u32(rh, 32u32) * 32u32
+    let tw = gw / 2u32
+    let th = gh / 2u32
+    let gw4 = gw / 4u32
+    let gh4 = gh / 4u32
+    let gw8 = gw / 8u32
+    let gh8 = gh / 8u32
+    let sw = exposure_grid(rw, ow)
+    let sh = exposure_grid(rh, oh)
+    let exp_bx = div_ceil_u32(sw, 32u32)
+    let exp_by = div_ceil_u32(sh, 32u32)
+    let fx = (1.5f32 * ow.to_f32()) / rw.to_f32()
+    let fy = (1.5f32 * oh.to_f32()) / rh.to_f32()
+    let (mv_w, mv_h) = if input.display_motion { (ow, oh) } else { (rw, rh) }
+
+    let p = Dlss45Params.zero()
+    p.render_w = rw
+    p.render_h = rh
+    p.out_w = ow
+    p.out_h = oh
+    p.max_rw = fb.max_rw
+    p.max_rh = fb.max_rh
+    p.gw = gw
+    p.gh = gh
+    p.tw = tw
+    p.th = th
+    p.hi_w = fb.hi_w
+    p.hi_h = fb.hi_h
+    p.half_w = fb.half_w
+    p.half_h = fb.half_h
+    p.frame = fb.frame_now
+    p.reset = bool_u32(fb.reset_now)
+    p.depth_flag = bool_u32(input.depth_reversed)
+    p.hdr = bool_u32(input.hdr)
+    p.preset_l = bool_u32(preset == .L)
+    p.display_mv = bool_u32(input.display_motion)
+    p.color_origin_x = input.color_origin[0u64]
+    p.color_origin_y = input.color_origin[1u64]
+    p.depth_origin_x = input.depth_origin[0u64]
+    p.depth_origin_y = input.depth_origin[1u64]
+    p.motion_origin_x = input.motion_origin[0u64]
+    p.motion_origin_y = input.motion_origin[1u64]
+    p.out_origin_x = input.out_origin[0u64]
+    p.out_origin_y = input.out_origin[1u64]
+    p.mv_w = mv_w
+    p.mv_h = mv_h
+    p.sw = sw
+    p.sh = sh
+    p.exp_blocks_x = exp_bx
+    p.exp_blocks = exp_bx * exp_by
+    p.jitter = input.jitter
+    p.prev_jitter = fb.prev_jitter
+    p.motion_scale = input.motion_scale
+    p.motion_offset = fb.motion_offset
+    p.fx = [fx, fy]
+    p.hi2rnd = [1.0f32 / fx, 1.0f32 / fy]
+    p.half_inv = [1.0f32 / (2.0f32 * fb.half_w.to_f32()), 1.0f32 / (2.0f32 * fb.half_h.to_f32())]
+    p.render_inv = [1.0f32 / fb.max_rw.to_f32(), 1.0f32 / fb.max_rh.to_f32()]
+    p.change_scale = gpu.constants.change_scale
+    p.change_gain = gpu.constants.change_gain
+    p.dec0_sigma = gpu.constants.dec0_sigma
+    p.dec0_rho = gpu.constants.dec0_rho
+    p.post_gain = gpu.constants.post_gain
+    p.o_state = lay.o_state
+    p.o_exp_partials = lay.o_exp_partials
+    p.o_packed = lay.o_packed
+    p.enc0_w = gpu.enc0_w
+    p.enc0_b = gpu.enc0_b
+    p.dec0_w = gpu.dec0_w
+    p.dec0_b = gpu.dec0_b
+    p.emb_w1 = gpu.emb_w1
+    p.emb_b1 = gpu.emb_b1
+    p.emb_w2 = gpu.emb_w2
+    p.emb_b2 = gpu.emb_b2
+    p.dither = gpu.dither
+    p.o_tokens0 = lay.o_tokens0
+    p.o_dec1 = lay.o_dec1
+    p.o_skipl = lay.o_skipl
+    p.srgb_out = bool_u32(input.srgb_out)
+    p.layers = gpu.layers
+    p.pre_exposure = pre_exposure
+    p.exposure_scale = exposure_scale
+    p.use_game_exposure = bool_u32(use_game_exposure)
+    p.has_exposure = bool_u32(has_exposure)
+    p.has_reactive = bool_u32(has_reactive)
+    p.reactive_w = if has_reactive { std.num.max(input.reactive_size[0u64], 1u32) } else { 1u32 }
+    p.reactive_h = if has_reactive { std.num.max(input.reactive_size[1u64], 1u32) } else { 1u32 }
+    p.reactive_origin_x = input.reactive_origin[0u64]
+    p.reactive_origin_y = input.reactive_origin[1u64]
+
+    let shift: [u32; 10] = [2u32, 2u32, 2u32, 0u32, 2u32, 0u32, 2u32, 0u32, 0u32, 0u32]
+    let f2 = (fb.frame_now & 1u32) * 2u32
+    let dims_w: [u32; 10] = [tw, gw4, gw8, gw8, gw8, gw8, gw8, gw8, gw4, tw]
+    let dims_h: [u32; 10] = [th, gh4, gh8, gh8, gh8, gh8, gh8, gh8, gh4, th]
+    for l in 0u64..10u64 {
+        p.layer_w[l] = dims_w[l]
+        p.layer_h[l] = dims_h[l]
+        p.layer_sx[l] = shift[l] ^ f2
+        p.layer_sy[l] = shift[l]
+    }
+    p.layer_in[0u64] = lay.o_tokens0
+    p.layer_out[0u64] = lay.o_skip1
+    p.layer_merged[0u64] = lay.o_merged1
+    p.layer_in[1u64] = lay.o_merged1
+    p.layer_out[1u64] = lay.o_skip2
+    p.layer_merged[1u64] = lay.o_merged2
+    p.layer_in[2u64] = lay.o_merged2
+    p.layer_out[2u64] = lay.o_tube_a
+    p.layer_in[3u64] = lay.o_tube_a
+    p.layer_out[3u64] = lay.o_tube_b
+    p.layer_in[4u64] = lay.o_tube_b
+    p.layer_out[4u64] = lay.o_tube_a
+    p.layer_in[5u64] = lay.o_tube_a
+    p.layer_out[5u64] = lay.o_tube_b
+    p.layer_in[6u64] = lay.o_tube_b
+    p.layer_out[6u64] = lay.o_tube_a
+    p.layer_in[7u64] = lay.o_tube_a
+    p.layer_out[7u64] = lay.o_tube_b
+    p.layer_in[8u64] = lay.o_tube_b
+    p.layer_skip[8u64] = lay.o_skip2
+    p.layer_out[8u64] = lay.o_dec2
+    p.layer_in[9u64] = lay.o_dec2
+    p.layer_skip[9u64] = lay.o_skip1
+    p.layer_out[9u64] = lay.o_dec1
+    p.layer_w[10u64] = gw
+    p.layer_h[10u64] = gh
+    p.layer_sx[10u64] = 2u32 ^ f2
+    p.layer_sy[10u64] = 2u32
+    p.layer_w[11u64] = gw
+    p.layer_h[11u64] = gh
+    p.layer_sx[11u64] = f2
+    p.layer_sy[11u64] = 0u32
+
+    let layer_w = p.layer_w
+    let layer_h = p.layer_h
+    let layer_sx = p.layer_sx
+    let layer_sy = p.layer_sy
+    let params_bytes = pack_params(p)?
+    let w_layer_buf = if eff_prec == .Half { w16x_buf } else { gpu.w8_buf }
+
+    PreparedFrame {
+        params_bytes: params_bytes
+        preset: preset
+        precision: eff_prec
+        render_w: rw
+        render_h: rh
+        out_w: ow
+        out_h: oh
+        gw: gw
+        gh: gh
+        tw: tw
+        th: th
+        exp_bx: exp_bx
+        exp_by: exp_by
+        hdr: input.hdr
+        depth_is_depth: input.depth_is_depth
+        has_exposure: has_exposure
+        has_reactive: has_reactive
+        layer_w: layer_w
+        layer_h: layer_h
+        layer_sx: layer_sx
+        layer_sy: layer_sy
+        color: input.color
+        depth: input.depth
+        motion: input.motion
+        exposure: input.exposure ?? port_metal4.Texture.null()
+        reactive: input.reactive ?? port_metal4.Texture.null()
+        out_tex: input.out_tex
+        w8_buf: gpu.w8_buf
+        w16_buf: gpu.w16_buf
+        w_layer_buf: w_layer_buf
+        fb: fb
+    }
+}
+
+priv fn dispatch_barrier(enc: port_metal4.ComputeEncoder) needs { port_metal4.Metal4Ffi } {
+    port_metal4.encoder_barrier_after_encoder_stages(
+        enc.handle(),
+        port_metal4.STAGE_DISPATCH,
+        port_metal4.STAGE_DISPATCH,
+        port_metal4.VISIBILITY_DEVICE,
+    )
+}
+
+/// Encode all 6 DLSS 4.5 stages for a `PreparedFrame` whose `params_bytes` have
+/// been uploaded to `params_gpu_addr` (256-byte aligned). Appends every engine-owned
+/// Metal handle referenced by this frame to `keep` so asynchronous callers (such as
+/// `d3d12_cmdlist.finish_ext_compute_encoder`) can retain them across GPU execution.
+pub fn Engine.encode_prepared(
+    e: Engine,
+    enc: port_metal4.ComputeEncoder,
+    table: port_metal4.ArgumentTable,
+    prep: PreparedFrame,
+    params_gpu_addr: u64,
+    mut keep: Vec<port_metal4.MtlHandle>,
+) needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    if e.destroyed {
+        fail .Destroyed { message: "dlss45: engine has been destroyed" }
+    }
+    let .Some(ks) = e.kernels else {
+        fail .Destroyed { message: "dlss45: engine has been destroyed" }
+    }
+    let w8_addr = prep.w8_buf.gpu_address()
+    let w16_addr = prep.w16_buf.gpu_address()
+    let w_layer_addr = prep.w_layer_buf.gpu_address()
+    let w_stage_addr = if prep.precision == .Half { w_layer_addr } else { w8_addr }
+    let s_addr = prep.fb.scratch.gpu_address()
+    let idx_base = ks.layer_idx_buf.gpu_address()
+
+    // Record engine-owned handles for caller-side command-buffer retention.
+    keep.push(prep.fb.scratch.handle())
+    keep.push(prep.w8_buf.handle())
+    keep.push(prep.w16_buf.handle())
+    keep.push(prep.w_layer_buf.handle())
+    keep.push(ks.layer_idx_buf.handle())
+    keep.push(ks.dummy_exposure_one.handle())
+    keep.push(ks.dummy_reactive_zero.handle())
+    keep.push(prep.fb.mv_a_prev.handle())
+    keep.push(prep.fb.mv_a_curr.handle())
+    keep.push(prep.fb.mv_b.handle())
+    keep.push(prep.fb.mv_c.handle())
+    keep.push(prep.fb.feat_prev.handle())
+    keep.push(prep.fb.feat_curr.handle())
+    keep.push(prep.fb.gates.handle())
+    keep.push(prep.fb.mix.handle())
+    keep.push(prep.fb.cov.handle())
+    keep.push(prep.fb.hist_prev.handle())
+    keep.push(prep.fb.hist_curr.handle())
+    keep.push(prep.fb.half_prev.handle())
+    keep.push(prep.fb.half_curr.handle())
+
+    // 1. Auto-exposure (HDR) or game exposure texture, or reset state to 1.0 (LDR).
+    let exp_tex = if prep.has_exposure { prep.exposure } else { ks.dummy_exposure_one }
+    table.set_address(params_gpu_addr, 0u32)
+    table.set_address(s_addr, 2u32)
+    table.set_texture(prep.color.gpu_resource_id(), 0u32)
+    table.set_texture(exp_tex.gpu_resource_id(), 1u32)
+    enc.set_arg_table(table)
+    if prep.hdr && !prep.has_exposure {
+        keep.push(ks.common.exposure_reduce.handle())
+        enc.set_pso(ks.common.exposure_reduce)
+        enc.dispatch_threadgroups(prep.exp_bx, prep.exp_by, 1u32, 256u32, 1u32, 1u32)
+        dispatch_barrier(enc)
+    }
+    keep.push(ks.common.exposure_final.handle())
+    enc.set_pso(ks.common.exposure_final)
+    enc.dispatch_threadgroups(1u32, 1u32, 1u32, 256u32, 1u32, 1u32)
+    dispatch_barrier(enc)
+
+    // 2. Input feature gathering + enc0 stage.
+    table.set_address(params_gpu_addr, 0u32)
+    table.set_address(w_stage_addr, 1u32)
+    table.set_address(s_addr, 2u32)
+    table.set_address(w16_addr, 3u32)
+    table.set_texture(prep.color.gpu_resource_id(), 0u32)
+    table.set_texture(prep.depth.gpu_resource_id(), 1u32)
+    table.set_texture(prep.motion.gpu_resource_id(), 2u32)
+    table.set_texture(prep.fb.mv_a_prev.gpu_resource_id(), 3u32)
+    table.set_texture(prep.fb.half_prev.gpu_resource_id(), 4u32)
+    table.set_texture(prep.fb.feat_prev.gpu_resource_id(), 5u32)
+    table.set_texture(prep.fb.mv_a_curr.gpu_resource_id(), 6u32)
+    table.set_texture(prep.fb.mv_b.gpu_resource_id(), 7u32)
+    table.set_texture(prep.fb.mv_c.gpu_resource_id(), 8u32)
+    enc.set_arg_table(table)
+
+    let mpp_opt: Option<MppKernels> = match prep.precision {
+        .Fast => {
+            if ks.fast is .Some(fk) {
+                .Some(fk.clone())
+            } else {
+                fail .UnsupportedPrecision { message: ks.fast_err.clone() }
+            }
+        }
+        .Half => {
+            if ks.half is .Some(hk) {
+                .Some(hk.clone())
+            } else {
+                fail .UnsupportedPrecision { message: ks.half_err.clone() }
+            }
+        }
+        .Exact | .Auto => .None
+    }
+
+    if prep.preset == .L {
+        let sx = prep.layer_sx[10u64]
+        let sy = prep.layer_sy[10u64]
+        let gx = div_ceil_u32(prep.gw + sx, 8u32)
+        let gy = div_ceil_u32(prep.gh + sy, 8u32)
+        match mpp_opt {
+            .Some(mk) => {
+                let pso = if prep.depth_is_depth { mk.enc0_l_d } else { mk.enc0_l_f }
+                keep.push(pso.handle())
+                enc.set_pso(pso)
+                enc.dispatch_threadgroups(gx, gy, 1u32, 128u32, 1u32, 1u32)
+            }
+            .None => {
+                let pso = if prep.depth_is_depth { ks.common.enc0_l_exact_d } else { ks.common.enc0_l_exact_f }
+                keep.push(pso.handle())
+                enc.set_pso(pso)
+                enc.dispatch_threadgroups(2u32 * gx, 2u32 * gy, 1u32, 256u32, 1u32, 1u32)
+            }
+        }
+    } else {
+        match mpp_opt {
+            .Some(mk) => {
+                let pso = if prep.depth_is_depth { mk.enc0_m_d } else { mk.enc0_m_f }
+                keep.push(pso.handle())
+                enc.set_pso(pso)
+                enc.dispatch_threadgroups(prep.gw / 16u32 + 1u32, prep.gh / 16u32 + 1u32, 1u32, 128u32, 1u32, 1u32)
+            }
+            .None => {
+                let pso = if prep.depth_is_depth { ks.common.enc0_m_exact_d } else { ks.common.enc0_m_exact_f }
+                keep.push(pso.handle())
+                enc.set_pso(pso)
+                enc.dispatch_threadgroups(prep.gw / 8u32 + 1u32, prep.gh / 8u32 + 1u32, 1u32, 64u32, 1u32, 1u32)
+            }
+        }
+    }
+    dispatch_barrier(enc)
+
+    // 3. Ten Swin transformer layers (enc1, enc2, 6x tube, dec2, dec1).
+    for l in 0u64..10u64 {
+        let bx = div_ceil_u32(prep.layer_w[l] + prep.layer_sx[l], 8u32)
+        let by = div_ceil_u32(prep.layer_h[l] + prep.layer_sy[l], 8u32)
+        table.set_address(params_gpu_addr, 0u32)
+        table.set_address(w_layer_addr, 1u32)
+        table.set_address(s_addr, 2u32)
+        table.set_address(w16_addr, 3u32)
+        table.set_address(metal_core.wrapping_add_u64(idx_base, l * PARAM_STRIDE), 4u32)
+        enc.set_arg_table(table)
+        match prep.precision {
+            .Fast => {
+                if mpp_opt is .Some(fk) {
+                    let pso = fk.layers.for_index(l)
+                    keep.push(pso.handle())
+                    enc.set_pso(pso)
+                    enc.dispatch_threadgroups(bx, by, 1u32, 128u32, 1u32, 1u32)
+                }
+            }
+            .Half => {
+                if mpp_opt is .Some(hk) {
+                    let pso = hk.layers.for_index(l)
+                    keep.push(pso.handle())
+                    enc.set_pso(pso)
+                    if l >= 2u64 && l <= 7u64 {
+                        enc.dispatch_threadgroups(bx, 2u32 * by, 1u32, 64u32, 1u32, 1u32)
+                    } else {
+                        enc.dispatch_threadgroups(bx, by, 1u32, 128u32, 1u32, 1u32)
+                    }
+                }
+            }
+            .Exact | .Auto => {
+                keep.push(ks.common.layer_exact.handle())
+                enc.set_pso(ks.common.layer_exact)
+                enc.dispatch_threadgroups(2u32 * bx, 2u32 * by, 1u32, 256u32, 1u32, 1u32)
+            }
+        }
+        dispatch_barrier(enc)
+    }
+
+    // 4. Expansion stage + head surfaces.
+    table.set_address(params_gpu_addr, 0u32)
+    table.set_address(w_stage_addr, 1u32)
+    table.set_address(s_addr, 2u32)
+    table.set_address(w16_addr, 3u32)
+    table.set_texture(prep.fb.mv_a_curr.gpu_resource_id(), 0u32)
+    table.set_texture(prep.fb.feat_prev.gpu_resource_id(), 1u32)
+    table.set_texture(prep.fb.feat_curr.gpu_resource_id(), 2u32)
+    table.set_texture(prep.fb.gates.gpu_resource_id(), 3u32)
+    table.set_texture(prep.fb.mix.gpu_resource_id(), 4u32)
+    table.set_texture(prep.fb.cov.gpu_resource_id(), 5u32)
+    enc.set_arg_table(table)
+    if prep.preset == .L {
+        let sx = prep.layer_sx[11u64]
+        let sy = prep.layer_sy[11u64]
+        let gx = div_ceil_u32(prep.gw + sx, 8u32)
+        let gy = div_ceil_u32(prep.gh + sy, 8u32)
+        match mpp_opt {
+            .Some(mk) => {
+                keep.push(mk.dec0_l.handle())
+                enc.set_pso(mk.dec0_l)
+                enc.dispatch_threadgroups(gx, gy, 1u32, 128u32, 1u32, 1u32)
+            }
+            .None => {
+                keep.push(ks.common.dec0_l_exact.handle())
+                enc.set_pso(ks.common.dec0_l_exact)
+                enc.dispatch_threadgroups(2u32 * gx, 2u32 * gy, 1u32, 256u32, 1u32, 1u32)
+            }
+        }
+    } else {
+        match mpp_opt {
+            .Some(mk) => {
+                keep.push(mk.dec0_m.handle())
+                enc.set_pso(mk.dec0_m)
+                enc.dispatch_threadgroups(div_ceil_u32(prep.tw, 8u32), div_ceil_u32(prep.th, 8u32), 1u32, 128u32, 1u32, 1u32)
+            }
+            .None => {
+                let total = prep.tw.to_u64() * prep.th.to_u64()
+                keep.push(ks.common.dec0_m_exact.handle())
+                enc.set_pso(ks.common.dec0_m_exact)
+                enc.dispatch_threadgroups(div_ceil_u64(total, 64u64).to_u32(), 1u32, 1u32, 64u32, 1u32, 1u32)
+            }
+        }
+    }
+    dispatch_barrier(enc)
+
+    // 5. Tiled reconstruction + fused half-resolution history mean.
+    let react_tex = if prep.has_reactive { prep.reactive } else { ks.dummy_reactive_zero }
+    table.set_address(params_gpu_addr, 0u32)
+    table.set_address(s_addr, 2u32)
+    table.set_texture(prep.color.gpu_resource_id(), 0u32)
+    table.set_texture(prep.motion.gpu_resource_id(), 1u32)
+    table.set_texture(prep.fb.mix.gpu_resource_id(), 2u32)
+    table.set_texture(prep.fb.gates.gpu_resource_id(), 3u32)
+    table.set_texture(prep.fb.cov.gpu_resource_id(), 4u32)
+    table.set_texture(prep.fb.hist_prev.gpu_resource_id(), 5u32)
+    table.set_texture(prep.fb.mv_a_curr.gpu_resource_id(), 6u32)
+    table.set_texture(prep.fb.mv_b.gpu_resource_id(), 7u32)
+    table.set_texture(prep.fb.mv_c.gpu_resource_id(), 8u32)
+    table.set_texture(prep.fb.hist_curr.gpu_resource_id(), 9u32)
+    table.set_texture(prep.fb.half_curr.gpu_resource_id(), 10u32)
+    table.set_texture(react_tex.gpu_resource_id(), 11u32)
+    enc.set_arg_table(table)
+    keep.push(ks.common.post.handle())
+    enc.set_pso(ks.common.post)
+    enc.dispatch_threadgroups(div_ceil_u32(prep.fb.hi_w, 16u32), div_ceil_u32(prep.fb.hi_h, 16u32), 1u32, 128u32, 1u32, 1u32)
+    dispatch_barrier(enc)
+
+    // 6. Tiled separable 5-tap 3->2 downsample directly to output.
+    table.set_address(params_gpu_addr, 0u32)
+    table.set_address(s_addr, 2u32)
+    table.set_texture(prep.color.gpu_resource_id(), 0u32)
+    table.set_texture(prep.out_tex.gpu_resource_id(), 4u32)
+    enc.set_arg_table(table)
+    keep.push(ks.common.down.handle())
+    enc.set_pso(ks.common.down)
+    enc.dispatch_threadgroups(div_ceil_u32(prep.out_w, 16u32), div_ceil_u32(prep.out_h, 16u32), 1u32, 16u32, 16u32, 1u32)
+}
+
+/// Prepare and encode a complete DLSS 4.5 frame using a `metal_core.upload.PooledUploadRing`.
+pub fn Engine.encode_frame(
+    mut e: Engine,
+    dev: metal_core.device.Device,
+    enc: port_metal4.ComputeEncoder,
+    table: port_metal4.ArgumentTable,
+    mut ring: metal_core.upload.PooledUploadRing,
+    input: FrameInput,
+    precision_override: Option<Precision>,
+    mut keep: Vec<port_metal4.MtlHandle>,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let prep = e.prepare_frame(dev, input, precision_override)?
+    let params_addr = try { ring.alloc_addr(dev, prep.params_bytes, PARAM_STRIDE)? } catch {
+        err => fail err_from_core("upload params", err)
+    }
+    e.encode_prepared(enc, table, prep, params_addr, mut keep)?
+}
+
+/// Dispatch one single Swin transformer layer `li` (`0..10`) for the optional
+/// Python layer-reference parity test (`dlss45_gpu_tests.blood`).
+priv fn encode_single_layer(
+    e: Engine,
+    enc: port_metal4.ComputeEncoder,
+    table: port_metal4.ArgumentTable,
+    prec: Precision,
+    li: u64,
+    lw: u32,
+    lh: u32,
+    sx: u32,
+    sy: u32,
+    params_addr: u64,
+    w_addr: u64,
+    scratch_addr: u64,
+    w16_addr: u64,
+) needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    let .Some(ks) = e.kernels else {
+        fail .Destroyed { message: "dlss45: engine has been destroyed" }
+    }
+    let idx_addr = metal_core.wrapping_add_u64(ks.layer_idx_buf.gpu_address(), li * PARAM_STRIDE)
+    table.set_address(params_addr, 0u32)
+    table.set_address(w_addr, 1u32)
+    table.set_address(scratch_addr, 2u32)
+    table.set_address(w16_addr, 3u32)
+    table.set_address(idx_addr, 4u32)
+    enc.set_arg_table(table)
+    let bx = div_ceil_u32(lw + sx, 8u32)
+    let by = div_ceil_u32(lh + sy, 8u32)
+    match prec {
+        .Exact | .Auto => {
+            enc.set_pso(ks.common.layer_exact)
+            enc.dispatch_threadgroups(2u32 * bx, 2u32 * by, 1u32, 256u32, 1u32, 1u32)
+        }
+        .Fast => {
+            let .Some(fk) = ks.fast else {
+                fail .UnsupportedPrecision { message: ks.fast_err.clone() }
+            }
+            enc.set_pso(fk.layers.for_index(li))
+            enc.dispatch_threadgroups(bx, by, 1u32, 128u32, 1u32, 1u32)
+        }
+        .Half => {
+            let .Some(hk) = ks.half else {
+                fail .UnsupportedPrecision { message: ks.half_err.clone() }
+            }
+            enc.set_pso(hk.layers.for_index(li))
+            if li >= 2u64 && li <= 7u64 {
+                enc.dispatch_threadgroups(bx, 2u32 * by, 1u32, 64u32, 1u32, 1u32)
+            } else {
+                enc.dispatch_threadgroups(bx, by, 1u32, 128u32, 1u32, 1u32)
+            }
+        }
+    }
+}

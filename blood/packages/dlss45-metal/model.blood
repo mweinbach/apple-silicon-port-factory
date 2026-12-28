@@ -1,0 +1,1522 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Dynamic DLSS 4.5 (rrlite preset M / L) weight extractor and validator.
+///
+/// Parses user-supplied `nvngx_dlss.dll` (310.7+ / 310.9.16) bytes via `pe_image`,
+/// locates the rrlite descriptor-initializer routine, model constants, and 4 KiB
+/// dither table dynamically from the PE32+ image (zero version-locked RVAs and
+/// zero embedded NVIDIA weights or binaries), verifies every descriptor count,
+/// confirms that every matrix element lies on the finite OCP E4M3FN grid, and
+/// emits 256-byte-aligned output-major (`[N][K]`, `K` contiguous) E4M3FN byte
+/// matrices plus FP16 vectors in natural channel order.
+namespace dlss45_metal
+
+/// SHA-256 of NVIDIA's public `nvngx_dlss.dll` 310.9.16 (used strictly as a
+/// diagnostic label and for the optional local verification test).
+pub const KNOWN_310_9_16_SHA256: str =
+    "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e"
+
+/// Supported DLSS 4.5 rrlite Super Resolution presets.
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    /// Preset M (NGX render preset 13): folded 128->64 input embedding and
+    /// folded 64->128 expansion; 3x3 Gaussian reconstruction.
+    M
+    /// Preset L (NGX render preset 12): unfolded pixel-resolution C=32 Swin
+    /// input and expansion blocks; 4x4 Gaussian reconstruction.
+    L
+}
+
+pub fn Preset.parse(raw: str) -> Option<Preset> {
+    let s = trim_ascii_lower(raw)
+    if s == "m" || s == "preset_m" || s == "rrlite" || s == "13" {
+        .Some(.M)
+    } else if s == "l" || s == "preset_l" || s == "unfolded" || s == "12" {
+        .Some(.L)
+    } else {
+        .None
+    }
+}
+
+pub fn Preset.from_ngx_hint(hint: u32) -> Option<Preset> {
+    match hint {
+        12u32 => .Some(.L)
+        13u32 => .Some(.M)
+        _ => .None
+    }
+}
+
+pub fn Preset.as_str(p: Preset) -> str {
+    match p {
+        .M => "M"
+        .L => "L"
+    }
+}
+
+/// User-facing preset selection mode (`PORT_DLSS45_PRESET`).
+@derive(Copy, Eq, Show)
+pub enum PresetMode {
+    /// Honor the game's NGX/Streamline preset hint (12 -> L, 13 -> M), else
+    /// pick L at Ultra Performance scale (`>= 2.75x`) and M otherwise.
+    Auto
+    Fixed(Preset)
+}
+
+pub fn PresetMode.parse(raw: str) -> PresetMode {
+    match Preset.parse(raw) {
+        .Some(p) => .Fixed(p)
+        .None => .Auto
+    }
+}
+
+pub fn PresetMode.resolve(
+    mode: PresetMode,
+    hint: u32,
+    render_w: u32,
+    render_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Preset {
+    match mode {
+        .Fixed(p) => p
+        .Auto => {
+            if Preset.from_ngx_hint(hint) is .Some(p) {
+                return p
+            }
+            let sx = out_w.to_f32() / std.num.max(render_w, 1u32).to_f32()
+            let sy = out_h.to_f32() / std.num.max(render_h, 1u32).to_f32()
+            if sx >= 2.75f32 || sy >= 2.75f32 {
+                .L
+            } else {
+                .M
+            }
+        }
+    }
+}
+
+pub fn PresetMode.as_str(mode: PresetMode) -> str {
+    match mode {
+        .Auto => "auto"
+        .Fixed(p) => p.as_str()
+    }
+}
+
+/// Matrix-multiplication execution precision (`PORT_DLSS45_PRECISION`).
+@derive(Copy, Eq, Show)
+pub enum Precision {
+    /// Metal 4.1 MPP `metal_fp8_e4m3_format` `matmul2d` (macOS/iOS 27+).
+    Fast
+    /// Metal 4.0+ MPP `half` `matmul2d` over widened exact E4M3 weights.
+    Half
+    /// Scalar IEEE binary16 K32-rounded reference.
+    Exact
+    /// Pick `Fast` when preferred/available, else `Half`, else `Exact`.
+    Auto
+}
+
+pub fn Precision.parse(raw: str) -> Option<Precision> {
+    let s = trim_ascii_lower(raw)
+    if s == "" || s == "auto" {
+        .Some(.Auto)
+    } else if s == "fast" || s == "fp8" || s == "e4m3" {
+        .Some(.Fast)
+    } else if s == "half" || s == "fp16" || s == "f16" {
+        .Some(.Half)
+    } else if s == "exact" || s == "ref" || s == "scalar" {
+        .Some(.Exact)
+    } else {
+        .None
+    }
+}
+
+pub fn Precision.as_str(p: Precision) -> str {
+    match p {
+        .Auto => "auto"
+        .Fast => "fast"
+        .Half => "half"
+        .Exact => "exact"
+    }
+}
+
+/// HDR exposure-normalization policy (`PORT_DLSS45_EXPOSURE`).
+@derive(Copy, Eq, Show)
+pub enum ExposureMode {
+    /// Honor the game's 1x1 exposure texture, `pre_exposure`, and `exposure_scale`
+    /// when supplied; otherwise run internal auto-exposure.
+    Auto
+    /// Always run internal auto-exposure on HDR inputs, ignoring external
+    /// exposure textures and `pre_exposure`/`exposure_scale`.
+    Internal
+    /// Always apply `pre_exposure`/`exposure_scale` and prefer an external 1x1
+    /// exposure texture when bound.
+    Game
+}
+
+pub fn ExposureMode.parse(raw: str) -> Option<ExposureMode> {
+    let s = trim_ascii_lower(raw)
+    if s == "" || s == "auto" {
+        .Some(.Auto)
+    } else if s == "internal" || s == "nvidia" || s == "rrlite" {
+        .Some(.Internal)
+    } else if s == "game" || s == "external" {
+        .Some(.Game)
+    } else {
+        .None
+    }
+}
+
+pub fn ExposureMode.as_str(m: ExposureMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Internal => "internal"
+        .Game => "game"
+    }
+}
+
+/// Per-preset scalar constants extracted from `nvngx_dlss.dll` (20 B, `Copy`).
+@derive(Copy, Show)
+pub struct ModelConstants {
+    pub change_scale: f32
+    pub change_gain: f32
+    pub dec0_sigma: f32
+    pub dec0_rho: f32
+    pub post_gain: f32
+}
+
+/// Byte offsets into `w8` and half-element offsets into `w16` for one Swin layer
+/// (80 B serialized; intentionally omits `@derive(Copy)`).
+@derive(Eq, Show)
+pub struct GpuLayer {
+    pub c: u32
+    pub heads: u32
+    pub nc: u32
+    pub npm: u32
+    pub cin: u32
+    // FP8 byte offsets into `w8` (256-byte aligned; also `half` offsets in `w16x`).
+    pub q: u32
+    pub v: u32
+    pub wo: u32
+    pub w1: u32
+    pub w2: u32
+    pub merge_w: u32
+    pub expand_w: u32
+    // Half-element offsets into `w16` (256-byte aligned -> multiple of 128).
+    pub g1: u32
+    pub bo: u32
+    pub g2: u32
+    pub b2: u32
+    pub attn_bias: u32
+    pub b1: u32
+    pub merge_b: u32
+    pub expand_b: u32
+}
+
+/// Construct a zero-initialized `GpuLayer`.
+pub fn GpuLayer.zero() -> GpuLayer {
+    GpuLayer {
+        c: 0u32, heads: 0u32, nc: 0u32, npm: 0u32, cin: 0u32
+        q: 0u32, v: 0u32, wo: 0u32, w1: 0u32, w2: 0u32, merge_w: 0u32, expand_w: 0u32
+        g1: 0u32, bo: 0u32, g2: 0u32, b2: 0u32, attn_bias: 0u32, b1: 0u32, merge_b: 0u32, expand_b: 0u32
+    }
+}
+
+/// Extracted CPU-side weights for one preset (`M` or `L`).
+pub struct Dlss45Weights {
+    pub preset: Preset
+    pub dll_sha256: str
+    pub constants: ModelConstants
+    /// Lossless OCP E4M3FN byte matrices (256-byte aligned per tensor).
+    pub w8: Vec<u8>
+    /// IEEE binary16 vectors, biases, relative biases, and dither table
+    /// (256-byte aligned per tensor -> multiple of 128 `u16`s).
+    pub w16: Vec<u16>
+    /// Always length 12: indices `0..10` (`enc1`, `enc2`, `tube` x6, `dec2`, `dec1`);
+    /// indices `10..12` (Preset L `enc0_l` and `dec0_l`; zeroed for M).
+    pub layers: Vec<GpuLayer>
+    /// Preset M `enc0` `[64][96]` (80 active + 16 trailing zeros) in `w8`.
+    pub enc0_w: u32
+    /// Preset M `enc0` `[64]` bias in `w16`.
+    pub enc0_b: u32
+    /// Preset M `dec0` `[96][64]` (4x20 used rows + 16 trailing zeros) in `w8`.
+    pub dec0_w: u32
+    /// Preset M `dec0` `[96]` bias in `w16`.
+    pub dec0_b: u32
+    /// Preset L embedding `W1` `[32][32]` (20 active + 12 trailing zeros) in `w8`.
+    pub emb_w1: u32
+    /// Preset L embedding `b1` `[32]` in `w16`.
+    pub emb_b1: u32
+    /// Preset L embedding `W2` `[32][32]` in `w8`.
+    pub emb_w2: u32
+    /// Preset L embedding `b2` `[32]` in `w16`.
+    pub emb_b2: u32
+    /// 8 x 256 `u16` dither table offset (in `u16` elements) into `w16`.
+    pub dither: u32
+}
+
+/// Build the 256-entry exact OCP E4M3FN -> IEEE binary16 LUT.
+priv fn build_e4m3_to_f16_lut() -> [u16; 256] {
+    let lut: [u16; 256] = [0u16; 256]
+    for i in 0u64..256u64 {
+        lut[i] = f16_bits(e4m3_to_f32_zero_nan(i.to_u8()))
+    }
+    lut
+}
+
+/// Serialize a `u16` slice to little-endian bytes.
+priv fn u16_slice_to_le_bytes(vals: [u16]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(vals.len() * 2u64)
+    for i in 0u64..vals.len() {
+        out.push_u16_le(vals[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Dlss45Weights.w8_sha256(w: Dlss45Weights) -> str needs { Dlss45Sha256Ffi } {
+    sha256_hex(w.w8)
+}
+
+pub fn Dlss45Weights.w16_sha256(w: Dlss45Weights) -> str needs { Dlss45Sha256Ffi } {
+    let bytes = u16_slice_to_le_bytes(w.w16)
+    sha256_hex(bytes)
+}
+
+/// Widen every OCP E4M3FN byte in `w8` to its exact IEEE binary16 bit pattern
+/// (for the Metal 4.0 `Precision.Half` MPP path).
+pub fn Dlss45Weights.widen_w8_to_f16(w: Dlss45Weights) -> Vec<u16> {
+    widen_w8_slice_to_f16(w.w8)
+}
+
+/// Widen an E4M3FN byte slice to exact IEEE binary16 bit patterns.
+pub fn widen_w8_slice_to_f16(w8: [u8]) -> Vec<u16> {
+    let lut = build_e4m3_to_f16_lut()
+    let out: Vec<u16> = Vec.with_capacity(w8.len())
+    for i in 0u64..w8.len() {
+        out.push(lut[w8[i].to_u64()])
+    }
+    out
+}
+
+/// Widen an E4M3FN byte slice directly to little-endian IEEE binary16 bytes.
+priv fn widen_w8_slice_to_f16_le_bytes(w8: [u8]) -> Vec<u8> {
+    let lut = build_e4m3_to_f16_lut()
+    let out = std.bytes.Bytes.with_capacity(w8.len() * 2u64)
+    for i in 0u64..w8.len() {
+        out.push_u16_le(lut[w8[i].to_u64()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Summary returned by `inspect_bytes` for offline CLI inspection without a GPU.
+@derive(Show)
+pub struct DllInspection {
+    pub sha256: str
+    pub is_known_310_9_16: bool
+    pub file_bytes: u64
+    pub init_fn_rva: u32
+    pub dither_rva: u32
+    pub dither_sha256: str
+    pub m_constants: ModelConstants
+    pub l_constants: ModelConstants
+    pub m_w8_bytes: u64
+    pub m_w16_bytes: u64
+    pub m_w8_sha256: str
+    pub m_w16_sha256: str
+    pub l_w8_bytes: u64
+    pub l_w16_bytes: u64
+    pub l_w8_sha256: str
+    pub l_w16_sha256: str
+}
+
+// ---------------------------------------------------------------------------
+// PE32+ helpers (zero-copy over `[u8]` via `pe_image`)
+// ---------------------------------------------------------------------------
+
+priv fn fmt_hex_u32(v: u32) -> str {
+    let out = "0x"
+    std.text.push_hex_u64(mut out, v.to_u64(), 1u64)
+    out
+}
+
+priv fn fmt_hex_u16(v: u16) -> str {
+    let out = "0x"
+    std.text.push_hex_u64(mut out, v.to_u64(), 4u64)
+    out
+}
+
+priv fn parse_pe_bytes(bytes: [u8]) -> pe_image.Pe from { bytes } fails { Dlss45Error } {
+    try { pe_image.Pe.parse(bytes)? } catch {
+        e => fail .InvalidPe { message: "dlss45: invalid PE32+ image: ${std.text.show(e)}" }
+    }
+}
+
+priv fn section_raw_slice(pe: pe_image.Pe, s: pe_image.Section) -> [u8] from { pe } {
+    let data = pe.data()
+    let start = s.raw_offset.to_u64()
+    let end = std.num.min(std.u64.saturating_add(start, s.raw_size.to_u64()), data.len())
+    if start >= end {
+        data[0u64..0u64]
+    } else {
+        data[start..end]
+    }
+}
+
+priv fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    let zeros: [u8; 64] = [0u8; 64]
+    let rem = count
+    while rem >= 64u64 {
+        out.push_bytes(zeros)
+        rem -= 64u64
+    }
+    if rem > 0u64 {
+        out.push_bytes(zeros[0u64..rem])
+    }
+}
+
+/// Read `len` bytes starting at `rva`; bytes in a section's virtual-only BSS
+/// tail (`virtual_size > raw_size`) read as zero.
+priv fn pe_read_bytes(pe: pe_image.Pe, rva: u32, len: u64) -> Vec<u8> fails { Dlss45Error } {
+    let .Some(s) = pe.section_for_rva(rva) else {
+        fail .InvalidPe { message: "dlss45: RVA ${fmt_hex_u32(rva)} outside PE sections" }
+    }
+    let rel = (rva - s.rva).to_u64()
+    let virt_end = std.num.max(s.virtual_size, s.raw_size).to_u64()
+    let end_rel = try { port_bytes.checked_add_u64(rel, len)? } catch {
+        _ => fail .InvalidPe { message: "dlss45: RVA ${fmt_hex_u32(rva)}+$len crosses end of PE section" }
+    }
+    if end_rel > virt_end {
+        fail .InvalidPe { message: "dlss45: RVA ${fmt_hex_u32(rva)}+$len crosses end of PE section" }
+    }
+    let data = pe.data()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let raw_end = std.num.min(s.raw_size.to_u64(), virt_end)
+    let copied: u64 = 0u64
+    if rel < raw_end {
+        let avail = std.num.min(raw_end - rel, len)
+        let fo = try { port_bytes.checked_add_u64(s.raw_offset.to_u64(), rel)? } catch {
+            _ => fail .InvalidPe { message: "dlss45: RVA ${fmt_hex_u32(rva)} past end of file" }
+        }
+        let fo_end = try { port_bytes.checked_add_u64(fo, avail)? } catch {
+            _ => fail .InvalidPe { message: "dlss45: RVA ${fmt_hex_u32(rva)} past end of file" }
+        }
+        if fo_end > data.len() {
+            fail .InvalidPe { message: "dlss45: RVA ${fmt_hex_u32(rva)} past end of file" }
+        }
+        out.push_bytes(data[fo..fo_end])
+        copied = avail
+    }
+    if copied < len {
+        push_zero_bytes(mut out, len - copied)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pe_can_read_bytes(pe: pe_image.Pe, rva: u32, len: u64) -> bool {
+    let .Some(s) = pe.section_for_rva(rva) else { return false }
+    let rel = (rva - s.rva).to_u64()
+    let virt_end = std.num.max(s.virtual_size, s.raw_size).to_u64()
+    let .Ok(end_rel) = try port_bytes.checked_add_u64(rel, len) else { return false }
+    if end_rel > virt_end { return false }
+    let raw_end = std.num.min(s.raw_size.to_u64(), virt_end)
+    if rel < raw_end {
+        let avail = std.num.min(raw_end - rel, len)
+        let .Ok(fo) = try port_bytes.checked_add_u64(s.raw_offset.to_u64(), rel) else { return false }
+        let .Ok(fo_end) = try port_bytes.checked_add_u64(fo, avail) else { return false }
+        if fo_end > pe.data().len() { return false }
+    }
+    true
+}
+
+priv fn pe_read_u16s(pe: pe_image.Pe, rva: u32, count: u64) -> Vec<u16> fails { Dlss45Error } {
+    let bytes = pe_read_bytes(pe, rva, count * 2u64)?
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(std.bytes.load_u16_le(bytes, i * 2u64))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic x86-64 descriptor-initializer scanner (no `iced-x86`, no fixed RVAs)
+// ---------------------------------------------------------------------------
+
+priv const DESC_BASE_OFF: u32 = 0x120u32
+priv const DESC_STAGE_STRIDE: u32 = 0x150u32
+priv const DESC_MAX_STAGES: u32 = 17u32
+priv const DESC_MAX_FIELDS: u32 = 21u32
+priv const DESC_TABLE_LEN: u64 = 357u64 // 17 * 21
+
+@derive(Copy, Eq)
+priv struct DescEntry {
+    has_count: bool
+    count: u32
+    has_rva: bool
+    rva: u32
+}
+
+priv fn DescEntry.empty() -> DescEntry {
+    DescEntry { has_count: false, count: 0u32, has_rva: false, rva: 0u32 }
+}
+
+priv struct DescTable {
+    slots: Vec<DescEntry>
+    populated: u64
+}
+
+priv fn DescTable.new() -> DescTable {
+    let slots: Vec<DescEntry> = Vec.with_capacity(DESC_TABLE_LEN)
+    for _ in 0u64..DESC_TABLE_LEN {
+        slots.push(DescEntry.empty())
+    }
+    DescTable { slots: slots, populated: 0u64 }
+}
+
+priv fn desc_slot_index(stage: u32, field: u32) -> u64 {
+    stage.to_u64() * DESC_MAX_FIELDS.to_u64() + field.to_u64()
+}
+
+priv fn DescTable.record_count(mut tbl: DescTable, disp: u32, val: u32) {
+    if disp < DESC_BASE_OFF { return }
+    let rel = disp - DESC_BASE_OFF
+    if rel % 16u32 != 0u32 { return }
+    let stage = rel / DESC_STAGE_STRIDE
+    let field = (rel % DESC_STAGE_STRIDE) / 16u32
+    if stage < DESC_MAX_STAGES && field < DESC_MAX_FIELDS {
+        let idx = desc_slot_index(stage, field)
+        let cur = tbl.slots[idx]
+        if !cur.has_count && !cur.has_rva {
+            tbl.populated += 1u64
+        }
+        cur.has_count = true
+        cur.count = val
+        tbl.slots[idx] = cur
+    }
+}
+
+priv fn DescTable.record_ptr(mut tbl: DescTable, disp: u32, rva: u32) {
+    if disp < DESC_BASE_OFF + 8u32 { return }
+    let rel = disp - (DESC_BASE_OFF + 8u32)
+    if rel % 16u32 != 0u32 { return }
+    let stage = rel / DESC_STAGE_STRIDE
+    let field = (rel % DESC_STAGE_STRIDE) / 16u32
+    if stage < DESC_MAX_STAGES && field < DESC_MAX_FIELDS {
+        let idx = desc_slot_index(stage, field)
+        let cur = tbl.slots[idx]
+        if !cur.has_count && !cur.has_rva {
+            tbl.populated += 1u64
+        }
+        cur.has_rva = true
+        cur.rva = rva
+        tbl.slots[idx] = cur
+    }
+}
+
+priv struct ScannedDll {
+    init_fn_rva: u32
+    dither_rva: u32
+    l_entries: DescTable
+    m_entries: DescTable
+    l_change: (f32, f32)
+    m_change: (f32, f32)
+}
+
+/// Decode one straight-line preset branch of the rrlite descriptor initializer,
+/// following unconditional tail-merge `jmp` instructions.
+priv fn decode_desc_branch(code: [u8], code_rva: u32, start: u64) -> DescTable {
+    let tbl = DescTable.new()
+    let regs: [u32; 16] = [0u32; 16]
+    let reg_valid: [bool; 16] = [false; 16]
+    let ip = start
+    let steps: u64 = 0u64
+    let n = code.len()
+    while ip < n && steps < 4096u64 {
+        steps += 1u64
+        let b0 = code[ip]
+        // `ret` / `int3`
+        if b0 == 0xC3u8 || b0 == 0xCCu8 {
+            break
+        }
+        // `jmp rel32` (tail merge)
+        if b0 == 0xE9u8 && ip + 5u64 <= n {
+            let rel = std.bytes.load_u32_le(code, ip + 1u64).to_i32().to_i64()
+            let next = ip.to_i64() + 5i64 + rel
+            if next < 0i64 || next.to_u64() >= n {
+                break
+            }
+            ip = next.to_u64()
+            continue
+        }
+        // `jmp rel8`
+        if b0 == 0xEBu8 && ip + 2u64 <= n {
+            let rel = code[ip + 1u64].to_i8().to_i64()
+            let next = ip.to_i64() + 2i64 + rel
+            if next < 0i64 || next.to_u64() >= n {
+                break
+            }
+            ip = next.to_u64()
+            continue
+        }
+        // `add rsp, imm8` (epilogue)
+        if b0 == 0x48u8 && ip + 4u64 <= n && code[ip + 1u64] == 0x83u8 && code[ip + 2u64] == 0xC4u8 {
+            break
+        }
+        // REX.W `lea r64, [rip + disp32]` (48/4c 8d modrm disp32, mod=0 rm=5)
+        if (b0 == 0x48u8 || b0 == 0x4Cu8) && ip + 7u64 <= n && code[ip + 1u64] == 0x8Du8 {
+            let modrm = code[ip + 2u64]
+            if (modrm & 0xC7u8) == 0x05u8 {
+                let reg = ((((b0 >> 2u8) & 1u8) << 3u8) | ((modrm >> 3u8) & 7u8)).to_u64()
+                let disp = std.bytes.load_u32_le(code, ip + 3u64).to_i32().to_i64()
+                let target = code_rva.to_i64() + (ip + 7u64).to_i64() + disp
+                if target > 0i64 && target <= 0xFFFF_FFFFi64 {
+                    regs[reg] = target.to_u32()
+                    reg_valid[reg] = true
+                }
+                ip += 7u64
+                continue
+            }
+        }
+        // REX.W `mov [rcx + disp32/disp8], r64` (48/4c 89 modrm ...)
+        if (b0 == 0x48u8 || b0 == 0x4Cu8) && ip + 3u64 <= n && code[ip + 1u64] == 0x89u8 {
+            let modrm = code[ip + 2u64]
+            let reg = ((((b0 >> 2u8) & 1u8) << 3u8) | ((modrm >> 3u8) & 7u8)).to_u64()
+            let md = modrm >> 6u8
+            let rm = modrm & 7u8
+            if rm == 1u8 && md == 2u8 && ip + 7u64 <= n {
+                let disp = std.bytes.load_u32_le(code, ip + 3u64)
+                if reg_valid[reg] {
+                    tbl.record_ptr(disp, regs[reg])
+                }
+                ip += 7u64
+                continue
+            }
+            if rm == 1u8 && md == 1u8 && ip + 4u64 <= n {
+                let disp = code[ip + 3u64].to_u32()
+                if reg_valid[reg] {
+                    tbl.record_ptr(disp, regs[reg])
+                }
+                ip += 4u64
+                continue
+            }
+        }
+        // `mov dword ptr [rcx + disp32], imm32` (c7 81 disp32 imm32)
+        if b0 == 0xC7u8 && ip + 10u64 <= n && code[ip + 1u64] == 0x81u8 {
+            let disp = std.bytes.load_u32_le(code, ip + 2u64)
+            let imm = std.bytes.load_u32_le(code, ip + 6u64)
+            tbl.record_count(disp, imm)
+            ip += 10u64
+            continue
+        }
+        // `mov dword ptr [rcx + disp8], imm32` (c7 41 disp8 imm32)
+        if b0 == 0xC7u8 && ip + 7u64 <= n && code[ip + 1u64] == 0x41u8 {
+            let disp = code[ip + 2u64].to_u32()
+            let imm = std.bytes.load_u32_le(code, ip + 3u64)
+            tbl.record_count(disp, imm)
+            ip += 7u64
+            continue
+        }
+        // `xor r32, r32` (31 / 33)
+        if (b0 == 0x31u8 || b0 == 0x33u8) && ip + 2u64 <= n && (code[ip + 1u64] & 0xC0u8) == 0xC0u8 {
+            let r1 = (code[ip + 1u64] & 7u8).to_u64()
+            let r2 = ((code[ip + 1u64] >> 3u8) & 7u8).to_u64()
+            if r1 == r2 {
+                regs[r1] = 0u32
+                reg_valid[r1] = true
+                ip += 2u64
+                continue
+            }
+        }
+        // `mov [rcx + disp32], r32` (89 81+ ...)
+        if b0 == 0x89u8 && ip + 6u64 <= n {
+            let modrm = code[ip + 1u64]
+            if (modrm >> 6u8) == 2u8 && (modrm & 7u8) == 1u8 {
+                let reg = ((modrm >> 3u8) & 7u8).to_u64()
+                let disp = std.bytes.load_u32_le(code, ip + 2u64)
+                if reg_valid[reg] {
+                    tbl.record_count(disp, regs[reg])
+                }
+                ip += 6u64
+                continue
+            }
+        }
+        // Unrecognized instruction ends the straight-line initializer.
+        break
+    }
+    tbl
+}
+
+priv fn is_plausible_change(v: f32) -> bool {
+    std.f32.is_finite(v) && v > 0.0f32 && v < 100.0f32
+}
+
+/// Match the preset 12 / 13 branch that writes two IEEE `f32` immediates
+/// `(change_scale, change_gain)` to consecutive fields of the `enc0` struct.
+priv fn find_change_constants(pe: pe_image.Pe) -> Option<((f32, f32), (f32, f32))> {
+    for si in 0u64..pe.sections.len() {
+        let sec = pe.sections[si]
+        if !sec.is_exec() { continue }
+        let code = section_raw_slice(pe, sec)
+        if code.len() < 52u64 { continue }
+        let limit = code.len() - 51u64
+        let cursor: u64 = 0u64
+        while cursor < limit {
+            let i = std.bytes.find_byte(code, cursor, limit, 0x83u8)
+            if i >= limit { break }
+            cursor = i + 1u64
+            let modrm = code[i + 6u64]
+            if code[i + 1u64] == 0xF8u8
+                && code[i + 2u64] == 0x0Cu8
+                && code[i + 3u64] == 0x75u8
+                && code[i + 5u64] == 0xC7u8
+                && (modrm & 0xF8u8) == 0x80u8
+                && code[i + 15u64] == 0xC7u8
+                && code[i + 16u64] == modrm
+                && code[i + 25u64] == 0xEBu8
+                && code[i + 27u64] == 0x83u8
+                && code[i + 28u64] == 0xF8u8
+                && code[i + 29u64] == 0x0Du8
+                && code[i + 30u64] == 0x75u8
+                && code[i + 32u64] == 0xC7u8
+                && code[i + 33u64] == modrm
+                && code[i + 42u64] == 0xC7u8
+                && code[i + 43u64] == modrm
+            {
+                let d0 = std.bytes.load_u32_le(code, i + 7u64)
+                let d1 = std.bytes.load_u32_le(code, i + 17u64)
+                let d2 = std.bytes.load_u32_le(code, i + 34u64)
+                let d3 = std.bytes.load_u32_le(code, i + 44u64)
+                if d0 <= 0xFFFF_FFFBu32 && d1 == d0 + 4u32 && d2 == d0 && d3 == d1 {
+                    let cs_l = std.f32.from_bits(std.bytes.load_u32_le(code, i + 11u64))
+                    let cg_l = std.f32.from_bits(std.bytes.load_u32_le(code, i + 21u64))
+                    let cs_m = std.f32.from_bits(std.bytes.load_u32_le(code, i + 38u64))
+                    let cg_m = std.f32.from_bits(std.bytes.load_u32_le(code, i + 48u64))
+                    if is_plausible_change(cs_l)
+                        && is_plausible_change(cg_l)
+                        && is_plausible_change(cs_m)
+                        && is_plausible_change(cg_m)
+                    {
+                        return .Some(((cs_l, cg_l), (cs_m, cg_m)))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_rdata_4k(pe: pe_image.Pe, rva: u32) -> bool {
+    let .Some(s) = pe.section_for_rva(rva) else { return false }
+    s.is_read() && !s.is_write() && !s.is_exec() && pe_can_read_bytes(pe, rva, 4096u64)
+}
+
+/// Locate the caller of `init_fn_rva` in an executable section, then find the
+/// read-only data RVA loaded `>= 4` times within `+0x500` as the shared 4 KiB
+/// dither table.
+priv fn find_dither_rva(pe: pe_image.Pe, init_fn_rva: u32) -> u32 fails { Dlss45Error } {
+    let has_best = false
+    let best_rva: u32 = 0u32
+    let best_cnt: u64 = 0u64
+    let target_want = init_fn_rva.to_i64()
+
+    for si in 0u64..pe.sections.len() {
+        let sec = pe.sections[si]
+        if !sec.is_exec() { continue }
+        let code = section_raw_slice(pe, sec)
+        if code.len() < 16u64 { continue }
+        let limit = code.len() - 4u64
+        let cursor: u64 = 0u64
+        while cursor < limit {
+            let i = std.bytes.find_byte(code, cursor, limit, 0xE8u8)
+            if i >= limit { break }
+            cursor = i + 1u64
+            let rel = std.bytes.load_u32_le(code, i + 1u64).to_i32().to_i64()
+            let target = sec.rva.to_i64() + (i + 5u64).to_i64() + rel
+            if target != target_want { continue }
+
+            let win_start = i + 5u64
+            let win_end = std.num.min(win_start + 0x500u64, code.len())
+            let counts: Map<u32, u64> = Map.new()
+            let j = win_start
+            while j + 7u64 <= win_end {
+                let b0 = code[j]
+                if (b0 == 0x48u8 || b0 == 0x4Cu8)
+                    && code[j + 1u64] == 0x8Du8
+                    && (code[j + 2u64] & 0xC7u8) == 0x05u8
+                {
+                    let disp = std.bytes.load_u32_le(code, j + 3u64).to_i32().to_i64()
+                    let rva_i = sec.rva.to_i64() + (j + 7u64).to_i64() + disp
+                    if rva_i >= 0i64 && rva_i <= 0xFFFF_FFFFi64 {
+                        let rva = rva_i.to_u32()
+                        if is_rdata_4k(pe, rva) {
+                            let prev = counts.lookup(rva) ?? 0u64
+                            counts.insert(rva, prev + 1u64)
+                        }
+                    }
+                    j += 7u64
+                    continue
+                }
+                j += 1u64
+            }
+            let keys = counts.keys_view()
+            for ki in 0u64..keys.len() {
+                let rva = keys[ki]
+                let cnt = counts.lookup(rva) ?? 0u64
+                if cnt >= 4u64 && (!has_best || cnt > best_cnt) {
+                    has_best = true
+                    best_rva = rva
+                    best_cnt = cnt
+                }
+            }
+        }
+    }
+    if !has_best {
+        fail .MissingModel { message: "dlss45: could not locate rrlite 4 KiB dither table in DLL" }
+    }
+    best_rva
+}
+
+priv fn scan_dll(pe: pe_image.Pe) -> ScannedDll fails { Dlss45Error } {
+    for si in 0u64..pe.sections.len() {
+        let sec = pe.sections[si]
+        if !sec.is_exec() { continue }
+        let code = section_raw_slice(pe, sec)
+        if code.len() < 16u64 { continue }
+        let limit = code.len() - 8u64
+        let cursor: u64 = 0u64
+        while cursor < limit {
+            let i = std.bytes.find_byte(code, cursor, limit, 0x83u8)
+            if i >= limit { break }
+            cursor = i + 1u64
+            if code[i + 1u64] != 0xFAu8 || code[i + 2u64] != 0x0Cu8 { continue }
+            if code[i + 3u64] != 0x0Fu8 || code[i + 4u64] != 0x85u8 { continue }
+            let rel_m = std.bytes.load_u32_le(code, i + 5u64).to_i32().to_i64()
+            let m_cmp = (i + 9u64).to_i64() + rel_m
+            if m_cmp < 0i64 || m_cmp.to_u64() + 9u64 > code.len() { continue }
+            let mc = m_cmp.to_u64()
+            if code[mc] != 0x83u8
+                || code[mc + 1u64] != 0xFAu8
+                || code[mc + 2u64] != 0x0Du8
+                || code[mc + 3u64] != 0x0Fu8
+                || code[mc + 4u64] != 0x85u8
+            {
+                continue
+            }
+            let l_entries = decode_desc_branch(code, sec.rva, i + 9u64)
+            let m_entries = decode_desc_branch(code, sec.rva, mc + 9u64)
+            if l_entries.populated < 100u64 || m_entries.populated < 100u64 { continue }
+            // Walk back 4 bytes for `sub rsp, imm8` prologue.
+            let fn_off = if i >= 4u64
+                && code[i - 4u64] == 0x48u8
+                && code[i - 3u64] == 0x83u8
+                && code[i - 2u64] == 0xECu8
+            {
+                i - 4u64
+            } else {
+                i
+            }
+            let init_fn_rva = sec.rva + fn_off.to_u32()
+            let dither_rva = find_dither_rva(pe, init_fn_rva)?
+            let .Some((l_change, m_change)) = find_change_constants(pe) else {
+                fail .MissingModel { message: "dlss45: could not locate rrlite motion-change constants in DLL" }
+            }
+            return ScannedDll {
+                init_fn_rva: init_fn_rva
+                dither_rva: dither_rva
+                l_entries: l_entries
+                m_entries: m_entries
+                l_change: l_change
+                m_change: m_change
+            }
+        }
+    }
+    fail .MissingModel {
+        message: "dlss45: DLL does not contain DLSS 4.5 rrlite preset M/L descriptor tables (supply NVIDIA's nvngx_dlss.dll 310.7+ / 310.9.16)"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weight unpacking, validation, and 256-byte-aligned packing
+// ---------------------------------------------------------------------------
+
+priv fn gp(n: u64) -> u64 {
+    32u64 * (n / 32u64) + 2u64 * ((n % 32u64) / 4u64) + (n % 2u64) + 16u64 * ((n % 4u64) / 2u64)
+}
+
+priv fn pgp(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(gp(i))
+    }
+    out
+}
+
+priv fn align_w8(mut v: std.bytes.Bytes) -> u32 {
+    let rem = v.len() & 255u64
+    if rem != 0u64 {
+        push_zero_bytes(mut v, 256u64 - rem)
+    }
+    v.len().to_u32()
+}
+
+priv fn align_w16(mut v: Vec<u16>) -> u32 {
+    // 256 bytes = 128 `u16` elements.
+    let rem = v.len() & 127u64
+    if rem != 0u64 {
+        let pad = 128u64 - rem
+        for _ in 0u64..pad {
+            v.push(0u16)
+        }
+    }
+    v.len().to_u32()
+}
+
+priv fn push_zero_u16s(mut v: Vec<u16>, count: u64) {
+    for _ in 0u64..count {
+        v.push(0u16)
+    }
+}
+
+/// Convert an `f16` bit pattern to OCP E4M3FN and verify it lies exactly on
+/// the finite E4M3FN grid (no NaN, no Inf, no rounding loss).
+priv fn strict_f16_to_e4m3(bits: u16) -> Option<u8> {
+    let exp = (bits >> 10u16) & 0x1Fu16
+    if exp == 0x1Fu16 {
+        return .None
+    }
+    let code = e4m3_from_f16_bits(bits)
+    if (code & 0x7Fu8) == 0x7Fu8 {
+        return .None
+    }
+    let back = f16_to_f32(bits)
+    let rt = e4m3_to_f32_zero_nan(code)
+    if back != rt {
+        return .None
+    }
+    .Some(code)
+}
+
+priv fn check_finite_f16(raw: [u16], label: str) fails { Dlss45Error } {
+    for i in 0u64..raw.len() {
+        let bits = raw[i]
+        if (bits & 0x7C00u16) == 0x7C00u16 {
+            fail .InvalidWeight { message: "dlss45: non-finite f16 ${fmt_hex_u16(bits)} at $label[$i]" }
+        }
+    }
+}
+
+priv fn read_field(
+    pe: pe_image.Pe,
+    entries: DescTable,
+    preset: Preset,
+    stage: u32,
+    field: u32,
+    expected: u64,
+) -> Vec<u16> fails { Dlss45Error } {
+    let idx = desc_slot_index(stage, field)
+    let e = entries.slots[idx]
+    if !e.has_count && !e.has_rva {
+        fail .MissingModel {
+            message: "dlss45: missing descriptor preset=${preset.as_str()} stage=$stage field=$field"
+        }
+    }
+    if !e.has_count || !e.has_rva {
+        fail .MissingModel {
+            message: "dlss45: incomplete descriptor preset=${preset.as_str()} stage=$stage field=$field"
+        }
+    }
+    if e.count.to_u64() != expected {
+        fail .InvalidWeight {
+            message: "dlss45: preset=${preset.as_str()} stage=$stage field=$field count=${e.count} (expected $expected)"
+        }
+    }
+    pe_read_u16s(pe, e.rva, expected)?
+}
+
+priv fn read_e4_field(
+    pe: pe_image.Pe,
+    entries: DescTable,
+    preset: Preset,
+    stage: u32,
+    field: u32,
+    expected: u64,
+) -> Vec<u8> fails { Dlss45Error } {
+    let raw = read_field(pe, entries, preset, stage, field, expected)?
+    let out = std.bytes.Bytes.with_capacity(expected)
+    for i in 0u64..expected {
+        let bits = raw[i]
+        let .Some(code) = strict_f16_to_e4m3(bits) else {
+            fail .InvalidWeight {
+                message: "dlss45: preset=${preset.as_str()} stage=$stage field=$field[$i]=${fmt_hex_u16(bits)} is not a finite E4M3FN value"
+            }
+        }
+        out.push_byte(code)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_vec_pg(mut w16: Vec<u16>, raw: [u16], n: u64, scale: f32) -> u32 {
+    let off = align_w16(mut w16)
+    let g = pgp(n)
+    for k in 0u64..n {
+        w16.push(f16_bits(f16_to_f32(raw[g[k]]) * scale))
+    }
+    off
+}
+
+@derive(Copy, Eq)
+priv struct LayerSpec {
+    stage: u32
+    c: u64
+    heads: u64
+    npm: u64
+    cin: u64
+    nc: u64
+}
+
+priv fn append_layer(
+    mut w8: std.bytes.Bytes,
+    mut w16: Vec<u16>,
+    pe: pe_image.Pe,
+    entries: DescTable,
+    preset: Preset,
+    spec: LayerSpec,
+) -> GpuLayer fails { Dlss45Error } {
+    let stage = spec.stage
+    let c = spec.c
+    let heads = spec.heads
+    let npm = spec.npm
+    let cin = spec.cin
+    let nc = spec.nc
+    let ptag = preset.as_str()
+    let gc = pgp(c)
+    let g4c = pgp(4u64 * c)
+
+    let f4 = read_field(pe, entries, preset, stage, 4u32, c)?
+    let f5 = read_e4_field(pe, entries, preset, stage, 5u32, 2u64 * heads * 32u64 * c)?
+    let f6 = read_e4_field(pe, entries, preset, stage, 6u32, c * 32u64 * heads)?
+    let f7 = read_field(pe, entries, preset, stage, 7u32, c)?
+    let f8 = read_field(pe, entries, preset, stage, 8u32, heads * 256u64)?
+    let f9 = read_field(pe, entries, preset, stage, 9u32, c)?
+    let f10 = read_e4_field(pe, entries, preset, stage, 10u32, nc * 32u64 * c)?
+    let f11 = read_field(pe, entries, preset, stage, 11u32, nc * 32u64)?
+    let f12 = read_e4_field(pe, entries, preset, stage, 12u32, nc * 32u64 * c)?
+    let f13 = read_field(pe, entries, preset, stage, 13u32, c)?
+
+    check_finite_f16(f4, "$ptag:s$stage.f4")?
+    check_finite_f16(f7, "$ptag:s$stage.f7")?
+    check_finite_f16(f8, "$ptag:s$stage.f8")?
+    check_finite_f16(f9, "$ptag:s$stage.f9")?
+    check_finite_f16(f11, "$ptag:s$stage.f11")?
+    check_finite_f16(f13, "$ptag:s$stage.f13")?
+
+    let d = GpuLayer.zero()
+    d.c = c.to_u32()
+    d.heads = heads.to_u32()
+    d.nc = nc.to_u32()
+    d.npm = npm.to_u32()
+    d.cin = cin.to_u32()
+
+    let sqrt_c = std.f64.sqrt(c.to_f64()).to_f32()
+    d.g1 = push_vec_pg(mut w16, f4, c, sqrt_c)
+    d.bo = push_vec_pg(mut w16, f7, c, 1.0f32)
+    d.g2 = push_vec_pg(mut w16, f9, c, sqrt_c)
+    d.b2 = push_vec_pg(mut w16, f13, c, 1.0f32)
+
+    // Q: [heads][32][C]
+    d.q = align_w8(mut w8)
+    for h in 0u64..heads {
+        for j in 0u64..32u64 {
+            let base = (h * 32u64 + j) * c
+            for k in 0u64..c {
+                w8.push_byte(f5[base + gc[k]])
+            }
+        }
+    }
+    // V: [heads][32][C]
+    d.v = align_w8(mut w8)
+    for h in 0u64..heads {
+        for j in 0u64..32u64 {
+            let base = ((heads + h) * 32u64 + j) * c
+            for k in 0u64..c {
+                w8.push_byte(f5[base + gc[k]])
+            }
+        }
+    }
+    // Relative position bias: [heads][16][16] * 2*sqrt(2)
+    let sqrt2_f32 = std.f32.from_bits(0x3FB5_04F3u32)
+    let bias_scale = 2.0f32 * sqrt2_f32
+    d.attn_bias = align_w16(mut w16)
+    for i in 0u64..f8.len() {
+        w16.push(f16_bits(f16_to_f32(f8[i]) * bias_scale))
+    }
+    // Wo: [heads][C][32] so each head's [64, 32] @ [C, 32]^T is contiguous.
+    let f6_view: [u8] = f6
+    d.wo = align_w8(mut w8)
+    for h in 0u64..heads {
+        for n in 0u64..c {
+            let base = gc[n] * 32u64 * heads + h * 32u64
+            w8.push_bytes(f6_view[base..base + 32u64])
+        }
+    }
+    // W1: [NC * 32][C]
+    d.w1 = align_w8(mut w8)
+    for ch in 0u64..nc {
+        for j in 0u64..32u64 {
+            let base = (ch * 32u64 + j) * c
+            for k in 0u64..c {
+                w8.push_byte(f10[base + gc[k]])
+            }
+        }
+    }
+    d.b1 = align_w16(mut w16)
+    for i in 0u64..f11.len() {
+        w16.push(f11[i])
+    }
+    // W2: [C][NC * 32] contiguous along K across all MLP chunks.
+    let f12_view: [u8] = f12
+    let k_mlp = nc * 32u64
+    d.w2 = align_w8(mut w8)
+    for n in 0u64..c {
+        let base = gc[n] * k_mlp
+        w8.push_bytes(f12_view[base..base + k_mlp])
+    }
+
+    if npm > 0u64 {
+        let f14 = read_e4_field(pe, entries, preset, stage, 14u32, 4u64 * c * npm)?
+        let f15 = read_field(pe, entries, preset, stage, 15u32, npm)?
+        check_finite_f16(f15, "$ptag:s$stage.f15")?
+        let gnp = pgp(npm)
+        d.merge_w = align_w8(mut w8)
+        for n in 0u64..npm {
+            let base = gnp[n] * 4u64 * c
+            for k in 0u64..(4u64 * c) {
+                w8.push_byte(f14[base + g4c[k]])
+            }
+        }
+        d.merge_b = align_w16(mut w16)
+        for n in 0u64..npm {
+            w16.push(f15[gnp[n]])
+        }
+    }
+    if cin > 0u64 {
+        let f16_e4 = read_e4_field(pe, entries, preset, stage, 16u32, 4u64 * c * cin)?
+        let f17 = read_field(pe, entries, preset, stage, 17u32, 4u64 * c)?
+        check_finite_f16(f17, "$ptag:s$stage.f17")?
+        let gcin = pgp(cin)
+        d.expand_w = align_w8(mut w8)
+        for n in 0u64..(4u64 * c) {
+            let base = g4c[n] * cin
+            for k in 0u64..cin {
+                w8.push_byte(f16_e4[base + gcin[k]])
+            }
+        }
+        d.expand_b = align_w16(mut w16)
+        for q in 0u64..4u64 {
+            for ch in 0u64..c {
+                w16.push(f17[q * c + gc[ch]])
+            }
+        }
+    }
+    d
+}
+
+priv fn exp_f16_to_f32(bits: u16) -> f32 {
+    std.f64.exp(f16_to_f32(bits).to_f64()).to_f32()
+}
+
+priv fn is_plausible_scalar(v: f32) -> bool {
+    std.f32.is_finite(v) && v > 0.0f32 && v <= 64.0f32
+}
+
+priv fn build_preset(
+    pe: pe_image.Pe,
+    dll_sha256: str,
+    scan: ScannedDll,
+    preset: Preset,
+) -> Dlss45Weights fails { Dlss45Error } {
+    let is_m = preset == .M
+    let (change_scale, change_gain) = if is_m { scan.m_change } else { scan.l_change }
+    let s18 = read_field(pe, if is_m { scan.m_entries } else { scan.l_entries }, preset, 10u32, 18u32, 1u64)?
+    let s19 = read_field(pe, if is_m { scan.m_entries } else { scan.l_entries }, preset, 10u32, 19u32, 1u64)?
+    let s20 = read_field(pe, if is_m { scan.m_entries } else { scan.l_entries }, preset, 10u32, 20u32, 1u64)?
+    check_finite_f16(s18, "s10.f18")?
+    check_finite_f16(s19, "s10.f19")?
+    check_finite_f16(s20, "s10.f20")?
+    let raw_sigma = exp_f16_to_f32(s18[0u64])
+    let dec0_sigma = if raw_sigma > 8.0f32 { 8.0f32 } else { raw_sigma }
+    let constants = ModelConstants {
+        change_scale: change_scale
+        change_gain: change_gain
+        dec0_sigma: dec0_sigma
+        dec0_rho: exp_f16_to_f32(s19[0u64])
+        post_gain: exp_f16_to_f32(s20[0u64])
+    }
+    if !is_plausible_scalar(constants.dec0_sigma)
+        || !is_plausible_scalar(constants.dec0_rho)
+        || !is_plausible_scalar(constants.post_gain)
+    {
+        fail .InvalidWeight {
+            message: "dlss45: implausible extracted scalars for preset ${preset.as_str()}"
+        }
+    }
+
+    let w8 = std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64)
+    let w16: Vec<u16> = Vec.with_capacity(32u64 * 1024u64)
+    let layers: Vec<GpuLayer> = Vec.with_capacity(12u64)
+    let specs: [LayerSpec; 10] = [
+        LayerSpec { stage: 1u32, c: 64u64, heads: 2u64, npm: 96u64, cin: 0u64, nc: 8u64 },
+        LayerSpec { stage: 2u32, c: 96u64, heads: 4u64, npm: 128u64, cin: 0u64, nc: 12u64 },
+        LayerSpec { stage: 11u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 12u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 13u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 14u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 15u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 16u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 8u32, c: 96u64, heads: 4u64, npm: 0u64, cin: 128u64, nc: 12u64 },
+        LayerSpec { stage: 9u32, c: 64u64, heads: 2u64, npm: 0u64, cin: 96u64, nc: 8u64 },
+    ]
+    for i in 0u64..10u64 {
+        let lay = append_layer(
+            mut w8, mut w16, pe,
+            if is_m { scan.m_entries } else { scan.l_entries },
+            preset, specs[i],
+        )?
+        layers.push(lay)
+    }
+
+    let enc0_w: u32 = 0u32
+    let enc0_b: u32 = 0u32
+    let dec0_w: u32 = 0u32
+    let dec0_b: u32 = 0u32
+    let emb_w1: u32 = 0u32
+    let emb_b1: u32 = 0u32
+    let emb_w2: u32 = 0u32
+    let emb_b2: u32 = 0u32
+
+    if is_m {
+        layers.push(GpuLayer.zero())
+        layers.push(GpuLayer.zero())
+        let g64 = pgp(64u64)
+        let f14 = read_e4_field(pe, scan.m_entries, .M, 0u32, 14u32, 5120u64)?
+        let f15 = read_field(pe, scan.m_entries, .M, 0u32, 15u32, 64u64)?
+        check_finite_f16(f15, "M:s0.f15")?
+        let f14_view: [u8] = f14
+        let pad16: [u8; 16] = [0u8; 16]
+        // [64][96]: 80 active feature-rank columns + 16 zero padding for 32-byte alignment.
+        enc0_w = align_w8(mut w8)
+        for n in 0u64..64u64 {
+            let base = g64[n] * 80u64
+            w8.push_bytes(f14_view[base..base + 80u64])
+            w8.push_bytes(pad16)
+        }
+        enc0_b = align_w16(mut w16)
+        for n in 0u64..64u64 {
+            w16.push(f15[g64[n]])
+        }
+
+        let f16_e4 = read_e4_field(pe, scan.m_entries, .M, 10u32, 16u32, 8192u64)?
+        let f17 = read_field(pe, scan.m_entries, .M, 10u32, 17u32, 128u64)?
+        check_finite_f16(f17, "M:s10.f17")?
+        // [96][64]: 4 x 20 used columns + 16 zero rows.
+        dec0_w = align_w8(mut w8)
+        for q in 0u64..4u64 {
+            for j in 0u64..20u64 {
+                let base = (q * 32u64 + j) * 64u64
+                for k in 0u64..64u64 {
+                    w8.push_byte(f16_e4[base + g64[k]])
+                }
+            }
+        }
+        push_zero_bytes(mut w8, 16u64 * 64u64)
+        dec0_b = align_w16(mut w16)
+        for q in 0u64..4u64 {
+            for j in 0u64..20u64 {
+                w16.push(f17[q * 32u64 + j])
+            }
+        }
+        push_zero_u16s(mut w16, 16u64)
+    } else {
+        let l10 = append_layer(
+            mut w8, mut w16, pe, scan.l_entries, .L,
+            LayerSpec { stage: 0u32, c: 32u64, heads: 2u64, npm: 64u64, cin: 0u64, nc: 4u64 },
+        )?
+        let l11 = append_layer(
+            mut w8, mut w16, pe, scan.l_entries, .L,
+            LayerSpec { stage: 10u32, c: 32u64, heads: 2u64, npm: 0u64, cin: 64u64, nc: 4u64 },
+        )?
+        layers.push(l10)
+        layers.push(l11)
+        let g32 = pgp(32u64)
+        let f0 = read_e4_field(pe, scan.l_entries, .L, 0u32, 0u32, 640u64)?
+        let f1 = read_field(pe, scan.l_entries, .L, 0u32, 1u32, 32u64)?
+        let f2 = read_e4_field(pe, scan.l_entries, .L, 0u32, 2u32, 1024u64)?
+        let f3 = read_field(pe, scan.l_entries, .L, 0u32, 3u32, 32u64)?
+        check_finite_f16(f1, "L:s0.f1")?
+        check_finite_f16(f3, "L:s0.f3")?
+        let f0_view: [u8] = f0
+        let f2_view: [u8] = f2
+        let pad12: [u8; 12] = [0u8; 12]
+        // [32][32]: 20 active columns + 12 zero padding.
+        emb_w1 = align_w8(mut w8)
+        for n in 0u64..32u64 {
+            let base = n * 20u64
+            w8.push_bytes(f0_view[base..base + 20u64])
+            w8.push_bytes(pad12)
+        }
+        emb_b1 = align_w16(mut w16)
+        for i in 0u64..f1.len() {
+            w16.push(f1[i])
+        }
+        emb_w2 = align_w8(mut w8)
+        for n in 0u64..32u64 {
+            let base = g32[n] * 32u64
+            w8.push_bytes(f2_view[base..base + 32u64])
+        }
+        emb_b2 = align_w16(mut w16)
+        for n in 0u64..32u64 {
+            w16.push(f3[g32[n]])
+        }
+    }
+
+    let dither_bytes = pe_read_bytes(pe, scan.dither_rva, 4096u64)?
+    let dither = align_w16(mut w16)
+    for i in 0u64..2048u64 {
+        w16.push(std.bytes.load_u16_le(dither_bytes, i * 2u64))
+    }
+    let _ = align_w8(mut w8)
+    let _ = align_w16(mut w16)
+
+    Dlss45Weights {
+        preset: preset
+        dll_sha256: dll_sha256.clone()
+        constants: constants
+        w8: std.bytes.Bytes.into_vec(move w8)
+        w16: w16
+        layers: layers
+        enc0_w: enc0_w
+        enc0_b: enc0_b
+        dec0_w: dec0_w
+        dec0_b: dec0_b
+        emb_w1: emb_w1
+        emb_b1: emb_b1
+        emb_w2: emb_w2
+        emb_b2: emb_b2
+        dither: dither
+    }
+}
+
+/// Extract and validate one preset (`M` or `L`) from `nvngx_dlss.dll` bytes.
+pub fn load_bytes(bytes: [u8], preset: Preset) -> Dlss45Weights needs { Dlss45Sha256Ffi } fails { Dlss45Error } {
+    let pe = parse_pe_bytes(bytes)?
+    let scan = scan_dll(pe)?
+    let digest = sha256_hex(bytes)
+    build_preset(pe, digest, scan, preset)?
+}
+
+/// Extract and validate both presets `(M, L)` from a single scan of `nvngx_dlss.dll` bytes.
+pub fn load_bytes_both(bytes: [u8]) -> (Dlss45Weights, Dlss45Weights) needs { Dlss45Sha256Ffi } fails { Dlss45Error } {
+    let pe = parse_pe_bytes(bytes)?
+    let scan = scan_dll(pe)?
+    let digest = sha256_hex(bytes)
+    let m = build_preset(pe, digest, scan, .M)?
+    let l = build_preset(pe, digest, scan, .L)?
+    (m, l)
+}
+
+/// Validate `nvngx_dlss.dll` bytes and summarize extracted metadata, constants,
+/// and SHA-256 digests without touching the GPU or filesystem.
+pub fn inspect_bytes(bytes: [u8]) -> DllInspection needs { Dlss45Sha256Ffi } fails { Dlss45Error } {
+    let pe = parse_pe_bytes(bytes)?
+    let scan = scan_dll(pe)?
+    let dither = pe_read_bytes(pe, scan.dither_rva, 4096u64)?
+    let digest = sha256_hex(bytes)
+    let m = build_preset(pe, digest, scan, .M)?
+    let l = build_preset(pe, digest, scan, .L)?
+    let m_w8_sha = m.w8_sha256()
+    let m_w16_sha = m.w16_sha256()
+    let l_w8_sha = l.w8_sha256()
+    let l_w16_sha = l.w16_sha256()
+    DllInspection {
+        is_known_310_9_16: digest == KNOWN_310_9_16_SHA256
+        sha256: digest
+        file_bytes: bytes.len()
+        init_fn_rva: scan.init_fn_rva
+        dither_rva: scan.dither_rva
+        dither_sha256: sha256_hex(dither)
+        m_constants: m.constants
+        l_constants: l.constants
+        m_w8_bytes: m.w8.len()
+        m_w16_bytes: m.w16.len() * 2u64
+        m_w8_sha256: m_w8_sha
+        m_w16_sha256: m_w16_sha
+        l_w8_bytes: l.w8.len()
+        l_w16_bytes: l.w16.len() * 2u64
+        l_w8_sha256: l_w8_sha
+        l_w16_sha256: l_w16_sha
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic synthetic weight generator (zero NVIDIA weights)
+// ---------------------------------------------------------------------------
+
+priv fn xorshift_next_u32(mut state: u64) -> u32 {
+    state ^= state << 13u64
+    state ^= state >> 7u64
+    state ^= state << 17u64
+    (state & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn synth_next_e4(mut rng: u64) -> u8 {
+    // Small values in [-0.1875, 0.1875] so chained layers never overflow f16.
+    let r = (xorshift_next_u32(mut rng) % 25u32).to_i32() - 12i32
+    e4m3_from_f16_bits(f16_bits(r.to_f32() * 0.015625f32))
+}
+
+priv fn synth_push_e4(mut w8: std.bytes.Bytes, mut rng: u64, n: u64) -> u32 {
+    let o = align_w8(mut w8)
+    for _ in 0u64..n {
+        w8.push_byte(synth_next_e4(mut rng))
+    }
+    o
+}
+
+priv fn synth_push_h(mut w16: Vec<u16>, n: u64, val: f32) -> u32 {
+    let o = align_w16(mut w16)
+    for i in 0u64..n {
+        let jitter = ((i % 5u64).to_f32() - 2.0f32) * 0.01f32
+        w16.push(f16_bits(val + jitter))
+    }
+    o
+}
+
+priv fn synth_fill_layer(
+    mut w8: std.bytes.Bytes,
+    mut w16: Vec<u16>,
+    mut rng: u64,
+    spec: LayerSpec,
+) -> GpuLayer {
+    let c = spec.c
+    let heads = spec.heads
+    let npm = spec.npm
+    let cin = spec.cin
+    let nc = spec.nc
+    let d = GpuLayer.zero()
+    d.c = c.to_u32()
+    d.heads = heads.to_u32()
+    d.nc = nc.to_u32()
+    d.npm = npm.to_u32()
+    d.cin = cin.to_u32()
+    d.q = synth_push_e4(mut w8, mut rng, heads * 32u64 * c)
+    d.v = synth_push_e4(mut w8, mut rng, heads * 32u64 * c)
+    d.wo = synth_push_e4(mut w8, mut rng, heads * c * 32u64)
+    d.w1 = synth_push_e4(mut w8, mut rng, nc * 32u64 * c)
+    d.w2 = synth_push_e4(mut w8, mut rng, c * nc * 32u64)
+    d.g1 = synth_push_h(mut w16, c, 1.0f32)
+    d.bo = synth_push_h(mut w16, c, 0.0f32)
+    d.g2 = synth_push_h(mut w16, c, 1.0f32)
+    d.b2 = synth_push_h(mut w16, c, 0.0f32)
+    d.attn_bias = synth_push_h(mut w16, heads * 256u64, 0.0f32)
+    d.b1 = synth_push_h(mut w16, nc * 32u64, 0.0f32)
+    if npm > 0u64 {
+        d.merge_w = synth_push_e4(mut w8, mut rng, npm * 4u64 * c)
+        d.merge_b = synth_push_h(mut w16, npm, 0.0f32)
+    }
+    if cin > 0u64 {
+        d.expand_w = synth_push_e4(mut w8, mut rng, 4u64 * c * cin)
+        d.expand_b = synth_push_h(mut w16, 4u64 * c, 0.0f32)
+    }
+    d
+}
+
+@overflow(wrap)
+priv fn synth_dither_u16(i: u32) -> u16 {
+    ((i * 2654435761u32) >> 16u32).to_u16()
+}
+
+/// Build a deterministic synthetic weight set (no NVIDIA DLL needed) for unit
+/// tests verifying GPU pipeline execution, parity, and integration wiring.
+pub fn synthetic_weights(preset: Preset, seed: u64) -> Dlss45Weights {
+    let rng = seed ^ 0x9E37_79B9_7F4A_7C15u64
+    let w8 = std.bytes.Bytes.with_capacity(2u64 * 1024u64 * 1024u64)
+    let w16: Vec<u16> = Vec.with_capacity(32u64 * 1024u64)
+    let layers: Vec<GpuLayer> = Vec.with_capacity(12u64)
+    let specs: [LayerSpec; 10] = [
+        LayerSpec { stage: 0u32, c: 64u64, heads: 2u64, npm: 96u64, cin: 0u64, nc: 8u64 },
+        LayerSpec { stage: 0u32, c: 96u64, heads: 4u64, npm: 128u64, cin: 0u64, nc: 12u64 },
+        LayerSpec { stage: 0u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 0u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 0u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 0u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 0u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 0u32, c: 128u64, heads: 4u64, npm: 0u64, cin: 0u64, nc: 16u64 },
+        LayerSpec { stage: 0u32, c: 96u64, heads: 4u64, npm: 0u64, cin: 128u64, nc: 12u64 },
+        LayerSpec { stage: 0u32, c: 64u64, heads: 2u64, npm: 0u64, cin: 96u64, nc: 8u64 },
+    ]
+    for i in 0u64..10u64 {
+        layers.push(synth_fill_layer(mut w8, mut w16, mut rng, specs[i]))
+    }
+
+    let enc0_w: u32 = 0u32
+    let enc0_b: u32 = 0u32
+    let dec0_w: u32 = 0u32
+    let dec0_b: u32 = 0u32
+    let emb_w1: u32 = 0u32
+    let emb_b1: u32 = 0u32
+    let emb_w2: u32 = 0u32
+    let emb_b2: u32 = 0u32
+
+    if preset == .M {
+        layers.push(GpuLayer.zero())
+        layers.push(GpuLayer.zero())
+        enc0_w = synth_push_e4(mut w8, mut rng, 64u64 * 96u64)
+        enc0_b = align_w16(mut w16)
+        push_zero_u16s(mut w16, 64u64)
+        dec0_w = synth_push_e4(mut w8, mut rng, 96u64 * 64u64)
+        dec0_b = align_w16(mut w16)
+        push_zero_u16s(mut w16, 96u64)
+    } else {
+        layers.push(synth_fill_layer(
+            mut w8, mut w16, mut rng,
+            LayerSpec { stage: 0u32, c: 32u64, heads: 2u64, npm: 64u64, cin: 0u64, nc: 4u64 },
+        ))
+        layers.push(synth_fill_layer(
+            mut w8, mut w16, mut rng,
+            LayerSpec { stage: 0u32, c: 32u64, heads: 2u64, npm: 0u64, cin: 64u64, nc: 4u64 },
+        ))
+        emb_w1 = synth_push_e4(mut w8, mut rng, 32u64 * 32u64)
+        emb_b1 = align_w16(mut w16)
+        push_zero_u16s(mut w16, 32u64)
+        emb_w2 = synth_push_e4(mut w8, mut rng, 32u64 * 32u64)
+        emb_b2 = align_w16(mut w16)
+        push_zero_u16s(mut w16, 32u64)
+    }
+
+    let dither = align_w16(mut w16)
+    for i in 0u64..2048u64 {
+        w16.push(synth_dither_u16(i.to_u32()))
+    }
+    let _ = align_w8(mut w8)
+    let _ = align_w16(mut w16)
+
+    Dlss45Weights {
+        preset: preset
+        dll_sha256: "synthetic"
+        constants: ModelConstants {
+            change_scale: 9.0f32
+            change_gain: 0.2f32
+            dec0_sigma: 2.0f32
+            dec0_rho: 0.08f32
+            post_gain: 2.5f32
+        }
+        w8: std.bytes.Bytes.into_vec(move w8)
+        w16: w16
+        layers: layers
+        enc0_w: enc0_w
+        enc0_b: enc0_b
+        dec0_w: dec0_w
+        dec0_b: dec0_b
+        emb_w1: emb_w1
+        emb_b1: emb_b1
+        emb_w2: emb_w2
+        emb_b2: emb_b2
+        dither: dither
+    }
+}

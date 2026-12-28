@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Standalone synchronous Metal 4 runner (`Session`) for offline DLSS 4.5
+/// benchmarking (`bench`), multi-frame sequence evaluation (`run_sequence`),
+/// and `Fast`/`Half`-vs-`Exact` precision comparison (`compare_precision`).
+namespace dlss45_metal
+
+/// Timing and memory summary returned by `Session.bench` (64 B, `Copy`).
+/// Uses `MTL4CommitFeedback` GPU execution timestamps (`gpu_end_time - gpu_start_time`),
+/// requiring no `.Clock` capability.
+@derive(Copy, Show)
+pub struct BenchResult {
+    pub weight_bytes: u64
+    pub scratch_bytes: u64
+    pub min_ms: f64
+    pub median_ms: f64
+    pub mean_ms: f64
+    pub render_w: u32
+    pub render_h: u32
+    pub out_w: u32
+    pub out_h: u32
+    pub preset: Preset
+    pub precision: Precision
+    pub hdr: bool
+}
+
+/// Per-frame comparison statistics between a candidate precision and `Exact`.
+@derive(Copy, Show)
+pub struct FrameCompare {
+    pub frame: u64
+    pub psnr_db: f64
+    pub rmse: f64
+    pub max_abs_diff: f64
+    pub non_finite: u64
+}
+
+/// One frame's CPU-side inputs for `Session.run_sequence`.
+pub struct SequenceFrame {
+    pub color: Vec<u16>
+    pub depth: Vec<f32>
+    pub motion: Vec<u16>
+    pub jitter: [f32; 2]
+    pub motion_scale: [f32; 2]
+    pub reset: bool
+    pub jittered_motion: bool
+}
+
+/// Standalone synchronous Metal 4 DLSS 4.5 session (used by `d3d12-replay` and tests).
+/// Does not own `dev`; call `session.destroy()` when done (idempotent).
+pub struct Session {
+    pub engine: Engine
+    pub dev: metal_core.device.Device
+    pub queue: port_metal4.CommandQueue
+    pub alloc: port_metal4.CommandAllocator
+    pub cb: port_metal4.CommandBuffer
+    pub table: port_metal4.ArgumentTable
+    pub ring: metal_core.upload.PooledUploadRing
+    priv destroyed: bool
+}
+
+/// Generate a deterministic synthetic `(RGBA16F, R32F depth, RG16F motion)` frame.
+pub fn make_synthetic_scene(
+    rw: u32,
+    rh: u32,
+    frame: u64,
+    hdr: bool,
+) -> (Vec<u16>, Vec<f32>, Vec<u16>) {
+    let rw64 = rw.to_u64()
+    let rh64 = rh.to_u64()
+    let n = rw64 * rh64
+    let color: Vec<u16> = Vec.with_capacity(n * 4u64)
+    let depth: Vec<f32> = Vec.with_capacity(n)
+    let motion: Vec<u16> = Vec.with_capacity(n * 2u64)
+    let shift = frame.to_f32() * 0.75f32
+    let peak: f32 = if hdr { 2.5f32 } else { 0.9f32 }
+    let hi_cap: f32 = if hdr { 8.0f32 } else { 1.0f32 }
+    let vx = f16_bits(if frame == 0u64 { 0.0f32 } else { -0.75f32 })
+    let vy = f16_bits(0.0f32)
+    let one_h = f16_bits(1.0f32)
+    let rw_f = rw.to_f32()
+    let rh_f = rh.to_f32()
+
+    for y in 0u64..rh64 {
+        let yf = y.to_f32()
+        let fy = yf / rh_f
+        let in_y = std.f32.abs(yf - rh_f * 0.5f32) < rh_f * 0.25f32
+        let cy = std.f64.cos((fy * 13.0f32).to_f64()).to_f32()
+        for x in 0u64..rw64 {
+            let xf = x.to_f32()
+            let fx = (xf + shift) / rw_f
+            let sx = std.f64.sin((fx * 19.0f32).to_f64()).to_f32()
+            let wave = 0.5f32 + 0.5f32 * sx * cy
+            let edge: f32 = if in_y && std.f32.abs((xf + shift) - rw_f * 0.5f32) < rw_f * 0.18f32 {
+                depth.push(0.85f32)
+                1.0f32
+            } else {
+                depth.push(0.25f32)
+                0.0f32
+            }
+            let r = std.f32.clamp(0.08f32 + peak * (0.45f32 * wave + 0.55f32 * edge * fx), 0.0f32, hi_cap)
+            let g = std.f32.clamp(0.08f32 + peak * (0.35f32 * (1.0f32 - wave) + 0.45f32 * fy), 0.0f32, hi_cap)
+            let b = std.f32.clamp(0.08f32 + peak * (0.5f32 * (1.0f32 - edge) + 0.35f32 * wave), 0.0f32, hi_cap)
+            color.push(f16_bits(r))
+            color.push(f16_bits(g))
+            color.push(f16_bits(b))
+            color.push(one_h)
+            motion.push(vx)
+            motion.push(vy)
+        }
+    }
+    (color, depth, motion)
+}
+
+priv fn upload_u16_tex2d(
+    tex: port_metal4.Texture,
+    w: u32,
+    h: u32,
+    row_bytes: u64,
+    data: [u16],
+) needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    let bytes = u16_slice_to_le_bytes(data)
+    try { tex.replace_region(0u32, 0u32, 0u32, w, h, 1u32, 0u32, 0u32, bytes, row_bytes, 0u64)? } catch {
+        e => fail err_from_metal("upload u16 texture", e)
+    }
+}
+
+priv fn upload_f32_tex2d(
+    tex: port_metal4.Texture,
+    w: u32,
+    h: u32,
+    row_bytes: u64,
+    data: [f32],
+) needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 4u64)
+    for i in 0u64..data.len() {
+        port_bytes.append_f32_le(mut out, data[i])
+    }
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    try { tex.replace_region(0u32, 0u32, 0u32, w, h, 1u32, 0u32, 0u32, bytes, row_bytes, 0u64)? } catch {
+        e => fail err_from_metal("upload f32 texture", e)
+    }
+}
+
+priv fn readback_rgba16f(
+    tex: port_metal4.Texture,
+    w: u32,
+    h: u32,
+) -> Vec<f32> needs { port_metal4.Metal4Ffi } fails { Dlss45Error } {
+    let count = w.to_u64() * h.to_u64() * 4u64
+    let byte_len = count * 2u64
+    let buf = std.bytes.Bytes.with_capacity(byte_len)
+    push_zero_bytes(mut buf, byte_len)
+    let raw = std.bytes.Bytes.into_vec(move buf)
+    try { tex.get_bytes(mut raw, w.to_u64() * 8u64, 0u64, 0u32, 0u32, 0u32, w, h, 1u32, 0u32, 0u32)? } catch {
+        e => fail err_from_metal("readback RGBA16F texture", e)
+    }
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        out.push(f16_to_f32(std.bytes.load_u16_le(raw, i * 2u64)))
+    }
+    out
+}
+
+/// Commit `s.cb` synchronously via `commit_with_feedback` and return GPU elapsed ms.
+pub fn Session.submit_and_wait_ms(
+    s: Session,
+) -> f64 needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let done_sem = try { port_metal4.Semaphore.create(0i64)? } catch {
+        e => fail err_from_metal("create semaphore", e)
+    }
+    defer done_sem.release()
+    let fb = try { port_metal4.CommitFeedback.new()? } catch {
+        e => fail err_from_metal("create commit feedback", e)
+    }
+    defer port_metal4.release(fb.handle())
+    let cbs: [port_metal4.CommandBuffer; 1] = [s.cb]
+    let commit_res: Result<(), port_metal4.MetalError> = s.dev.with_committed_residency() {
+        try { s.queue.commit_with_feedback(cbs, port_metal4.AtomicSlot.null(), done_sem, fb)? }
+    }
+    if commit_res is .Err(e) {
+        fail err_from_metal("commit command buffer", e)
+    }
+    match (try done_sem.wait_ns(std.u64.MAX)) {
+        .Ok(.Signaled) => {}
+        .Ok(.TimedOut) => fail .Metal { message: "dlss45: GPU execution timed out" }
+        .Err(e) => fail err_from_metal("wait GPU semaphore", e)
+    }
+    if (try fb.read()) is .Ok(.Some(info)) {
+        if info.has_error {
+            let msg = if info.error.is_empty() { "MTL4 command buffer execution failed" } else { info.error.clone() }
+            fail .Metal { message: "dlss45: $msg" }
+        }
+        if info.gpu_end_time >= info.gpu_start_time {
+            return (info.gpu_end_time - info.gpu_start_time) * 1000.0
+        }
+    }
+    0.0
+}
+
+/// Open a `Session` on an explicit `metal_core.device.Device` from raw DLL bytes.
+pub fn Session.open_bytes_on(
+    dev: metal_core.device.Device,
+    dll_bytes: [u8],
+) -> Session needs { Dlss45Sys } fails { Dlss45Error } {
+    let engine = Engine.from_bytes(dev, dll_bytes, Dlss45Config.defaults())?
+    Session.from_engine(dev, move engine)?
+}
+
+/// Open a `Session` on the process-wide default Metal 4 device from raw DLL bytes.
+pub fn Session.open_bytes(
+    dll_bytes: [u8],
+) -> Session needs { Dlss45Sys } fails { Dlss45Error } {
+    let .Some(dev) = metal_core.device() else {
+        fail .Unavailable { message: "dlss45: no Metal 4 device" }
+    }
+    Session.open_bytes_on(dev, dll_bytes)?
+}
+
+/// Wrap an existing caller-owned `Engine` in a synchronous `Session`.
+/// On failure, `engine` is destroyed cleanly before returning the error.
+pub fn Session.from_engine(
+    dev: metal_core.device.Device,
+    move engine: Engine,
+) -> Session needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let created: Vec<port_metal4.MtlHandle> = Vec.with_capacity(4u64)
+    let res = try {
+        let queue = try { port_metal4.CommandQueue.new_labeled(dev.dev, "port_dlss45_session")? } catch {
+            e => fail err_from_metal("create compute queue", e)
+        }
+        created.push(queue.handle())
+        dev.attach_residency(queue)
+        let alloc = try { port_metal4.CommandAllocator.new(dev.dev)? } catch {
+            e => fail err_from_metal("create command allocator", e)
+        }
+        created.push(alloc.handle())
+        let cb = try { port_metal4.CommandBuffer.new(dev.dev)? } catch {
+            e => fail err_from_metal("create command buffer", e)
+        }
+        created.push(cb.handle())
+        let table = new_dlss45_table(dev.dev, "port_dlss45_session")?
+        created.push(table.handle())
+        (queue, alloc, cb, table)
+    }
+    let (queue, alloc, cb, table) = match res {
+        .Ok(q) => q
+        .Err(e) => {
+            release_list(created)
+            engine.destroy(dev)
+            fail e
+        }
+    }
+    Session {
+        engine: engine
+        dev: dev.clone()
+        queue: queue
+        alloc: alloc
+        cb: cb
+        table: table
+        ring: metal_core.upload.PooledUploadRing.new(dev)
+        destroyed: false
+    }
+}
+
+/// Idempotently destroy `s`, its inner `Engine`, its upload ring, and its Metal
+/// command objects (leaving `s.dev` alive for the caller).
+pub fn Session.destroy(
+    mut s: Session,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if s.destroyed { return }
+    s.destroyed = true
+    s.engine.destroy(s.dev)
+    s.ring.recycle()
+    port_metal4.release(s.table.handle())
+    port_metal4.release(s.cb.handle())
+    port_metal4.release(s.alloc.handle())
+    port_metal4.release(s.queue.handle())
+    s.table = port_metal4.ArgumentTable.null()
+    s.cb = port_metal4.CommandBuffer.null()
+    s.alloc = port_metal4.CommandAllocator.null()
+    s.queue = port_metal4.CommandQueue.null()
+    s.dev.commit_residency()
+}
+
+/// Benchmark `warmup` unmeasured frames followed by `max(iters, 1)` measured frames.
+pub fn Session.bench(
+    mut s: Session,
+    preset: Preset,
+    precision: Precision,
+    render_w: u32,
+    render_h: u32,
+    out_w: u32,
+    out_h: u32,
+    hdr: bool,
+    warmup: u64,
+    iters: u64,
+) -> BenchResult needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    if s.destroyed {
+        fail .Destroyed { message: "dlss45: session has been destroyed" }
+    }
+    let eff = s.engine.resolve_precision(precision)?
+    let weight_bytes = s.engine.preset_weight_bytes(s.dev, preset, eff)?
+
+    let texs: Vec<port_metal4.MtlHandle> = Vec.with_capacity(4u64)
+    let alloc_res = try {
+        let c = alloc_tex2d(s.dev, render_w, render_h, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ, "dlss45_bench_color")?
+        texs.push(c.handle())
+        let d = alloc_tex2d(s.dev, render_w, render_h, port_metal4.PIXEL_FORMAT_R32_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ, "dlss45_bench_depth")?
+        texs.push(d.handle())
+        let m = alloc_tex2d(s.dev, render_w, render_h, port_metal4.PIXEL_FORMAT_RG16_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ, "dlss45_bench_motion")?
+        texs.push(m.handle())
+        let o = alloc_tex2d(s.dev, out_w, out_h, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.STORAGE_MODE_PRIVATE, port_metal4.TEXTURE_USAGE_SHADER_WRITE, "dlss45_bench_out")?
+        texs.push(o.handle())
+        (c, d, m, o)
+    }
+    let (color, depth, motion, out_tex) = match alloc_res {
+        .Ok(q) => q
+        .Err(e) => {
+            retire_resident_list(s.dev, texs)
+            fail e
+        }
+    }
+    let (c_data, d_data, m_data) = make_synthetic_scene(render_w, render_h, 0u64, hdr)
+    let up_res = try {
+        upload_u16_tex2d(color, render_w, render_h, render_w.to_u64() * 8u64, c_data)?
+        upload_f32_tex2d(depth, render_w, render_h, render_w.to_u64() * 4u64, d_data)?
+        upload_u16_tex2d(motion, render_w, render_h, render_w.to_u64() * 4u64, m_data)?
+    }
+    if up_res is .Err(e) {
+        retire_resident_list(s.dev, texs)
+        fail e
+    }
+
+    let ctx_id: u64 = 0x444C_5353_0000_0001u64
+    let n_iters = std.num.max(iters, 1u64)
+    let samples: Vec<f64> = Vec.with_capacity(n_iters)
+    let keep: Vec<port_metal4.MtlHandle> = Vec.with_capacity(48u64)
+    let run_res = try {
+        for step in 0u64..(warmup + n_iters) {
+            keep.clear()
+            s.ring.reset_sync()
+            s.alloc.reset()
+            s.cb.begin(s.alloc)
+            let enc = try { s.cb.compute_encoder()? } catch {
+                e => {
+                    s.cb.end()
+                    fail err_from_metal("computeCommandEncoder", e)
+                }
+            }
+            let input = FrameInput {
+                context_id: ctx_id
+                render_w: render_w, render_h: render_h, out_w: out_w, out_h: out_h
+                color: color, depth: depth, depth_is_depth: false, motion: motion
+                exposure: .None, reactive: .None, out_tex: out_tex
+                color_origin: [0i32, 0i32], depth_origin: [0i32, 0i32]
+                motion_origin: [0i32, 0i32], reactive_origin: [0i32, 0i32]
+                reactive_size: [0u32, 0u32], out_origin: [0i32, 0i32]
+                jitter: if (step & 1u64) == 0u64 { [-0.25f32, -0.25f32] } else { [0.25f32, 0.25f32] }
+                motion_scale: [1.0f32, 1.0f32]
+                pre_exposure: 1.0f32, exposure_scale: 1.0f32
+                auto_exposure: true, reset: step == 0u64, depth_reversed: true
+                display_motion: false, jittered_motion: false
+                hdr: hdr, srgb_out: false
+                render_preset: 0u32, preset_override: .Some(preset)
+            }
+            let enc_res = try s.engine.encode_frame(s.dev, enc, s.table, mut s.ring, input, .Some(eff), mut keep)
+            enc.end()
+            port_metal4.release(enc.handle())
+            s.cb.end()
+            if enc_res is .Err(e) { fail e }
+            let elapsed_ms = s.submit_and_wait_ms()?
+            if step >= warmup {
+                samples.push(elapsed_ms)
+            }
+        }
+    }
+    s.engine.evict_context(s.dev, ctx_id)
+    retire_resident_list(s.dev, texs)
+    if run_res is .Err(e) { fail e }
+
+    samples.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..samples.len() {
+        sum += samples[i]
+    }
+    let layout = ScratchLayout.new(render_w, render_h, out_w, out_h, preset == .L)?
+    BenchResult {
+        preset: preset
+        precision: eff
+        render_w: render_w
+        render_h: render_h
+        out_w: out_w
+        out_h: out_h
+        hdr: hdr
+        weight_bytes: weight_bytes
+        scratch_bytes: layout.total
+        min_ms: samples[0u64]
+        median_ms: samples[samples.len() / 2u64]
+        mean_ms: sum / samples.len().to_f64()
+    }
+}
+
+/// Evaluate a sequence of CPU-provided frames synchronously and return RGBA `f32`
+/// readbacks for each frame.
+pub fn Session.run_sequence(
+    mut s: Session,
+    context_id: u64,
+    preset: Preset,
+    precision: Precision,
+    render_w: u32,
+    render_h: u32,
+    out_w: u32,
+    out_h: u32,
+    hdr: bool,
+    frames: [SequenceFrame],
+) -> Vec<Vec<f32>> needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    if s.destroyed {
+        fail .Destroyed { message: "dlss45: session has been destroyed" }
+    }
+    let texs: Vec<port_metal4.MtlHandle> = Vec.with_capacity(4u64)
+    let alloc_res = try {
+        let c = alloc_tex2d(s.dev, render_w, render_h, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ, "dlss45_seq_color")?
+        texs.push(c.handle())
+        let d = alloc_tex2d(s.dev, render_w, render_h, port_metal4.PIXEL_FORMAT_R32_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ, "dlss45_seq_depth")?
+        texs.push(d.handle())
+        let m = alloc_tex2d(s.dev, render_w, render_h, port_metal4.PIXEL_FORMAT_RG16_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_READ, "dlss45_seq_motion")?
+        texs.push(m.handle())
+        let o = alloc_tex2d(s.dev, out_w, out_h, port_metal4.PIXEL_FORMAT_RGBA16_FLOAT, port_metal4.STORAGE_MODE_SHARED, port_metal4.TEXTURE_USAGE_SHADER_WRITE | port_metal4.TEXTURE_USAGE_SHADER_READ, "dlss45_seq_out")?
+        texs.push(o.handle())
+        (c, d, m, o)
+    }
+    let (color, depth, motion, out_tex) = match alloc_res {
+        .Ok(q) => q
+        .Err(e) => {
+            retire_resident_list(s.dev, texs)
+            fail e
+        }
+    }
+    let results: Vec<Vec<f32>> = Vec.with_capacity(frames.len())
+    let keep: Vec<port_metal4.MtlHandle> = Vec.with_capacity(48u64)
+    let run_res = try {
+        for fi in 0u64..frames.len() {
+            keep.clear()
+            upload_u16_tex2d(color, render_w, render_h, render_w.to_u64() * 8u64, frames[fi].color)?
+            upload_f32_tex2d(depth, render_w, render_h, render_w.to_u64() * 4u64, frames[fi].depth)?
+            upload_u16_tex2d(motion, render_w, render_h, render_w.to_u64() * 4u64, frames[fi].motion)?
+            s.ring.reset_sync()
+            s.alloc.reset()
+            s.cb.begin(s.alloc)
+            let enc = try { s.cb.compute_encoder()? } catch {
+                e => {
+                    s.cb.end()
+                    fail err_from_metal("computeCommandEncoder", e)
+                }
+            }
+            let input = FrameInput {
+                context_id: context_id
+                render_w: render_w, render_h: render_h, out_w: out_w, out_h: out_h
+                color: color, depth: depth, depth_is_depth: false, motion: motion
+                exposure: .None, reactive: .None, out_tex: out_tex
+                color_origin: [0i32, 0i32], depth_origin: [0i32, 0i32]
+                motion_origin: [0i32, 0i32], reactive_origin: [0i32, 0i32]
+                reactive_size: [0u32, 0u32], out_origin: [0i32, 0i32]
+                jitter: frames[fi].jitter
+                motion_scale: frames[fi].motion_scale
+                pre_exposure: 1.0f32, exposure_scale: 1.0f32
+                auto_exposure: true, reset: frames[fi].reset, depth_reversed: true
+                display_motion: false, jittered_motion: frames[fi].jittered_motion
+                hdr: hdr, srgb_out: false
+                render_preset: 0u32, preset_override: .Some(preset)
+            }
+            let enc_res = try s.engine.encode_frame(s.dev, enc, s.table, mut s.ring, input, .Some(precision), mut keep)
+            enc.end()
+            port_metal4.release(enc.handle())
+            s.cb.end()
+            if enc_res is .Err(e) { fail e }
+            let _ = s.submit_and_wait_ms()?
+            results.push(readback_rgba16f(out_tex, out_w, out_h)?)
+        }
+    }
+    retire_resident_list(s.dev, texs)
+    if run_res is .Err(e) { fail e }
+    results
+}
+
+/// Compare a candidate precision tier against `Precision.Exact` over a synthetic
+/// sequence of `max(num_frames, 1)` frames.
+pub fn Session.compare_precision(
+    mut s: Session,
+    preset: Preset,
+    candidate: Precision,
+    render_w: u32,
+    render_h: u32,
+    out_w: u32,
+    out_h: u32,
+    hdr: bool,
+    num_frames: u64,
+) -> (Precision, Vec<FrameCompare>) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { Dlss45Error } {
+    let eff = s.engine.resolve_precision(candidate)?
+    let n_frames = std.num.max(num_frames, 1u64)
+    let jitters: [[f32; 2]; 4] = [
+        [-0.25f32, -0.25f32],
+        [0.25f32, -0.25f32],
+        [-0.25f32, 0.25f32],
+        [0.25f32, 0.25f32],
+    ]
+    let frames: Vec<SequenceFrame> = Vec.with_capacity(n_frames)
+    for f in 0u64..n_frames {
+        let (c, d, m) = make_synthetic_scene(render_w, render_h, f, hdr)
+        frames.push(SequenceFrame {
+            color: c, depth: d, motion: m
+            jitter: jitters[f & 3u64]
+            motion_scale: [1.0f32, 1.0f32]
+            reset: f == 0u64
+            jittered_motion: false
+        })
+    }
+    let ref_ctx: u64 = 0x444C_5353_0000_0100u64
+    let cand_ctx: u64 = 0x444C_5353_0000_0101u64
+    let ref_res = try s.run_sequence(ref_ctx, preset, .Exact, render_w, render_h, out_w, out_h, hdr, frames)
+    s.engine.evict_context(s.dev, ref_ctx)
+    let ref_out = match ref_res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let cand_res = try s.run_sequence(cand_ctx, preset, eff, render_w, render_h, out_w, out_h, hdr, frames)
+    s.engine.evict_context(s.dev, cand_ctx)
+    let cand_out = match cand_res {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+
+    let reports: Vec<FrameCompare> = Vec.with_capacity(n_frames)
+    for fi in 0u64..n_frames {
+        let ro = ref_out[fi]
+        let co = cand_out[fi]
+        let pixels = std.num.min(ro.len(), co.len()) / 4u64
+        let sse: f64 = 0.0
+        let max_d: f64 = 0.0
+        let peak: f64 = 1.0
+        let non_finite: u64 = 0u64
+        let count: u64 = 0u64
+        for p in 0u64..pixels {
+            let base = p * 4u64
+            for ch in 0u64..3u64 {
+                let rv = ro[base + ch].to_f64()
+                let cv = co[base + ch].to_f64()
+                if !std.f64.is_finite(rv) || !std.f64.is_finite(cv) {
+                    non_finite += 1u64
+                    continue
+                }
+                peak = std.f64.max(peak, std.f64.abs(rv))
+                let d = std.f64.abs(rv - cv)
+                sse += d * d
+                max_d = std.f64.max(max_d, d)
+                count += 1u64
+            }
+        }
+        let mse: f64 = if count > 0u64 { sse / count.to_f64() } else { 0.0 }
+        let rmse = std.f64.sqrt(mse)
+        let psnr_db: f64 = if mse <= 0.0 {
+            std.f64.INFINITY
+        } else {
+            20.0 * std.f64.log10(peak) - 10.0 * std.f64.log10(mse)
+        }
+        reports.push(FrameCompare {
+            frame: fi
+            psnr_db: psnr_db
+            rmse: rmse
+            max_abs_diff: max_d
+            non_finite: non_finite
+        })
+    }
+    (eff, reports)
+}
