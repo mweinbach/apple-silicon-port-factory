@@ -546,27 +546,31 @@ priv layer WaveMfCodecs3Host: win32_t3_mf_codecs_3.MfCodecs3Host needs {
         let clsid = wc_guid_to_bytes(win32_t3_mf_codecs_4.CLSID_CWMA_DEC_MEDIA_OBJECT)
         wc_dll_create_instance(0x95u64, "wmadmod.dll", clsid, outer_va, wc_guid_to_bytes(iid), out_va) ?? WC_E_NOTIMPL
     }
-    // Honestly unbridged: Intel Indeo 5 (IV50) has no Apple VideoToolbox/AVFoundation
-    // decoder, and `port-runner` is strictly Apple-only (no FFmpeg `libavcodec`).
-    fn iv50_decoder_open(_width: u32, _height: u32) -> Result<u64, i32> { .Err(WC_E_FAIL) }
+    fn iv50_decoder_open(width: u32, height: u32) -> Result<u64, i32> {
+        wc_w28_iv50_open(width, height)
+    }
     fn iv50_decoder_submit(
-        _handle: u64,
-        _packet: [u8],
-        _has_pts: bool,
-        _pts: i64,
-    ) -> Result<Option<(u32, u32)>, i32> { .Err(WC_E_FAIL) }
+        handle: u64,
+        packet: [u8],
+        has_pts: bool,
+        pts: i64,
+    ) -> Result<Option<(u32, u32)>, i32> {
+        wc_w28_iv50_submit(handle, packet, has_pts, pts)
+    }
     fn iv50_decoder_render(
-        _handle: u64,
-        _width: u32,
-        _height: u32,
-        _av_format: i32,
-        _subtype: port_bytes.Guid,
-        _stride: i32,
-        _row_bytes: u32,
-        _total_bytes: u32,
-    ) -> Result<Vec<u8>, i32> { .Err(WC_E_FAIL) }
-    fn iv50_decoder_consume(_handle: u64) {}
-    fn iv50_decoder_close(_handle: u64) {}
+        handle: u64,
+        width: u32,
+        height: u32,
+        av_format: i32,
+        subtype: port_bytes.Guid,
+        stride: i32,
+        row_bytes: u32,
+        total_bytes: u32,
+    ) -> Result<Vec<u8>, i32> {
+        wc_w28_iv50_render(handle, width, height, av_format, subtype, stride, row_bytes, total_bytes)
+    }
+    fn iv50_decoder_consume(handle: u64) { wc_w28_iv50_consume(handle) }
+    fn iv50_decoder_close(handle: u64) { wc_w28_iv50_close(handle) }
 }
 
 // ---------------------------------------------------------------------------
@@ -797,28 +801,33 @@ priv layer WaveMfCodecs4Host: win32_t3_mf_codecs_4.MfCodecs4Host needs {
         format_tag: u16,
         bits_per_sample: u16,
     ) -> Option<Vec<u8>> { wc_decode_mp3_packet(packet, channels, sample_rate, format_tag, bits_per_sample) }
-    // Honestly unbridged: Windows Media Audio (WMA) has no Apple AudioToolbox
-    // decoder, and `port-runner` is strictly Apple-only (no FFmpeg `libavcodec`).
-    fn wma_decoder_available() -> bool { false }
+    fn wma_decoder_available() -> bool { wc_w28_wma_available() }
     fn wma_decoder_open(
-        _format_tag: u16,
-        _channels: u16,
-        _sample_rate: u32,
-        _avg_bytes_per_sec: u32,
-        _block_align: u16,
-        _bits_per_sample: u16,
-        _extra_data: [u8],
-        _out_format_tag: u16,
-        _out_bits: u16,
-    ) -> Result<u64, i32> { .Err(WC_E_FAIL) }
+        format_tag: u16,
+        channels: u16,
+        sample_rate: u32,
+        avg_bytes_per_sec: u32,
+        block_align: u16,
+        bits_per_sample: u16,
+        extra_data: [u8],
+        out_format_tag: u16,
+        out_bits: u16,
+    ) -> Result<u64, i32> {
+        wc_w28_wma_open(
+            format_tag, channels, sample_rate, avg_bytes_per_sec,
+            block_align, bits_per_sample, extra_data, out_format_tag, out_bits,
+        )
+    }
     fn wma_decoder_decode(
-        _handle: u64,
-        _has_packet: bool,
-        _packet: [u8],
-        _has_time: bool,
-        _time_hns: i64,
-    ) -> Result<Option<win32_t3_mf_codecs_4.WmaDecodedBlock>, i32> { .Err(WC_E_FAIL) }
-    fn wma_decoder_close(_handle: u64) {}
+        handle: u64,
+        has_packet: bool,
+        packet: [u8],
+        has_time: bool,
+        time_hns: i64,
+    ) -> Result<Option<win32_t3_mf_codecs_4.WmaDecodedBlock>, i32> {
+        wc_w28_wma_decode(handle, has_packet, packet, has_time, time_hns)
+    }
+    fn wma_decoder_close(handle: u64) { wc_w28_wma_close(handle) }
     fn winedmo_av_available() -> bool { wc_winedmo_av_available() }
     fn winedmo_av_supports(mime: str) -> bool { wc_winedmo_av_supports(mime) }
     fn winedmo_av_open(

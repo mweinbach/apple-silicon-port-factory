@@ -1,0 +1,375 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 28 (`W28-B`) `WaveHost` v2 shard bridges for optional FFmpeg 9.0.1
+/// IV50 video (`win32-t3-mf-codecs-3`, slot `0x95`, `5` methods) and WMA audio
+/// (`win32-t3-mf-codecs-4`, slot `0x96`, `4` methods) over
+/// `WAVE_OP_DSTORAGE_CODEC_OP` (`0x1605`) subops `70..=79`.
+///
+/// All calls preserve `LastError` and fail closed honestly when the host has no
+/// opt-in `PORT_FFMPEG_LIB_DIR` runtime loaded (including iOS).
+namespace win32_shard_codecs
+
+priv const WC_FF_SUBOP_IV50_OPEN: u64 = 70u64
+priv const WC_FF_SUBOP_IV50_SUBMIT: u64 = 71u64
+priv const WC_FF_SUBOP_IV50_RENDER: u64 = 72u64
+priv const WC_FF_SUBOP_IV50_CONSUME: u64 = 73u64
+priv const WC_FF_SUBOP_IV50_CLOSE: u64 = 74u64
+priv const WC_FF_SUBOP_WMA_AVAILABLE: u64 = 75u64
+priv const WC_FF_SUBOP_WMA_OPEN: u64 = 76u64
+priv const WC_FF_SUBOP_WMA_DECODE: u64 = 77u64
+priv const WC_FF_SUBOP_WMA_CLOSE: u64 = 78u64
+priv const WC_FF_SUBOP_SPILL: u64 = 79u64
+
+priv const WC_FF_WMA_INIT_OUT: u64 = 256u64 * 1024u64
+priv const WC_FF_WMA_MAX_EXTRA: u64 = 65_535u64
+
+priv fn wc_ff_hr_or(rep: port_wave_abi.WaveHostRep, fallback: i32) -> i32 {
+    if rep.ntstatus < 0i32 { rep.ntstatus } else { fallback }
+}
+
+priv fn wc_ff_drop_spill(token: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if token == 0u64 { return }
+    let da: [u64; 3] = [token, 0u64, 1u64]
+    let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, WC_FF_SUBOP_SPILL, da)
+}
+
+priv fn wc_ff_drain_spill(
+    token: u64,
+    total_hint: u64,
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if token == 0u64 || total_hint > WC_MAX_SPILL_TOTAL {
+        wc_ff_drop_spill(token)
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(total_hint)
+    let off: u64 = 0u64
+    let empty_in: [u8; 0] = []
+    let has_more = true
+    while off < total_hint && has_more {
+        let step = std.num.min(total_hint - off, WC_MAX_MEDIA_IO)
+        let chunk = Vec.zeroed_u8(step)
+        let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+        req.subop = WC_FF_SUBOP_SPILL
+        req.a0 = token
+        req.a1 = off
+        req.a2 = 0u64
+        let srep = port_wave_abi.WaveHostRep.zero()
+        let rc = wc_call_bufs(mut req, mut srep, empty_in, mut chunk.view_of_mut(), true)
+        if rc != port_wave_abi.WAVE_HOST_OK {
+            wc_ff_drop_spill(token)
+            return .None
+        }
+        let got = std.num.min(srep.out_len.to_u64(), step)
+        for i in 0u64..got {
+            out.push(chunk[i])
+        }
+        off += got
+        has_more = srep.r1 != 0u64
+        if got == 0u64 { break }
+    }
+    if has_more {
+        wc_ff_drop_spill(token)
+    }
+    if out.len() != total_hint {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn wc_ff_call(
+    subop: u64,
+    args: [u64],
+    in_buf: [u8],
+    init_out: u64,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> (i32, Vec<u8>) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if in_buf.len() > WC_MAX_MEDIA_IO {
+        return (port_wave_abi.WAVE_HOST_INVALID_ARG, [])
+    }
+    let cap = std.num.min(init_out, WC_MAX_MEDIA_IO)
+    let buf: Vec<u8> = if cap > 0u64 { Vec.zeroed_u8(cap) } else { [] }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP)
+    req.subop = subop
+    let n = args.len()
+    if n > 0u64 { req.a0 = args[0] }
+    if n > 1u64 { req.a1 = args[1] }
+    if n > 2u64 { req.a2 = args[2] }
+    if n > 3u64 { req.a3 = args[3] }
+    if n > 4u64 { req.a4 = args[4] }
+    if n > 5u64 { req.a5 = args[5] }
+    if n > 6u64 { req.a6 = args[6] }
+    if n > 7u64 { req.a7 = args[7] }
+    let rc = wc_call_bufs(mut req, mut rep, in_buf, mut buf.view_of_mut(), true)
+    if rc == port_wave_abi.WAVE_HOST_OK {
+        let got = std.num.min(rep.out_len.to_u64(), buf.len())
+        return (rc, buf.slice(0u64, got))
+    }
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && rep.r3 != 0u64 {
+        let need = rep.out_len.to_u64()
+        if wc_ff_drain_spill(rep.r3, need) is .Some(full) {
+            return (port_wave_abi.WAVE_HOST_OK, move full)
+        }
+    }
+    (rc, [])
+}
+
+// ---------------------------------------------------------------------------
+// 1. IV50 video decoder (`0x1605` subops `70..=74`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_ff_iv50_kind_idx(subtype: port_bytes.Guid) -> Option<u64> {
+    if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_YV12 {
+        .Some(0u64)
+    } else if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_YUY2 {
+        .Some(1u64)
+    } else if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_NV11 {
+        .Some(2u64)
+    } else if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_NV12 {
+        .Some(3u64)
+    } else if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_RGB32 {
+        .Some(4u64)
+    } else if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_RGB24 {
+        .Some(5u64)
+    } else if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_RGB565 {
+        .Some(6u64)
+    } else if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_RGB555 {
+        .Some(7u64)
+    } else if subtype == win32_t3_mf_codecs_3.MF_VIDEO_FORMAT_RGB8 {
+        .Some(8u64)
+    } else {
+        .None
+    }
+}
+
+priv fn wc_w28_iv50_open(
+    width: u32,
+    height: u32,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    let a: [u64; 2] = [width.to_u64(), height.to_u64()]
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, WC_FF_SUBOP_IV50_OPEN, a)
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE {
+        return .Err(WC_E_FAIL)
+    }
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(wc_ff_hr_or(rep, WC_E_FAIL))
+    }
+    if rep.ntstatus < 0i32 {
+        return .Err(rep.ntstatus)
+    }
+    if rep.r0 == 0u64 {
+        return .Err(WC_E_FAIL)
+    }
+    .Ok(rep.r0)
+}
+
+priv fn wc_w28_iv50_submit(
+    handle: u64,
+    packet: [u8],
+    has_pts: bool,
+    pts: i64,
+) -> Result<Option<(u32, u32)>, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 {
+        return .Err(WC_E_HANDLE)
+    }
+    let a: [u64; 3] = [handle, if has_pts { 1u64 } else { 0u64 }, pts.cast_unsigned()]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, _) = wc_ff_call(WC_FF_SUBOP_IV50_SUBMIT, a, packet, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_INVALID_ARG {
+        return .Err(WC_E_INVALIDARG)
+    }
+    if rc == port_wave_abi.WAVE_HOST_NOT_FOUND {
+        return .Err(WC_E_HANDLE)
+    }
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(wc_ff_hr_or(rep, WC_E_FAIL))
+    }
+    if rep.ntstatus < 0i32 {
+        return .Err(rep.ntstatus)
+    }
+    if rep.r0 != 0u64 {
+        .Ok(.Some((wc_lo32(rep.r1), wc_lo32(rep.r2))))
+    } else {
+        .Ok(.None)
+    }
+}
+
+priv fn wc_w28_iv50_render(
+    handle: u64,
+    width: u32,
+    height: u32,
+    av_format: i32,
+    subtype: port_bytes.Guid,
+    stride: i32,
+    row_bytes: u32,
+    total_bytes: u32,
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if handle == 0u64 {
+        return .Err(WC_E_HANDLE)
+    }
+    let .Some(kind_idx) = wc_ff_iv50_kind_idx(subtype) else {
+        return .Err(win32_t3_mf_codecs_3.MF_E_INVALIDMEDIATYPE)
+    }
+    let total_u = total_bytes.to_u64()
+    if total_u > WC_MAX_SPILL_TOTAL {
+        return .Err(WC_E_OUTOFMEMORY)
+    }
+    let a: [u64; 8] = [
+        handle,
+        width.to_u64(),
+        height.to_u64(),
+        av_format.cast_unsigned().to_u64(),
+        kind_idx,
+        stride.cast_unsigned().to_u64(),
+        row_bytes.to_u64(),
+        total_u,
+    ]
+    let empty_in: [u8; 0] = []
+    let init_out = std.num.min(total_u, WC_MAX_MEDIA_IO)
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, data) = wc_ff_call(WC_FF_SUBOP_IV50_RENDER, a, empty_in, init_out, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+        return .Err(wc_ff_hr_or(rep, WC_E_OUTOFMEMORY))
+    }
+    if rc == port_wave_abi.WAVE_HOST_NOT_FOUND {
+        return .Err(WC_E_HANDLE)
+    }
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(wc_ff_hr_or(rep, WC_E_FAIL))
+    }
+    if rep.ntstatus < 0i32 {
+        return .Err(rep.ntstatus)
+    }
+    if data.len() != total_u {
+        return .Err(WC_E_FAIL)
+    }
+    .Ok(move data)
+}
+
+priv fn wc_w28_iv50_consume(handle: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if handle == 0u64 { return }
+    let a: [u64; 1] = [handle]
+    let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, WC_FF_SUBOP_IV50_CONSUME, a)
+}
+
+priv fn wc_w28_iv50_close(handle: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if handle == 0u64 { return }
+    let a: [u64; 1] = [handle]
+    let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, WC_FF_SUBOP_IV50_CLOSE, a)
+}
+
+// ---------------------------------------------------------------------------
+// 2. WMA audio decoder (`0x1605` subops `75..=78`)
+// ---------------------------------------------------------------------------
+
+priv fn wc_w28_wma_available() -> bool needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    let empty: [u64; 0] = []
+    let (rc, rep) = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, WC_FF_SUBOP_WMA_AVAILABLE, empty)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
+}
+
+priv fn wc_w28_wma_open(
+    format_tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    avg_bytes_per_sec: u32,
+    block_align: u16,
+    bits_per_sample: u16,
+    extra_data: [u8],
+    out_format_tag: u16,
+    out_bits: u16,
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+    if extra_data.len() > WC_FF_WMA_MAX_EXTRA {
+        return .Err(win32_t3_mf_codecs_4.MF_E_INVALIDMEDIATYPE)
+    }
+    let a: [u64; 5] = [
+        format_tag.to_u64() | (channels.to_u64() << 16u32),
+        sample_rate.to_u64(),
+        avg_bytes_per_sec.to_u64(),
+        block_align.to_u64() | (bits_per_sample.to_u64() << 16u32),
+        out_format_tag.to_u64() | (out_bits.to_u64() << 16u32),
+    ]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, _) = wc_ff_call(WC_FF_SUBOP_WMA_OPEN, a, extra_data, 0u64, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE {
+        return .Err(WC_E_FAIL)
+    }
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(wc_ff_hr_or(rep, WC_E_FAIL))
+    }
+    if rep.ntstatus < 0i32 {
+        return .Err(rep.ntstatus)
+    }
+    if rep.r0 == 0u64 {
+        return .Err(WC_E_FAIL)
+    }
+    .Ok(rep.r0)
+}
+
+priv fn wc_w28_wma_decode(
+    handle: u64,
+    has_packet: bool,
+    packet: [u8],
+    has_time: bool,
+    time_hns: i64,
+) -> Result<Option<win32_t3_mf_codecs_4.WmaDecodedBlock>, i32> needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if handle == 0u64 {
+        return .Err(WC_E_HANDLE)
+    }
+    let a: [u64; 4] = [
+        handle,
+        if has_packet { 1u64 } else { 0u64 },
+        if has_time { 1u64 } else { 0u64 },
+        time_hns.cast_unsigned(),
+    ]
+    let empty_in: [u8; 0] = []
+    let in_slice: [u8] = if has_packet { packet } else { empty_in }
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let (rc, data) = wc_ff_call(WC_FF_SUBOP_WMA_DECODE, a, in_slice, WC_FF_WMA_INIT_OUT, mut rep)
+    if rc == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL {
+        return .Err(wc_ff_hr_or(rep, WC_E_OUTOFMEMORY))
+    }
+    if rc == port_wave_abi.WAVE_HOST_NOT_FOUND {
+        return .Err(WC_E_HANDLE)
+    }
+    if rc == port_wave_abi.WAVE_HOST_INVALID_ARG {
+        return .Err(WC_E_INVALIDARG)
+    }
+    if rc != port_wave_abi.WAVE_HOST_OK {
+        return .Err(wc_ff_hr_or(rep, WC_E_FAIL))
+    }
+    if rep.ntstatus < 0i32 {
+        return .Err(rep.ntstatus)
+    }
+    if (rep.r0 & 1u64) == 0u64 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(win32_t3_mf_codecs_4.WmaDecodedBlock {
+        bytes: move data
+        has_time: (rep.r0 & 2u64) != 0u64
+        time_hns: rep.r1.cast_signed()
+        duration_hns: rep.r2.cast_signed()
+    }))
+}
+
+priv fn wc_w28_wma_close(handle: u64) needs {
+    port_guest_mem.GuestMemSys,
+    port_wave_abi.WaveHostSys,
+} {
+    if handle == 0u64 { return }
+    let a: [u64; 1] = [handle]
+    let _ = wc_op(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, WC_FF_SUBOP_WMA_CLOSE, a)
+}

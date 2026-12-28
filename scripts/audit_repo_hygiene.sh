@@ -697,6 +697,7 @@ ALLOWLIST = {
     "blood/packages/port-manifest/d3dx_forwards_data.blood",
 }
 LICENSE_FILENAME_PKGS = {"port-factory", "factory-bundle"}
+FFMPEG_OPT_BRIDGE_FILE = "blood/packages/port-runner/native/ffmpeg_opt_bridge.c"
 
 gpl_spdx_re = re.compile(r"SPDX-License-Identifier\s*:\s*GPL-", re.IGNORECASE)
 spdx_lgpl_re = re.compile(r"^\s*//+\s*SPDX-License-Identifier:\s*LGPL-2\.1-or-later\s*$")
@@ -745,6 +746,8 @@ for root, dirs, files in os.walk("blood/packages"):
             scan_line = line
             if allow_lic_literal:
                 scan_line = scan_line.replace('"licenses/LICENSE-LGPL-2.1"', '""').replace('"LICENSE-LGPL-2.1"', '""')
+            if rel == FFMPEG_OPT_BRIDGE_FILE:
+                scan_line = scan_line.replace('"LGPL version 2.1 or later"', '""')
             is_comment = scan_line.lstrip().startswith(("//", "/*", "*", "#"))
             for m in marker_re.finditer(scan_line):
                 tok = m.group(0).lower()
