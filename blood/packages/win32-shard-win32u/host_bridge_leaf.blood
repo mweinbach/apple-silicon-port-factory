@@ -1187,7 +1187,11 @@ priv fn wb_publish_rit_tick(page: u64) needs { port_guest_mem.GuestMemSys } {
     let .Ok(ticks) = try port_guest_mem.rd_u64(page + 0x320u64) else { return }
     let .Ok(mult) = try port_guest_mem.rd_u32(page + 4u64) else { return }
     let tick = (std.u64.wrapping_mul(ticks, mult.to_u64()) >> 24u64).to_u32()
-    let _ = (try port_guest_mem.wr_u32(page + 0x2E4u64, tick)).is_ok()
+    // Match `CitpLastInputUpdate` / `teb::record_rit_tick`: unsigned 1000 ms throttle across wrap.
+    let .Ok(last) = try port_guest_mem.rd_u32(page + 0x2E4u64) else { return }
+    if std.u32.wrapping_sub(tick, last) > 1000u32 {
+        let _ = (try port_guest_mem.wr_u32(page + 0x2E4u64, tick)).is_ok()
+    }
 }
 
 priv fn wb_composition_clock() -> Option<(u64, u64)> needs {

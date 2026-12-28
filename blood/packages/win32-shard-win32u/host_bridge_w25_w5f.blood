@@ -133,7 +133,7 @@ priv fn wb5f_win32u_f_try_internal(
                 wb5f_gdi_a_on_composed_frame(sh)
                 1u64
             }
-            5u64 => wb5f_vblank_step(sh, req.rcx)
+            // Slot 5 (`wb5f_vblank_step`) is handled unlocked in `try_bridge_unlocked_win32u_f`.
             _ => 0u64
         }
     }
@@ -191,8 +191,11 @@ priv fn wb5f_vblank_step(
     let saved = win32_rt_base.tls_get_last_error()
     defer win32_rt_base.tls_set_last_error(saved)
     if op == 0u64 {
+        // Called unlocked (no shard slot held): wait until `SLOT_WIN32U_B` is free or
+        // destroying (`timeout_ns = 0`) so transient contention never makes the vblank
+        // worker exit while `worker_running` and an armed target remain set.
         let armed: Option<(u32, u32, u64, u64)> = sh.with { tbl =>
-            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, 0u64) {
                 .Claimed { lease, value } => {
                     let r = if !value.is_empty() {
                         win32_win32u_b.vblank_next_armed(mut value[0u64])
@@ -217,7 +220,7 @@ priv fn wb5f_vblank_step(
     let .Some((gen, seq)) = wb_shared_lookup_le(WB_SHK_W25_VBLANK_ARM, 0u64) else { return 0u64 }
     provide { WaveWin32uBHost(sh.share()) } {
         sh.with { tbl =>
-            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, WB_SIB_TIMEOUT_NS) {
+            match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, 0u64) {
                 .Claimed { lease, value } => {
                     if !value.is_empty() {
                         win32_win32u_b.vblank_on_tick(mut value[0u64], gen, seq)

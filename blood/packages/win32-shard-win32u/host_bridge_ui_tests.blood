@@ -274,3 +274,93 @@ test "wb_w2f_classes_unregister decodes counted UNICODE_STRING and forwards atom
         assert s_ok.bitmap_valid_write && s_ok.bitmap_w == 12i32 && s_ok.bitmap_h == 9i32
     }
 }
+
+test "wb_publish_rit_tick coalesces within 1000 ms across u32 wrap" {
+    provide { port_guest_mem.GuestMemSys } {
+        wb_publish_rit_tick(0u64)
+        let page = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
+        assert page != 0u64
+        defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
+        port_guest_mem.GuestMemSys.zero(page, 4096u64)
+        // Multiplier `1 << 24` makes `(ticks * mult) >> 24 == ticks as u32`.
+        port_guest_mem.GuestMemSys.wr_u32(page + 4u64, 0x0100_0000u32)
+
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x320u64, 1000u64)
+        wb_publish_rit_tick(page)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x2E4u64) == 0u32
+
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x320u64, 1001u64)
+        wb_publish_rit_tick(page)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x2E4u64) == 1001u32
+
+        // Advancing by one 15.625 ms tick (or exactly 1000 ms) must leave `+0x2E4` unchanged.
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x320u64, 1016u64)
+        wb_publish_rit_tick(page)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x2E4u64) == 1001u32
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x320u64, 2001u64)
+        wb_publish_rit_tick(page)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x2E4u64) == 1001u32
+
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x320u64, 2002u64)
+        wb_publish_rit_tick(page)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x2E4u64) == 2002u32
+
+        // Unsigned 32-bit wraparound matches `teb::rit_tick_coalesces_through_one_second_across_wrap`.
+        let wrap_base = 0xFFFF_FFFFu32 - 499u32
+        port_guest_mem.GuestMemSys.wr_u32(page + 0x2E4u64, wrap_base)
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x320u64, 500u64)
+        wb_publish_rit_tick(page)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x2E4u64) == wrap_base
+        port_guest_mem.GuestMemSys.wr_u64(page + 0x320u64, 501u64)
+        wb_publish_rit_tick(page)
+        assert port_guest_mem.GuestMemSys.rd_u32(page + 0x2E4u64) == 501u32
+    }
+}
+
+test "vblank internal step dispatches unlocked without claiming SLOT_WIN32U_F" {
+    provide { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+        let h = create_impl()
+        assert h != 0u64
+        defer destroy_impl(h)
+        let .Some(sh) = port_wave_abi.shared_table_clone(h) else { assert false; return }
+        defer port_wave_abi.shared_table_release(move sh)
+
+        let prev_tls3 = port_guest_mem.GuestMemSys.tls_get(win32_rt_base.TLS_SLOT_LAST_ERROR)
+        defer port_guest_mem.GuestMemSys.tls_set(win32_rt_base.TLS_SLOT_LAST_ERROR, prev_tls3)
+        win32_rt_base.tls_set_last_error(0x6750_5555u32)
+
+        let vblank_req = port_wave_abi.WaveCallReq.zero()
+        vblank_req.va = win32_win32u_f.INTERNAL_W25_BASE + 5u64 * win32_win32u_f.DISPATCH_STRIDE
+        vblank_req.rcx = 0u64
+        let locked_req = port_wave_abi.WaveCallReq.zero()
+        locked_req.va = win32_win32u_f.INTERNAL_W25_BASE
+
+        sh.with { tbl =>
+            match tbl.claim<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, 0u64) {
+                .Claimed { lease: lf, value: vf } => {
+                    // Positive control: slot 0 requires `SLOT_WIN32U_F` and reports `.Busy`.
+                    assert dispatch_pkg_win32u_f(sh, locked_req) is .Busy
+                    // Slot 5 (`wb5f_vblank_step`) must not claim `SLOT_WIN32U_F`.
+                    match dispatch_pkg_win32u_f(sh, vblank_req) {
+                        .Replied(rep) => assert rep.rax == 0u64
+                        .Busy | .Invalid => assert false
+                    }
+                    // Same-thread `SLOT_WIN32U_B` re-entry returns immediately via `.Reentrant`.
+                    match tbl.claim<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, 0u64) {
+                        .Claimed { lease: lb, value: vb } => {
+                            match dispatch_pkg_win32u_f(sh, vblank_req) {
+                                .Replied(rep) => assert rep.rax == 0u64
+                                .Busy | .Invalid => assert false
+                            }
+                            tbl.release<Vec<win32_win32u_b.Win32uBState>>(SLOT_WIN32U_B, move lb, move vb)
+                        }
+                        .Invalid | .Reentrant | .Contended => assert false
+                    }
+                    tbl.release<Vec<win32_win32u_f.Win32uFState>>(SLOT_WIN32U_F, move lf, move vf)
+                }
+                .Invalid | .Reentrant | .Contended => assert false
+            }
+        }
+        assert win32_rt_base.tls_get_last_error() == 0x6750_5555u32
+    }
+}
