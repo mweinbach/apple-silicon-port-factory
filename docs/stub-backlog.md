@@ -11,11 +11,11 @@ and indexes every per-thread backlog file placed in [`docs/stub-backlog.d/`](stu
 
 | Metric | Count |
 |---|---:|
-| Total remaining stub sites | **5** |
-| `stub` (partial Win32/OS/D3D/UCRT branches) | 5 |
+| Total remaining stub sites | **0** |
+| `stub` (partial Win32/OS/D3D/UCRT branches) | 0 |
 | `failing` (honest-failing macro exports) | 0 |
 | `middleware_stub` (third-party/engine middleware fallbacks) | 0 |
-| DLLs with remaining stubs | 1 |
+| DLLs with remaining stubs | 0 |
 
 ## Per-Thread Backlog Notes (`docs/stub-backlog.d/`)
 
@@ -44,18 +44,4 @@ These modules wrap proprietary third-party SDKs or GPU-vendor-specific extension
 
 | DLL | Count | Reason | Next Step |
 |---|---:|---|---|
-| `steam_api64.dll` | 5 | Partial or unimplemented Windows/middleware sub-feature | Replace with real macOS/Metal/CoreAudio implementation plus unit or zig-cc guest test. |
-
-### `steam_api64.dll` (5)
-
-- **Reason:** Partial or unimplemented Windows/middleware sub-feature
-- **Next step:** Replace with real macOS/Metal/CoreAudio implementation plus unit or zig-cc guest test.
-
-| API | Kind | Location | Detail |
-|---|---|---|---|
-| `SteamAPI_ManualDispatch_Init` | `stub` | `crates/win32-rt/src/misc/steam_api64.rs:1435` | `"native SteamAPI_ManualDispatch_Init unavailable"` |
-| `SteamAPI_ManualDispatch_RunFrame` | `stub` | `crates/win32-rt/src/misc/steam_api64.rs:1446` | `"native SteamAPI_ManualDispatch_RunFrame unavailable"` |
-| `bridge_object` | `stub` | `crates/win32-rt/src/misc/steam_api64.rs:350` | `"invalid or disconnected Steamworks interface"` |
-| `bridge_slot` | `stub` | `crates/win32-rt/src/misc/steam_api64.rs:393` | `"Steamworks {:?} slot {K} unsupported or exceeds 7 arguments", obj.kind` |
-| `unsupported_slot` | `stub` | `crates/win32-rt/src/misc/steam_api64.rs:870` | `"unsupported Steamworks interface, slot or argument signature"` |
 

@@ -22,10 +22,12 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       packaged zero-`allow-jit` static-AOT `SpiderMan2.app` [`1.1G`, `11` `libaot_*.dylib`,
       `305.32s`, **`2,091` presents**, **`runtime_jit_compiles=0`**, **`0` `allow-jit`**,
       `pso_ok=6,320/err=0`, **`MessageBoxW=2`**, `0` `MTLDebug`], with zero `games/` edits in Wave
-      28. Honest caveats: headless verification did not audition live audio; Brooklyn gameplay
-      shows soft-edged dark rectangular foreground blocks + `8× [NxUpscaler] Failed to evalulate
-      FSR, code = 3` / `0x80070057` on menu→gameplay transition + `live-ctl` `moveto` hover quirk
-      on `2` startup screens; at `e445c1938` and `8bffc67af`, `PORT_DLSS=1 PORT_DLSS45=1` unlocked
+      28. Honest caveats: headless verification did not audition live audio; the Wave 28
+      `128x128` dark rectangular foreground blocks and transition-only `8× [NxUpscaler] Failed to
+      evalulate FSR, code = 3` / `0x80070057` were fixed in Wave 30 (`dd6b8eb62`, `fc7cf0c2a`;
+      `0/18` black tiles, `0` FSR `code = 3`, `0` `0x80070057`, `0` `MTLDebug` under
+      `MTL_DEBUG_LAYER=1`); `live-ctl` `moveto` hover quirk on `2` startup screens remains; at
+      `e445c1938` and `8bffc67af`, `PORT_DLSS=1 PORT_DLSS45=1` unlocked Streamline while
       Streamline while `nvngx_dlss*.dll` was not loaded yet [all tracked in Wave 28 follow-ups
       below]. Overwatch at `14c35655a` [`60s`, read-only, `--trace-exceptions`] reaches
       **`6,221,821,442` steps** [`45,319/45,319` exc, `subpage_av=457`, `0` crashes/stubs/
@@ -779,10 +781,17 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       **`146/146` (`100.0%`)** in Wave 29 via `8bffc67af`); and (5)
       `x86-jit-exec` 4 KiB `SubpageCodeFetch` + `port-runner` wiring landed in
       `a0fc9aa48`/`3582b5acf`/`e445c1938` (`subpage` `5/5`).
-- [ ] Open Wave 28 follow-ups (`e445c1938`, `26` commits ahead of `3a64e2db2`): (1) Spider-Man 2
+- [ ] Open Wave 28 follow-ups (`e445c1938`, `26` commits ahead of `3a64e2db2`): (1) ~~Spider-Man 2
       soft-edged dark rectangular foreground blocks in Brooklyn gameplay + `8× [NxUpscaler] Failed
       to evalulate FSR, code = 3` / `0x80070057` (`CmdList#9` at `spider-man2.exe+0x2ccf4e1`) on
-      menu→gameplay transition + `live-ctl` `moveto` hover quirk on `2` startup screens; (2)
+      menu→gameplay transition~~ **closed in Wave 30** (`dd6b8eb62` wired
+      `PORT_CS_IMPLICIT_UAV_BARRIER` [default OFF, env > `game.toml` > `false`]; `fc7cf0c2a` keyed
+      MetalFX scalers on full descriptors, cached/clamped fallback spatial scalers without
+      poisoning guest command lists, and preserved `cmdlist_close` `last_error_msg`; `0/18` black
+      tiles, `0/0 px` static hover flicker, `0` FSR `code = 3`, `0` `0x80070057`, `0` `MTLDebug`
+      under `MTL_DEBUG_LAYER=1`); remaining: `live-ctl` `moveto` hover quirk on `2` startup
+      screens + `3` other unwired SM2 `game.toml` knobs (`PORT_VSYNC`, `PORT_NATIVE_ADMISSION`,
+      `PORT_SHADER_PSO_OPT_V2`); (2)
       Spider-Man 2 `PORT_DLSS=1 PORT_DLSS45=1` live DLSS/DLSSG frame evaluation (Streamline
       initialized and `SL DLSS`/`DLSS RR`/`DLSSG` reported `Result::eOk`, max `3` gen frames after
       `CryptDecodeObjectEx(0x48)` in `73e43787b`, while `nvngx_dlss*.dll` was not loaded yet because
@@ -793,8 +802,8 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
       (`0x1E -> 0x22 -> 0x1C -> 0x23 -> 0x1E` and `0x50 <-> 0x51`); (5) ~~`3` legacy OW
       `3.7.10.0/sl/nvngx_dlssg.dll` `sured.p.{max,min}.2d.b64.zero` kernels (`fb[50,95,97]`)~~
       **closed in Wave 29** (`cbb7d5474` + `b6d2d3825`: `1,120/1,120` & `1,566/1,566`); (6)
-      `AW2_GAME_DIR` not yet wired into `RunnerEnv` `legacy_game_dir` in
-      `blood/packages/port-runner/env_log.blood`; and (7) AW2 `univ_cold30`/`univ_warm45` elevated
+      ~~`AW2_GAME_DIR` not yet wired into `RunnerEnv` `legacy_game_dir` in
+      `blood/packages/port-runner/env_log.blood`~~ **closed in Wave 30** (`18a153dad`); and (7) AW2 `univ_cold30`/`univ_warm45` elevated
       `lib` compile time at `1a57147a2` (`366.5s`/`833.9s` vs. `aw2_cold30`/`aw2_warm45`
       `204 ms`/`169 ms`).
 - [ ] Open / minor Wave 29 follow-ups (`14c35655a`, `31` commits ahead of `a19b82050`):

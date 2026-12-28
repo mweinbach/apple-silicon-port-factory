@@ -40,32 +40,22 @@ jobs:
       # personal paths, stub_inventory.tsv schema, win32-* handle tags, and LGPL headers.
       - name: Audit repo hygiene and architectural boundaries
         run: bash scripts/audit_repo_hygiene.sh
-      - name: Verify zero tracked .rs / Cargo.toml / Cargo.lock when crates/ is absent
+      - name: Verify zero tracked crates/ or Rust/Cargo files
         run: |
-          if [ ! -d crates ]; then
-            rust_files="$(git ls-files | grep -E '(^|/)([^/]+\.rs|Cargo\.toml|Cargo\.lock)$' || true)"
-            if [ -n "$rust_files" ]; then
-              echo "Unexpected tracked Rust/Cargo files:" >&2
-              echo "$rust_files" >&2
-              exit 1
-            fi
+          if [ -e crates ]; then
+            echo "Legacy crates/ directory must not exist (archived on legacy-rust)" >&2
+            exit 1
+          fi
+          rust_files="$(git ls-files | grep -E '(^|/)([^/]+\.rs|Cargo\.toml|Cargo\.lock)$|^\.cargo/' || true)"
+          if [ -n "$rust_files" ]; then
+            echo "Unexpected tracked Rust/Cargo files:" >&2
+            echo "$rust_files" >&2
+            exit 1
           fi
       - name: Unit tests for tools/port-acquire (offline mocked backends)
         run: python3 -B -m unittest discover -s tools/port_acquire/tests -v
-      - name: Unit tests for scripts/ (excluding legacy shader-kit test pending removal)
-        run: |
-          python3 -B - <<'PY'
-          import pathlib, sys, unittest
-
-          loader = unittest.TestLoader()
-          suite = unittest.TestSuite()
-          for test_file in sorted(pathlib.Path("scripts").glob("test_*.py")):
-              if test_file.name == "test_package_shader_kit.py":
-                  continue
-              suite.addTests(loader.discover(start_dir="scripts", pattern=test_file.name))
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          sys.exit(0 if result.wasSuccessful() else 1)
-          PY
+      - name: Unit tests for scripts/
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Unit tests for tools/
         run: python3 -B -m unittest discover -s tools -p 'test_*.py' -v
       - name: Verify Blood table generators (5/5)
