@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /// Unit tests covering `cubin-audit` PTX-to-MSL 4.0 translation via `cubin_metal`,
-/// `--no-compile`, `--nax auto|0|1|both`, `PORT_CUBIN_NAX`, LZ4 extraction,
-/// SASS-only ELF and Zstd honest declines, malformed/unsupported PTX failures,
-/// `--fail-on error|warn|info`, missing-toolchain honesty, and live `xcrun metal`.
+/// `--no-compile`, `--nax auto|0|1|both`, `PORT_CUBIN_NAX`, LZ4/Zstd extraction,
+/// SASS-only ELF honest declines, corrupt-Zstd and malformed/unsupported PTX
+/// failures, `--fail-on error|warn|info`, missing-toolchain honesty, and live `xcrun metal`.
 namespace port_factory
 
 priv fn cubin_test_member(kind: u16, arch: u32, flags: u32, csz: u32, decsz: u32, payload: [u8]) -> Vec<u8> {
@@ -176,7 +176,7 @@ test "cubin-audit --nax modes (auto/0/1/both) and PORT_CUBIN_NAX control matmul2
     }
 }
 
-test "cubin-audit declines SASS-only ELF and Zstd fatbins honestly and honors --fail-on" {
+test "cubin-audit decodes Zstd/LZ4, declines SASS-only ELF and corrupt Zstd honestly, and honors --fail-on" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
         // Standalone ELF cubin + SASS-only fatbin container.
         let elf = cubin_test_elf(89u32)
@@ -197,13 +197,32 @@ test "cubin-audit declines SASS-only ELF and Zstd fatbins honestly and honors --
         assert !rs.stdout.contains("cubin_entry_failure")
         assert run_args(["cubin-audit", "/sass", "--no-compile", "--fail-on", "warn"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
 
-        // Zstd-compressed PTX fatbin.
+        // Valid Zstd-compressed PTX fatbin (with trailing alignment padding beyond csz)
+        // translates cleanly without emitting a cubin_zstd_fatbin warning.
+        let z_ptx: [u8] = b".version 9.4\n.target sm_89\n.address_size 64\n.visible .entry kz() { ret; }\n\x00"
+        let z_comp = std.compress.zstd.compress(z_ptx)
+        let z_padded = z_comp.clone()
+        z_padded.push(0xAAu8)
+        let zmem_ok = cubin_test_member(1u16, 89u32, 0x40u32, z_comp.len().to_u32(), z_ptx.len().to_u32(), z_padded.view_of())
+        let zmems_ok: Vec<Vec<u8>> = [move zmem_ok]
+        write_bin("/zstd/ok.fatbin", cubin_test_fatbin(zmems_ok.view_of()))?
+        let rzo = run_args(["cubin-audit", "/zstd/ok.fatbin", "--no-compile", "--json", "--fail-on", "info"])
+        std.r#test.assert_msg(rzo.exit_code == 0, "valid zstd translation failed: ${rzo.stdout}")
+        let ezo = factory_json.parse_envelope(rzo.stdout)?
+        assert ezo.data.get("zstd_entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert ezo.data.get("ptx_entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert ezo.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert ezo.data.get("failures") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert rzo.stdout.contains("\"zstd:1\"")
+        assert !rzo.stdout.contains("cubin_zstd_fatbin")
+
+        // Corrupt Zstd-compressed PTX fatbin emits cubin_zstd_fatbin warning.
         let zpay: [u8; 8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0u8, 0u8, 0u8, 0u8]
         let zmem = cubin_test_member(1u16, 120u32, 0x40u32, 8u32, 64u32, zpay)
         let zmems: Vec<Vec<u8>> = [move zmem]
-        write_bin("/zstd/z.fatbin", cubin_test_fatbin(zmems.view_of()))?
-        let rz = run_args(["cubin-audit", "/zstd/z.fatbin", "--no-compile", "--json", "--fail-on", "error"])
-        std.r#test.assert_msg(rz.exit_code == 0, "zstd should be warning: ${rz.stdout}")
+        write_bin("/zstd/bad.fatbin", cubin_test_fatbin(zmems.view_of()))?
+        let rz = run_args(["cubin-audit", "/zstd/bad.fatbin", "--no-compile", "--json", "--fail-on", "error"])
+        std.r#test.assert_msg(rz.exit_code == 0, "corrupt zstd should be warning: ${rz.stdout}")
         let ez = factory_json.parse_envelope(rz.stdout)?
         assert ez.data.get("zstd_entries") is .Some(v) && v.as_u64() == .Some(1u64)
         assert ez.data.get("ptx_entries") is .Some(v) && v.as_u64() == .Some(1u64)
@@ -211,8 +230,10 @@ test "cubin-audit declines SASS-only ELF and Zstd fatbins honestly and honors --
         assert ez.data.get("failures") is .Some(v) && v.as_u64() == .Some(1u64)
         assert rz.stdout.contains("cubin_zstd_fatbin")
         assert rz.stdout.contains("\"mitigated\":false")
-        assert rz.stdout.contains("FFI-free")
-        assert run_args(["cubin-audit", "/zstd/z.fatbin", "--no-compile", "--fail-on", "warn"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert rz.stdout.contains("std.compress.zstd")
+        assert rz.stdout.contains("fatbin Zstd ")
+        assert run_args(["cubin-audit", "/zstd/bad.fatbin", "--no-compile", "--fail-on", "warn"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert run_args(["cubin-audit", "/zstd/bad.fatbin", "--no-compile", "--max-samples", "0", "--fail-on", "warn"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
 
         // LZ4-compressed PTX fatbin translates cleanly.
         let lz_ptx: [u8] = b".version 8.3\n.target sm_86\n.visible .entry klz() { ret; }\n\x00"

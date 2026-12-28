@@ -786,3 +786,26 @@ test "live xcrun metal -std=metal4.0 compiles every translated kernel" {
         assert compiled == total
     }
 }
+
+test "live xcrun metal -std=metal4.0 compiles Zstd-compressed fatbin kernel" {
+    provide { std.sys.Host } {
+        if !probe_xcrun_metal() {
+            if std.sys.Env.var("CUBIN_REQUIRE_METAL") == .Some("1") {
+                std.r#test.fail_msg("CUBIN_REQUIRE_METAL=1 but xcrun metal is unavailable")
+            }
+            return
+        }
+        let ptx_raw = str_with_nul2(".version 9.4\n.target sm_89\n.address_size 64\n.visible .entry zstd_add(.param .u64 out_ptr) {\n    .reg .u64 %rd0; .reg .u32 %r0;\n    ld.param.u64 %rd0, [out_ptr];\n    mov.u32 %r0, %tid.x;\n    st.global.u32 [%rd0], %r0;\n    ret;\n}\n")
+        let comp = std.compress.zstd.compress(ptx_raw.view_of())
+        let padded = comp.clone()
+        padded.push(0x55u8)
+        let mem = make_fatbin_member(1u16, 89u32, 0x40u32, comp.len().to_u32(), ptx_raw.len().to_u32(), padded.view_of())
+        let mlist: Vec<Vec<u8>> = [move mem]
+        let fb = make_fatbin_container(mlist.view_of())
+        let tk = translate_container(fb.view_of(), TranslateOptions { entry_name: .Some("zstd_add") })?
+        match compile_msl4_stdin("zstd_add", tk.msl) {
+            .Ok(()) => {}
+            .Err(msg) => std.r#test.fail_msg(msg)
+        }
+    }
+}

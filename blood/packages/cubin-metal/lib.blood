@@ -28,7 +28,7 @@ pub const MAX_SPILLED_SMEM_PER_TG: u64 = 4u64 * 1024u64 * 1024u64
 /// Maximum total `device` scratch pool bytes for a single spilled dispatch (256 MiB).
 pub const MAX_SPILLED_SMEM_POOL_BYTES: u64 = 256u64 * 1024u64 * 1024u64
 
-/// Maximum allowed decompressed payload size for bounded LZ4 block decompression.
+/// Maximum allowed decompressed payload size for bounded LZ4/Zstd decompression.
 pub const MAX_DECOMPRESSED_BYTES: u64 = 256u64 * 1024u64 * 1024u64
 
 /// Non-zero synthetic 64-bit base assigned to address-taken PTX `.func` symbols.
@@ -109,10 +109,6 @@ priv fn err_malformed(message: str) -> CubinError {
 
 priv fn err_sass(message: str) -> CubinError {
     .UnsupportedSass { message: message.clone() }
-}
-
-priv fn err_comp(compression: CompressionKind, message: str) -> CubinError {
-    .UnsupportedCompression { compression, message: message.clone() }
 }
 
 priv fn err_unsup(message: str) -> CubinError {
@@ -294,8 +290,8 @@ pub struct AuditReport {
 }
 
 /// Parse a fatbin v1 blob, standalone ELF cubin, or standalone PTX buffer into
-/// classified `FatbinEntry` records (decompressing LZ4 PTX members; reporting
-/// Zstd PTX members with `ptx: .None` and ELF members with `kind: .Elf`).
+/// classified `FatbinEntry` records (decompressing LZ4 and Zstd PTX members;
+/// reporting ELF members with `kind: .Elf`).
 pub fn parse_fatbin(blob: [u8]) -> Vec<FatbinEntry> fails { CubinError } {
     parse_fatbin_impl(blob)?
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// CUDA fatbin v1 (`0xBA55ED50`) container parser, LZ4 raw-block decompressor,
-/// ELF/SASS detector, image scanner, and FNV-1a hashing helpers.
+/// CUDA fatbin v1 (`0xBA55ED50`) container parser, LZ4 raw-block and Zstandard
+/// frame decompressors, ELF/SASS detector, image scanner, and FNV-1a helpers.
 namespace cubin_metal
 
 priv const FATBIN_KIND_PTX: u16 = 1u16
@@ -67,6 +67,25 @@ priv fn is_elf_magic(b: [u8], off: u64, len: u64) -> bool {
         && b[off + 1u64] == 'E'
         && b[off + 2u64] == 'L'
         && b[off + 3u64] == 'F'
+}
+
+/// Bounds-checked Zstandard frame decompression for newer CUDA fatbin entries
+/// (CUDA 13+ / PTX 9.x payloads tagged with `FATBIN_FLAG_COMPRESSED` whose
+/// payload begins with the standard `0xFD2FB528` Zstd frame magic).
+pub fn zstd_decompress_frame(src: [u8], expected_len: u64) -> Vec<u8> fails { CubinError } {
+    if expected_len > MAX_DECOMPRESSED_BYTES {
+        fail err_malformed("fatbin Zstd uncompressed size too large: $expected_len")
+    }
+    std.compress.zstd.decompress(src, expected_len) catch {
+        std.compress.zstd.Error.BadMagic => fail err_malformed("fatbin Zstd decompress failed: bad frame magic")
+        std.compress.zstd.Error.Corrupt => fail err_malformed("fatbin Zstd decompress failed: corrupt data")
+        std.compress.zstd.Error.OutputTooLarge => fail err_malformed("fatbin Zstd decompress failed: output exceeds expected size $expected_len")
+        std.compress.zstd.Error.UnsupportedDict => fail err_malformed("fatbin Zstd decompress failed: unsupported dictionary")
+        std.compress.zstd.Error.DictMismatch => fail err_malformed("fatbin Zstd decompress failed: dictionary mismatch")
+        std.compress.zstd.Error.WindowTooLarge => fail err_malformed("fatbin Zstd decompress failed: window too large")
+        std.compress.zstd.Error.ChecksumMismatch => fail err_malformed("fatbin Zstd decompress failed: checksum mismatch")
+        std.compress.zstd.Error.Truncated => fail err_malformed("fatbin Zstd decompress failed: truncated frame")
+    }
 }
 
 /// Bounds-checked LZ4 raw-block decompression matching CUDA fatbin PTX entries.
@@ -275,15 +294,16 @@ priv fn parse_fatbin_impl(blob: [u8]) -> Vec<FatbinEntry> fails { CubinError } {
                 let compressed = (flags & (FATBIN_FLAG_COMPRESSED | FATBIN_FLAG_COMPRESSED_2)) != 0u32 && decsz > 0u64
                 if compressed {
                     let slen = if csz > 0u64 && csz <= psz { csz } else { psz }
-                    if is_zstd_magic(blob, pay_off, slen) {
+                    let dec = if is_zstd_magic(blob, pay_off, slen) {
                         comp = .Zstd
+                        zstd_decompress_frame(blob[pay_off..(pay_off + slen)], decsz)?
                     } else {
                         comp = .Lz4
-                        let dec = lz4_decompress_block(blob[pay_off..(pay_off + slen)], decsz)?
-                        if looks_like_ptx(dec.view_of()) {
-                            let text = trim_nul_utf8(dec.view_of())?
-                            ptx_opt = .Some(move text)
-                        }
+                        lz4_decompress_block(blob[pay_off..(pay_off + slen)], decsz)?
+                    }
+                    if looks_like_ptx(dec.view_of()) {
+                        let text = trim_nul_utf8(dec.view_of())?
+                        ptx_opt = .Some(move text)
                     }
                 } else if looks_like_ptx(blob[pay_off..(pay_off + psz)]) {
                     let text = trim_nul_utf8(blob[pay_off..(pay_off + psz)])?
@@ -355,9 +375,9 @@ priv fn parse_fatbin_impl(blob: [u8]) -> Vec<FatbinEntry> fails { CubinError } {
     fail err_header("unrecognized cubin/PTX blob (len=${blob.len()}, head=$head)")
 }
 
-/// Extract all readable PTX entries from a CUDA fatbin (or standalone PTX blob).
-/// Rejects raw ELF cubins and SASS-only fatbins with `CubinError.UnsupportedSass`,
-/// and Zstandard-compressed PTX entries with `CubinError.UnsupportedCompression`.
+/// Extract all readable PTX entries from a CUDA fatbin (or standalone PTX blob),
+/// decompressing LZ4 raw-block and Zstandard-framed PTX payloads.
+/// Rejects raw ELF cubins and SASS-only fatbins with `CubinError.UnsupportedSass`.
 pub fn extract_ptx_entries(blob: [u8]) -> Vec<PtxEntry> fails { CubinError } {
     if blob.is_empty() {
         fail .Empty
@@ -391,10 +411,11 @@ pub fn extract_ptx_entries(blob: [u8]) -> Vec<PtxEntry> fails { CubinError } {
                 let compressed = (flags & (FATBIN_FLAG_COMPRESSED | FATBIN_FLAG_COMPRESSED_2)) != 0u32 && decsz > 0u64
                 if compressed {
                     let slen = if csz > 0u64 && csz <= psz { csz } else { psz }
-                    if is_zstd_magic(blob, pay_off, slen) {
-                        fail err_comp(.Zstd, "fatbin Zstd-compressed PTX entry at offset $cur is not supported in pure-Blood cubin_metal")
+                    let dec = if is_zstd_magic(blob, pay_off, slen) {
+                        zstd_decompress_frame(blob[pay_off..(pay_off + slen)], decsz)?
+                    } else {
+                        lz4_decompress_block(blob[pay_off..(pay_off + slen)], decsz)?
                     }
-                    let dec = lz4_decompress_block(blob[pay_off..(pay_off + slen)], decsz)?
                     if looks_like_ptx(dec.view_of()) {
                         let text = trim_nul_utf8(dec.view_of())?
                         entries.push(PtxEntry { arch, flags, ptx: move text })

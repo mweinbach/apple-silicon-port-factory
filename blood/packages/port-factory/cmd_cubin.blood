@@ -3,11 +3,11 @@
 /// PTX-to-MSL 4.0 translator, optional Apple `xcrun metal` compile verifier,
 /// and graphics middleware DLL version inventory (`cubin-audit`).
 ///
-/// Delegates fatbin scanning, LZ4 decompression, PTX lowering, and NAX
+/// Delegates fatbin scanning, LZ4/Zstandard decompression, PTX lowering, and NAX
 /// `matmul2d` passes to pure-Blood `cubin_metal` (zero FFI, `caps: []`),
 /// matching `crates/port-factory/src/gpu_audit/cubin.rs` and
-/// `crates/d3d12-metal/src/metal/cubin/mod.rs`. SASS-only ELF cubins and
-/// Zstandard-compressed fatbin payloads are declined honestly.
+/// `crates/d3d12-metal/src/metal/cubin/mod.rs`. SASS-only ELF cubins are
+/// declined honestly.
 namespace port_factory
 
 priv const CUBIN_VS_FIXEDFILEINFO_SIG: u32 = 0xFEEF_04BDu32
@@ -231,7 +231,7 @@ priv fn cubin_push_sample(mut samples: Vec<str>, sample: str, max_samples: u64) 
 }
 
 priv fn cubin_is_zstd_failure(err: str) -> bool {
-    err.contains("Zstd-compressed PTX entry")
+    err.contains("fatbin Zstd ")
 }
 
 priv fn cubin_is_sass_failure(err: str) -> bool {
@@ -427,6 +427,7 @@ priv fn cmd_cubin_audit(opts: GlobalOptions, a: CubinAuditArgs) -> CliOutput nee
     let total_sass: u64 = 0u64
     let total_sass_only: u64 = 0u64
     let total_zstd: u64 = 0u64
+    let total_zstd_failures: u64 = 0u64
     let total_translated: u64 = 0u64
     let total_compiled: u64 = 0u64
     let total_nax_mma: u64 = 0u64
@@ -573,6 +574,8 @@ priv fn cmd_cubin_audit(opts: GlobalOptions, a: CubinAuditArgs) -> CliOutput nee
             let sass_sample = "$display_name [$mode_tag]"
             for err in rep.failures {
                 if cubin_is_zstd_failure(err) {
+                    total_zstd_failures += 1u64
+                    report.decode_errors += 1u64
                     cubin_push_sample(mut zstd_samples, "$display_name [$mode_tag]: $err", a.max_samples)
                 } else if cubin_is_sass_failure(err) {
                     sass_sample = "$display_name [$mode_tag]: $err"
@@ -658,15 +661,15 @@ priv fn cmd_cubin_audit(opts: GlobalOptions, a: CubinAuditArgs) -> CliOutput nee
             hint: .None
         })
     }
-    if total_zstd > 0u64 {
+    if total_zstd_failures > 0u64 {
         report.findings.push(factory_report.AuditFinding {
             id: "cubin_zstd_fatbin"
             severity: .Warning
             category: "cubin"
-            title: "Zstandard-compressed CUDA fatbin payloads"
-            count: total_zstd
+            title: "Zstandard-compressed CUDA fatbin payloads failed decompression"
+            count: total_zstd_failures
             mitigated: false
-            detail: "Detected CUDA 13+ / PTX 9.x Zstd-compressed fatbin entries; declined honestly without decompression because pure-Blood cubin_metal is FFI-free and does not link zstd"
+            detail: "Detected CUDA 13+ / PTX 9.x Zstd-compressed fatbin entries that failed decompression via std.compress.zstd"
             samples: move zstd_samples
             hint: .None
         })

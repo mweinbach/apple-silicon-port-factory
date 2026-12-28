@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// Unit tests for `cubin_metal`: fatbin v1 parsing, LZ4 decompression,
-/// SASS-only ELF and Zstd rejection, malformed/truncated bounds, PTX lexing/
+/// Unit tests for `cubin_metal`: fatbin v1 parsing, LZ4 and Zstd decompression,
+/// SASS-only ELF rejection, malformed/truncated bounds, PTX lexing/
 /// parsing, lowering parity, NAX MMA fusion, structured CFG emission,
 /// `.func` / SCC trampolines, audit passes, and negative unsupported-op guards.
 namespace cubin_metal
@@ -175,7 +175,60 @@ test "fatbin decompresses LZ4 literals and overlapping match runs" {
     assert (try lz4_decompress_block(bad_off, 5u64)) is .Err(.Malformed { .. })
 }
 
-test "fatbin classifies and declines SASS-only ELF and Zstd honestly" {
+test "fatbin decompresses Zstd frames and rejects corrupt or oversized payloads" {
+    let ptx_raw = str_with_nul2(".version 9.4\n.target sm_89\n.address_size 64\n.visible .entry kz_pad() { ret; }\n")
+    let comp = std.compress.zstd.compress(ptx_raw.view_of())
+    assert comp.len() >= 4u64
+        && comp[0u64] == 0x28u8
+        && comp[1u64] == 0xB5u8
+        && comp[2u64] == 0x2Fu8
+        && comp[3u64] == 0xFDu8
+
+    // Append non-zero padding beyond csz to prove csz slicing strips trailing alignment bytes.
+    let padded = comp.clone()
+    padded.push(0xAAu8)
+    padded.push(0xBBu8)
+    padded.push(0xCCu8)
+    let mem = make_fatbin_member(1u16, 89u32, 0x40u32, comp.len().to_u32(), ptx_raw.len().to_u32(), padded.view_of())
+    let mlist: Vec<Vec<u8>> = [move mem]
+    let fb = make_fatbin_container(mlist.view_of())
+
+    let cc = count_ptx_compressions(fb.view_of())
+    assert cc.zstd == 1u64 && cc.lz4 == 0u64 && cc.uncompressed == 0u64
+    let parsed = parse_fatbin(fb.view_of())?
+    assert parsed.len() == 1u64
+    assert parsed[0u64].kind == .Ptx
+    assert parsed[0u64].compression == .Zstd
+    assert parsed[0u64].ptx is .Some(t) && t.contains(".entry kz_pad") && !t.ends_with("\x00")
+    let sel = select_ptx(fb.view_of(), .Some("kz_pad"))?
+    assert sel.arch == 89u32 && sel.ptx.contains(".entry kz_pad")
+    let tk = translate_container(fb.view_of(), TranslateOptions { entry_name: .Some("kz_pad") })?
+    assert tk.entry_name == "kz_pad" && tk.arch == 89u32
+
+    // Direct zstd_decompress_frame bounds and error mapping.
+    let huge = try zstd_decompress_frame(comp.view_of(), MAX_DECOMPRESSED_BYTES + 1u64)
+    assert huge is .Err(.Malformed { .. })
+    let bad_magic: [u8; 4] = [0x00u8, 0x01u8, 0x02u8, 0x03u8]
+    assert (try zstd_decompress_frame(bad_magic, 64u64)) is .Err(.Malformed { .. })
+    let trunc = try zstd_decompress_frame(comp[0u64..(comp.len() - 1u64)], ptx_raw.len())
+    assert trunc is .Err(.Malformed { .. })
+    let too_small = try zstd_decompress_frame(comp.view_of(), 4u64)
+    assert too_small is .Err(.Malformed { .. })
+
+    // Corrupt Zstd frame inside fatbin fails with CubinError.Malformed.
+    let zpayload: [u8; 8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let zmem = make_fatbin_member(1u16, 89u32, 0x40u32, 8u32, 64u32, zpayload)
+    let zlist: Vec<Vec<u8>> = [move zmem]
+    let zfb = make_fatbin_container(zlist.view_of())
+    let zcc = count_ptx_compressions(zfb.view_of())
+    assert zcc.zstd == 1u64 && zcc.lz4 == 0u64
+    let zp = try parse_fatbin(zfb.view_of())
+    assert zp is .Err(.Malformed { message }) && message.contains("fatbin Zstd ")
+    let zr = try extract_ptx_entries(zfb.view_of())
+    assert zr is .Err(.Malformed { message }) && message.contains("fatbin Zstd ")
+}
+
+test "fatbin classifies and declines SASS-only ELF honestly" {
     // Raw ELF cubin
     let elf = make_elf_stub(ELF_MACHINE_CUDA, 89u32)
     let ep = parse_fatbin(elf.view_of())?
@@ -201,17 +254,13 @@ test "fatbin classifies and declines SASS-only ELF and Zstd honestly" {
         assert err.is_unsupported()
     }
 
-    // Zstd-compressed PTX entry (magic 28 B5 2F FD)
-    let zpayload: [u8; 8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
-    let zmem = make_fatbin_member(1u16, 89u32, 0x40u32, 8u32, 64u32, zpayload)
-    let zlist: Vec<Vec<u8>> = [move zmem]
-    let zfb = make_fatbin_container(zlist.view_of())
-    let zcc = count_ptx_compressions(zfb.view_of())
-    assert zcc.zstd == 1u64 && zcc.lz4 == 0u64
-    let zp = parse_fatbin(zfb.view_of())?
-    assert zp.len() == 1u64 && zp[0u64].compression == .Zstd && zp[0u64].ptx.is_none()
-    let zr = try extract_ptx_entries(zfb.view_of())
-    assert zr is .Err(.UnsupportedCompression { compression: .Zstd, .. })
+    // Uncompressed kind=2 ELF carrying flags=0x40 and decsz=0 (as in CUDA 13+ fatbins).
+    let emem40 = make_fatbin_member(2u16, 120u32, 0x40u32, 0u32, 0u32, elf.view_of())
+    let elist40: Vec<Vec<u8>> = [move emem40]
+    let efb40 = make_fatbin_container(elist40.view_of())
+    let efp40 = parse_fatbin(efb40.view_of())?
+    assert efp40.len() == 1u64 && efp40[0u64].kind == .Elf && efp40[0u64].compression == .None
+    assert (try extract_ptx_entries(efb40.view_of())) is .Err(.UnsupportedSass { .. })
 }
 
 test "fatbin rejects empty, truncated, overflow, bad UTF-8, and scans arbitrary images" {
@@ -589,10 +638,11 @@ test "NaxMode parsing and audit_and_translate mixed container passes" {
 
     let ptx_raw = str_with_nul2(".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry k1() .maxntid 64, 1, 1 { .reg .u32 %r<10>; mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%r8,%r9}; ret; }\n")
     let elf_raw = make_elf_stub(ELF_MACHINE_CUDA, 89u32)
-    let z_raw: [u8; 8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0u8, 0u8, 0u8, 0u8]
+    let z_ptx = str_with_nul2(".version 9.4\n.target sm_120\n.address_size 64\n.visible .entry kz() { ret; }\n")
+    let z_comp = std.compress.zstd.compress(z_ptx.view_of())
     let m_ptx = make_fatbin_member(1u16, 89u32, 0u32, 0u32, 0u32, ptx_raw.view_of())
     let m_elf = make_fatbin_member(2u16, 89u32, 0u32, 0u32, 0u32, elf_raw.view_of())
-    let m_z = make_fatbin_member(1u16, 120u32, 0x40u32, 8u32, 64u32, z_raw)
+    let m_z = make_fatbin_member(1u16, 120u32, 0x40u32, z_comp.len().to_u32(), z_ptx.len().to_u32(), z_comp.view_of())
     let ms: Vec<Vec<u8>> = [move m_ptx, move m_elf, move m_z]
     let fb = make_fatbin_container(ms.view_of())
 
@@ -600,11 +650,23 @@ test "NaxMode parsing and audit_and_translate mixed container passes" {
     assert passes.len() == 2u64
     assert passes[0u64].mode_tag == "nax=0" && !passes[0u64].use_nax_mma && passes[0u64].nax_mma_entries == 0u64
     assert passes[1u64].mode_tag == "nax=1" && passes[1u64].use_nax_mma && passes[1u64].nax_mma_entries == 1u64
-    assert passes[0u64].fatbins == 1u64 && passes[0u64].entries_total == 1u64 && passes[0u64].translated_ok == 1u64
-    assert passes[0u64].sass_elf_entries == 1u64 && passes[0u64].failures.len() == 1u64
-    assert passes[1u64].kernels.len() == 1u64 && passes[1u64].kernels[0u64].block_x == 64u32
+    assert passes[0u64].fatbins == 1u64 && passes[0u64].entries_total == 2u64 && passes[0u64].translated_ok == 2u64
+    assert passes[0u64].sass_elf_entries == 1u64 && passes[0u64].failures.is_empty()
+    assert passes[1u64].kernels.len() == 2u64 && passes[1u64].kernels[0u64].block_x == 64u32
     assert (passes[0u64].compressions.get_cloned("uncompressed") ?? 0u64) == 1u64
     assert (passes[0u64].compressions.get_cloned("zstd") ?? 0u64) == 1u64
+    assert (passes[0u64].ptx_versions.get_cloned("8.3") ?? 0u64) == 1u64
+    assert (passes[0u64].ptx_versions.get_cloned("9.4") ?? 0u64) == 1u64
+
+    // Corrupt Zstd fatbin records a decompression failure.
+    let bad_z: [u8; 8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0u8, 0u8, 0u8, 0u8]
+    let m_bad_z = make_fatbin_member(1u16, 120u32, 0x40u32, 8u32, 64u32, bad_z)
+    let bad_ms: Vec<Vec<u8>> = [move m_bad_z]
+    let bad_fb = make_fatbin_container(bad_ms.view_of())
+    let rep_bad_z = audit_and_translate(bad_fb.view_of(), AuditOptions { nax: .Off })
+    assert rep_bad_z.translated_ok == 0u64 && rep_bad_z.failures.len() == 1u64
+    assert rep_bad_z.failures[0u64].contains("fatbin Zstd ")
+    assert (rep_bad_z.compressions.get_cloned("zstd") ?? 0u64) == 1u64
 
     // Standalone ELF and standalone PTX audit
     let rep_elf = audit_and_translate(elf_raw.view_of(), AuditOptions.default())
