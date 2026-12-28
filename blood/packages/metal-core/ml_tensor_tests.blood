@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Live Metal 4 tests for `metal_core.ml_tensor` (`ResidentTensor`,
+/// `MlGraphPipeline`, private intermediates `MTLHeap` residency, and
+/// `with_ml_residency` / `residency_ml_commit_active` integration).
+namespace metal_core
+
+priv fn ml_u32s_to_bytes(vals: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4u64)
+    for i in 0u64..vals.len() {
+        b.push_u32_le(vals[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn ml_read_u32_le(buf: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_le(buf, off)
+}
+
+test "resident tensor lifecycle residency upload readback and idempotent close" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        let dev = metal_core.device.Device.open_default()?
+        defer metal_core.device.Device.close(move dev)
+
+        if !metal_core.ml_tensor.supports_tensor(dev) {
+            return
+        }
+
+        let desc = port_metal4.TensorDesc.shared(
+            port_metal4.TENSOR_DATA_TYPE_UINT32,
+            port_metal4.TENSOR_USAGE_COMPUTE,
+        )
+        let dims: [i64; 2] = [4i64, 2i64]
+        let rt = metal_core.ml_tensor.ResidentTensor.new(dev, desc, dims, "mc-res-t")?
+        assert !rt.is_closed()
+        assert rt.is_resident()
+        assert !rt.is_backing_resident()
+        assert rt.backing_buffer().is_null()
+        assert !rt.tensor().is_null()
+        assert rt.gpu_resource_id() != 0u64
+
+        let th = port_metal4.retain(rt.handle())
+        defer port_metal4.release(th)
+        assert dev.has_pending_residency_add()
+        assert metal_core.ml_tensor.commit_residency_if_ml_idle(dev)
+        assert !dev.has_pending_residency_add()
+        assert dev.residency.contains(th)
+
+        let info = rt.info()?
+        assert info.rank == 2u32
+        assert info.data_type == port_metal4.TENSOR_DATA_TYPE_UINT32
+        assert !info.has_buffer()
+        let got_dims = rt.dims()?
+        assert got_dims.len() == 2u64 && got_dims[0] == 4i64 && got_dims[1] == 2i64
+        assert rt.strides()?.is_none()
+
+        let input = ml_u32s_to_bytes([1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32])
+        rt.replace_slice([0i64, 0i64], dims, input, [1i64, 4i64])?
+        let out: [u8; 32] = [0u8; 32]
+        rt.get_bytes(mut out, [1i64, 4i64], [0i64, 0i64], dims)?
+        for i in 0u64..8u64 {
+            assert ml_read_u32_le(out, i * 4u64) == (i + 1u64).to_u32()
+        }
+
+        // First close stages removal and releases the handle; second close is a no-op.
+        let (_, rem_before, _) = metal_core.device.residency_counts()
+        rt.close(mut dev)
+        assert rt.is_closed()
+        assert !rt.is_resident()
+        assert rt.tensor().is_null()
+        assert rt.gpu_resource_id() == 0u64
+        let (_, rem_after_1, _) = metal_core.device.residency_counts()
+        assert rem_after_1 == rem_before + 1u64
+
+        rt.close(mut dev)
+        let (_, rem_after_2, _) = metal_core.device.residency_counts()
+        assert rem_after_2 == rem_after_1
+
+        dev.commit_residency()
+        assert !dev.residency.contains(th)
+
+        // Closed tensor refuses ArgumentTable.bind cleanly.
+        let tbl = port_metal4.ArgumentTable.new(dev.dev, 1u32, 0u32, 0u32, false)?
+        defer port_metal4.release(tbl.handle())
+        assert (try rt.bind(tbl, 0u32)).is_err()
+
+        // Empty tensor close is a no-op.
+        let empty = metal_core.ml_tensor.ResidentTensor.empty()
+        assert empty.is_closed()
+        empty.close(mut dev)
+        assert empty.is_closed()
+    }
+}
+
+test "resident tensor buffer backed aliased adopt and compute shader execution" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        let dev = metal_core.device.Device.open_default()?
+        defer metal_core.device.Device.close(move dev)
+
+        if !metal_core.ml_tensor.supports_tensor(dev) {
+            return
+        }
+
+        let desc = port_metal4.TensorDesc.shared(
+            port_metal4.TENSOR_DATA_TYPE_UINT32,
+            port_metal4.TENSOR_USAGE_COMPUTE,
+        )
+        let dims: [i64; 2] = [4i64, 2i64]
+        let strides: [i64; 2] = [1i64, 8i64]
+
+        // Owned buffer-backed strided tensor: backing buffer is resident.
+        let bt = metal_core.ml_tensor.ResidentTensor.new_buffer_backed(
+            dev, desc, dims, .Some(strides), "mc-buf-t",
+        )?
+        assert !bt.is_closed()
+        assert !bt.is_resident()
+        assert bt.is_backing_resident()
+        let bbuf_h = port_metal4.retain(bt.backing_buffer().handle())
+        defer port_metal4.release(bbuf_h)
+        assert !bbuf_h.is_null()
+        dev.commit_residency()
+        assert dev.residency.contains(bbuf_h)
+
+        let vals = ml_u32s_to_bytes([10u32, 20u32, 30u32, 40u32, 50u32, 60u32, 70u32, 80u32])
+        bt.replace_slice([0i64, 0i64], dims, vals, [1i64, 4i64])?
+
+        // Execute a real Metal 4 compute shader reading `bt` through `dev.residency`.
+        let opts = port_metal4.RESOURCE_STORAGE_SHARED | port_metal4.RESOURCE_HAZARD_UNTRACKED
+        let out_buf = port_metal4.Buffer.new(dev.dev, 32u64, opts, "mc-t-out")?
+        let out_h = out_buf.handle()
+        dev.add_resident(out_h)
+        defer {
+            dev.remove_resident(out_h)
+            port_metal4.release(out_h)
+            dev.commit_residency()
+        }
+
+        let msl = """
+#include <metal_stdlib>
+#include <metal_tensor>
+using namespace metal;
+kernel void mc_double_tensor(
+    tensor<device uint, dextents<int, 2>, tensor_handle> t [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x < 4 && gid.y < 2) {
+        out[gid.y * 4 + gid.x] = t[gid.x, gid.y] * 2u;
+    }
+}
+"""
+        let compiler = port_metal4.Compiler.new(dev.dev)?
+        defer port_metal4.release(compiler.handle())
+        let lib = port_metal4.Library.from_source(
+            dev.dev, msl, port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false,
+        )?
+        defer port_metal4.release(lib.handle())
+        let pso = port_metal4.ComputePipeline.new(
+            compiler, port_metal4.Archive.null(), port_metal4.PipelineSerializer.null(),
+            lib, "mc_double_tensor",
+            port_metal4.CONTENTION_RELIEF_UNSET, port_metal4.FORWARD_PROGRESS_UNSET, false,
+            "mc-double-pso",
+        )?
+        defer port_metal4.release(pso.handle())
+
+        let tbl = port_metal4.ArgumentTable.new(dev.dev, 2u32, 0u32, 0u32, true)?
+        defer port_metal4.release(tbl.handle())
+        bt.bind(tbl, 0u32)?
+        tbl.set_address(out_buf.gpu_address(), 1u32)
+
+        dev.run_sync_resident("mc-tensor-dispatch") { cb =>
+            let enc = cb.compute_encoder()?
+            defer port_metal4.release(enc.handle())
+            enc.set_pso(pso)
+            enc.set_arg_table(tbl)
+            enc.dispatch_threads(4u32, 2u32, 1u32, 4u32, 2u32, 1u32)
+            enc.end()
+        }?
+
+        let got: [u8; 32] = [0u8; 32]
+        out_buf.read(0u64, mut got)?
+        for i in 0u64..8u64 {
+            assert ml_read_u32_le(got, i * 4u64) == ((i + 1u64).to_u32() * 20u32)
+        }
+
+        // Caller-owned buffer alias must NOT evict the caller's buffer on close.
+        let shared_buf = port_metal4.Buffer.new(dev.dev, 1024u64, opts, "mc-shared-buf")?
+        let shared_h = shared_buf.handle()
+        dev.add_resident(shared_h)
+        dev.commit_residency()
+        assert dev.residency.contains(shared_h)
+
+        let alias = metal_core.ml_tensor.ResidentTensor.from_buffer(
+            shared_buf, desc, [4i64], .None, 0u64, "mc-alias-t",
+        )?
+        assert !alias.is_resident()
+        assert !alias.is_backing_resident()
+        assert alias.backing_buffer().handle().bits() == shared_h.bits()
+        alias.close(mut dev)
+        dev.commit_residency()
+        assert dev.residency.contains(shared_h)
+        dev.remove_resident(shared_h)
+        port_metal4.release(shared_h)
+
+        // Null buffer rejected.
+        assert (try metal_core.ml_tensor.ResidentTensor.from_buffer(
+            port_metal4.Buffer.null(), desc, [4i64], .None, 0u64, "null-buf",
+        )).is_err()
+
+        // Adopt device-owned tensor registers residency; null rejected.
+        let raw_t = port_metal4.Tensor.new(dev.dev, desc, [4i64], "mc-adopt")?
+        let raw_h = port_metal4.retain(raw_t.handle())
+        defer port_metal4.release(raw_h)
+        let adopted = metal_core.ml_tensor.ResidentTensor.adopt(dev, raw_t)?
+        assert adopted.is_resident()
+        dev.commit_residency()
+        assert dev.residency.contains(raw_h)
+        adopted.close(mut dev)
+        assert (try metal_core.ml_tensor.ResidentTensor.adopt(dev, port_metal4.Tensor.null())).is_err()
+
+        // Buffer-backed compact ML-usage tensor (`strides == .None`).
+        let ml_desc = port_metal4.TensorDesc.shared(
+            port_metal4.TENSOR_DATA_TYPE_FLOAT32,
+            port_metal4.TENSOR_USAGE_COMPUTE | port_metal4.TENSOR_USAGE_MACHINE_LEARNING,
+        )
+        let ml_bt = metal_core.ml_tensor.ResidentTensor.new_buffer_backed(
+            dev, ml_desc, [4i64, 2i64], .None, "mc-ml-bt",
+        )?
+        assert ml_bt.is_backing_resident()
+        assert ml_bt.info()?.buffer_offset == 0u64
+        ml_bt.close(mut dev)
+
+        // Close owned buffer-backed tensor and verify eviction.
+        bt.close(mut dev)
+        bt.close(mut dev)
+        dev.commit_residency()
+        assert !dev.residency.contains(bbuf_h)
+        assert !dev.residency.contains(raw_h)
+    }
+}
+
+test "ml graph pipeline intermediates heap residency guard and negative validation" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+
+        let dev = metal_core.device.Device.open_default()?
+        defer metal_core.device.Device.close(move dev)
+
+        // Intermediates heap helper handles zero size via MIN_INTERMEDIATES_HEAP_BYTES.
+        let h_min = metal_core.ml_tensor.allocate_intermediates_heap(dev, 0u64, "")?
+        assert !h_min.is_null()
+        assert h_min.size() >= metal_core.ml_tensor.MIN_INTERMEDIATES_HEAP_BYTES
+        dev.commit_residency()
+        assert dev.residency.contains(h_min.handle())
+        let h_min_raw = port_metal4.retain(h_min.handle())
+        defer port_metal4.release(h_min_raw)
+        metal_core.ml_tensor.release_intermediates_heap(dev, h_min)
+        dev.commit_residency()
+        assert !dev.residency.contains(h_min_raw)
+
+        // Larger private placement heap.
+        let h_big = metal_core.ml_tensor.allocate_intermediates_heap(dev, 65536u64, "mc-ml-big")?
+        assert h_big.size() >= 65536u64
+        dev.commit_residency()
+        assert dev.residency.contains(h_big.handle())
+        metal_core.ml_tensor.release_intermediates_heap(dev, h_big)
+        metal_core.ml_tensor.release_intermediates_heap(dev, port_metal4.Heap.null())
+        dev.commit_residency()
+
+        // with_ml_residency commits pending adds and marks residency_ml_commit_active().
+        assert !metal_core.ml_tensor.is_ml_commit_active(dev)
+        let probe = port_metal4.Buffer.new(
+            dev.dev, 256u64, port_metal4.RESOURCE_STORAGE_SHARED, "mc-ml-guard-probe",
+        )?
+        let probe_h = probe.handle()
+        dev.add_resident(probe_h)
+        assert dev.has_pending_residency_add()
+        let saw = metal_core.ml_tensor.with_ml_residency(dev) {
+            let active = metal_core.ml_tensor.is_ml_commit_active(dev)
+            let resident = dev.residency.contains(probe_h)
+            let idle_commit = metal_core.ml_tensor.commit_residency_if_ml_idle(dev)
+            (active, resident, idle_commit)
+        }
+        assert saw.0 && saw.1 && !saw.2
+        assert !metal_core.ml_tensor.is_ml_commit_active(dev)
+        dev.remove_resident(probe_h)
+        port_metal4.release(probe_h)
+        assert metal_core.ml_tensor.commit_residency_if_ml_idle(dev)
+
+        // Empty MlGraphPipeline close is idempotent and encode_dispatch rejects it.
+        let empty = metal_core.ml_tensor.MlGraphPipeline.empty()
+        assert empty.is_closed()
+        assert empty.pipeline().is_null()
+        assert empty.intermediates_heap().is_null()
+        assert empty.intermediates_heap_size() == 0u64
+        assert empty.allocated_heap_size() == 0u64
+        assert empty.binding_count() == 0u32
+        assert (try empty.binding_info(0u32)).is_err()
+        assert (try empty.encode_dispatch(port_metal4.MlEncoder.null(), port_metal4.ArgumentTable.null())).is_err()
+        empty.close(mut dev)
+        empty.close(mut dev)
+
+        // Null MlPipeline adoption / wrapping rejected.
+        assert (try metal_core.ml_tensor.MlGraphPipeline.adopt(dev, port_metal4.MlPipeline.null(), "null")).is_err()
+        assert (try metal_core.ml_tensor.MlGraphPipeline.from_pipeline(dev, port_metal4.MlPipeline.null(), "null")).is_err()
+
+        if !metal_core.ml_tensor.supports_ml_encoder(dev) {
+            return
+        }
+
+        // Regular compute kernel is honestly rejected without leaking a heap into residency.
+        let (adds_before, _, _) = metal_core.device.residency_counts()
+        let compiler = port_metal4.Compiler.new(dev.dev)?
+        defer port_metal4.release(compiler.handle())
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void mc_not_ml() {}\n"
+        let lib = port_metal4.Library.from_source(
+            dev.dev, msl, port_metal4.LANG_VERSION_4_0, port_metal4.MATH_MODE_SAFE, false,
+        )?
+        defer port_metal4.release(lib.handle())
+        let bad = try metal_core.ml_tensor.MlGraphPipeline.from_library(
+            dev, compiler, lib, "mc_not_ml", [], "mc-bad-ml",
+        )
+        assert bad.is_err()
+        let (adds_after, _, _) = metal_core.device.residency_counts()
+        assert adds_after == adds_before
+    }
+}
+
+test "ml graph pipeline optional metallib from env" {
+    assert metal_core.ml_tensor.MIN_INTERMEDIATES_HEAP_BYTES == 4096u64
+    assert metal_core.ml_tensor.ResidentTensor.empty().is_closed()
+    assert metal_core.ml_tensor.MlGraphPipeline.empty().is_closed()
+    provide { std.sys.SystemEnv } {
+        let .Some(mlib_path) = std.sys.Env.var("PORT_ML_TEST_METALLIB") else { return }
+        if mlib_path.is_empty() { return }
+        let fn_name = std.sys.Env.var("PORT_ML_TEST_FUNCTION") ?? "main"
+        provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+            let pool = port_metal4.pool_push()
+            defer port_metal4.pool_pop(pool)
+
+            let dev = metal_core.device.Device.open_default()?
+            defer metal_core.device.Device.close(move dev)
+            if !metal_core.ml_tensor.supports_ml_encoder(dev) { return }
+
+            let compiler = port_metal4.Compiler.new(dev.dev)?
+            defer port_metal4.release(compiler.handle())
+            let lib = port_metal4.Library.from_path(dev.dev, mlib_path)?
+            defer port_metal4.release(lib.handle())
+
+            let graph = metal_core.ml_tensor.MlGraphPipeline.from_library(
+                dev, compiler, lib, fn_name, [], "mc-env-ml",
+            )?
+            assert !graph.is_closed()
+            assert graph.allocated_heap_size() >= graph.intermediates_heap_size()
+            let pso_h = port_metal4.retain(graph.pipeline().handle())
+            defer port_metal4.release(pso_h)
+            let heap_h = port_metal4.retain(graph.intermediates_heap().handle())
+            defer port_metal4.release(heap_h)
+            dev.commit_residency()
+            assert dev.residency.contains(pso_h)
+            assert dev.residency.contains(heap_h)
+
+            let n = graph.binding_count()
+            for i in 0u32..n {
+                let _ = graph.binding_info(i)?
+            }
+
+            let (_, rem_before, _) = metal_core.device.residency_counts()
+            graph.close(mut dev)
+            assert graph.is_closed()
+            let (_, rem_after_1, _) = metal_core.device.residency_counts()
+            assert rem_after_1 == rem_before + 2u64
+            graph.close(mut dev)
+            let (_, rem_after_2, _) = metal_core.device.residency_counts()
+            assert rem_after_2 == rem_after_1
+
+            dev.commit_residency()
+            assert !dev.residency.contains(pso_h)
+            assert !dev.residency.contains(heap_h)
+        }
+    }
+}

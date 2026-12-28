@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Residency-tracked Metal 4 `MTLTensor` (`ResidentTensor`), compiled
+/// `MTL4MachineLearningPipelineState` paired with its private placement
+/// intermediates `MTLHeap` (`MlGraphPipeline`), and ML residency-guard helpers
+/// over `port_metal4` v5.
+///
+/// Zero new `port_guest_mem` global or TLS slots: every resource is
+/// caller-owned, registers with `metal_core.device.Device`'s batched residency
+/// set, and releases both residency and Metal handles via idempotent
+/// `.close(mut dev)`.
+namespace metal_core.ml_tensor
+
+/// Minimum byte size for an intermediates `MTLHeap` allocated when
+/// `MTL4MachineLearningPipelineState.intermediatesHeapSize` is `0`
+/// (`MTLHeapDescriptor.size` must be non-zero and
+/// `dispatchNetworkWithIntermediatesHeap:` requires a non-null heap).
+pub const MIN_INTERMEDIATES_HEAP_BYTES: u64 = 4096
+
+/// `MTLResourceOptions` used for private ML intermediates placement heaps.
+pub const INTERMEDIATES_HEAP_OPTIONS: u32 =
+    port_metal4.RESOURCE_STORAGE_PRIVATE | port_metal4.RESOURCE_HAZARD_UNTRACKED
+
+// ---------------------------------------------------------------------------
+// Capability & ML residency-guard helpers
+// ---------------------------------------------------------------------------
+
+/// Return `true` if `dev` supports `MTLTensor` creation on the running OS.
+pub fn supports_tensor(dev: metal_core.device.Device) -> bool needs { port_metal4.Metal4Ffi } {
+    dev.dev.supports_tensor()
+}
+
+/// Return `true` if `dev` supports `MTL4MachineLearningCommandEncoder` and ML pipelines.
+pub fn supports_ml_encoder(dev: metal_core.device.Device) -> bool needs { port_metal4.Metal4Ffi } {
+    dev.dev.supports_ml_encoder()
+}
+
+/// Return `true` while an ML commit currently holds `dev`'s shared residency read lock.
+pub fn is_ml_commit_active(dev: metal_core.device.Device) -> bool {
+    dev.residency_ml_commit_active()
+}
+
+/// Commit pending residency additions on `dev` and run `f` under the shared
+/// residency read lock marked as an active ML commit (so concurrent
+/// `commit_residency_adds()` calls defer rather than convoying).
+pub fn with_ml_residency<R>(
+    dev: metal_core.device.Device,
+    f: () -> R from { f } fails E,
+) -> R needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails E {
+    dev.with_committed_residency_mode(true, f)?
+}
+
+/// Opportunistically commit pending residency additions and removals on `dev`
+/// only when no ML commit is currently active. Returns `false` if skipped.
+pub fn commit_residency_if_ml_idle(
+    dev: metal_core.device.Device,
+) -> bool needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if dev.residency_ml_commit_active() {
+        return false
+    }
+    dev.commit_residency()
+    true
+}
+
+/// Allocate a private, untracked placement `MTLHeap` of at least
+/// `max(required_bytes, MIN_INTERMEDIATES_HEAP_BYTES)` and stage it in `dev`'s
+/// shared residency set. Release with `release_intermediates_heap`.
+pub fn allocate_intermediates_heap(
+    dev: metal_core.device.Device,
+    required_bytes: u64,
+    label: str,
+) -> port_metal4.Heap needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let alloc_bytes = std.num.max(required_bytes, MIN_INTERMEDIATES_HEAP_BYTES)
+    let desc = port_metal4.HeapDesc.placement(alloc_bytes, INTERMEDIATES_HEAP_OPTIONS)
+    let lbl = if label.is_empty() { "port-ml-intermediates" } else { label }
+    let heap = try { port_metal4.Heap.new(dev.dev, desc, lbl)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    dev.add_resident(heap.handle())
+    heap
+}
+
+/// Stage residency removal and release `heap` (no-op when `heap.is_null()`).
+pub fn release_intermediates_heap(
+    dev: metal_core.device.Device,
+    heap: port_metal4.Heap,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if heap.is_null() {
+        return
+    }
+    let h = heap.handle()
+    dev.remove_resident(h)
+    port_metal4.release(h)
+}
+
+priv fn intermediates_label(label: str) -> str {
+    if label.is_empty() {
+        "port-ml-intermediates"
+    } else {
+        "$label-intermediates"
+    }
+}
+
+priv fn backing_buffer_label(label: str) -> str {
+    if label.is_empty() {
+        "port-tensor-backing"
+    } else {
+        "$label-backing"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ResidentTensor
+// ---------------------------------------------------------------------------
+
+/// Owned `MTLTensor` paired with `metal_core.device.Device` residency tracking
+/// (non-`Copy`). Call `close(mut dev)` (idempotent) to remove residency and
+/// release retained Metal handles.
+@derive(Eq)
+pub struct ResidentTensor {
+    priv tensor: port_metal4.Tensor
+    priv backing_buffer: port_metal4.Buffer
+    priv gpu_resource_id: u64
+    priv resident: bool
+    priv backing_resident: bool
+}
+
+/// Construct a closed, empty `ResidentTensor` (`is_closed() == true`).
+pub fn ResidentTensor.empty() -> ResidentTensor {
+    ResidentTensor {
+        tensor: port_metal4.Tensor.null()
+        backing_buffer: port_metal4.Buffer.null()
+        gpu_resource_id: 0u64
+        resident: false
+        backing_resident: false
+    }
+}
+
+/// Create a device-owned `MTLTensor` and stage it in `dev`'s residency set.
+pub fn ResidentTensor.new(
+    dev: metal_core.device.Device,
+    desc: port_metal4.TensorDesc,
+    dims: [i64],
+    label: str,
+) -> ResidentTensor needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let tensor = try { port_metal4.Tensor.new(dev.dev, desc, dims, label)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    let rid = tensor.gpu_resource_id()
+    dev.add_resident(tensor.handle())
+    ResidentTensor {
+        tensor: tensor
+        backing_buffer: port_metal4.Buffer.null()
+        gpu_resource_id: rid
+        resident: true
+        backing_resident: false
+    }
+}
+
+/// Allocate an owned backing `MTLBuffer` sized via `tensor_size_align` (or
+/// `tensor_size_align_strided`), stage it in `dev`'s residency set, and create
+/// an `MTLTensor` at offset `0` aliasing that buffer.
+pub fn ResidentTensor.new_buffer_backed(
+    dev: metal_core.device.Device,
+    desc: port_metal4.TensorDesc,
+    dims: [i64],
+    strides: Option<[i64]>,
+    label: str,
+) -> ResidentTensor needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let sa = match strides {
+        .None => try { dev.dev.tensor_size_align(desc, dims)? } catch {
+            e => fail metal_core.err_from_metal(e)
+        }
+        .Some(st) => try { dev.dev.tensor_size_align_strided(desc, dims, st)? } catch {
+            e => fail metal_core.err_from_metal(e)
+        }
+    }
+    let buf_len = std.num.max(sa.size, 1u64)
+    let buf = try {
+        port_metal4.Buffer.new(dev.dev, buf_len, desc.resource_options, backing_buffer_label(label))?
+    } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    errdefer port_metal4.release(buf.handle())
+    let tensor = try { buf.new_tensor(desc, dims, strides, 0u64, label)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    let rid = tensor.gpu_resource_id()
+    dev.add_resident(buf.handle())
+    ResidentTensor {
+        tensor: tensor
+        backing_buffer: buf
+        gpu_resource_id: rid
+        resident: false
+        backing_resident: true
+    }
+}
+
+/// Create an `MTLTensor` aliasing a caller-owned `buf` at byte `offset`.
+/// Retains `buf` until `close(mut dev)` without altering `buf`'s residency
+/// registration (the caller remains responsible for keeping `buf` resident so
+/// closing the tensor cannot evict a shared buffer from `dev.residency`).
+pub fn ResidentTensor.from_buffer(
+    buf: port_metal4.Buffer,
+    desc: port_metal4.TensorDesc,
+    dims: [i64],
+    strides: Option<[i64]>,
+    offset: u64,
+    label: str,
+) -> ResidentTensor needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    if buf.is_null() {
+        fail .InvalidArgument { message: "ResidentTensor.from_buffer requires a non-null Buffer" }
+    }
+    let tensor = try { buf.new_tensor(desc, dims, strides, offset, label)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    let rid = tensor.gpu_resource_id()
+    let retained_buf = buf.retain()
+    ResidentTensor {
+        tensor: tensor
+        backing_buffer: retained_buf
+        gpu_resource_id: rid
+        resident: false
+        backing_resident: false
+    }
+}
+
+/// Create a multi-plane `MTLTensor` with a `TENSOR_PLANE_SCALES` auxiliary
+/// plane (macOS/iOS 27.0+). Device-owned tensors (`attachments == .None`) are
+/// staged in `dev`'s residency set; buffer-attached tensors rely on the caller
+/// keeping the attached buffers resident.
+pub fn ResidentTensor.new_with_scales(
+    dev: metal_core.device.Device,
+    desc: port_metal4.TensorDesc,
+    dims: [i64],
+    strides: Option<[i64]>,
+    scales_data_type: u32,
+    block_factors: [i64],
+    attachments: Option<port_metal4.TensorScalesAttachments>,
+    label: str,
+) -> ResidentTensor needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    let tensor = try {
+        port_metal4.Tensor.new_with_scales(
+            dev.dev, desc, dims, strides, scales_data_type, block_factors, attachments, label,
+        )?
+    } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    let rid = tensor.gpu_resource_id()
+    let is_dev_owned = attachments.is_none()
+    if is_dev_owned {
+        dev.add_resident(tensor.handle())
+    }
+    ResidentTensor {
+        tensor: tensor
+        backing_buffer: port_metal4.Buffer.null()
+        gpu_resource_id: rid
+        resident: is_dev_owned
+        backing_resident: false
+    }
+}
+
+/// Adopt an already-created retained `MTLTensor` (taking ownership and
+/// releasing it on error). Device-owned tensors are staged in `dev`'s
+/// residency set; buffer-backed tensors keep `is_resident() == false` because
+/// their backing buffer owns residency.
+pub fn ResidentTensor.adopt(
+    dev: metal_core.device.Device,
+    tensor: port_metal4.Tensor,
+) -> ResidentTensor needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    if tensor.is_null() {
+        fail .InvalidArgument { message: "ResidentTensor.adopt requires a non-null Tensor" }
+    }
+    errdefer port_metal4.release(tensor.handle())
+    let info = try { tensor.info()? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    let rid = tensor.gpu_resource_id()
+    let register = !info.has_buffer()
+    if register {
+        dev.add_resident(tensor.handle())
+    }
+    ResidentTensor {
+        tensor: tensor
+        backing_buffer: port_metal4.Buffer.null()
+        gpu_resource_id: rid
+        resident: register
+        backing_resident: false
+    }
+}
+
+/// Return the underlying borrowed `MTLTensor` handle (`Tensor.null()` when closed).
+pub fn ResidentTensor.tensor(t: ResidentTensor) -> port_metal4.Tensor {
+    t.tensor
+}
+
+/// Return the underlying untyped `MtlHandle` of the tensor (`MtlHandle.null()` when closed).
+pub fn ResidentTensor.handle(t: ResidentTensor) -> port_metal4.MtlHandle {
+    t.tensor.handle()
+}
+
+/// Return the retained backing `MTLBuffer` when buffer-backed, else `Buffer.null()`.
+pub fn ResidentTensor.backing_buffer(t: ResidentTensor) -> port_metal4.Buffer {
+    t.backing_buffer
+}
+
+/// Return the cached `tensor.gpuResourceID` (`0` when closed).
+pub fn ResidentTensor.gpu_resource_id(t: ResidentTensor) -> u64 {
+    t.gpu_resource_id
+}
+
+/// Return `true` iff `t` has been closed (or was constructed via `ResidentTensor.empty()`).
+pub fn ResidentTensor.is_closed(t: ResidentTensor) -> bool {
+    t.tensor.is_null() && t.backing_buffer.is_null()
+}
+
+/// Return `true` iff `t` registered the tensor handle itself in `dev.residency`.
+pub fn ResidentTensor.is_resident(t: ResidentTensor) -> bool {
+    t.resident
+}
+
+/// Return `true` iff `t` registered its owned backing buffer in `dev.residency`.
+pub fn ResidentTensor.is_backing_resident(t: ResidentTensor) -> bool {
+    t.backing_resident
+}
+
+/// Bind `t`'s `gpuResourceID` onto `tbl` at `buffer_index` via `set_resource`.
+pub fn ResidentTensor.bind(
+    t: ResidentTensor,
+    tbl: port_metal4.ArgumentTable,
+    buffer_index: u32,
+) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    if t.tensor.is_null() {
+        fail .InvalidArgument { message: "ResidentTensor is closed" }
+    }
+    try { tbl.set_resource(t.gpu_resource_id, buffer_index)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Query bulk `TensorInfo` metadata for `t`.
+pub fn ResidentTensor.info(
+    t: ResidentTensor,
+) -> port_metal4.TensorInfo needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    try { t.tensor.info()? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Query dimension extents (innermost first) for `t`.
+pub fn ResidentTensor.dims(
+    t: ResidentTensor,
+) -> Vec<i64> needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    try { t.tensor.dims()? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Query element strides for `t`, or `.None` for device-owned tensors.
+pub fn ResidentTensor.strides(
+    t: ResidentTensor,
+) -> Option<Vec<i64>> needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    try { t.tensor.strides()? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Upload `bytes` into a slice of a shared `ResidentTensor`.
+pub fn ResidentTensor.replace_slice(
+    t: ResidentTensor,
+    origin: [i64],
+    slice_dims: [i64],
+    bytes: [u8],
+    strides: [i64],
+) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    try { t.tensor.replace_slice(origin, slice_dims, bytes, strides)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Read a slice of a shared `ResidentTensor` into `dst`.
+pub fn ResidentTensor.get_bytes(
+    t: ResidentTensor,
+    mut dst: [u8],
+    strides: [i64],
+    origin: [i64],
+    slice_dims: [i64],
+) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    try { t.tensor.get_bytes(mut dst, strides, origin, slice_dims)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Stage residency removal and release all Metal handles owned by `t`.
+/// Idempotent: subsequent calls are no-ops and do not double-remove residency.
+/// Uses `dev.remove_resident` directly so removal never blocks behind an active
+/// ML commit (`dev.residency_ml_commit_active()`).
+pub fn ResidentTensor.close(
+    mut t: ResidentTensor,
+    mut dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if t.resident && !t.tensor.is_null() {
+        dev.remove_resident(t.tensor.handle())
+        t.resident = false
+    }
+    if !t.tensor.is_null() {
+        port_metal4.release(t.tensor.handle())
+        t.tensor = port_metal4.Tensor.null()
+    }
+    if t.backing_resident && !t.backing_buffer.is_null() {
+        dev.remove_resident(t.backing_buffer.handle())
+        t.backing_resident = false
+    }
+    if !t.backing_buffer.is_null() {
+        port_metal4.release(t.backing_buffer.handle())
+        t.backing_buffer = port_metal4.Buffer.null()
+    }
+    t.gpu_resource_id = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// MlGraphPipeline
+// ---------------------------------------------------------------------------
+
+/// Owned `MTL4MachineLearningPipelineState` paired with its private placement
+/// intermediates `MTLHeap` sized to at least `intermediatesHeapSize`, with both
+/// allocations staged in `metal_core.device.Device`'s residency set (non-`Copy`).
+/// Call `close(mut dev)` (idempotent) to release residency and Metal handles.
+@derive(Eq)
+pub struct MlGraphPipeline {
+    priv pipeline: port_metal4.MlPipeline
+    priv intermediates: port_metal4.Heap
+    priv required_intermediates_bytes: u64
+    priv pipeline_resident: bool
+    priv heap_resident: bool
+}
+
+/// Construct a closed, empty `MlGraphPipeline` (`is_closed() == true`).
+pub fn MlGraphPipeline.empty() -> MlGraphPipeline {
+    MlGraphPipeline {
+        pipeline: port_metal4.MlPipeline.null()
+        intermediates: port_metal4.Heap.null()
+        required_intermediates_bytes: 0u64
+        pipeline_resident: false
+        heap_resident: false
+    }
+}
+
+/// Adopt an already-compiled retained `MlPipeline` (taking ownership and
+/// releasing it on error), allocate its private placement intermediates
+/// `MTLHeap` sized to `max(intermediatesHeapSize, MIN_INTERMEDIATES_HEAP_BYTES)`,
+/// and stage both allocations in `dev`'s residency set.
+pub fn MlGraphPipeline.adopt(
+    dev: metal_core.device.Device,
+    pso: port_metal4.MlPipeline,
+    label: str,
+) -> MlGraphPipeline needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    if pso.is_null() {
+        fail .InvalidArgument { message: "MlGraphPipeline.adopt requires a non-null MlPipeline" }
+    }
+    errdefer port_metal4.release(pso.handle())
+    let req = pso.intermediates_heap_size()
+    let heap = allocate_intermediates_heap(dev, req, intermediates_label(label))?
+    dev.add_resident(pso.handle())
+    MlGraphPipeline {
+        pipeline: pso
+        intermediates: heap
+        required_intermediates_bytes: req
+        pipeline_resident: true
+        heap_resident: true
+    }
+}
+
+/// Retain `pso` and wrap it in an `MlGraphPipeline` with a freshly allocated
+/// private intermediates `MTLHeap` (caller keeps ownership of its `pso` ref).
+pub fn MlGraphPipeline.from_pipeline(
+    dev: metal_core.device.Device,
+    pso: port_metal4.MlPipeline,
+    label: str,
+) -> MlGraphPipeline needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    if pso.is_null() {
+        fail .InvalidArgument { message: "MlGraphPipeline.from_pipeline requires a non-null MlPipeline" }
+    }
+    MlGraphPipeline.adopt(dev, pso.retain(), label)?
+}
+
+/// Compile an `MTL4MachineLearningPipelineState` from `fn_desc` and optional
+/// per-buffer `input_dims`, allocate its private placement intermediates heap,
+/// and stage both in `dev`'s residency set.
+pub fn MlGraphPipeline.compile(
+    dev: metal_core.device.Device,
+    compiler: port_metal4.Compiler,
+    fn_desc: port_metal4.FunctionDescriptor,
+    input_dims: [port_metal4.MlInputDims],
+    label: str,
+) -> MlGraphPipeline needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    if !dev.dev.supports_ml_encoder() {
+        fail .Unavailable { message: "MTL4MachineLearningPipeline is not supported on this device" }
+    }
+    let pso = try { compiler.new_ml_pipeline(fn_desc, input_dims, label)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    MlGraphPipeline.adopt(dev, pso, label)?
+}
+
+/// Compile an `MlGraphPipeline` from function `fn_name` inside a compiled `lib`
+/// (e.g. a `.metallib` produced from a CoreML `.mlpackage`).
+pub fn MlGraphPipeline.from_library(
+    dev: metal_core.device.Device,
+    compiler: port_metal4.Compiler,
+    lib: port_metal4.Library,
+    fn_name: str,
+    input_dims: [port_metal4.MlInputDims],
+    label: str,
+) -> MlGraphPipeline needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } fails { metal_core.CoreError } {
+    if !dev.dev.supports_ml_encoder() {
+        fail .Unavailable { message: "MTL4MachineLearningPipeline is not supported on this device" }
+    }
+    let fd = try { port_metal4.FunctionDescriptor.library(lib, fn_name)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+    defer port_metal4.release(fd.handle())
+    MlGraphPipeline.compile(dev, compiler, fd, input_dims, label)?
+}
+
+/// Return the underlying borrowed `MlPipeline` handle (`MlPipeline.null()` when closed).
+pub fn MlGraphPipeline.pipeline(g: MlGraphPipeline) -> port_metal4.MlPipeline {
+    g.pipeline
+}
+
+/// Return the paired borrowed intermediates `Heap` (`Heap.null()` when closed).
+pub fn MlGraphPipeline.intermediates_heap(g: MlGraphPipeline) -> port_metal4.Heap {
+    g.intermediates
+}
+
+/// Return the exact `intermediatesHeapSize` reported by Metal when `g` was built.
+pub fn MlGraphPipeline.intermediates_heap_size(g: MlGraphPipeline) -> u64 {
+    g.required_intermediates_bytes
+}
+
+/// Return the actual byte capacity of the paired intermediates `MTLHeap` (`0` when closed).
+pub fn MlGraphPipeline.allocated_heap_size(g: MlGraphPipeline) -> u64 needs { port_metal4.Metal4Ffi } {
+    if g.intermediates.is_null() {
+        0u64
+    } else {
+        g.intermediates.size()
+    }
+}
+
+/// Return `true` iff `g` has been closed (or was constructed via `MlGraphPipeline.empty()`).
+pub fn MlGraphPipeline.is_closed(g: MlGraphPipeline) -> bool {
+    g.pipeline.is_null() && g.intermediates.is_null()
+}
+
+/// Return the number of reflection bindings exposed by `g.pipeline` (`0` when closed).
+pub fn MlGraphPipeline.binding_count(g: MlGraphPipeline) -> u32 needs { port_metal4.Metal4Ffi } {
+    g.pipeline.binding_count()
+}
+
+/// Return decoded reflection metadata for binding `ordinal` on `g.pipeline`.
+pub fn MlGraphPipeline.binding_info(
+    g: MlGraphPipeline,
+    ordinal: u32,
+) -> port_metal4.MlBindingInfo needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    try { g.pipeline.binding_info(ordinal)? } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Bind `g`'s pipeline state and `arg_table` on `enc`, then dispatch against
+/// `g`'s private intermediates `MTLHeap`.
+pub fn MlGraphPipeline.encode_dispatch(
+    g: MlGraphPipeline,
+    enc: port_metal4.MlEncoder,
+    arg_table: port_metal4.ArgumentTable,
+) needs { port_metal4.Metal4Ffi } fails { metal_core.CoreError } {
+    if g.pipeline.is_null() || g.intermediates.is_null() {
+        fail .InvalidArgument { message: "MlGraphPipeline is closed" }
+    }
+    try {
+        enc.set_pso(g.pipeline)?
+        enc.set_arg_table(arg_table)?
+        enc.dispatch_network(g.intermediates)?
+    } catch {
+        e => fail metal_core.err_from_metal(e)
+    }
+}
+
+/// Stage residency removal and release the pipeline and intermediates heap.
+/// Idempotent: subsequent calls are no-ops and do not double-remove residency.
+pub fn MlGraphPipeline.close(
+    mut g: MlGraphPipeline,
+    mut dev: metal_core.device.Device,
+) needs { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+    if g.pipeline_resident && !g.pipeline.is_null() {
+        dev.remove_resident(g.pipeline.handle())
+        g.pipeline_resident = false
+    }
+    if !g.pipeline.is_null() {
+        port_metal4.release(g.pipeline.handle())
+        g.pipeline = port_metal4.MlPipeline.null()
+    }
+    if g.heap_resident && !g.intermediates.is_null() {
+        dev.remove_resident(g.intermediates.handle())
+        g.heap_resident = false
+    }
+    if !g.intermediates.is_null() {
+        port_metal4.release(g.intermediates.handle())
+        g.intermediates = port_metal4.Heap.null()
+    }
+    g.required_intermediates_bytes = 0u64
+}

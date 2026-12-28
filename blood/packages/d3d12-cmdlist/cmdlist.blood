@@ -81,6 +81,9 @@ pub struct GraphicsCommandList {
     static_sampler_buffers: Vec<port_metal4.Buffer>
     retained_handles: Vec<port_metal4.MtlHandle>
     recorded_error: Option<CmdError>
+    active_ml_encoder: port_metal4.MlEncoder
+    ml_encoder_count: u64
+    ml_written_stages: u64
     state: RecordedState
     enc: EncoderState
 }
@@ -101,6 +104,9 @@ fn GraphicsCommandList.empty() -> GraphicsCommandList {
         static_sampler_buffers: []
         retained_handles: []
         recorded_error: .None
+        active_ml_encoder: port_metal4.MlEncoder.null()
+        ml_encoder_count: 0u64
+        ml_written_stages: 0u64
         state: RecordedState.empty()
         enc: EncoderState.new()
     }
@@ -170,6 +176,7 @@ fn release_cmdlist_handles(
     mut cl: GraphicsCommandList,
 ) needs { port_metal4.Metal4Ffi } {
     if cl.status == .Open {
+        end_active_ml_encoder(mut cl, false)
         end_active_encoder_raw(mut cl.state, mut cl.enc)
         if !cl.cb.is_null() {
             cl.cb.end()
@@ -537,6 +544,9 @@ pub fn CmdRuntime.create_command_list(
         static_sampler_buffers: []
         retained_handles: []
         recorded_error: .None
+        active_ml_encoder: port_metal4.MlEncoder.null()
+        ml_encoder_count: 0u64
+        ml_written_stages: 0u64
         state: st
         enc
     }
@@ -581,6 +591,9 @@ pub fn CmdRuntime.create_command_list_closed(
         static_sampler_buffers: []
         retained_handles: []
         recorded_error: .None
+        active_ml_encoder: port_metal4.MlEncoder.null()
+        ml_encoder_count: 0u64
+        ml_written_stages: 0u64
         state: RecordedState.new()
         enc
     }
@@ -656,6 +669,9 @@ pub fn CmdRuntime.reset_command_list(
     cl.gfx_arg_table = gfx_tbl
     cl.cs_arg_table = cs_tbl
     cl.recorded_error = .None
+    cl.active_ml_encoder = port_metal4.MlEncoder.null()
+    cl.ml_encoder_count = 0u64
+    cl.ml_written_stages = 0u64
     cl.state = st
     let prev_replay = std.mem.replace(mut cl.enc.replay, ReplayLog.new())
     let want_replay = cl.replay_explicit ?? rt.record_replay
@@ -687,6 +703,7 @@ pub fn CmdRuntime.close_command_list(
         rt.cmdlists.put_back(cmd_id.index(), move cl)
         fail .InvalidCall { message: "command list is not open" }
     }
+    end_active_ml_encoder(mut cl, true)
     if cl.recorded_error.is_none() {
         if (try flush_all_pending_clears(dev, mut cl)) is .Err(e) {
             record_error(mut cl, e)
@@ -869,6 +886,7 @@ priv fn run_standalone_rtv_clear(
     mut cl: GraphicsCommandList,
     pc: PendingRtvClear,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    end_active_ml_encoder(mut cl, true)
     end_active_encoder_raw(mut cl.state, mut cl.enc)
     let (tex, _, _, is_3d) = resolve_target_texture(dev, mut cl, pc.view)?
     let ca = port_metal4.RenderPassColorDescV2 {
@@ -916,6 +934,7 @@ priv fn run_standalone_dsv_clear(
     mut cl: GraphicsCommandList,
     pd: PendingDsvClear,
 ) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    end_active_ml_encoder(mut cl, true)
     end_active_encoder_raw(mut cl.state, mut cl.enc)
     let (tex, _, _, _) = resolve_target_texture(dev, mut cl, pd.view)?
     let has_s = dsv_has_stencil(dev, pd.view)?
@@ -1085,6 +1104,7 @@ fn ensure_compute_encoder(
     mut cl: GraphicsCommandList,
     consumer_stage: u64,
 ) -> port_metal4.ComputeEncoder needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    end_active_ml_encoder(mut cl, true)
     flush_all_pending_clears(dev, mut cl)?
     match cl.state.active_encoder {
         .Compute(ce) => {
@@ -1169,6 +1189,7 @@ priv fn ensure_render_encoder(
             }
         }
     }
+    end_active_ml_encoder(mut cl, true)
     let cur_rtvs = cl.state.rtvs.clone()
     let cur_dsv = cl.state.dsv
     flush_pending_clears_except(dev, mut cl, cur_rtvs.view_of(), cur_dsv)?
@@ -2504,6 +2525,7 @@ priv fn run_partial_rtv_clear(
     if take_pending_rtv_clear(mut cl, tv) is .Some((pr, pg, pb, pa)) {
         run_standalone_rtv_clear(dev, mut cl, PendingRtvClear { view: tv, r: pr, g: pg, b: pb, a: pa })?
     }
+    end_active_ml_encoder(mut cl, true)
     end_active_encoder_raw(mut cl.state, mut cl.enc)
     let (tex, _, _, is_3d) = resolve_target_texture(dev, mut cl, tv)?
     let (pso, tbl) = rect_cache.color_pipeline(scratch.mtl_dev, mtl_fmt, sample_count, num_kind)?
@@ -2587,6 +2609,7 @@ priv fn run_partial_dsv_clear(
             view: tv, clear_depth: pd, clear_stencil: ps, depth: pdv, stencil: psv,
         })?
     }
+    end_active_ml_encoder(mut cl, true)
     end_active_encoder_raw(mut cl.state, mut cl.enc)
     let (tex, _, _, _) = resolve_target_texture(dev, mut cl, tv)?
     let has_s = dsv_has_stencil(dev, tv)?
@@ -3370,6 +3393,7 @@ pub fn CmdRuntime.resolve_subresource_live(
             vt
         }
         flush_all_pending_clears(dev, mut cl)?
+        end_active_ml_encoder(mut cl, true)
         end_active_encoder_raw(mut cl.state, mut cl.enc)
         let ca = port_metal4.RenderPassColorDescV2 {
             texture: src_tex
@@ -4191,6 +4215,7 @@ pub fn CmdRuntime.execute_spatial_scaler(
             e => fail CmdError.from_resource(e)
         }
         flush_all_pending_clears(dev, mut cl)?
+        end_active_ml_encoder(mut cl, true)
         end_active_encoder_raw(mut cl.state, mut cl.enc)
         try {
             dev.encode_spatial_scaler(scaler_id, cl.cb, color, output, cw, ch, fence)?
@@ -4252,6 +4277,7 @@ pub fn CmdRuntime.write_timestamp(
                 cl.enc.replay.push(.WriteTimestamp { target: 1u32, heap, index })
             }
             .None => {
+                end_active_ml_encoder(mut cl, true)
                 try { cl.cb.write_timestamp(heap, index)? } catch { e => fail err_from_metal(e) }
                 cl.enc.replay.push(.WriteTimestamp { target: 0u32, heap, index })
             }
@@ -4294,6 +4320,7 @@ pub fn CmdRuntime.resolve_counter_heap(
             }
             let dst_va = checked_add_u64(base_va, dst_offset, "resolve_counter_heap destination VA")?
             flush_all_pending_clears(dev, mut cl)?
+            end_active_ml_encoder(mut cl, true)
             end_active_encoder_raw(mut cl.state, mut cl.enc)
             retain_aux_once(mut cl, heap.handle())
             retain_aux_once(mut cl, dst_buf.handle())
@@ -4454,6 +4481,73 @@ pub fn CmdRuntime.finish_ext_compute_encoder(
         cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT
     }
     finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Flush pending clears, end any active render/compute encoder, and open an
+/// `MTL4MachineLearningCommandEncoder` on `cmd_id` for an external ML pass.
+/// Returns a borrowed `MlEncoder` owned by the command list; pair with
+/// `finish_ext_ml_encoder` (do not call `end()` or `release()` directly).
+pub fn CmdRuntime.begin_ext_ml_encoder(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+) -> port_metal4.MlEncoder needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let enc_res = try {
+        require_open(cl)?
+        require_compute_capable(cl, "begin_ext_ml_encoder")?
+        let mtl = rt.ensure_device(dev)?
+        open_ext_ml_encoder(dev, mtl, mut cl)?
+    }
+    match enc_res {
+        .Ok(enc) => {
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            enc
+        }
+        .Err(e) => {
+            if was_open {
+                if is_non_fatal_unsupported(e) {
+                    record_non_fatal_unsupported(mut cl, e.message())
+                } else {
+                    record_error(mut cl, e)
+                }
+            }
+            let out = e.duplicate()
+            rt.cmdlists.put_back(cmd_id.index(), move cl)
+            fail out
+        }
+    }
+}
+
+/// End the active external ML encoder opened by `begin_ext_ml_encoder`,
+/// retaining every non-null handle in `keep` (e.g. ML pipeline, intermediates
+/// heap, and argument table) for the lifetime of the submitted command buffer,
+/// emitting a `STAGE_MACHINE_LEARNING` producer barrier, and updating dirty
+/// and written stage tracking.
+pub fn CmdRuntime.finish_ext_ml_encoder(
+    mut rt: CmdRuntime,
+    cmd_id: CmdListId,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    let was_open = cl.status == .Open
+    let res = try {
+        require_open(cl)?
+        close_ext_ml_encoder(mut cl, keep)?
+    }
+    finish_record(mut rt, cmd_id, move cl, was_open, res)?
+}
+
+/// Close an active external ML encoder on an error path without recording
+/// `STAGE_MACHINE_LEARNING` as written.
+fn CmdRuntime.abort_ext_ml_encoder(
+    mut rt: CmdRuntime,
+    cmd_id: CmdListId,
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    let cl = rt.take_cmdlist(cmd_id)?
+    end_active_ml_encoder(mut cl, false)
+    rt.cmdlists.put_back(cmd_id.index(), move cl)
 }
 
 /// Active render encoder snapshot returned by `begin_ext_render_encoder` (40 B).
@@ -5515,6 +5609,7 @@ pub fn CmdRuntime.begin_ext_command_buffer(
         require_open(cl)?
         let _ = rt.ensure_device(dev)?
         flush_all_pending_clears(dev, mut cl)?
+        end_active_ml_encoder(mut cl, true)
         end_active_encoder_raw(mut cl.state, mut cl.enc)
         cl.cb
     }

@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// External Metal 4 machine-learning command-encoder helpers for
+/// `GraphicsCommandList` / `CmdRuntime`.
+///
+/// Mirrors `begin_ext_compute_encoder` / `finish_ext_compute_encoder` while
+/// ending the `MTL4MachineLearningCommandEncoder` on finish (because
+/// `ActiveEncoder` represents only `.Render` / `.Compute`, and
+/// `MTL4CommandBuffer` permits only one active encoder at a time).
+///
+/// Because `barrier.blood`'s `STAGE_MASK_ALL` covers only render and compute
+/// stages, ML encoders emit explicit consumer (`STAGE_MASK_ALL_WITH_ML ->
+/// STAGE_MACHINE_LEARNING`) and producer (`STAGE_MACHINE_LEARNING ->
+/// STAGE_MASK_ALL_WITH_ML`) barriers directly on the `MlEncoder` itself in
+/// addition to recording `STAGE_MACHINE_LEARNING` in `enc_written_stages`,
+/// `ml_written_stages`, and `pending_barrier`.
+namespace d3d12_cmdlist
+
+/// `MTLStageMachineLearning` (`1 << 30`).
+pub const STAGE_ML: u64 = port_metal4.STAGE_MACHINE_LEARNING
+
+/// Union of `STAGE_MASK_ALL` (render + compute + blit + AS) and `STAGE_ML`.
+pub const STAGE_MASK_ALL_WITH_ML: u64 = STAGE_MASK_ALL | STAGE_ML
+
+/// Close and release any active `MTL4MachineLearningCommandEncoder` on `cl`.
+/// When `emit_barrier` is `true`, emits a producer barrier publishing
+/// `STAGE_MACHINE_LEARNING` writes to `STAGE_MASK_ALL_WITH_ML` and records
+/// `STAGE_MACHINE_LEARNING` in `enc_written_stages`, `ml_written_stages`, and
+/// `pending_barrier`.
+fn end_active_ml_encoder(
+    mut cl: GraphicsCommandList,
+    emit_barrier: bool,
+) needs { port_metal4.Metal4Ffi } {
+    if cl.active_ml_encoder.is_null() {
+        return
+    }
+    let enc = cl.active_ml_encoder
+    if emit_barrier {
+        let vis = if cl.enc.enc_close_vis == port_metal4.VISIBILITY_NONE {
+            port_metal4.VISIBILITY_DEVICE
+        } else {
+            cl.enc.enc_close_vis
+        }
+        enc.barrier_after_stages(STAGE_ML, STAGE_MASK_ALL_WITH_ML, vis)
+        cl.enc.barrier_emit_count += 1u64
+        cl.enc.enc_written_stages |= STAGE_ML
+        cl.ml_written_stages |= STAGE_ML
+        cl.enc.pending_barrier.merge(PendingBarrier {
+            after_stages: STAGE_ML
+            before_stages: STAGE_MASK_ALL
+            visibility: vis
+            needs_render_pass_break: true
+        })
+    }
+    enc.end()
+    port_metal4.release(enc.handle())
+    cl.active_ml_encoder = port_metal4.MlEncoder.null()
+    cl.enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
+}
+
+/// Flush pending clears, end any active render/compute encoder, open a new
+/// `MTL4MachineLearningCommandEncoder` owned by `cl`, emit a queue-to-ML
+/// consumer barrier, and return the borrowed encoder handle.
+fn open_ext_ml_encoder(
+    dev: d3d12_resources.D3d12Device,
+    mtl: port_metal4.Device,
+    mut cl: GraphicsCommandList,
+) -> port_metal4.MlEncoder needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if !cl.active_ml_encoder.is_null() {
+        fail .InvalidCall { message: "an external ML encoder is already active on this command list; call finish_ext_ml_encoder first" }
+    }
+    if !mtl.supports_ml_encoder() {
+        fail .Unsupported { message: "MTL4MachineLearningCommandEncoder is not supported on this device" }
+    }
+    flush_all_pending_clears(dev, mut cl)?
+    let prior_vis = cl.enc.enc_close_vis | cl.enc.pending_barrier.visibility
+    end_active_encoder_raw(mut cl.state, mut cl.enc)
+    let enc = try { cl.cb.ml_encoder()? } catch { e => fail err_from_metal(e) }
+    let vis = port_metal4.VISIBILITY_DEVICE | (prior_vis & port_metal4.VISIBILITY_RESOURCE_ALIAS)
+    enc.barrier_after_queue_stages(STAGE_MASK_ALL_WITH_ML, STAGE_ML, vis)
+    cl.enc.barrier_emit_count += 1u64
+    let non_ml_before = cl.enc.pending_barrier.before_stages & (std.u64.MAX ^ STAGE_ML)
+    if non_ml_before == 0u64 {
+        cl.enc.pending_barrier.clear()
+    } else {
+        cl.enc.pending_barrier.before_stages = non_ml_before
+        cl.enc.pending_barrier.needs_render_pass_break = false
+    }
+    cl.active_ml_encoder = enc
+    cl.ml_encoder_count += 1u64
+    cl.enc.enc_written_stages = 0u64
+    cl.enc.enc_close_vis = vis
+    cl.enc.has_unreplayable_ext = true
+    enc
+}
+
+/// Retain every non-null handle in `keep`, close the active ML encoder with a
+/// `STAGE_MACHINE_LEARNING` producer barrier, and mark graphics/compute state
+/// dirty so subsequent encoders rebind cleanly.
+fn close_ext_ml_encoder(
+    mut cl: GraphicsCommandList,
+    keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if cl.active_ml_encoder.is_null() {
+        fail .InvalidCall { message: "no active ML encoder on this command list; call begin_ext_ml_encoder first" }
+    }
+    for i in 0u64..keep.len() {
+        retain_aux_once(mut cl, keep[i])
+    }
+    end_active_ml_encoder(mut cl, true)
+    cl.state.dirty |= DIRTY_CS_ALL | DIRTY_GFX_ALL
+    cl.enc.cs_arg_table_bound = false
+    cl.enc.gfx_arg_table_bound = false
+    cl.enc.mesh_arg_table_bound = false
+    cl.enc.mesh_pso_dirty = cl.enc.active_mesh_pso.is_some()
+    cl.enc.has_unreplayable_ext = true
+}
+
+/// Return `true` iff an external ML encoder opened via `begin_ext_ml_encoder`
+/// is currently active on `cmd_id`.
+pub fn CmdRuntime.has_active_ml_encoder(rt: CmdRuntime, cmd_id: CmdListId) -> bool fails { CmdError } {
+    rt.require_alive()?
+    !rt.cmdlists.get_view(cmd_id.index(), cmd_id.generation(), "CmdListId")?.active_ml_encoder.is_null()
+}
+
+/// Return the number of external ML encoders opened on `cmd_id` since its last reset.
+pub fn CmdRuntime.ml_encoder_count(rt: CmdRuntime, cmd_id: CmdListId) -> u64 fails { CmdError } {
+    rt.require_alive()?
+    rt.cmdlists.get_view(cmd_id.index(), cmd_id.generation(), "CmdListId")?.ml_encoder_count
+}
+
+/// Return the cumulative ML stage mask (`0` or `STAGE_ML`) written on `cmd_id`
+/// since its last reset.
+pub fn CmdRuntime.cmdlist_ml_written_stages(rt: CmdRuntime, cmd_id: CmdListId) -> u64 fails { CmdError } {
+    rt.require_alive()?
+    rt.cmdlists.get_view(cmd_id.index(), cmd_id.generation(), "CmdListId")?.ml_written_stages
+}
+
+/// Open an external ML encoder on `cmd_id`, bind `graph`'s pipeline and
+/// `arg_table`, dispatch against `graph`'s intermediates heap, and finish
+/// the encoder while retaining `graph`'s pipeline, intermediates heap,
+/// `arg_table`, and every non-null handle in `extra_keep`.
+pub fn CmdRuntime.dispatch_ml_graph(
+    mut rt: CmdRuntime,
+    dev: d3d12_resources.D3d12Device,
+    cmd_id: CmdListId,
+    graph: metal_core.ml_tensor.MlGraphPipeline,
+    arg_table: port_metal4.ArgumentTable,
+    extra_keep: [port_metal4.MtlHandle],
+) needs { port_metal4.Metal4Ffi } fails { CmdError } {
+    if graph.is_closed() {
+        fail .InvalidArg { message: "dispatch_ml_graph requires an open MlGraphPipeline" }
+    }
+    let enc = rt.begin_ext_ml_encoder(dev, cmd_id)?
+    let enc_res = try graph.encode_dispatch(enc, arg_table)
+    if enc_res is .Err(e) {
+        let _ = (try rt.abort_ext_ml_encoder(cmd_id)).is_ok()
+        fail err_from_core(e)
+    }
+    let keep: Vec<port_metal4.MtlHandle> = Vec.with_capacity(extra_keep.len() + 3u64)
+    keep.push(graph.pipeline().handle())
+    keep.push(graph.intermediates_heap().handle())
+    keep.push(arg_table.handle())
+    for i in 0u64..extra_keep.len() {
+        keep.push(extra_keep[i])
+    }
+    rt.finish_ext_ml_encoder(cmd_id, keep.view_of())?
+}
