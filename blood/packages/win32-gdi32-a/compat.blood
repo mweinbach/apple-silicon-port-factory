@@ -28,7 +28,7 @@ priv const CLIENT_SLOTS_MAX: u32 = 65535u32
 pub fn gdi_convert_identity(handle: u64) -> u64 { handle }
 pub fn gdi_select_local(_old: u64, next: u64) -> u64 { next }
 
-pub fn gdi_clean_cache_dc(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_clean_cache_dc(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if ensure_dc(mut state, hdc) && Gdi32AHost.meta_kind(hdc) == 0u32 {
         WIN32_TRUE
     } else {
@@ -37,7 +37,7 @@ pub fn gdi_clean_cache_dc(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_
     }
 }
 
-pub fn gdi_convert_and_check_dc(mut state: Gdi32AState, hdc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_convert_and_check_dc(mut state: Gdi32AState, hdc: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return 0u64
@@ -48,17 +48,17 @@ pub fn gdi_convert_and_check_dc(mut state: Gdi32AState, hdc: u64) -> u64 needs {
     hdc
 }
 
-pub fn gdi_release_local_dc(mut state: Gdi32AState, _hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_release_local_dc(mut state: Gdi32AState, _hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     WIN32_TRUE
 }
 
-pub fn gdi_set_attrs(mut state: Gdi32AState, _hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_attrs(mut state: Gdi32AState, _hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     WIN32_TRUE
 }
 
-pub fn gdi_set_server_attr(mut state: Gdi32AState, _hdc: u64, _attr: u32) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_server_attr(mut state: Gdi32AState, _hdc: u64, _attr: u32) needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
 }
 
@@ -70,7 +70,7 @@ pub fn gdi_fix_brush_org_ex(_hdc: u64, _x: i32, _y: i32, _old: u64) -> i32 {
     WIN32_FALSE
 }
 
-pub fn gdi_set_object_owner(mut state: Gdi32AState, handle: u64, _owner: u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_object_owner(mut state: Gdi32AState, handle: u64, _owner: u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let _ = gdi_get_object_type(mut state, handle)
     set_last_error(saved)
@@ -79,7 +79,7 @@ pub fn gdi_set_object_owner(mut state: Gdi32AState, handle: u64, _owner: u64) ne
 pub fn gdi_dll_initialize(
     mut state: Gdi32AState,
     _instance: u64, reason: u32, _reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     match reason {
         1u32 | 2u32 => {
             if gdi_get_batch_limit(mut state) != 0u32 { WIN32_TRUE } else { WIN32_FALSE }
@@ -298,9 +298,12 @@ pub fn client_entry_bytes_mut(
         if move state.regions.remove(h_rgn) is .Some(r) {
             if r.attr_va == 0u64 {
                 if (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)) is .Ok(va) {
-                    let _ = wr_u32(va, 0x10u32) // ATTR_RGN_VALID
-                    let _ = wr_u32(va + 4u64, region_complexity(r.data).cast_unsigned())
-                    let _ = wr_rect(va + 8u64, r.data.extents)
+                    let _ = (try port_guest_mem.wr_u32(va, 0x10u32)).is_ok() // ATTR_RGN_VALID
+                    let _ = (try port_guest_mem.wr_u32(va + 4u64, region_complexity(r.data).cast_unsigned())).is_ok()
+                    let _ = (try port_guest_mem.wr_u32(va + 8u64, r.data.extents.left.cast_unsigned())).is_ok()
+                    let _ = (try port_guest_mem.wr_u32(va + 12u64, r.data.extents.top.cast_unsigned())).is_ok()
+                    let _ = (try port_guest_mem.wr_u32(va + 16u64, r.data.extents.right.cast_unsigned())).is_ok()
+                    let _ = (try port_guest_mem.wr_u32(va + 20u64, r.data.extents.bottom.cast_unsigned())).is_ok()
                     r.attr_va = va
                     r.attr_len = 4096u64
                 } else {

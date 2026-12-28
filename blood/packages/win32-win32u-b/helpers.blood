@@ -222,48 +222,40 @@ priv fn fail_bool(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
     WIN_FALSE
 }
 
-priv fn rd_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u8(va)).ok()
+priv fn rd_u8(va: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(va)
 }
 
-priv fn rd_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u16(va)).ok()
+priv fn rd_u16(va: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(va)
 }
 
-priv fn rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u32(va)).ok()
+priv fn rd_u32(va: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(va)
 }
 
-priv fn rd_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u64(va)).ok()
+priv fn rd_u64(va: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(va)
 }
 
-priv fn wr_u8(va: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u8(va, v)).is_ok()
+priv fn wr_u8(va: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(va, v)
 }
 
-priv fn wr_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u32(va, v)).is_ok()
+priv fn wr_u32(va: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(va, v)
 }
 
-priv fn wr_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u64(va, v)).is_ok()
+priv fn wr_u64(va: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(va, v)
 }
 
-priv fn rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return .Some([]) }
-    if va == 0u64 { return .None }
-    let buf = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(va, mut buf.view_of_mut())).is_err() {
-        return .None
-    }
-    .Some(move buf)
+priv fn rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(va, len)
 }
 
-priv fn wr_bytes(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    if src.len() == 0u64 { return true }
-    if va == 0u64 { return false }
-    (try port_guest_mem.write_from(va, src)).is_ok()
+priv fn wr_bytes(va: u64, src: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.write_bytes_io(va, src)
 }
 
 /// Matches `crates/win32-rt/src/user32/guest.rs::valid`.
@@ -300,7 +292,7 @@ priv fn kmt_packet(va: u64, size: u64, write: bool) -> Result<(), i32> needs { W
 priv fn kguest_read(
     va: u64,
     size: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if size == 0u64 { return .Some([]) }
     if !guest_io_ok(va, size, false) { return .None }
     rd_bytes(va, size)
@@ -348,7 +340,7 @@ priv fn scratch_free(
 priv fn scratch_bytes(
     mut state: Win32uBState,
     data: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = scratch_alloc(mut state, max_u64(data.len(), 1u64), false)
     if va == 0u64 { return 0u64 }
     if data.len() > 0u64 && !wr_bytes(va, data) {
@@ -361,7 +353,7 @@ priv fn scratch_bytes(
 priv fn scratch_wide_z(
     mut state: Win32uBState,
     units: [u16],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(cnt) = checked_add64(units.len(), 1u64) else { return 0u64 }
     let .Some(bytes) = checked_mul64(cnt, 2u64) else { return 0u64 }
     let va = scratch_alloc(mut state, bytes, true)
@@ -478,7 +470,7 @@ priv const OA_OPENIF: u32 = 0x0000_0080u32
 
 priv fn parse_kmt_attributes(
     attr_va: u64,
-) -> Result<(u32, Option<str>), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> Result<(u32, Option<str>), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if attr_va == 0u64 {
         return .Ok((0u32, .None))
     }

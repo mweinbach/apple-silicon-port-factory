@@ -66,7 +66,7 @@ priv fn adapter_enumerate(
     count_va: u64,
     out_va: u64,
     capacity: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let .Some(identity) = adapter_current_identity() else {
         let _ = wr_u32(count_va, 0u32)
         return NT_SUCCESS
@@ -98,7 +98,7 @@ priv fn adapter_enumerate(
 priv fn fn_nt_gdi_dd_ddi_enum_adapters(
     mut state: Win32uCoreState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 4u64 + 16u64 * ADAPTER_INFO_SIZE, true) {
         return NT_INVALID_PARAMETER
     }
@@ -108,7 +108,7 @@ priv fn fn_nt_gdi_dd_ddi_enum_adapters(
 priv fn fn_nt_gdi_dd_ddi_enum_adapters2(
     mut state: Win32uCoreState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 16u64, false) || !valid_guest(desc_va, 4u64, true) {
         return NT_INVALID_PARAMETER
     }
@@ -127,7 +127,7 @@ priv fn fn_nt_gdi_dd_ddi_enum_adapters2(
 priv fn adapter_open_from_luid(
     mut state: Win32uCoreState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 12u64, true) || !valid_guest(desc_va, 8u64, false) {
         return NT_INVALID_PARAMETER
     }
@@ -155,7 +155,7 @@ priv fn adapter_open_output(
     out_va: u64,
     has_source: bool,
     source: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let .Some(identity) = adapter_current_identity() else {
         return NT_UNSUCCESSFUL
     }
@@ -180,7 +180,7 @@ priv fn adapter_open_output(
 priv fn fn_nt_gdi_dd_ddi_open_adapter_from_device_name(
     mut state: Win32uCoreState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 20u64, true) || !valid_guest(desc_va, 8u64, false) {
         return NT_INVALID_PARAMETER
     }
@@ -205,6 +205,16 @@ pub fn open_adapter_from_gdi_display_name(
     mut state: Win32uCoreState,
     desc_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        open_adapter_from_gdi_display_name_io(mut state, desc_va)
+    }
+}
+
+/// `open_adapter_from_gdi_display_name` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn open_adapter_from_gdi_display_name_io(
+    mut state: Win32uCoreState,
+    desc_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if state.destroyed { return NT_UNSUCCESSFUL }
     if !valid_guest(desc_va, 80u64, true) || !valid_guest(desc_va, 64u64, false) {
         return NT_UNSUCCESSFUL
@@ -221,7 +231,7 @@ pub fn open_adapter_from_gdi_display_name(
 priv fn fn_nt_gdi_dd_ddi_open_adapter_from_hdc(
     mut state: Win32uCoreState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 24u64, true) || !valid_guest(desc_va, 8u64, false) {
         return NT_INVALID_PARAMETER
     }
@@ -237,7 +247,7 @@ priv fn fn_nt_gdi_dd_ddi_open_adapter_from_hdc(
 priv fn fn_nt_gdi_dd_ddi_close_adapter(
     mut state: Win32uCoreState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 4u64, false) {
         return NT_INVALID_PARAMETER
     }
@@ -257,7 +267,7 @@ priv fn fn_nt_gdi_dd_ddi_close_adapter(
 priv fn fn_nt_gdi_dd_ddi_query_adapter_info(
     state: Win32uCoreState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 20u64, false) {
         return NT_INVALID_PARAMETER
     }
@@ -316,7 +326,7 @@ priv fn fn_nt_gdi_dd_ddi_query_adapter_info(
 priv fn fn_nt_gdi_dd_ddi_check_vid_pn_exclusive_ownership(
     state: Win32uCoreState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 8u64, false) {
         return NT_INVALID_PARAMETER
     }
@@ -343,7 +353,7 @@ priv fn fn_nt_gdi_dd_ddi_check_vid_pn_exclusive_ownership(
 
 priv fn fn_nt_gdi_dd_ddi_check_occlusion(
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_guest(desc_va, 8u64, false) {
         return NT_INVALID_PARAMETER
     }

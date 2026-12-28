@@ -204,7 +204,7 @@ priv fn apply_map_mode(mut dc: DcState, mode: i32, res_x: i32, res_y: i32, mm_x:
 // Exported Transform & Mapping Win32 APIs
 // ---------------------------------------------------------------------------
 
-pub fn gdi_get_transform(mut state: Gdi32AState, hdc: u64, which: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_transform(mut state: Gdi32AState, hdc: u64, which: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 24u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
@@ -223,7 +223,7 @@ pub fn gdi_get_transform(mut state: Gdi32AState, hdc: u64, which: u32, out_va: u
     WIN32_TRUE
 }
 
-pub fn gdi_set_graphics_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_graphics_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode != GM_COMPATIBLE && mode != GM_ADVANCED { return 0i32 }
     if !ensure_dc(mut state, hdc) { return 0i32 }
     let .Some(dc) = state.dcs.remove(hdc) else { return 0i32 }
@@ -237,7 +237,7 @@ pub fn gdi_set_graphics_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32
     prev
 }
 
-pub fn gdi_get_graphics_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_graphics_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return 0i32 }
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.graphics_mode } else { 0i32 }
 }
@@ -245,7 +245,7 @@ pub fn gdi_get_graphics_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { po
 pub fn gdi_combine_transform(
     mut state: Gdi32AState,
     out_va: u64, x1_va: u64, x2_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     if !guest_buffer(out_va, 24u64, true)
         || !guest_buffer(x1_va, 24u64, false)
@@ -263,7 +263,7 @@ pub fn gdi_combine_transform(
 pub fn gdi_modify_world_transform(
     mut state: Gdi32AState,
     hdc: u64, xf_va: u64, mode: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode != MWT_IDENTITY && !guest_buffer(xf_va, 24u64, false) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
@@ -305,11 +305,11 @@ pub fn gdi_modify_world_transform(
     WIN32_TRUE
 }
 
-pub fn gdi_set_world_transform(mut state: Gdi32AState, hdc: u64, xf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_world_transform(mut state: Gdi32AState, hdc: u64, xf_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     gdi_modify_world_transform(mut state, hdc, xf_va, MWT_SET)
 }
 
-pub fn gdi_get_world_transform(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_world_transform(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 24u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.get_view(hdc) else { return WIN32_FALSE }
@@ -317,7 +317,7 @@ pub fn gdi_get_world_transform(mut state: Gdi32AState, hdc: u64, out_va: u64) ->
     WIN32_TRUE
 }
 
-pub fn gdi_set_map_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_map_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return 0i32 }
     let .Some(dc) = state.dcs.remove(hdc) else { return 0i32 }
     let prev = dc.state.map_mode
@@ -335,12 +335,12 @@ pub fn gdi_set_map_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 need
     if ok { prev } else { 0i32 }
 }
 
-pub fn gdi_get_map_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_map_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return 0i32 }
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.map_mode } else { 0i32 }
 }
 
-pub fn gdi_set_window_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_window_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if prev_va != 0u64 && !guest_buffer(prev_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     if !meta_emit_attr(hdc, 10u32, [x.cast_unsigned(), y.cast_unsigned()]) { return WIN32_FALSE }
@@ -353,7 +353,7 @@ pub fn gdi_set_window_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, p
     WIN32_TRUE
 }
 
-pub fn gdi_get_window_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_window_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.get_view(hdc) else { return WIN32_FALSE }
@@ -361,7 +361,7 @@ pub fn gdi_get_window_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i
     WIN32_TRUE
 }
 
-pub fn gdi_offset_window_org_ex(mut state: Gdi32AState, hdc: u64, dx: i32, dy: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_offset_window_org_ex(mut state: Gdi32AState, hdc: u64, dx: i32, dy: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if prev_va != 0u64 && !guest_buffer(prev_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
@@ -379,7 +379,7 @@ pub fn gdi_offset_window_org_ex(mut state: Gdi32AState, hdc: u64, dx: i32, dy: i
     WIN32_TRUE
 }
 
-pub fn gdi_set_viewport_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_viewport_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if prev_va != 0u64 && !guest_buffer(prev_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     if !meta_emit_attr(hdc, 12u32, [x.cast_unsigned(), y.cast_unsigned()]) { return WIN32_FALSE }
@@ -392,7 +392,7 @@ pub fn gdi_set_viewport_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32,
     WIN32_TRUE
 }
 
-pub fn gdi_get_viewport_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_viewport_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.get_view(hdc) else { return WIN32_FALSE }
@@ -400,7 +400,7 @@ pub fn gdi_get_viewport_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) ->
     WIN32_TRUE
 }
 
-pub fn gdi_offset_viewport_org_ex(mut state: Gdi32AState, hdc: u64, dx: i32, dy: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_offset_viewport_org_ex(mut state: Gdi32AState, hdc: u64, dx: i32, dy: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if prev_va != 0u64 && !guest_buffer(prev_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
@@ -418,7 +418,7 @@ pub fn gdi_offset_viewport_org_ex(mut state: Gdi32AState, hdc: u64, dx: i32, dy:
     WIN32_TRUE
 }
 
-pub fn gdi_set_window_ext_ex(mut state: Gdi32AState, hdc: u64, cx: i32, cy: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_window_ext_ex(mut state: Gdi32AState, hdc: u64, cx: i32, cy: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if prev_va != 0u64 && !guest_buffer(prev_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
@@ -440,7 +440,7 @@ pub fn gdi_set_window_ext_ex(mut state: Gdi32AState, hdc: u64, cx: i32, cy: i32,
     WIN32_TRUE
 }
 
-pub fn gdi_get_window_ext_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_window_ext_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.get_view(hdc) else { return WIN32_FALSE }
@@ -451,7 +451,7 @@ pub fn gdi_get_window_ext_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i
 pub fn gdi_scale_window_ext_ex(
     mut state: Gdi32AState,
     hdc: u64, xn: i32, xd: i32, yn: i32, yd: i32, prev_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if prev_va != 0u64 && !guest_buffer(prev_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
@@ -481,7 +481,7 @@ pub fn gdi_scale_window_ext_ex(
     WIN32_TRUE
 }
 
-pub fn gdi_set_viewport_ext_ex(mut state: Gdi32AState, hdc: u64, cx: i32, cy: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_viewport_ext_ex(mut state: Gdi32AState, hdc: u64, cx: i32, cy: i32, prev_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if prev_va != 0u64 && !guest_buffer(prev_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
@@ -503,7 +503,7 @@ pub fn gdi_set_viewport_ext_ex(mut state: Gdi32AState, hdc: u64, cx: i32, cy: i3
     WIN32_TRUE
 }
 
-pub fn gdi_get_viewport_ext_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_viewport_ext_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.get_view(hdc) else { return WIN32_FALSE }
@@ -514,7 +514,7 @@ pub fn gdi_get_viewport_ext_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) ->
 pub fn gdi_scale_viewport_ext_ex(
     mut state: Gdi32AState,
     hdc: u64, xn: i32, xd: i32, yn: i32, yd: i32, prev_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if prev_va != 0u64 && !guest_buffer(prev_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
@@ -547,7 +547,7 @@ pub fn gdi_scale_viewport_ext_ex(
 priv fn transform_points_inplace(
     mut state: Gdi32AState,
     hdc: u64, pts_va: u64, count: i32, inverse: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if count < 0i32 { return WIN32_FALSE }
     let n = count.to_u64()
     if !guest_array(pts_va, 8u64, n, true) { return WIN32_FALSE }
@@ -568,10 +568,10 @@ priv fn transform_points_inplace(
     WIN32_TRUE
 }
 
-pub fn gdi_lp_to_dp(mut state: Gdi32AState, hdc: u64, pts_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_lp_to_dp(mut state: Gdi32AState, hdc: u64, pts_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     transform_points_inplace(mut state, hdc, pts_va, count, false)
 }
 
-pub fn gdi_dp_to_lp(mut state: Gdi32AState, hdc: u64, pts_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_dp_to_lp(mut state: Gdi32AState, hdc: u64, pts_va: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     transform_points_inplace(mut state, hdc, pts_va, count, true)
 }

@@ -152,7 +152,7 @@ pub fn print_reset_mode(mut s: Gdi32BState, hdc: u64, dc: DcSnapshot) needs { po
     }
 }
 
-priv fn read_docinfo_field(info: u64, size: u64, at: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn read_docinfo_field(info: u64, size: u64, at: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if size < at + 8u64 { return .Ok([]) }
     let .Some(p) = rd_u64(info + at) else { return .Err(ERR_INVALID_PARAMETER) }
     if p == 0u64 { return .Ok([]) }
@@ -160,7 +160,7 @@ priv fn read_docinfo_field(info: u64, size: u64, at: u64, ansi: bool) -> Result<
     .Ok(move units)
 }
 
-pub fn read_doc_name(info: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn read_doc_name(info: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if info == 0u64 { return .Ok([]) }
     let .Some(sz_u32) = rd_u32(info) else { return .Err(ERR_INVALID_PARAMETER) }
     let size = sz_u32.to_u64()
@@ -182,7 +182,7 @@ pub fn read_doc_name(info: u64, ansi: bool) -> Result<Vec<u16>, u32> needs { por
     .Ok(move title)
 }
 
-priv fn start_doc_impl(mut s: Gdi32BState, hdc: u64, info: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn start_doc_impl(mut s: Gdi32BState, hdc: u64, info: u64, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let title = match read_doc_name(info, ansi) {
         .Ok(v) => move v
         .Err(e) => return sp_failed(e)
@@ -273,11 +273,11 @@ pub fn start_doc_finish(mut s: Gdi32BState, hdc: u64, title: [u16]) -> i32 needs
     job_id.cast_signed()
 }
 
-pub fn gdi_start_doc_w(mut s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_start_doc_w(mut s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     start_doc_impl(mut s, hdc, info, false)
 }
 
-pub fn gdi_start_doc_a(mut s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_start_doc_a(mut s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     start_doc_impl(mut s, hdc, info, true)
 }
 
@@ -404,7 +404,7 @@ pub fn gdi_get_spool_message(_first: u64, _first_size: u32, _second: u64, _secon
 // Printer escape dispatch (`print/escape.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn escape_query_code(size: i32, input: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+priv fn escape_query_code(size: i32, input: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size >= 4i32 { return rd_i32(input) }
     if size >= 2i32 && size < 4i32 {
         if rd_u16(input) is .Some(w) { return .Some(w.to_i32()) }
@@ -412,7 +412,7 @@ priv fn escape_query_code(size: i32, input: u64) -> Option<i32> needs { port_gue
     .None
 }
 
-priv fn escape_start_doc(mut s: Gdi32BState, hdc: u64, n: i32, input: u64, doc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn escape_start_doc(mut s: Gdi32BState, hdc: u64, n: i32, input: u64, doc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if n < 0i32 || n >= 32768i32 { return sp_failed(ERR_INVALID_PARAMETER) }
     let w0: u64 = 40u64
     let w2: u64 = 0u64
@@ -449,7 +449,7 @@ priv fn escape_start_doc(mut s: Gdi32BState, hdc: u64, n: i32, input: u64, doc: 
     if job > 0i32 { gdi_start_page(mut s, hdc) } else { job }
 }
 
-priv fn escape_next_band(mut s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn escape_next_band(mut s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !span_ok(out, 16u64) { return 0i32 }
     let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return 0i32 }
     let .Some(job) = s.print_jobs.remove(hdc) else { return 0i32 }
@@ -466,7 +466,7 @@ priv fn escape_next_band(mut s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { 
     if last { gdi_end_page(mut s, hdc) } else { 1i32 }
 }
 
-priv fn record_escape(mut s: Gdi32BState, hdc: u64, kind: u32, escape: i32, count: i32, input: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn record_escape(mut s: Gdi32BState, hdc: u64, kind: u32, escape: i32, count: i32, input: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if count < 0i32 || count.to_u64() > META_MAX_BYTES || (count != 0i32 && !span_ok(input, count.to_u64())) {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -495,7 +495,7 @@ priv fn record_escape(mut s: Gdi32BState, hdc: u64, kind: u32, escape: i32, coun
     if rec_kind == 4u32 { 1i32 } else if payload > 1i32 { payload } else { 1i32 }
 }
 
-pub fn gdi_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if escape == 1i32 { return gdi_end_page(mut s, hdc) }
     if escape == 2i32 { return gdi_abort_doc(mut s, hdc) }
     if escape == 3i32 { return escape_next_band(mut s, hdc, out) }
@@ -526,7 +526,7 @@ pub fn gdi_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: 
     gdi_ext_escape(mut s, hdc, escape, count, input, 0i32, out)
 }
 
-pub fn gdi_ext_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64, output_size: i32, _out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_ext_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64, output_size: i32, _out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if escape == ESC_QUERY {
         let .Some(code) = escape_query_code(count, input) else { return 0i32 }
         let .Some(dc) = lookup_dc_snapshot(s, hdc) else { return 0i32 }
@@ -537,11 +537,11 @@ pub fn gdi_ext_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, inp
     record_escape(mut s, hdc, 106u32, escape, count, input)
 }
 
-pub fn gdi_draw_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_draw_escape(mut s: Gdi32BState, hdc: u64, escape: i32, count: i32, input: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     record_escape(mut s, hdc, 105u32, escape, count, input)
 }
 
-pub fn gdi_named_escape(mut s: Gdi32BState, hdc: u64, driver: u64, escape: i32, count: i32, input: u64, output_size: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_named_escape(mut s: Gdi32BState, hdc: u64, driver: u64, escape: i32, count: i32, input: u64, output_size: i32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if driver == 0u64 { return gdi_ext_escape(mut s, hdc, escape, count, input, output_size, out) }
     let .Some(drv_units) = terminated_wide(driver, false, 1u64) else { return 0i32 }
     let body: Vec<u16> = Vec.with_capacity(if drv_units.len() > 0u64 { drv_units.len() - 1u64 } else { 0u64 })

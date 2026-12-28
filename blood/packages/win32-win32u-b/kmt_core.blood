@@ -271,7 +271,7 @@ priv fn kmt_remove_paging_for_device(mut state: Win32uBState, device: u32) {
 
 priv fn fn_nt_gdi_ddi_create_device(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 64u64, true) is .Err(e) { return e }
     let .Some(h_adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let luid = match Win32uBHost.adapter_current_luid(h_adapter) {
@@ -296,7 +296,7 @@ priv fn fn_nt_gdi_ddi_create_device(
 
 priv fn fn_nt_gdi_ddi_destroy_device(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 4u64, false) is .Err(e) { return e }
     let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     if state.kmt.devices.remove(device).is_none() { return ST_INVALID_PARAMETER }
@@ -312,7 +312,7 @@ priv fn fn_nt_gdi_ddi_destroy_device(
 
 priv fn fn_nt_gdi_ddi_set_vidpn_source_owner(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let .Some(bytes) = kguest_read(p, 32u64) else { return ST_INVALID_PARAMETER }
     let bv = bytes.view_of()
     let device = le_u32(bv, 0u64)
@@ -373,7 +373,7 @@ priv fn fn_nt_gdi_ddi_set_stereo_enabled(enable: i32) -> i32 needs { Win32uBHost
 
 priv fn fn_nt_gdi_ddi_set_queued_limit(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 12u64, false) is .Err(e) { return e }
     let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(kind) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
@@ -393,7 +393,7 @@ priv fn fn_nt_gdi_ddi_set_queued_limit(
 
 priv fn fn_nt_gdi_ddi_get_device_state(
     state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 12u64, true) is .Err(e) { return e }
     let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(kind) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
@@ -409,7 +409,7 @@ priv fn fn_nt_gdi_ddi_get_device_state(
 
 priv fn fn_nt_gdi_ddi_mark_device_as_error(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 8u64, false) is .Err(e) { return e }
     let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(reason) = rd_u32(p + 4u64) else { return ST_INVALID_PARAMETER }
@@ -428,7 +428,7 @@ priv fn fn_nt_gdi_ddi_mark_device_as_error(
 
 priv fn kmt_wait_vblank(
     state: Win32uBState, p: u64, extended: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let sz: u64 = if extended { 16u64 } else { 12u64 }
     if kmt_packet(p, sz, false) is .Err(e) { return e }
     let .Some(adapter) = rd_u32(p) else { return ST_INVALID_PARAMETER }
@@ -453,19 +453,19 @@ priv fn kmt_wait_vblank(
 
 priv fn fn_nt_gdi_ddi_wait_vblank(
     state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_wait_vblank(state, p, false)
 }
 
 priv fn fn_nt_gdi_ddi_wait_vblank2(
     state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_wait_vblank(state, p, true)
 }
 
 priv fn fn_nt_gdi_ddi_query_video_memory_info(
     p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 56u64, true) is .Err(e) { return e }
     let .Some(proc_h) = rd_u64(p) else { return ST_INVALID_PARAMETER }
     let .Some(adapter) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
@@ -485,7 +485,7 @@ priv fn fn_nt_gdi_ddi_query_video_memory_info(
 
 priv fn fn_nt_gdi_ddi_change_video_memory_reservation(
     p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 32u64, false) is .Err(e) { return e }
     let .Some(proc_h) = rd_u64(p) else { return ST_INVALID_PARAMETER }
     let .Some(adapter) = rd_u32(p + 8u64) else { return ST_INVALID_PARAMETER }
@@ -517,7 +517,7 @@ priv fn fn_nt_gdi_ddi_release_process_vidpn_source_owners(
 
 priv fn fn_nt_gdi_ddi_get_process_device_removal_support(
     state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let saved_err = get_last_error()
     defer set_last_error(saved_err)
     if kmt_packet(p, 24u64, true) is .Err(e) { return e }
@@ -532,7 +532,7 @@ priv fn fn_nt_gdi_ddi_get_process_device_removal_support(
 
 priv fn fn_nt_gdi_ddi_query_statistics(
     state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 0x328u64, true) is .Err(e) { return e }
     let .Some(kind) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(luid) = rd_u64(p + 4u64) else { return ST_INVALID_PARAMETER }
@@ -590,7 +590,7 @@ priv fn kmt_supports_device_removal(state: Win32uBState, luid: u64) -> bool {
 
 priv fn fn_nt_gdi_ddi_set_process_device_removal_support(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if state.kmt.created_device { return ST_UNSUCCESSFUL }
     if kmt_packet(p, 1u64, false) is .Err(e) { return e }
     let .Some(b) = rd_u8(p) else { return ST_INVALID_PARAMETER }

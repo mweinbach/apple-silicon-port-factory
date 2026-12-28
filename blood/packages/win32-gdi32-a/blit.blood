@@ -38,7 +38,7 @@ priv fn sample_one(
     adj: Option<ColorAdjustment>,
     icm_hdc: u64,
     cov: Option<RleCoverage>,
-) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if cov is .Some(c) && !coverage_contains(c, x, y) { return .None }
     let .Some(raw) = bm_get_rgba(src_bm, x, y) else { return .None }
     let val = if icm_hdc != 0u64 { dc_icm_pixel(icm_hdc, raw) } else { raw }
@@ -55,7 +55,7 @@ pub fn sample_stretch_pixel(
     adj: Option<ColorAdjustment>,
     icm_hdc: u64,
     cov: Option<RleCoverage>,
-) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode == BLACKONWHITE || mode == WHITEONBLACK {
         let bw = src_bm.width.to_i64()
         let bh = src_bm.height.to_i64()
@@ -193,7 +193,7 @@ pub fn copy_pixels_impl(
     brush: BrushData,
     mode: u8,
     cov: Option<RleCoverage>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !bm_valid_pixels(dst_bm, true) || !bm_valid_pixels(src_bm, false)
         || !bm_is_valid_bpp(dst_bm.bpp) || !bm_is_valid_bpp(src_bm.bpp)
     {
@@ -276,7 +276,7 @@ pub fn transfer_impl(
     dst: u64, x_in: i32, y_in: i32, cx_in: i32, cy_in: i32,
     src: u64, x1_in: i32, y1_in: i32, w1_in: i32, h1_in: i32,
     rop: u32, has_key: bool, key: u32, mode: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, dst) { return WIN32_FALSE }
     if Gdi32AHost.meta_kind(dst) != 0u32 {
         if is_pattern_only_rop(rop) {
@@ -334,7 +334,7 @@ pub fn gdi_stretch_blt(
     mut state: Gdi32AState,
     dst: u64, x: i32, y: i32, cx: i32, cy: i32,
     src: u64, x1: i32, y1: i32, w1: i32, h1: i32, rop: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     transfer_impl(mut state, dst, x, y, cx, cy, src, x1, y1, w1, h1, rop, false, 0u32, COPY_MODE_STRETCH)
 }
 
@@ -342,7 +342,7 @@ pub fn gdi_transparent_blt(
     mut state: Gdi32AState,
     dst: u64, x: i32, y: i32, cx: i32, cy: i32,
     src: u64, x1: i32, y1: i32, w1: i32, h1: i32, key: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if cx < 0i32 || cy < 0i32 || w1 < 0i32 || h1 < 0i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -358,7 +358,7 @@ pub fn gdi_alpha_blend(
     mut state: Gdi32AState,
     hdc_dest: u64, x_d: i32, y_d: i32, w_d: i32, h_d: i32,
     hdc_src: u64, x_s: i32, y_s: i32, w_s: i32, h_s: i32, ftn: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let blend_op = (ftn & 0xFFu32).to_u8()
     let blend_flags = ((ftn >> 8u32) & 0xFFu32).to_u8()
     let sca = (ftn >> 16u32) & 0xFFu32
@@ -541,7 +541,7 @@ priv struct AffineSource {
 
 priv fn build_affine_source(
     mut state: Gdi32AState, src_hdc: u64, x_in: i32, y_in: i32, w_in: i32, h_in: i32, dest: DcState,
-) -> Option<AffineSource> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<AffineSource> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, src_hdc) { return .None }
     let .Some(dc) = snapshot_dc_state(state, src_hdc) else { return .None }
     let .Some(bm) = clone_bitmap_snapshot(mut state, dc.bitmap) else { return .None }
@@ -569,7 +569,7 @@ priv fn build_affine_source(
 
 priv fn affine_source_at(
     src: AffineSource, u: I128, v: I128, det: I128, dw: i64, dh: i64, mode: i32,
-) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode == COLORONCOLOR || (mode != HALFTONE && dw >= src.width && dh >= src.height) {
         let rx0 = i128_to_i64(u128_div(i128_mul(u, i128_from_i64(src.width)), det))
         let ry0 = i128_to_i64(u128_div(i128_mul(v, i128_from_i64(src.height)), det))
@@ -598,7 +598,7 @@ priv fn affine_transfer(
     size_w: i64, size_h: i64,
     repeat: bool,
     fg: u32, bg: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if Gdi32AHost.path_is_recording(dst_hdc) { return WIN32_FALSE }
     let mask_snap: Option<BitmapData> = if mask_h == 0u64 {
         .None
@@ -717,7 +717,7 @@ pub fn gdi_mask_blt(
     mut state: Gdi32AState,
     dst: u64, x_in: i32, y_in: i32, w: i32, h: i32,
     src: u64, sx: i32, sy: i32, mask: u64, mx: i32, my: i32, rop4: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, dst) { return WIN32_FALSE }
     let .Some(dc) = snapshot_dc_state(state, dst) else { return WIN32_FALSE }
     let .Some((x, y, dw, dh)) = dc_device_transfer(dc, x_in, y_in, w, h) else { return WIN32_FALSE }
@@ -742,7 +742,7 @@ pub fn gdi_plg_blt(
     mut state: Gdi32AState,
     dst: u64, pts_va: u64, src: u64, x: i32, y: i32, w: i32, h: i32,
     mask: u64, mx: i32, my: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_array(pts_va, 8u64, 3u64, false) { return WIN32_FALSE }
     if !ensure_dc(mut state, dst) { return WIN32_FALSE }
     let .Some(dc) = snapshot_dc_state(state, dst) else { return WIN32_FALSE }
@@ -807,7 +807,7 @@ priv fn ds_reject(err: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
 
 pub fn gdi_draw_stream(
     mut state: Gdi32AState, hdc: u64, size: u32, stream_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if size != DS_CMD_SIZE || !guest_buffer(stream_va, DS_CMD_SIZE.to_u64(), false) {
         return ds_reject(ERR_INVALID_PARAMETER)
     }

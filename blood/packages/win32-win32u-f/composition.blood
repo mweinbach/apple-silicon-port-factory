@@ -341,7 +341,7 @@ priv fn commit_channel_impl(
     sync_id_in: u64,
     out_batch_va: u64,
     out_sync_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let (conn_id, first, eligible) = match state.channels.get_view(channel) {
         .Some(ch) => (
             ch.connection_id,
@@ -480,7 +480,7 @@ priv fn set_channel_wire_slots(mut state: Win32uFState, channel: u32, has_slots:
 priv fn publish_host_handle(
     handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if !valid_io(out_va, 8u64, true) || !wr_io_u64(out_va, handle) {
         Win32uFHost.close_kernel_handle(handle)
         return ST_ACCESS_VIOLATION
@@ -493,7 +493,7 @@ priv fn fn_nt_create_composition_surface_handle(
     reserved: i64,
     desired_access: u32,
     surface_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if reserved != 0i64 || (desired_access & (0xFFFF_FFFFu32 ^ COMPOSITIONOBJECT_ALL_ACCESS)) != 0u32 {
         return ST_INVALID_PARAMETER
     }
@@ -517,7 +517,7 @@ priv fn fn_nt_dcomp_duplicate_handle_to_process(
     resource: u64,
     process_id: i32,
     target_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if process_id.cast_unsigned() != Win32uFHost.current_pid() { return ST_ACCESS_DENIED }
     if !valid_io(target_va, 8u64, true) { return ST_ACCESS_VIOLATION }
     let local_sync_id: u64 = if state.local_handles.lookup(resource) is .Some(entry) {
@@ -591,7 +591,7 @@ priv fn fn_nt_dcomp_create_channel(
     ch_va: u64,
     size_va: u64,
     base_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if ch_va == 0u64 || size_va == 0u64 || base_va == 0u64
         || !valid_io(ch_va, 8u64, true)
         || !valid_io(size_va, 8u64, true)
@@ -716,7 +716,7 @@ priv fn fn_nt_dcomp_set_channel_connection_id(
 priv fn fn_nt_dcomp_get_frame_id(
     frame_id_type: i32,
     frame_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let .Some(id) = Win32uFHost.latest_frame_id(frame_id_type) else {
         return ST_INVALID_PARAMETER
     }
@@ -729,7 +729,7 @@ priv fn fn_nt_dcomp_get_frame_id(
 priv fn fn_nt_dcomp_get_frame_statistics(
     stats_va: u64,
     add_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if stats_va == 0u64 { return ST_INVALID_PARAMETER }
     if !valid_io(stats_va, 40u64, true) { return ST_ACCESS_VIOLATION }
     if add_va != 0u64 {
@@ -750,7 +750,7 @@ priv fn fn_nt_dcomp_get_statistics(
     target_id_count: u32,
     target_ids_va: u64,
     actual_count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if target_id_count > COMP_STATS_MAX_TARGETS { return ST_INVALID_PARAMETER }
     if target_id_count != 0u32 && target_ids_va == 0u64 { return ST_INVALID_PARAMETER }
     if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
@@ -785,7 +785,7 @@ priv fn fn_nt_dcomp_get_target_statistics(
     frame_id_va: u64,
     target_id_va: u64,
     target_stats_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
     let .Some(fid) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
     let .Some(tid_buf) = rd_io_bytes(target_id_va, 28u64) else { return ST_ACCESS_VIOLATION }
@@ -807,7 +807,7 @@ priv fn fn_nt_dcomp_get_batch_id(
     channel: u32,
     selector: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ST_INVALID_PARAMETER }
     if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
     let .Some(batch) = channel_batch_id(state, channel) else { return ST_INVALID_HANDLE }
@@ -820,7 +820,7 @@ priv fn fn_nt_dcomp_release_all_resources(
     mut state: Win32uFState,
     channel: u32,
     pending_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if is_dwm_channel(state, channel) { return ST_INVALID_PARAMETER }
     if !valid_io(pending_va, 1u64, true) { return ST_ACCESS_VIOLATION }
     let .Some(ch) = state.channels.remove(channel) else { return ST_INVALID_HANDLE }
@@ -846,7 +846,7 @@ priv fn fn_nt_dcomp_commit_channel(
     out_in_sync_va: u64,
     _in_sync: u8,
     sync_object: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if out_in_sync_va == 0u64 { return ST_INVALID_PARAMETER }
     if channel == 0u64 || channel > 0xFFFF_FFFFu64 { return ST_INVALID_HANDLE }
     let cid = channel.to_u32()

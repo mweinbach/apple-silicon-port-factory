@@ -78,7 +78,7 @@ pub fn wmf_create_validated(mut s: Gdi32BState, move bytes: Vec<u8>) -> u64 need
     h
 }
 
-pub fn gdi_set_meta_file_bits_ex(mut s: Gdi32BState, bytes: u32, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn gdi_set_meta_file_bits_ex(mut s: Gdi32BState, bytes: u32, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len = bytes.to_u64()
     if (len & 1u64) != 0u64 || len < WMF_HEADER + 6u64 || len > META_MAX_BYTES {
         return wmf_fail(ERR_INVALID_DATA)
@@ -87,7 +87,7 @@ pub fn gdi_set_meta_file_bits_ex(mut s: Gdi32BState, bytes: u32, src: u64) -> u6
     wmf_create_validated(mut s, move owned)
 }
 
-pub fn gdi_get_meta_file_bits_ex(s: Gdi32BState, hmf: u64, bytes: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn gdi_get_meta_file_bits_ex(s: Gdi32BState, hmf: u64, bytes: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(bits) = s.wmfs.get_view(hmf) else {
         let _ = wmf_fail(ERR_INVALID_HANDLE)
         return 0u32
@@ -110,7 +110,7 @@ pub fn gdi_delete_meta_file(mut s: Gdi32BState, hmf: u64) -> i32 needs { port_gu
     1i32
 }
 
-priv fn wmf_load_impl(mut s: Gdi32BState, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_load_impl(mut s: Gdi32BState, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(path) = read_terminated_path(name, ansi) else { return wmf_fail(ERR_INVALID_PARAMETER) }
     let file = match Gdi32BHost.fs_read_file(path, META_MAX_BYTES) {
         .Ok(f) => move f
@@ -122,7 +122,7 @@ priv fn wmf_load_impl(mut s: Gdi32BState, name: u64, ansi: bool) -> u64 needs { 
     wmf_create_validated(mut s, move file.bytes)
 }
 
-priv fn wmf_copy_impl(mut s: Gdi32BState, hmf: u64, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_copy_impl(mut s: Gdi32BState, hmf: u64, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(bits) = wmf_get_bits_clone(s, hmf) else { return 0u64 }
     if name != 0u64 {
         let .Some(path) = read_terminated_path(name, ansi) else { return wmf_fail(ERR_INVALID_PARAMETER) }
@@ -134,18 +134,18 @@ priv fn wmf_copy_impl(mut s: Gdi32BState, hmf: u64, name: u64, ansi: bool) -> u6
     h
 }
 
-pub fn gdi_get_meta_file_a(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_meta_file_a(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     wmf_load_impl(mut s, name, true)
 }
 
-pub fn gdi_get_meta_file_w(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_meta_file_w(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     wmf_load_impl(mut s, name, false)
 }
 
-pub fn gdi_copy_meta_file_a(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_copy_meta_file_a(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     wmf_copy_impl(mut s, hmf, name, true)
 }
 
-pub fn gdi_copy_meta_file_w(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_copy_meta_file_w(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     wmf_copy_impl(mut s, hmf, name, false)
 }

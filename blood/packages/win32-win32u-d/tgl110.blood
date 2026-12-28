@@ -41,7 +41,7 @@ priv fn make_event_desc(id: u16, ver: u8, ch: u8, lvl: u8, op: u8, task: u16, kw
     move b
 }
 
-priv fn ensure_etw_providers(mut state: Win32uDState) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+priv fn ensure_etw_providers(mut state: Win32uDState) needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if state.etw_initialized { return }
     state.etw_initialized = true
     let va = scratch_alloc(mut state, 32u64, true)
@@ -68,7 +68,7 @@ priv fn nul_wstr_bytes(units: [u16]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn tgl_read_exact(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+priv fn tgl_read_exact(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if !guest_valid(va, len, false) { return .None }
     rd_bytes(va, len)
 }
@@ -183,7 +183,7 @@ priv fn emit_etw_event(
     rel: Guid16,
     payload: [u8],
     field_lens: [u32],
-) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if handle == 0u64 { return }
     let hdr_va = scratch_alloc(mut state, 16u64, true)
     if hdr_va == 0u64 { return }
@@ -231,7 +231,7 @@ pub fn fn_nt_dcomp_telemetry_animation_scenario_begin(
     channel: u32,
     size: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || size < ANIMATION_PACKED_MIN_BYTES || size > ANIMATION_PACKED_MAX_BYTES || (size & 1u64) != 0u64 {
         return STATUS_INVALID_PARAMETER
     }
@@ -289,7 +289,7 @@ priv fn emit_anim_ref_unref(
     key: u64,
     act: Guid16,
     rel: Guid16,
-) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let dcomp_h = state.etw_dcomp
     let pay = std.bytes.Bytes.new()
     pay.push_u64_le(channel.to_u64())
@@ -307,7 +307,7 @@ pub fn fn_nt_dcomp_telemetry_animation_scenario_reference(
     channel: u32,
     guid_va: u64,
     key_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if guid_va == 0u64 || key_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let .Some(kb) = tgl_read_exact(key_va, 8u64) else { return STATUS_ACCESS_VIOLATION }
     let .Some(gb) = tgl_read_exact(guid_va, 16u64) else { return STATUS_ACCESS_VIOLATION }
@@ -353,7 +353,7 @@ pub fn fn_nt_dcomp_telemetry_animation_scenario_unreference(
     channel: u32,
     guid_va: u64,
     key_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if guid_va == 0u64 || key_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let .Some(kb) = tgl_read_exact(key_va, 8u64) else { return STATUS_ACCESS_VIOLATION }
     let .Some(gb) = tgl_read_exact(guid_va, 16u64) else { return STATUS_ACCESS_VIOLATION }
@@ -387,7 +387,7 @@ pub fn fn_nt_dcomp_telemetry_set_application_id(
     channel: u32,
     size: u64,
     app_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if app_id_va == 0u64 || size == 0u64 || (size & 1u64) != 0u64 || size > APP_ID_MAX_BYTES {
         return STATUS_INVALID_PARAMETER
     }
@@ -415,7 +415,7 @@ pub fn fn_nt_dcomp_telemetry_touch_interaction_begin(
     channel: u32,
     size: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || size == 0u64 || size > TOUCH_BEGIN_MAX_BYTES {
         return STATUS_INVALID_PARAMETER
     }
@@ -454,7 +454,7 @@ pub fn fn_nt_dcomp_telemetry_touch_interaction_update(
     channel: u32,
     size: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || size != TOUCH_UPDATE_INFO_BYTES { return STATUS_INVALID_PARAMETER }
     let .Some(raw) = tgl_read_exact(info_va, TOUCH_UPDATE_INFO_BYTES) else { return STATUS_ACCESS_VIOLATION }
     if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }
@@ -479,7 +479,7 @@ priv fn emit_confirmed_touch(
     mut state: Win32uDState,
     channel: u32,
     ts: TouchScenarioState,
-) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if !ts.has_update { return }
     let upd = ts.last_update
     let .Some(frame) = Win32uDHost.dcomp_confirmed_batch_frame(channel, upd.batch_id) else { return }
@@ -537,7 +537,7 @@ pub fn fn_nt_dcomp_telemetry_touch_interaction_end(
     mut state: Win32uDState,
     channel: u32,
     key_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if key_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let .Some(kb) = tgl_read_exact(key_va, 8u64) else { return STATUS_ACCESS_VIOLATION }
     if Win32uDHost.dcomp_channel_batch_id(channel).is_none() { return STATUS_ACCESS_DENIED }

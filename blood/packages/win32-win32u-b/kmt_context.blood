@@ -55,7 +55,7 @@ priv fn kmt_buf_free(mut state: Win32uBState, b: KmtBuffer) needs { port_guest_m
     }
 }
 
-priv fn kmt_buf_publish(b: KmtBuffer, p: u64, offset: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn kmt_buf_publish(b: KmtBuffer, p: u64, offset: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u64(p + offset, b.va)
     let _ = wr_u32(p + offset + 8u64, b.count)
 }
@@ -458,7 +458,7 @@ pub fn kmt_enqueue_barrier(
 
 priv fn kmt_create_context_impl(
     mut state: Win32uBState, p: u64, virtual_addressing: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, if virtual_addressing { 40u64 } else { 96u64 }, true) is .Err(e) { return e }
     let device = rd_u32(p) ?? 0u32
     let node = rd_u32(p + 4u64) ?? 0u32
@@ -520,19 +520,19 @@ priv fn kmt_create_context_impl(
 
 priv fn fn_nt_gdi_ddi_create_context(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_create_context_impl(mut state, p, false)
 }
 
 priv fn fn_nt_gdi_ddi_create_context_virtual(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_create_context_impl(mut state, p, true)
 }
 
 priv fn fn_nt_gdi_ddi_destroy_context(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 4u64, false) is .Err(e) { return e }
     let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(removed) = state.kmt.contexts.remove(handle) else { return ST_INVALID_PARAMETER }
@@ -564,7 +564,7 @@ priv fn fn_nt_gdi_ddi_destroy_context(
 
 priv fn kmt_context_priority_impl(
     mut state: Win32uBState, p: u64, local: bool, set: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 8u64, !set) is .Err(e) { return e }
     let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     if !set {
@@ -589,31 +589,31 @@ priv fn kmt_context_priority_impl(
 
 priv fn fn_nt_gdi_ddi_get_ctx_sched_priority(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_context_priority_impl(mut state, p, false, false)
 }
 
 priv fn fn_nt_gdi_ddi_set_ctx_sched_priority(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_context_priority_impl(mut state, p, false, true)
 }
 
 priv fn fn_nt_gdi_ddi_get_ctx_inproc_sched_priority(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_context_priority_impl(mut state, p, true, false)
 }
 
 priv fn fn_nt_gdi_ddi_set_ctx_inproc_sched_priority(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_context_priority_impl(mut state, p, true, true)
 }
 
 priv fn fn_nt_gdi_ddi_get_proc_sched_priority_class(
     state: Win32uBState, proc_h: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_current_process(proc_h) is .Err(e) { return e }
     if !guest_valid(out_va, 4u64, true) { return ST_INVALID_PARAMETER }
     let cls = state.kmt.process_priority ?? 2u32
@@ -633,7 +633,7 @@ priv fn fn_nt_gdi_ddi_set_proc_sched_priority_class(
 
 priv fn fn_nt_gdi_ddi_render(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 368u64, true) is .Err(e) { return e }
     let token = rd_u32(p) ?? 0u32
     let offset = rd_u32(p + 4u64) ?? 0u32
@@ -728,7 +728,7 @@ priv fn kmt_device_is_idle(state: Win32uBState, device: u32) -> bool {
 
 priv fn fn_nt_gdi_ddi_wait_for_idle(
     state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 4u64, false) is .Err(e) { return e }
     let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     if kmt_check_device(state, device) is .Err(e) { return e }
@@ -742,7 +742,7 @@ priv fn fn_nt_gdi_ddi_wait_for_idle(
 
 priv fn kmt_submit_ctx_sync(
     mut state: Win32uBState, p: u64, format: u32, signal: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let contexts: Vec<u32> = []
     let count_u32 = 0u32
     let tokens_va = 0u64
@@ -874,31 +874,31 @@ priv fn kmt_submit_ctx_sync(
 
 priv fn fn_nt_gdi_ddi_wait_sync(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_submit_ctx_sync(mut state, p, KMT_FMT_LEGACY, false)
 }
 
 priv fn fn_nt_gdi_ddi_signal_sync(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_submit_ctx_sync(mut state, p, KMT_FMT_LEGACY, true)
 }
 
 priv fn fn_nt_gdi_ddi_wait_sync_gpu(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_submit_ctx_sync(mut state, p, KMT_FMT_GPU, false)
 }
 
 priv fn fn_nt_gdi_ddi_signal_sync_gpu(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_submit_ctx_sync(mut state, p, KMT_FMT_GPU, true)
 }
 
 priv fn fn_nt_gdi_ddi_signal_sync_gpu2(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_submit_ctx_sync(mut state, p, KMT_FMT_BROADCAST, true)
 }
 
@@ -908,7 +908,7 @@ priv fn fn_nt_gdi_ddi_signal_sync_gpu2(
 
 priv fn fn_nt_gdi_ddi_create_paging_queue(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 32u64, true) is .Err(e) { return e }
     let device = rd_u32(p) ?? 0u32
     let prio = (rd_u32(p + 4u64) ?? 0u32).cast_signed()
@@ -929,7 +929,7 @@ priv fn fn_nt_gdi_ddi_create_paging_queue(
 
 priv fn fn_nt_gdi_ddi_destroy_paging_queue(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 4u64, false) is .Err(e) { return e }
     let .Some(token) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(q) = state.kmt.paging.remove(token) else { return ST_INVALID_PARAMETER }
@@ -957,7 +957,7 @@ pub fn kmt_complete_paging(
 
 priv fn kmt_residency_impl(
     mut state: Win32uBState, p: u64, add: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, if add { 48u64 } else { 32u64 }, true) is .Err(e) { return e }
     let handle = rd_u32(p) ?? 0u32
     let count = (rd_u32(p + 4u64) ?? 0u32).to_u64()
@@ -1010,19 +1010,19 @@ priv fn kmt_residency_impl(
 
 priv fn fn_nt_gdi_ddi_make_resident(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_residency_impl(mut state, p, true)
 }
 
 priv fn fn_nt_gdi_ddi_evict(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_residency_impl(mut state, p, false)
 }
 
 priv fn kmt_offer_impl(
     mut state: Win32uBState, p: u64, op: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 40u64, op == KMT_PAGING_RECLAIM2) is .Err(e) { return e }
     let handle = rd_u32(p) ?? 0u32
     let resources_va = rd_u64(p + 8u64) ?? 0u64
@@ -1116,25 +1116,25 @@ priv fn kmt_offer_impl(
 
 priv fn fn_nt_gdi_ddi_offer_allocations(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_offer_impl(mut state, p, KMT_PAGING_OFFER)
 }
 
 priv fn fn_nt_gdi_ddi_reclaim_allocations(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_offer_impl(mut state, p, KMT_PAGING_RECLAIM)
 }
 
 priv fn fn_nt_gdi_ddi_reclaim_allocations2(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_offer_impl(mut state, p, KMT_PAGING_RECLAIM2)
 }
 
 priv fn fn_nt_gdi_ddi_query_process_offer_info(
     state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 32u64, true) is .Err(e) { return e }
     if (rd_u32(p) ?? 0u32) != 32u32 { return ST_INVALID_PARAMETER }
     let proc_h = rd_u64(p + 8u64) ?? 0u64

@@ -177,7 +177,7 @@ priv fn sprite_fill_backing(
     key_b: u8,
     key_g: u8,
     key_r: u8,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bits_va == 0u64 || byte_len == 0u64 || (byte_len & 3u64) != 0u64 {
         return false
     }
@@ -406,6 +406,20 @@ pub fn sprite_compose_desktop_guest_va(
     height: u32,
     dib_va: u64,
 ) -> bool needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        sprite_compose_desktop_guest_va_io(state, cap_x, cap_y, width, height, dib_va)
+    }
+}
+
+/// `sprite_compose_desktop_guest_va` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn sprite_compose_desktop_guest_va_io(
+    state: Win32uCoreState,
+    cap_x: i32,
+    cap_y: i32,
+    width: u32,
+    height: u32,
+    dib_va: u64,
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.destroyed || dib_va == 0u64 || width == 0u32 || height == 0u32
         || state.sprite_entries.is_empty()
     {
@@ -464,7 +478,7 @@ pub fn sprite_compose_desktop_guest_va(
             }
             if dirty {
                 let dst_va = dib_va + dst_y * w_u * 4u64 + dst_x_off
-                if (try port_guest_mem.read_into(dst_va, mut row_buf.view_of_mut())).is_err() {
+                if dst_va == 0u64 || !win32_rt_base.GuestIo.read_into(dst_va, mut row_buf.view_of_mut()) {
                     break
                 }
                 for px in 0u64..span_px {
@@ -495,7 +509,7 @@ priv fn fn_nt_gdi_dd_create_fullscreen_sprite(
     color: u32,
     ph_sprite: u64,
     phdc_sprite: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let saved_le = get_last_error()
     defer set_last_error(saved_le)
     if state.destroyed { return NT_INVALID_PARAMETER }
@@ -606,7 +620,7 @@ priv fn fn_nt_gdi_dd_notify_fullscreen_sprite_update(
     mut state: Win32uCoreState,
     hdc: u64,
     h_sprite: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let saved_le = get_last_error()
     defer set_last_error(saved_le)
     if state.destroyed { return NT_INVALID_PARAMETER }
@@ -648,7 +662,9 @@ priv fn fn_nt_gdi_dd_notify_fullscreen_sprite_update(
         state.sprite_pixel_bytes = next_total
         charged_new = true
     }
-    if (try port_guest_mem.read_into(bk.bits_va, mut sp.published.view_of_mut())).is_err() {
+    if (sp.published.len() > 0u64 && bk.bits_va == 0u64)
+        || !win32_rt_base.GuestIo.read_into(bk.bits_va, mut sp.published.view_of_mut())
+    {
         if charged_new {
             state.sprite_pixel_bytes = sat_sub_u64(state.sprite_pixel_bytes, sp.byte_len)
             sp.published = []

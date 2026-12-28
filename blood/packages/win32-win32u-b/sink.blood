@@ -244,7 +244,7 @@ priv fn parse_queue_slot(raw: [u8], base: u64) -> Result<SinkQueue, i32> needs {
 
 priv fn sink_publish(
     mut state: Win32uBState, sink_id: u64, access: u32, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let h = Win32uBHost.nt_insert_object(.CompositionInputSink, sink_id, access, true, 0u32)
     if h == 0u64 { return ST_NO_MEMORY }
     sink_on_handle_open(mut state, sink_id)
@@ -258,7 +258,7 @@ priv fn sink_publish(
 
 priv fn create_sink_impl(
     mut state: Win32uBState, params_va: u64, out_va: u64, implicit: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if params_va == 0u64 || out_va == 0u64 { return ST_INVALID_PARAMETER }
     if !guest_io_ok(params_va, 4u64, false) { return ST_ACCESS_VIOLATION }
     let .Some(cb_u32) = rd_u32(params_va) else { return ST_ACCESS_VIOLATION }
@@ -310,13 +310,13 @@ priv fn create_sink_impl(
 
 priv fn fn_nt_create_composition_input_sink(
     mut state: Win32uBState, params_va: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     create_sink_impl(mut state, params_va, out_va, false)
 }
 
 priv fn fn_nt_create_implicit_composition_input_sink(
     mut state: Win32uBState, params_va: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     create_sink_impl(mut state, params_va, out_va, true)
 }
 
@@ -338,7 +338,7 @@ priv fn fn_nt_close_composition_input_sink(
 
 priv fn fn_nt_duplicate_composition_input_sink(
     mut state: Win32uBState, handle: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let (sink_id, access) = match sink_resolve_grant(state, handle, COMP_OBJ_READ) {
         .Ok(v) => v
         .Err(st) => { return st }
@@ -349,7 +349,7 @@ priv fn fn_nt_duplicate_composition_input_sink(
 
 priv fn fn_nt_composition_set_drop_target(
     mut state: Win32uBState, handle: u64, queue_va: u64, out_luid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if queue_va == 0u64 { return ST_INVALID_PARAMETER }
     if !guest_io_ok(queue_va, SINK_QUEUE_SIZE, false) { return ST_ACCESS_VIOLATION }
     let .Some(raw) = rd_bytes(queue_va, SINK_QUEUE_SIZE) else { return ST_ACCESS_VIOLATION }
@@ -381,7 +381,7 @@ priv fn fn_nt_composition_set_drop_target(
 
 priv fn fn_nt_query_composition_input_is_implicit(
     state: Win32uBState, handle: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
     let .Some(obj) = state.sinks.get_view(sink_id) else { return ST_INVALID_HANDLE }
     if out_va == 0u64 || !guest_io_ok(out_va, 4u64, true) { return ST_ACCESS_VIOLATION }
@@ -391,7 +391,7 @@ priv fn fn_nt_query_composition_input_is_implicit(
 
 priv fn fn_nt_query_composition_input_sink_luid(
     state: Win32uBState, handle: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
     let .Some(obj) = state.sinks.get_view(sink_id) else { return ST_INVALID_HANDLE }
     if out_va == 0u64 || !guest_io_ok(out_va, 8u64, true) { return ST_ACCESS_VIOLATION }
@@ -401,7 +401,7 @@ priv fn fn_nt_query_composition_input_sink_luid(
 
 priv fn fn_nt_query_composition_input_sink_view_id(
     state: Win32uBState, handle: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
     let .Some(obj) = state.sinks.get_view(sink_id) else { return ST_INVALID_HANDLE }
     if out_va == 0u64 || !guest_io_ok(out_va, 4u64, true) { return ST_ACCESS_VIOLATION }
@@ -411,7 +411,7 @@ priv fn fn_nt_query_composition_input_sink_view_id(
 
 priv fn fn_nt_query_composition_input_sink(
     state: Win32uBState, handle: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !guest_io_ok(out_va, 4u64, false) { return ST_ACCESS_VIOLATION }
     let .Some(cb_u32) = rd_u32(out_va) else { return ST_ACCESS_VIOLATION }
     let cb = cb_u32.to_u64()
@@ -431,7 +431,7 @@ priv fn fn_nt_query_composition_input_sink(
 
 priv fn fn_nt_query_composition_input_queue_and_transform(
     state: Win32uBState, handle: u64, input_type: u32, out_q_va: u64, out_xf_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let sink_id = match sink_resolve_read(state, handle) { .Ok(v) => v, .Err(st) => { return st } }
     if out_q_va == 0u64 || out_xf_va == 0u64
         || !guest_io_ok(out_q_va, SINK_QUEUE_SIZE, true)
@@ -454,7 +454,7 @@ priv fn fn_nt_query_composition_input_queue_and_transform(
 
 priv fn fn_nt_update_input_sink_transforms(
     mut state: Win32uBState, entries_va: u64, count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let .Some(peer_gen) = Win32uBHost.dconn_session_gen() else { return ST_ACCESS_DENIED }
     for i in 0u64..count.to_u64() {
         let .Some(addr) = checked_add64(entries_va, i * 0x48u64) else { return ST_ACCESS_VIOLATION }

@@ -12,7 +12,7 @@ namespace win32_gdi32_a
 pub fn ext_select_clip_rgn_impl(
     mut state: Gdi32AState,
     hdc: u64, hrgn: u64, mode: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return RGN_ERROR }
     if hrgn == 0u64 {
         if mode != RGN_COPY { return RGN_ERROR }
@@ -62,35 +62,35 @@ pub fn ext_select_clip_rgn_impl(
 pub fn gdi_ext_select_clip_rgn(
     mut state: Gdi32AState,
     hdc: u64, hrgn: u64, mode: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     ext_select_clip_rgn_impl(mut state, hdc, hrgn, mode)
 }
 
 pub fn gdi_select_clip_rgn(
     mut state: Gdi32AState,
     hdc: u64, hrgn: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     ext_select_clip_rgn_impl(mut state, hdc, hrgn, RGN_COPY)
 }
 
 pub fn gdi_get_clip_rgn(
     mut state: Gdi32AState,
     hdc: u64, hrgn: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     gdi_get_random_rgn(mut state, hdc, hrgn, (0x8000_0001u32).cast_signed())
 }
 
 pub fn gdi_get_meta_rgn(
     mut state: Gdi32AState,
     hdc: u64, hrgn: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     gdi_get_random_rgn(mut state, hdc, hrgn, (0x8000_0002u32).cast_signed())
 }
 
 pub fn gdi_set_meta_rgn(
     mut state: Gdi32AState,
     hdc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return RGN_ERROR
@@ -116,7 +116,7 @@ pub fn gdi_set_meta_rgn(
 pub fn gdi_get_random_rgn(
     mut state: Gdi32AState,
     hdc: u64, hrgn: u64, code: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return -1i32 }
     let kind = code.cast_unsigned() & 0x7FFF_FFFFu32
     let .Some(dc) = state.dcs.remove(hdc) else { return -1i32 }
@@ -227,7 +227,7 @@ pub fn gdi_get_random_rgn(
 pub fn gdi_get_clip_box(
     mut state: Gdi32AState,
     hdc: u64, rc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(rc_va, 16u64, true) { return RGN_ERROR }
     if !ensure_dc(mut state, hdc) { return RGN_ERROR }
     let .Some(dc) = state.dcs.remove(hdc) else { return RGN_ERROR }
@@ -261,7 +261,7 @@ priv fn combine_clip_rect(
     mut state: Gdi32AState,
     hdc: u64, l: i32, t: i32, r: i32, b: i32,
     tag: u32, subtract: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return RGN_ERROR }
     let .Some(dc) = state.dcs.remove(hdc) else { return RGN_ERROR }
     let dev = dc_device_bounds(state, dc)
@@ -291,21 +291,21 @@ priv fn combine_clip_rect(
 pub fn gdi_intersect_clip_rect(
     mut state: Gdi32AState,
     hdc: u64, l: i32, t: i32, r: i32, b: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     combine_clip_rect(mut state, hdc, l, t, r, b, 30u32, false)
 }
 
 pub fn gdi_exclude_clip_rect(
     mut state: Gdi32AState,
     hdc: u64, l: i32, t: i32, r: i32, b: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     combine_clip_rect(mut state, hdc, l, t, r, b, 29u32, true)
 }
 
 pub fn gdi_offset_clip_rgn(
     mut state: Gdi32AState,
     hdc: u64, dx: i32, dy: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return RGN_ERROR
@@ -339,7 +339,7 @@ pub fn gdi_offset_clip_rgn(
 pub fn gdi_mirror_rgn(
     mut state: Gdi32AState,
     hwnd: u64, hrgn: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(rc) = Gdi32AHost.window_rect(hwnd) else { return WIN32_FALSE }
     let .Some(w) = checked_sub_i32(rc.right, rc.left) else { return WIN32_FALSE }
     let .Some(r) = snapshot_region(mut state, hrgn) else { return WIN32_FALSE }
@@ -350,7 +350,7 @@ pub fn gdi_mirror_rgn(
 pub fn gdi_ext_create_region(
     mut state: Gdi32AState,
     xf_va: u64, bytes: u32, data_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || bytes < 32u32 || !guest_buffer(data_va, 32u64, false) { return 0u64 }
     let .Some(hdr_sz) = rd_u32(data_va) else { return 0u64 }
     let .Some(n_u32) = rd_u32(data_va + 8u64) else { return 0u64 }
@@ -430,7 +430,7 @@ pub fn gdi_ext_create_region(
 pub fn gdi_pt_visible(
     mut state: Gdi32AState,
     hdc: u64, x: i32, y: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(dc) = state.dcs.remove(hdc) else { return WIN32_FALSE }
     let pt = dc_device_point(dc.state, GdiPoint { x, y })
@@ -447,7 +447,7 @@ pub fn gdi_pt_visible(
 pub fn gdi_rect_visible(
     mut state: Gdi32AState,
     hdc: u64, rc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(rc_va, 16u64, false) { return WIN32_FALSE }
     let .Some(rc) = rd_rect(rc_va) else { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
@@ -485,7 +485,7 @@ pub fn read_guest_figures_flat(
     pts_va: u64,
     counts_va: u64,
     n_polys: u32,
-) -> Option<(Vec<GdiPoint>, Vec<u32>)> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<(Vec<GdiPoint>, Vec<u32>)> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let n = n_polys.to_u64()
     if n == 0u64 || n > MAX_CONTOUR_POINTS / 2u64 || !guest_array(counts_va, 4u64, n, false) {
         return .None
@@ -512,7 +512,7 @@ pub fn read_guest_figures_flat(
 pub fn gdi_create_polygon_rgn(
     mut state: Gdi32AState,
     pts_va: u64, count: i32, mode: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || (mode != 1i32 && mode != 2i32) || count < 2i32 { return 0u64 }
     let n = count.to_u64()
     if n > MAX_CONTOUR_POINTS || !guest_array(pts_va, 8u64, n, false) { return 0u64 }
@@ -531,7 +531,7 @@ pub fn gdi_create_polygon_rgn(
 pub fn gdi_create_poly_polygon_rgn(
     mut state: Gdi32AState,
     pts_va: u64, counts_va: u64, polygons: i32, mode: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || (mode != 1i32 && mode != 2i32) || polygons <= 0i32 { return 0u64 }
     let .Some((pts, counts)) = read_guest_figures_flat(pts_va, counts_va, polygons.cast_unsigned()) else {
         return 0u64

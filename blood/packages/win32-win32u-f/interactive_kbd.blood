@@ -81,7 +81,7 @@ priv fn fn_nt_user_set_additional_foreground_boost_processes(
     hwnd: u64,
     count: u32,
     processes_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if count > 32u32
         || (count == 0u32) != (processes_va == 0u64)
         || (count != 0u32 && !valid_guest(processes_va, count.to_u64() * 8u64, false))
@@ -120,7 +120,7 @@ priv struct DropInfo {
     pub control: u32 = 0u32
 }
 
-priv fn wr_drop_info(va: u64, d: DropInfo) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wr_drop_info(va: u64, d: DropInfo) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(va, d.source)
         && wr_u64(va + 8u64, d.sink)
         && wr_u32(va + 16u64, d.format)
@@ -132,7 +132,7 @@ priv fn wr_drop_info(va: u64, d: DropInfo) -> bool needs { port_guest_mem.GuestM
         && wr_u32(va + 44u64, 0u32)
 }
 
-priv fn rd_drop_info(va: u64, fallback: DropInfo) -> DropInfo needs { port_guest_mem.GuestMemSys } {
+priv fn rd_drop_info(va: u64, fallback: DropInfo) -> DropInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     DropInfo {
         source: rd_u64(va) ?? fallback.source
         sink: rd_u64(va + 8u64) ?? fallback.sink
@@ -159,7 +159,7 @@ priv fn drag_notify(
     code: u32,
     value: u64,
     mut info: DropInfo,
-) -> (i64, DropInfo) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> (i64, DropInfo) needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if !is_local_window(hwnd) { return (0i64, info) }
     let _ = wr_drop_info(info_va, info)
     let res = Win32uFHost.send_message(false, hwnd, code, value, info_va.cast_signed())
@@ -173,7 +173,7 @@ priv fn drag_query_target(
     screen: Point,
     info_in: DropInfo,
     depth: u32,
-) -> (u64, DropInfo) needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> (u64, DropInfo) needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let info = info_in
     if depth == 64u32 { return (0u64, info) }
     let desktop = parent == DESKTOP_HWND
@@ -261,7 +261,7 @@ priv fn fn_nt_user_drag_object(
     format: u32,
     data: u64,
     cursor: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let parent = if parent_in == 0u64 { DESKTOP_HWND } else { parent_in }
     if !is_local_window(hwnd) || (parent != DESKTOP_HWND && !is_local_window(parent)) {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
@@ -378,7 +378,7 @@ priv fn canonical_hkl(value: u64) -> Option<u32> {
 
 priv fn capture_klid_name(
     us_va: u64,
-) -> Result<Vec<u16>, Option<u32>> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Result<Vec<u16>, Option<u32>> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if us_va == 0u64 || !valid_guest(us_va, 16u64, false) {
         return .Err(.Some(ERR_NOACCESS))
     }
@@ -412,7 +412,7 @@ priv fn capture_klid_name(
 
 priv fn validate_kbd_tables_ex(
     va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .None }
     if !valid_guest(va, 0x318u64, false) { return .Some(ERR_NOACCESS) }
     let .Some(buf) = rd_io_bytes(va, 0x318u64) else { return .Some(ERR_NOACCESS) }
@@ -446,7 +446,7 @@ priv fn fn_nt_user_load_keyboard_layout_ex(
     klid_name: u64,
     dw_klid: u32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let saved_err = get_last_error()
     if (flags & KLF_FORBIDDEN_MASK) != 0u32 {
         set_last_error(ERR_INVALID_FLAGS)

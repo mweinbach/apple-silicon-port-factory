@@ -35,7 +35,7 @@ priv struct ActiveInertia {
 
 priv fn fn_nt_user_inject_gesture(
     hwnd: u64, flags: u32, reserved: u64, info_va: u64, extra_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || hwnd == DESKTOP_HWND {
         return fail_bool(ERR_INVALID_WINDOW_HANDLE)
     }
@@ -102,7 +102,7 @@ priv fn fn_nt_user_report_inertia(
     mut state: Win32uBState,
     inertia_id: u64, flags: u32, hwnd: u64,
     sink_info_va: u64, info_va: u64, mod_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if inertia_id == 0u64 || (flags & ~INERTIA_ALLOWED_FLAGS) != 0u32 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -236,7 +236,7 @@ priv fn rim_can_rw(addr: u64, len: u64, write: bool) -> bool needs { Win32uBHost
 
 priv fn rim_query_path_units(
     mut state: Win32uBState, dev: RawInputDevice,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let units: Vec<u16> = match dev.kind {
         .Mouse | .Keyboard => {
             let h_dev = if dev.kind is .Mouse { FAKE_MOUSE_DEVICE } else { FAKE_KEYBOARD_DEVICE }
@@ -287,7 +287,7 @@ priv fn rim_query_path_units(
 
 priv fn rim_query_rid_info(
     mut state: Win32uBState, h_dev: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let va = scratch_alloc(mut state, RID_DEVICE_INFO_SIZE + 4u64, true)
     if va == 0u64 { return .None }
     let sz_va = va + RID_DEVICE_INFO_SIZE
@@ -301,7 +301,7 @@ priv fn rim_query_rid_info(
 
 priv fn fn_nt_rim_get_device_properties_lockfree(
     mut state: Win32uBState, h_rim_dev: u64, props_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let .Some(dev) = Win32uBHost.input_resolve_raw_device(h_rim_dev) else {
         return ST_INVALID_HANDLE
     }
@@ -538,7 +538,7 @@ priv fn dispatch_tsf_focus_inner(
 /// Cross-DLL helper for `imm32!CtfImmNotify` (not registered on `win32u.dll`).
 pub fn ctf_imm_notify(
     mut state: Win32uBState, msg: u32, _wparam: u64, lparam: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return WIN_FALSE }
     let hi = msg >> 16u32
     if hi == 2u32 || hi == 3u32 || hi == 5u32 || hi == 7u32 || hi == 0x000Fu32 {

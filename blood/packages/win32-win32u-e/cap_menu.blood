@@ -94,14 +94,14 @@ priv fn resolve_capture_section(h: u64) -> Result<(u64, u64), u32> needs { Win32
 }
 
 /// `NtUserSetDesktopColorTransform(const MagColorEffect *matrix) -> BOOL`.
-priv fn fn_set_desktop_color_transform(matrix_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_set_desktop_color_transform(matrix_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let saved_err = get_last_error()
     let ok = set_desktop_color_inner(matrix_va)
     set_last_error(saved_err)
     ret_bool(ok)
 }
 
-priv fn set_desktop_color_inner(matrix_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn set_desktop_color_inner(matrix_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if matrix_va == 0u64 || !valid_io(matrix_va, 100u64, false) { return false }
     let .Some(raw) = rd_bytes(matrix_va, 100u64) else { return false }
     if !Win32uEHost.on_input_desktop() { return false }
@@ -383,7 +383,7 @@ pub fn composite_guest_desktop_bgra(
     width: u32,
     height: u32,
     include_software_cursor: bool,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let w = width.to_u64()
     let h = height.to_u64()
     let bgra_len = checked_mul64(checked_mul64(w, h)?, 4u64)?
@@ -477,7 +477,7 @@ pub fn composite_guest_desktop_bgra(
             for row in y0..y1 {
                 let rbase = bits_va + row * w * 4u64
                 for col in x0..x1 {
-                    let _ = (try port_guest_mem.wr_u8(rbase + col * 4u64 + 3u64, 0xFFu8)).is_ok()
+                    let _ = win32_rt_base.wr_u8_io(rbase + col * 4u64 + 3u64, 0xFFu8)
                 }
             }
         }
@@ -540,7 +540,7 @@ priv fn fn_desktop_capture_bits(
     format: u32,
     event_h: u64,
     section_h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let saved_err = get_last_error()
     let st = desktop_capture_inner(mut state, display_id_va, x, y, width, height, format, event_h, section_h)
     set_last_error(saved_err)
@@ -557,7 +557,7 @@ priv fn desktop_capture_inner(
     format: u32,
     event_h: u64,
     section_h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if event_h == 0u64 || section_h == 0u64 { return STATUS_INVALID_PARAMETER }
     let luid = if display_id_va == 0u64 {
         DEFAULT_DESKTOP_LUID
@@ -689,13 +689,13 @@ priv const MAX_MOD_WCHARS: u64 = 0x100u64
 priv const MAX_CUR_DIM: i32 = 4096i32
 priv const MAX_MASK_HEIGHT: i32 = 8192i32
 
-priv fn read_menu_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn read_menu_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Some([]) }
     if !valid_buffer(va, len, false) { return .None }
     rd_bytes(va, len)
 }
 
-priv fn capture_mod_name(va: u64) -> Result<(bool, Vec<u16>), ()> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn capture_mod_name(va: u64) -> Result<(bool, Vec<u16>), ()> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(raw) = read_menu_bytes(va, 16u64) else { return .Err(()) }
     let length = le_u16(raw.view_of(), 0u64).to_u64()
     let max_len = le_u16(raw.view_of(), 2u64).to_u64()
@@ -731,7 +731,7 @@ priv fn capture_mod_name(va: u64) -> Result<(bool, Vec<u16>), ()> needs { port_g
     .Ok((true, move units))
 }
 
-priv fn capture_res_name(va: u64) -> Result<(bool, u16, Vec<u16>, str), ()> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn capture_res_name(va: u64) -> Result<(bool, u16, Vec<u16>, str), ()> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(raw) = read_menu_bytes(va, 16u64) else { return .Err(()) }
     let length = le_u16(raw.view_of(), 0u64).to_u64()
     let max_len = le_u16(raw.view_of(), 2u64).to_u64()
@@ -883,7 +883,7 @@ priv fn commit_cursor_animated(
     res_key: u64,
     raw_cd: [u8],
     saved_err: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let flags = le_u32(raw_cd, 0x18u64)
     let cpcur = le_i32(raw_cd, 0x60u64)
     let cicur = le_i32(raw_cd, 0x64u64)
@@ -973,7 +973,7 @@ priv fn fn_set_cursor_icon_data_ex(
     res_va: u64,
     cur_data_va: u64,
     dpi: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let saved_err = get_last_error()
     if hcur == 0u64 { return fail_bool(ERR_INVALID_CURSOR_HANDLE) }
     if Win32uEHost.icons_step(hcur, 0u32) != 0u64 {

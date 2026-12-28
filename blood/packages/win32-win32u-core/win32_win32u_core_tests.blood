@@ -90,7 +90,7 @@ priv fn t_call_ha(
     r
 }
 
-priv fn t_inc32(addr: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_inc32(addr: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = rd_u32(addr) ?? 0u32
     let _ = wr_u32(addr, cur + 1u32)
 }
@@ -99,7 +99,7 @@ priv fn t_write_us(
     mut state: Win32uCoreState,
     us_va: u64,
     text: str,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(text)
     let buf = scratch_bytes(mut state, enc.view_of())
     let byte_len = if enc.len() >= 2u64 { enc.len() - 2u64 } else { 0u64 }
@@ -144,7 +144,7 @@ priv const T_H_SURF_1: u64 = 0x0000_0801u64
 priv const T_H_SURF_2: u64 = 0x0000_0802u64
 priv const T_H_EVENT_1: u64 = 0x0000_0901u64
 
-priv layer MockHost(sc: u64): Win32uCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sc: u64): Win32uCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         if addr == 0u64 { return false }
@@ -608,7 +608,7 @@ test "win32u core fail-closed fallbacks and exact arithmetic helpers" {
 // ---------------------------------------------------------------------------
 
 test "win32u core direct NtUser, NtUserCall, and NtGdi adapters" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uCoreState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -748,7 +748,7 @@ test "win32u core direct NtUser, NtUserCall, and NtGdi adapters" {
 // ---------------------------------------------------------------------------
 
 test "win32u core adapter, kstats74, kmt_va, and kmtswap lifecycles" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uCoreState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -859,7 +859,7 @@ test "win32u core adapter, kstats74, kmt_va, and kmtswap lifecycles" {
 // ---------------------------------------------------------------------------
 
 test "win32u core audio110, cross124, glass297, con294, and ccd" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uCoreState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -949,7 +949,7 @@ test "win32u core audio110, cross124, glass297, con294, and ccd" {
 // ---------------------------------------------------------------------------
 
 test "win32u core dial319 and edgy376 state machines" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uCoreState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)

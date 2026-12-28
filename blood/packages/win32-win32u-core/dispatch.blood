@@ -14,7 +14,7 @@ priv fn dispatch_chunk_0(
     mut state: Win32uCoreState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(fn_nt_user_get_process_ui_context_information(state, a.arg(0u64), a.arg(1u64))) // GetProcessUIContextInformation
         1u64 => .Some(ret_i32(fn_nt_dcomp_synchronize(mut state, a.u32(0u64), a.arg(1u64)))) // NtDCompositionSynchronize
@@ -124,7 +124,7 @@ priv fn dispatch_chunk_1(
     mut state: Win32uCoreState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     match id {
         100u64 => .Some(fn_nt_gdi_get_dc_dword(a)) // NtGdiGetDCDword
         101u64 => .Some(fn_nt_gdi_get_dc_object(a)) // NtGdiGetDCObject
@@ -234,7 +234,7 @@ priv fn dispatch_chunk_2(
     mut state: Win32uCoreState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     match id {
         200u64 => .Some(ext_nt_gdi_update_colors(a)) // NtGdiUpdateColors
         201u64 => .Some(ext_nt_gdi_widen_path(a)) // NtGdiWidenPath
@@ -344,7 +344,7 @@ priv fn dispatch_chunk_3(
     mut state: Win32uCoreState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     match id {
         300u64 => .Some(ret_i32(nt_user_get_interactive_control_device_info(mut state, a.u32(0u64), a.arg(1u64)))) // NtUserGetInteractiveControlDeviceInfo
         301u64 => .Some(ret_i32(nt_user_get_interactive_control_info(mut state, a.u32(0u64), a.arg(1u64)))) // NtUserGetInteractiveControlInfo
@@ -454,7 +454,7 @@ priv fn dispatch_chunk_4(
     mut state: Win32uCoreState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     match id {
         400u64 => .Some(fn_nt_user_remove_clipboard_format_listener(a)) // NtUserRemoveClipboardFormatListener
         401u64 => .Some(fn_nt_user_remove_menu(a)) // NtUserRemoveMenu
@@ -554,13 +554,14 @@ priv fn dispatch_chunk_4(
     }
 }
 
-/// Dispatch 0-based export `id` (`0..494`) under the caller-provided `Win32uCoreHost`.
+/// Dispatch 0-based export `id` (`0..494`) under the caller-provided `Win32uCoreHost`
+/// and `win32_rt_base.GuestIo`.
 /// Returns `.None` if `state` has been destroyed or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: Win32uCoreState,
     id: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if state.destroyed || id >= EXPORT_COUNT { return .None }
     match id / 100u64 {
         0u64 => dispatch_chunk_0(mut state, id, args)
@@ -569,6 +570,17 @@ pub fn dispatch_by_id_with_host(
         3u64 => dispatch_chunk_3(mut state, id, args)
         4u64 => dispatch_chunk_4(mut state, id, args)
         _ => .None
+    }
+}
+
+/// Dispatch 0-based export `id` (`0..494`) under the caller-provided `Win32uCoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Win32uCoreState,
+    id: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
     }
 }
 
@@ -597,15 +609,27 @@ pub fn dispatch_va_at_with_host(
 }
 
 /// Dispatch synthetic VA `va` using `state`'s configured `(dispatch_base, dispatch_stride)`
+/// under the caller-provided `Win32uCoreHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Win32uCoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    let id = export_id_from_va_at(va, state.dispatch_base, state.dispatch_stride)?
+    dispatch_by_id_with_host_io(mut state, id, args)
+}
+
+/// Dispatch synthetic VA `va` using `state`'s configured `(dispatch_base, dispatch_stride)`
 /// under the caller-provided `Win32uCoreHost`.
 pub fn dispatch_va_with_host(
     mut state: Win32uCoreState,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
-    if state.destroyed { return .None }
-    let id = export_id_from_va_at(va, state.dispatch_base, state.dispatch_stride)?
-    dispatch_by_id_with_host(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch synthetic VA `va` using the fail-closed `Win32uCoreHost.Unavailable` layer.

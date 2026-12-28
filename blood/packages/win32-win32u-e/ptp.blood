@@ -237,7 +237,7 @@ priv fn fn_get_extended_pointer_device_property(
     mut state: Win32uEState,
     device: u64,
     prop_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let _ = state.destroyed
     if prop_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if device == 0u64 { return fail_bool(ERR_INVALID_HANDLE) }
@@ -554,7 +554,7 @@ priv fn fn_enable_touchpad(
 priv fn fn_get_ptp_configuration(
     mut state: Win32uEState,
     config_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if (config_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
     let .Some(vb) = read_io_exact(config_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
     if le_u32(vb.view_of(), 0u64) != 0u32 { return fail_bool(ERR_CALL_NOT_IMPLEMENTED) }
@@ -568,7 +568,7 @@ priv fn fn_get_ptp_configuration(
 priv fn fn_set_ptp_configuration(
     mut state: Win32uEState,
     config_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if (config_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
     let .Some(vb) = read_io_exact(config_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
     let ver = le_u32(vb.view_of(), 0u64)
@@ -594,7 +594,7 @@ priv fn fn_set_feature_report_response(
     device: u64,
     values_va: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if count == 0u32 || count > MAX_FEATURE_REPORT_VALUES {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -639,6 +639,17 @@ pub fn spi_get_touchpad_parameters(
     uparam: u32,
     pv_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        spi_get_touchpad_parameters_io(mut state, uparam, pv_va)
+    }
+}
+
+/// `spi_get_touchpad_parameters` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn spi_get_touchpad_parameters_io(
+    mut state: Win32uEState,
+    uparam: u32,
+    pv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if (pv_va & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
     let .Some(vb) = read_io_exact(pv_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
     let ver = le_u32(vb.view_of(), 0u64)
@@ -662,7 +673,7 @@ priv fn spi_set_touchpad_parameters_apply(
     uparam: u32,
     pv_va: u64,
     winini: u32,
-) -> (i32, bool) needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if (pv_va & 3u64) != 0u64 { return (fail_bool(ERR_NOACCESS), false) }
     let .Some(vb) = read_io_exact(pv_va, 4u64) else { return (fail_bool(ERR_NOACCESS), false) }
     let ver = le_u32(vb.view_of(), 0u64)
@@ -703,6 +714,18 @@ pub fn spi_set_touchpad_parameters(
     pv_va: u64,
     winini: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        spi_set_touchpad_parameters_io(mut state, uparam, pv_va, winini)
+    }
+}
+
+/// `spi_set_touchpad_parameters` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn spi_set_touchpad_parameters_io(
+    mut state: Win32uEState,
+    uparam: u32,
+    pv_va: u64,
+    winini: u32,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let (rc, bcast) = spi_set_touchpad_parameters_apply(mut state, uparam, pv_va, winini)
     if bcast {
         broadcast_touchpad_setting_change(mut state)

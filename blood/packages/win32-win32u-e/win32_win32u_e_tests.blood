@@ -114,21 +114,21 @@ priv const T_HFLIP_BASE: u64 = 0x1_0000u64
 priv const T_HTOK_BASE: u64 = 0x2_0000u64
 priv const T_HEV_DUP_BASE: u64 = 0x3_0000u64
 
-priv fn t_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u64(sc + off) ?? 0u64
 }
 
-priv fn t_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u64(sc + off, v)
 }
 
-priv fn t_inc(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_inc(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = t_rd(sc, off) + 1u64
     t_wr(sc, off, n)
     n
 }
 
-priv fn t_init_sc(sc: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_init_sc(sc: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     t_wr(sc, T_SC_TID, 101u64)
     t_wr(sc, T_SC_PID, 1000u64)
     t_wr(sc, T_SC_TICK, 5000u64)
@@ -148,7 +148,7 @@ priv fn t_init_sc(sc: u64) needs { port_guest_mem.GuestMemSys } {
     t_wr(sc, T_SC_W1_MIN_Y, 200u64)
 }
 
-priv fn t_make_win(sc: u64, hwnd: u64) -> Option<WindowInfo> needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_win(sc: u64, hwnd: u64) -> Option<WindowInfo> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if hwnd != 0u64 && hwnd == t_rd(sc, 600u64) { return .None }
     let tok = t_rd(sc, T_SC_DL_TOK)
     match hwnd {
@@ -262,7 +262,7 @@ priv fn t_ptp_usages() -> Vec<UsageProperties> {
     move u
 }
 
-priv layer MockHost(sc: u64): Win32uEHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sc: u64): Win32uEHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         if addr == 0u64 { return false }
@@ -839,7 +839,7 @@ test "win32u_e contract catalog registration and idempotent destroy" {
 // ---------------------------------------------------------------------------
 
 test "win32u_e activation objects iam policy and ink lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
             assert false
             return
@@ -925,7 +925,7 @@ test "win32u_e activation objects iam policy and ink lifecycle" {
 }
 
 test "win32u_e misc small dpi gdi text capture and cursor" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
             assert false
             return
@@ -1053,7 +1053,7 @@ test "win32u_e misc small dpi gdi text capture and cursor" {
 // ---------------------------------------------------------------------------
 
 test "win32u_e flip manager endpoints backchannel and present pipeline" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
             assert false
             return
@@ -1160,7 +1160,7 @@ test "win32u_e flip manager endpoints backchannel and present pipeline" {
 // ---------------------------------------------------------------------------
 
 test "win32u_e ptp config props downlevel and palm delay zones" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
             assert false
             return
@@ -1281,7 +1281,7 @@ test "win32u_e ptp config props downlevel and palm delay zones" {
 // ---------------------------------------------------------------------------
 
 test "win32u_e ntuser_a exports" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(th) = try win32_rt_base.GuestHeap.create(0u32, T_SCRATCH_SZ, 0u64) else {
             assert false
             return

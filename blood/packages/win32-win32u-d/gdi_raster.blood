@@ -22,7 +22,7 @@ priv struct Translation {
     table: Vec<u32>
 }
 
-priv fn load_translation(va: u64) -> Option<Translation> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+priv fn load_translation(va: u64) -> Option<Translation> needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Some(Translation { direct: true, table: [] }) }
     if !guest_valid(va, XLATE_SIZE, false) { return .None }
     let raw = rd_bytes(va, XLATE_SIZE)?
@@ -54,13 +54,13 @@ priv fn xlate_map(tr: Translation, value: u32) -> Option<u32> {
 pub fn fn_nt_gdi_xlateobj_i_xlate(
     obj_va: u64,
     value: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0xFFFF_FFFFu32 }
     let .Some(tr) = load_translation(obj_va) else { return 0xFFFF_FFFFu32 }
     xlate_map(tr, value) ?? 0xFFFF_FFFFu32
 }
 
-priv fn read_solid_brush(brush_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+priv fn read_solid_brush(brush_va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if !guest_valid(brush_va, BRUSHOBJ_SIZE, false) { return .None }
     let raw = rd_bytes(brush_va, BRUSHOBJ_SIZE)?
     let v = raw.view_of()
@@ -117,7 +117,7 @@ priv fn alpha_over(src: u32, dst: u32, constant: u8, per_pixel: bool) -> u32 {
     out
 }
 
-priv fn rect_positioned_at(r: Rect, pos_va: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+priv fn rect_positioned_at(r: Rect, pos_va: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if !guest_valid(pos_va, 8u64, false) { return .None }
     let raw = rd_bytes(pos_va, 8u64)?
     let v = raw.view_of()
@@ -164,7 +164,7 @@ priv struct TransferReq {
 priv fn run_transfer(
     mut state: Win32uDState,
     req: TransferReq,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let target: Rect = if req.has_inline_rect {
         req.inline_rect
     } else {
@@ -303,7 +303,7 @@ priv fn run_transfer(
 pub fn fn_nt_gdi_eng_copy_bits(
     mut state: Win32uDState,
     dst: u64, src: u64, clip: u64, xlate: u64, dst_rect: u64, src_pos: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     run_transfer(mut state, TransferReq {
         dst, src, clip, xlate, dst_rect_va: dst_rect, has_inline_rect: false, inline_rect: Rect.default(),
         src_pos, stretch: false, mask: 0u64, mask_pos: 0u64, brush: 0u64, effect: .Rop(0xCCCCu32),
@@ -314,7 +314,7 @@ pub fn fn_nt_gdi_eng_bit_blt(
     mut state: Win32uDState,
     dst: u64, src: u64, mask: u64, clip: u64, xlate: u64,
     dst_rect: u64, src_pos: u64, mask_pos: u64, brush: u64, _origin: u64, rop4: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     run_transfer(mut state, TransferReq {
         dst, src, clip, xlate, dst_rect_va: dst_rect, has_inline_rect: false, inline_rect: Rect.default(),
         src_pos, stretch: false, mask, mask_pos, brush, effect: .Rop(rop4),
@@ -326,7 +326,7 @@ pub fn fn_nt_gdi_eng_stretch_blt_rop(
     dst: u64, src: u64, mask: u64, clip: u64, xlate: u64,
     adjustment: u64, _origin: u64, dst_rect: u64, src_rect: u64,
     mask_pos: u64, mode: u32, brush: u64, rop4: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if mode != COLORONCOLOR || adjustment != 0u64 { return WIN_FALSE }
     run_transfer(mut state, TransferReq {
         dst, src, clip, xlate, dst_rect_va: dst_rect, has_inline_rect: false, inline_rect: Rect.default(),
@@ -339,7 +339,7 @@ pub fn fn_nt_gdi_eng_stretch_blt(
     dst: u64, src: u64, mask: u64, clip: u64, xlate: u64,
     adjustment: u64, origin: u64, dst_rect: u64, src_rect: u64,
     mask_pos: u64, mode: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let rop4 = if mask == 0u64 { 0xCCCCu32 } else { 0xAACCu32 }
     fn_nt_gdi_eng_stretch_blt_rop(
         mut state, dst, src, mask, clip, xlate, adjustment, origin, dst_rect, src_rect, mask_pos, mode, 0u64, rop4,
@@ -349,7 +349,7 @@ pub fn fn_nt_gdi_eng_stretch_blt(
 pub fn fn_nt_gdi_eng_transparent_blt(
     mut state: Win32uDState,
     dst: u64, src: u64, clip: u64, xlate: u64, dst_rect: u64, src_rect: u64, key: u32, reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return WIN_FALSE }
     run_transfer(mut state, TransferReq {
         dst, src, clip, xlate, dst_rect_va: dst_rect, has_inline_rect: false, inline_rect: Rect.default(),
@@ -360,7 +360,7 @@ pub fn fn_nt_gdi_eng_transparent_blt(
 pub fn fn_nt_gdi_eng_alpha_blend(
     mut state: Win32uDState,
     dst: u64, src: u64, clip: u64, xlate: u64, dst_rect: u64, src_rect: u64, blend_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if !guest_valid(blend_va, 4u64, false) { return WIN_FALSE }
     let .Some(raw) = rd_bytes(blend_va, 4u64) else { return WIN_FALSE }
     let v = raw.view_of()
@@ -375,7 +375,7 @@ pub fn fn_nt_gdi_eng_alpha_blend(
 pub fn fn_nt_gdi_eng_paint(
     mut state: Win32uDState,
     dst: u64, clip: u64, brush: u64, _origin: u64, mix: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let .Some(code) = mix_rop(mix) else { return WIN_FALSE }
     let .Some((complexity, bounds)) = eng_read_clip(clip) else { return WIN_FALSE }
     if complexity != DC_RECT { return WIN_FALSE }
@@ -391,7 +391,7 @@ priv fn draw_line(
     x1: i32, y1: i32, x2: i32, y2: i32,
     color: u32,
     code: u8,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rect_empty(clip) || (x1 == x2 && y1 == y2) { return false }
     let dx = abs_diff_i32(x1, x2)
     let dy = abs_diff_i32(y1, y2)
@@ -434,7 +434,7 @@ pub fn fn_nt_gdi_eng_line_to(
     obj_va: u64, clip: u64, brush: u64,
     x1: i32, y1: i32, x2: i32, y2: i32,
     _bounds: u64, mix: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let .Some(code) = mix_rop(mix) else { return WIN_FALSE }
     let .Some(color) = read_solid_brush(brush) else { return WIN_FALSE }
     let .Some(dst) = eng_lookup_bitmap(state, obj_va, true) else { return WIN_FALSE }
@@ -445,7 +445,7 @@ pub fn fn_nt_gdi_eng_line_to(
     WIN_TRUE
 }
 
-priv fn is_cosmetic_lineattrs(attrs_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+priv fn is_cosmetic_lineattrs(attrs_va: u64) -> bool needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if !guest_valid(attrs_va, LINEATTRS_SIZE, false) { return false }
     let .Some(raw) = rd_bytes(attrs_va, LINEATTRS_SIZE) else { return false }
     let v = raw.view_of()
@@ -461,7 +461,7 @@ priv fn draw_path(
     has_stroke: bool, stroke_brush: u64, attrs_va: u64,
     has_fill: bool, fill_brush: u64, fill_flags: u32,
     mix: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let .Some(code) = mix_rop(mix) else { return WIN_FALSE }
     let .Some(rect) = eng_path_rect(state, path_va) else { return WIN_FALSE }
     let outline_color: u32 = 0u32
@@ -509,14 +509,14 @@ priv fn draw_path(
 pub fn fn_nt_gdi_eng_fill_path(
     mut state: Win32uDState,
     obj_va: u64, path_va: u64, clip_va: u64, brush: u64, _origin: u64, mix: u32, flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     draw_path(mut state, obj_va, path_va, clip_va, false, 0u64, 0u64, true, brush, flags, mix)
 }
 
 pub fn fn_nt_gdi_eng_stroke_path(
     mut state: Win32uDState,
     obj_va: u64, path_va: u64, clip_va: u64, _xform: u64, brush: u64, _origin: u64, attrs: u64, mix: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     draw_path(mut state, obj_va, path_va, clip_va, true, brush, attrs, false, 0u64, 0u32, mix)
 }
 
@@ -524,6 +524,6 @@ pub fn fn_nt_gdi_eng_stroke_and_fill_path(
     mut state: Win32uDState,
     obj_va: u64, path_va: u64, clip_va: u64, _xform: u64,
     stroke: u64, attrs: u64, fill: u64, _origin: u64, mix: u32, flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     draw_path(mut state, obj_va, path_va, clip_va, true, stroke, attrs, true, fill, flags, mix)
 }

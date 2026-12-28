@@ -83,31 +83,31 @@ priv fn as_u16(v: u64) -> u16 {
     (v & 0xFFFFu64).to_u16()
 }
 
-priv fn sc_r32(sc: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn sc_r32(sc: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u32(sc + off) ?? 0u32
 }
 
-priv fn sc_r64(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn sc_r64(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u64(sc + off) ?? 0u64
 }
 
-priv fn sc_w32(sc: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn sc_w32(sc: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(sc + off, v)
 }
 
-priv fn sc_w64(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sc_w64(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u64(sc + off, v)
 }
 
-priv fn sc_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sc_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     sc_w32(sc, off, sc_r32(sc, off) + 1u32)
 }
 
-priv fn sc_flag(sc: u64, bit: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn sc_flag(sc: u64, bit: u32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     (sc_r32(sc, 0x008u64) & bit) != 0u32
 }
 
-priv fn write_ustr(us_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn write_ustr(us_va: u64, buf_va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let byte_len = if raw.len() >= 2u64 { raw.len() - 2u64 } else { 0u64 }
     let _ = wr_bytes(buf_va, raw.view_of())
@@ -174,7 +174,7 @@ priv fn make_test_win(hwnd: u64, tid: u32, style: u32, exstyle: u32, msg_only: b
     w
 }
 
-priv fn init_mock(sc: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn init_mock(sc: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     sc_w32(sc, 0x000u64, 42u32) // pid
     sc_w32(sc, 0x004u64, 7u32) // tid
     sc_w32(sc, 0x008u64, MF_ALL_OK)
@@ -185,7 +185,7 @@ priv fn init_mock(sc: u64) needs { port_guest_mem.GuestMemSys } {
     sc_w32(sc, 0x170u64, 1u32) // monitor_count
 }
 
-priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sc: u64): Win32uFHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
         if len == 0u64 { return true }
         if addr < 0x1000u64 || checked_add64(addr, len).is_none() { return false }
@@ -847,7 +847,7 @@ test "fail-closed defaults under Win32uFHost.Unavailable" {
 }
 
 test "classes, unaligned strings, FNID, and 17-arg NtUserCreateWindowEx" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uFState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -934,7 +934,7 @@ test "classes, unaligned strings, FNID, and 17-arg NtUserCreateWindowEx" {
 }
 
 test "messages, queue_port, and rim queries" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uFState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -986,7 +986,7 @@ test "messages, queue_port, and rim queries" {
 }
 
 test "kmt clock calibration, scanline, power state, and mpo support" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert mul_div_u64(1_000_000_000_000u64, 24_000_000u64, 1_000_000_000u64) == .Some(24_000_000_000u64)
         let state = Win32uFState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
@@ -1052,7 +1052,7 @@ test "kmt clock calibration, scanline, power state, and mpo support" {
 }
 
 test "imm463, interaction333, focus301, interactive, and kbd86" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uFState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -1127,7 +1127,7 @@ test "imm463, interaction333, focus301, interactive, and kbd86" {
 }
 
 test "user_more props, oem, ime, dde, bsdr, and thread info" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uFState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -1185,7 +1185,7 @@ test "user_more props, oem, ime, dde, bsdr, and thread info" {
 }
 
 test "wndactions, position294, async298, and target86" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uFState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -1277,7 +1277,7 @@ test "wndactions, position294, async298, and target86" {
 }
 
 test "dconn, composition, sync deferral, and DWM frame transport" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uFState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)
@@ -1364,7 +1364,7 @@ test "dconn, composition, sync deferral, and DWM frame transport" {
 }
 
 test "batch132 visual graph, deletion tags, rollback, and cross-device children" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uFState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         let buf = scratch_alloc(mut state, 4096u64, true)

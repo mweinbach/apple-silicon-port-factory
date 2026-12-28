@@ -103,7 +103,7 @@ priv fn make_header_view(
     next: u64,
     value: u64,
     event: u64,
-) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let total: u64 = if kind == 8u32 { 48u64 } else { 40u64 }
     let view = alloc_ro_view(total)?
     let buf = std.bytes.Bytes.with_capacity(total)
@@ -133,7 +133,7 @@ priv fn make_command_view(
     channel: u32,
     next: u64,
     data: [u8],
-) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let total = 40u64 + data.len()
     let view = alloc_ro_view(total)?
     let buf = std.bytes.Bytes.with_capacity(total)
@@ -216,7 +216,7 @@ priv fn encode_app_packet(
 
 priv fn make_system_description_view(
     next: u64,
-) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Option<RoView> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let empty_p: Vec<u32> = []
     let empty_m: Vec<(u32, u64)> = []
     let data = match encode_app_packet(
@@ -237,7 +237,7 @@ priv fn open_application_channel(
     base_va: u64,
     aligned: u64,
     sec_base: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let conn_id: u64 = if conn_is_connected(state) { state.active_conn_id } else { 0u64 }
     let is_non_ext = if conn_id != 0u64 {
         match state.conns.lookup(conn_id) {
@@ -582,7 +582,7 @@ priv fn dwm_discard_ready(mut state: Win32uFState) needs { Win32uFHost } {
 priv fn dwm_retrieve(
     mut state: Win32uFState,
     frame: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let next: u64 = 0u64
     let count: u64 = if frame == 0u64 { 0u64 } else { state.dwm.ready.len() }
     let views: Vec<(RoView, RoView)> = []
@@ -710,7 +710,7 @@ priv fn dwm_confirm_frame(
 priv fn fn_nt_dcomp_create_dwm_channel(
     mut state: Win32uFState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ST_INVALID_PARAMETER }
     if !valid_io(out_va, 4u64, true) { return ST_ACCESS_VIOLATION }
     if !conn_is_connected(state) { return ST_ACCESS_DENIED }
@@ -730,7 +730,7 @@ priv fn fn_nt_dcomp_ref_shared_resource_on_dwm_channel(
     ty: u32,
     sys_ch_va: u64,
     res_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     prune_dead_conn_handles_save_le(mut state)
     if !conn_is_connected(state) { return ST_ACCESS_DENIED }
     if !state.dwm.channels.contains(id) {
@@ -867,7 +867,7 @@ priv fn fn_nt_dcomp_begin_frame(
     conn_h: u64,
     info_va: u64,
     frame_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if frame_id_va == 0u64 { return ST_INVALID_PARAMETER }
     if !valid_io(frame_id_va, 8u64, true) { return ST_ACCESS_VIOLATION }
     if info_va == 0u64 {
@@ -921,7 +921,7 @@ priv fn fn_nt_dcomp_get_connection_batch(
     conn_h: u64,
     frame_id_va: u64,
     batches_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if frame_id_va == 0u64 || batches_va == 0u64 { return ST_INVALID_PARAMETER }
     if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
     let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
@@ -949,7 +949,7 @@ priv fn fn_nt_dcomp_confirm_frame(
     mut state: Win32uFState,
     conn_h: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return ST_INVALID_PARAMETER }
     let .Some(input) = rd_io_bytes(info_va, 0x30u64) else { return ST_ACCESS_VIOLATION }
     let b = input.view_of()
@@ -984,7 +984,7 @@ priv fn fn_nt_dcomp_discard_frame(
     mut state: Win32uFState,
     conn_h: u64,
     frame_id_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if frame_id_va == 0u64 { return ST_INVALID_PARAMETER }
     if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
     let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }
@@ -1011,7 +1011,7 @@ priv fn fn_nt_dcomp_retire_frame(
     conn_h: u64,
     frame_id_va: u64,
     stats_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if frame_id_va == 0u64 || stats_va == 0u64 { return ST_INVALID_PARAMETER }
     if !valid_io(frame_id_va, 8u64, false) { return ST_ACCESS_VIOLATION }
     let .Some(id) = rd_u64(frame_id_va) else { return ST_ACCESS_VIOLATION }

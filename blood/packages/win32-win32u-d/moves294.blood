@@ -40,6 +40,19 @@ pub fn on_begin_size_drag(
     edge: u64,
     keyboard: bool,
 ) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        on_begin_size_drag_io(mut state, hwnd, drag_id, edge, keyboard)
+    }
+}
+
+/// `on_begin_size_drag` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn on_begin_size_drag_io(
+    mut state: Win32uDState,
+    hwnd: u64,
+    drag_id: u64,
+    edge: u64,
+    keyboard: bool,
+) needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if drag_id != 0u64 {
         let _ = state.moves_track_limits.remove("$hwnd:$drag_id")
     }
@@ -84,7 +97,7 @@ pub fn fn_nt_user_update_window_tracking_info(
     hwnd: u64,
     max_va: u64,
     min_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || !Win32uDHost.job_allows_session_handle(hwnd) {
         return fail_bool(ERR_INVALID_WINDOW_HANDLE)
     }

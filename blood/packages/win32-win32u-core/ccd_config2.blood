@@ -170,6 +170,19 @@ pub fn query_config2_nt(
     out_topo_va: u64,
     out_token_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        query_config2_nt_io(flags, num_paths_va, paths_va, out_topo_va, out_token_va)
+    }
+}
+
+/// `query_config2_nt` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn query_config2_nt_io(
+    flags: u32,
+    num_paths_va: u64,
+    paths_va: u64,
+    out_topo_va: u64,
+    out_token_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     nt_query_display_config(flags, num_paths_va, paths_va, out_topo_va, out_token_va).cast_unsigned()
 }
 
@@ -180,7 +193,7 @@ pub fn query_config2(
     paths_va: u64,
     out_topo_va: u64,
     out_token_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     ccd_ntstatus_to_dos(nt_query_display_config(flags, num_paths_va, paths_va, out_topo_va, out_token_va))
 }
 
@@ -190,7 +203,7 @@ priv fn nt_query_display_config(
     paths_va: u64,
     out_topo_va: u64,
     out_token_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if (flags & QDC_ALLOWED_MASK) != flags { return NT_INVALID_PARAMETER }
     let scope = flags & 7u32
     if scope != QDC_ALL_PATHS && scope != QDC_ONLY_ACTIVE_PATHS && scope != QDC_DATABASE_CURRENT {
@@ -620,6 +633,19 @@ pub fn set_config2_nt(
     state_token_va: u64,
     broker_handle: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        set_config2_nt_io(num_paths, paths_va, flags, state_token_va, broker_handle)
+    }
+}
+
+/// `set_config2_nt` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn set_config2_nt_io(
+    num_paths: u32,
+    paths_va: u64,
+    flags: u32,
+    state_token_va: u64,
+    broker_handle: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     nt_set_display_config(num_paths, paths_va, flags, state_token_va, broker_handle).cast_unsigned()
 }
 
@@ -630,7 +656,7 @@ pub fn set_config2(
     flags: u32,
     state_token_va: u64,
     broker_handle: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     ccd_ntstatus_to_dos(nt_set_display_config(num_paths, paths_va, flags, state_token_va, broker_handle))
 }
 
@@ -640,7 +666,7 @@ priv fn nt_set_display_config(
     flags: u32,
     state_token_va: u64,
     broker_handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !Win32uCoreHost.on_interactive_station() {
         return ccd_early_error(state_token_va, NT_ACCESS_DENIED)
     }

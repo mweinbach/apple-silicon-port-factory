@@ -126,7 +126,7 @@ priv fn fn_get_active_processes_dpis() -> u32 needs { port_guest_mem.GuestMemSys
 priv fn fn_gdi_get_current_dpi_info(
     hmonitor: u64,
     dpi_info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if dpi_info_va == 0u64 {
         return STATUS_UNSUCCESSFUL
     }
@@ -160,7 +160,7 @@ priv fn fn_gdi_get_current_dpi_info(
 pub fn fn_get_current_dpi_info_for_window(
     hwnd: u64,
     dpi_info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let is_desktop = hwnd == Win32uEHost.desktop_hwnd()
     if is_desktop {
         if !Win32uEHost.job_allows_session_handle(hwnd) {
@@ -227,13 +227,13 @@ priv fn session_fonts_fail(status: u32) -> u32 needs { port_guest_mem.GuestMemSy
     status
 }
 
-priv fn rd_u32_valid(va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn rd_u32_valid(va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if va == 0u64 || !valid_buffer(va, 4u64, false) { return .Err(STATUS_ACCESS_VIOLATION) }
     let .Some(v) = rd_u32(va) else { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok(v)
 }
 
-priv fn wr_u32_valid(va: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn wr_u32_valid(va: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if va == 0u64 || !valid_buffer(va, 4u64, true) { return .Err(STATUS_ACCESS_VIOLATION) }
     if !wr_u32(va, v) { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok(())
@@ -245,7 +245,7 @@ priv fn fn_gdi_get_physical_monitor_from_target(
     adapter_luid: u64,
     target_id: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let saved_err = get_last_error()
     let st: u32 = gdi_physical_monitor_inner(adapter_luid, target_id, out_va)
     set_last_error(saved_err)
@@ -256,7 +256,7 @@ priv fn gdi_physical_monitor_inner(
     adapter_luid: u64,
     target_id: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let ccd_luid = Win32uEHost.ccd_adapter_luid()
     if adapter_luid == 0u64 || adapter_luid != ccd_luid { return STATUS_INVALID_PARAMETER }
@@ -291,7 +291,7 @@ priv fn fn_gdi_get_process_session_fonts(
     file_cnt_va: u64,
     paths_va: u64,
     path_wchars_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let saved_err = get_last_error()
     let in_files = match rd_u32_valid(file_cnt_va) {
         .Ok(v) => v

@@ -105,7 +105,7 @@ priv fn fn_nt_user_hide_cursor_no_capture() -> u64 needs { Win32uFHost } {
     Win32uFHost.hide_cursor_no_capture()
 }
 
-priv fn fn_nt_user_lock_cursor(rect_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+priv fn fn_nt_user_lock_cursor(rect_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if rect_va == 0u64 {
         return Win32uFHost.clip_cursor(false, Rect {})
     }
@@ -129,7 +129,7 @@ priv fn fn_nt_user_allow_foreground_activation() -> i32 needs { Win32uFHost } {
 priv fn fn_nt_user_get_clipboard_access_token(
     token_va: u64,
     desired_access: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if token_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !valid_guest(token_va, 8u64, true) { return fail_bool(ERR_NOACCESS) }
     if desired_access == 0u32 { return fail_bool(ERR_ACCESS_DENIED) }
@@ -290,7 +290,7 @@ pub fn retire_dde_thread(mut state: Win32uFState, tid: u32) {
 priv fn fn_nt_user_event(
     state: Win32uFState,
     packet: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if (packet & 3u64) != 0u64 || !valid_guest(packet, 8u64, false) {
         return DMLERR_NO_ERROR
     }
@@ -311,7 +311,7 @@ priv fn fn_nt_user_update_instance(
     instance: u64,
     monitor_flags_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if !valid_guest(monitor_flags_va, 4u64, true) { return DMLERR_INVALIDPARAMETER }
     let .Some(inst) = state.dde_instances.lookup(instance) else {
         return DMLERR_INVALIDPARAMETER
@@ -336,7 +336,7 @@ priv fn fn_nt_user_dde_initialize(
     mon_flags_va: u64,
     flags: i32,
     _client_ctx: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if instance_va == 0u64 || inst_hwnd_va == 0u64 || mon_flags_va == 0u64 {
         return DMLERR_INVALIDPARAMETER
     }
@@ -452,7 +452,7 @@ priv fn fn_nt_user_paint_monitor(
     hmonitor: u64,
     hdc: u64,
     rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let .Some((mon_rc, _)) = Win32uFHost.monitor_info(hmonitor) else {
         return fail_bool(ERR_INVALID_HANDLE)
     }
@@ -492,7 +492,7 @@ priv fn fn_nt_user_query_information_thread(
     info_class: u32,
     info_va: u64,
     info_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let .Some(tid) = resolve_thread_tid_handle(thread_handle) else { return ST_INVALID_HANDLE }
     if info_va == 0u64 || info_len == 0u32 { return ST_INFO_LENGTH_MISMATCH }
     if !valid_guest(info_va, info_len.to_u64(), true) { return ST_ACCESS_VIOLATION }
@@ -530,7 +530,7 @@ priv fn fn_nt_user_set_information_thread(
     info_class: u32,
     info_va: u64,
     info_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let .Some(tid) = resolve_thread_tid_handle(thread_handle) else { return ST_INVALID_HANDLE }
     if info_va == 0u64 || info_len == 0u32 { return ST_INFO_LENGTH_MISMATCH }
     if !valid_guest(info_va, info_len.to_u64(), false) { return ST_ACCESS_VIOLATION }

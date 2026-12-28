@@ -42,7 +42,7 @@ priv fn km_read_buf_desc(
     offset: u64,
     extended: bool,
     output: bool,
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !extended { return .Ok((0u64, 0u64)) }
     let .Some(ptr) = rd_u64(pkt_va + offset) else { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(len32) = rd_u32(pkt_va + offset + 8u64) else { return .Err(STATUS_INVALID_PARAMETER) }
@@ -56,7 +56,7 @@ priv fn km_read_buf_desc(
 priv fn km_capture_buf(
     ptr: u64,
     len: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if len > KM_MAX_PRIVATE_BYTES { return .Err(STATUS_NO_MEMORY) }
     let .Some(data) = rd_bytes(ptr, len) else { return .Err(STATUS_INVALID_PARAMETER) }
@@ -65,7 +65,7 @@ priv fn km_capture_buf(
 
 priv fn km_parse_timeout(
     timeout_ptr: u64,
-) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Result<Option<u64>, i32> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if timeout_ptr == 0u64 { return .Ok(.None) }
     if !km_packet_ok(timeout_ptr, 8u64, false) { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(raw) = rd_u64(timeout_ptr) else { return .Err(STATUS_INVALID_PARAMETER) }
@@ -82,7 +82,7 @@ priv fn km_create(
     mut state: Win32uCState,
     pkt_va: u64,
     extended: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let pkt_len = if extended { 32u64 } else { 16u64 }
     if !km_packet_ok(pkt_va, pkt_len, true) { return STATUS_INVALID_PARAMETER }
     let nt_only: bool = if extended {
@@ -129,7 +129,7 @@ priv fn km_open(
     mut state: Win32uCState,
     pkt_va: u64,
     extended: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let pkt_len = if extended { 24u64 } else { 8u64 }
     if !km_packet_ok(pkt_va, pkt_len, true) { return STATUS_INVALID_PARAMETER }
     let .Some(shared) = rd_u32(pkt_va) else { return STATUS_INVALID_PARAMETER }
@@ -180,7 +180,7 @@ priv fn km_open(
 priv fn km_destroy(
     mut state: Win32uCState,
     pkt_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !km_packet_ok(pkt_va, 4u64, false) { return STATUS_INVALID_PARAMETER }
     let .Some(local) = rd_u32(pkt_va) else { return STATUS_INVALID_PARAMETER }
     let .Some(shared) = state.km_local.remove(local) else { return STATUS_INVALID_PARAMETER }
@@ -215,7 +215,7 @@ priv fn km_acquire_internal(
     buf_ptr: u64,
     buf_len: u64,
     fence_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let owner = km_owner_token()
     let waited: bool = false
     loop {
@@ -273,7 +273,7 @@ priv fn km_acquire(
     mut state: Win32uCState,
     pkt_va: u64,
     extended: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let pkt_len = if extended { 48u64 } else { 32u64 }
     if !km_packet_ok(pkt_va, pkt_len, true) { return STATUS_INVALID_PARAMETER }
     let .Some(local) = rd_u32(pkt_va) else { return STATUS_INVALID_PARAMETER }
@@ -301,7 +301,7 @@ priv fn km_release(
     mut state: Win32uCState,
     pkt_va: u64,
     extended: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let pkt_len = if extended { 40u64 } else { 24u64 }
     if !km_packet_ok(pkt_va, pkt_len, false) { return STATUS_INVALID_PARAMETER }
     let .Some(local) = rd_u32(pkt_va) else { return STATUS_INVALID_PARAMETER }
@@ -402,6 +402,18 @@ pub fn km_nt_share_open(
     out_va: u64,
     size: u64,
 ) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        km_nt_share_open_io(mut state, shared, out_va, size)
+    }
+}
+
+/// `km_nt_share_open` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn km_nt_share_open_io(
+    mut state: Win32uCState,
+    shared: u32,
+    out_va: u64,
+    size: u64,
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if size != 0u64 && !valid_guest(out_va, size, true) { return .Err(STATUS_INVALID_PARAMETER) }
     let local = match km_next_local(mut state) {
         .Ok(v) => v
@@ -483,7 +495,7 @@ pub fn km_local_key_acquire(
     lk: KmLocalKey,
     key: u64,
     timeout_ms: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if lk.revoked { return STATUS_INVALID_PARAMETER }
     let limit: Option<u64> = if timeout_ms == 0xFFFF_FFFFu32 {
         .None
@@ -525,12 +537,12 @@ pub fn km_local_key_drop(mut state: Win32uCState, mut lk: KmLocalKey) {
     km_nt_share_drop(mut state, lk.shared_id)
 }
 
-priv fn fn_nt_gdi_ddddi_create_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_create(mut s, p, false) }
-priv fn fn_nt_gdi_ddddi_create_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_create(mut s, p, true) }
-priv fn fn_nt_gdi_ddddi_open_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_open(mut s, p, false) }
-priv fn fn_nt_gdi_ddddi_open_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_open(mut s, p, true) }
-priv fn fn_nt_gdi_ddddi_destroy_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_destroy(mut s, p) }
-priv fn fn_nt_gdi_ddddi_acquire_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_acquire(mut s, p, false) }
-priv fn fn_nt_gdi_ddddi_acquire_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_acquire(mut s, p, true) }
-priv fn fn_nt_gdi_ddddi_release_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_release(mut s, p, false) }
-priv fn fn_nt_gdi_ddddi_release_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } { km_release(mut s, p, true) }
+priv fn fn_nt_gdi_ddddi_create_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_create(mut s, p, false) }
+priv fn fn_nt_gdi_ddddi_create_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_create(mut s, p, true) }
+priv fn fn_nt_gdi_ddddi_open_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_open(mut s, p, false) }
+priv fn fn_nt_gdi_ddddi_open_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_open(mut s, p, true) }
+priv fn fn_nt_gdi_ddddi_destroy_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_destroy(mut s, p) }
+priv fn fn_nt_gdi_ddddi_acquire_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_acquire(mut s, p, false) }
+priv fn fn_nt_gdi_ddddi_acquire_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_acquire(mut s, p, true) }
+priv fn fn_nt_gdi_ddddi_release_keyed_mutex(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_release(mut s, p, false) }
+priv fn fn_nt_gdi_ddddi_release_keyed_mutex2(mut s: Win32uCState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } { km_release(mut s, p, true) }

@@ -93,7 +93,7 @@ priv fn framed_region(rgn: RegionData, width: i32, height: i32) -> Option<Region
 pub fn gdi_frame_rgn(
     mut state: Gdi32AState,
     hdc: u64, hrgn: u64, brush_h: u64, width: i32, height: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let .Some(src) = snapshot_region(mut state, hrgn) else { return WIN32_FALSE }
     if !is_valid_brush(state, brush_h) { return WIN32_FALSE }
@@ -116,7 +116,7 @@ pub fn gdi_frame_rgn(
 
 priv fn flood_interior(
     fl: FloodState, dc: DcState, bm: BitmapData, x: i32, y: i32,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x < 0i32 || y < 0i32 || x.to_u64() >= bm.width || y.to_u64() >= bm.height {
         return false
     }
@@ -138,7 +138,7 @@ priv fn flood_interior(
 
 priv fn flood_enqueue(
     mut fl: FloodState, dc: DcState, bm: BitmapData, x: i32, y: i32,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !flood_interior(fl, dc, bm, x, y) { return .Some(x + 1i32) }
     let left = x
     let right = x + 1i32
@@ -158,7 +158,7 @@ priv fn flood_enqueue(
 
 priv fn flood_collect(
     mut fl: FloodState, dc: DcState, bm: BitmapData, seed: GdiPoint,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flood_enqueue(mut fl, dc, bm, seed.x, seed.y).is_none() { return false }
     let i: u64 = 0u64
     let bh = bm.height.to_i32()
@@ -186,7 +186,7 @@ priv fn project_rgb555(ch: u8) -> u8 {
 pub fn gdi_ext_flood_fill(
     mut state: Gdi32AState,
     hdc: u64, x: i32, y: i32, color: u32, fill_type: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if fill_type > 1u32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -255,7 +255,7 @@ pub fn gdi_ext_flood_fill(
 
 pub fn gdi_flood_fill(
     mut state: Gdi32AState, hdc: u64, x: i32, y: i32, color: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     gdi_ext_flood_fill(mut state, hdc, x, y, color, 0u32)
 }
 
@@ -339,7 +339,7 @@ priv fn push_dedup_pt(mut out: Vec<GdiPoint>, pt: GdiPoint) {
 priv fn round_rect_impl(
     mut state: Gdi32AState,
     hdc: u64, rect: GdiRect, has_corner: bool, cx_in: i32, cy_in: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let recording = Gdi32AHost.path_is_recording(hdc)
     if Gdi32AHost.meta_kind(hdc) != 0u32 {
@@ -429,13 +429,13 @@ priv fn round_rect_impl(
 
 pub fn gdi_ellipse(
     mut state: Gdi32AState, hdc: u64, l: i32, t: i32, r: i32, b: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     round_rect_impl(mut state, hdc, GdiRect { left: l, top: t, right: r, bottom: b }, false, 0i32, 0i32)
 }
 
 pub fn gdi_round_rect(
     mut state: Gdi32AState, hdc: u64, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     round_rect_impl(mut state, hdc, GdiRect { left: l, top: t, right: r, bottom: b }, true, w, h)
 }
 
@@ -485,7 +485,7 @@ priv fn arc_impl(
     end: GdiPoint,
     kind: u8,
     angle_dir: Option<bool>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let recording = Gdi32AHost.path_is_recording(hdc)
     if Gdi32AHost.meta_kind(hdc) != 0u32 && angle_dir.is_none() {
@@ -587,7 +587,7 @@ priv fn arc_impl(
 pub fn gdi_arc(
     mut state: Gdi32AState, hdc: u64,
     l: i32, t: i32, r: i32, b: i32, sx: i32, sy: i32, ex: i32, ey: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     arc_impl(mut state, hdc, GdiRect { left: l, top: t, right: r, bottom: b },
         GdiPoint { x: sx, y: sy }, GdiPoint { x: ex, y: ey }, ARC_KIND_ARC, .None)
 }
@@ -595,7 +595,7 @@ pub fn gdi_arc(
 pub fn gdi_arc_to(
     mut state: Gdi32AState, hdc: u64,
     l: i32, t: i32, r: i32, b: i32, sx: i32, sy: i32, ex: i32, ey: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     arc_impl(mut state, hdc, GdiRect { left: l, top: t, right: r, bottom: b },
         GdiPoint { x: sx, y: sy }, GdiPoint { x: ex, y: ey }, ARC_KIND_ARCTO, .None)
 }
@@ -603,7 +603,7 @@ pub fn gdi_arc_to(
 pub fn gdi_chord(
     mut state: Gdi32AState, hdc: u64,
     l: i32, t: i32, r: i32, b: i32, sx: i32, sy: i32, ex: i32, ey: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     arc_impl(mut state, hdc, GdiRect { left: l, top: t, right: r, bottom: b },
         GdiPoint { x: sx, y: sy }, GdiPoint { x: ex, y: ey }, ARC_KIND_CHORD, .None)
 }
@@ -611,7 +611,7 @@ pub fn gdi_chord(
 pub fn gdi_pie(
     mut state: Gdi32AState, hdc: u64,
     l: i32, t: i32, r: i32, b: i32, sx: i32, sy: i32, ex: i32, ey: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     arc_impl(mut state, hdc, GdiRect { left: l, top: t, right: r, bottom: b },
         GdiPoint { x: sx, y: sy }, GdiPoint { x: ex, y: ey }, ARC_KIND_PIE, .None)
 }
@@ -630,7 +630,7 @@ priv fn angle_pt(x: i32, y: i32, r: i32, deg: f64) -> GdiPoint {
 pub fn gdi_angle_arc(
     mut state: Gdi32AState, hdc: u64,
     x: i32, y: i32, radius: u32, start_bits: u32, sweep_bits: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let start = std.f32.from_bits(start_bits)
     let sweep = std.f32.from_bits(sweep_bits)
     if radius > std.i32.MAX.cast_unsigned() || !std.f32.is_finite(start) || !std.f32.is_finite(sweep) {

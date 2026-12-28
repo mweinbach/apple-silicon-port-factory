@@ -180,7 +180,7 @@ priv fn blob_cache_get_or_default(mut state: Win32uCState, key: FontCacheKey) ->
 
 priv fn resolve_font_obj(
     pfo_va: u64,
-) -> Option<ResolvedFont> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<ResolvedFont> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(pfo_va, 1u64, FONTOBJ_SIZE, false) { return .None }
     let b = rd_bytes(pfo_va, FONTOBJ_SIZE)?
     let bv = b.view_of()
@@ -272,7 +272,7 @@ priv fn fn_nt_gdi_fontobj_v_get_info(
     pfo_va: u64,
     cj_size: u32,
     pfi_va: u64,
-) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let copy_len = min_u64(cj_size.to_u64(), FONTINFO_SIZE)
     if copy_len == 0u64 || !valid_buf(pfi_va, copy_len, 1u64, true) { return }
     let .Some(res) = resolve_font_obj(pfo_va) else { return }
@@ -302,7 +302,7 @@ priv fn fn_nt_gdi_fontobj_v_get_info(
 priv fn fn_nt_gdi_fontobj_pxo_get_xform(
     mut state: Win32uCState,
     pfo_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(res) = resolve_font_obj(pfo_va) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -357,7 +357,7 @@ priv fn fn_nt_gdi_xformobj_i_get_xform(
     state: Win32uCState,
     pxo_va: u64,
     pxform_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(xf) = lookup_live_xform(state, pxo_va) else { return DDI_ERROR_U32 }
     if pxform_va != 0u64 {
         if !valid_buf(pxform_va, 1u64, XFORML_SIZE, true) {
@@ -381,7 +381,7 @@ priv fn fn_nt_gdi_xformobj_b_apply_xform(
     c_points: u32,
     pv_in_va: u64,
     pv_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if i_mode != XF_LTOL && i_mode != XF_INV_LTOL && i_mode != XF_LTOFX && i_mode != XF_INV_FXTOL {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -445,7 +445,7 @@ priv fn fn_nt_gdi_fontobj_pv_true_type_font_file(
     mut state: Win32uCState,
     pfo_va: u64,
     pcj_file_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(pcj_file_va, 1u64, 4u64, true) {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -485,7 +485,7 @@ priv fn fn_nt_gdi_fontobj_pv_true_type_font_file(
 priv fn fn_nt_gdi_fontobj_c_get_all_glyph_handles(
     pfo_va: u64,
     phg_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(res) = resolve_font_obj(pfo_va) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u32
@@ -509,7 +509,7 @@ priv fn fn_nt_gdi_fontobj_c_get_all_glyph_handles(
 priv fn fn_nt_gdi_fontobj_pfdg(
     mut state: Win32uCState,
     pfo_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(res) = resolve_font_obj(pfo_va) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -613,7 +613,7 @@ priv fn write_utf16_into_buf(mut buf: [u8], off: u64, units: [u16]) {
 priv fn fn_nt_gdi_fontobj_pifi(
     mut state: Win32uCState,
     pfo_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(res) = resolve_font_obj(pfo_va) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -850,7 +850,7 @@ priv fn fn_nt_gdi_fontobj_p_query_glyph_attrs(
     mut state: Win32uCState,
     pfo_va: u64,
     i_mode: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if i_mode != FO_ATTR_MODE_ROTATE {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -911,7 +911,7 @@ priv fn fn_nt_gdi_fontobj_c_get_glyphs(
     c_glyph: u32,
     phg_va: u64,
     ppv_glyph_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if (i_mode != FO_GLYPHBITS && i_mode != FO_PATHOBJ)
         || c_glyph == 0u32
         || !valid_buf(ppv_glyph_va, 1u64, 8u64, true)

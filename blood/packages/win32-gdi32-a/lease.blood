@@ -33,7 +33,7 @@ priv fn try_palette_hook_unlocked(
     hdc: u64,
     hpal: u64,
     bg: u16,
-) -> Gdi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32AHost, Gdi32AStateLease } {
+) -> Gdi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32AHost, Gdi32AStateLease, win32_rt_base.GuestIo } {
     let .Some(s0) = Gdi32AStateLease.take() else { return .StateUnavailable }
     if s0.destroyed || s0.data_page == 0u64 {
         Gdi32AStateLease.put(move s0)
@@ -79,12 +79,13 @@ priv fn try_palette_hook_unlocked(
 }
 
 /// Dispatch `SelectPalette` / `RealizePalette` without holding `SLOT_GDI32_A`
-/// whenever the corresponding writable `pfn*` data cell is redirected.
+/// whenever the corresponding writable `pfn*` data cell is redirected, routing
+/// guest memory access through `win32_rt_base.GuestIo`.
 /// All other exports return `.Fallback` for the standard locked dispatcher.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> Gdi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32AHost, Gdi32AStateLease } {
+) -> Gdi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32AHost, Gdi32AStateLease, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }
@@ -95,4 +96,15 @@ pub fn try_dispatch_unlocked(
         return try_palette_hook_unlocked(false, a.rcx, 0u64, 0u16)
     }
     .Fallback
+}
+
+/// Dispatch `SelectPalette` / `RealizePalette` without holding `SLOT_GDI32_A`
+/// under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Gdi32AUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32AHost, Gdi32AStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

@@ -355,69 +355,61 @@ priv fn default_ntstatus_to_dos(status: i32) -> u32 {
     ERR_MR_MID_NOT_FOUND
 }
 
-priv fn rd_u8(va: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u8(va)).ok()
+priv fn rd_u8(va: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(va)
 }
 
-priv fn rd_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u16(va)).ok()
+priv fn rd_u16(va: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(va)
 }
 
-priv fn rd_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u32(va)).ok()
+priv fn rd_u32(va: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(va)
 }
 
-priv fn rd_i32(va: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_i32(va: u64) -> Option<i32> needs { win32_rt_base.GuestIo } {
     let u = rd_u32(va)?
     .Some(u.cast_signed())
 }
 
-priv fn rd_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u64(va)).ok()
+priv fn rd_u64(va: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(va)
 }
 
-priv fn wr_u8(va: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u8(va, v)).is_ok()
+priv fn wr_u8(va: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(va, v)
 }
 
-priv fn wr_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u16(va, v)).is_ok()
+priv fn wr_u16(va: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(va, v)
 }
 
-priv fn wr_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u32(va, v)).is_ok()
+priv fn wr_u32(va: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(va, v)
 }
 
-priv fn wr_i32(va: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wr_i32(va: u64, v: i32) -> bool needs { win32_rt_base.GuestIo } {
     wr_u32(va, v.cast_unsigned())
 }
 
-priv fn wr_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u64(va, v)).is_ok()
+priv fn wr_u64(va: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(va, v)
 }
 
-priv fn wr_i64(va: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wr_i64(va: u64, v: i64) -> bool needs { win32_rt_base.GuestIo } {
     wr_u64(va, v.cast_unsigned())
 }
 
-priv fn wr_f32(va: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_f32(va, v)).is_ok()
+priv fn wr_f32(va: u64, v: f32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(va, v.to_bits())
 }
 
-priv fn rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return .Some([]) }
-    if va == 0u64 { return .None }
-    let buf = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(va, mut buf.view_of_mut())).is_err() {
-        return .None
-    }
-    .Some(move buf)
+priv fn rd_bytes(va: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(va, len)
 }
 
-priv fn wr_bytes(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    if src.len() == 0u64 { return true }
-    if va == 0u64 { return false }
-    (try port_guest_mem.write_from(va, src)).is_ok()
+priv fn wr_bytes(va: u64, src: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.write_bytes_io(va, src)
 }
 
 /// Check guest range accessibility including optional heap bounds (matching `user32::guest::valid`).
@@ -446,17 +438,17 @@ priv fn valid_io(va: u64, bytes: u64, write: bool) -> bool needs { Win32uCHost }
     Win32uCHost.is_accessible(va, bytes, write)
 }
 
-priv fn read_io_exact(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+priv fn read_io_exact(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_io(va, len, false) { return .None }
     rd_bytes(va, len)
 }
 
-priv fn write_io_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+priv fn write_io_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_io(va, src.len(), true) { return false }
     wr_bytes(va, src)
 }
 
-priv fn rd_rect(va: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_rect(va: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let l = rd_i32(va)?
     let t = rd_i32(va + 4u64)?
     let r = rd_i32(va + 8u64)?
@@ -464,7 +456,7 @@ priv fn rd_rect(va: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys } {
     .Some(Rect.new(l, t, r, b))
 }
 
-priv fn wr_rect(va: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wr_rect(va: u64, r: Rect) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_i32(va, r.left) && wr_i32(va + 4u64, r.top) && wr_i32(va + 8u64, r.right) && wr_i32(va + 12u64, r.bottom)
 }
 
@@ -502,7 +494,7 @@ priv fn guest_alloc(
 priv fn guest_alloc_bytes(
     mut state: Win32uCState,
     data: [u8],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = guest_alloc(mut state, max_u64(data.len(), 1u64), data.len() == 0u64)
     if va == 0u64 { return 0u64 }
     if data.len() > 0u64 && !wr_bytes(va, data) {
@@ -579,7 +571,7 @@ priv fn utf16_units_to_str_lossy(units: [u16]) -> str {
 priv fn read_counted_wide_str(
     va: u64,
     cwc: u32,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if cwc == 0u32 || cwc > 32768u32 || !valid_buf(va, cwc.to_u64(), 2u64, false) {
         return .None
     }

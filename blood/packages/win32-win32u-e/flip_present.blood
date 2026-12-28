@@ -616,7 +616,7 @@ priv fn fn_tm_create_flip_token_handle(
     props_va: u64,
     out_va: u64,
     pid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let mgr_id = match resolve_flip_handle(state, h, FLIP_PRODUCER_ACCESS) {
         .Ok(id) => id
@@ -651,7 +651,7 @@ priv fn create_flip_token_inner(
     move props_bytes: Vec<u8>,
     out_va: u64,
     pid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if !mgr.producer_connected || !flip_local_consumer(mgr) { return STATUS_NOT_SUPPORTED }
     let target = if requested == 0u64 {
         mgr.target_qpc
@@ -704,7 +704,7 @@ priv fn fn_flip_present_cancel(
     mut state: Win32uEState,
     h: u64,
     qpc_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let mgr_id = match resolve_flip_handle(state, h, FLIP_PRODUCER_ACCESS) {
         .Ok(id) => id
         .Err(st) => { return st }
@@ -730,7 +730,7 @@ priv fn fn_tm_create_flip_return_token_handle(
     h: u64,
     bid_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if bid_va == 0u64 || out_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
     let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
@@ -763,7 +763,7 @@ priv fn fn_flip_consumer_begin_process_present(
     h: u64,
     bytes_va: u64,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if h == 0u64 { return STATUS_INVALID_PARAMETER }
     if flip_outputs_ok(bytes_va, 4u64, props_va, 4u64) is .Err(st) { return st }
     let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
@@ -781,7 +781,7 @@ priv fn begin_process_present_inner(
     mut mgr: FlipManager,
     bytes_va: u64,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if mgr.active.is_some() || mgr.ready.is_empty() { return STATUS_UNSUCCESSFUL }
     let added = Map.new<u64, u32>()
     let fkeys = clone_u64_vec(mgr.ready[0u64].contents.keys_view())
@@ -859,7 +859,7 @@ priv fn fn_flip_consumer_acquire_present(
     props: u32,
     cmds_va: u64,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if (bytes > 0u32 && cmds_va == 0u64) || (props > 0u32 && props_va == 0u64) {
         return STATUS_INVALID_PARAMETER
     }
@@ -900,7 +900,7 @@ priv fn fn_flip_consumer_query_buffer_info(
     bid_va: u64,
     luid_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if h == 0u64 || bid_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if flip_outputs_ok(luid_va, 8u64, out_va, 8u64) is .Err(st) { return st }
     let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {
@@ -929,7 +929,7 @@ priv fn fn_flip_consumer_adjust_usage_reference(
     h: u64,
     bid_va: u64,
     add: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if h == 0u64 || bid_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
     let mgr_id = match resolve_flip_handle(state, h, FLIP_CONSUMER_ACCESS) {

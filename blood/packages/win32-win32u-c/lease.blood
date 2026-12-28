@@ -32,7 +32,7 @@ pub enum Win32uCUnlockedResult {
 priv fn km_acquire_unlocked(
     pkt_va: u64,
     extended: bool,
-) -> Win32uCUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uCHost, Win32uCStateLease } {
+) -> Win32uCUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uCHost, Win32uCStateLease, win32_rt_base.GuestIo } {
     let pkt_len = if extended { 48u64 } else { 32u64 }
     if !km_packet_ok(pkt_va, pkt_len, true) {
         return .Handled(ret_status(STATUS_INVALID_PARAMETER))
@@ -146,11 +146,12 @@ priv fn km_acquire_unlocked(
 }
 
 /// Dispatch `NtGdiDdDDIAcquireKeyedMutex{,2}` without holding `SLOT_WIN32U_C`
-/// across contended waits. All other exports return `.Fallback`.
-pub fn try_dispatch_unlocked(
+/// across contended waits, routing guest memory access through `win32_rt_base.GuestIo`.
+/// All other exports return `.Fallback`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> Win32uCUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uCHost, Win32uCStateLease } {
+) -> Win32uCUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uCHost, Win32uCStateLease, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }
@@ -161,4 +162,15 @@ pub fn try_dispatch_unlocked(
         return km_acquire_unlocked(a.rcx, true)
     }
     .Fallback
+}
+
+/// Dispatch `NtGdiDdDDIAcquireKeyedMutex{,2}` without holding `SLOT_WIN32U_C`
+/// under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Win32uCUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uCHost, Win32uCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

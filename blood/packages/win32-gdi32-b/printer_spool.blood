@@ -45,7 +45,7 @@ priv fn devmode_w_total_size(bytes: [u8]) -> Option<u64> {
     .Some(s + extra.to_u64())
 }
 
-pub fn gdi_get_spool_file_handle(mut s: Gdi32BState, printer: u64, devmode: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_spool_file_handle(mut s: Gdi32BState, printer: u64, devmode: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !span_ok(devmode, 72u64) {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -122,7 +122,7 @@ priv fn spool_skip(mut src: SpoolSource, count: u32) -> bool needs { Gdi32BHost 
     true
 }
 
-priv fn spool_next_record(mut s: Gdi32BState, mut src: SpoolSource) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn spool_next_record(mut s: Gdi32BState, mut src: SpoolSource) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(hdr) = Gdi32BHost.spool_read(src.printer_handle, 8u32) else { return false }
     if hdr.len() != 8u64 { return false }
     src.position += 8i64
@@ -164,7 +164,7 @@ priv fn spool_next_record(mut s: Gdi32BState, mut src: SpoolSource) -> bool need
     true
 }
 
-pub fn gdi_get_devmode_for_page(mut s: Gdi32BState, file: u64, page: u32, current: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_devmode_for_page(mut s: Gdi32BState, file: u64, page: u32, current: u64, previous: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if (current != 0u64 && !span_ok(current, 8u64)) || (previous != 0u64 && !span_ok(previous, 8u64)) {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -238,7 +238,7 @@ priv fn convert_devmode_a_bytes(src: [u8], size: u64, extra: u64) -> Option<Vec<
     .Some(move out)
 }
 
-pub fn gdi_convert_to_devmode_w(input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_convert_to_devmode_w(input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !span_ok(input, DM_A_FIELDS) { return 0u64 }
     let .Some(raw_size) = rd_u16(input + 36u64) else { return 0u64 }
     let .Some(raw_extra) = rd_u16(input + 38u64) else { return 0u64 }
@@ -256,7 +256,7 @@ pub fn gdi_convert_to_devmode_w(input: u64) -> u64 needs { port_guest_mem.GuestM
     dst
 }
 
-priv fn read_guest_devmode_w(ptr: u64, wide: bool) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn read_guest_devmode_w(ptr: u64, wide: bool) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let at = if wide { 68u64 } else { 36u64 }
     if !span_ok(ptr, at + 8u64) { return .None }
     let .Some(sz_u16) = rd_u16(ptr + at) else { return .None }
@@ -277,7 +277,7 @@ priv fn read_guest_devmode_w(ptr: u64, wide: bool) -> Option<Vec<u8>> needs { po
     .Some(move out)
 }
 
-priv fn reset_dc_impl(mut s: Gdi32BState, hdc: u64, mode: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn reset_dc_impl(mut s: Gdi32BState, hdc: u64, mode: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
         set_last_error(ERR_INVALID_HANDLE)
         return 0u64
@@ -320,10 +320,10 @@ priv fn reset_dc_impl(mut s: Gdi32BState, hdc: u64, mode: u64, wide: bool) -> u6
     hdc
 }
 
-pub fn gdi_reset_dc_a(mut s: Gdi32BState, hdc: u64, mode: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_reset_dc_a(mut s: Gdi32BState, hdc: u64, mode: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     reset_dc_impl(mut s, hdc, mode, false)
 }
 
-pub fn gdi_reset_dc_w(mut s: Gdi32BState, hdc: u64, mode: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_reset_dc_w(mut s: Gdi32BState, hdc: u64, mode: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     reset_dc_impl(mut s, hdc, mode, true)
 }

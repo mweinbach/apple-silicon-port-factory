@@ -57,7 +57,7 @@ priv fn enum_enh_meta_file_unlocked(
     cb: u64,
     data: i64,
     rect: u64,
-) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease, win32_rt_base.GuestIo } {
     let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
     if s0.destroyed {
         Gdi32BStateLease.put(move s0)
@@ -239,7 +239,7 @@ priv fn enum_meta_file_unlocked(
     hmf: u64,
     cb: u64,
     data: i64,
-) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease, win32_rt_base.GuestIo } {
     let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
     if s0.destroyed {
         Gdi32BStateLease.put(move s0)
@@ -420,7 +420,7 @@ priv fn start_doc_unlocked(
     hdc: u64,
     info: u64,
     ansi: bool,
-) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease, win32_rt_base.GuestIo } {
     let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
     if s0.destroyed {
         Gdi32BStateLease.put(move s0)
@@ -483,7 +483,7 @@ priv fn escape_start_doc_unlocked(
     n: i32,
     input: u64,
     doc: u64,
-) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease, win32_rt_base.GuestIo } {
     if n < 0i32 || n >= 32768i32 {
         return .Handled(ret_i32(sp_failed(ERR_INVALID_PARAMETER)))
     }
@@ -545,7 +545,7 @@ priv fn enum_icm_profiles_unlocked(
     callback: u64,
     param: i64,
     wide: bool,
-) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease, win32_rt_base.GuestIo } {
     if callback == 0u64 { return .Handled(ret_i32(-1i32)) }
     let .Some(s0) = Gdi32BStateLease.take() else { return .StateUnavailable }
     if s0.destroyed {
@@ -585,11 +585,12 @@ priv fn enum_icm_profiles_unlocked(
 
 /// Dispatch `EnumEnhMetaFile`, `EnumMetaFile`, `StartDocA`/`W`,
 /// `Escape(STARTDOC)`, and `EnumICMProfilesA`/`W` without holding the
-/// `Gdi32BState` slot lease across guest callbacks.
-pub fn try_dispatch_unlocked(
+/// `Gdi32BState` slot lease across guest callbacks, routing guest memory access
+/// through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease, win32_rt_base.GuestIo } {
     match export_id_from_va(va) {
         .Some(id) if id == EXPORT_ID_ENUM_ENH_META_FILE => {
             enum_enh_meta_file_unlocked(a.rcx, a.rdx, a.r8, a.r9.cast_signed(), a.arg(4u64))
@@ -613,5 +614,15 @@ pub fn try_dispatch_unlocked(
             enum_icm_profiles_unlocked(a.rcx, a.rdx, a.r8.cast_signed(), true)
         }
         _ => .Fallback
+    }
+}
+
+/// Dispatch unlocked `win32_gdi32_b` exports under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Gdi32BUnlockedResult needs { port_guest_mem.GuestMemSys, Gdi32BHost, Gdi32BStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

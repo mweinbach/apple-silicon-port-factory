@@ -131,7 +131,7 @@ pub fn kmt_enqueue_hw_barrier(
 
 priv fn fn_nt_gdi_ddi_create_hw_context(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 40u64, true) is .Err(e) { return e }
     let device = rd_u32(p) ?? 0u32
     let node = rd_u32(p + 4u64) ?? 0u32
@@ -149,7 +149,7 @@ priv fn fn_nt_gdi_ddi_create_hw_context(
 
 priv fn fn_nt_gdi_ddi_destroy_hw_context(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 4u64, false) is .Err(e) { return e }
     let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     if state.kmt.hw_contexts.remove(handle).is_none() { return ST_INVALID_PARAMETER }
@@ -193,7 +193,7 @@ priv fn fn_nt_gdi_ddi_destroy_hw_context(
 
 priv fn fn_nt_gdi_ddi_create_hw_queue(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 48u64, true) is .Err(e) { return e }
     let hw_ctx = rd_u32(p) ?? 0u32
     let flags = rd_u32(p + 4u64) ?? 0u32
@@ -223,7 +223,7 @@ priv fn fn_nt_gdi_ddi_create_hw_queue(
 
 priv fn fn_nt_gdi_ddi_destroy_hw_queue(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 4u64, false) is .Err(e) { return e }
     let .Some(handle) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(removed) = state.kmt.hw_queues.remove(handle) else { return ST_INVALID_PARAMETER }
@@ -260,7 +260,7 @@ priv fn kmt_collect_monitored(
     values_va: u64,
     signal: bool,
     rewind: bool,
-) -> Result<Vec<KmtOperand>, i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> Result<Vec<KmtOperand>, i32> needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if count == 0u64 || count > state.kmt.sync_local.len() { return .Err(ST_INVALID_PARAMETER) }
     if kmt_packet(tokens_va, count * 4u64, false) is .Err(e) { return .Err(e) }
     if kmt_packet(values_va, count * 8u64, false) is .Err(e) { return .Err(e) }
@@ -286,7 +286,7 @@ priv fn kmt_collect_monitored(
 
 priv fn fn_nt_gdi_ddi_submit_wait_hw_queue(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 24u64, false) is .Err(e) { return e }
     let handle = rd_u32(p) ?? 0u32
     let count = (rd_u32(p + 4u64) ?? 0u32).to_u64()
@@ -308,7 +308,7 @@ priv fn fn_nt_gdi_ddi_submit_wait_hw_queue(
 
 priv fn fn_nt_gdi_ddi_submit_signal_hw_queue(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 40u64, false) is .Err(e) { return e }
     let flags = rd_u32(p) ?? 0u32
     let q_count = (rd_u32(p + 4u64) ?? 0u32).to_u64()
@@ -352,7 +352,7 @@ priv fn fn_nt_gdi_ddi_submit_signal_hw_queue(
 
 priv fn kmt_present_on_queue(
     mut state: Win32uBState, handle: u32, owner: u32, progress: Option<u64>, present_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let (device, hw_ctx, pf_tok, empty) = if state.kmt.hw_queues.get_view(handle) is .Some(q) {
         (q.device, q.hw_context, q.progress_fence, q.queue.is_empty())
     } else {
@@ -404,7 +404,7 @@ priv fn kmt_present_on_queue(
 
 priv fn fn_nt_dxgk_submit_present_blt_to_hw_queue(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, SUBMIT_PRESENT_BLT_SIZE, false) is .Err(e) { return e }
     let present = p + 16u64
     if (rd_u32(present + 92u64) ?? 0u32).to_u64() > HWQ_MAX_BROADCAST {
@@ -418,7 +418,7 @@ priv fn fn_nt_dxgk_submit_present_blt_to_hw_queue(
 
 priv fn fn_nt_dxgk_submit_present_to_hw_queue(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, SUBMIT_PRESENT_HQ_SIZE, false) is .Err(e) { return e }
     let queues_va = rd_u64(p) ?? 0u64
     let present = p + 8u64

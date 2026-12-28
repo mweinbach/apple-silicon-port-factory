@@ -129,7 +129,7 @@ priv fn emf_slot_addr(table: u64, count: u64, id: u32) -> Result<u64, u32> {
     .Ok(table + id.to_u64() * 8u64)
 }
 
-priv fn emf_table_object(s: Gdi32BState, table: u64, count: u64, id: u32) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_table_object(s: Gdi32BState, table: u64, count: u64, id: u32) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let h = if (id & 0x8000_0000u32) != 0u32 {
         Gdi32BHost.get_stock_object((id & 0x7FFF_FFFFu32).to_i32())
     } else {
@@ -140,7 +140,7 @@ priv fn emf_table_object(s: Gdi32BState, table: u64, count: u64, id: u32) -> Res
     .Ok(h)
 }
 
-priv fn emf_table_create_store(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32, handle: Option<u64>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_table_create_store(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32, handle: Option<u64>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let addr = match emf_slot_addr(table, count, id) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if (rd_u64(addr) ?? 0u64) != 0u64 {
         if handle is .Some(h) && h != 0u64 { let _ = Gdi32BHost.delete_object(h) }
@@ -163,7 +163,7 @@ priv fn emf_table_create_store(mut s: Gdi32BState, table: u64, count: u64, hdc: 
     .Ok(())
 }
 
-priv fn emf_table_precheck_slot(s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+priv fn emf_table_precheck_slot(s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let addr = match emf_slot_addr(table, count, id) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if (rd_u64(addr) ?? 0u64) != 0u64 { return .Err(ERR_INVALID_DATA) }
     if emf_find_frame(s, table, hdc) is .Some(fi) {
@@ -172,7 +172,7 @@ priv fn emf_table_precheck_slot(s: Gdi32BState, table: u64, count: u64, hdc: u64
     .Ok(())
 }
 
-priv fn emf_table_delete(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_table_delete(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, id: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let addr = match emf_slot_addr(table, count, id) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let h = rd_u64(addr) ?? 0u64
     if h == 0u64 { return .Err(ERR_INVALID_DATA) }
@@ -385,7 +385,7 @@ priv fn emf_play_mapping(mut s: Gdi32BState, table: u64, hdc: u64, kind: u32, r:
     if res.is_none() { .Err(ERR_NOT_SUPPORTED) } else if (res ?? 0u64) != 0u64 { .Ok(()) } else { .Err(0u32) }
 }
 
-priv fn emf_play_poly(mut s: Gdi32BState, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_play_poly(mut s: Gdi32BState, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let short = kind >= 85u32
     let op = if kind >= 85u32 && kind <= 91u32 { kind - 83u32 } else if kind == 92u32 { 56u32 } else { kind }
     let is_multi = op == 7u32 || op == 8u32
@@ -445,7 +445,7 @@ priv fn emf_play_poly(mut s: Gdi32BState, hdc: u64, kind: u32, r: [u8]) -> Resul
     if res.is_none() { .Err(ERR_NOT_SUPPORTED) } else if (res ?? 0u64) != 0u64 { .Ok(()) } else { .Err(0u32) }
 }
 
-priv fn emf_play_text(mut s: Gdi32BState, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_play_text(mut s: Gdi32BState, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let wide = kind == 84u32 || kind == 97u32
     let poly = kind == 96u32 || kind == 97u32
     let fields = if poly { 40u64 } else { 36u64 }
@@ -495,7 +495,7 @@ priv fn emf_play_text(mut s: Gdi32BState, hdc: u64, kind: u32, r: [u8]) -> Resul
     .Ok(())
 }
 
-priv fn emf_play_region(s: Gdi32BState, table: u64, count: u64, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_play_region(s: Gdi32BState, table: u64, count: u64, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let (at, n) = if kind == 75u32 {
         (16u64, match er_u(r, 8u64) { .Ok(v) => v, .Err(e) => return .Err(e) })
     } else {
@@ -617,7 +617,7 @@ priv fn emf_play_bitmap(hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs {
     if res.is_none() { .Err(ERR_NOT_SUPPORTED) } else if (res ?? 0u64) != 0u64 { .Ok(()) } else { .Err(0u32) }
 }
 
-priv fn emf_play_apply_hi(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_play_apply_hi(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, kind: u32, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     match kind {
         53u32 => {
             let args = GdiCallArgs {
@@ -778,7 +778,7 @@ priv fn emf_play_apply_hi(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, 
     }
 }
 
-priv fn emf_play_apply(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_play_apply(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, r: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let kind = match er_u(r, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if kind == 1u32 { return if r.len() >= 88u64 { .Ok(()) } else { .Err(ERR_INVALID_DATA) } }
     if kind == 14u32 { return if r.len() >= 20u64 { .Ok(()) } else { .Err(ERR_INVALID_DATA) } }
@@ -982,7 +982,7 @@ priv fn emf_play_apply(mut s: Gdi32BState, table: u64, count: u64, hdc: u64, r: 
     }
 }
 
-priv fn emf_enumerate_impl(mut s: Gdi32BState, hdc: u64, hmf: u64, has_cb: bool, cb: u64, data: i64, rect: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_enumerate_impl(mut s: Gdi32BState, hdc: u64, hmf: u64, has_cb: bool, cb: u64, data: i64, rect: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(bits) = emf_get_bits_clone(s, hmf) else { return .Err(ERR_INVALID_HANDLE) }
     if s.emf_frames.len() >= 64u64 { return .Err(ERR_NOT_ENOUGH_MEMORY) }
     if has_cb && !Gdi32BHost.valid_callback(cb) { return .Err(ERR_INVALID_PARAMETER) }
@@ -1104,15 +1104,15 @@ priv fn emf_enumerate_impl(mut s: Gdi32BState, hdc: u64, hmf: u64, has_cb: bool,
     result
 }
 
-pub fn gdi_enum_enh_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64, cb: u64, data: i64, rect: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_enum_enh_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64, cb: u64, data: i64, rect: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     emf_complete(emf_enumerate_impl(mut s, hdc, hmf, true, cb, data, rect))
 }
 
-pub fn gdi_play_enh_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64, rect: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_play_enh_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64, rect: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     emf_complete(emf_enumerate_impl(mut s, hdc, hmf, false, 0u64, 0i64, rect))
 }
 
-pub fn gdi_play_enh_meta_file_record(mut s: Gdi32BState, hdc: u64, handles: u64, record: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_play_enh_meta_file_record(mut s: Gdi32BState, hdc: u64, handles: u64, record: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if hdc == 0u64 { return emf_complete(.Err(ERR_INVALID_HANDLE)) }
     if playback_enter(mut s, hdc) is .Err(e) { return emf_complete(.Err(e)) }
     let cnt = count.to_u64()

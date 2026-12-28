@@ -65,7 +65,7 @@ priv struct TriVertex {
     alpha: u16 = 0u16
 }
 
-priv fn read_xlateobj(va: u64) -> Option<XlateObj> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+priv fn read_xlateobj(va: u64) -> Option<XlateObj> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(va, 1u64, XLATEOBJ_SIZE, false) { return .None }
     let b = rd_bytes(va, XLATEOBJ_SIZE)?
     let bv = b.view_of()
@@ -81,7 +81,7 @@ priv fn read_xlateobj(va: u64) -> Option<XlateObj> needs { port_guest_mem.GuestM
 
 priv fn load_xlate_table(
     pxlo_va: u64,
-) -> Option<XlateTable> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<XlateTable> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if pxlo_va == 0u64 {
         return .Some(XlateTable { is_indexed: false, entries: [] })
     }
@@ -117,7 +117,7 @@ priv fn surf_write_rgb(
     r: u8,
     g: u8,
     b: u8,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let encoded: u32 = match s.format {
         4u32 => {
             let r5 = (r >> 3u8).to_u32()
@@ -139,7 +139,7 @@ priv fn fn_nt_gdi_brushobj_pv_alloc_rbrush(
     mut state: Win32uCState,
     pbo_va: u64,
     cj: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let len = cj.to_u64()
     if cj == 0u32 || len > DDI_MAX_RBRUSH_BYTES || !valid_buf(pbo_va, 1u64, BRUSHOBJ_SIZE, true) {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -160,14 +160,14 @@ priv fn fn_nt_gdi_brushobj_pv_alloc_rbrush(
 
 priv fn fn_nt_gdi_brushobj_pv_get_rbrush(
     pbo_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(pbo_va, 1u64, BRUSHOBJ_SIZE, false) { return 0u64 }
     rd_u64(pbo_va + 8u64) ?? 0u64
 }
 
 priv fn fn_nt_gdi_brushobj_ul_get_brush_color(
     pbo_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(pbo_va, 1u64, BRUSHOBJ_SIZE, false) { return 0xFFFF_FFFFu32 }
     rd_u32(pbo_va) ?? 0xFFFF_FFFFu32
 }
@@ -175,7 +175,7 @@ priv fn fn_nt_gdi_brushobj_ul_get_brush_color(
 priv fn brushobj_delete_one(
     mut state: Win32uCState,
     target: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if target == 0u64 { return false }
     if state.rbrushes.remove(target) is .Some(old_va) {
         guest_free(mut state, old_va)
@@ -213,7 +213,7 @@ priv fn fn_nt_gdi_brushobj_delete_rbrush(
     mut state: Win32uCState,
     pbo_va: u64,
     pbo_b_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if pbo_va == 0u64 && pbo_b_va == 0u64 { return WIN_FALSE }
     let f1 = brushobj_delete_one(mut state, pbo_va)
     let f2 = brushobj_delete_one(mut state, pbo_b_va)
@@ -229,7 +229,7 @@ priv fn fn_nt_gdi_xlateobj_c_get_palette(
     i_pal: u32,
     c_pal: u32,
     p_pal_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(obj) = read_xlateobj(pxlo_va) else { return 0u32 }
     if i_pal == XO_SRCPALETTE || i_pal == XO_DESTPALETTE {
         let ty = if i_pal == XO_SRCPALETTE { obj.src_type } else { obj.dst_type }
@@ -308,7 +308,7 @@ priv fn fn_nt_gdi_eng_compute_glyph_set(
     code_page: i32,
     first_char: i32,
     c_chars: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if first_char < 0i32 || c_chars <= 0i32 || sat_add_i32(first_char, c_chars) > 256i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -425,7 +425,7 @@ priv fn fn_nt_gdi_eng_gradient_fill(
     prcl_ext_va: u64,
     _pptl_dither_va: u64,
     ul_mode: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if ul_mode != GRADIENT_FILL_RECT_H
         && ul_mode != GRADIENT_FILL_RECT_V
         && ul_mode != GRADIENT_FILL_TRIANGLE

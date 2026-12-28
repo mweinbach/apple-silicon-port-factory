@@ -108,7 +108,7 @@ priv fn swap_validate_surface(device: u32, handle: u64) -> Result<u64, i32> need
 priv fn swap_capture_metadata(
     data_va: u64,
     size: u32,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if size == 0u32 { return .Ok([]) }
     let len = size.to_u64()
     if len > SWAP_MAX_METADATA_SIZE { return .Err(NT_NO_MEMORY) }
@@ -174,7 +174,7 @@ pub fn swapchain_on_handle_close(mut state: Win32uCoreState, object_id: u64) nee
 priv fn fn_nt_gdi_dd_ddi_create_swap_chain(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 56u64, true) { return NT_INVALID_PARAMETER }
     let is_producer = (rd_i32(p_va) ?? 0i32) != 0i32
     let device = rd_u32(p_va + 4u64) ?? 0u32
@@ -263,7 +263,7 @@ priv fn fn_nt_gdi_dd_ddi_create_swap_chain(
 priv fn fn_nt_gdi_dd_ddi_open_swap_chain(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 64u64, true) { return NT_INVALID_PARAMETER }
     let in_handle = rd_u64(p_va) ?? 0u64
     let attrs_va = rd_u64(p_va + 8u64) ?? 0u64
@@ -390,7 +390,7 @@ priv fn fn_nt_gdi_dd_ddi_open_swap_chain(
 priv fn fn_nt_gdi_dd_ddi_add_surface_to_swap_chain(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 32u64, true) { return NT_INVALID_PARAMETER }
     let sc_h = rd_u64(p_va) ?? 0u64
     let is_producer = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
@@ -451,7 +451,7 @@ priv fn fn_nt_gdi_dd_ddi_add_surface_to_swap_chain(
 priv fn fn_nt_gdi_dd_ddi_remove_surface_from_swap_chain(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 32u64, false) { return NT_INVALID_PARAMETER }
     let sc_h = rd_u64(p_va) ?? 0u64
     let is_producer = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
@@ -503,7 +503,7 @@ priv fn fn_nt_gdi_dd_ddi_remove_surface_from_swap_chain(
 priv fn fn_nt_gdi_dd_ddi_abandon_swap_chain(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 8u64, false) { return NT_INVALID_PARAMETER }
     let obj_id = match swap_lookup_id(rd_u64(p_va) ?? 0u64) {
         .Ok(id) => id
@@ -519,7 +519,7 @@ priv fn fn_nt_gdi_dd_ddi_abandon_swap_chain(
 priv fn fn_nt_gdi_dd_ddi_unordered_present_swap_chain(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 32u64, false) { return NT_INVALID_PARAMETER }
     let sc_h = rd_u64(p_va) ?? 0u64
     let is_producer = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
@@ -579,7 +579,7 @@ priv fn fn_nt_gdi_dd_ddi_unordered_present_swap_chain(
 priv fn fn_nt_gdi_dd_ddi_release_swap_chain(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 24u64, false) { return NT_INVALID_PARAMETER }
     let sc_h = rd_u64(p_va) ?? 0u64
     let is_producer = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
@@ -606,7 +606,7 @@ priv fn fn_nt_gdi_dd_ddi_release_swap_chain(
 priv fn fn_nt_gdi_dd_ddi_acquire_swap_chain(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 48u64, true) { return NT_INVALID_PARAMETER }
     let sc_h = rd_u64(p_va) ?? 0u64
     let release_before = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32
@@ -725,7 +725,7 @@ priv fn fn_nt_gdi_dd_ddi_acquire_swap_chain(
 priv fn fn_nt_gdi_dd_ddi_get_set_swap_chain_metadata(
     mut state: Win32uCoreState,
     p_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !kmt_packet_ok(p_va, 40u64, true) { return NT_INVALID_PARAMETER }
     let sc_h = rd_u64(p_va) ?? 0u64
     let is_set = (rd_i32(p_va + 8u64) ?? 0i32) != 0i32

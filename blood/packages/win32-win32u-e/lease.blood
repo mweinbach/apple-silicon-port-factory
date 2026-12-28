@@ -153,7 +153,7 @@ priv fn configure_ao_u(
     behavior: u32,
     mask: u32,
     value: u32,
-) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease, win32_rt_base.GuestIo } {
     let .Some(luid) = ao_read_u64(p_luid_va) else {
         return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
     }
@@ -238,7 +238,7 @@ priv fn configure_ao_u(
 
 priv fn destroy_ao_u(
     p_luid_va: u64,
-) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease, win32_rt_base.GuestIo } {
     let .Some(luid) = ao_read_u64(p_luid_va) else {
         return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
     }
@@ -270,7 +270,7 @@ priv fn destroy_ao_u(
 priv fn set_fg_redir_ao_u(
     p_src_va: u64,
     p_dst_va: u64,
-) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease, win32_rt_base.GuestIo } {
     let .Some(src_luid) = ao_read_u64(p_src_va) else {
         return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
     }
@@ -325,7 +325,7 @@ priv fn set_fg_redir_ao_u(
 priv fn downlevel_touchpad_u(
     pointer_id: u32,
     input_va: u64,
-) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease, win32_rt_base.GuestIo } {
     if pointer_id < 2u32 || pointer_id > 0xFFFFu32 {
         return .Handled(ret_i32(fail_bool(ERR_INVALID_PARAMETER)))
     }
@@ -446,12 +446,13 @@ priv fn downlevel_touchpad_u(
 
 /// Execute `spi_set_touchpad_parameters`, releasing `SLOT_WIN32U_E` across
 /// synchronous `WM_SETTINGCHANGE` broadcast so re-entrant `#2548`/`#2549`
-/// calls inside `WndProc` succeed without `BUSY`.
-pub fn spi_set_touchpad_parameters_unlocked(
+/// calls inside `WndProc` succeed without `BUSY`, routing guest memory access
+/// through `win32_rt_base.GuestIo`.
+pub fn spi_set_touchpad_parameters_unlocked_io(
     uparam: u32,
     pv_va: u64,
     winini: u32,
-) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease, win32_rt_base.GuestIo } {
     let .Some(state) = Win32uEStateLease.take() else { return .StateUnavailable }
     let (rc, bcast) = spi_set_touchpad_parameters_apply(mut state, uparam, pv_va, winini)
     if bcast {
@@ -483,12 +484,24 @@ pub fn spi_set_touchpad_parameters_unlocked(
     .Handled(ret_i32(rc))
 }
 
+/// Execute `spi_set_touchpad_parameters_unlocked_io` under `win32_rt_base.GuestIo.Direct`.
+pub fn spi_set_touchpad_parameters_unlocked(
+    uparam: u32,
+    pv_va: u64,
+    winini: u32,
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        spi_set_touchpad_parameters_unlocked_io(uparam, pv_va, winini)
+    }
+}
+
 /// Dispatch activation-object transition exports without holding `SLOT_WIN32U_E`
-/// across window-activation messages. All other exports return `.Fallback`.
-pub fn try_dispatch_unlocked(
+/// across window-activation messages, routing guest memory access through
+/// `win32_rt_base.GuestIo`. All other exports return `.Fallback`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
     }
@@ -505,4 +518,15 @@ pub fn try_dispatch_unlocked(
         return set_fg_redir_ao_u(a.rcx, a.rdx)
     }
     .Fallback
+}
+
+/// Dispatch activation-object transition exports without holding `SLOT_WIN32U_E`
+/// under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Win32uEUnlockedResult needs { port_guest_mem.GuestMemSys, Win32uEHost, Win32uEStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

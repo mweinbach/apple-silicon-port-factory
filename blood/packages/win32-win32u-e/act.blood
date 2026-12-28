@@ -32,7 +32,7 @@ priv enum AoTransition {
     Zap { old_hwnd: u64, old_gen: u64, old_tid: u32, send_messages: bool }
 }
 
-priv fn ao_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn ao_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if !valid_buffer(va, 8u64, false) { return .None }
     rd_u64(va)
 }
@@ -277,7 +277,7 @@ priv fn fn_create_activation_object(
     hwnd: u64,
     cookie_va: u64,
     out_luid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(cookie_val) = ao_read_u64(cookie_va) else { return fail_bool(ERR_NOACCESS) }
     if hwnd == Win32uEHost.desktop_hwnd() || !Win32uEHost.job_allows_session_handle(hwnd) {
@@ -320,7 +320,7 @@ priv fn fn_configure_activation_object(
     behavior: u32,
     mask: u32,
     value: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(luid) = ao_read_u64(p_luid_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
     if reason == AOSCR_SYSTEM {
         if behavior == AOCB_DEFAULT {
@@ -383,7 +383,7 @@ priv fn fn_configure_activation_object(
 priv fn fn_destroy_activation_object(
     mut state: Win32uEState,
     p_luid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(luid) = ao_read_u64(p_luid_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
     let tid = current_tid()
     let .Some(obj) = state.ao_objects.lookup(luid) else {
@@ -405,7 +405,7 @@ priv fn fn_set_foreground_redirection_for_ao(
     mut state: Win32uEState,
     p_src_va: u64,
     p_dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(src_luid) = ao_read_u64(p_src_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(dst_luid) = ao_read_u64(p_dst_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(src) = state.ao_objects.lookup(src_luid) else { return fail_bool(ERR_NOT_FOUND) }
@@ -449,7 +449,7 @@ priv fn fn_query_activation_object(
     state: Win32uEState,
     p_luid_va: u64,
     out_info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(luid) = ao_read_u64(p_luid_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(obj) = state.ao_objects.lookup(luid) else { return fail_bool(ERR_NOT_FOUND) }
     if ao_live_window(obj.hwnd, obj.owner_gen, obj.owner_tid).is_none() {

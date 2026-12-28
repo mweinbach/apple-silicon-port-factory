@@ -150,7 +150,7 @@ priv fn kmt_sync_share_obj(state: Win32uBState, token: u32) -> Result<(Option<u3
 
 priv fn kmt_sync_publish_fence(
     state: Win32uBState, obj_id: u64, p: u64, offset: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.kmt.sync_objs.lookup(obj_id) is .Some(o) {
         if o.kind is .Monitored {
             let _ = wr_u64(p + offset, o.fence_va)
@@ -311,7 +311,7 @@ priv fn kmt_create_paging_fence(
 
 priv fn kmt_sync_create_impl(
     mut state: Win32uBState, p: u64, v2: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, if v2 { 96u64 } else { 76u64 }, true) is .Err(e) { return e }
     let .Some(device) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(ty) = rd_u32(p + (if v2 { 8u64 } else { 4u64 })) else { return ST_INVALID_PARAMETER }
@@ -377,16 +377,16 @@ priv fn kmt_sync_create_impl(
     ST_SUCCESS
 }
 
-priv fn fn_nt_gdi_ddi_create_sync(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+priv fn fn_nt_gdi_ddi_create_sync(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_sync_create_impl(mut state, p, false)
 }
-priv fn fn_nt_gdi_ddi_create_sync2(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+priv fn fn_nt_gdi_ddi_create_sync2(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_sync_create_impl(mut state, p, true)
 }
 
 priv fn fn_nt_gdi_ddi_destroy_sync(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 4u64, false) is .Err(e) { return e }
     let .Some(token) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let pkeys = state.kmt.paging.keys_view()
@@ -406,7 +406,7 @@ priv fn fn_nt_gdi_ddi_destroy_sync(
 
 priv fn fn_nt_gdi_ddi_open_sync(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 72u64, true) is .Err(e) { return e }
     let .Some(global) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     if (global & 63u32) != 2u32 { return ST_INVALID_PARAMETER }
@@ -429,7 +429,7 @@ priv fn fn_nt_gdi_ddi_open_sync(
 
 priv fn kmt_sync_open_nt_impl(
     mut state: Win32uBState, p: u64, v2: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, if v2 { 88u64 } else { 16u64 }, true) is .Err(e) { return e }
     let device: Option<u32> = if v2 { .Some(rd_u32(p + 8u64) ?? 0u32) } else { .None }
     let flags = if v2 { rd_u32(p + 12u64) ?? 0u32 } else { 0u32 }
@@ -449,16 +449,16 @@ priv fn kmt_sync_open_nt_impl(
     ST_SUCCESS
 }
 
-priv fn fn_nt_gdi_ddi_open_sync_nt(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+priv fn fn_nt_gdi_ddi_open_sync_nt(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_sync_open_nt_impl(mut state, p, false)
 }
-priv fn fn_nt_gdi_ddi_open_sync_nt2(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+priv fn fn_nt_gdi_ddi_open_sync_nt2(mut state: Win32uBState, p: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_sync_open_nt_impl(mut state, p, true)
 }
 
 priv fn kmt_sync_thresholds(
     state: Win32uBState, p: u64, signal: bool,
-) -> Result<(u32, Vec<KmtThreshold>), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> Result<(u32, Vec<KmtThreshold>), i32> needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let .Some(device) = rd_u32(p) else { return .Err(ST_INVALID_PARAMETER) }
     let .Some(count_u32) = rd_u32(p + 4u64) else { return .Err(ST_INVALID_PARAMETER) }
     let dev = match kmt_check_device(state, device) { .Ok(v) => v, .Err(e) => { return .Err(e) } }
@@ -485,7 +485,7 @@ priv fn kmt_sync_thresholds(
 
 priv fn fn_nt_gdi_ddi_signal_sync_cpu(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 32u64, false) is .Err(e) { return e }
     let .Some(flags) = rd_u32(p + 24u64) else { return ST_INVALID_PARAMETER }
     if (flags & ~SYNC_REWIND) != 0u32 { return ST_INVALID_PARAMETER }
@@ -506,7 +506,7 @@ priv fn fn_nt_gdi_ddi_signal_sync_cpu(
 
 priv fn fn_nt_gdi_ddi_wait_sync_cpu(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 40u64, false) is .Err(e) { return e }
     let .Some(flags) = rd_u32(p + 32u64) else { return ST_INVALID_PARAMETER }
     if flags > 1u32 { return ST_INVALID_PARAMETER }
@@ -612,7 +612,7 @@ priv fn kmt_redirect_revoke_device(
 
 priv fn fn_nt_gdi_ddi_present_redirected(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, PRESENT_REDIRECTED_SIZE, false) is .Err(e) { return e }
     let h_sync = rd_u32(p) ?? 0u32
     let h_device = rd_u32(p + 4u64) ?? 0u32

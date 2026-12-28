@@ -812,7 +812,7 @@ priv fn fn_create_palm_rejection_delay_zone(
     viewport_sink: u64,
     viewport_rect_va: u64,
     foreground_only: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(zone_rect) = read_guest_rect_io(rect_va) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u32
@@ -904,7 +904,7 @@ priv fn palm_qi_interface(
     mut state: Win32uEState,
     obj_va: u64,
     iid: [u8; 16],
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let qi_fn = match Win32uEHost.com_vtable_method(obj_va, SLOT_IUNKNOWN_QI) {
         .Ok(f) => f
         .Err(hr) => { return .Err(hr) }
@@ -939,7 +939,7 @@ priv fn palm_release_interface(obj_va: u64) needs { Win32uEHost } {
 priv fn palm_add_input_sink_to_visual(
     mut state: Win32uEState,
     vi_va: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let get_fn = match Win32uEHost.com_vtable_method(vi_va, SLOT_IVISUAL_GET_INPUT_SINK) {
         .Ok(f) => f
         .Err(hr) => { return .Err(hr) }
@@ -1000,7 +1000,7 @@ priv fn create_palm_zone_internal(
     vp_rect_va: u64,
     fg_only: i32,
     out_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_id_va != 0u64 && !write_guest_u32_io(out_id_va, 0u32) { return E_POINTER_U32 }
     if vi_va == 0u64 || rect_va == 0u64 || out_id_va == 0u64 { return E_INVALIDARG_U32 }
     let sink = match palm_add_input_sink_to_visual(mut state, vi_va) {
@@ -1031,7 +1031,7 @@ pub fn helper_create_palm_rejection_delay_zone(
     rect_va: u64,
     fg_only: i32,
     out_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_id_va != 0u64 && !write_guest_u32_io(out_id_va, 0u32) { return E_POINTER_U32 }
     if visual_va == 0u64 || out_id_va == 0u64 || rect_va == 0u64 { return E_INVALIDARG_U32 }
     let iv = match palm_qi_interface(mut state, visual_va, IID_IVISUAL_BYTES) { .Ok(p) => p, .Err(hr) => { return hr } }
@@ -1057,7 +1057,7 @@ pub fn helper_create_palm_rejection_delay_zone_vp(
     vp_rect_va: u64,
     fg_only: i32,
     out_id_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_id_va != 0u64 && !write_guest_u32_io(out_id_va, 0u32) { return E_POINTER_U32 }
     if visual_va == 0u64 || rect_va == 0u64 || vp_visual_va == 0u64 || vp_rect_va == 0u64 || out_id_va == 0u64 {
         return E_INVALIDARG_U32

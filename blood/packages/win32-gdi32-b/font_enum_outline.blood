@@ -119,7 +119,7 @@ pub fn enum_face_build_record(f: EnumFace, charset: u8, script: u16, wide: bool)
     EnumRecord { kind: f.kind, log: move log, metrics: move metrics }
 }
 
-priv fn read_bounded_font_name(addr: u64, count: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+priv fn read_bounded_font_name(addr: u64, count: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units: Vec<u16> = []
     let raw: Vec<u8> = []
     for i in 0u64..count {
@@ -170,7 +170,7 @@ priv fn enum_fonts_impl(
     wide: bool,
     extended: bool,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if callback == 0u64 || flags != 0u32 {
         return font_bad_param()
     }
@@ -320,19 +320,19 @@ priv fn enum_fonts_impl(
     ret
 }
 
-pub fn gdi_enum_font_families_ex_w(mut s: Gdi32BState, hdc: u64, logfont: u64, callback: u64, param: i64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_enum_font_families_ex_w(mut s: Gdi32BState, hdc: u64, logfont: u64, callback: u64, param: i64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     enum_fonts_impl(mut s, hdc, logfont, callback, param, true, true, flags)
 }
 
-pub fn gdi_enum_font_families_ex_a(mut s: Gdi32BState, hdc: u64, logfont: u64, callback: u64, param: i64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_enum_font_families_ex_a(mut s: Gdi32BState, hdc: u64, logfont: u64, callback: u64, param: i64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     enum_fonts_impl(mut s, hdc, logfont, callback, param, false, true, flags)
 }
 
-pub fn gdi_enum_font_families_w(mut s: Gdi32BState, hdc: u64, family: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_enum_font_families_w(mut s: Gdi32BState, hdc: u64, family: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     enum_fonts_impl(mut s, hdc, family, callback, param, true, false, 0u32)
 }
 
-pub fn gdi_enum_font_families_a(mut s: Gdi32BState, hdc: u64, family: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_enum_font_families_a(mut s: Gdi32BState, hdc: u64, family: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     enum_fonts_impl(mut s, hdc, family, callback, param, false, false, 0u32)
 }
 
@@ -389,7 +389,7 @@ priv fn glyph_metrics_new(bx: f64, by: f64, bw: f64, bh: f64, adv: f64, a: f64, 
     })
 }
 
-priv fn wr_glyph_metrics(addr: u64, gm: GlyphMetrics) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wr_glyph_metrics(addr: u64, gm: GlyphMetrics) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !span_ok(addr, 20u64) { return false }
     let _ = wr_u32(addr, gm.width)
     let _ = wr_u32(addr + 4u64, gm.height)
@@ -717,7 +717,7 @@ priv fn draw_glyph_bitmap(
     mode: u32,
     out: u64,
     size: u32,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let w = gm.width.to_u64()
     let h = gm.height.to_u64()
     let mono = mode == 1u32
@@ -768,7 +768,7 @@ pub fn gdi_get_glyph_outline_w(
     buffer: u64,
     matrix: u64,
     ignore_rotation: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !span_ok(matrix, 16u64) || !span_ok(metrics, 20u64) { return GDI_ERROR }
     let .Some(lay) = selected_layout(s, hdc) else { return GDI_ERROR }
     let font = move lay.font
@@ -798,7 +798,7 @@ priv fn glyph_outline_face(
     metrics: u64,
     size: u32,
     buffer: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(fi) = Gdi32BHost.font_face_info(face) else { return GDI_ERROR }
     let glyph: u16 = if (format & 0x80u32) != 0u32 {
         code
@@ -865,7 +865,7 @@ pub fn gdi_get_glyph_outline_a(
     buffer: u64,
     matrix: u64,
     ignore_rotation: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if matrix == 0u64 { return GDI_ERROR }
     let code = if (format & 0x80u32) == 0u32 {
         let cp = gdi_get_code_page(s, hdc)

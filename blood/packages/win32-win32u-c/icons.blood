@@ -133,7 +133,7 @@ pub fn icons_is_animation_frame(state: Win32uCState, handle: u64) -> bool {
 
 priv fn icons_read_res_id(
     value_va: u64,
-) -> Result<IconResId, u32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Result<IconResId, u32> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 {
         return .Ok(IconResId { is_int: true, int_id: 0u16, name: "" })
     }
@@ -165,7 +165,7 @@ priv fn fn_nt_user_find_existing_cursor_icon(
     module_va: u64,
     _res_name_va: u64,
     descriptor: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let mod_name: str = match icons_read_res_id(module_va) {
         .Ok(r) if !r.is_int => move r.name
         .Ok(_) => return 0u64
@@ -203,6 +203,21 @@ pub fn icons_install(
     icon_override: Option<bool>,
     animation_frame: bool,
 ) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        icons_install_io(mut state, handle, module_va, name_va, desc_va, icon_override, animation_frame)
+    }
+}
+
+/// `icons_install` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn icons_install_io(
+    mut state: Win32uCState,
+    handle: u64,
+    module_va: u64,
+    name_va: u64,
+    desc_va: u64,
+    icon_override: Option<bool>,
+    animation_frame: bool,
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let base_is_icon: bool = match state.icon_entries.get_view(handle) {
         .Some(.Empty(b)) => b
         _ => return .Err(ERR_INVALID_CURSOR_HANDLE)
@@ -362,9 +377,9 @@ priv fn fn_nt_user_set_cursor_icon_data(
     module_va: u64,
     name_va: u64,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let last = get_last_error()
-    match icons_install(mut state, handle, module_va, name_va, desc_va, .None, false) {
+    match icons_install_io(mut state, handle, module_va, name_va, desc_va, .None, false) {
         .Ok(()) => {
             set_last_error(last)
             WIN_TRUE
@@ -376,7 +391,7 @@ priv fn fn_nt_user_set_cursor_icon_data(
 priv fn icons_check_out_us(
     va: u64,
     text_units: u64,
-) -> Option<(u16, u64)> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<(u16, u64)> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Some((0u16, 0u64)) }
     if !valid_guest(va, 16u64, false) || !valid_guest(va, 16u64, true) { return .None }
     let .Some(hdr) = rd_bytes(va, 16u64) else { return .None }
@@ -393,7 +408,7 @@ priv fn icons_write_us_units(
     max_len: u16,
     buf_va: u64,
     units: [u16],
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return }
     let take = min_u64(units.len(), (max_len / 2u16).to_u64())
     for i in 0u64..take {
@@ -410,6 +425,18 @@ pub fn icons_info(
     module_va: u64,
     resource_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        icons_info_io(handle, output_va, module_va, resource_va)
+    }
+}
+
+/// `icons_info` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn icons_info_io(
+    handle: u64,
+    output_va: u64,
+    module_va: u64,
+    resource_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let origin = Win32uCHost.cursor_image_origin(handle)
     let mod_units: Vec<u16> = match origin {
         .Some(o) => win32_rt_base.utf8_to_utf16_units(o.module)

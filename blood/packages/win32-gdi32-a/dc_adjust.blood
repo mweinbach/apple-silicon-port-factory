@@ -182,7 +182,7 @@ pub fn apply_color_adjustment(adj: ColorAdjustment, pixel: [u8; 4]) -> [u8; 4] {
 pub fn gdi_get_color_adjustment(
     mut state: Gdi32AState,
     hdc: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 24u64, true) {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -212,7 +212,7 @@ pub fn gdi_get_color_adjustment(
 pub fn gdi_set_color_adjustment(
     mut state: Gdi32AState,
     hdc: u64, in_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(in_va, 24u64, false) {
         set_last_error(ERR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -259,7 +259,7 @@ priv fn map_rect_xform(xf: XForm, r: GdiRect) -> GdiRect {
 pub fn gdi_set_bounds_rect(
     mut state: Gdi32AState,
     hdc: u64, input_va: u64, flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if (flags & (DCB_ENABLE | DCB_DISABLE)) == (DCB_ENABLE | DCB_DISABLE) { return 0u32 }
     let input_rc: Option<GdiRect> = if (flags & DCB_ACCUMULATE) != 0u32 && input_va != 0u64 {
         if !guest_buffer(input_va, 16u64, false) { return 0u32 }
@@ -294,7 +294,7 @@ pub fn gdi_set_bounds_rect(
 pub fn gdi_get_bounds_rect(
     mut state: Gdi32AState,
     hdc: u64, out_va: u64, flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if out_va != 0u64 && !guest_buffer(out_va, 16u64, true) { return 0u32 }
     if !ensure_dc(mut state, hdc) { return 0u32 }
     let .Some(dc) = state.dcs.remove(hdc) else { return 0u32 }
@@ -336,11 +336,11 @@ priv fn batch_eligible(bm: BitmapData) -> bool {
     bm.bpp == 32u16 && !bm.is_dib && !bm.external && bm.borrowed_hdc == 0u64 && bm.masks.is_none()
 }
 
-pub fn batch_flush_all(mut state: Gdi32AState) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn batch_flush_all(mut state: Gdi32AState) needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let _ = batch_flush_for(mut state, 0u64)
 }
 
-pub fn batch_flush_for(mut state: Gdi32AState, only_tid: u64) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn batch_flush_for(mut state: Gdi32AState, only_tid: u64) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.batch_pixels.is_empty() { return true }
     if only_tid != 0u64 && state.batch_owner != only_tid { return true }
     let ok = true
@@ -366,7 +366,7 @@ pub fn batch_flush_for(mut state: Gdi32AState, only_tid: u64) -> bool needs { po
 pub fn batch_enqueue_pixel(
     mut state: Gdi32AState,
     hdc: u64, x: i32, y: i32, color: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let tid = current_tid()
     let limit = state.batch_limits.lookup(tid) ?? DEFAULT_BATCH_LIMIT
     if limit <= 1u32 { return false }
@@ -404,16 +404,16 @@ pub fn batch_enqueue_pixel(
     true
 }
 
-pub fn gdi_flush(mut state: Gdi32AState) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_flush(mut state: Gdi32AState) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if batch_flush_for(mut state, current_tid()) { WIN32_TRUE } else { WIN32_FALSE }
 }
 
-pub fn gdi_get_batch_limit(mut state: Gdi32AState) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_batch_limit(mut state: Gdi32AState) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     state.batch_limits.lookup(current_tid()) ?? DEFAULT_BATCH_LIMIT
 }
 
-pub fn gdi_set_batch_limit(mut state: Gdi32AState, limit_in: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_batch_limit(mut state: Gdi32AState, limit_in: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     let tid = current_tid()
     let prev = state.batch_limits.lookup(tid) ?? DEFAULT_BATCH_LIMIT

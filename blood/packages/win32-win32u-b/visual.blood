@@ -108,12 +108,12 @@ pub fn sink_screen_transform_array(
     ]
 }
 
-priv fn vis_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+priv fn vis_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if va == 0u64 || !guest_io_ok(va, 8u64, false) { return .None }
     rd_u64(va)
 }
 
-priv fn vis_read_point(va: u64) -> Option<Point> needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+priv fn vis_read_point(va: u64) -> Option<Point> needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if va == 0u64 || !guest_io_ok(va, 8u64, false) { return .None }
     let buf = rd_bytes(va, 8u64)?
     let bv = buf.view_of()
@@ -180,7 +180,7 @@ priv fn hit_test_sink_at_point(
 
 priv fn fn_nt_user_add_visual_identifier(
     mut state: Win32uBState, sink_handle: u64, luid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let .Some(vis_luid) = vis_read_u64(luid_va) else { return fail_bool(ERR_NOACCESS) }
     let sink_id = match sink_resolve_read(state, sink_handle) {
         .Ok(id) => id
@@ -199,7 +199,7 @@ priv fn fn_nt_user_add_visual_identifier(
 
 priv fn fn_nt_user_remove_visual_identifier(
     mut state: Win32uBState, luid_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let .Some(vis_luid) = vis_read_u64(luid_va) else { return fail_bool(ERR_NOACCESS) }
     let .Some(entry) = state.visuals.remove(vis_luid) else { return fail_bool(ERR_NOT_FOUND) }
     sink_release_extra(mut state, entry.sink_id)
@@ -213,7 +213,7 @@ priv fn vis_valid_dst(va: u64, byte_len: u64) -> bool needs { Win32uBHost } {
 priv fn map_points_common(
     state: Win32uBState, by_handles: bool,
     from_arg: u64, to_arg: u64, count: u32, src_va: u64, dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let byte_len = count.to_u64() << 3u64
     if byte_len > VIS_MAX_MAP_BYTES { return fail_bool(ERR_NOT_ENOUGH_MEMORY) }
     if byte_len == 0u64 { return WIN_TRUE }
@@ -304,20 +304,20 @@ priv fn map_points_common(
 
 priv fn fn_nt_user_map_points_by_visual_identifier(
     state: Win32uBState, from_va: u64, to_va: u64, count: u32, src_va: u64, dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     map_points_common(state, false, from_va, to_va, count, src_va, dst_va)
 }
 
 priv fn fn_nt_map_visual_relative_points(
     state: Win32uBState, from_h: u64, to_h: u64, count: u32, src_va: u64, dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     map_points_common(state, true, from_h, to_h, count, src_va, dst_va)
 }
 
 priv fn fn_nt_user_composition_input_sink_luid_from_point(
     state: Win32uBState, flags: u32, pt_va: u64,
     out_luid_va: u64, out_hwnd_va: u64, out_xf_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 && flags != 6u32 { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(screen_pt) = vis_read_point(pt_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
     if out_luid_va == 0u64 || (out_luid_va & 3u64) != 0u64 || !guest_io_ok(out_luid_va, 8u64, true) {
@@ -346,7 +346,7 @@ priv fn fn_nt_user_composition_input_sink_luid_from_point(
 
 priv fn fn_nt_user_composition_input_sink_view_instance_id_from_point(
     state: Win32uBState, pt_va: u64, out_view_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let .Some(screen_pt) = vis_read_point(pt_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(hit) = hit_test_sink_at_point(state, screen_pt) else { return WIN_FALSE }
     if out_view_va == 0u64 || !guest_io_ok(out_view_va, 4u64, true) || !wr_u32(out_view_va, hit.view_id) {

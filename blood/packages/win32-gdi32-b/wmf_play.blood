@@ -123,14 +123,14 @@ priv fn wmf_owned_remove(mut owned: Vec<u64>, h: u64) {
     for i in 0u64..out.len() { owned.push(out[i]) }
 }
 
-priv fn wmf_slot_get(table: u64, count: u64, index: u16) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+priv fn wmf_slot_get(table: u64, count: u64, index: u16) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if index.to_u64() >= count { return .Err(ERR_INVALID_DATA) }
     let .Some(h) = rd_u64(table + index.to_u64() * 8u64) else { return .Err(ERR_INVALID_DATA) }
     if h == 0u64 { return .Err(ERR_INVALID_DATA) }
     .Ok(h)
 }
 
-priv fn wmf_slot_add(mut s: Gdi32BState, table: u64, count: u64, h: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_slot_add(mut s: Gdi32BState, table: u64, count: u64, h: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if h == 0u64 { return .Err(0u32) }
     let start = match wmf_find_frame(s, table) {
         .Some(fi) => if s.wmf_frames[fi].enumerating { 0u64 } else { s.wmf_frames[fi].next_slot }
@@ -159,7 +159,7 @@ priv fn wmf_slot_add(mut s: Gdi32BState, table: u64, count: u64, h: u64) -> Resu
     .Ok(())
 }
 
-priv fn wmf_slot_delete(mut s: Gdi32BState, table: u64, count: u64, index: u16) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_slot_delete(mut s: Gdi32BState, table: u64, count: u64, index: u16) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let h = match wmf_slot_get(table, count, index) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -350,7 +350,7 @@ priv fn wmf_region(p: [u8]) -> Result<u64, u32> needs { Gdi32BHost } {
     .Ok(Gdi32BHost.create_region_from_rects(rects.view_of()))
 }
 
-priv fn wmf_text(mut s: Gdi32BState, hdc: u64, op: u16, p: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_text(mut s: Gdi32BState, hdc: u64, op: u16, p: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if op == 0x0521u16 {
         let count = match wp_word(p, 0u64) {
             .Ok(v) => v.to_u64()
@@ -434,7 +434,7 @@ priv fn wmf_text(mut s: Gdi32BState, hdc: u64, op: u16, p: [u8]) -> Result<(), u
     if ok != 0i32 { .Ok(()) } else { .Err(0u32) }
 }
 
-priv fn wmf_bitmap(mut s: Gdi32BState, hdc: u64, table: u64, count: u64, op: u16, p: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_bitmap(mut s: Gdi32BState, hdc: u64, table: u64, count: u64, op: u16, p: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if op == 0x0940u16 && p.len() == 18u64 {
         let rop = match wp_long(p, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
         let args = GdiCallArgs {
@@ -541,7 +541,7 @@ priv fn wmf_apply_n_shorts(hdc: u64, gop: u32, p: [u8], n: u64, nz: bool) -> Res
     wmf_call_req(r, ok)
 }
 
-priv fn wmf_apply_create(mut s: Gdi32BState, hdc: u64, table: u64, count: u64, op: u16, p: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_apply_create(mut s: Gdi32BState, hdc: u64, table: u64, count: u64, op: u16, p: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if op == 0x01F0u16 {
         let idx = match wp_word(p, 0u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
         return wmf_slot_delete(mut s, table, count, idx)
@@ -600,7 +600,7 @@ priv fn wmf_apply_create(mut s: Gdi32BState, hdc: u64, table: u64, count: u64, o
     .Err(ERR_NOT_SUPPORTED)
 }
 
-priv fn wmf_apply(mut s: Gdi32BState, hdc: u64, table: u64, count: u64, op: u16, p: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_apply(mut s: Gdi32BState, hdc: u64, table: u64, count: u64, op: u16, p: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if op == 0u16 {
         return if p.is_empty() { .Ok(()) } else { .Err(ERR_INVALID_DATA) }
     }
@@ -755,7 +755,7 @@ priv fn wmf_apply(mut s: Gdi32BState, hdc: u64, table: u64, count: u64, op: u16,
     }
 }
 
-priv fn wmf_play_impl(mut s: Gdi32BState, hdc: u64, hmf: u64, has_cb: bool, cb: u64, data: i64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn wmf_play_impl(mut s: Gdi32BState, hdc: u64, hmf: u64, has_cb: bool, cb: u64, data: i64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if hdc != 0u64 || !has_cb {
         let ty = lookup_object_type(s, hdc)
         if ty != OBJ_DC && ty != OBJ_MEMDC { return .Err(ERR_INVALID_HANDLE) }
@@ -913,15 +913,15 @@ priv fn wmf_play_impl(mut s: Gdi32BState, hdc: u64, hmf: u64, has_cb: bool, cb: 
     result
 }
 
-pub fn gdi_enum_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64, callback: u64, data: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_enum_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64, callback: u64, data: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     wmf_complete(wmf_play_impl(mut s, hdc, hmf, true, callback, data))
 }
 
-pub fn gdi_play_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_play_meta_file(mut s: Gdi32BState, hdc: u64, hmf: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     wmf_complete(wmf_play_impl(mut s, hdc, hmf, false, 0u64, 0i64))
 }
 
-pub fn gdi_play_meta_file_record(mut s: Gdi32BState, hdc: u64, handles: u64, record: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_play_meta_file_record(mut s: Gdi32BState, hdc: u64, handles: u64, record: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let ty = lookup_object_type(s, hdc)
     if ty != OBJ_DC && ty != OBJ_MEMDC {
         let _ = wmf_fail(ERR_INVALID_HANDLE)

@@ -52,6 +52,13 @@ pub fn font_bad_param() -> i32 needs { port_guest_mem.GuestMemSys } {
 }
 
 pub fn gdi_translate_charset_info(src: u64, info: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        gdi_translate_charset_info_io(src, info, flags)
+    }
+}
+
+/// `gdi_translate_charset_info` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn gdi_translate_charset_info_io(src: u64, info: u64, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let value = if flags == 1u32 || flags == 2u32 {
         (src & 0xFFFF_FFFFu64).to_u32()
     } else if flags == 3u32 {
@@ -150,7 +157,7 @@ pub fn font_face_signature(face: u64) -> [u32; 6] needs { Gdi32BHost } {
     fs
 }
 
-pub fn gdi_get_text_charset_info(s: Gdi32BState, hdc: u64, fs: u64, _flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_text_charset_info(s: Gdi32BState, hdc: u64, fs: u64, _flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return DEFAULT_CHARSET.to_u32() }
     if fs != 0u64 {
         if !span_ok(fs, 24u64) {
@@ -171,7 +178,7 @@ pub fn gdi_get_text_charset_info(s: Gdi32BState, hdc: u64, fs: u64, _flags: u32)
     lay.font.charset.to_u32()
 }
 
-pub fn gdi_get_rasterizer_caps(status: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_rasterizer_caps(status: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if size < 6u32 || !span_ok(status, 6u64) {
         return font_bad_param()
     }
@@ -198,7 +205,7 @@ priv fn bind_created_font_from_lf92(mut s: Gdi32BState, handle: u64, lf92: [u8])
     }
 }
 
-priv fn create_font_ex_impl(mut s: Gdi32BState, input: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn create_font_ex_impl(mut s: Gdi32BState, input: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let vector: u64 = if wide { 348u64 } else { 188u64 }
     if !span_ok(input, vector + 72u64) {
         let _ = font_bad_param()
@@ -320,15 +327,15 @@ pub fn design_axes_valid(table: [u8], requested: [i32]) -> bool {
     true
 }
 
-pub fn gdi_create_font_indirect_ex_a(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_create_font_indirect_ex_a(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     create_font_ex_impl(mut s, input, false)
 }
 
-pub fn gdi_create_font_indirect_ex_w(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_create_font_indirect_ex_w(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     create_font_ex_impl(mut s, input, true)
 }
 
-pub fn gdi_get_aspect_ratio_filter_ex(s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_aspect_ratio_filter_ex(s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !span_ok(out, 8u64) { return font_bad_param() }
     let .Some(dc) = lookup_dc_snapshot(s, hdc) else {
         set_last_error(ERR_INVALID_HANDLE)
@@ -392,7 +399,7 @@ pub fn gdi_set_text_justification(mut s: Gdi32BState, hdc: u64, extra: i32, brea
     if Gdi32BHost.dc_set_text_justification(hdc, be, br) { 1i32 } else { 0i32 }
 }
 
-priv fn poly_text_out_impl(mut s: Gdi32BState, hdc: u64, records: u64, count: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn poly_text_out_impl(mut s: Gdi32BState, hdc: u64, records: u64, count: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if count < 0i32 { return font_bad_param() }
     let c = count.to_u64()
     let .Some(total) = checked_mul64(c, 56u64) else { return font_bad_param() }
@@ -416,11 +423,11 @@ priv fn poly_text_out_impl(mut s: Gdi32BState, hdc: u64, records: u64, count: i3
     1i32
 }
 
-pub fn gdi_poly_text_out_a(mut s: Gdi32BState, hdc: u64, records: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_poly_text_out_a(mut s: Gdi32BState, hdc: u64, records: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     poly_text_out_impl(mut s, hdc, records, count, false)
 }
 
-pub fn gdi_poly_text_out_w(mut s: Gdi32BState, hdc: u64, records: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_poly_text_out_w(mut s: Gdi32BState, hdc: u64, records: u64, count: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     poly_text_out_impl(mut s, hdc, records, count, true)
 }
 
@@ -479,7 +486,7 @@ pub fn gdi_get_font_data(
     offset: u32,
     buffer: u64,
     length: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return GDI_ERROR }
     let tag_be = tag_le_to_be(table)
     let is_ttcf = tag_be == make_tag_be(116u8, 116u8, 99u8, 102u8)
@@ -531,7 +538,7 @@ pub fn gdi_get_font_data(
     res
 }
 
-pub fn gdi_get_font_unicode_ranges(s: Gdi32BState, hdc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_font_unicode_ranges(s: Gdi32BState, hdc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return 0u32 }
     let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0u32 }
     let bits_opt = Gdi32BHost.font_face_coverage(face)
@@ -623,7 +630,7 @@ priv fn char_abc_widths_impl(
     chars_guest: u64,
     flags: u32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
     let indexed = (flags & ABC_INDICES) != 0u32
     let has_chars = chars_slice.is_some() || chars_guest != 0u64
@@ -732,7 +739,7 @@ priv fn char_abc_widths_impl(
     if ok { 1i32 } else { 0i32 }
 }
 
-priv fn ansi_abc_impl(s: Gdi32BState, hdc: u64, first: u32, last: u32, flags: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn ansi_abc_impl(s: Gdi32BState, hdc: u64, first: u32, last: u32, flags: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
     let .Some(chars) = font_ansi_range(font_code_page(lay.font.charset), first, last) else {
         return font_bad_param()
@@ -740,27 +747,27 @@ priv fn ansi_abc_impl(s: Gdi32BState, hdc: u64, first: u32, last: u32, flags: u3
     char_abc_widths_impl(s, hdc, 0u32, chars.len().to_u32(), .Some(chars.view_of()), 0u64, flags, out)
 }
 
-pub fn gdi_get_char_abc_widths_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_abc_widths_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     ansi_abc_impl(s, hdc, first, last, ABC_INT, out)
 }
 
-pub fn gdi_get_char_abc_widths_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_abc_widths_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     char_abc_widths_impl(s, hdc, first, last, .None, 0u64, ABC_INT, out)
 }
 
-pub fn gdi_get_char_abc_widths_float_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_abc_widths_float_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     ansi_abc_impl(s, hdc, first, last, 0u32, out)
 }
 
-pub fn gdi_get_char_abc_widths_float_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_abc_widths_float_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     char_abc_widths_impl(s, hdc, first, last, .None, 0u64, 0u32, out)
 }
 
-pub fn gdi_get_char_abc_widths_i(s: Gdi32BState, hdc: u64, first: u32, count: u32, glyphs: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_abc_widths_i(s: Gdi32BState, hdc: u64, first: u32, count: u32, glyphs: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     char_abc_widths_impl(s, hdc, first, count, .None, glyphs, ABC_INT | ABC_INDICES, out)
 }
 
-pub fn gdi_get_char_width_info(s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_width_info(s: Gdi32BState, hdc: u64, info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !span_ok(info, 12u64) { return font_bad_param() }
     let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
     let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0i32 }
@@ -898,7 +905,7 @@ pub fn font_kerning_pairs(face: u64, ansi_cp: Option<u32>) -> Option<Vec<KernPai
     .Some(move pairs)
 }
 
-priv fn get_kerning_impl(s: Gdi32BState, hdc: u64, count: u32, out: u64, ansi: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn get_kerning_impl(s: Gdi32BState, hdc: u64, count: u32, out: u64, ansi: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if count == 0u32 && out != 0u64 {
         let _ = font_bad_param()
         return 0u32
@@ -929,11 +936,11 @@ priv fn get_kerning_impl(s: Gdi32BState, hdc: u64, count: u32, out: u64, ansi: b
     n.to_u32()
 }
 
-pub fn gdi_get_kerning_pairs_w(s: Gdi32BState, hdc: u64, count: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_kerning_pairs_w(s: Gdi32BState, hdc: u64, count: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     get_kerning_impl(s, hdc, count, out, false)
 }
 
-pub fn gdi_get_kerning_pairs_a(s: Gdi32BState, hdc: u64, count: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_kerning_pairs_a(s: Gdi32BState, hdc: u64, count: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     get_kerning_impl(s, hdc, count, out, true)
 }
 
@@ -1068,7 +1075,7 @@ priv fn build_outline_text_metrics(face: u64, tm: TextMetricW, wide: bool) -> Op
     .Some(move out)
 }
 
-priv fn outline_metrics_impl(s: Gdi32BState, hdc: u64, size: u32, out: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn outline_metrics_impl(s: Gdi32BState, hdc: u64, size: u32, out: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return 0u32 }
     let .Some(tm) = Gdi32BHost.get_text_metrics_w(hdc) else { return 0u32 }
     let .Some(face) = Gdi32BHost.font_open_face(lay.font) else { return 0u32 }
@@ -1106,11 +1113,11 @@ priv fn outline_metrics_impl(s: Gdi32BState, hdc: u64, size: u32, out: u64, wide
     copied.to_u32()
 }
 
-pub fn gdi_get_outline_text_metrics_a(s: Gdi32BState, hdc: u64, size: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_outline_text_metrics_a(s: Gdi32BState, hdc: u64, size: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     outline_metrics_impl(s, hdc, size, out, false)
 }
 
-pub fn gdi_get_outline_text_metrics_w(s: Gdi32BState, hdc: u64, size: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_outline_text_metrics_w(s: Gdi32BState, hdc: u64, size: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     outline_metrics_impl(s, hdc, size, out, true)
 }
 
@@ -1197,7 +1204,7 @@ priv fn etm_metrics_face(face: u64, dpi: i32) -> Option<[i16; 26]> needs { Gdi32
     ])
 }
 
-pub fn gdi_get_etm(s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_etm(s: Gdi32BState, hdc: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !span_ok(out, 52u64) { return font_bad_param() }
     let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
     let dpi = Gdi32BHost.get_device_caps(hdc, 90i32)

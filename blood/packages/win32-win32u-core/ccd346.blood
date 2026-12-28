@@ -62,7 +62,7 @@ priv fn ccd_rates_equal(an: u32, ad: u32, bn: u32, bd: u32) -> bool {
     ad != 0u32 && bd != 0u32 && (an.to_u64() * bd.to_u64()) == (bn.to_u64() * ad.to_u64())
 }
 
-priv fn ccd_probe_read_u32_rw(va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+priv fn ccd_probe_read_u32_rw(va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 || !valid_io(va, 4u64, true) { return .Err(NT_ACCESS_VIOLATION) }
     let .Some(v) = rd_u32(va) else { return .Err(NT_ACCESS_VIOLATION) }
     .Ok(v)
@@ -75,7 +75,7 @@ priv fn ccd_probe_writable_aligned(va: u64, len: u64, align: u64) -> i32 needs {
     NT_SUCCESS
 }
 
-priv fn ccd_write_u32(va: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+priv fn ccd_write_u32(va: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if !valid_io(va, 4u64, true) || !wr_u32(va, val) { NT_ACCESS_VIOLATION } else { NT_SUCCESS }
 }
 
@@ -346,7 +346,7 @@ priv fn fn_nt_user_functionalize_display_config(
     state_token_va: u64,
     broker_handle: u64,
     out_topo_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let count = match ccd_probe_read_u32_rw(num_paths_va) {
         .Ok(n) => n
         .Err(st) => { return st }
@@ -403,7 +403,7 @@ pub fn functionalize_display_config(
     state_token_va: u64,
     broker_handle: u64,
     out_topo_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let st = fn_nt_user_functionalize_display_config(
         flags, num_paths_va, paths_va, state_token_va, broker_handle, out_topo_va,
     )

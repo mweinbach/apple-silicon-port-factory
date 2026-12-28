@@ -33,7 +33,7 @@ pub fn masks_valid(m: ChannelMasks, bpp: u16) -> bool {
     true
 }
 
-pub fn masks_parse_guest(info_va: u64, bpp: u16) -> Option<ChannelMasks> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn masks_parse_guest(info_va: u64, bpp: u16) -> Option<ChannelMasks> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if (bpp != 16u16 && bpp != 32u16) || !guest_buffer(info_va, 52u64, false) { return .None }
     let .Some(r) = rd_u32(info_va + 40u64) else { return .None }
     let .Some(g) = rd_u32(info_va + 44u64) else { return .None }
@@ -205,12 +205,12 @@ pub fn bm_row_offset(bm: BitmapData, y: u64) -> Option<u64> {
     if off < bm.byte_len { .Some(off) } else { .None }
 }
 
-priv fn bm_read_byte(bm: BitmapData, off: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+priv fn bm_read_byte(bm: BitmapData, off: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if off >= bm.byte_len { return .None }
     if bm.external { rd_u8(bm.guest_ptr + off) } else { .Some(bm.owned_bits[off]) }
 }
 
-priv fn bm_write_byte(mut bm: BitmapData, off: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn bm_write_byte(mut bm: BitmapData, off: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if off >= bm.byte_len { return false }
     if bm.external {
         wr_u8(bm.guest_ptr + off, v)
@@ -220,7 +220,7 @@ priv fn bm_write_byte(mut bm: BitmapData, off: u64, v: u8) -> bool needs { port_
     }
 }
 
-pub fn bm_read_row(bm: BitmapData, off: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+pub fn bm_read_row(bm: BitmapData, off: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if off + len > bm.byte_len { return .None }
     if bm.external {
         rd_bytes(bm.guest_ptr + off, len)
@@ -231,7 +231,7 @@ pub fn bm_read_row(bm: BitmapData, off: u64, len: u64) -> Option<Vec<u8>> needs 
     }
 }
 
-pub fn bm_write_row(mut bm: BitmapData, off: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn bm_write_row(mut bm: BitmapData, off: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if off + data.len() > bm.byte_len { return false }
     if bm.external {
         wr_bytes(bm.guest_ptr + off, data)
@@ -241,7 +241,7 @@ pub fn bm_write_row(mut bm: BitmapData, off: u64, data: [u8]) -> bool needs { po
     }
 }
 
-pub fn bm_index_at(bm: BitmapData, x: u64, y: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+pub fn bm_index_at(bm: BitmapData, x: u64, y: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x >= bm.width || (bm.bpp != 1u16 && bm.bpp != 4u16 && bm.bpp != 8u16) { return .None }
     let bpp = bm.bpp.to_u64()
     let .Some(row) = bm_row_offset(bm, y) else { return .None }
@@ -252,7 +252,7 @@ pub fn bm_index_at(bm: BitmapData, x: u64, y: u64) -> Option<u8> needs { port_gu
     .Some((byte >> shift) & mask)
 }
 
-pub fn bm_set_index(mut bm: BitmapData, x: u64, y: u64, idx: u8) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn bm_set_index(mut bm: BitmapData, x: u64, y: u64, idx: u8) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x >= bm.width || (bm.bpp != 1u16 && bm.bpp != 4u16 && bm.bpp != 8u16) { return false }
     let bpp = bm.bpp.to_u64()
     let .Some(row) = bm_row_offset(bm, y) else { return false }
@@ -264,7 +264,7 @@ pub fn bm_set_index(mut bm: BitmapData, x: u64, y: u64, idx: u8) -> bool needs {
     bm_write_byte(mut bm, off, next)
 }
 
-pub fn bm_get_rgba(bm: BitmapData, x: i32, y: i32) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys } {
+pub fn bm_get_rgba(bm: BitmapData, x: i32, y: i32) -> Option<[u8; 4]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x < 0i32 || y < 0i32 { return .None }
     let ux = x.to_u64()
     let uy = y.to_u64()
@@ -323,7 +323,7 @@ pub fn bm_get_rgba(bm: BitmapData, x: i32, y: i32) -> Option<[u8; 4]> needs { po
     }
 }
 
-pub fn bm_set_rgba(mut bm: BitmapData, x: i32, y: i32, rgba: [u8; 4]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn bm_set_rgba(mut bm: BitmapData, x: i32, y: i32, rgba: [u8; 4]) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x < 0i32 || y < 0i32 { return false }
     let ux = x.to_u64()
     let uy = y.to_u64()
@@ -454,7 +454,7 @@ pub fn checkin_bitmap(
 pub fn clone_bitmap_snapshot(
     mut state: Gdi32AState,
     hbm: u64,
-) -> Option<BitmapData> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<BitmapData> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(lease) = checkout_bitmap(mut state, hbm, true) else { return .None }
     let ok = bm_valid_pixels(lease.bm, false)
     let snap: Option<BitmapData> = if ok {
@@ -501,7 +501,7 @@ pub struct DibLayout {
     pub palette_len: u64
 }
 
-pub fn dib_header_size(info_va: u64, limit: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn dib_header_size(info_va: u64, limit: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if limit < 4u64 || !guest_buffer(info_va, 4u64, false) { return .None }
     let .Some(sz) = rd_u32(info_va) else { return .None }
     let s = sz.to_u64()
@@ -512,7 +512,7 @@ pub fn dib_header_size(info_va: u64, limit: u64) -> Option<u64> needs { port_gue
     .Some(s)
 }
 
-pub fn dib_dimensions(info_va: u64, header: u64) -> Option<(i32, i32, u16, u16)> needs { port_guest_mem.GuestMemSys } {
+pub fn dib_dimensions(info_va: u64, header: u64) -> Option<(i32, i32, u16, u16)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if header == 12u64 {
         let .Some(w) = rd_u16(info_va + 4u64) else { return .None }
         let .Some(h) = rd_u16(info_va + 6u64) else { return .None }
@@ -529,7 +529,7 @@ pub fn dib_dimensions(info_va: u64, header: u64) -> Option<(i32, i32, u16, u16)>
 
 pub fn dib_layout_parse(
     info_va: u64, usage: u32, limit: u64, transfer: bool,
-) -> Option<DibLayout> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<DibLayout> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if usage > 1u32 { return .None }
     let .Some(header) = dib_header_size(info_va, limit) else { return .None }
     let .Some((w, h, planes, bpp)) = dib_dimensions(info_va, header) else { return .None }
@@ -599,7 +599,7 @@ pub fn dib_input_size(layout: DibLayout, rows: u64) -> Option<u64> {
 
 pub fn packed_dib_size(
     info_va: u64, usage: u32, max_size: u32,
-) -> Option<(u64, DibLayout)> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<(u64, DibLayout)> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let limit = if max_size == 0u32 { std.u64.MAX } else { max_size.to_u64() }
     let .Some(layout) = dib_layout_parse(info_va, usage, limit, false) else { return .None }
     let .Some(rb) = dib_row_bytes(layout, layout.height) else { return .None }
@@ -616,7 +616,7 @@ pub fn packed_dib_size(
 pub fn create_internal_bitmap(
     mut state: Gdi32AState,
     cx: i32, cy: i32, planes: u32, depth: u32, bits_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return 0u64 }
     if cx == 0i32 || cy == 0i32 { return stock_handle(DEFAULT_STOCK_BITMAP) }
     let uw = uabs_i32(cx)
@@ -666,7 +666,7 @@ pub fn create_internal_bitmap(
 pub fn create_compatible_bitmap_internal(
     mut state: Gdi32AState,
     hdc: u64, cx: i32, cy: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return 0u64 }
     if cx == 0i32 || cy == 0i32 { return stock_handle(DEFAULT_STOCK_BITMAP) }
     if hdc == 0u64 {
@@ -713,7 +713,7 @@ pub fn create_compatible_bitmap_internal(
 pub fn gdi_create_bitmap_indirect(
     mut state: Gdi32AState,
     bmp_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || !guest_buffer(bmp_va, 32u64, false) {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -733,7 +733,7 @@ pub fn gdi_create_bitmap_indirect(
 pub fn gdi_create_discardable_bitmap(
     mut state: Gdi32AState,
     hdc: u64, w: i32, h: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     create_compatible_bitmap_internal(mut state, hdc, w, h)
 }
 
@@ -745,7 +745,7 @@ pub fn decode_dib_source(
     rows: u64,
     info_va: u64,
     usage: u32,
-) -> Option<(BitmapData, Option<RleCoverage>)> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<(BitmapData, Option<RleCoverage>)> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(in_sz) = dib_input_size(layout, rows) else { return .None }
     if !guest_buffer(bits_va, in_sz, false) { return .None }
     let .Some(colors) = read_color_table(state, hdc, info_va, layout.header, layout.bpp, usage) else { return .None }
@@ -784,7 +784,7 @@ priv fn transfer_rows(
     rows: u64,
     cov: Option<RleCoverage>,
     icm_hdc: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if rows == 0u64
         || first + rows > src.height
         || to + rows > dst.height
@@ -832,7 +832,7 @@ pub fn gdi_set_dibits(
     mut state: Gdi32AState,
     hdc: u64, hbm: u64, start_in: u32, lines_in: u32,
     bits_va: u64, info_va: u64, usage: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     if hdc != 0u64 { let _ = ensure_dc(mut state, hdc) }
     let .Some(layout) = dib_layout_parse(info_va, usage, std.u64.MAX, true) else {
@@ -872,7 +872,7 @@ pub fn gdi_get_dibits(
     mut state: Gdi32AState,
     hdc: u64, hbm: u64, start: u32, lines: u32,
     bits_va: u64, info_va: u64, usage: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     let .Some(header) = dib_header_size(info_va, std.u64.MAX) else { return 0i32 }
     if usage > 1u32 || !guest_buffer(info_va, header, true) { return 0i32 }
@@ -1038,7 +1038,7 @@ pub fn gdi_get_dibits(
 pub fn gdi_create_dibitmap(
     mut state: Gdi32AState,
     hdc: u64, hdr_va: u64, init: u32, bits_va: u64, info_va: u64, usage: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return 0u64 }
     let .Some(sz) = dib_header_size(hdr_va, std.u64.MAX) else { return 0u64 }
     let .Some((w, h, _, _)) = dib_dimensions(hdr_va, sz) else { return 0u64 }
@@ -1098,7 +1098,7 @@ pub fn gdi_create_dibitmap(
 pub fn gdi_set_bitmap_bits(
     mut state: Gdi32AState,
     hbm: u64, cb: u32, bits_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     if bits_va == 0u64 || cb == 0u32 { return 0i32 }
     let .Some(lease) = checkout_bitmap(mut state, hbm, true) else { return 0i32 }
@@ -1147,7 +1147,7 @@ pub fn gdi_set_bitmap_bits(
 pub fn gdi_get_bitmap_dimension_ex(
     mut state: Gdi32AState,
     hbm: u64, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
     if state.bitmaps.get_view(hbm) is .Some(bm) {
@@ -1166,7 +1166,7 @@ pub fn gdi_get_bitmap_dimension_ex(
 pub fn gdi_set_bitmap_dimension_ex(
     mut state: Gdi32AState,
     hbm: u64, x: i32, y: i32, old_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     if old_va != 0u64 && !guest_buffer(old_va, 8u64, true) { return WIN32_FALSE }
     if state.bitmaps.remove(hbm) is .Some(bm) {
@@ -1197,7 +1197,7 @@ pub fn gdi_set_bitmap_dimension_ex(
 pub fn gdi_d3dkmt_create_dc_from_memory(
     mut state: Gdi32AState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed
         || !guest_buffer(desc_va, 40u64, false)
         || !guest_buffer(desc_va + 40u64, 16u64, true)
@@ -1266,7 +1266,7 @@ pub fn gdi_d3dkmt_create_dc_from_memory(
 pub fn gdi_d3dkmt_destroy_dc_from_memory(
     mut state: Gdi32AState,
     desc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     batch_flush_all(mut state)
     if !guest_buffer(desc_va, 16u64, false) { return NTSTATUS_INVALID_PARAMETER }
     let .Some(hdc) = rd_u64(desc_va) else { return NTSTATUS_INVALID_PARAMETER }

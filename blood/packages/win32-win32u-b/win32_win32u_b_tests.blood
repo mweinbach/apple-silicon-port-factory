@@ -57,15 +57,15 @@ priv const MOCK_BRUSH: u64 = 0x0008_0001u64
 priv const MOCK_TID: u32 = 42u32
 priv const MOCK_PID: u32 = 1000u32
 
-priv fn sc_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn sc_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u64(sc + off) ?? 0u64
 }
 
-priv fn sc_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn sc_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u64(sc + off, v)
 }
 
-priv fn sc_inc(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn sc_inc(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = sc_rd(sc, off) + 1u64
     sc_wr(sc, off, v)
     v
@@ -93,7 +93,7 @@ priv fn u64_to_kind(v: u64) -> NtObjKind {
     }
 }
 
-priv layer MockHost(sc: u64): Win32uBHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sc: u64): Win32uBHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
         if len == 0u64 { return true }
         if addr <= 0xFFFFu64 { return false }
@@ -505,7 +505,7 @@ priv fn call_host_i32(
     to_i32(call_host(mut state, name, a0, a1, a2, a3))
 }
 
-priv fn make_device(mut state: Win32uBState) -> u32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+priv fn make_device(mut state: Win32uBState) -> u32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     let pkt = scratch_alloc(mut state, 64u64, true)
     assert pkt != 0u64
     assert wr_u32(pkt, MOCK_ADAPTER_HANDLE)
@@ -516,7 +516,7 @@ priv fn make_device(mut state: Win32uBState) -> u32 needs { port_guest_mem.Guest
     dev
 }
 
-priv fn make_oa_named(mut state: Win32uBState, name: str, attrs: u32) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn make_oa_named(mut state: Win32uBState, name: str, attrs: u32) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = win32_rt_base.utf8_to_utf16le(name)
     let buf = scratch_bytes(mut state, units.view_of())
     let us = scratch_alloc(mut state, 16u64, true)
@@ -623,7 +623,7 @@ test "contract_tables_and_registry" {
 // ---------------------------------------------------------------------------
 
 test "non_kmt_sink_tsf_and_ntuser" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         assert sc != 0u64
@@ -706,7 +706,7 @@ test "non_kmt_sink_tsf_and_ntuser" {
 // ---------------------------------------------------------------------------
 
 test "kmt_device_alloc_paging_sync_and_context" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         provide { MockHost(sc) } {
@@ -940,7 +940,7 @@ test "kmt_device_alloc_paging_sync_and_context" {
 
 priv fn Win32uBState.destroy_with_host_via_mock(
     mut state: Win32uBState, sc: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { MockHost(sc) } {
         state.destroy_with_host()
     }
@@ -951,7 +951,7 @@ priv fn Win32uBState.destroy_with_host_via_mock(
 // ---------------------------------------------------------------------------
 
 test "kmt_display_features_props_children_vblank_dupl" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         provide { MockHost(sc) } {
@@ -1183,7 +1183,7 @@ test "kmt_display_features_props_children_vblank_dupl" {
 }
 
 test "kmt_va_ops_shared_info_bundle_live_and_applied_gamma" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         provide { MockHost(sc) } {

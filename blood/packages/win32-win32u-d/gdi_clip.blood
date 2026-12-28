@@ -33,7 +33,7 @@ pub fn fn_nt_gdi_eng_delete_clip(
     }
 }
 
-priv fn clip_bounds(va: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys } {
+priv fn clip_bounds(va: u64) -> Option<Rect> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = rd_bytes(va, CLIPOBJ_SIZE)?
     let v = raw.view_of()
     let complexity = v[20u64]
@@ -55,7 +55,7 @@ pub fn fn_nt_gdi_clipobj_c_enum_start(
     kind: u32,
     direction: u32,
     _limit: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entry) = state.clips.remove(clip_va) else { return 0xFFFF_FFFFu32 }
     if kind != 0u32 || direction > 4u32 {
         state.clips.insert(clip_va, entry)
@@ -75,7 +75,7 @@ pub fn fn_nt_gdi_clipobj_b_enum(
     clip_va: u64,
     bytes: u32,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let .Some(entry) = state.clips.remove(clip_va) else { return WIN_FALSE }
     let .Some(rect) = clip_bounds(entry.public_va) else {
         state.clips.insert(clip_va, entry)
@@ -125,6 +125,18 @@ pub fn create_outline_path(
     points: [Point],
     subpath_counts: [u32],
 ) -> u64 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_outline_path_io(mut state, bounds_fx, points, subpath_counts)
+    }
+}
+
+/// `create_outline_path` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn create_outline_path_io(
+    mut state: Win32uDState,
+    bounds_fx: Rect,
+    points: [Point],
+    subpath_counts: [u32],
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let total_pts: u32 = 0u32
     let expected: u64 = 0u64
     for i in 0u64..subpath_counts.len() {
@@ -186,7 +198,7 @@ pub fn create_outline_path(
 pub fn fn_nt_gdi_clipobj_ppo_get_path(
     mut state: Win32uDState,
     clip_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !state.clips.contains(clip_va) {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -242,7 +254,7 @@ pub fn fn_nt_gdi_pathobj_v_get_bounds(
     state: Win32uDState,
     path_va: u64,
     out_va: u64,
-) needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let .Some(entry) = state.paths.get_view(path_va) else { return }
     if guest_valid(out_va, 16u64, true) {
         let b = Rect {
@@ -262,7 +274,7 @@ pub fn fn_nt_gdi_pathobj_v_enum_start(mut state: Win32uDState, path_va: u64) {
     state.paths.insert(path_va, move entry)
 }
 
-priv fn wr_pathdata(out_va: u64, flags: u32, count: u32, pts_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn wr_pathdata(out_va: u64, flags: u32, count: u32, pts_va: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = Vec.zeroed_u8(PATHDATA_SIZE)
     put_le_u32(mut raw.view_of_mut(), 0u64, flags)
     put_le_u32(mut raw.view_of_mut(), 4u64, count)
@@ -275,6 +287,17 @@ pub fn fn_nt_gdi_pathobj_b_enum(
     path_va: u64,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        fn_nt_gdi_pathobj_b_enum_io(mut state, path_va, out_va)
+    }
+}
+
+/// `fn_nt_gdi_pathobj_b_enum` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn fn_nt_gdi_pathobj_b_enum_io(
+    mut state: Win32uDState,
+    path_va: u64,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let .Some(entry) = state.paths.remove(path_va) else { return WIN_FALSE }
     if !guest_valid(out_va, PATHDATA_SIZE, true) {
         state.paths.insert(path_va, move entry)

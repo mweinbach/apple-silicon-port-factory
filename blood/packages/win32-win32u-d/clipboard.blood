@@ -33,7 +33,7 @@ priv fn publish_clipboard(
     format: u32,
     handle: u64,
     params: SetClipboardParams,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if params.cache_only != WIN_FALSE {
         if Win32uDHost.clipboard_cache_data(format, handle, params.sequence) {
             return STATUS_SUCCESS
@@ -104,7 +104,7 @@ pub fn fn_nt_user_set_clipboard_data(
     format: u32,
     handle: u64,
     params_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let status: i32 = if guest_valid(params_va, SET_PARAMS_SIZE, false) {
         match rd_bytes(params_va, SET_PARAMS_SIZE) {
@@ -130,7 +130,7 @@ pub fn fn_nt_user_set_clipboard_data(
 priv fn fetch_clipboard(
     format: u32,
     output_va: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if !guest_valid(output_va, GET_PARAMS_SIZE, false) || !guest_valid(output_va, GET_PARAMS_SIZE, true) {
         return .Err(ERR_NOACCESS)
     }
@@ -224,7 +224,7 @@ priv fn fetch_clipboard(
 pub fn fn_nt_user_get_clipboard_data(
     format: u32,
     params_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     match fetch_clipboard(format, params_va) {
         .Ok(val) => {

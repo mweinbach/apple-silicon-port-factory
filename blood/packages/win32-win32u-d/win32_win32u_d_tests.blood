@@ -17,23 +17,23 @@ priv const T_MON1: u64 = 0x2001u64
 priv const T_MON2: u64 = 0x2002u64
 priv const T_CB_BUF: u64 = 512u64
 
-priv fn t_rd32(sc: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd32(sc: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u32(sc + off) ?? 0u32
 }
 
-priv fn t_wr32(sc: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr32(sc: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(sc + off, v)
 }
 
-priv fn t_rd64(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd64(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u64(sc + off) ?? 0u64
 }
 
-priv fn t_wr64(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr64(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u64(sc + off, v)
 }
 
-priv fn t_init_mock(sc: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_init_mock(sc: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     t_wr32(sc, 0u64, 100u32) // cur_tid
     t_wr32(sc, 4u64, 200u32) // cur_pid
     t_wr32(sc, 24u64, 0x1000u32) // next_handle_id
@@ -91,7 +91,7 @@ priv fn call_host_stack(
     name: str,
     a0: u64, a1: u64, a2: u64, a3: u64,
     stack_args: [u64],
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     let sva: u64 = 0u64
     if stack_args.len() > 0u64 {
         sva = scratch_alloc(mut state, stack_args.len() * 8u64, true)
@@ -108,7 +108,7 @@ priv fn call_host_stack(
     r
 }
 
-priv layer MockHost(sc: u64): Win32uDHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(sc: u64): Win32uDHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         if addr == 0u64 { return false }
@@ -579,7 +579,7 @@ test "contract, sorted catalog, registration, forwards, and idempotent destroy" 
 }
 
 test "gdi engine surfaces, clip, path, blt, alpha, transparent, and line" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uDState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         t_init_mock(sc)
@@ -671,7 +671,7 @@ test "gdi engine surfaces, clip, path, blt, alpha, transparent, and line" {
 }
 
 test "clipboard, corelayout, suppress293, deleted278, min68, ntcomp, flip152" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uDState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         t_init_mock(sc)
@@ -743,7 +743,7 @@ test "clipboard, corelayout, suppress293, deleted278, min68, ntcomp, flip152" {
 }
 
 test "objects, window_more, groups282, moves294, and migrate376" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uDState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         t_init_mock(sc)
@@ -838,7 +838,7 @@ test "objects, window_more, groups282, moves294, and migrate376" {
 }
 
 test "share286, shared296, tgl110, mag68, and delegate316" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uDState.new()
         let sc = scratch_alloc(mut state, 4096u64, true)
         t_init_mock(sc)

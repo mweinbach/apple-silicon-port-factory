@@ -81,7 +81,7 @@ priv fn bpp_for_format(format: u32) -> Option<u64> {
     }
 }
 
-priv fn surf_read_header(va: u64) -> Option<SurfObj> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+priv fn surf_read_header(va: u64) -> Option<SurfObj> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(va, 1u64, SURFOBJ_SIZE, false) { return .None }
     let b = rd_bytes(va, SURFOBJ_SIZE)?
     .Some(SurfObj {
@@ -101,7 +101,7 @@ priv fn surf_validate_bitmap(
     va: u64,
     write: bool,
     strict_scan0: bool,
-) -> Option<SurfObj> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<SurfObj> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let s = surf_read_header(va)?
     let bpp = bpp_for_format(s.format)?
     if s.kind != STYPE_BITMAP || s.width <= 0i32 || s.height <= 0i32 || s.bits == 0u64 || s.scan0 == 0u64 {
@@ -159,7 +159,7 @@ priv fn surf_pixel_addr(s: SurfObj, x: i32, y: i32) -> (u64, u32) {
     (row + (bit / 8u64), (bit % 8u64).to_u32())
 }
 
-priv fn surf_read_pixel(s: SurfObj, x: i32, y: i32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn surf_read_pixel(s: SurfObj, x: i32, y: i32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (addr, bit) = surf_pixel_addr(s, x, y)
     match s.format {
         1u32 => (((rd_u8(addr) ?? 0u8) >> (7u32 - bit).to_u8()) & 1u8).to_u32()
@@ -177,7 +177,7 @@ priv fn surf_read_pixel(s: SurfObj, x: i32, y: i32) -> u32 needs { port_guest_me
     }
 }
 
-priv fn surf_write_pixel(s: SurfObj, x: i32, y: i32, color: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn surf_write_pixel(s: SurfObj, x: i32, y: i32, color: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (addr, bit) = surf_pixel_addr(s, x, y)
     match s.format {
         1u32 => {
@@ -202,7 +202,7 @@ priv fn surf_write_pixel(s: SurfObj, x: i32, y: i32, color: u32) needs { port_gu
     }
 }
 
-priv fn surf_bump_unique(va: u64, s: SurfObj) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+priv fn surf_bump_unique(va: u64, s: SurfObj) needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if s.unique != 0u32 && valid_buf(va, SURFOBJ_SIZE, 1u64, true) {
         let next = max_u32(wrap_add_u32(s.unique, 1u32), 1u32)
         let _ = wr_u32(va + SURFOBJ_OFF_UNIQUE, next)
@@ -212,7 +212,7 @@ priv fn surf_bump_unique(va: u64, s: SurfObj) needs { port_guest_mem.GuestMemSys
 priv fn read_clip_rect(
     pco_va: u64,
     bounds: Rect,
-) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<Rect> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if pco_va == 0u64 { return .Some(bounds) }
     if !valid_buf(pco_va, 1u64, CLIPOBJ_SIZE, false) { return .None }
     let b = rd_bytes(pco_va, CLIPOBJ_SIZE)?
@@ -223,7 +223,7 @@ priv fn read_clip_rect(
     .None
 }
 
-priv fn read_strobj(va: u64) -> Option<StrObj> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+priv fn read_strobj(va: u64) -> Option<StrObj> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(va, 1u64, STROBJ_SIZE, false) { return .None }
     let b = rd_bytes(va, STROBJ_SIZE)?
     .Some(StrObj {
@@ -236,7 +236,7 @@ priv fn read_strobj(va: u64) -> Option<StrObj> needs { port_guest_mem.GuestMemSy
     })
 }
 
-priv fn read_glyphpos(va: u64) -> Option<GlyphPos> needs { port_guest_mem.GuestMemSys } {
+priv fn read_glyphpos(va: u64) -> Option<GlyphPos> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = rd_bytes(va, GLYPHPOS_SIZE)?
     .Some(GlyphPos {
         hg: le_u32(b.view_of(), 0u64)
@@ -295,7 +295,7 @@ priv fn eng_fill_rect_rop2(
     area: Rect,
     color: u32,
     rop2: u8,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if area.empty() { return false }
     let mask = surf_pixel_mask(dst.format)
     let y = area.top
@@ -311,7 +311,7 @@ priv fn eng_fill_rect_rop2(
     true
 }
 
-priv fn eng_read_solid_brush(va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+priv fn eng_read_solid_brush(va: u64) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(va, 1u64, BRUSHOBJ_SIZE, false) { return .Err(ERR_INVALID_PARAMETER) }
     let .Some(solid) = rd_u32(va) else { return .Err(ERR_INVALID_PARAMETER) }
     if solid == NON_SOLID_COLOR { return .Err(ERR_NOT_SUPPORTED) }
@@ -329,7 +329,7 @@ priv fn fn_nt_gdi_eng_text_out(
     pbo_opaque_va: u64,
     pptl_org_va: u64,
     mix: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(dst) = surf_validate_bitmap(pso_va, true, false) else {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -489,7 +489,7 @@ priv fn fn_nt_gdi_do_banding(
     b_start: i32,
     pptl_va: u64,
     psize_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(pptl_va, 1u64, 8u64, true) || !valid_buf(psize_va, 1u64, 8u64, true) {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -506,7 +506,7 @@ priv fn fn_nt_gdi_do_banding(
 priv fn fn_nt_gdi_get_per_band_info(
     hdc: u64,
     ppbi_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(ppbi_va, 1u64, PERBANDINFO_SIZE, true) {
         set_last_error(ERR_INVALID_PARAMETER)
         return DDI_ERROR_U32

@@ -29,9 +29,9 @@ priv fn fn_nt_user_update_per_user_imm_enabling(
     let saved = get_last_error()
     let teb_va = win32_rt_base.tls_get_teb()
     let session_id: u32 = if teb_va != 0u64 {
-        let peb_va = rd_u64(teb_va + win32_abi_core.TEB_PEB) ?? 0u64
+        let peb_va = (try port_guest_mem.rd_u64(teb_va + win32_abi_core.TEB_PEB)).ok() ?? 0u64
         if peb_va != 0u64 {
-            rd_u32(peb_va + win32_abi_core.PEB_SESSION_ID) ?? 1u32
+            (try port_guest_mem.rd_u32(peb_va + win32_abi_core.PEB_SESSION_ID)).ok() ?? 1u32
         } else {
             1u32
         }
@@ -250,7 +250,7 @@ priv fn fn_nt_user_notify_overlay_window(
 priv fn fn_nt_user_mn_drag_over(
     pt_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if !valid_guest(pt_va, 8u64, false) || !valid_guest(info_va, 32u64, true) {
         return WIN_FALSE
     }

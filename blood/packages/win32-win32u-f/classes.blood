@@ -32,7 +32,7 @@ priv const BUILTIN_CLASS_NAMES: [str; 17] = [
 
 priv fn read_counted_class_name(
     us_va: u64,
-) -> Option<(str, u64)> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Option<(str, u64)> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if !valid_guest_heap(us_va, 16u64, false) { return .None }
     let length = rd_u16(us_va)?.to_u64()
     let cap = rd_u16(us_va + 2u64)?.to_u64()
@@ -68,7 +68,7 @@ priv fn fn_nt_user_initialize_client_pfn_arrays(
     wide_va: u64,
     _workers_va: u64,
     module: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let bytes = 17u64 * 8u64
     if !valid_guest_heap(ansi_va, bytes, false) || !valid_guest_heap(wide_va, bytes, false) {
         return ST_ACCESS_VIOLATION
@@ -180,7 +180,7 @@ priv fn lookup_class_for_instance(name: str, instance: u64) -> Option<ClassSnap>
 priv fn fn_nt_user_get_wow_class(
     instance: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     if !valid_io(name_va, 16u64, false) {
         set_last_error(saved)
@@ -267,7 +267,7 @@ priv fn fn_nt_user_wow_cleanup(
     0i64
 }
 
-priv fn read_wndclassex(va: u64) -> Option<WndClassEx> needs { port_guest_mem.GuestMemSys } {
+priv fn read_wndclassex(va: u64) -> Option<WndClassEx> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = rd_bytes(va, 80u64)?
     let b = raw.view_of()
     .Some(WndClassEx {
@@ -296,7 +296,7 @@ priv fn fn_nt_user_register_class_ex_wow(
     fnid: u32,
     flags: u32,
     wow_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u16 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if !valid_guest_heap(wc_va, 80u64, false)
         || (version_va != 0u64 && !valid_guest_heap(version_va, 16u64, false))
     {
@@ -344,7 +344,7 @@ priv fn fn_nt_user_get_class_info_ex(
     wc_va: u64,
     menu_va: u64,
     ansi: i32,
-) -> u16 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u16 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     let .Some((name, pointer)) = read_counted_class_name(name_va) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u16
@@ -389,6 +389,17 @@ pub fn unregister_class_ex(
     instance: u64,
     menu_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        unregister_class_ex_io(name_va, instance, menu_va)
+    }
+}
+
+/// `unregister_class_ex` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn unregister_class_ex_io(
+    name_va: u64,
+    instance: u64,
+    menu_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if menu_va != 0u64 && !valid_guest_heap(menu_va, 8u64, true) {
         return fail_bool(ERR_NOACCESS)
     }
@@ -407,7 +418,7 @@ pub fn unregister_class_ex(
 
 priv fn read_window_title(
     name_va: u64,
-) -> Result<(Vec<u16>, u64), u32> needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> Result<(Vec<u16>, u64), u32> needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .Ok(([], 0u64)) }
     if !valid_guest_heap(name_va, 16u64, false) { return .Err(ERR_NOACCESS) }
     let .Some(length_u) = rd_u16(name_va) else { return .Err(ERR_NOACCESS) }
@@ -439,7 +450,7 @@ priv fn create_wnd_error(code: u32) -> u64 needs { port_guest_mem.GuestMemSys } 
 priv fn fn_nt_user_create_window_ex(
     mut state: Win32uFState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uFHost, win32_rt_base.GuestIo } {
     if a.stack_args_va == 0u64 || !valid_guest_heap(a.stack_args_va, 13u64 * 8u64, false) {
         return create_wnd_error(ERR_NOACCESS)
     }

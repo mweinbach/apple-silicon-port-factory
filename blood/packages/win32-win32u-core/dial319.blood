@@ -75,7 +75,7 @@ priv fn dial_make_wparam(device_id: u16, report_id: u16) -> u64 {
 priv fn dial_rd_exact(
     va: u64,
     len: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if va <= 65535u64 || checked_add64(va, len).is_none() || !valid_io(va, len, false) {
         return .None
     }
@@ -85,7 +85,7 @@ priv fn dial_rd_exact(
 priv fn dial_wr_exact(
     va: u64,
     src: [u8],
-) -> bool needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if va <= 65535u64 || checked_add64(va, src.len()).is_none() || !valid_io(va, src.len(), true) {
         return false
     }
@@ -651,7 +651,7 @@ priv fn nt_user_get_interactive_ctrl_supported_waveforms(
     id: u32,
     waves: u64,
     bytes: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if bytes == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if (bytes & 3u64) != 0u64 { return fail_bool(ERR_NOACCESS) }
     let .Some(raw) = dial_rd_exact(bytes, 4u64) else { return fail_bool(ERR_NOACCESS) }
@@ -681,7 +681,7 @@ priv fn nt_user_get_interactive_control_device_info(
     mut state: Win32uCoreState,
     device_id: u32,
     device_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if device_info == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if (device_info & 3u64) != 0u64
         || device_info <= 65535u64
@@ -707,7 +707,7 @@ priv fn nt_user_get_interactive_control_info(
     mut state: Win32uCoreState,
     id: u32,
     info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if id == 0u32 || info == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if (info & 3u64) != 0u64
         || info <= 65535u64
@@ -764,7 +764,7 @@ priv fn nt_user_interactive_control_query_usage(
     usage_page: u16,
     usage: u16,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let .Some(probe) = dial_rd_exact(value_va, 4u64) else { return fail_bool(ERR_NOACCESS) }
     if !dial_wr_exact(value_va, probe.view_of()) { return fail_bool(ERR_NOACCESS) }
     let device_id = (id & 0xFFFFu32).to_u16()

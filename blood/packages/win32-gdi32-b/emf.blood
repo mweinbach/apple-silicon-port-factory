@@ -106,7 +106,7 @@ pub fn emf_create_validated(mut s: Gdi32BState, move bytes: Vec<u8>) -> u64 need
     }
 }
 
-pub fn emf_output_bytes(bytes: [u8], off: u64, avail: u64, count: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn emf_output_bytes(bytes: [u8], off: u64, avail: u64, count: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 { return avail.to_u32() }
     let n = if count.to_u64() < avail { count.to_u64() } else { avail }
     if n == 0u64 { return 0u32 }
@@ -126,7 +126,7 @@ pub fn emf_output_bytes(bytes: [u8], off: u64, avail: u64, count: u32, dst: u64)
     n.to_u32()
 }
 
-pub fn gdi_set_enh_meta_file_bits(mut s: Gdi32BState, size: u32, src: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn gdi_set_enh_meta_file_bits(mut s: Gdi32BState, size: u32, src: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = size.to_u64()
     if n < EMF_MIN_HEADER || n > META_MAX_BYTES { return emf_fail(ERR_INVALID_DATA) }
     let .Some(bytes) = rd_bytes(src, n) else { return emf_fail(ERR_NOACCESS) }
@@ -143,7 +143,7 @@ pub fn gdi_set_enh_meta_file_bits(mut s: Gdi32BState, size: u32, src: u64) -> u6
     }
 }
 
-pub fn gdi_get_enh_meta_file_bits(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn gdi_get_enh_meta_file_bits(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(bits) = s.emfs.get_view(hmf) else {
         let _ = emf_fail(ERR_INVALID_HANDLE)
         return 0u32
@@ -151,7 +151,7 @@ pub fn gdi_get_enh_meta_file_bits(s: Gdi32BState, hmf: u64, size: u32, dst: u64)
     emf_output_bytes(bits.view_of(), 0u64, bits.len(), size, dst)
 }
 
-pub fn gdi_get_enh_meta_file_header(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn gdi_get_enh_meta_file_header(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(bits) = s.emfs.get_view(hmf) else {
         let _ = emf_fail(ERR_INVALID_HANDLE)
         return 0u32
@@ -167,7 +167,7 @@ priv fn emf_desc_span(bits: [u8]) -> (u64, u64) {
     (offset, count * 2u64)
 }
 
-pub fn gdi_get_enh_meta_file_description_w(s: Gdi32BState, hmf: u64, chars: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn gdi_get_enh_meta_file_description_w(s: Gdi32BState, hmf: u64, chars: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(bits) = s.emfs.get_view(hmf) else {
         let _ = emf_fail(ERR_INVALID_HANDLE)
         return 0u32
@@ -178,7 +178,7 @@ pub fn gdi_get_enh_meta_file_description_w(s: Gdi32BState, hmf: u64, chars: u32,
     emf_output_bytes(bits.view_of(), off, byte_len, max_bytes, dst) / 2u32
 }
 
-pub fn gdi_get_enh_meta_file_description_a(s: Gdi32BState, hmf: u64, chars: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_enh_meta_file_description_a(s: Gdi32BState, hmf: u64, chars: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(bits) = emf_get_bits_clone(s, hmf) else { return 0u32 }
     let (off, byte_len) = emf_desc_span(bits.view_of())
     if byte_len == 0u64 { return 0u32 }
@@ -195,7 +195,7 @@ pub fn gdi_get_enh_meta_file_description_a(s: Gdi32BState, hmf: u64, chars: u32,
     emf_output_bytes(ansi.view_of(), 0u64, ansi.len(), chars, dst)
 }
 
-pub fn gdi_get_enh_meta_file_palette_entries(s: Gdi32BState, hmf: u64, count: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn gdi_get_enh_meta_file_palette_entries(s: Gdi32BState, hmf: u64, count: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(bits) = s.emfs.get_view(hmf) else {
         let _ = emf_fail(ERR_INVALID_HANDLE)
         return GDI_ERROR
@@ -225,7 +225,7 @@ pub fn gdi_get_enh_meta_file_palette_entries(s: Gdi32BState, hmf: u64, count: u3
     GDI_ERROR
 }
 
-pub fn gdi_get_enh_meta_file_pixel_format(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn gdi_get_enh_meta_file_pixel_format(s: Gdi32BState, hmf: u64, size: u32, dst: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(bits) = s.emfs.get_view(hmf) else {
         let _ = emf_fail(ERR_INVALID_HANDLE)
         return GDI_ERROR
@@ -255,7 +255,7 @@ pub fn gdi_delete_enh_meta_file(mut s: Gdi32BState, hmf: u64) -> i32 needs { por
     1i32
 }
 
-priv fn emf_load_impl(mut s: Gdi32BState, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_load_impl(mut s: Gdi32BState, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(path) = read_terminated_path(name, ansi) else { return emf_fail(ERR_INVALID_PARAMETER) }
     let file = match Gdi32BHost.fs_read_file(path, META_MAX_BYTES) {
         .Ok(f) => move f
@@ -274,7 +274,7 @@ priv fn emf_load_impl(mut s: Gdi32BState, name: u64, ansi: bool) -> u64 needs { 
     }
 }
 
-priv fn emf_copy_impl(mut s: Gdi32BState, hmf: u64, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn emf_copy_impl(mut s: Gdi32BState, hmf: u64, name: u64, ansi: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(bytes) = emf_get_bits_clone(s, hmf) else { return 0u64 }
     if name != 0u64 {
         let .Some(path) = read_terminated_path(name, ansi) else { return emf_fail(ERR_INVALID_PARAMETER) }
@@ -284,19 +284,19 @@ priv fn emf_copy_impl(mut s: Gdi32BState, hmf: u64, name: u64, ansi: bool) -> u6
     emf_publish(mut s, move bytes)
 }
 
-pub fn gdi_get_enh_meta_file_a(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_enh_meta_file_a(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     emf_load_impl(mut s, name, true)
 }
 
-pub fn gdi_get_enh_meta_file_w(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_enh_meta_file_w(mut s: Gdi32BState, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     emf_load_impl(mut s, name, false)
 }
 
-pub fn gdi_copy_enh_meta_file_a(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_copy_enh_meta_file_a(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     emf_copy_impl(mut s, hmf, name, true)
 }
 
-pub fn gdi_copy_enh_meta_file_w(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_copy_enh_meta_file_w(mut s: Gdi32BState, hmf: u64, name: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     emf_copy_impl(mut s, hmf, name, false)
 }
 
@@ -315,7 +315,7 @@ pub fn gdi_convert_enh_meta_file(mut s: Gdi32BState, hemf: u64) -> u64 needs { p
     store_server_mf(mut s, SRV_TAG_EMF, move stream, 0u32, 0u32, 0u32)
 }
 
-pub fn gdi_convert_meta_file_pict(mut s: Gdi32BState, picture: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_convert_meta_file_pict(mut s: Gdi32BState, picture: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if Gdi32BHost.global_size(picture) < PICTURE_SIZE { return emf_fail(ERR_INVALID_PARAMETER) }
     let p = Gdi32BHost.global_lock(picture)
     if p == 0u64 { return 0u64 }
@@ -343,7 +343,7 @@ pub fn gdi_create_local_enh_meta_file(mut s: Gdi32BState, handle: u64) -> u64 ne
     set_win_meta_file_from_bytes(mut s, move stream, 0u64, mm.cast_signed(), x_ext.cast_signed(), y_ext.cast_signed())
 }
 
-pub fn gdi_create_local_meta_file_pict(mut s: Gdi32BState, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_create_local_meta_file_pict(mut s: Gdi32BState, handle: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let (kind, mm, x_ext, y_ext, stream) = match s.server_mfs.get_view(handle) {
         .Some(d) => (d.kind, d.mm, d.x_ext, d.y_ext, d.stream.clone())
         .None => return emf_fail(ERR_INVALID_HANDLE)

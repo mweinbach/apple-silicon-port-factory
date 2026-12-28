@@ -37,7 +37,7 @@ priv fn t_free_heap(move h: win32_rt_base.GuestHeap) needs { port_guest_mem.Gues
     let _ = (try h.destroy()).is_ok()
 }
 
-priv fn t_write_wstr(va: u64, s: str) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_wstr(va: u64, s: str) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = win32_rt_base.utf8_to_utf16_units(s)
     for i in 0u64..units.len() {
         assert wr_u16(va + i * 2u64, units[i])
@@ -46,7 +46,7 @@ priv fn t_write_wstr(va: u64, s: str) -> u32 needs { port_guest_mem.GuestMemSys 
     units.len().to_u32()
 }
 
-priv fn t_read_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_read_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = Vec.new<u16>()
     for i in 0u64..max_u {
         let ch = rd_u16(va + i * 2u64) ?? 0u16
@@ -56,7 +56,7 @@ priv fn t_read_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemS
     utf16_units_to_str_lossy(units.view_of())
 }
 
-priv fn t_sc_new(mut h: win32_rt_base.GuestHeap) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_sc_new(mut h: win32_rt_base.GuestHeap) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sc = t_alloc(mut h, 4096u64)
     let _ = wr_u32(sc + 0x00u64, 100u32)
     let _ = wr_u64(sc + 0x10u64, 1000u64)
@@ -72,7 +72,7 @@ priv fn t_sc_new(mut h: win32_rt_base.GuestHeap) -> u64 needs { port_guest_mem.G
     sc
 }
 
-priv fn t_sc_inc32(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_sc_inc32(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(sc + off, (rd_u32(sc + off) ?? 0u32) + 1u32)
 }
 
@@ -132,7 +132,7 @@ priv fn t_call_args_h(
     r
 }
 
-priv fn t_make_stack(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_stack(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = t_alloc(mut h, max_u64(extra.len(), 1u64) * 8u64)
     for i in 0u64..extra.len() {
         assert wr_u64(va + i * 8u64, extra[i])
@@ -147,7 +147,7 @@ priv fn t_make_surf(
     fmt: u32,
     delta: i32,
     unique: u32,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let abs_d = abs_i32_u32(delta).to_u64()
     let bytes = abs_d * height.cast_unsigned().to_u64()
     let bits = t_alloc(mut h, bytes)
@@ -434,7 +434,7 @@ priv fn t_build_minimal_sfnt() -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn t_load_sfnt(sc: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+priv fn t_load_sfnt(sc: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = rd_u64(sc + 0x60u64) ?? 0u64
     let len = (rd_u32(sc + 0x68u64) ?? 0u32).to_u64()
     if va == 0u64 || len == 0u64 { return [] }
@@ -445,7 +445,7 @@ priv fn t_load_sfnt(sc: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
 // Configurable MockHost layer backed by guest scratch page `sc`
 // ---------------------------------------------------------------------------
 
-priv layer MockWin32uCHost(sc: u64): Win32uCHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockWin32uCHost(sc: u64): Win32uCHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         if addr == 0u64 || addr == 0xDEAD_BEEFu64 { return false }
@@ -986,7 +986,7 @@ priv layer MockWin32uCHost(sc: u64): Win32uCHost needs { port_guest_mem.GuestMem
 // ---------------------------------------------------------------------------
 
 test "contract, sorted names, registration, overlap, and destroy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert DISPATCH_BASE == 0xFFFF_4000_5200_0000u64
         assert DISPATCH_STRIDE == 16u64
         assert EXPORT_COUNT == 165u64
@@ -1087,7 +1087,7 @@ test "contract, sorted names, registration, overlap, and destroy" {
 }
 
 test "halftone, one-core transform, input spaces, and vis rgn" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let h = t_heap_new()
         let sc = t_sc_new(mut h)
         let st = new()
@@ -1155,7 +1155,7 @@ test "halftone, one-core transform, input spaces, and vis rgn" {
 }
 
 test "keyed mutex create, open, acquire, release, timeout, private data, and abandon" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let h = t_heap_new()
         let sc = t_sc_new(mut h)
         let st = new()
@@ -1270,7 +1270,7 @@ test "keyed mutex create, open, acquire, release, timeout, private data, and aba
 }
 
 test "ddi brushobj, xlateobj, gradient fill, plgblt, textout, pathobj, strobj, glyphset" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let h = t_heap_new()
         let sc = t_sc_new(mut h)
         let st = new()

@@ -128,7 +128,7 @@ priv fn is_valid_icc_profile(data: [u8]) -> bool {
     sig == ICC_SIGNATURE
 }
 
-priv fn create_color_space_impl(mut s: Gdi32BState, input: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn create_color_space_impl(mut s: Gdi32BState, input: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let size = if wide { LOG_CS_W } else { LOG_CS_A }
     if !span_ok(input, size) {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -193,15 +193,15 @@ priv fn create_color_space_impl(mut s: Gdi32BState, input: u64, wide: bool) -> u
     handle
 }
 
-pub fn gdi_create_color_space_a(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_create_color_space_a(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     create_color_space_impl(mut s, input, false)
 }
 
-pub fn gdi_create_color_space_w(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_create_color_space_w(mut s: Gdi32BState, input: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     create_color_space_impl(mut s, input, true)
 }
 
-priv fn get_log_color_space_impl(s: Gdi32BState, handle: u64, output: u64, capacity: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn get_log_color_space_impl(s: Gdi32BState, handle: u64, output: u64, capacity: u32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let size = if wide { LOG_CS_W } else { LOG_CS_A }
     if capacity.to_u64() < size {
         set_last_error(ERR_INSUFFICIENT_BUFFER)
@@ -240,11 +240,11 @@ priv fn get_log_color_space_impl(s: Gdi32BState, handle: u64, output: u64, capac
     1i32
 }
 
-pub fn gdi_get_log_color_space_a(s: Gdi32BState, handle: u64, output: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_log_color_space_a(s: Gdi32BState, handle: u64, output: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     get_log_color_space_impl(s, handle, output, size, false)
 }
 
-pub fn gdi_get_log_color_space_w(s: Gdi32BState, handle: u64, output: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_log_color_space_w(s: Gdi32BState, handle: u64, output: u64, size: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     get_log_color_space_impl(s, handle, output, size, true)
 }
 
@@ -329,7 +329,7 @@ pub fn profile_for_dc(s: Gdi32BState, hdc: u64) -> Option<IcmProfile> needs { po
     standard_icm_profile()
 }
 
-priv fn get_icm_profile_impl(s: Gdi32BState, hdc: u64, size_ptr: u64, output: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn get_icm_profile_impl(s: Gdi32BState, hdc: u64, size_ptr: u64, output: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !span_ok(size_ptr, 4u64) { return 0i32 }
     let .Some(profile) = profile_for_dc(s, hdc) else { return 0i32 }
     let units = win32_rt_base.utf8_to_utf16_units(profile.path)
@@ -352,15 +352,15 @@ priv fn get_icm_profile_impl(s: Gdi32BState, hdc: u64, size_ptr: u64, output: u6
     1i32
 }
 
-pub fn gdi_get_icm_profile_a(s: Gdi32BState, hdc: u64, size: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_icm_profile_a(s: Gdi32BState, hdc: u64, size: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     get_icm_profile_impl(s, hdc, size, name, false)
 }
 
-pub fn gdi_get_icm_profile_w(s: Gdi32BState, hdc: u64, size: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_icm_profile_w(s: Gdi32BState, hdc: u64, size: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     get_icm_profile_impl(s, hdc, size, name, true)
 }
 
-priv fn enum_icm_profiles_impl(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn enum_icm_profiles_impl(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if callback == 0u64 { return -1i32 }
     let .Some(profile) = profile_for_dc(s, hdc) else { return -1i32 }
     let units = win32_rt_base.utf8_to_utf16_units(profile.path)
@@ -379,11 +379,11 @@ priv fn enum_icm_profiles_impl(mut s: Gdi32BState, hdc: u64, callback: u64, para
     rc
 }
 
-pub fn gdi_enum_icm_profiles_a(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_enum_icm_profiles_a(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     enum_icm_profiles_impl(mut s, hdc, callback, param, false)
 }
 
-pub fn gdi_enum_icm_profiles_w(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_enum_icm_profiles_w(mut s: Gdi32BState, hdc: u64, callback: u64, param: i64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     enum_icm_profiles_impl(mut s, hdc, callback, param, true)
 }
 
@@ -416,7 +416,7 @@ pub fn gdi_set_color_space(mut s: Gdi32BState, hdc: u64, handle: u64) -> u64 nee
     prev
 }
 
-priv fn set_icm_profile_impl(mut s: Gdi32BState, hdc: u64, name: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn set_icm_profile_impl(mut s: Gdi32BState, hdc: u64, name: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if name == 0u64 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -443,11 +443,11 @@ priv fn set_icm_profile_impl(mut s: Gdi32BState, hdc: u64, name: u64, wide: bool
     1i32
 }
 
-pub fn gdi_set_icm_profile_a(mut s: Gdi32BState, hdc: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_set_icm_profile_a(mut s: Gdi32BState, hdc: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     set_icm_profile_impl(mut s, hdc, name, false)
 }
 
-pub fn gdi_set_icm_profile_w(mut s: Gdi32BState, hdc: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_set_icm_profile_w(mut s: Gdi32BState, hdc: u64, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     set_icm_profile_impl(mut s, hdc, name, true)
 }
 
@@ -493,7 +493,7 @@ priv fn active_proof_for(st: IcmDcState, s: Gdi32BState) -> Option<IcmProof> nee
     .Some(pr)
 }
 
-pub fn gdi_check_colors_in_gamut(mut s: Gdi32BState, hdc: u64, triples: u64, result: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_check_colors_in_gamut(mut s: Gdi32BState, hdc: u64, triples: u64, result: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n == 0u64 || n > (1u64 << 24u64) || !span_ok(triples, n * 3u64) || !span_ok(result, n) {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -602,7 +602,7 @@ pub fn gdi_color_match_to_target(mut s: Gdi32BState, hdc: u64, target: u64, acti
 // Legacy `UpdateICMRegKey{,A,W}` (`icm_registry.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn icm_device_name_from_devmode(input: u64, ansi: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn icm_device_name_from_devmode(input: u64, ansi: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let offset = if ansi { 36u64 } else { 68u64 }
     if !span_ok(input, offset + 2u64) { return .None }
     let .Some(dm_size) = rd_u16(input + offset) else { return .None }
@@ -627,7 +627,7 @@ priv fn icm_device_name_from_devmode(input: u64, ansi: bool) -> Option<str> need
     if name.is_empty() { .None } else { .Some(move name) }
 }
 
-priv fn update_icm_reg_key_impl(reserved: u32, id: u64, file: u64, command: u32, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn update_icm_reg_key_impl(reserved: u32, id: u64, file: u64, command: u32, ansi: bool) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 || command < 1u32 || command > 7u32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -661,10 +661,10 @@ priv fn update_icm_reg_key_impl(reserved: u32, id: u64, file: u64, command: u32,
     if Gdi32BHost.icm_update_legacy(profile, command) { 1i32 } else { 0i32 }
 }
 
-pub fn gdi_update_icm_reg_key_a(reserved: u32, id: u64, name: u64, command: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_update_icm_reg_key_a(reserved: u32, id: u64, name: u64, command: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     update_icm_reg_key_impl(reserved, id, name, command, true)
 }
 
-pub fn gdi_update_icm_reg_key_w(reserved: u32, id: u64, name: u64, command: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_update_icm_reg_key_w(reserved: u32, id: u64, name: u64, command: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     update_icm_reg_key_impl(reserved, id, name, command, false)
 }

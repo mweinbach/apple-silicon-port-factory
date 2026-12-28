@@ -101,13 +101,13 @@ priv fn ufi_prune_dead_dcs(mut state: Win32uCState) needs { Win32uCHost } {
     }
 }
 
-priv fn ufi_read(va: u64) -> Option<UniversalFontId> needs { port_guest_mem.GuestMemSys } {
+priv fn ufi_read(va: u64) -> Option<UniversalFontId> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cs = rd_u32(va)?
     let idx = rd_u32(va + 4u64)?
     .Some(UniversalFontId { check_sum: cs, index: idx })
 }
 
-priv fn ufi_write(va: u64, ufi: UniversalFontId) needs { port_guest_mem.GuestMemSys } {
+priv fn ufi_write(va: u64, ufi: UniversalFontId) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(va, ufi.check_sum)
     let _ = wr_u32(va + 4u64, ufi.index)
 }
@@ -139,7 +139,7 @@ priv fn fn_nt_gdi_get_ufi(
     pcj_dv_va: u64,
     pul_base_cs_va: u64,
     pfl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
     if !valid_buf(pufi_va, 1u64, 8u64, true)
         || (pcj_dv_va != 0u64 && !valid_buf(pcj_dv_va, 1u64, 4u64, true))
@@ -180,7 +180,7 @@ priv fn fn_nt_gdi_query_fonts(
     pufi_list_va: u64,
     n_buf: u32,
     p_ts_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if p_ts_va != 0u64 && !valid_buf(p_ts_va, 1u64, 8u64, true) {
         set_last_error(ERR_INVALID_PARAMETER)
         return -1i32
@@ -226,7 +226,7 @@ priv fn fn_nt_gdi_get_ufi_pathname(
     pv_view_va: u64,
     pb_ttc_va: u64,
     pi_ttc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !valid_buf(pufi_va, 1u64, 8u64, false)
         || (pcwc_va != 0u64 && !valid_buf(pcwc_va, 1u64, 4u64, true))
         || (pc_num_files_va != 0u64 && !valid_buf(pc_num_files_va, 1u64, 4u64, true))
@@ -314,7 +314,7 @@ priv fn fn_nt_gdi_set_linked_ufis(
     hdc: u64,
     pufi_links_va: u64,
     u_num: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
     let count = u_num.to_u64()
     if count > MAX_LINKED_UFIS { return fail_bool(ERR_INVALID_PARAMETER) }
@@ -340,7 +340,7 @@ priv fn fn_nt_gdi_get_linked_ufis(
     hdc: u64,
     pufi_out_va: u64,
     buf_size: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !is_valid_dc(hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return -1i32
@@ -372,7 +372,7 @@ priv fn fn_nt_gdi_force_ufi_mapping(
     mut state: Win32uCState,
     hdc: u64,
     pufi_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
     if pufi_va == 0u64 {
         let _ = state.ufi_forced.remove(hdc)
@@ -423,7 +423,7 @@ priv fn fn_nt_gdi_add_remote_font_to_dc(
     pv_buf_va: u64,
     cj_buf: u32,
     pufi_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
     let len = cj_buf.to_u64()
     if len == 0u64 || len > MAX_REMOTE_FONT_BYTES || !valid_buf(pv_buf_va, len, 1u64, false) {
@@ -445,7 +445,7 @@ priv fn fn_nt_gdi_add_remote_mm_instance_to_dc(
     hdc: u64,
     pddv_va: u64,
     cj_ddv: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
     let min_ddv: u64 = 16u64
     let max_ddv: u64 = 16u64 + MM_MAX_NUMAXES * 4u64
@@ -508,7 +508,7 @@ priv fn fn_nt_gdi_remove_merge_font(
     mut state: Win32uCState,
     hdc: u64,
     pufi_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
     if !valid_buf(pufi_va, 1u64, 8u64, false) { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(target) = ufi_read(pufi_va) else { return fail_bool(ERR_INVALID_PARAMETER) }
@@ -563,7 +563,7 @@ priv fn fn_nt_gdi_get_width_table(
     ps_width_va: u64,
     pwd_va: u64,
     pfl_info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if !is_valid_dc(hdc) { return fail_bool(ERR_INVALID_HANDLE) }
     let count = cwc.to_u64()
     if count > MAX_WIDTH_TABLE_CHARS

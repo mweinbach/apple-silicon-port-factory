@@ -48,7 +48,7 @@ priv fn fn_nt_user_register_lpk(mut state: Win32uCoreState, flags: u32) -> u64 {
 
 priv fn fn_nt_user_get_dmanip_hook_init_function(
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let module_va = a.rcx
     let entry_va = a.rdx
     if (module_va & 1u64) != 0u64 || !valid_guest(module_va, 520u64, true) { return 0u64 }
@@ -133,7 +133,7 @@ priv fn fn_nt_user_msg_wait_for_multiple_objects_ex(a: Win64Args) -> u64 needs {
 priv fn fn_nt_user_register_window_message(
     mut state: Win32uCoreState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let .Units(units) = read_unicode_string_z(a.rcx) else {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0u64
@@ -193,7 +193,7 @@ priv fn fn_nt_user_get_ancestor(a: Win64Args) -> u64 needs { Win32uCoreHost } { 
 priv fn fn_nt_user_find_window_ex(
     mut state: Win32uCoreState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let class_us = a.r8
     let title_us = a.r9
     let cls_r = read_unicode_string_z(class_us)
@@ -239,7 +239,7 @@ priv fn fn_nt_user_flash_window_ex(a: Win64Args) -> u64 needs { Win32uCoreHost }
 priv fn fn_nt_user_window_from_point(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext1(.User32, "WindowFromPoint", pack_point(a.rcx, a.rdx), 0u64) }
 priv fn fn_nt_user_get_prop(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetPropW", a.rcx, a.rdx, 0u64) }
 
-priv fn fn_nt_user_build_prop_list(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+priv fn fn_nt_user_build_prop_list(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let hwnd = a.rcx
     let count = a.rdx & 0xFFFF_FFFFu64
     let buffer = a.r8
@@ -264,7 +264,7 @@ priv fn fn_nt_user_build_prop_list(a: Win64Args) -> u64 needs { port_guest_mem.G
     ret_i32(if props.len() > count { NT_BUFFER_TOO_SMALL } else { NT_SUCCESS })
 }
 
-priv fn fn_nt_user_get_atom_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+priv fn fn_nt_user_get_atom_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let atom = (a.rcx & 0xFFFFu64).to_u16()
     let us_va = a.rdx
     if !valid_gdi_buf(us_va, 16u64, false) {
@@ -321,7 +321,7 @@ priv fn fn_nt_user_remove_prop(a: Win64Args) -> u64 needs { Win32uCoreHost } { e
 priv fn fn_nt_user_get_window_thread(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32, "GetWindowThreadProcessId", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
 priv fn fn_nt_user_get_window_thread_process_id(a: Win64Args) -> u64 needs { Win32uCoreHost } { ext2(.User32Internal, "minuser585_thread_id", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64 }
 
-priv fn fn_nt_user_get_class_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+priv fn fn_nt_user_get_class_name(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let hwnd = a.rcx
     let real = (a.rdx & 0xFFFF_FFFFu64) != 0u64
     let out_va = a.r8
@@ -424,7 +424,7 @@ priv fn fn_nt_user_enum_display_monitors(a: Win64Args) -> u64 needs { Win32uCore
 priv fn fn_nt_user_enum_display_devices(
     mut state: Win32uCoreState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let dev_ptr = match read_unicode_string_z(a.rcx) {
         .Null => 0u64
         .Malformed => return ret_i32(NT_INVALID_PARAMETER)
@@ -442,7 +442,7 @@ priv fn fn_nt_user_enum_display_devices(
 priv fn fn_nt_user_enum_display_settings(
     mut state: Win32uCoreState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let dev_ptr = match read_unicode_string_z(a.rcx) {
         .Null => 0u64
         .Malformed => return ret_i32(fail_bool(ERR_INVALID_PARAMETER))
@@ -460,7 +460,7 @@ priv fn fn_nt_user_enum_display_settings(
 priv fn fn_nt_user_change_display_settings(
     mut state: Win32uCoreState,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let dev_ptr = match read_unicode_string_z(a.rcx) {
         .Null => 0u64
         .Malformed => return ret_i32(-5i32) // DISP_CHANGE_BADPARAM
@@ -519,7 +519,7 @@ priv fn fn_nt_user_thunked_menu_info(a: Win64Args) -> u64 needs { port_guest_mem
     ext2(.User32, "SetMenuInfo", a.rcx, a.rdx, 0u64) & 0xFFFF_FFFFu64
 }
 
-priv fn fn_nt_user_thunked_menu_item_info(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+priv fn fn_nt_user_thunked_menu_item_info(a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     let menu = a.rcx
     let pos = a.rdx & 0xFFFF_FFFFu64
     let flags = a.r8 & 0xFFFF_FFFFu64
@@ -606,7 +606,7 @@ priv fn fn_nt_user_get_process_ui_context_information(
     state: Win32uCoreState,
     process: u64,
     info_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uCoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return ret_i32(fail_bool(ERR_INVALID_PARAMETER)) }
     let current = Win32uCoreHost.is_self_process(process)
     let valid_proc = current || Win32uCoreHost.is_child_process_handle(process)

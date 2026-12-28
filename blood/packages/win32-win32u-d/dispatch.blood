@@ -8,13 +8,14 @@
 /// slot `0x53`) concrete exports. Single `match` has `107` arms (`<= 128`).
 namespace win32_win32u_d
 
-/// Dispatch dense export `id` (`0..106`) under the active `Win32uDHost` layer.
+/// Dispatch dense export `id` (`0..106`) under the active `Win32uDHost` layer
+/// and `win32_rt_base.GuestIo`.
 /// Returns `.None` if `state` is destroyed or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: Win32uDState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     let r: u64 = match id {
         0u32 => ret_i32(fn_nt_dcomp_create_shared_resource_handle(mut state, a.u32(0u64), a.rdx))
@@ -77,7 +78,7 @@ pub fn dispatch_by_id_with_host(
         48u32 => fn_nt_gdi_get_object_bitmap_handle(a.rcx, a.rdx)
         49u32 => ret_u32(fn_nt_gdi_get_server_metafile_bits(a.rcx, a.u32(1u64), a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
         50u32 => ret_i32(fn_nt_gdi_get_text_extent(a.rcx, a.rdx, a.i32(2u64), a.r9, a.u32(4u64)))
-        51u32 => ret_i32(fn_nt_gdi_pathobj_b_enum(mut state, a.rcx, a.rdx))
+        51u32 => ret_i32(fn_nt_gdi_pathobj_b_enum_io(mut state, a.rcx, a.rdx))
         52u32 => {
             fn_nt_gdi_pathobj_v_enum_start(mut state, a.rcx)
             0u64
@@ -143,6 +144,17 @@ pub fn dispatch_by_id_with_host(
     .Some(r)
 }
 
+/// Dispatch dense export `id` (`0..106`) under the active `Win32uDHost` layer.
+pub fn dispatch_by_id_with_host(
+    mut state: Win32uDState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
 /// Dispatch dense export `id` (`0..106`) under the fail-closed `Win32uDHost.Unavailable` layer.
 pub fn dispatch_by_id(
     mut state: Win32uDState,
@@ -154,6 +166,20 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch synthetic VA `va` relative to `(base, stride)` under the active `Win32uDHost` layer
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: Win32uDState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    let id = export_id_from_va(base, stride, va)?
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
 /// Dispatch synthetic VA `va` relative to `(base, stride)` under the active `Win32uDHost` layer.
 pub fn dispatch_va_at_with_host(
     mut state: Win32uDState,
@@ -162,9 +188,19 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
-    if state.destroyed { return .None }
-    let id = export_id_from_va(base, stride, va)?
-    dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch synthetic VA `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` under the active `Win32uDHost` layer
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Win32uDState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uDHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch synthetic VA `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` under the active `Win32uDHost` layer.
@@ -173,7 +209,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uDHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch synthetic VA `va` relative to `(base, stride)` under `Win32uDHost.Unavailable`.

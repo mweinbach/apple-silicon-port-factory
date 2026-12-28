@@ -21,7 +21,7 @@ pub fn dc_set_drawing_locked(
     mode: u32,
     val: u64,
     hwnd_hint: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode == 2u32 {
         if hdc != 0u64 && hwnd_hint != 0u64 {
             state.dc_window_overrides.insert(hdc, hwnd_hint)
@@ -196,7 +196,7 @@ pub fn dc_replace_clip(mut dc: DcState, move next: Option<RegionData>) -> i32 {
 // `CreateDC{A,W}` / `CreateIC{A,W}`
 // ---------------------------------------------------------------------------
 
-priv fn read_context_name(ptr: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+priv fn read_context_name(ptr: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Some("") }
     if wide {
         let units: Vec<u16> = []
@@ -242,7 +242,7 @@ priv fn create_device_context(
     mut state: Gdi32AState,
     driver_va: u64, device_va: u64, output_va: u64, mode_va: u64,
     wide: bool, info_dc: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return 0u64 }
     let .Some(drv_raw) = read_context_name(driver_va, wide) else {
         set_last_error(ERR_INVALID_PARAMETER)
@@ -292,19 +292,19 @@ priv fn create_device_context(
     h
 }
 
-pub fn gdi_create_dc_a(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_create_dc_a(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     create_device_context(mut state, d, dev, o, m, false, false)
 }
 
-pub fn gdi_create_dc_w(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_create_dc_w(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     create_device_context(mut state, d, dev, o, m, true, false)
 }
 
-pub fn gdi_create_ic_a(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_create_ic_a(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     create_device_context(mut state, d, dev, o, m, false, true)
 }
 
-pub fn gdi_create_ic_w(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_create_ic_w(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     create_device_context(mut state, d, dev, o, m, true, true)
 }
 
@@ -312,7 +312,7 @@ pub fn gdi_create_ic_w(mut state: Gdi32AState, d: u64, dev: u64, o: u64, m: u64)
 // `SaveDC` / `RestoreDC`
 // ---------------------------------------------------------------------------
 
-pub fn gdi_save_dc(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_save_dc(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return 0i32
@@ -338,7 +338,7 @@ pub fn gdi_save_dc(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_m
     depth
 }
 
-pub fn gdi_restore_dc(mut state: Gdi32AState, hdc: u64, level: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_restore_dc(mut state: Gdi32AState, hdc: u64, level: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return WIN32_FALSE
@@ -379,7 +379,7 @@ pub fn gdi_restore_dc(mut state: Gdi32AState, hdc: u64, level: i32) -> i32 needs
 // Layout, virtual resolution, miter limit, mapper flags, rel/abs
 // ---------------------------------------------------------------------------
 
-pub fn gdi_get_layout(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_layout(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return std.u32.MAX
@@ -387,7 +387,7 @@ pub fn gdi_get_layout(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_gues
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.layout } else { std.u32.MAX }
 }
 
-pub fn gdi_set_layout(mut state: Gdi32AState, hdc: u64, layout: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_layout(mut state: Gdi32AState, hdc: u64, layout: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if (layout & (9u32 ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERR_NOT_SUPPORTED)
         return std.u32.MAX
@@ -412,7 +412,7 @@ pub fn gdi_set_layout(mut state: Gdi32AState, hdc: u64, layout: u32) -> u32 need
 pub fn gdi_set_virtual_resolution(
     mut state: Gdi32AState,
     hdc: u64, px_x: u32, px_y: u32, mm_x: u32, mm_y: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let any_zero = px_x == 0u32 || px_y == 0u32 || mm_x == 0u32 || mm_y == 0u32
     let all_zero = px_x == 0u32 && px_y == 0u32 && mm_x == 0u32 && mm_y == 0u32
     if any_zero && !all_zero { return WIN32_FALSE }
@@ -434,7 +434,7 @@ pub fn gdi_set_virtual_resolution(
     WIN32_TRUE
 }
 
-pub fn gdi_get_miter_limit(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_miter_limit(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if out_va != 0u64 && !guest_buffer(out_va, 4u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
@@ -453,6 +453,16 @@ pub fn set_miter_limit_bits_local(
     mut state: Gdi32AState,
     hdc: u64, limit_bits: u32, old_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        set_miter_limit_bits_local_io(mut state, hdc, limit_bits, old_va)
+    }
+}
+
+/// `set_miter_limit_bits_local` routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn set_miter_limit_bits_local_io(
+    mut state: Gdi32AState,
+    hdc: u64, limit_bits: u32, old_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(dc) = state.dcs.remove(hdc) else {
         set_last_error(ERR_INVALID_HANDLE)
         return WIN32_FALSE
@@ -466,7 +476,7 @@ pub fn set_miter_limit_bits_local(
 pub fn gdi_set_miter_limit(
     mut state: Gdi32AState,
     hdc: u64, limit_bits: u32, old_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let limit = std.f32.from_bits(limit_bits)
     if !std.f32.is_finite(limit) || limit < 1.0 { return WIN32_FALSE }
     if old_va != 0u64 && !guest_buffer(old_va, 4u64, true) { return WIN32_FALSE }
@@ -481,7 +491,7 @@ pub fn gdi_set_miter_limit(
     WIN32_TRUE
 }
 
-pub fn gdi_set_mapper_flags(mut state: Gdi32AState, hdc: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_mapper_flags(mut state: Gdi32AState, hdc: u64, flags: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return std.u32.MAX
@@ -493,7 +503,7 @@ pub fn gdi_set_mapper_flags(mut state: Gdi32AState, hdc: u64, flags: u32) -> u32
     prev
 }
 
-pub fn gdi_get_rel_abs(mut state: Gdi32AState, hdc: u64, _reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_rel_abs(mut state: Gdi32AState, hdc: u64, _reserved: u32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return 0i32
@@ -501,7 +511,7 @@ pub fn gdi_get_rel_abs(mut state: Gdi32AState, hdc: u64, _reserved: u32) -> i32 
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.rel_abs_mode } else { 0i32 }
 }
 
-pub fn gdi_set_rel_abs(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_rel_abs(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode != 1i32 && mode != 2i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -521,7 +531,7 @@ pub fn gdi_set_rel_abs(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs
 // Scalar DC attributes (colors, modes, positions, origins)
 // ---------------------------------------------------------------------------
 
-pub fn gdi_get_bk_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_bk_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return CLR_INVALID
@@ -529,7 +539,7 @@ pub fn gdi_get_bk_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_gu
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.bk_color } else { CLR_INVALID }
 }
 
-pub fn gdi_set_bk_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_bk_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) || !meta_emit_attr(hdc, 25u32, [color]) { return CLR_INVALID }
     let .Some(dc) = state.dcs.remove(hdc) else { return CLR_INVALID }
     let prev = dc.state.bk_color
@@ -538,7 +548,7 @@ pub fn gdi_set_bk_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 nee
     prev
 }
 
-pub fn gdi_get_text_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_text_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return CLR_INVALID
@@ -546,7 +556,7 @@ pub fn gdi_get_text_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.text_color } else { CLR_INVALID }
 }
 
-pub fn gdi_set_text_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_text_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) || !meta_emit_attr(hdc, 24u32, [color]) { return CLR_INVALID }
     let .Some(dc) = state.dcs.remove(hdc) else { return CLR_INVALID }
     let prev = dc.state.text_color
@@ -555,7 +565,7 @@ pub fn gdi_set_text_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 n
     prev
 }
 
-pub fn gdi_get_bk_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_bk_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return 0i32
@@ -563,7 +573,7 @@ pub fn gdi_get_bk_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_gue
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.bk_mode } else { 0i32 }
 }
 
-pub fn gdi_set_bk_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_bk_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode != 1i32 && mode != 2i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -576,7 +586,7 @@ pub fn gdi_set_bk_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs
     prev
 }
 
-pub fn gdi_get_stretch_blt_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_stretch_blt_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return 0i32
@@ -584,7 +594,7 @@ pub fn gdi_get_stretch_blt_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs {
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.stretch_blt_mode } else { 0i32 }
 }
 
-pub fn gdi_set_stretch_blt_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_stretch_blt_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode < 1i32 || mode > 4i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -604,7 +614,7 @@ pub fn gdi_set_stretch_blt_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> 
     prev
 }
 
-pub fn gdi_get_dc_brush_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_dc_brush_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return CLR_INVALID
@@ -612,7 +622,7 @@ pub fn gdi_get_dc_brush_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { p
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.brush_color } else { CLR_INVALID }
 }
 
-pub fn gdi_set_dc_brush_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_dc_brush_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return CLR_INVALID
@@ -630,7 +640,7 @@ pub fn gdi_set_dc_brush_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u
     prev
 }
 
-pub fn gdi_get_dc_pen_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_dc_pen_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return CLR_INVALID
@@ -638,7 +648,7 @@ pub fn gdi_get_dc_pen_color(mut state: Gdi32AState, hdc: u64) -> u32 needs { por
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.pen_color } else { CLR_INVALID }
 }
 
-pub fn gdi_set_dc_pen_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_dc_pen_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return CLR_INVALID
@@ -656,7 +666,7 @@ pub fn gdi_set_dc_pen_color(mut state: Gdi32AState, hdc: u64, color: u32) -> u32
     prev
 }
 
-pub fn gdi_get_arc_direction(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_arc_direction(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return 0i32
@@ -664,7 +674,7 @@ pub fn gdi_get_arc_direction(mut state: Gdi32AState, hdc: u64) -> i32 needs { po
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.arc_direction } else { 0i32 }
 }
 
-pub fn gdi_set_arc_direction(mut state: Gdi32AState, hdc: u64, dir: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_arc_direction(mut state: Gdi32AState, hdc: u64, dir: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if dir != 1i32 && dir != 2i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -681,7 +691,7 @@ pub fn gdi_set_arc_direction(mut state: Gdi32AState, hdc: u64, dir: i32) -> i32 
     prev
 }
 
-pub fn gdi_get_rop2(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_rop2(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return 0i32
@@ -689,7 +699,7 @@ pub fn gdi_get_rop2(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.rop2 } else { 0i32 }
 }
 
-pub fn gdi_set_rop2(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_rop2(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode < 1i32 || mode > 16i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -706,7 +716,7 @@ pub fn gdi_set_rop2(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { 
     prev
 }
 
-pub fn gdi_get_poly_fill_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_poly_fill_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return 0i32
@@ -714,7 +724,7 @@ pub fn gdi_get_poly_fill_mode(mut state: Gdi32AState, hdc: u64) -> i32 needs { p
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.poly_fill } else { 0i32 }
 }
 
-pub fn gdi_set_poly_fill_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_poly_fill_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if mode != 1i32 && mode != 2i32 {
         set_last_error(ERR_INVALID_PARAMETER)
         return 0i32
@@ -731,7 +741,7 @@ pub fn gdi_set_poly_fill_mode(mut state: Gdi32AState, hdc: u64, mode: i32) -> i3
     prev
 }
 
-pub fn gdi_get_text_align(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_text_align(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return std.u32.MAX
@@ -739,7 +749,7 @@ pub fn gdi_get_text_align(mut state: Gdi32AState, hdc: u64) -> u32 needs { port_
     if state.dcs.get_view(hdc) is .Some(dc) { dc.state.text_align } else { std.u32.MAX }
 }
 
-pub fn gdi_set_text_align(mut state: Gdi32AState, hdc: u64, align: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_text_align(mut state: Gdi32AState, hdc: u64, align: u32) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
         return std.u32.MAX
@@ -752,7 +762,7 @@ pub fn gdi_set_text_align(mut state: Gdi32AState, hdc: u64, align: u32) -> u32 n
     prev
 }
 
-pub fn gdi_get_current_position_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_current_position_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
@@ -765,7 +775,7 @@ pub fn gdi_get_current_position_ex(mut state: Gdi32AState, hdc: u64, out_va: u64
     WIN32_FALSE
 }
 
-pub fn gdi_move_to_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, old_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_move_to_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, old_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if old_va != 0u64 && !guest_buffer(old_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
@@ -782,7 +792,7 @@ pub fn gdi_move_to_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, old_va: 
     WIN32_TRUE
 }
 
-pub fn gdi_get_brush_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_brush_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
@@ -795,7 +805,7 @@ pub fn gdi_get_brush_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i3
     WIN32_FALSE
 }
 
-pub fn gdi_set_brush_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, old_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_brush_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, old_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if old_va != 0u64 && !guest_buffer(old_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) {
         set_last_error(ERR_INVALID_HANDLE)
@@ -809,7 +819,7 @@ pub fn gdi_set_brush_org_ex(mut state: Gdi32AState, hdc: u64, x: i32, y: i32, ol
     WIN32_TRUE
 }
 
-pub fn gdi_get_dc_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_dc_org_ex(mut state: Gdi32AState, hdc: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(out_va, 8u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let (hwnd, outer, disp) = if state.dcs.get_view(hdc) is .Some(dc) {
@@ -844,7 +854,7 @@ priv fn identity_gamma_ramp() -> Vec<u16> {
     move out
 }
 
-pub fn gdi_get_device_gamma_ramp(mut state: Gdi32AState, hdc: u64, ramp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_get_device_gamma_ramp(mut state: Gdi32AState, hdc: u64, ramp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_array(ramp_va, 2u64, 768u64, true) { return WIN32_FALSE }
     if !ensure_dc(mut state, hdc) { return WIN32_FALSE }
     let (pub_ramp, src, hwnd) = if state.dcs.get_view(hdc) is .Some(dc) {
@@ -877,7 +887,7 @@ pub fn gdi_get_device_gamma_ramp(mut state: Gdi32AState, hdc: u64, ramp_va: u64)
     WIN32_TRUE
 }
 
-pub fn gdi_set_device_gamma_ramp(mut state: Gdi32AState, hdc: u64, ramp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn gdi_set_device_gamma_ramp(mut state: Gdi32AState, hdc: u64, ramp_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_array(ramp_va, 2u64, 768u64, false) { return WIN32_FALSE }
     let table: Vec<u16> = Vec.with_capacity(768u64)
     for i in 0u64..768u64 {

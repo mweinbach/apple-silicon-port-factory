@@ -22,7 +22,7 @@ priv fn free_page(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn make_dc_bm32(mut st: Gdi32AState, w: u32, h: u32) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+priv fn make_dc_bm32(mut st: Gdi32AState, w: u32, h: u32) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let dc = create_internal_compatible_dc(mut st, 0u64)
     assert dc != 0u64
     assert is_owned_handle(dc)
@@ -34,27 +34,27 @@ priv fn make_dc_bm32(mut st: Gdi32AState, w: u32, h: u32) -> (u64, u64) needs { 
     (dc, bm)
 }
 
-priv fn destroy_dc_bm(mut st: Gdi32AState, dc: u64, bm: u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+priv fn destroy_dc_bm(mut st: Gdi32AState, dc: u64, bm: u64) needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let _ = select_internal_object(mut st, dc, stock_handle(DEFAULT_STOCK_BITMAP))
     assert delete_internal_object(mut st, bm) == WIN32_TRUE
     assert delete_internal_dc(mut st, dc) == WIN32_TRUE
 }
 
-priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() {
         let _ = wr_u8(va + i, s.byte(i))
     }
     let _ = wr_u8(va + s.len(), 0u8)
 }
 
-priv fn wr_wstr_ascii(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_wstr_ascii(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() {
         let _ = wr_u16(va + i * 2u64, s.byte(i).to_u16())
     }
     let _ = wr_u16(va + s.len() * 2u64, 0u16)
 }
 
-priv fn wr_bmi32(va: u64, w: i32, h: i32, bpp: u16, comp: u32, size_img: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_bmi32(va: u64, w: i32, h: i32, bpp: u16, comp: u32, size_img: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u32(va, 40u32)
     let _ = wr_i32(va + 4u64, w)
     let _ = wr_i32(va + 8u64, h)
@@ -82,7 +82,7 @@ priv struct ProbeHostCfg {
     pub alloc_font: u64 = 0u64
 }
 
-priv layer ProbeHost(cfg: ProbeHostCfg): Gdi32AHost needs { port_guest_mem.GuestMemSys } {
+priv layer ProbeHost(cfg: ProbeHostCfg): Gdi32AHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn probe_guest_buffer(va: u64, bytes: u64, _write: bool) -> bool {
         bytes == 0u64 || (va != 0u64 && checked_add64(va, bytes).is_some())
     }
@@ -223,7 +223,7 @@ priv fn default_probe_cfg() -> ProbeHostCfg {
 }
 
 test "registration contract matches 305 exports without overlap" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert DISPATCH_BASE == 0xFFFF_4000_0400_0000u64
         assert DISPATCH_STRIDE == 16u64
         assert EXPORT_COUNT == 211u64
@@ -336,7 +336,7 @@ test "registration contract matches 305 exports without overlap" {
 }
 
 test "region operations clipping and mirror rgn work" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = default_probe_cfg()
         cfg.mirror_width = 100i32
         provide { ProbeHost(cfg) } {
@@ -414,7 +414,7 @@ test "region operations clipping and mirror rgn work" {
 }
 
 test "dc transforms rtl layout and set miter limit xmm1" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { Gdi32AHost.Unavailable } {
             let st = Gdi32AState.new()?
             let pg = alloc_zero(4096u64)
@@ -484,7 +484,7 @@ test "dc transforms rtl layout and set miter limit xmm1" {
 }
 
 test "gamma ramp color adjustment bounds rect and batching" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { Gdi32AHost.Unavailable } {
             let st = Gdi32AState.new()?
             let pg = alloc_zero(4096u64)
@@ -545,7 +545,7 @@ test "gamma ramp color adjustment bounds rect and batching" {
 }
 
 test "bitmaps dibs rle8 bitfields and d3dkmt memory dc" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { Gdi32AHost.Unavailable } {
             let st = Gdi32AState.new()?
             let pg = alloc_zero(8192u64)
@@ -644,7 +644,7 @@ test "bitmaps dibs rle8 bitfields and d3dkmt memory dc" {
 }
 
 test "palettes rw hook cells and reentrancy guard" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let log_va = alloc_zero(4096u64)
         let cfg = default_probe_cfg()
         cfg.log_va = log_va
@@ -713,7 +713,7 @@ test "palettes rw hook cells and reentrancy guard" {
 }
 
 test "brushes pens enum objects fonts and fail closed text" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let log_va = alloc_zero(4096u64)
         let cfg = default_probe_cfg()
         cfg.log_va = log_va
@@ -794,7 +794,7 @@ test "brushes pens enum objects fonts and fail closed text" {
 }
 
 test "painting gradients shapes linedda floodfill and anglearc" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let log_va = alloc_zero(4096u64)
         let cfg = default_probe_cfg()
         cfg.log_va = log_va
@@ -875,7 +875,7 @@ test "painting gradients shapes linedda floodfill and anglearc" {
 }
 
 test "blitting stretch transparent alpha mask plg and draw stream" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { Gdi32AHost.Unavailable } {
             let st = Gdi32AState.new()?
             let pg = alloc_zero(4096u64)
@@ -963,7 +963,7 @@ test "blitting stretch transparent alpha mask plg and draw stream" {
 }
 
 test "local legacy retail ordinals and dwm composition id" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let dig_va = alloc_zero(4096u64)
         let _ = wr_u64(dig_va, 10u64)
         let _ = wr_u64(dig_va + 8u64, 20u64)
@@ -1025,7 +1025,7 @@ test "local legacy retail ordinals and dwm composition id" {
 }
 
 test "leaf client slots, local helpers, and external bitmap dims" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let dig_va = alloc_zero(4096u64)
         let cfg = default_probe_cfg()
         cfg.digest_va = dig_va
@@ -1096,7 +1096,7 @@ test "internal delete_dc dispatch slot stays unexported and deletes 0xA4 DCs" {
     assert internal_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, INTERNAL_DELETE_DC_VA) == .Some(INTERNAL_SLOT_DELETE_DC)
     assert export_va_by_id(EXPORT_COUNT.to_u32()).is_none()
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = Gdi32AState.new()?
         let reg = win32_abi_core.DllRegistry.new()
         assert register_exports_with_state(st, mut reg)? == 305u64
@@ -1117,7 +1117,7 @@ test "internal delete_dc dispatch slot stays unexported and deletes 0xA4 DCs" {
 }
 
 test "font_alloc_handle overrides HFONT handle when non-zero and falls back otherwise" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
         defer { let _ = (try port_guest_mem.vm_free(page, 4096u64)).is_ok() }
         let _ = (try port_guest_mem.zero(page, 92u64)).is_ok()

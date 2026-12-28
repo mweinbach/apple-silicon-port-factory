@@ -54,32 +54,32 @@ priv fn propset_serialize(ps: FlipPropertySet) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn flip_read_bytes(va: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn flip_read_bytes(va: u64, len: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if !valid_io(va, len, false) { return .Err(STATUS_ACCESS_VIOLATION) }
     let .Some(b) = rd_bytes(va, len) else { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok(move b)
 }
 
-priv fn flip_read_u64(va: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn flip_read_u64(va: u64) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(v) = read_guest_u64_io(va) else { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok(v)
 }
 
-priv fn flip_write_bytes(va: u64, src: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn flip_write_bytes(va: u64, src: [u8]) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if src.len() == 0u64 { return .Ok(()) }
     if !valid_io(va, src.len(), true) { return .Err(STATUS_ACCESS_VIOLATION) }
     if !wr_bytes(va, src) { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok(())
 }
 
-priv fn flip_write_u32(va: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn flip_write_u32(va: u64, v: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let b = Vec.zeroed_u8(4u64)
     put_le_u32(mut b.view_of_mut(), 0u64, v)
     flip_write_bytes(va, b.view_of())
 }
 
-priv fn flip_write_u64(va: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn flip_write_u64(va: u64, v: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let b = Vec.zeroed_u8(8u64)
     put_le_u64(mut b.view_of_mut(), 0u64, v)
     flip_write_bytes(va, b.view_of())
@@ -88,7 +88,7 @@ priv fn flip_write_u64(va: u64, v: u64) -> Result<(), u32> needs { port_guest_me
 priv fn capture_property_set(
     count: u32,
     items_va: u64,
-) -> Result<Option<FlipPropertySet>, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> Result<Option<FlipPropertySet>, u32> needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return .Ok(.None) }
     if items_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(arr_bytes_32) = checked_mul32(count, 32u32) else { return .Err(STATUS_INTEGER_OVERFLOW) }
@@ -415,7 +415,7 @@ priv fn fn_flip_create(
     mut state: Win32uEState,
     shared_sync: u64,
     out_h_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_h_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let sync_ref: u64 = 0u64
     if shared_sync != 0u64 {
@@ -494,7 +494,7 @@ priv fn fn_flip_open(
     is_producer: u32,
     out_ep_va: u64,
     out_ev_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || out_ep_va == 0u64 || out_ev_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let mgr_id = match resolve_flip_handle(state, flip_h, 0u32) {
         .Ok(id) => id
@@ -514,7 +514,7 @@ priv fn flip_open_inner(
     producer: bool,
     out_ep_va: u64,
     out_ev_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if !producer && mgr.consumer == .DwmBound { return STATUS_ACCESS_DENIED }
     if !valid_io(out_ep_va, 8u64, true) || !valid_io(out_ev_va, 8u64, true) {
         return STATUS_ACCESS_VIOLATION
@@ -577,7 +577,7 @@ priv fn fn_flip_query_endpoint_connected(
     flip_h: u64,
     is_producer: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || out_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let mgr_id = match resolve_flip_handle(state, flip_h, 0u32) {
         .Ok(id) => id
@@ -595,7 +595,7 @@ priv fn fn_flip_query_lost_event(
     state: Win32uEState,
     flip_h: u64,
     out_ev_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || out_ev_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let mgr_id = match resolve_flip_handle(state, flip_h, 0u32) {
         .Ok(id) => id
@@ -619,7 +619,7 @@ priv fn fn_flip_add_pool_buffer(
     luid_va: u64,
     prop_count: u32,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || bid_va == 0u64 || shared_res == 0u64 || luid_va == 0u64 {
         return STATUS_INVALID_PARAMETER
     }
@@ -670,7 +670,7 @@ priv fn fn_flip_remove_pool_buffer(
     mut state: Win32uEState,
     flip_h: u64,
     bid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || bid_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
     let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
@@ -709,7 +709,7 @@ priv fn fn_flip_query_buffer_available_event(
     flip_h: u64,
     bid_va: u64,
     out_ev_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || bid_va == 0u64 || out_ev_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let bid = match flip_read_u64(bid_va) { .Ok(v) => v, .Err(st) => { return st } }
     let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
@@ -733,7 +733,7 @@ priv fn fn_flip_add_content(
     cid_va: u64,
     prop_count: u32,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || cid_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let cid = match flip_read_u64(cid_va) { .Ok(v) => v, .Err(st) => { return st } }
     let props = match capture_property_set(prop_count, props_va) {
@@ -806,7 +806,7 @@ priv fn fn_flip_remove_content(
     mut state: Win32uEState,
     flip_h: u64,
     cid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || cid_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let cid = match flip_read_u64(cid_va) { .Ok(v) => v, .Err(st) => { return st } }
     let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
@@ -836,7 +836,7 @@ priv fn fn_flip_set_content(
     bid_va: u64,
     prop_count: u32,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || cid_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let cid = match flip_read_u64(cid_va) { .Ok(v) => v, .Err(st) => { return st } }
     let bid = if bid_va == 0u64 {
@@ -931,7 +931,7 @@ priv fn fn_flip_consumer_post_message(
     flip_h: u64,
     prop_count: u32,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || prop_count == 0u32 || props_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let msg = match capture_property_set(prop_count, props_va) {
         .Ok(.Some(m)) => move m
@@ -976,7 +976,7 @@ priv fn fn_flip_query_next_message_to_producer(
     state: Win32uEState,
     flip_h: u64,
     out_size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || out_size_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
         .Ok(id) => id
@@ -996,7 +996,7 @@ priv fn fn_flip_read_next_message_to_producer(
     flip_h: u64,
     buf_size: u32,
     out_buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if flip_h == 0u64 || buf_size == 0u32 || out_buf_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let mgr_id = match resolve_flip_handle(state, flip_h, FLIP_PRODUCER_ACCESS) {
         .Ok(id) => id

@@ -34,7 +34,7 @@ priv fn fn_nt_gdi_eng_plg_blt(
     prcl_src_va: u64,
     pptl_mask_va: u64,
     i_mode: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if pca_va != 0u64 || i_mode < 1u32 || i_mode > 3u32 { return WIN_FALSE }
     let .Some(dst) = surf_validate_bitmap(pso_trg_va, true, true) else { return WIN_FALSE }
     let .Some(src) = surf_validate_bitmap(pso_src_va, false, true) else { return WIN_FALSE }
@@ -216,7 +216,7 @@ priv fn fn_nt_gdi_pathobj_v_enum_start_clip_lines(
     pco_va: u64,
     pso_va: u64,
     _pla_va: u64,
-) needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if ppo_va == 0u64 || !valid_buf(ppo_va, 8u64, 1u64, false) { return }
     let unbounded = Rect.new(-67108864i32, -67108864i32, 67108863i32, 67108863i32)
     let has_sb = false
@@ -306,7 +306,7 @@ priv fn fn_nt_gdi_pathobj_v_enum_start_clip_lines(
     state.cliplines.insert(ppo_va, ClipLineEnum { last_used: now, lines: move lines, index: 0u64 })
 }
 
-priv fn write_clipline(pcl_va: u64, cl: ClipLine) needs { port_guest_mem.GuestMemSys } {
+priv fn write_clipline(pcl_va: u64, cl: ClipLine) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_i32(pcl_va, cl.ax)
     let _ = wr_i32(pcl_va + 4u64, cl.ay)
     let _ = wr_i32(pcl_va + 8u64, cl.bx)
@@ -322,7 +322,7 @@ priv fn fn_nt_gdi_pathobj_b_enum_clip_lines(
     ppo_va: u64,
     cb: u32,
     pcl_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if cb.to_u64() < CLIPLINE_SIZE || !valid_buf(pcl_va, 1u64, CLIPLINE_SIZE, true) {
         return WIN_FALSE
     }
@@ -412,7 +412,7 @@ priv fn strobj_enum_impl(
     pc_va: u64,
     ppgpos_va: u64,
     positions_only: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(obj) = read_strobj(pstro_va) else { return DDI_ERROR_I32 }
     if !valid_buf(pc_va, 1u64, 4u64, true) || !valid_buf(ppgpos_va, 1u64, 8u64, true) {
         return DDI_ERROR_I32
@@ -469,7 +469,7 @@ priv fn fn_nt_gdi_strobj_b_enum(
     pstro_va: u64,
     pc_va: u64,
     ppgpos_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     strobj_enum_impl(mut state, pstro_va, pc_va, ppgpos_va, false)
 }
 
@@ -478,13 +478,13 @@ priv fn fn_nt_gdi_strobj_b_enum_positions_only(
     pstro_va: u64,
     pc_va: u64,
     ppgpos_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     strobj_enum_impl(mut state, pstro_va, pc_va, ppgpos_va, true)
 }
 
 priv fn fn_nt_gdi_strobj_dw_get_code_page(
     pstro_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     if read_strobj(pstro_va).is_none() { return 0u32 }
     Win32uCHost.get_acp()
 }
@@ -494,7 +494,7 @@ priv fn fn_nt_gdi_strobj_b_get_advance_widths(
     i_first: u32,
     c: u32,
     pptq_d_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let .Some(obj) = read_strobj(pstro_va) else { return WIN_FALSE }
     let .Some(end) = checked_add32(i_first, c) else { return WIN_FALSE }
     if end > obj.c_glyphs { return WIN_FALSE }

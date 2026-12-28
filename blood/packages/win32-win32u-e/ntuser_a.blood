@@ -95,7 +95,7 @@ priv fn fn_calculate_popup_window_position(
     flags: u32,
     exclude_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if anchor_va == 0u64 || size_va == 0u64 || out_va == 0u64 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -199,7 +199,7 @@ priv fn fn_get_window_process_handle(hwnd: u64, desired_access: u32) -> u64 need
 priv fn fn_get_window_composition_attribute(
     hwnd: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if !Win32uEHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
     if data_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !valid_buffer(data_va, 24u64, false) { return fail_bool(ERR_NOACCESS) }
@@ -255,14 +255,14 @@ priv fn fn_disable_process_window_filtering() -> i32 needs { port_guest_mem.Gues
     let teb = win32_rt_base.tls_get_teb()
     if teb != 0u64 {
         let off = teb + win32_abi_core.TEB_WIN32_CLIENT_FLAGS
-        if rd_u64(off) is .Some(flags) {
-            let _ = wr_u64(off, flags | 4u64)
+        if (try port_guest_mem.rd_u64(off)).ok() is .Some(flags) {
+            let _ = (try port_guest_mem.wr_u64(off, flags | 4u64)).is_ok()
         }
     }
     WIN_TRUE
 }
 
-priv fn fn_set_process_uiaccess_zorder() -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_set_process_uiaccess_zorder() -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let shared = Win32uEHost.kuser_shared_data_va()
     if shared != 0u64 {
         if checked_add64(shared, 0x2F0u64) is .Some(addr) {
@@ -276,7 +276,7 @@ priv fn fn_set_process_uiaccess_zorder() -> i32 needs { port_guest_mem.GuestMemS
     WIN_TRUE
 }
 
-priv fn fn_get_window_band(hwnd: u64, band_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_get_window_band(hwnd: u64, band_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let value: u32 = if hwnd == Win32uEHost.desktop_hwnd() {
         ZBID_DESKTOP
     } else if Win32uEHost.window_info(hwnd) is .Some(w) {
@@ -291,7 +291,7 @@ priv fn fn_get_window_band(hwnd: u64, band_va: u64) -> i32 needs { port_guest_me
     WIN_TRUE
 }
 
-priv fn fn_get_window_minimize_rect(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_get_window_minimize_rect(hwnd: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if !Win32uEHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !valid_buffer(out_va, 16u64, true) { return fail_bool(ERR_NOACCESS) }
@@ -315,7 +315,7 @@ priv fn fn_get_prop2(
     mut state: Win32uEState,
     hwnd: u64,
     string_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if !Win32uEHost.window_exists(hwnd) {
         set_last_error(ERR_INVALID_WINDOW_HANDLE)
         return 0u64
@@ -346,7 +346,7 @@ priv fn fn_get_prop2(
     res
 }
 
-priv fn fn_def_set_text(hwnd: u64, text_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_def_set_text(hwnd: u64, text_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if !Win32uEHost.window_exists(hwnd) { return fail_bool(ERR_INVALID_WINDOW_HANDLE) }
     if text_va == 0u64 {
         Win32uEHost.window_set_internal_text(hwnd, [])
@@ -520,7 +520,7 @@ priv fn fn_create_empty_cursor_object(_animated: i32) -> u64 needs { Win32uEHost
 priv fn fn_convert_mem_handle(
     data_va: u64,
     length: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let len = length.to_u64()
     if len > MAX_CLIP_MEM {
         set_last_error(ERR_NOT_ENOUGH_MEMORY)
@@ -567,7 +567,7 @@ priv fn fn_create_local_mem_handle(
     buf_va: u64,
     size: u32,
     needed_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let saved_err = get_last_error()
     let st = create_local_mem_inner(handle, buf_va, size, needed_va)
     set_last_error(saved_err)
@@ -579,7 +579,7 @@ priv fn create_local_mem_inner(
     buf_va: u64,
     size: u32,
     needed_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || !Win32uEHost.is_global_handle(handle) { return STATUS_INVALID_HANDLE }
     let total = Win32uEHost.global_size(handle)
     if total > 0xFFFF_FFFFu64 { return STATUS_INVALID_PARAMETER }
@@ -623,7 +623,7 @@ priv fn fn_get_display_auto_rotation_prefs_by_pid(
     pid: u32,
     orient_va: u64,
     rot_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if pid == 0u32 || orient_va == 0u64 || rot_va == 0u64 {
         return fail_bool(ERR_INVALID_PARAMETER)
     }
@@ -647,7 +647,7 @@ priv fn fn_set_system_content_rects(
     mut state: Win32uEState,
     count: u32,
     rects_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if !Win32uEHost.has_capability("windowManagementSystem") {
         return fail_bool(ERR_ACCESS_DENIED)
     }
@@ -678,7 +678,7 @@ priv fn fn_get_system_content_rects(
     state: Win32uEState,
     count_va: u64,
     rects_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if rects_va == 0u64 {
         let raw = Vec.zeroed_u8(4u64)
@@ -778,7 +778,7 @@ priv fn find_pointer_device(state: Win32uEState, handle: u64) -> Option<HostPoin
     })
 }
 
-priv fn fn_get_pointer_device(state: Win32uEState, device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_get_pointer_device(state: Win32uEState, device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !valid_buffer(out_va, POINTER_DEVICE_INFO_SIZE, true) { return fail_bool(ERR_NOACCESS) }
     let .Some(info) = find_pointer_device(state, device) else { return fail_bool(ERR_INVALID_HANDLE) }
@@ -800,7 +800,7 @@ priv fn fn_get_pointer_device_cursors(
     device: u64,
     count_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     let .Some(info) = find_pointer_device(state, device) else { return fail_bool(ERR_INVALID_HANDLE) }
     if count_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !valid_buffer(count_va, 4u64, true) { return fail_bool(ERR_NOACCESS) }
@@ -827,7 +827,7 @@ priv fn fn_get_pointer_device_cursors(
     WIN_TRUE
 }
 
-priv fn fn_get_pointer_cursor_id(state: Win32uEState, pointer_id: u32, cursor_id_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_get_pointer_cursor_id(state: Win32uEState, pointer_id: u32, cursor_id_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if cursor_id_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !valid_buffer(cursor_id_va, 4u64, true) { return fail_bool(ERR_NOACCESS) }
     let .Some(pi) = Win32uEHost.get_pointer_info(pointer_id) else { return WIN_FALSE }
@@ -846,7 +846,7 @@ priv fn fn_get_pointer_input_transform(
     pointer_id: u32,
     history_count: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if history_count == 0u32 || out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     let .Some(bytes) = checked_mul64(history_count.to_u64(), INPUT_TRANSFORM_SIZE) else {
         return fail_bool(ERR_INVALID_PARAMETER)
@@ -869,7 +869,7 @@ priv fn fn_get_pointer_input_transform(
     WIN_TRUE
 }
 
-priv fn fn_get_physical_device_rect(device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_get_physical_device_rect(device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !valid_buffer(out_va, 16u64, true) { return fail_bool(ERR_NOACCESS) }
     let .Some((dev_rect, _disp_rect)) = Win32uEHost.get_pointer_device_rects(device) else {
@@ -879,7 +879,7 @@ priv fn fn_get_physical_device_rect(device: u64, out_va: u64) -> i32 needs { por
     WIN_TRUE
 }
 
-priv fn fn_get_pointer_device_orientation(state: Win32uEState, device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+priv fn fn_get_pointer_device_orientation(state: Win32uEState, device: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_bool(ERR_INVALID_PARAMETER) }
     if !valid_buffer(out_va, 4u64, true) { return fail_bool(ERR_NOACCESS) }
     let .Some(info) = find_pointer_device(state, device) else { return fail_bool(ERR_INVALID_HANDLE) }
@@ -908,7 +908,7 @@ priv fn fn_get_gesture_ext_args(
     handle: u64,
     count: u32,
     args_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uEHost, win32_rt_base.GuestIo } {
     match Win32uEHost.get_gesture_extra_args(handle) {
         .Err { win32_code } => fail_bool(win32_code)
         .Found { info_extra, extra } => {

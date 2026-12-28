@@ -18,7 +18,7 @@ priv fn dispatch_band_0(
     mut s: Gdi32BState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(ret_i32(gdi_abort_doc(mut s, a.rcx))) // AbortDoc
         1u64 => .Some(ret_i32(gdi_abort_path(mut s, a.rcx))) // AbortPath
@@ -113,7 +113,7 @@ priv fn dispatch_band_1(
     mut s: Gdi32BState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     match id {
         85u64 => .Some(ret_i32(gdi_get_etm(s, a.rcx, a.rdx))) // GetETM
         86u64 => .Some(gdi_get_enh_meta_file_a(mut s, a.rcx)) // GetEnhMetaFileA
@@ -194,7 +194,7 @@ priv fn dispatch_band_1(
         161u64 => .Some(ret_i32(gdi_start_page(mut s, a.rcx))) // StartPage
         162u64 => .Some(ret_i32(gdi_stroke_and_fill_path(mut s, a.rcx))) // StrokeAndFillPath
         163u64 => .Some(ret_i32(gdi_stroke_path(mut s, a.rcx))) // StrokePath
-        164u64 => .Some(ret_i32(gdi_translate_charset_info(a.rcx, a.rdx, a.u32(2u64)))) // TranslateCharsetInfo
+        164u64 => .Some(ret_i32(gdi_translate_charset_info_io(a.rcx, a.rdx, a.u32(2u64)))) // TranslateCharsetInfo
         165u64 => {
             gdi_unload_network_fonts(mut s, a.u32(0u64))
             .Some(0u64)
@@ -207,16 +207,28 @@ priv fn dispatch_band_1(
     }
 }
 
+/// Dispatch a `win32_gdi32_b` export by slot ID (`0..EXPORT_COUNT`) with active `Gdi32BHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut s: Gdi32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
+    if s.destroyed { return .None }
+    if id < 85u64 { return dispatch_band_0(mut s, id, a) }
+    if id < EXPORT_COUNT { return dispatch_band_1(mut s, id, a) }
+    .None
+}
+
 /// Dispatch a `win32_gdi32_b` export by slot ID (`0..EXPORT_COUNT`) with active `Gdi32BHost`.
 pub fn dispatch_by_id_with_host(
     mut s: Gdi32BState,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
-    if s.destroyed { return .None }
-    if id < 85u64 { return dispatch_band_0(mut s, id, a) }
-    if id < EXPORT_COUNT { return dispatch_band_1(mut s, id, a) }
-    .None
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut s, id, a)
+    }
 }
 
 /// Dispatch a `win32_gdi32_b` export by slot ID using fail-closed `Gdi32BHost.Unavailable`.
@@ -230,6 +242,19 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `Gdi32BHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut s: Gdi32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut s, id, a)
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` with active `Gdi32BHost`.
 pub fn dispatch_va_with_host(
     mut s: Gdi32BState,
@@ -238,8 +263,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut s, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut s, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using `Gdi32BHost.Unavailable`.
@@ -255,13 +281,25 @@ pub fn dispatch_va(
     }
 }
 
+/// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) with active `Gdi32BHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_token_with_host_io(
+    mut s: Gdi32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut s, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) with active `Gdi32BHost`.
 pub fn dispatch_token_with_host(
     mut s: Gdi32BState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
-    dispatch_va_with_host(mut s, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut s, va, a)
+    }
 }
 
 /// Dispatch a default-band synthetic VA (`DISPATCH_BASE`, `DISPATCH_STRIDE`) using `Gdi32BHost.Unavailable`.

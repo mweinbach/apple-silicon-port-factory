@@ -9,7 +9,7 @@ priv fn dispatch_band_0(
     mut state: Gdi32AState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(gdi_add_font_mem_resource_ex(a.rcx, low_u32(a.rdx), a.r8, a.r9)) // AddFontMemResourceEx
         1u32 => .Some(i32_to_u64(gdi_angle_arc(mut state, a.rcx, low_u32(a.rdx).cast_signed(), low_u32(a.r8).cast_signed(), low_u32(a.r9), a.arg_u32(4u64), a.arg_u32(5u64)))) // AngleArc
@@ -131,7 +131,7 @@ priv fn dispatch_band_1(
     id: u32,
     a: Win64Args,
     x: Win64XmmArgs,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     match id {
         108u32 => .Some(i32_to_u64(gdi_get_stretch_blt_mode(mut state, a.rcx))) // GetStretchBltMode
         109u32 => .Some((gdi_get_system_palette_entries(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)).to_u64()) // GetSystemPaletteEntries
@@ -244,12 +244,12 @@ priv fn dispatch_band_1(
 }
 /// Dispatch a `win32_gdi32_a` export by slot ID (`0..211`) with explicit `Win64XmmArgs`.
 /// Returns `.None` when `state` is destroyed or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_xmm_with_host(
+pub fn dispatch_by_id_xmm_with_host_io(
     mut state: Gdi32AState,
     id: u32,
     args: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     if id < 108u32 {
         dispatch_band_0(mut state, id, args)
@@ -258,17 +258,31 @@ pub fn dispatch_by_id_xmm_with_host(
     }
 }
 
-/// Dispatch a synthetic VA at `(base, stride)` with `Gdi32AHost` and `Win64XmmArgs`.
-pub fn dispatch_at_xmm_with_host(
+/// Dispatch a `win32_gdi32_a` export by slot ID (`0..211`) with explicit `Win64XmmArgs`
+/// under `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_by_id_xmm_with_host(
+    mut state: Gdi32AState,
+    id: u32,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_xmm_with_host_io(mut state, id, args, xmm)
+    }
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` with `Gdi32AHost`, `Win64XmmArgs`,
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_at_xmm_with_host_io(
     mut state: Gdi32AState,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_xmm_with_host(mut state, id, args, xmm)
+        return dispatch_by_id_xmm_with_host_io(mut state, id, args, xmm)
     }
     if !state.destroyed && internal_slot_from_va(base, stride, va) is .Some(slot) {
         return match slot {
@@ -339,6 +353,32 @@ pub fn dispatch_at_xmm_with_host(
     .None
 }
 
+/// Dispatch a synthetic VA at `(base, stride)` with `Gdi32AHost` and `Win64XmmArgs`
+/// under `win32_rt_base.GuestIo.Direct`.
+pub fn dispatch_at_xmm_with_host(
+    mut state: Gdi32AState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_at_xmm_with_host_io(mut state, base, stride, va, args, xmm)
+    }
+}
+
+/// Dispatch a default-band synthetic VA with `Gdi32AHost`, `Win64XmmArgs`,
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_xmm_with_host_io(
+    mut state: Gdi32AState,
+    va: u64,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
+    dispatch_at_xmm_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args, xmm)
+}
+
 /// Dispatch a default-band synthetic VA with `Gdi32AHost` and `Win64XmmArgs`.
 pub fn dispatch_va_xmm_with_host(
     mut state: Gdi32AState,
@@ -346,7 +386,9 @@ pub fn dispatch_va_xmm_with_host(
     args: Win64Args,
     xmm: Win64XmmArgs,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
-    dispatch_at_xmm_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args, xmm)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_xmm_with_host_io(mut state, va, args, xmm)
+    }
 }
 
 /// Dispatch a default-band synthetic VA with `Gdi32AHost` (integer/pointer args).

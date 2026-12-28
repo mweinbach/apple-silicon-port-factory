@@ -203,7 +203,7 @@ pub fn gdi_set_text_character_extra(mut s: Gdi32BState, hdc: u64, extra: i32) ->
     std.i32.MIN
 }
 
-pub fn gdi_get_text_face_w(s: Gdi32BState, hdc: u64, count: i32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_text_face_w(s: Gdi32BState, hdc: u64, count: i32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
     let units = win32_rt_base.utf8_to_utf16_units(lay.font.face)
     if name == 0u64 {
@@ -225,7 +225,7 @@ pub fn gdi_get_text_face_w(s: Gdi32BState, hdc: u64, count: i32, name: u64) -> i
     n.to_i32() + 1i32
 }
 
-pub fn gdi_get_text_face_a(s: Gdi32BState, hdc: u64, count: i32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_text_face_a(s: Gdi32BState, hdc: u64, count: i32, name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
     let face = lay.font.face
     if name == 0u64 {
@@ -277,7 +277,7 @@ priv fn write_char_widths_slice(
     floats: bool,
     scale_x: f64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = Gdi32BHost.font_open_face(font) else { return 0i32 }
     let ok = true
     let total = count.to_u64()
@@ -362,7 +362,7 @@ priv fn char_widths_impl(
     ansi: bool,
     floats: bool,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if out == 0u64 || first > last || last > 65535u32 {
         return text_bad_param()
     }
@@ -381,23 +381,23 @@ priv fn char_widths_impl(
     write_char_widths_slice(lay.font, first, count, .None, 0u64, false, floats, scale_x, out)
 }
 
-pub fn gdi_get_char_width32_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_width32_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     char_widths_impl(s, hdc, first, last, false, false, widths)
 }
 
-pub fn gdi_get_char_width32_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_width32_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     char_widths_impl(s, hdc, first, last, true, false, widths)
 }
 
-pub fn gdi_get_char_width_float_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_width_float_w(s: Gdi32BState, hdc: u64, first: u32, last: u32, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     char_widths_impl(s, hdc, first, last, false, true, widths)
 }
 
-pub fn gdi_get_char_width_float_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_width_float_a(s: Gdi32BState, hdc: u64, first: u32, last: u32, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     char_widths_impl(s, hdc, first, last, true, true, widths)
 }
 
-pub fn gdi_get_char_width_i(s: Gdi32BState, hdc: u64, first: u32, count: u32, glyphs: u64, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+pub fn gdi_get_char_width_i(s: Gdi32BState, hdc: u64, first: u32, count: u32, glyphs: u64, widths: u64) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if widths == 0u64 || count > std.i32.MAX.cast_unsigned() {
         return text_bad_param()
     }
@@ -497,7 +497,7 @@ pub fn ansi_block_decode(cp: u32, bytes: [u8], map_bytes: bool) -> Result<AnsiBl
     .Ok(AnsiBlock { units: move units, spans: move spans })
 }
 
-priv fn ansi_chunk_len(cp: u32, text: u64, at: u64, count: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+priv fn ansi_chunk_len(cp: u32, text: u64, at: u64, count: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let rem = count - at
     let n = if rem < 2048u64 { rem } else { 2048u64 }
     if at + n < count {
@@ -567,7 +567,7 @@ priv fn measure_units_into_extent(
     raw_units: [u16],
     spans: [u8],
     widths_out: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if raw_units.is_empty() { return true }
     let norm: Vec<u16> = Vec.with_capacity(raw_units.len())
     let i: u64 = 0u64
@@ -631,7 +631,7 @@ priv fn extent_impl(
     fit: u64,
     widths: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let .Some(lay) = selected_layout(s, hdc) else { return 0i32 }
     let height = scale_extent_height(font_height(lay.font), lay.dc.font_scale_y.to_f64())
     let scale_x = lay.dc.font_scale_x.to_f64()
@@ -740,7 +740,7 @@ pub fn gdi_get_text_extent_ex_point_w(
     fit: u64,
     widths: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !extent_buffers_ok(text, 2u64, count, fit, widths, size) {
         return text_bad_param()
     }
@@ -756,7 +756,7 @@ pub fn gdi_get_text_extent_ex_point_a(
     fit: u64,
     widths: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if maximum < -1i32 || !extent_buffers_ok(text, 1u64, count, fit, widths, size) {
         return text_bad_param()
     }
@@ -768,7 +768,7 @@ priv fn map_glyphs_slice(
     units: [u16],
     out: u64,
     flags: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let at: u64 = 0u64
     let count = units.len()
     let block: Vec<u16> = Vec.with_capacity(1024u64)
@@ -798,7 +798,7 @@ pub fn gdi_get_glyph_indices_w(
     count: i32,
     out: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if count < 0i32 {
         let _ = text_bad_param()
         return GDI_ERROR
@@ -838,24 +838,12 @@ pub fn gdi_get_glyph_indices_w(
     count.cast_unsigned()
 }
 
-priv fn ansi_cstr_len(text: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn ansi_cstr_len(text: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
     if text == 0u64 { return .None }
-    let limit = std.i32.MAX.to_u64()
-    let len: u64 = 0u64
-    while len < limit {
-        let .Some(p) = checked_add64(text, len) else { return .None }
-        let rem = limit - len
-        let page_rem = 4096u64 - (p & 4095u64)
-        let block = if page_rem < rem { page_rem } else { rem }
-        if !span_ok(p, block) { return .None }
-        for i in 0u64..block {
-            if port_guest_mem.GuestMemSys.rd_u8(p + i) == 0u8 {
-                return .Some(len + i)
-            }
-        }
-        len += block
+    let .Some(raw) = win32_rt_base.GuestIo.read_cstr_z(text, 1u64, std.i32.MAX.to_u64()) else {
+        return .None
     }
-    .None
+    .Some(raw.len())
 }
 
 pub fn gdi_get_glyph_indices_a(
@@ -865,7 +853,7 @@ pub fn gdi_get_glyph_indices_a(
     count_in: i32,
     out: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     let count_opt: Option<u64> = if count_in == -1i32 {
         ansi_cstr_len(text)
     } else if count_in >= 0i32 {
@@ -960,7 +948,7 @@ pub fn gdi_get_text_extent_ex_point_i(
     fit: u64,
     widths: u64,
     size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32BHost, win32_rt_base.GuestIo } {
     if !extent_buffers_ok(glyphs, 2u64, count, fit, widths, size) {
         return text_bad_param()
     }

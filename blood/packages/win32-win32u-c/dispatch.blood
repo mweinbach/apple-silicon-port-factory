@@ -12,7 +12,7 @@ priv fn dispatch_lo(
     mut state: Win32uCState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let r: u64 = match id {
         0u32 => ret_status(fn_nt_bind_composition_surface(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.u32(3u64), a.arg(4u64), a.arg(5u64)))
         1u32 => ret_i32(fn_nt_configure_input_space(mut state, a.rcx, a.rdx, a.u32(2u64)))
@@ -90,7 +90,7 @@ priv fn dispatch_mid(
     mut state: Win32uCState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let r: u64 = match id {
         64u32 => ret_status(fn_nt_gdi_get_physical_monitor_description(mut state, a.rcx, a.u32(1u64), a.r8))
         65u32 => ret_status(fn_nt_gdi_get_physical_monitors(mut state, a.rcx, a.u32(1u64), a.r8, a.r9))
@@ -171,7 +171,7 @@ priv fn dispatch_hi(
     mut state: Win32uCState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
     let r: u64 = match id {
         128u32 => ret_i32(fn_nt_user_get_icon_size(state, a.rcx, a.u32(1u64), a.r8, a.r9))
         129u32 => ret_i32(fn_nt_user_get_ime_info_ex(state, a.rcx, a.u32(1u64)))
@@ -215,17 +215,29 @@ priv fn dispatch_hi(
     .Some(r)
 }
 
-/// Dispatch dense export `id` (`0..165`) under the active `Win32uCHost` layer.
+/// Dispatch dense export `id` (`0..165`) under the active `Win32uCHost` layer
+/// and `win32_rt_base.GuestIo`.
 /// Returns `.None` if `state` is destroyed or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: Win32uCState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    if id < 64u32 { return dispatch_lo(mut state, id, a) }
+    if id < 128u32 { return dispatch_mid(mut state, id, a) }
+    dispatch_hi(mut state, id, a)
+}
+
+/// Dispatch dense export `id` (`0..165`) under the active `Win32uCHost` layer.
 pub fn dispatch_by_id_with_host(
     mut state: Win32uCState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
-    if state.destroyed { return .None }
-    if id < 64u32 { return dispatch_lo(mut state, id, a) }
-    if id < 128u32 { return dispatch_mid(mut state, id, a) }
-    dispatch_hi(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
 }
 
 /// Dispatch dense export `id` (`0..165`) under the fail-closed `Win32uCHost.Unavailable` layer.
@@ -239,6 +251,20 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch synthetic VA `va` relative to `(base, stride)` under the active `Win32uCHost` layer
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: Win32uCState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    let id = export_id_from_va(base, stride, va)?
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
 /// Dispatch synthetic VA `va` relative to `(base, stride)` under the active `Win32uCHost` layer.
 pub fn dispatch_va_at_with_host(
     mut state: Win32uCState,
@@ -247,9 +273,19 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
-    if state.destroyed { return .None }
-    let id = export_id_from_va(base, stride, va)?
-    dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
+}
+
+/// Dispatch synthetic VA `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` under `Win32uCHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Win32uCState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch synthetic VA `va` at `(DISPATCH_BASE, DISPATCH_STRIDE)` under `Win32uCHost`.
@@ -258,7 +294,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32uCHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch synthetic VA `va` relative to `(base, stride)` under `Win32uCHost.Unavailable`.

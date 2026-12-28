@@ -15,19 +15,19 @@ priv const ST_HWND_APP: u64 = 0x0002_1234u64
 priv const ST_SURF_DC_BASE: u64 = 0x4400_1000u64
 priv const ST_SURF_BM_BASE: u64 = 0x4200_1000u64
 
-priv fn st_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn st_rd(sc: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     rd_u64(sc + off) ?? 0u64
 }
 
-priv fn st_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn st_wr(sc: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = wr_u64(sc + off, v)
 }
 
-priv fn st_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn st_inc(sc: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     st_wr(sc, off, st_rd(sc, off) + 1u64)
 }
 
-priv fn st_is_dead(sc: u64, hdc: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn st_is_dead(sc: u64, hdc: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = st_rd(sc, 0x98u64)
     for i in 0u64..n {
         if st_rd(sc, 0x100u64 + i * 8u64) == hdc { return true }
@@ -35,7 +35,7 @@ priv fn st_is_dead(sc: u64, hdc: u64) -> bool needs { port_guest_mem.GuestMemSys
     false
 }
 
-priv fn st_mark_dead(sc: u64, hdc: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn st_mark_dead(sc: u64, hdc: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st_is_dead(sc, hdc) { return }
     let n = st_rd(sc, 0x98u64)
     if n < 32u64 {
@@ -44,7 +44,7 @@ priv fn st_mark_dead(sc: u64, hdc: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn st_find_surface(sc: u64, hdc: u64) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn st_find_surface(sc: u64, hdc: u64) -> (u64, u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = st_rd(sc, 0x90u64)
     for i in 0u64..n {
         let base = 0x200u64 + i * 32u64
@@ -55,13 +55,14 @@ priv fn st_find_surface(sc: u64, hdc: u64) -> (u64, u64, u64) needs { port_guest
     (0u64, 0u64, 0u64)
 }
 
-priv fn st_is_known_surface_dc(sc: u64, hdc: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn st_is_known_surface_dc(sc: u64, hdc: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (hbm, _, _) = st_find_surface(sc, hdc)
     hbm != 0u64
 }
 
 priv fn st_make_sc(mut state: Win32uCoreState, w: u32, h: u32) -> (u64, u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let sc = scratch_alloc(mut state, 4096u64, true)
     let arena = scratch_alloc(mut state, 65_536u64, true)
@@ -78,6 +79,7 @@ priv fn st_make_sc(mut state: Win32uCoreState, w: u32, h: u32) -> (u64, u64) nee
 
 priv fn st_put_px(bits_va: u64, stride: u64, x: u64, y: u64, b: u8, g: u8, r: u8, a: u8) needs {
     port_guest_mem.GuestMemSys
+    win32_rt_base.GuestIo,
 } {
     let px: [u8; 4] = [b, g, r, a]
     assert wr_bytes(bits_va + y * stride + x * 4u64, px)
@@ -117,7 +119,7 @@ priv fn st_destroy(
     t_call_h(mut state, "NtGdiDdDestroyFullscreenSprite", hdc, h_sprite, 0u64, 0u64)
 }
 
-priv layer SpriteTestHost(sc: u64): Win32uCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer SpriteTestHost(sc: u64): Win32uCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         let bad = st_rd(sc, 0x68u64)
@@ -333,7 +335,7 @@ test "sprite410 internal VA addresses match slots 7..=9" {
 }
 
 test "sprite410 lifecycle fill notify compose destroy and LastError preservation" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uCoreState.new()
         let (sc, io) = st_make_sc(mut state, 4u32, 3u32)
         provide { SpriteTestHost(sc) } {
@@ -425,7 +427,7 @@ test "sprite410 lifecycle fill notify compose destroy and LastError preservation
 }
 
 test "sprite410 dc deleted before destroy and lazy reap of dead dc" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uCoreState.new()
         let (sc, io) = st_make_sc(mut state, 2u32, 2u32)
         provide { SpriteTestHost(sc) } {
@@ -481,7 +483,7 @@ test "sprite410 dc deleted before destroy and lazy reap of dead dc" {
 }
 
 test "sprite410 validation dwm unaligned outputs z-order and active cap" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let state = Win32uCoreState.new()
         let (sc, io) = st_make_sc(mut state, 2u32, 2u32)
         provide { SpriteTestHost(sc) } {

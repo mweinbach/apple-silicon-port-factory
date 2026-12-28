@@ -760,7 +760,7 @@ priv fn valid_rgn_rect(r: GdiRect) -> bool {
     valid_rgn_coord(r.left) && valid_rgn_coord(r.top) && valid_rgn_coord(r.right) && valid_rgn_coord(r.bottom)
 }
 
-pub fn region_obj_sync_from_guest(mut obj: RegionObj) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn region_obj_sync_from_guest(mut obj: RegionObj) -> bool needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if obj.attr_va == 0u64 { return true }
     if !guest_buffer(obj.attr_va, RGNATTR_BYTES, false) { return false }
     let .Some(flags) = rd_u32(obj.attr_va) else { return false }
@@ -781,7 +781,7 @@ pub fn region_obj_sync_from_guest(mut obj: RegionObj) -> bool needs { port_guest
     wr_u32(obj.attr_va, flags & (ATTR_RGN_DIRTY ^ 0xFFFF_FFFFu32))
 }
 
-pub fn region_obj_sync_to_guest(obj: RegionObj) needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+pub fn region_obj_sync_to_guest(obj: RegionObj) needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if obj.attr_va == 0u64 { return }
     if !guest_buffer(obj.attr_va, RGNATTR_BYTES, false) { return }
     let .Some(flags) = rd_u32(obj.attr_va) else { return }
@@ -802,7 +802,7 @@ pub fn alloc_region(mut state: Gdi32AState, move data: RegionData) -> u64 {
 pub fn snapshot_region(
     mut state: Gdi32AState,
     hrgn: u64,
-) -> Option<RegionData> needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> Option<RegionData> needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(obj) = state.regions.remove(hrgn) else { return .None }
     let ok = region_obj_sync_from_guest(mut obj)
     let res: Option<RegionData> = if ok { .Some(clone_region(obj.data)) } else { .None }
@@ -814,7 +814,7 @@ pub fn replace_region(
     mut state: Gdi32AState,
     hrgn: u64,
     move next: RegionData,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(obj) = state.regions.remove(hrgn) else { return RGN_ERROR }
     let out = if region_obj_sync_from_guest(mut obj) {
         let c = region_complexity(next)
@@ -840,7 +840,7 @@ pub fn gdi_create_rect_rgn(mut state: Gdi32AState, l: i32, t: i32, r: i32, b: i3
 pub fn gdi_create_rect_rgn_indirect(
     mut state: Gdi32AState,
     rc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || !guest_buffer(rc_va, 16u64, false) { return 0u64 }
     let .Some(rc) = rd_rect(rc_va) else { return 0u64 }
     alloc_region(mut state, region_from_rect(rc.left, rc.top, rc.right, rc.bottom))
@@ -849,7 +849,7 @@ pub fn gdi_create_rect_rgn_indirect(
 pub fn gdi_set_rect_rgn(
     mut state: Gdi32AState,
     hrgn: u64, l: i32, t: i32, r: i32, b: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if replace_region(mut state, hrgn, region_from_rect(l, t, r, b)) == RGN_ERROR {
         WIN32_FALSE
     } else {
@@ -865,7 +865,7 @@ pub fn gdi_create_elliptic_rgn(mut state: Gdi32AState, l: i32, t: i32, r: i32, b
 pub fn gdi_create_elliptic_rgn_indirect(
     mut state: Gdi32AState,
     rc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || !guest_buffer(rc_va, 16u64, false) { return 0u64 }
     let .Some(rc) = rd_rect(rc_va) else { return 0u64 }
     gdi_create_elliptic_rgn(mut state, rc.left, rc.top, rc.right, rc.bottom)
@@ -882,7 +882,7 @@ pub fn gdi_create_round_rect_rgn(
 pub fn gdi_combine_rgn(
     mut state: Gdi32AState,
     dst: u64, s1: u64, s2: u64, mode: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !state.regions.contains(dst) { return RGN_ERROR }
     let .Some(r1) = snapshot_region(mut state, s1) else { return RGN_ERROR }
     let res: Option<RegionData> = if mode == RGN_COPY {
@@ -904,7 +904,7 @@ pub fn gdi_get_rgn_box(
     mut state: Gdi32AState,
     hrgn: u64,
     rc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(rc_va, 16u64, true) { return RGN_ERROR }
     let .Some(r) = snapshot_region(mut state, hrgn) else { return RGN_ERROR }
     let _ = wr_rect(rc_va, r.extents)
@@ -914,7 +914,7 @@ pub fn gdi_get_rgn_box(
 pub fn gdi_offset_rgn(
     mut state: Gdi32AState,
     hrgn: u64, dx: i32, dy: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(r) = snapshot_region(mut state, hrgn) else { return RGN_ERROR }
     if !region_offset_checked(mut r, dx, dy) { return RGN_ERROR }
     replace_region(mut state, hrgn, move r)
@@ -923,7 +923,7 @@ pub fn gdi_offset_rgn(
 pub fn gdi_pt_in_region(
     mut state: Gdi32AState,
     hrgn: u64, x: i32, y: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(r) = snapshot_region(mut state, hrgn) else { return WIN32_FALSE }
     if region_pt_in(r, x, y) { WIN32_TRUE } else { WIN32_FALSE }
 }
@@ -932,7 +932,7 @@ pub fn gdi_rect_in_region(
     mut state: Gdi32AState,
     hrgn: u64,
     rc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     if !guest_buffer(rc_va, 16u64, false) { return WIN32_FALSE }
     let .Some(rc) = rd_rect(rc_va) else { return WIN32_FALSE }
     let .Some(r) = snapshot_region(mut state, hrgn) else { return WIN32_FALSE }
@@ -942,7 +942,7 @@ pub fn gdi_rect_in_region(
 pub fn gdi_equal_rgn(
     mut state: Gdi32AState,
     h1: u64, h2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(r1) = snapshot_region(mut state, h1) else { return WIN32_FALSE }
     if h1 == h2 { return WIN32_TRUE }
     let .Some(r2) = snapshot_region(mut state, h2) else { return WIN32_FALSE }
@@ -952,7 +952,7 @@ pub fn gdi_equal_rgn(
 pub fn gdi_get_region_data(
     mut state: Gdi32AState,
     hrgn: u64, count: u32, data_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Gdi32AHost, win32_rt_base.GuestIo } {
     let .Some(r) = snapshot_region(mut state, hrgn) else { return 0u32 }
     let n_rects = r.rects.len()
     let rgn_size = n_rects * 16u64

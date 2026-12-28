@@ -156,7 +156,7 @@ priv fn kmt_share_sync_only_id(state: Win32uBState, sh_id: u64) -> Result<u64, i
 
 priv fn fn_nt_gdi_ddi_share_objects(
     mut state: Win32uBState, count: u32, entries_va: u64, attrs_va: u64, access: u32, out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if (count != 1u32 && count != 3u32) || !guest_valid(out_va, 8u64, true) {
         return ST_INVALID_PARAMETER
     }
@@ -237,7 +237,7 @@ priv fn fn_nt_gdi_ddi_share_objects(
 
 priv fn kmt_open_name_impl(
     mut state: Win32uBState, p: u64, resource: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 24u64, true) is .Err(e) { return e }
     let .Some(access) = rd_u32(p) else { return ST_INVALID_PARAMETER }
     let .Some(attrs_va) = rd_u64(p + 8u64) else { return ST_INVALID_PARAMETER }
@@ -268,19 +268,19 @@ priv fn kmt_open_name_impl(
 
 priv fn fn_nt_gdi_ddi_open_nt_handle_from_name(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_open_name_impl(mut state, p, true)
 }
 
 priv fn fn_nt_gdi_ddi_open_sync_nt_handle_from_name(
     mut state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     kmt_open_name_impl(mut state, p, false)
 }
 
 priv fn fn_nt_gdi_ddi_open_keyed_mutex_from_nt_handle(
     state: Win32uBState, p: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32uBHost, win32_rt_base.GuestIo } {
     if kmt_packet(p, 32u64, true) is .Err(e) { return e }
     let .Some(h) = rd_u64(p) else { return ST_INVALID_PARAMETER }
     let sh_id = match kmt_share_lookup(state, h) { .Ok(v) => v, .Err(e) => { return e } }
