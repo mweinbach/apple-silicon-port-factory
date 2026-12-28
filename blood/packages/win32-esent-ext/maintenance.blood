@@ -81,7 +81,7 @@ pub fn api_jet_get_thread_stats(
     st: EsentExtState,
     pv_result: u64,
     cb_max: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if pv_result == 0u64 { return JET_ERR_INVALID_PARAMETER }
     if cb_max != 32u32 && cb_max != 48u32 { return JET_ERR_INVALID_BUFFER_SIZE }
     if !valid_bytes(pv_result, cb_max.to_u64(), true) { return JET_ERR_INVALID_PARAMETER }
@@ -109,7 +109,7 @@ pub fn api_jet_get_instance_misc_info(
     pv_result: u64,
     cb_max: u32,
     info_level: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if info_level != 0u32 || pv_result == 0u64 { return JET_ERR_INVALID_PARAMETER }
     if cb_max != 28u32 { return JET_ERR_INVALID_BUFFER_SIZE }
     if !valid_bytes(pv_result, 28u64, true) { return JET_ERR_INVALID_PARAMETER }
@@ -129,7 +129,7 @@ pub fn api_jet_get_cursor_info(
     pv_result: u64,
     cb_max: u32,
     info_level: u32,
-) -> i32 needs { EsentExtHost } {
+) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     if info_level != 0u32 { return JET_ERR_INVALID_PARAMETER }
     if pv_result != 0u64 && cb_max > 0u32 && !valid_bytes(pv_result, cb_max.to_u64(), true) {
         return JET_ERR_INVALID_PARAMETER
@@ -227,7 +227,7 @@ priv fn fail_compact(
     pfn: u64,
     sesid: u64,
     err: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let _ = invoke_status(mut st, pfn, sesid, JET_SNP_COMPACT, JET_SNT_FAIL, .None)
     err
 }
@@ -241,7 +241,7 @@ pub fn compact_inner(
     pconvert: u64,
     grbit: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (grbit & bitnot_u32(COMPACT_BIT_STATS | COMPACT_BIT_REPAIR)) != 0u32 {
         return JET_ERR_INVALID_GRBIT
     }
@@ -360,7 +360,7 @@ priv fn defragment_prepare(
     callback: u64,
     grbit: u32,
     wide: bool,
-) -> Result<Option<DefragPrep>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<Option<DefragPrep>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let valid_mask = DEFRAG_BIT_BATCH_START
         | DEFRAG_BIT_BATCH_STOP
         | DEFRAG_BIT_AVAIL_SPACE_ONLY
@@ -471,7 +471,7 @@ priv fn defragment_inner(
     pv_context: u64,
     grbit: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let prep_opt = match defragment_prepare(
         mut st, sesid, by_dbid, dbid_in, sz_db_name, sz_table_name, pc_passes, pc_seconds, callback, grbit, wide,
     ) {
@@ -517,7 +517,7 @@ priv fn database_scan_prepare(
     pc_seconds: u64,
     pfn_callback: u64,
     grbit: u32,
-) -> Result<Option<ScanPrep>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<Option<ScanPrep>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let valid_mask = SCAN_BIT_BATCH_START
         | SCAN_BIT_BATCH_STOP
         | SCAN_BIT_ZERO_PAGES
@@ -575,7 +575,7 @@ pub fn api_jet_database_scan(
     _cmsec_sleep: u32,
     pfn_callback: u64,
     grbit: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let prep_opt = match database_scan_prepare(mut st, sesid, dbid, pc_seconds, pfn_callback, grbit) {
         .Ok(v) => v
         .Err(e) => return e

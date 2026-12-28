@@ -189,9 +189,9 @@ priv fn repl_open_view(
     query_va: u64,
     ph_view_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     if s.destroyed { return ERROR_INVALID_HANDLE }
-    if query_va == 0u64 || ph_view_va == 0u64 || MsiCHost.guest_inaccessible(ph_view_va, 4u64, true) {
+    if query_va == 0u64 || ph_view_va == 0u64 || is_guest_inaccessible(ph_view_va, 4u64, true) {
         return ERROR_INVALID_PARAMETER
     }
     let _ = wr_u32(ph_view_va, 0u32)
@@ -214,9 +214,9 @@ priv fn repl_view_fetch(
     mut s: MsiCState,
     h_view: u32,
     ph_rec_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     if s.destroyed { return ERROR_INVALID_HANDLE }
-    if ph_rec_va == 0u64 || MsiCHost.guest_inaccessible(ph_rec_va, 4u64, true) {
+    if ph_rec_va == 0u64 || is_guest_inaccessible(ph_rec_va, 4u64, true) {
         return ERROR_INVALID_PARAMETER
     }
     match view_fetch(mut s, h_view) {
@@ -243,9 +243,9 @@ priv fn repl_view_get_col_info(
     h_view: u32,
     info: u32,
     ph_rec_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     if s.destroyed { return ERROR_INVALID_HANDLE }
-    if ph_rec_va == 0u64 || MsiCHost.guest_inaccessible(ph_rec_va, 4u64, true) {
+    if ph_rec_va == 0u64 || is_guest_inaccessible(ph_rec_va, 4u64, true) {
         return ERROR_INVALID_PARAMETER
     }
     if info != MSICOLINFO_NAMES && info != MSICOLINFO_TYPES {
@@ -268,7 +268,7 @@ pub fn dispatch_repl_by_id(
     mut s: MsiCState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     if s.destroyed || id >= REPL_EXPORT_COUNT { return .None }
     match id {
         0u64 => .Some(repl_open_view(mut s, a.u32(0u64), a.arg(1u64), a.arg(2u64), false).to_u64())

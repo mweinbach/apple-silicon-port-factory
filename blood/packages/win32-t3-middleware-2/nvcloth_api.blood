@@ -13,7 +13,7 @@ priv fn nv_alloc_vtbl_range(
     mut st: Middleware2State,
     rel_base: u64,
     count: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let entries: Vec<u64> = Vec.with_capacity(count)
     for i in 0u64..count {
         entries.push(nv_vt(rel_base + i))
@@ -21,7 +21,7 @@ priv fn nv_alloc_vtbl_range(
     mw_alloc_vtbl(mut st, entries.view_of())
 }
 
-priv fn nv_ensure_vtables(mut st: Middleware2State) needs { port_guest_mem.GuestMemSys } {
+priv fn nv_ensure_vtables(mut st: Middleware2State) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.nvcloth.factory_vtbl_va == 0u64 {
         st.nvcloth.factory_vtbl_va = nv_alloc_vtbl_range(mut st, NV_VT_FACTORY_BASE, NV_VT_FACTORY_COUNT)
     }
@@ -43,7 +43,7 @@ priv fn nv_ensure_zero_vec3(mut st: Middleware2State) -> u64 needs { port_guest_
     va
 }
 
-priv fn nv_ensure_ident_quat(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn nv_ensure_ident_quat(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.nvcloth.ident_quat_va != 0u64 { return st.nvcloth.ident_quat_va }
     let va = mw_alloc_aligned(mut st, 16u64, 16u64, true)
     if va != 0u64 {
@@ -125,7 +125,7 @@ priv fn nv_alloc_stub(
     id: u32,
     kind: u32,
     size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if vtbl_va == 0u64 { return 0u64 }
     let va = mw_alloc_aligned(mut st, size, 16u64, true)
     if va == 0u64 { return 0u64 }
@@ -135,7 +135,7 @@ priv fn nv_alloc_stub(
     va
 }
 
-priv fn nv_initialize(mut st: Middleware2State) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+priv fn nv_initialize(mut st: Middleware2State) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     nv_ensure_vtables(mut st)
     if !st.nvcloth.logged_init {
         st.nvcloth.logged_init = true
@@ -143,7 +143,7 @@ priv fn nv_initialize(mut st: Middleware2State) needs { port_guest_mem.GuestMemS
     }
 }
 
-priv fn nv_create_factory_cpu(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn nv_create_factory_cpu(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     nv_ensure_vtables(mut st)
     let id = alloc_local_id(mut st)
     if id == 0u32 { return 0u64 }
@@ -182,7 +182,7 @@ priv fn nv_factory_create_fabric(
     anchors_va: u64,
     tether_lengths_va: u64,
     triangles_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     nv_ensure_vtables(mut st)
     let phases = nv_read_range_u32(phase_indices_va)
     let raw_sets = nv_read_range_u32(sets_va)
@@ -243,7 +243,7 @@ priv fn nv_factory_create_cloth(
     this_va: u64,
     particles_range_va: u64,
     fabric_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     nv_ensure_vtables(mut st)
     let particles = nv_read_range_v4(particles_range_va)
     let id = alloc_local_id(mut st)
@@ -335,7 +335,7 @@ priv fn nv_factory_create_cloth(
     va
 }
 
-priv fn nv_factory_create_solver(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn nv_factory_create_solver(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     nv_ensure_vtables(mut st)
     let id = alloc_local_id(mut st)
     if id == 0u32 { return 0u64 }
@@ -434,7 +434,7 @@ priv fn nv_factory_clone(
     mut st: Middleware2State,
     this_va: u64,
     src_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return 0u64 }
     let .Some(src) = st.nvcloth.cloths.remove(src_va) else { return 0u64 }
     nv_cloth_pull_all_mirrors(mut src)
@@ -466,7 +466,7 @@ priv fn nv_factory_extract_fabric_data(
     anchors_va: u64,
     tether_lengths_va: u64,
     triangles_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if fabric_va == 0u64 { return }
     let .Some(fab) = st.nvcloth.fabrics.get_view(fabric_va) else { return }
     nv_write_range_u32(phase_indices_va, fab.phases.view_of())
@@ -501,7 +501,7 @@ priv fn nv_factory_extract_collision_data(
     planes_va: u64,
     convexes_va: u64,
     triangles_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cloth_va == 0u64 { return }
     let .Some(c) = st.nvcloth.cloths.get_view(cloth_va) else { return }
     nv_write_range_v4(spheres_va, c.start_collision_spheres.view_of())
@@ -524,7 +524,7 @@ priv fn nv_factory_extract_constraint_pair(
     cloth_va: u64,
     dest_va: u64,
     is_separation: bool,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cloth_va == 0u64 { return }
     let .Some(c) = st.nvcloth.cloths.remove(cloth_va) else { return }
     if is_separation {
@@ -549,7 +549,7 @@ priv fn nv_factory_extract_particle_accelerations(
     mut st: Middleware2State,
     cloth_va: u64,
     dest_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cloth_va == 0u64 { return }
     let .Some(c) = st.nvcloth.cloths.remove(cloth_va) else { return }
     nv_mirror_pull(mut c.particle_accelerations)
@@ -562,7 +562,7 @@ priv fn nv_factory_extract_virtual_particles(
     cloth_va: u64,
     dest_indices_va: u64,
     dest_weights_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cloth_va == 0u64 { return }
     let .Some(c) = st.nvcloth.cloths.get_view(cloth_va) else { return }
     nv_write_range_u32_4(dest_indices_va, c.virtual_particle_indices.view_of())
@@ -580,7 +580,7 @@ priv fn nv_factory_extract_self_collision_indices(
     st: Middleware2State,
     cloth_va: u64,
     dest_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cloth_va == 0u64 { return }
     let .Some(c) = st.nvcloth.cloths.get_view(cloth_va) else { return }
     nv_write_range_u32(dest_va, c.self_collision_indices.view_of())
@@ -590,7 +590,7 @@ priv fn nv_factory_extract_rest_positions(
     st: Middleware2State,
     cloth_va: u64,
     dest_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cloth_va == 0u64 { return }
     let .Some(c) = st.nvcloth.cloths.get_view(cloth_va) else { return }
     nv_write_range_v4(dest_va, c.rest_positions.view_of())
@@ -655,7 +655,7 @@ priv fn nv_solver_add_cloth(
     mut st: Middleware2State,
     this_va: u64,
     cloth_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || cloth_va == 0u64 { return }
     let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
     if !solver.cloths.contains(cloth_va) {
@@ -671,7 +671,7 @@ priv fn nv_solver_add_cloths(
     mut st: Middleware2State,
     this_va: u64,
     cloths_range_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || cloths_range_va == 0u64 { return }
     let list = nv_read_range_u64(cloths_range_va)
     let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
@@ -695,7 +695,7 @@ priv fn nv_solver_remove_cloth(
     mut st: Middleware2State,
     this_va: u64,
     cloth_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
     let sim_pos: Option<u64> = for i in 0u64..solver.simulated_cloths.len() {
@@ -727,7 +727,7 @@ priv fn nv_solver_begin_simulation(
     mut st: Middleware2State,
     this_va: u64,
     dt: f32,
-) -> u8 needs { port_guest_mem.GuestMemSys } {
+) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return 0u8 }
     let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return 0u8 }
     let ok = if solver.simulated_cloths.is_empty() {
@@ -751,7 +751,7 @@ priv fn nv_solver_simulate_chunk(
     mut st: Middleware2State,
     this_va: u64,
     idx: i32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || idx < 0i32 { return }
     let i = idx.to_u64()
     let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
@@ -793,7 +793,7 @@ priv fn nv_solver_simulate_chunk(
 priv fn nv_solver_end_simulation(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let .Some(solver) = st.nvcloth.solvers.remove(this_va) else { return }
     let will_run = solver.inter_collision_iterations > 0u32

@@ -73,7 +73,7 @@ priv fn vtab_planner(st: Winsqlite3ExtState, info_va: u64, check_idx: Option<i32
     }
 }
 
-priv fn vtab_module_read(raw_va: u64) -> Result<VtabModuleView, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn vtab_module_read(raw_va: u64) -> Result<VtabModuleView, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(raw_va, 4u64, false) { return .Err(SQLITE_MISUSE) }
     let version = guest_rd_i32(raw_va) ?? -1i32
     let bytes: u64 = match version {
@@ -127,7 +127,7 @@ priv fn sqlite3_create_module_inner(
     module_va: u64,
     aux: u64,
     destructor: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if destructor != 0u64 && !is_callable(destructor) { return SQLITE_MISUSE }
     let gen: u64 = match conn_acquire_lease(mut st, db) {
         .Ok(g) => g
@@ -228,7 +228,7 @@ priv fn sqlite3_create_module_inner(
     rc
 }
 
-priv fn sqlite3_declare_vtab_fn(st: Winsqlite3ExtState, db: u64, sql_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_declare_vtab_fn(st: Winsqlite3ExtState, db: u64, sql_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !vtab_constructing(st, db) || !readable_sqlite_text(sql_va) { return SQLITE_MISUSE }
     match Winsqlite3Host.vtab_declare(db, sql_va) {
         .Handled(v) => v
@@ -273,7 +273,7 @@ priv fn sqlite3_vtab_in_fn(st: Winsqlite3ExtState, info_va: u64, idx: i32, handl
     }
 }
 
-priv fn sqlite3_vtab_in_iter_fn(st: Winsqlite3ExtState, val: u64, out_va: u64, is_first: bool) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_vtab_in_iter_fn(st: Winsqlite3ExtState, val: u64, out_va: u64, is_first: bool) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(out_va, 8u64, true) { return SQLITE_MISUSE }
     let _ = guest_wr_u64(out_va, 0u64)
     if val == 0u64 { return SQLITE_MISUSE }
@@ -295,7 +295,7 @@ priv fn sqlite3_vtab_in_iter_fn(st: Winsqlite3ExtState, val: u64, out_va: u64, i
     }
 }
 
-priv fn sqlite3_vtab_rhs_value_fn(st: Winsqlite3ExtState, info_va: u64, idx: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_vtab_rhs_value_fn(st: Winsqlite3ExtState, info_va: u64, idx: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(out_va, 8u64, true) { return SQLITE_MISUSE }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(native) = vtab_planner(st, info_va, .Some(idx)) else { return SQLITE_MISUSE }
@@ -308,7 +308,7 @@ priv fn sqlite3_vtab_rhs_value_fn(st: Winsqlite3ExtState, info_va: u64, idx: i32
     }
 }
 
-priv fn sqlite3_drop_modules_fn(mut st: Winsqlite3ExtState, db: u64, keep_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_drop_modules_fn(mut st: Winsqlite3ExtState, db: u64, keep_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let gen: u64 = match conn_acquire_lease(mut st, db) {
         .Ok(g) => g
         .Err(rc) => return rc
@@ -386,7 +386,7 @@ priv fn sqlite3_rtree_register_fn(
     context: u64,
     destructor: u64,
     is_geometry: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if destructor != 0u64 && !is_callable(destructor) { return SQLITE_MISUSE }
     let gen: u64 = match conn_acquire_lease(mut st, db) {
         .Ok(g) => g

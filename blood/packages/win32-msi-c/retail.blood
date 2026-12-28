@@ -11,7 +11,7 @@ namespace win32_msi_c
 priv const GUID_STR_LEN: u64 = 38u64
 priv const GUID_BUF_CHARS: u64 = 39u64
 
-priv fn decompose_feature_descriptor(raw: u64, wide: bool) -> Result<(str, str), u32> needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn decompose_feature_descriptor(raw: u64, wide: bool) -> Result<(str, str), u32> needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let text = input_text_strict(raw, wide, MSI_MAX_STR)?
     let all_units = str_to_utf16(text)
     // Optional single leading '|' patch/alternate descriptor marker.
@@ -80,7 +80,7 @@ priv fn find_product_by_package_code(target_pkg: str) -> Result<str, u32> needs 
     .Err(ERROR_UNKNOWN_PRODUCT)
 }
 
-pub fn api_msi_configure_feature_from_descriptor_a(desc: u64, state: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_configure_feature_from_descriptor_a(desc: u64, state: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let (product, feature) = match decompose_feature_descriptor(desc, false) {
         .Ok(t) => move t
         .Err(e) => return e
@@ -88,7 +88,7 @@ pub fn api_msi_configure_feature_from_descriptor_a(desc: u64, state: i32) -> u32
     MsiCHost.msi_configure_feature_w(product, feature, state)
 }
 
-pub fn api_msi_configure_feature_from_descriptor_w(desc: u64, state: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_configure_feature_from_descriptor_w(desc: u64, state: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let (product, feature) = match decompose_feature_descriptor(desc, true) {
         .Ok(t) => move t
         .Err(e) => return e
@@ -96,7 +96,7 @@ pub fn api_msi_configure_feature_from_descriptor_w(desc: u64, state: i32) -> u32
     MsiCHost.msi_configure_feature_w(product, feature, state)
 }
 
-pub fn api_msi_reinstall_feature_from_descriptor_a(desc: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_reinstall_feature_from_descriptor_a(desc: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let (product, feature) = match decompose_feature_descriptor(desc, false) {
         .Ok(t) => move t
         .Err(e) => return e
@@ -104,7 +104,7 @@ pub fn api_msi_reinstall_feature_from_descriptor_a(desc: u64, mode: u32) -> u32 
     MsiCHost.msi_reinstall_feature_w(product, feature, mode)
 }
 
-pub fn api_msi_reinstall_feature_from_descriptor_w(desc: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_reinstall_feature_from_descriptor_w(desc: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let (product, feature) = match decompose_feature_descriptor(desc, true) {
         .Ok(t) => move t
         .Err(e) => return e
@@ -112,7 +112,7 @@ pub fn api_msi_reinstall_feature_from_descriptor_w(desc: u64, mode: u32) -> u32 
     MsiCHost.msi_reinstall_feature_w(product, feature, mode)
 }
 
-pub fn api_msi_query_feature_state_from_descriptor_a(desc: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_query_feature_state_from_descriptor_a(desc: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let (product, feature) = match decompose_feature_descriptor(desc, false) {
         .Ok(t) => move t
         .Err(_) => return INSTALLSTATE_INVALIDARG
@@ -120,7 +120,7 @@ pub fn api_msi_query_feature_state_from_descriptor_a(desc: u64) -> i32 needs { p
     MsiCHost.msi_query_feature_state_w(product, feature)
 }
 
-pub fn api_msi_query_feature_state_from_descriptor_w(desc: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_query_feature_state_from_descriptor_w(desc: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let (product, feature) = match decompose_feature_descriptor(desc, true) {
         .Ok(t) => move t
         .Err(_) => return INSTALLSTATE_INVALIDARG
@@ -128,8 +128,8 @@ pub fn api_msi_query_feature_state_from_descriptor_w(desc: u64) -> i32 needs { p
     MsiCHost.msi_query_feature_state_w(product, feature)
 }
 
-pub fn api_msi_get_product_code_from_package_code_a(pkg_ptr: u64, prod_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
-    if pkg_ptr == 0u64 || prod_ptr == 0u64 || MsiCHost.guest_inaccessible(prod_ptr, GUID_BUF_CHARS, true) {
+pub fn api_msi_get_product_code_from_package_code_a(pkg_ptr: u64, prod_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
+    if pkg_ptr == 0u64 || prod_ptr == 0u64 || is_guest_inaccessible(prod_ptr, GUID_BUF_CHARS, true) {
         return ERROR_INVALID_PARAMETER
     }
     let .Ok(bytes) = read_terminated_bytes(pkg_ptr, GUID_BUF_CHARS) else {
@@ -146,8 +146,8 @@ pub fn api_msi_get_product_code_from_package_code_a(pkg_ptr: u64, prod_ptr: u64)
     }
 }
 
-pub fn api_msi_get_product_code_from_package_code_w(pkg_ptr: u64, prod_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
-    if pkg_ptr == 0u64 || prod_ptr == 0u64 || MsiCHost.guest_inaccessible(prod_ptr, GUID_BUF_CHARS * 2u64, true) {
+pub fn api_msi_get_product_code_from_package_code_w(pkg_ptr: u64, prod_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
+    if pkg_ptr == 0u64 || prod_ptr == 0u64 || is_guest_inaccessible(prod_ptr, GUID_BUF_CHARS * 2u64, true) {
         return ERROR_INVALID_PARAMETER
     }
     let .Ok(units) = read_terminated_wide(pkg_ptr, GUID_BUF_CHARS) else {

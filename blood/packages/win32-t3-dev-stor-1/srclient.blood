@@ -44,7 +44,7 @@ priv fn sr_state_empty() -> SrState {
     }
 }
 
-priv fn sr_normalize_drive_key(drive_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+priv fn sr_normalize_drive_key(drive_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(raw) = read_wide_z_opt(drive_va, 260u64) else { return .None }
     let trimmed = raw.trim()
     if trimmed.is_empty() { return .None }
@@ -59,7 +59,7 @@ priv fn sr_normalize_drive_key(drive_va: u64) -> Option<str> needs { port_guest_
     .Some(to_ascii_upper(trimmed))
 }
 
-priv fn sr_write_status(status_va: u64, code: u32, seq: i64) needs { port_guest_mem.GuestMemSys } {
+priv fn sr_write_status(status_va: u64, code: u32, seq: i64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if status_va != 0u64 {
         // STATEMGRSTATUS is #pragma pack(1): nStatus @ +0 (u32), llSequenceNumber @ +4 (i64).
         let _ = guest_wr_u32(status_va, code)
@@ -75,7 +75,7 @@ priv fn sr_is_valid_event_type(ev: u32) -> bool {
         || ev == BEGIN_NESTED_SYSTEM_CHANGE_NORP
 }
 
-priv fn sr_fail_status(status_va: u64, code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn sr_fail_status(status_va: u64, code: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     sr_write_status(status_va, code, 0i64)
     set_last_error(code)
     WIN32_FALSE
@@ -88,7 +88,7 @@ priv fn sr_set_restore_point_common(
     in_seq: i64,
     move description: str,
     status_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if status_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -180,7 +180,8 @@ priv fn sr_set_restore_point_common(
 }
 
 priv fn sr_set_restore_point(mut st: SrState, spec_va: u64, status_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if spec_va == 0u64 { return sr_fail_status(status_va, ERROR_INVALID_PARAMETER) }
     let need = if wide { 528u64 } else { 80u64 }
@@ -212,7 +213,7 @@ priv fn sr_remove_restore_point(mut st: SrState, rp_num: u32) -> u32 needs { por
     }
 }
 
-priv fn sr_disable(mut st: SrState, drive_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn sr_disable(mut st: SrState, drive_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sr_normalize_drive_key(drive_va) is .Some(drive) {
         let _ = st.disabled_drives.insert(move drive)
     } else {
@@ -223,7 +224,7 @@ priv fn sr_disable(mut st: SrState, drive_va: u64) -> u32 needs { port_guest_mem
     ERROR_SUCCESS
 }
 
-priv fn sr_enable(mut st: SrState, drive_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn sr_enable(mut st: SrState, drive_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     st.disabled_all = false
     if sr_normalize_drive_key(drive_va) is .Some(drive) {
         let _ = st.disabled_drives.remove(drive)
@@ -241,7 +242,8 @@ priv fn sr_new_system_id(mut st: SrState) -> u32 needs { port_guest_mem.GuestMem
 }
 
 priv fn sr_set_state_after_setup(mut st: SrState, drive_va: u64, dw_state: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if dw_state == 0u32 { sr_disable(mut st, drive_va) } else { sr_enable(mut st, drive_va) }
 }

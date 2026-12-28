@@ -336,20 +336,20 @@ priv fn apiset_counted_contract(
     mut state: OsAdmin1State,
     name_va: u64,
     extended: bool,
-) -> Result<(bool, Option<str>), i32> needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
-    if name_va == 0u64 || !OsAdmin1Host.is_accessible(name_va, 16u64, false) {
+) -> Result<(bool, Option<str>), i32> needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
+    if name_va == 0u64 || !guest_accessible(name_va, 16u64, false) {
         return .Err(STATUS_INVALID_PARAMETER)
     }
-    let len = port_guest_mem.GuestMemSys.rd_u16(name_va).to_u64()
+    let len = (win32_rt_base.rd_u16_io(name_va) ?? 0u16).to_u64()
     let count = len / 2u64
     if count == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
-    let buf = port_guest_mem.GuestMemSys.rd_u64(name_va + 8u64)
-    if buf == 0u64 || !OsAdmin1Host.is_accessible(buf, count * 2u64, false) {
+    let buf = (win32_rt_base.rd_u64_io(name_va + 8u64) ?? 0u64)
+    if buf == 0u64 || !guest_accessible(buf, count * 2u64, false) {
         return .Err(STATUS_INVALID_PARAMETER)
     }
     let units: Vec<u16> = Vec.with_capacity(count)
     for i in 0u64..count {
-        units.push(port_guest_mem.GuestMemSys.rd_u16(buf + i * 2u64))
+        units.push((win32_rt_base.rd_u16_io(buf + i * 2u64) ?? 0u16))
     }
     apiset_ensure_schema(mut state)
     match apiset_query_namespace_v6(state.apiset_blob.view_of(), units.view_of(), extended) {
@@ -362,7 +362,7 @@ priv fn apiset_query_presence(
     mut state: OsAdmin1State,
     name_va: u64,
     present_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || present_va == 0u64 {
         return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
     }
@@ -379,7 +379,7 @@ priv fn apiset_query_presence_ex(
     name_va: u64,
     in_schema_va: u64,
     present_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || in_schema_va == 0u64 || present_va == 0u64 {
         return ntstatus_to_rax(STATUS_INVALID_PARAMETER)
     }
@@ -401,7 +401,8 @@ priv fn apiset_query_presence_ex(
 }
 
 priv fn apiset_dll_get_class_object(rclsid: u64, riid: u64, ppv: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return hresult_to_rax(E_POINTER) }
     guest_wr_null_out(ppv)
@@ -419,7 +420,8 @@ priv const KEY_WOW64_64KEY: u32 = 0x0100u32
 priv const KEY_WOW64_32KEY: u32 = 0x0200u32
 
 priv fn sfc_read_name_bytes(name_va: u64) -> Result<Vec<u8>, u32> needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let res = read_terminated_checked(name_va, 2u64, SFC_MAX_NAME_UNITS)
     if res is .Err(e) {
@@ -430,44 +432,47 @@ priv fn sfc_read_name_bytes(name_va: u64) -> Result<Vec<u8>, u32> needs {
 }
 
 priv fn sfc_restore_point(spec: u64, size: u64, status: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if spec == 0u64 || status == 0u64 {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
     }
-    if !OsAdmin1Host.is_accessible(spec, size, false)
-        || !OsAdmin1Host.is_accessible(status, 12u64, true)
+    if !guest_accessible(spec, size, false)
+        || !guest_accessible(status, 12u64, true)
     {
         return bool_to_rax(fail_bool(ERROR_NOACCESS))
     }
-    let event = port_guest_mem.GuestMemSys.rd_u32(spec)
+    let event = (win32_rt_base.rd_u32_io(spec) ?? 0u32)
     let code: u32 = if event >= 100u32 && event <= 103u32 {
         ERROR_SERVICE_DISABLED
     } else {
         ERROR_INVALID_PARAMETER
     }
-    port_guest_mem.GuestMemSys.wr_u32(status, code)
+    let _ = win32_rt_base.wr_u32_io(status, code)
     // Intentionally does NOT touch LastError when writing STATEMGRSTATUS.nStatus.
     bool_to_rax(WIN32_FALSE)
 }
 
 priv fn sfc_get_next_protected_file(rpc: u64, data: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if rpc != 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
     if data == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
-    if !OsAdmin1Host.is_accessible(data, SFC_PROTECTED_FILE_DATA_SIZE, false)
-        || !OsAdmin1Host.is_accessible(data, SFC_PROTECTED_FILE_DATA_SIZE, true)
+    if !guest_accessible(data, SFC_PROTECTED_FILE_DATA_SIZE, false)
+        || !guest_accessible(data, SFC_PROTECTED_FILE_DATA_SIZE, true)
     {
         return bool_to_rax(fail_bool(ERROR_NOACCESS))
     }
     // Empty WRP catalog: preserve caller's unaligned record untouched.
-    let _ = port_guest_mem.GuestMemSys.rd_u32(data + 520u64)
+    let _ = (win32_rt_base.rd_u32_io(data + 520u64) ?? 0u32)
     bool_to_rax(fail_bool(ERROR_NO_MORE_FILES))
 }
 
 priv fn sfc_is_file_protected(rpc: u64, file: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if rpc != 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
     if file == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
@@ -484,7 +489,8 @@ priv fn sfc_is_file_protected(rpc: u64, file: u64) -> u64 needs {
 }
 
 priv fn sfc_is_key_protected(key: u64, subkey: u64, sam: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let hi = key >> 32u64
     let root = low_u32(key)
@@ -506,7 +512,8 @@ priv fn sfc_is_key_protected(key: u64, subkey: u64, sam: u32) -> u64 needs {
 }
 
 priv fn sfc_verify_file(file: u64, error: u64, size: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if file == 0u64 || (size != 0u32 && error == 0u64) {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
@@ -531,7 +538,8 @@ priv fn sfc_verify_file(file: u64, error: u64, size: u32) -> u64 needs {
 // ---------------------------------------------------------------------------
 
 priv fn schedsvc_service_main(mut state: OsAdmin1State, argc: u32, argv: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if argc > 0u32 && argv != 0u64 {
         let first = guest_rd_u64(argv) ?? 0u64

@@ -339,7 +339,7 @@ priv const API_ROUTINE_NAMES: [str; 279] = [
 
 /// Lazily build and return the guest VA of the 279-slot `sqlite3_api_routines`
 /// table containing synthetic Win64 dispatch VAs (`0` for retired/absent slots).
-pub fn ensure_api_routines_table(mut st: Winsqlite3ExtState) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_api_routines_table(mut st: Winsqlite3ExtState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return 0u64 }
     if st.api_table_va != 0u64 { return st.api_table_va }
     let .Some(va) = heap_alloc_temp(mut st, API_ROUTINE_COUNT * 8u64) else { return 0u64 }
@@ -395,7 +395,7 @@ priv fn ext_reset(mut st: Winsqlite3ExtState) {
     st.auto_extensions.clear()
 }
 
-priv fn ext_run(mut st: Winsqlite3ExtState, db: u64) -> Option<OpenFailure> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn ext_run(mut st: Winsqlite3ExtState, db: u64) -> Option<OpenFailure> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let gen: u64 = match conn_acquire_lease(mut st, db) {
         .Ok(g) => g
         .Err(code) => return .Some(make_open_failure(mut st, code, "invalid database handle"))
@@ -448,7 +448,7 @@ priv fn ext_finish_open(
     flags: i32,
     out_va: u64,
     bridge_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let db = db_in
     let rc = rc_in
     conn_opened(mut st, db, rc)
@@ -508,7 +508,7 @@ priv fn sqlite3_threadsafe_fn() -> i32 needs { Winsqlite3Host } {
     }
 }
 
-priv fn sqlite3_compileoption_used_fn(opt_name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_compileoption_used_fn(opt_name: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !readable_sqlite_text(opt_name) { return 0i32 }
     match Winsqlite3Host.op_ptr_i32(.CompileoptionUsed, opt_name) {
         .Handled(v) => v
@@ -579,7 +579,7 @@ priv fn sqlite3_memory_alarm_fn(_cb: u64, _ctx: u64, _threshold: i64) -> i32 {
     SQLITE_OK
 }
 
-priv fn sqlite3_test_control_fn(mut st: Winsqlite3ExtState, op: i32, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_test_control_fn(mut st: Winsqlite3ExtState, op: i32, a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let a32 = (a & 0xFFFF_FFFFu64).to_u32().cast_signed()
     match op {
         22i32 | 23i32 => {
@@ -638,7 +638,7 @@ priv fn sqlite3_test_control_fn(mut st: Winsqlite3ExtState, op: i32, a: u64, b: 
     }
 }
 
-priv fn sqlite3_open_fn(mut st: Winsqlite3ExtState, filename: u64, pp_db: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_open_fn(mut st: Winsqlite3ExtState, filename: u64, pp_db: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(pp_db, 8u64, true) { return SQLITE_MISUSE }
     let _ = guest_wr_u64(pp_db, 0u64)
     let raw = if filename == 0u64 { "" } else { read_cstr_lossy(filename, 64u64 * 1024u64) }
@@ -652,7 +652,7 @@ priv fn sqlite3_open_fn(mut st: Winsqlite3ExtState, filename: u64, pp_db: u64) -
     }
 }
 
-priv fn sqlite3_open_v2_fn(mut st: Winsqlite3ExtState, filename: u64, pp_db: u64, flags: i32, vfs_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_open_v2_fn(mut st: Winsqlite3ExtState, filename: u64, pp_db: u64, flags: i32, vfs_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(pp_db, 8u64, true) { return SQLITE_MISUSE }
     let _ = guest_wr_u64(pp_db, 0u64)
     let raw = if filename == 0u64 { "" } else { read_cstr_lossy(filename, 64u64 * 1024u64) }
@@ -672,7 +672,7 @@ priv fn sqlite3_open_v2_fn(mut st: Winsqlite3ExtState, filename: u64, pp_db: u64
     }
 }
 
-priv fn sqlite3_open16_fn(mut st: Winsqlite3ExtState, filename: u64, pp_db: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_open16_fn(mut st: Winsqlite3ExtState, filename: u64, pp_db: u64) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(pp_db, 8u64, true) { return SQLITE_MISUSE }
     let _ = guest_wr_u64(pp_db, 0u64)
     let raw = if filename == 0u64 { "" } else { read_wstr_lossy(filename, 64u64 * 1024u64) }
@@ -812,7 +812,7 @@ priv fn sqlite3_load_extension_fn(
     _z_file: u64,
     _z_proc: u64,
     pz_err_msg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if pz_err_msg != 0u64 && is_accessible(pz_err_msg, 8u64, true) {
         let msg_va = alloc_sqlite_cstring(mut st, "sqlite3 extension loading is disabled")
         let _ = guest_wr_u64(pz_err_msg, msg_va)

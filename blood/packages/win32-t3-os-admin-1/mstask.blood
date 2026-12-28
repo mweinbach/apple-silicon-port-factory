@@ -205,7 +205,8 @@ priv fn mstask_alloc_task_id(mut state: OsAdmin1State, move data: TaskData) -> u
 }
 
 priv fn mstask_new_task_obj(mut state: OsAdmin1State, task_id: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !ensure_ro_page(mut state) { return 0u64 }
     let vtbls: [u64; 2] = [vtbl_addr(state, VT_MSTASK_TASK), vtbl_addr(state, VT_MSTASK_PFILE)]
@@ -217,7 +218,8 @@ priv fn mstask_new_task_obj(mut state: OsAdmin1State, task_id: u32) -> u64 needs
 }
 
 priv fn mstask_new_trig_obj(mut state: OsAdmin1State, task_id: u32, index: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !ensure_ro_page(mut state) { return 0u64 }
     let vtbls: [u64; 1] = [vtbl_addr(state, VT_MSTASK_TRIG)]
@@ -229,7 +231,8 @@ priv fn mstask_new_trig_obj(mut state: OsAdmin1State, task_id: u32, index: u64) 
 }
 
 priv fn mstask_new_enum_obj(mut state: OsAdmin1State, move names: Vec<str>, pos: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !ensure_ro_page(mut state) { return 0u64 }
     let vtbls: [u64; 1] = [vtbl_addr(state, VT_MSTASK_ENUM)]
@@ -240,7 +243,7 @@ priv fn mstask_new_enum_obj(mut state: OsAdmin1State, move names: Vec<str>, pos:
     p
 }
 
-priv fn mstask_new_sched_obj(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mstask_new_sched_obj(mut state: OsAdmin1State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_ro_page(mut state) { return 0u64 }
     let vtbls: [u64; 1] = [vtbl_addr(state, VT_MSTASK_SCHED)]
     let p = alloc_com_header(mut state, vtbls)
@@ -251,7 +254,8 @@ priv fn mstask_new_sched_obj(mut state: OsAdmin1State) -> u64 needs { port_guest
 }
 
 priv fn mstask_wr_cotask_str(mut state: OsAdmin1State, out_va: u64, text: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return hresult_to_rax(E_POINTER) }
     let p = alloc_wide_task(mut state, text)
@@ -265,7 +269,7 @@ priv fn mstask_task_qi(
     base: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv)
     let .Some(w) = state.mstask.task_objs.lookup(base) else { return E_INVALIDARG }
@@ -314,7 +318,8 @@ priv fn mstask_from_persist(state: OsAdmin1State, p: u64) -> Option<u64> {
 // --- IClassFactory (5 slots) ---
 
 priv fn mstask_dispatch_cf(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let this = a.arg(0u64)
     match m {
@@ -364,7 +369,8 @@ priv fn mstask_dispatch_cf(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u6
 // --- ITaskScheduler (11 slots) ---
 
 priv fn mstask_dispatch_sched(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.arg(0u64)
     match m {
@@ -501,7 +507,8 @@ priv fn mstask_dispatch_sched(mut state: OsAdmin1State, m: u64, a: Win64Args) ->
 // --- IEnumWorkItems (7 slots) ---
 
 priv fn mstask_dispatch_enum(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.arg(0u64)
     match m {
@@ -595,7 +602,8 @@ priv fn mstask_dispatch_enum(mut state: OsAdmin1State, m: u64, a: Win64Args) -> 
 // --- ITaskTrigger (6 slots) ---
 
 priv fn mstask_dispatch_trig(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.arg(0u64)
     match m {
@@ -685,7 +693,8 @@ priv fn mstask_dispatch_trig(mut state: OsAdmin1State, m: u64, a: Win64Args) -> 
 // --- ITask (44 slots) & IPersistFile (9 slots) ---
 
 priv fn mstask_dispatch_task(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let base = a.arg(0u64)
     if m == 0u64 { return hresult_to_rax(mstask_task_qi(mut state, base, a.arg(1u64), a.arg(2u64))) }
@@ -855,7 +864,8 @@ priv fn mstask_dispatch_task(mut state: OsAdmin1State, m: u64, a: Win64Args) -> 
 }
 
 priv fn mstask_dispatch_pfile(mut state: OsAdmin1State, m: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let p = a.arg(0u64)
     let .Some(base) = mstask_from_persist(state, p) else {
@@ -920,7 +930,8 @@ priv fn mstask_dispatch_pfile(mut state: OsAdmin1State, m: u64, a: Win64Args) ->
 }
 
 priv fn dispatch_mstask_com(mut state: OsAdmin1State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if slot >= VT_MSTASK_END { return .None }
     if slot < VT_MSTASK_SCHED { return .Some(mstask_dispatch_cf(mut state, slot - VT_MSTASK_CF, a)) }
@@ -940,7 +951,7 @@ priv fn mstask_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_null_out(ppv)
     if rclsid == 0u64 || riid == 0u64 || ppv == 0u64 { return hresult_to_rax(E_INVALIDARG) }
     let .Some(clsid) = guest_read_guid(rclsid) else { return hresult_to_rax(E_INVALIDARG) }
@@ -961,7 +972,8 @@ priv fn mstask_dll_can_unload_now(state: OsAdmin1State) -> u64 {
 }
 
 priv fn mstask_netr_job_add(mut state: OsAdmin1State, info_va: u64, job_id_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if info_va == 0u64 || job_id_va == 0u64 { return ERROR_INVALID_PARAMETER.to_u64() }
     let job_time = guest_rd_u64(info_va) ?? 0u64
@@ -1007,7 +1019,7 @@ priv fn mstask_netr_job_enum(
     container_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if container_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER.to_u64() }
     let ids = mstask_sorted_job_ids(state)
     let count = ids.len()
@@ -1052,7 +1064,7 @@ priv fn mstask_netr_job_get_info(
     mut state: OsAdmin1State,
     job_id: u32,
     info_out_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if info_out_va == 0u64 { return ERROR_INVALID_PARAMETER.to_u64() }
     guest_wr_null_out(info_out_va)
     let .Some(j) = state.mstask.at_jobs.get_view(job_id) else { return APE_AT_ID_NOT_FOUND.to_u64() }

@@ -517,7 +517,7 @@ priv fn updsp_get_comp_info_ex(
     p_dst_sz: u64,
     p_comp: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     let .Some(source) = read_str_opt(src_va, 1024u64, wide) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -541,7 +541,8 @@ priv fn updsp_get_comp_info_ex(
 }
 
 priv fn updsp_get_comp_info(mut state: OsAdmin1State, a: Win64Args, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let src_va = a.arg(0u64)
     let pp_actual = a.arg(1u64)
@@ -577,7 +578,8 @@ priv fn updsp_get_comp_info(mut state: OsAdmin1State, a: Win64Args, wide: bool) 
 }
 
 priv fn updsp_decompress_or_copy(src_va: u64, dst_va: u64, p_comp: u64, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(src) = read_str_opt(src_va, 1024u64, wide) else { return ERROR_INVALID_PARAMETER.to_u64() }
     let .Some(dst) = read_str_opt(dst_va, 1024u64, wide) else { return ERROR_INVALID_PARAMETER.to_u64() }
@@ -613,7 +615,7 @@ priv fn updsp_open_inf(
     file_va: u64,
     err_line_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if err_line_va != 0u64 { let _ = guest_wr_u32(err_line_va, 0u32) }
     let .Some(p) = read_str_opt(file_va, 1024u64, wide) else {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -640,7 +642,7 @@ priv fn updsp_open_append_inf(
     h_inf: u64,
     err_line_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if err_line_va != 0u64 { let _ = guest_wr_u32(err_line_va, 0u32) }
     let .Some(p) = read_str_opt(file_va, 1024u64, wide) else {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
@@ -672,7 +674,7 @@ priv fn updsp_enum_inf_sections(
     size: u32,
     req_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(doc) = state.updsp.infs.get_view(h_inf) else {
         return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE))
     }
@@ -685,7 +687,8 @@ priv fn updsp_enum_inf_sections(
 }
 
 priv fn updsp_get_line_count(state: OsAdmin1State, h_inf: u64, sec_va: u64, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(sec) = read_str_opt(sec_va, 256u64, wide) else {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -703,7 +706,8 @@ priv fn updsp_get_line_count(state: OsAdmin1State, h_inf: u64, sec_va: u64, wide
 }
 
 priv fn updsp_read_inf_ctx(ctx_va: u64) -> Option<(u64, u64, u32, u32)> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ctx_va == 0u64 { return .None }
     let inf = guest_rd_u64(ctx_va) ?? 0u64
@@ -714,7 +718,8 @@ priv fn updsp_read_inf_ctx(ctx_va: u64) -> Option<(u64, u64, u32, u32)> needs {
 }
 
 priv fn updsp_write_inf_ctx(ctx_va: u64, inf: u64, cur: u64, sec: u32, line: u32) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let _ = guest_wr_u64(ctx_va, inf)
     let _ = guest_wr_u64(ctx_va + 8u64, cur)
@@ -765,7 +770,7 @@ priv fn updsp_find_first_line(
     key_va: u64,
     ctx_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     let .Some(sec) = read_str_opt(sec_va, 256u64, wide) else {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
@@ -779,7 +784,8 @@ priv fn updsp_find_first_line(
 }
 
 priv fn updsp_find_next_line(state: OsAdmin1State, ctx_in: u64, ctx_out: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(c) = updsp_read_inf_ctx(ctx_in) else { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     if ctx_out == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
@@ -797,7 +803,7 @@ priv fn updsp_find_next_match_line(
     key_va: u64,
     ctx_out: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(c) = updsp_read_inf_ctx(ctx_in) else { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     if ctx_out == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     let .Some(doc) = state.updsp.infs.get_view(c.0) else { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
@@ -841,7 +847,7 @@ priv fn updsp_get_line_by_index(
     index: u32,
     ctx_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 { return bool_to_rax(WIN32_FALSE) }
     let .Some(sec) = read_str_opt(sec_va, 256u64, wide) else { return bool_to_rax(WIN32_FALSE) }
     let .Some(doc) = state.updsp.infs.get_view(h_inf) else { return bool_to_rax(WIN32_FALSE) }
@@ -852,7 +858,8 @@ priv fn updsp_get_line_by_index(
 }
 
 priv fn updsp_get_field_count(state: OsAdmin1State, ctx_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(c) = updsp_read_inf_ctx(ctx_va) else { return 0u64 }
     let .Some(doc) = state.updsp.infs.get_view(c.0) else { return 0u64 }
@@ -869,7 +876,7 @@ priv fn updsp_get_string_field(
     buf_sz: u32,
     req_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(c) = updsp_read_inf_ctx(ctx_va) else { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     let .Some(doc) = state.updsp.infs.get_view(c.0) else { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     let .Some(text) = inf_field_at(doc, c.2.to_u64(), c.3.to_u64(), field_idx) else {
@@ -880,7 +887,8 @@ priv fn updsp_get_string_field(
 }
 
 priv fn updsp_get_int_field(state: OsAdmin1State, ctx_va: u64, field_idx: u32, out_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     let .Some(c) = updsp_read_inf_ctx(ctx_va) else { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
@@ -909,7 +917,7 @@ priv fn updsp_get_binary_field(
     buf_va: u64,
     buf_sz: u32,
     req_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(c) = updsp_read_inf_ctx(ctx_va) else { return bool_to_rax(WIN32_FALSE) }
     let .Some(doc) = state.updsp.infs.get_view(c.0) else { return bool_to_rax(WIN32_FALSE) }
     if c.2.to_u64() >= doc.sections.len() || c.3.to_u64() >= doc.sections[c.2.to_u64()].lines.len() {
@@ -940,7 +948,7 @@ priv fn updsp_get_multisz_field(
     buf_sz: u32,
     req_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(c) = updsp_read_inf_ctx(ctx_va) else { return bool_to_rax(WIN32_FALSE) }
     let .Some(doc) = state.updsp.infs.get_view(c.0) else { return bool_to_rax(WIN32_FALSE) }
     if c.2.to_u64() >= doc.sections.len() || c.3.to_u64() >= doc.sections[c.2.to_u64()].lines.len() {
@@ -969,7 +977,8 @@ priv fn updsp_get_multisz_field(
 }
 
 priv fn updsp_get_line_text(state: OsAdmin1State, a: Win64Args, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let ctx_va = a.arg(0u64)
     let h_inf = a.arg(1u64)
@@ -1009,7 +1018,7 @@ priv fn updsp_set_directory_id(
     id: u32,
     dir_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(doc) = state.updsp.infs.remove(h_inf) else {
         return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE))
     }
@@ -1028,7 +1037,7 @@ priv fn updsp_set_dynamic_string(
     s1_va: u64,
     s2_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h_inf != 0u64 {
         if read_str_opt(s1_va, 512u64, wide) is .Some(k) {
             let v = read_str_opt(s2_va, 1024u64, wide) ?? ""
@@ -1042,7 +1051,8 @@ priv fn updsp_set_dynamic_string(
 }
 
 priv fn updsp_get_target_path(state: OsAdmin1State, a: Win64Args, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let h_inf = a.arg(0u64)
     let ctx_va = a.arg(1u64)
@@ -1059,7 +1069,8 @@ priv fn updsp_get_target_path(state: OsAdmin1State, a: Win64Args, wide: bool) ->
 }
 
 priv fn updsp_get_source_file_location(state: OsAdmin1State, a: Win64Args, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let h_inf = a.arg(0u64)
     let fname_va = a.arg(2u64)
@@ -1091,7 +1102,8 @@ priv fn updsp_get_source_file_location(state: OsAdmin1State, a: Win64Args, wide:
 }
 
 priv fn updsp_get_source_info(state: OsAdmin1State, a: Win64Args, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let h_inf = a.arg(0u64)
     let source_id = a.u32(1u64)

@@ -120,7 +120,7 @@ pub fn PhysxState.new() -> PhysxState {
     }
 }
 
-priv fn pxf_ensure_vtbls(mut st: Middleware2State) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn pxf_ensure_vtbls(mut st: Middleware2State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.physx.foundation_vtbl_va != 0u64 { return true }
     if st.destroyed { return false }
     st.physx.allocator_vtbl_va = mw_alloc_vtbl(mut st, [
@@ -146,7 +146,7 @@ priv fn pxf_ensure_vtbls(mut st: Middleware2State) -> bool needs { port_guest_me
 }
 
 /// Return the lazily initialized `PxFoundation` singleton guest VA.
-pub fn px_get_foundation(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn px_get_foundation(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.physx.foundation_va != 0u64 { return st.physx.foundation_va }
     if !pxf_ensure_vtbls(mut st) { return 0u64 }
     let inst = mw_alloc(mut st, PXFOUND_INST_SIZE, true)
@@ -166,7 +166,7 @@ pub fn px_create_foundation(
     _version: u32,
     allocator: u64,
     error_callback: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let f = px_get_foundation(mut st)
     if f == 0u64 { return 0u64 }
     let _ = guest_wr_u64(f + PXFOUND_OFF_USER_ALLOC, allocator)
@@ -183,7 +183,7 @@ pub fn px_allocator_allocate(
     type_name: u64,
     filename: u64,
     line: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let f = px_get_foundation(mut st)
     if f != 0u64 {
         let user_alloc = guest_rd_u64(f + PXFOUND_OFF_USER_ALLOC) ?? 0u64
@@ -221,7 +221,7 @@ pub fn px_allocator_deallocate(
     mut st: Middleware2State,
     _this_va: u64,
     ptr: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return }
     let f = px_get_foundation(mut st)
     if f != 0u64 && mw_alloc_info(st, ptr).is_none() {
@@ -247,7 +247,7 @@ pub fn px_alloc_tagged(
     mut st: Middleware2State,
     size: u64,
     tag_name: str,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let t_va = intern_guest_cstr(mut st, tag_name)
     let f_va = intern_guest_cstr(mut st, "physx3_x64.rs")
     px_allocator_allocate(mut st, 0u64, size, t_va, f_va, 1)
@@ -285,7 +285,7 @@ priv fn take_arg(args: [u64], mut ai: u64) -> u64 {
 priv fn format_c_printf(
     fmt_bytes: [u8],
     args: [u64],
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out = std.bytes.Bytes.new()
     let n = fmt_bytes.len()
     let i = 0u64
@@ -477,7 +477,7 @@ priv fn format_c_printf(
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn collect_va_from_guest(va_ptr: u64, count: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn collect_va_from_guest(va_ptr: u64, count: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u64> = Vec.with_capacity(count)
     if va_ptr == 0u64 { return out }
     for i in 0u64..count {
@@ -501,7 +501,7 @@ priv fn shdfnd_vsnprintf_vec(
     count: u64,
     fmt: u64,
     va_args: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if fmt == 0u64 {
         if buf != 0u64 && count > 0u64 { let _ = guest_wr_u8(buf, 0u8) }
         return 0
@@ -527,7 +527,7 @@ priv fn pxf_foundation_error_vec(
     line: i32,
     fmt: u64,
     va_args: [u64],
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let f = if this_va == 0u64 { px_get_foundation(mut st) } else { this_va }
     if f == 0u64 { return }
     let mask = guest_rd_u32(f + PXFOUND_OFF_ERR_LEVEL) ?? 0xFFFF_FFFFu32
@@ -568,7 +568,7 @@ priv fn pxf_foundation_error_vec(
     Middleware2Host.log_message(2u32, "pxfoundation", "error($code) $file_str:$line: $msg_str")
 }
 
-priv fn shdfnd_stricmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn shdfnd_stricmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a == b { return 0 }
     if a == 0u64 { return -1 }
     if b == 0u64 { return 1 }
@@ -590,7 +590,7 @@ priv fn shdfnd_stricmp(a: u64, b: u64) -> i32 needs { port_guest_mem.GuestMemSys
 priv fn sync_ctor(
     mut st: Middleware2State,
     this_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let h = Middleware2Host.create_manual_reset_event()
         if h == 0u64 {
@@ -611,7 +611,7 @@ priv fn sync_ctor(
 priv fn sync_dtor(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let h = guest_rd_u64(this_va) ?? 0u64
     if h != 0u64 {
@@ -625,7 +625,7 @@ priv fn sync_dtor(
 priv fn sync_set(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let h = guest_rd_u64(this_va) ?? 0u64
     if h == 0u64 { return }
@@ -639,7 +639,7 @@ priv fn sync_set(
 priv fn sync_reset(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let h = guest_rd_u64(this_va) ?? 0u64
     if h == 0u64 { return }
@@ -654,7 +654,7 @@ priv fn sync_wait(
     st: Middleware2State,
     this_va: u64,
     ms: u32,
-) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return 1u8 }
     let h = guest_rd_u64(this_va) ?? 0u64
     if h == 0u64 { return 1u8 }
@@ -668,7 +668,7 @@ priv fn slist_pack_lo(depth: u64, seq: u64) -> u64 {
     (depth & 0xFFFFu64) | ((seq & 0x0000_FFFF_FFFF_FFFFu64) << 16u32)
 }
 
-priv fn slist_init(head_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn slist_init(head_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if head_va == 0u64 || !guest_span_ok(head_va, 16u64) { return }
     if (head_va & 15u64) == 0u64 {
         let .Ok(init_r) = (try port_guest_mem.atomic_cas_u128(
@@ -689,7 +689,7 @@ priv fn slist_init(head_va: u64) needs { port_guest_mem.GuestMemSys } {
 }
 
 @overflow(wrap)
-priv fn slist_push(head_va: u64, entry_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn slist_push(head_va: u64, entry_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if head_va == 0u64 || entry_va == 0u64 { return }
     if !guest_span_ok(head_va, 16u64) || !guest_span_ok(entry_va, 8u64) { return }
     if (head_va & 15u64) == 0u64 {
@@ -715,7 +715,7 @@ priv fn slist_push(head_va: u64, entry_va: u64) needs { port_guest_mem.GuestMemS
 }
 
 @overflow(wrap)
-priv fn slist_pop(head_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn slist_pop(head_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if head_va == 0u64 || !guest_span_ok(head_va, 16u64) { return 0u64 }
     if (head_va & 15u64) == 0u64 {
         let .Ok(init_r) = (try port_guest_mem.atomic_cas_u128(
@@ -751,7 +751,7 @@ priv fn thread_start(
     this_va: u64,
     stack_size: u32,
     runnable: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     if (guest_rd_u32(this_va + 0x0cu64) ?? THREAD_STOPPED) != THREAD_NOT_STARTED { return }
     let _ = guest_wr_u32(this_va + 0x0cu64, THREAD_STARTED)
@@ -779,7 +779,7 @@ priv fn thread_start(
 priv fn thread_dtor(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let _ = guest_atomic_inc_i32(this_va + 0x08u64)
     let h = guest_rd_u64(this_va) ?? 0u64
@@ -938,7 +938,7 @@ pub fn physx_foundation64_dispatch_export(
     mut st: Middleware2State,
     local_id: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     match local_id {
         0u64 => {
             let ver = a.u32_arg(0u64)
@@ -963,7 +963,7 @@ pub fn pxfoundation_dispatch_export(
     mut st: Middleware2State,
     local_id: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     match local_id {
         0u64 => {
             slist_init(a.rcx)
@@ -1166,7 +1166,7 @@ pub fn pxfoundation_dispatch_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match vtid {
         VT_PXF_ALLOC_DTOR | VT_PXF_ERR_DTOR | VT_PXF_FOUND_DTOR => ret_u64(a.rcx)
         VT_PXF_ALLOC_ALLOC => ret_u64(px_allocator_allocate(mut st, a.rcx, a.rdx, a.r8, a.r9, a.i32_arg(4u64)))

@@ -20,7 +20,7 @@ priv const MSIFILEHASHINFO_SIZE: u32 = 20u32
 // COM DLL entry points & `MsiClassFactory` (`IClassFactory`, 5 vtable slots)
 // ---------------------------------------------------------------------------
 
-pub fn msi_dll_get_version(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn msi_dll_get_version_io(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdvi == 0u64 { return E_INVALIDARG }
     let .Some(cb_size) = rd_u32(pdvi) else { return E_INVALIDARG }
     if cb_size < DLLVERSIONINFO_SIZE { return E_INVALIDARG }
@@ -29,6 +29,12 @@ pub fn msi_dll_get_version(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys 
     let _ = wr_u32(pdvi + 12u64, 19041u32)
     let _ = wr_u32(pdvi + 16u64, DLLVER_PLATFORM_WINDOWS)
     S_OK
+}
+
+pub fn msi_dll_get_version(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        msi_dll_get_version_io(pdvi)
+    }
 }
 
 pub fn msi_dll_can_unload_now(st: MsiCoreState) -> i32 needs { MsiCoreHost } {
@@ -44,7 +50,7 @@ pub fn msi_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = wr_u64(ppv_va, 0u64)
     let .Some(clsid) = rd_guid(rclsid_va) else { return E_POINTER }
@@ -69,7 +75,7 @@ pub fn dispatch_cf_slot(
     a0: u64,
     a1: u64,
     a2: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     match slot {
         VT_CF_QI => {
             if a1 == 0u64 { return .Some(i32_to_u64(E_POINTER)) }
@@ -165,7 +171,7 @@ priv fn create_install_session(
     expected_product: Option<str>,
     check_registration: bool,
     ph_product_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     let .Some(db) = st.db_pool.get_view(db_id) else {
         release_db(mut st, db_id)
         return ERROR_INVALID_HANDLE
@@ -227,7 +233,7 @@ pub fn msi_open_package_ex(
     options: u32,
     ph_product_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 || ph_product_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = wr_u32(ph_product_va, 0u32)
     if (options & (0xFFFF_FFFFu32 ^ MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE)) != 0u32 {
@@ -255,12 +261,12 @@ pub fn msi_open_package_ex(
     create_install_session(mut st, db_id, .None, options == 0u32, ph_product_va)
 }
 
-pub fn msi_open_product(
+pub fn msi_open_product_io(
     mut st: MsiCoreState,
     product_va: u64,
     ph_product_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if product_va == 0u64 || ph_product_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = wr_u32(ph_product_va, 0u32)
     let prod = (if wide { read_wide_z(product_va, 128u64) } else { read_ansi_z(product_va, 128u64) }) ?? ""
@@ -288,7 +294,18 @@ pub fn msi_open_product(
     create_install_session(mut st, db_id, .Some(move prod), true, ph_product_va)
 }
 
-pub fn msi_verify_package(path_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+pub fn msi_open_product(
+    mut st: MsiCoreState,
+    product_va: u64,
+    ph_product_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        msi_open_product_io(mut st, product_va, ph_product_va, wide)
+    }
+}
+
+pub fn msi_verify_package(path_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let path = (if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }) ?? ""
     match storage_open_ro(path) {
@@ -297,7 +314,7 @@ pub fn msi_verify_package(path_va: u64, wide: bool) -> u32 needs { port_guest_me
     }
 }
 
-pub fn msi_configure_or_reinstall_product(product_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn msi_configure_or_reinstall_product(product_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if product_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let prod = (if wide { read_wide_z(product_va, 128u64) } else { read_ansi_z(product_va, 128u64) }) ?? ""
     if !is_valid_guid_braced(prod) { return ERROR_INVALID_PARAMETER }
@@ -321,7 +338,7 @@ pub fn msi_database_get_primary_keys(
     table_va: u64,
     ph_rec_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if table_va == 0u64 || ph_rec_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = wr_u32(ph_rec_va, 0u32)
     let name = (if wide { read_wide_z(table_va, 1024u64) } else { read_ansi_z(table_va, 1024u64) }) ?? ""
@@ -356,7 +373,7 @@ pub fn msi_database_is_table_persistent(
     h_db: u32,
     table_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if table_va == 0u64 { return MSICONDITION_ERROR }
     let name = (if wide { read_wide_z(table_va, 1024u64) } else { read_ansi_z(table_va, 1024u64) }) ?? ""
     let .Some(db_id) = st.databases.values.lookup(h_db) else { return MSICONDITION_ERROR }
@@ -379,7 +396,7 @@ pub fn msi_record_set_stream(
     field: u32,
     file_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     clear_error_record(mut st)
     if st.records.contains(h_rec) {
         let .Some(rec) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
@@ -433,7 +450,7 @@ pub fn msi_summary_info_set_property(
     pft_va: u64,
     sz_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(si) = st.summaries.values.remove(h_si) else { return ERROR_INVALID_HANDLE }
     let prop: SummaryProp = if prop_id == 1u32 && data_type == 2u32 {
         .Int(u16_to_i16((i_value.cast_unsigned() & 0xFFFFu32).to_u16()).to_i32())
@@ -492,7 +509,7 @@ pub fn msi_summary_info_persist(mut st: MsiCoreState, h_si: u32) -> u32 needs { 
     ERROR_SUCCESS
 }
 
-pub fn msi_get_file_hash(path_va: u64, options: u32, hash_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+pub fn msi_get_file_hash(path_va: u64, options: u32, hash_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 || options != 0u32 || hash_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let path = (if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }) ?? ""
     if path.is_empty() { return ERROR_PATH_NOT_FOUND }
@@ -531,7 +548,7 @@ pub fn msi_get_product_property(
     buf_va: u64,
     pcch_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if prop_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let name = (if wide { read_wide_z(prop_va, 4096u64) } else { read_ansi_z(prop_va, 4096u64) }) ?? ""
     let .Some(inst) = st.installs.values.get_view(h_product) else { return ERROR_INVALID_HANDLE }
@@ -547,7 +564,7 @@ pub fn msi_get_property(
     buf_va: u64,
     pcch_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let name = (if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }) ?? ""
     let val: str = if st.installs.values.get_view(h_install) is .Some(inst) {
@@ -572,7 +589,7 @@ pub fn msi_set_property(
     name_va: u64,
     val_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let name = (if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }) ?? ""
     if name.is_empty() { return ERROR_INVALID_PARAMETER }

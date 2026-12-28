@@ -18,7 +18,7 @@ pub fn api_jet_get_database_info(
     cb: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !st.sessions.contains(sesid) { return JET_ERR_INVALID_SESID }
     let db_key = match session_db_key(st, sesid, dbid) {
         .Ok(k) => k
@@ -51,7 +51,7 @@ pub fn api_jet_get_table_info(
     cb: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let taken = match take_table_ro(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
     let tname = taken.table.name.clone()
     let recs = taken.table.records.len().to_u32()
@@ -88,7 +88,7 @@ priv fn column_info_on_table(
     cb: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if level != 0u32 && level != 4u32 && level != 6u32 && level != 8u32 {
         return JET_ERR_FEATURE_NOT_AVAILABLE
     }
@@ -126,16 +126,16 @@ priv fn column_info_on_table(
         if !valid_bytes(out, JET_COLUMNBASE_W_SIZE, true) { return JET_ERR_INVALID_PARAMETER }
         let _ = write_columndef(out, def)
         let _ = guest_zero(out + 28u64, 1024u64)
-        let _ = (try win32_rt_base.write_wstr_u16_trunc(out + 28u64, 256u64, table.name)).is_ok()
-        let _ = (try win32_rt_base.write_wstr_u16_trunc(out + 540u64, 256u64, col.name)).is_ok()
+        guest_write_wstr_trunc(out + 28u64, 256u64, table.name)
+        guest_write_wstr_trunc(out + 540u64, 256u64, col.name)
         JET_ERR_SUCCESS
     } else {
         if table.name.len() >= 256u64 || col.name.len() >= 256u64 { return JET_ERR_INVALID_NAME }
         if !valid_bytes(out, JET_COLUMNBASE_A_SIZE, true) { return JET_ERR_INVALID_PARAMETER }
         let _ = write_columndef(out, def)
         let _ = guest_zero(out + 28u64, 512u64)
-        let _ = (try win32_rt_base.write_cstr_u8_trunc(out + 28u64, 256u64, table.name)).is_ok()
-        let _ = (try win32_rt_base.write_cstr_u8_trunc(out + 284u64, 256u64, col.name)).is_ok()
+        guest_write_cstr_trunc(out + 28u64, 256u64, table.name)
+        guest_write_cstr_trunc(out + 284u64, 256u64, col.name)
         JET_ERR_SUCCESS
     }
 }
@@ -149,7 +149,7 @@ pub fn api_jet_get_table_column_info(
     cb: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let taken = match take_table_ro(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
     let rc = column_info_on_table(taken.table, column_va, out, cb, level, wide)
     put_table(mut st, move taken)
@@ -166,7 +166,7 @@ pub fn api_jet_get_column_info(
     cb: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if table_va == 0u64 { return JET_ERR_INVALID_PARAMETER }
     let tkey = ascii_lower(read_z_lossy(table_va, wide, 1024u64))
     let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }

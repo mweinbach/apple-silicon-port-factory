@@ -97,7 +97,7 @@ priv fn tracing_prepare(
     tag_id: u32,
     dbid: Option<u32>,
     message: str,
-) -> Option<PendingTrace> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Option<PendingTrace> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let idx = tag_id.to_u64()
     if idx == 0u64 || idx >= JET_TRACETAG_MAX { return .None }
     if !st.tracing.global_enabled || !st.tracing.tag_enabled[idx] || st.tracing.emit_callback == 0u64 {
@@ -149,7 +149,7 @@ pub fn tracing_emit(
     tag_id: u32,
     dbid: Option<u32>,
     message: str,
-) needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let .Some(pt) = tracing_prepare(mut st, tag_id, dbid, message) else { return }
     let _ = EsentExtHost.call_guest8(
         pt.cb,
@@ -169,7 +169,7 @@ priv fn register_single_tag(
     mut st: EsentExtState,
     tag_id: u32,
     cb: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let idx = tag_id.to_u64()
     if idx == 0u64 || idx >= JET_TRACETAG_MAX || !valid_callback(cb) {
         return JET_ERR_INVALID_PARAMETER
@@ -206,7 +206,7 @@ pub fn api_jet_tracing(
     traceop: u32,
     tracetag: u32,
     ul: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     match traceop {
         1u32 => {
             st.tracing.global_enabled = ul != 0u64
@@ -265,7 +265,7 @@ pub fn api_jet_tracing(
 pub fn api_debug_extension_initialize(
     version: u64,
     flags: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(version, 4u64, 1u64, true) || !valid_array(flags, 4u64, 1u64, true) {
         return HR_E_INVALIDARG
     }

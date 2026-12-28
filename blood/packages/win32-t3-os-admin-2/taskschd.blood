@@ -248,7 +248,7 @@ priv fn ts_def_to_xml(d: TsTaskDef) -> str {
     move s
 }
 
-priv fn ts_variant_to_opt_str(v_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+priv fn ts_variant_to_opt_str(v_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if v_va == 0u64 { return .None }
     let .Some(vt) = guest_rd_u16(v_va) else { return .None }
     if vt != TS_VT_BSTR { return .None }
@@ -257,7 +257,7 @@ priv fn ts_variant_to_opt_str(v_va: u64) -> Option<str> needs { port_guest_mem.G
     .Some(read_wide_z_opt(p, 65536u64) ?? "")
 }
 
-priv fn ts_variant_to_index_0based(v_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn ts_variant_to_index_0based(v_va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if v_va == 0u64 { return .None }
     let .Some(vt) = guest_rd_u16(v_va) else { return .None }
     let idx: i64 = match vt {
@@ -341,7 +341,7 @@ priv fn ts_alloc_def_iface(
     def_id: u32,
     sub_idx: u64,
     extra: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ts_def_retain(mut state, def_id) { return 0u64 }
     let p = com_alloc_single(mut state, kind, voff, def_id, sub_idx, extra)
     if p == 0u64 {
@@ -353,7 +353,8 @@ priv fn ts_alloc_def_iface(
 }
 
 priv fn ts_new_task_def_obj(mut state: OsAdmin2State, move model: TsTaskDef) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let def_id = ts_def_insert(mut state, move model)
     let p = com_alloc_single(mut state, CK_TS_TDEF, VOFF_TS_TDEF, def_id, 0u64, 0i32)
@@ -366,7 +367,8 @@ priv fn ts_new_task_def_obj(mut state: OsAdmin2State, move model: TsTaskDef) -> 
 }
 
 priv fn ts_new_path_obj(mut state: OsAdmin2State, kind: u32, voff: u64, p_str: str) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let did = next_dense_id(mut state)
     state.ts.paths.insert(did, p_str.clone())
@@ -380,7 +382,8 @@ priv fn ts_new_path_obj(mut state: OsAdmin2State, kind: u32, voff: u64, p_str: s
 }
 
 priv fn ts_new_coll_obj(mut state: OsAdmin2State, kind: u32, voff: u64, move list: Vec<str>) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let did = next_dense_id(mut state)
     state.ts.colls.insert(did, move list)
@@ -394,7 +397,8 @@ priv fn ts_new_coll_obj(mut state: OsAdmin2State, kind: u32, voff: u64, move lis
 }
 
 priv fn ts_new_enum_obj(mut state: OsAdmin2State, move items: Vec<u64>, pos: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let did = next_dense_id(mut state)
     state.ts.enums.insert(did, TsEnumData { items: move items, pos })
@@ -484,7 +488,7 @@ priv fn ts_cf_create_instance(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     if com_lookup(state, this_va).is_none() { return E_INVALIDARG }
@@ -512,7 +516,7 @@ priv fn ts_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_null_out(ppv_va)
     if rclsid_va == 0u64 || riid_va == 0u64 || ppv_va == 0u64 { return E_INVALIDARG }
     let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_INVALIDARG }
@@ -525,7 +529,7 @@ priv fn ts_dll_get_class_object(
     hr
 }
 
-priv fn ts_dll_get_version(dvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ts_dll_get_version(dvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dvi_va == 0u64 { return E_INVALIDARG }
     let cb = guest_rd_u32(dvi_va) ?? 0u32
     if cb < 20u32 { return E_INVALIDARG }
@@ -537,7 +541,8 @@ priv fn ts_dll_get_version(dvi_va: u64) -> i32 needs { port_guest_mem.GuestMemSy
 }
 
 priv fn ts_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match rel_id {
         0u32 => {
@@ -552,7 +557,8 @@ priv fn ts_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Opti
 }
 
 priv fn ts_dispatch_com(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if tok < 66u64 {
         ts_com_enum_svc_fld(mut state, tok, a)
@@ -582,7 +588,7 @@ priv fn ts_register_task_common(
     flags: i32,
     sddl_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_null_out(out_va)
     let rel: str = match read_wide_z_opt(path_va, 2048u64) {
         .Some(s) => move s
@@ -617,7 +623,8 @@ priv fn ts_register_task_common(
 }
 
 priv fn ts_coll_find_item(state: OsAdmin2State, this_va: u64, idx_va: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(e) = ts_get_entry(state, this_va) else { return .None }
     let .Some(paths) = state.ts.colls.get_view(e.data_id) else { return .None }
@@ -635,7 +642,8 @@ priv fn ts_coll_find_item(state: OsAdmin2State, this_va: u64, idx_va: u64) -> Op
 }
 
 priv fn ts_com_enum_svc_fld(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let hr: i32 = match tok {
         VT_TOK_TS_ENUM_NEXT => {
@@ -950,7 +958,8 @@ priv fn ts_com_enum_svc_fld(mut state: OsAdmin2State, tok: u64, a: Win64Args) ->
 }
 
 priv fn ts_com_rtask_tdef_ri(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let hr: i32 = match tok {
         VT_TOK_TS_RT_GET_NAME => {
@@ -1121,7 +1130,8 @@ priv fn ts_com_rtask_tdef_ri(mut state: OsAdmin2State, tok: u64, a: Win64Args) -
 }
 
 priv fn ts_com_reginfo(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(e) = ts_get_entry(state, a.rcx) else { return E_INVALIDARG }
     if tok == VT_TOK_TS_RI_GET_DESC || tok == VT_TOK_TS_RI_GET_AUTHOR
@@ -1209,7 +1219,8 @@ priv fn ts_remove_trigger_at(xs: Vec<TsTrigger>, idx: u64) -> Vec<TsTrigger> {
 }
 
 priv fn ts_com_settings_act_trig(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(e) = ts_get_entry(state, a.rcx) else { return hresult_to_rax(E_INVALIDARG) }
     let hr: i32 = match tok {

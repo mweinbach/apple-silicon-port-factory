@@ -78,7 +78,7 @@ priv fn service_info_empty(rec_ptr: u64, rec_len: u32) -> ServiceInfoData {
     }
 }
 
-priv fn bt_write_service_info(out_va: u64, info: ServiceInfoData) needs { port_guest_mem.GuestMemSys } {
+priv fn bt_write_service_info(out_va: u64, info: ServiceInfoData) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(out_va, BT_SERVICE_INFO_SIZE.to_u64())
     let _ = guest_wr_u32(out_va + 0x00u64, BT_SERVICE_INFO_SIZE)
     let _ = guest_wr_u64(out_va + 0x08u64, info.p_raw_record)
@@ -116,10 +116,11 @@ priv fn format_bth_addr_key(addr: u64) -> str {
 }
 
 priv fn bt_sdp_record_span(cur: u64, end: u64) -> Option<(u32, Option<u64>)> needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if cur == 0u64 || cur >= end || !readable(cur, 1u64) { return .None }
-    let hdr = port_guest_mem.GuestMemSys.rd_u8(cur)
+    let hdr = (win32_rt_base.rd_u8_io(cur) ?? 0u8)
     let ty = (hdr >> 3).to_u32()
     if ty != SDP_TYPE_SEQUENCE && ty != SDP_TYPE_ALTERNATIVE { return .None }
     let sd = hdr & 0x07u8
@@ -133,7 +134,8 @@ priv fn bt_sdp_record_span(cur: u64, end: u64) -> Option<(u32, Option<u64>)> nee
 }
 
 priv fn validate_lang_base_triples(val_ptr: u64, val_end: u64) -> bool needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some((inner_start, inner_len)) = sdp_inner_checked(val_ptr, val_end) else { return false }
     if inner_len == 0u64 { return false }
@@ -162,7 +164,8 @@ priv fn strip_trailing_nul(move u: Vec<u16>) -> Vec<u16> {
 }
 
 priv fn parse_service_record_data(rec_ptr: u64, rec_len: u32) -> Option<ServiceInfoData> needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     let info = service_info_empty(rec_ptr, rec_len)
     let root = SdpElementData.default()
@@ -196,7 +199,7 @@ priv fn parse_service_record_data(rec_ptr: u64, rec_len: u32) -> Option<ServiceI
             return .None
         }
         let val_len = low_u32(val_end - val_start)
-        let ht = port_guest_mem.GuestMemSys.rd_u8(val_start) & SDP_HEADER_TYPE_MASK
+        let ht = (win32_rt_base.rd_u8_io(val_start) ?? 0u8) & SDP_HEADER_TYPE_MASK
 
         if attr_id == 0x0000u32 {
             if ht == SDP_HEADER_UINT {
@@ -345,7 +348,7 @@ priv fn bt_find_first_service_inner(
     addr: u64,
     h_radio: u64,
     dw_flags: u32,
-) -> Option<(u64, ServiceInfoData)> needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> Option<(u64, ServiceInfoData)> needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if h_radio != 0u64 {
         set_last_error(ERROR_INVALID_HANDLE)
         return .None
@@ -372,7 +375,7 @@ priv fn bt_find_first_service_inner(
     }
     let _ = guest_write_bytes(blob_va, blob.view_of())
     let buf_end = blob_va + blob.len()
-    let hdr = port_guest_mem.GuestMemSys.rd_u8(blob_va)
+    let hdr = (win32_rt_base.rd_u8_io(blob_va) ?? 0u8)
     if (hdr & SDP_HEADER_TYPE_MASK) != SDP_HEADER_SEQUENCE {
         priv_free(mut state, blob_va)
         set_last_error(ERROR_INVALID_DATA)
@@ -411,7 +414,7 @@ priv fn bt_find_first_service_inner(
 priv fn bt_find_next_service_inner(
     mut state: DevStor1State,
     h_find: u64,
-) -> Option<ServiceInfoData> needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> Option<ServiceInfoData> needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     let .Some(cursor) = state.bt.service_cursors.lookup(h_find) else {
         set_last_error(ERROR_INVALID_HANDLE)
         return .None
@@ -450,7 +453,7 @@ priv fn bt_find_first_service_ex(
     sp_va: u64,
     info_va: u64,
     dw_flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if dw_flags > 3u32
         || !readable(sp_va, BT_SERVICE_SEARCH_PARAMS_SIZE.to_u64())
         || !writable(info_va, BT_SERVICE_INFO_SIZE.to_u64())
@@ -458,19 +461,19 @@ priv fn bt_find_first_service_ex(
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
     }
-    if port_guest_mem.GuestMemSys.rd_u32(sp_va) != BT_SERVICE_SEARCH_PARAMS_SIZE
-        || port_guest_mem.GuestMemSys.rd_u32(info_va) != BT_SERVICE_INFO_SIZE
+    if (win32_rt_base.rd_u32_io(sp_va) ?? 0u32) != BT_SERVICE_SEARCH_PARAMS_SIZE
+        || (win32_rt_base.rd_u32_io(info_va) ?? 0u32) != BT_SERVICE_INFO_SIZE
     {
         set_last_error(ERROR_REVISION_MISMATCH)
         return 0u64
     }
-    let pbdi = port_guest_mem.GuestMemSys.rd_u64(sp_va + 8u64)
-    let h_radio = port_guest_mem.GuestMemSys.rd_u64(sp_va + 16u64)
+    let pbdi = (win32_rt_base.rd_u64_io(sp_va + 8u64) ?? 0u64)
+    let h_radio = (win32_rt_base.rd_u64_io(sp_va + 16u64) ?? 0u64)
     if pbdi == 0u64 || !readable(pbdi, 0x10u64) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
     }
-    let addr = port_guest_mem.GuestMemSys.rd_u64(pbdi + 8u64)
+    let addr = (win32_rt_base.rd_u64_io(pbdi + 8u64) ?? 0u64)
     let .Some((handle, info)) = bt_find_first_service_inner(mut state, addr, h_radio, dw_flags) else {
         return 0u64
     }
@@ -479,7 +482,8 @@ priv fn bt_find_first_service_ex(
 }
 
 priv fn bt_find_next_service(mut state: DevStor1State, h_find: u64, info_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if h_find == 0u64 {
         set_last_error(ERROR_INVALID_HANDLE)
@@ -489,7 +493,7 @@ priv fn bt_find_next_service(mut state: DevStor1State, h_find: u64, info_va: u64
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
     }
-    if port_guest_mem.GuestMemSys.rd_u32(info_va) != BT_SERVICE_INFO_SIZE {
+    if (win32_rt_base.rd_u32_io(info_va) ?? 0u32) != BT_SERVICE_INFO_SIZE {
         set_last_error(ERROR_REVISION_MISMATCH)
         return WIN32_FALSE
     }
@@ -508,17 +512,17 @@ priv fn bthp_find_pnp_info(
     pbdi_va: u64,
     pnp_va: u64,
     f_use_cache: i32,
-) needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(pbdi_va, 0x10u64) || !writable(pnp_va, BT_PNP_INFO_SIZE.to_u64()) { return }
-    let addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let addr = (win32_rt_base.rd_u64_io(pbdi_va + 8u64) ?? 0u64)
     let flags = if f_use_cache != 0i32 { 0u32 } else { 2u32 }
     let .Some((h_svc, first_svc)) = bt_find_first_service_inner(mut state, addr, h_radio, flags) else {
         return
     }
-    let vid = port_guest_mem.GuestMemSys.rd_u16(pnp_va)
-    let pid = port_guest_mem.GuestMemSys.rd_u16(pnp_va + 2u64)
-    let vsrc = port_guest_mem.GuestMemSys.rd_u16(pnp_va + 4u64)
-    let vflags = port_guest_mem.GuestMemSys.rd_u32(pnp_va + 0x18u64)
+    let vid = (win32_rt_base.rd_u16_io(pnp_va) ?? 0u16)
+    let pid = (win32_rt_base.rd_u16_io(pnp_va + 2u64) ?? 0u16)
+    let vsrc = (win32_rt_base.rd_u16_io(pnp_va + 4u64) ?? 0u16)
+    let vflags = (win32_rt_base.rd_u32_io(pnp_va + 0x18u64) ?? 0u32)
     let found = false
     let cur_svc = move first_svc
     loop {
@@ -604,7 +608,7 @@ priv fn bthp_is_top_of_service_group_inner(
     has_addr: bool,
     addr: u64,
     target_guid: [u8; 16],
-) -> u8 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u8 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     let target_str = format_guid_braced(target_guid)
     let .Some(hkey) = reg_open_hklm(BTH_SERVICE_GROUPS_KEY, KEY_READ) else { return 1u8 }
     let .Ok(vals) = DevStor1Host.reg_enum_values(hkey, 4096u32, 1024u32 * 1024u32) else {
@@ -656,10 +660,10 @@ priv fn bthp_is_top_of_service_group(
     h_radio: u64,
     pbdi_va: u64,
     guid_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(guid_va, 16u64) { return 0u64 }
     let .Some(target_guid) = guest_read_guid_bytes(guid_va) else { return 0u64 }
     let has_addr = pbdi_va != 0u64 && readable(pbdi_va, 0x10u64)
-    let addr = if has_addr { port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64) } else { 0u64 }
+    let addr = if has_addr { (win32_rt_base.rd_u64_io(pbdi_va + 8u64) ?? 0u64) } else { 0u64 }
     bthp_is_top_of_service_group_inner(mut state, h_radio, has_addr, addr, target_guid).to_u64()
 }

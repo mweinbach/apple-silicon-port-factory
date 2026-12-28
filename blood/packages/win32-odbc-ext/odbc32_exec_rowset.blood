@@ -88,7 +88,7 @@ pub fn execute_local(
     hstmt: u64,
     sql: str,
     filters: Option<Vec<Option<str>>>,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     execute_with_inputs(mut st, hstmt, sql, filters, .None)
 }
 
@@ -98,7 +98,7 @@ pub fn execute_with_inputs(
     sql: str,
     filters: Option<Vec<Option<str>>>,
     move ready: Option<PendingExecution>,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let layout: Option<ParamLayout> = if filters.is_none() && ready.is_none() {
         capture_param_layout(st, hstmt)
     } else { .None }
@@ -172,7 +172,7 @@ priv fn submit_statement_impl(
     text_len: i32,
     wide: bool,
     prepare: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (si, _, _, _) = match connected_statement(mut st, hstmt) {
         .Ok(p) => p
         .Err(rc) => return rc
@@ -199,7 +199,7 @@ priv fn submit_statement_impl(
     execute_with_inputs(mut st, hstmt, sql, .None, .None)
 }
 
-pub fn api_sql_execute(mut st: OdbcExtState, hstmt: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_execute(mut st: OdbcExtState, hstmt: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     let .Some(ps) = st.stmts[si].prepared_sql else {
         st.stmts[si].diag.clear()
@@ -429,7 +429,7 @@ priv fn write_int_cell(
     is_bit: bool,
     output: u64,
     ind: u64,
-) -> Result<Option<DiagRecord>, DiagRecord> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Option<DiagRecord>, DiagRecord> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (ex, frac) = match cell {
         .Int(n) => (i64_to_exact(n), false)
         .Text(s) => {
@@ -469,7 +469,7 @@ pub fn write_cell_to_guest(
     target_ptr: u64,
     buf_len: i64,
     ind_ptr: u64,
-) -> Result<Option<DiagRecord>, DiagRecord> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Option<DiagRecord>, DiagRecord> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cell is .Null {
         if ind_ptr == 0u64 { return .Err(diag_new("22002", 0i32, "Null value requires an indicator")) }
         let _ = wr_i64(ind_ptr, SQL_NULL_DATA)
@@ -545,7 +545,7 @@ priv fn stmt_bookmark_row(s: StmtHandle, bm: u64) -> Option<u64> {
     if row < s.rows.len() { .Some(row) } else { .None }
 }
 
-priv fn check_array(addr: u64, count: u64, stride: u64, bytes: u64, write: bool) -> Result<(), DiagRecord> needs { OdbcExtHost } {
+priv fn check_array(addr: u64, count: u64, stride: u64, bytes: u64, write: bool) -> Result<(), DiagRecord> needs { OdbcExtHost, win32_rt_base.GuestIo } {
     if count == 0u64 { return .Ok(()) }
     let .Some(s1) = checked_mul64(count - 1u64, stride) else {
         return .Err(diag_new("HY090", 0i32, "Row binding length overflow"))
@@ -586,7 +586,7 @@ priv fn vec_contains_u64(xs: [u64], v: u64) -> bool {
     false
 }
 
-priv fn rowset_write_binding(b: ResolvedBinding, slot: u64, cell: CellVal) -> Result<Option<DiagRecord>, DiagRecord> needs { port_guest_mem.GuestMemSys } {
+priv fn rowset_write_binding(b: ResolvedBinding, slot: u64, cell: CellVal) -> Result<Option<DiagRecord>, DiagRecord> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ind = if b.indicator == 0u64 { 0u64 } else { b.indicator + slot * b.length_stride }
     let len = if b.length == 0u64 { 0u64 } else { b.length + slot * b.length_stride }
     let out = if cell is .Null {
@@ -602,7 +602,7 @@ priv fn rowset_write_binding(b: ResolvedBinding, slot: u64, cell: CellVal) -> Re
     .Ok(move rc)
 }
 
-priv fn rowset_finish_ptrs(fetched_ptr: u64, status_ptr: u64, capacity: u64, count: u64, valid: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn rowset_finish_ptrs(fetched_ptr: u64, status_ptr: u64, capacity: u64, count: u64, valid: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if fetched_ptr != 0u64 { let _ = wr_u64(fetched_ptr, valid) }
     if status_ptr != 0u64 {
         for i in count..capacity { let _ = wr_u16(status_ptr + i * 2u64, SQL_ROW_NOROW) }
@@ -621,7 +621,7 @@ pub fn transfer_rows(
     is_extended: bool,
     ext_fetched: u64,
     ext_status: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(si0) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     let ard_id = stmt_active_desc(st.stmts[si0], SQL_ATTR_APP_ROW_DESC)
     let ird_id = stmt_active_desc(st.stmts[si0], SQL_ATTR_IMP_ROW_DESC)
@@ -903,7 +903,7 @@ pub fn transfer_rows(
 // `SQLSetPos`, `SQLNumParams`, `SQLGetData`)
 // ---------------------------------------------------------------------------
 
-pub fn api_sql_num_result_cols(mut st: OdbcExtState, hstmt: u64, ptr: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_num_result_cols(mut st: OdbcExtState, hstmt: u64, ptr: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (si, db, _, _) = match connected_statement(mut st, hstmt) { .Ok(p) => p, .Err(rc) => return rc }
     let count = match stmt_metadata_count(mut st.stmts[si], db) { .Ok(n) => n, .Err(rc) => return rc }
     if !mem_writable_opt(ptr, 2u64) { return stmt_error(mut st.stmts[si], "HY009", "Inaccessible column count") }
@@ -911,7 +911,7 @@ pub fn api_sql_num_result_cols(mut st: OdbcExtState, hstmt: u64, ptr: u64) -> i1
     SQL_SUCCESS
 }
 
-pub fn api_sql_row_count(mut st: OdbcExtState, hstmt: u64, ptr: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_row_count(mut st: OdbcExtState, hstmt: u64, ptr: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     st.stmts[si].diag.clear()
     if st.stmts[si].pending.is_some() { return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending") }
@@ -934,7 +934,7 @@ pub fn describe_column_impl(
     digits: u64,
     nullable: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (si, db, _, _) = match connected_statement(mut st, hstmt) { .Ok(p) => p, .Err(rc) => return rc }
     if capacity < 0i16 { return stmt_error(mut st.stmts[si], "HY090", "Invalid name buffer length") }
     let count = match stmt_metadata_count(mut st.stmts[si], db) { .Ok(n) => n, .Err(rc) => return rc }
@@ -972,7 +972,7 @@ pub fn column_attribute_impl(
     length: u64,
     numeric: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (si, db, _, _) = match connected_statement(mut st, hstmt) { .Ok(p) => p, .Err(rc) => return rc }
     let count = match stmt_metadata_count(mut st.stmts[si], db) { .Ok(n) => n, .Err(rc) => return rc }
     let number: i64 = if field == 0u16 || field == 1001u16 {
@@ -1056,7 +1056,7 @@ pub fn api_sql_more_results(mut st: OdbcExtState, hstmt: u64) -> i16 {
     SQL_NO_DATA
 }
 
-pub fn api_sql_put_data(mut st: OdbcExtState, hstmt: u64, data: u64, length: i64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_put_data(mut st: OdbcExtState, hstmt: u64, data: u64, length: i64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     st.stmts[si].diag.clear()
     let .Some(pend) = std.mem.take(mut st.stmts[si].pending) else {
@@ -1116,7 +1116,7 @@ pub fn api_sql_put_data(mut st: OdbcExtState, hstmt: u64, data: u64, length: i64
     SQL_SUCCESS
 }
 
-pub fn api_sql_param_data(mut st: OdbcExtState, hstmt: u64, token_ptr: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_param_data(mut st: OdbcExtState, hstmt: u64, token_ptr: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     st.stmts[si].diag.clear()
     let .Some(pend) = std.mem.take(mut st.stmts[si].pending) else {
@@ -1166,7 +1166,7 @@ pub fn api_sql_cancel(mut st: OdbcExtState, hstmt: u64) -> i16 {
     SQL_SUCCESS
 }
 
-pub fn api_sql_num_params(mut st: OdbcExtState, hstmt: u64, ptr: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_num_params(mut st: OdbcExtState, hstmt: u64, ptr: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (si, db, _, _) = match connected_statement(mut st, hstmt) { .Ok(p) => p, .Err(rc) => return rc }
     if st.stmts[si].pending.is_some() { return stmt_error(mut st.stmts[si], "HY010", "Parameter input is pending") }
     let count: i32 = if st.stmts[si].last_direct is .Some(ld) {
@@ -1216,7 +1216,7 @@ pub fn api_sql_set_pos(
     row: u64,
     operation: u16,
     lock: u16,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if operation == 1u16 && lock == 0u16 {
         return transfer_rows(mut st, hstmt, 2u32, 0u16, 0i64, 0i16, row, false, 0u64, 0u64)
     }
@@ -1244,7 +1244,7 @@ pub fn api_sql_get_data(
     output: u64,
     capacity: i64,
     indicator: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     st.stmts[si].diag.clear()
     let cur = st.stmts[si].row_cursor

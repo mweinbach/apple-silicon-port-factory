@@ -120,7 +120,7 @@ priv fn lock_handle_unlocked(
 priv fn validate_error_queue_unlocked(
     handle: u64,
     validator: u64,
-) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease, win32_rt_base.GuestIo } {
     if handle == 0u64 || !OdbcExtHost.valid_callback(validator) {
         let .Some(st) = OdbcExtStateLease.take() else { return .StateUnavailable }
         let dead = st.destroyed
@@ -177,7 +177,7 @@ priv fn select_trans_ok_unlocked(
     selected: str,
     params_va: u64,
     params: SelectTransParams,
-) -> Option<bool> needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = OdbcExtStateLease.take() else { return .None }
     let setup_opt = cfg_get_value_ci(st0.config, "ODBCINST.INI", selected, "Setup")
     OdbcExtStateLease.put(move st0)
@@ -249,7 +249,7 @@ priv fn select_trans_dlg_unlocked(
     msg: u32,
     wparam: u64,
     lparam: i64,
-) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease, win32_rt_base.GuestIo } {
     if hdlg == 0u64 || !OdbcExtHost.is_window(hdlg) {
         let .Some(st) = OdbcExtStateLease.take() else { return .StateUnavailable }
         let dead = st.destroyed
@@ -341,7 +341,7 @@ priv fn select_trans_dlg_unlocked(
 
 priv fn load_driver_list_box_unlocked(
     hwnd: u64,
-) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = OdbcExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         OdbcExtStateLease.put(move st0)
@@ -411,7 +411,7 @@ priv fn load_driver_list_box_unlocked(
 
 priv fn load_dsn_list_box_unlocked(
     hwnd: u64,
-) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || !OdbcExtHost.is_window(hwnd) {
         let .Some(st) = OdbcExtStateLease.take() else { return .StateUnavailable }
         let dead = st.destroyed
@@ -552,7 +552,7 @@ priv fn lock_one(h: u64, ty: Option<i16>) -> Option<LockTargets> {
 priv fn handle_lock_targets(
     id: u32,
     a: Win64Args,
-) -> Option<LockTargets> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> Option<LockTargets> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if id == 2u32 || id == 163u32 {
         return if a.rdx != 0u64 {
             lock_one(a.rdx, .Some(SQL_HANDLE_DBC))
@@ -629,10 +629,10 @@ priv fn handle_lock_targets(
 
 /// Dispatch `win32_odbc_ext` exports with `OdbcExtStateLease` released across
 /// cross-thread `LockHandle` waits and guest callbacks/UI messages.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_from_va(va) else { return .Fallback }
     if id == 3u32 {
         return lock_handle_unlocked(a.rcx, a.i32(1u64), a.i32(2u64))
@@ -657,10 +657,19 @@ pub fn try_dispatch_unlocked(
         OdbcExtStateLease.put(move st)
         return .Fallback
     }
-    let res = dispatch_by_id_with_host(mut st, id, a)
+    let res = dispatch_by_id_with_host_io(mut st, id, a)
     OdbcExtStateLease.put(move st)
     match res {
         .Some(rax) => .Handled(rax)
         .None => .Fallback
+    }
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> OdbcExtUnlockedResult needs { port_guest_mem.GuestMemSys, OdbcExtHost, OdbcExtStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

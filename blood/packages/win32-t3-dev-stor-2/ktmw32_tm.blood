@@ -193,7 +193,7 @@ priv fn pop_front_pending(
 priv fn write_notification_unaligned(
     dst: u64,
     notif: KtmNotification,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(dst + 0u64, notif.key)
     let _ = guest_wr_u32(dst + 8u64, notif.kind)
     let _ = guest_wr_u32(dst + 12u64, 0u32)
@@ -213,7 +213,7 @@ pub fn ktm_publish_overlapped(
     has_iocp: bool,
     iocp_port: u64,
     iocp_key: u64,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if ov_addr == 0u64 || !host_accessible(ov_addr, OVERLAPPED_SIZE, true) { return }
     let raw_ev = guest_rd_u64(ov_addr + 0x18u64) ?? 0u64
     let suppress_iocp = (raw_ev & 1u64) != 0u64
@@ -236,7 +236,7 @@ priv fn complete_async_error(
     has_iocp: bool,
     iocp_port: u64,
     iocp_key: u64,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if bytes != 0u64 && req.return_len != 0u64 && host_accessible(req.return_len, 4u64, true) {
         let _ = guest_wr_u32(req.return_len, bytes.to_u32())
     }
@@ -249,7 +249,7 @@ priv fn complete_async_request(
     has_iocp: bool,
     iocp_port: u64,
     iocp_key: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let needed = TRANSACTION_NOTIFICATION_SIZE + notif.argument.len()
     if req.notif_buf == 0u64 || !host_accessible(req.notif_buf, needed, true) {
         ktm_publish_overlapped(
@@ -364,7 +364,7 @@ pub fn ktm_release_tm(mut st: DevStor2State, tm_id: u32) {
 pub fn ktm_release_rm(
     mut st: DevStor2State,
     rm_id: u32,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(rm) = st.ktm_rms.remove(rm_id) else { return }
     if rm.strong_refs > 1u32 {
         rm.strong_refs -= 1u32
@@ -400,7 +400,7 @@ pub fn ktm_release_tx(mut st: DevStor2State, tx_id: u32) {
 /// Cancel pending async notifications across all RMs during `.destroy_with_host()`.
 pub fn ktm_cancel_all_pending_on_destroy(
     mut st: DevStor2State,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let ids: Vec<u32> = []
     for k in st.ktm_rms.keys_view() {
         ids.push(k)
@@ -423,7 +423,7 @@ pub fn ktm_cancel_all_pending_on_destroy(
 pub fn ktm_close_handle(
     mut st: DevStor2State,
     handle: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if is_invalid_handle(handle) || st.destroyed { return false }
     let .Some(entry) = st.ktm_handles.remove(handle) else { return false }
     match entry.kind {
@@ -498,7 +498,7 @@ pub fn ktm_cancel_io(
     handle: u64,
     overlapped: u64,
     is_ex: bool,
-) -> Option<bool> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(rm_id) = ktm_lookup_handle(st, handle, KTM_KIND_RM) else { return .None }
     let .Some(rm) = st.ktm_rms.remove(rm_id) else { return .None }
     let tid = DevStor2Host.current_thread_id()
@@ -861,7 +861,7 @@ pub fn ktm_rm_enqueue_notification(
     mut st: DevStor2State,
     rm_id: u32,
     move notif: KtmNotification,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let needed = TRANSACTION_NOTIFICATION_SIZE + notif.argument.len()
     let pending_notif = move notif
     while true {
@@ -915,7 +915,7 @@ pub fn ktm_dispatch_all(
     mut st: DevStor2State,
     move list: Vec<KtmDispatchItem>,
     signal_tx: bool,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if signal_tx {
         DevStor2Host.ktm_notify_waiters()
     }
@@ -931,7 +931,7 @@ pub fn ktm_rm_get_notification_sync(
     notif_len: u32,
     timeout_ms: u32,
     return_len: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let waited = false
     while true {
         let .Some(rm) = st.ktm_rms.remove(rm_id) else { return ERROR_INVALID_HANDLE }
@@ -974,7 +974,7 @@ pub fn ktm_rm_get_notification_async(
     buf_len: u32,
     return_len: u64,
     overlapped: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     ktm_ensure_cancel_hook(mut st)
     let min_hdr = TRANSACTION_NOTIFICATION_SIZE.to_u32()
     if buf_len < min_hdr {
@@ -1037,7 +1037,7 @@ pub fn ktm_rm_get_notification_async(
 pub fn ktm_rm_recover(
     mut st: DevStor2State,
     rm_id: u32,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(rm) = st.ktm_rms.remove(rm_id) else { return }
     rm.recovered = true
     let tm_id = rm.tm_obj_id

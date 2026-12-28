@@ -109,7 +109,7 @@ pub fn register_repl_exports_at(
 // Exported Win64 registration/query APIs
 // ---------------------------------------------------------------------------
 
-priv fn repl_query_product_state(prod_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn repl_query_product_state(prod_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if prod_va == 0u64 { return INSTALLSTATE_INVALIDARG }
     let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
     reg_product_state(prod)
@@ -122,7 +122,7 @@ pub fn repl_get_product_info(
     buf_va: u64,
     pcch_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if prod_va == 0u64 || attr_va == 0u64 || (buf_va != 0u64 && pcch_va == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -142,7 +142,7 @@ priv fn repl_get_product_info_ex(
     buf_va: u64,
     pcch_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if prod_va == 0u64 || prop_va == 0u64 || (buf_va != 0u64 && pcch_va == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -159,7 +159,7 @@ priv fn repl_enum_products(
     index: u32,
     prod_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if prod_va == 0u64 { return ERROR_INVALID_PARAMETER }
     msi_enum_products_ex(0u64, 0u64, ALL_CONTEXTS, index, prod_va, 0u64, 0u64, 0u64, wide)
 }
@@ -170,7 +170,7 @@ priv fn repl_enum_related_products(
     index: u32,
     prod_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if upg_va == 0u64 || reserved != 0u32 || prod_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(upg) = read_text_opt(upg_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
     let list = match reg_related_products(upg) {
@@ -189,7 +189,7 @@ priv fn repl_enum_clients(
     index: u32,
     prod_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if comp_va == 0u64 || prod_va == 0u64 { return ERROR_INVALID_PARAMETER }
     enum_components_impl(mut state, true, comp_va, 0u64, ALL_CONTEXTS, index, prod_va, 0u64, 0u64, 0u64, false, wide)
 }
@@ -199,7 +199,7 @@ priv fn repl_query_feature_state(
     prod_va: u64,
     feat_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if prod_va == 0u64 || feat_va == 0u64 { return INSTALLSTATE_INVALIDARG }
     let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
     let .Some(feat) = read_text_opt(feat_va, wide, 256u64) else { return INSTALLSTATE_INVALIDARG }
@@ -225,7 +225,7 @@ priv fn repl_get_user_info(
     serial_va: u64,
     pcch_serial: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if (user_va != 0u64 && pcch_user == 0u64)
         || (org_va != 0u64 && pcch_org == 0u64)
         || (serial_va != 0u64 && pcch_serial == 0u64)
@@ -262,7 +262,7 @@ pub fn dispatch_repl_by_id(
     mut state: MsiBState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= REPL_EXPORT_COUNT { return .None }
     match id {
         0u32 => .Some(i32_to_u64(repl_query_product_state(a.rcx, false)))

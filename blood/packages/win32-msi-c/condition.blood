@@ -368,11 +368,11 @@ pub fn evaluate_condition_handle(h: u32, condition: str) -> i32 needs { MsiCHost
     evaluate_condition_with(.Some(h), inst.properties, condition)
 }
 
-pub fn api_msi_evaluate_condition_w(h: u32, cond: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_evaluate_condition_w(h: u32, cond: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     evaluate_condition_handle(h, read_wide_z(cond, MSI_MAX_STR))
 }
 
-pub fn api_msi_evaluate_condition_a(h: u32, cond: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_evaluate_condition_a(h: u32, cond: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     evaluate_condition_handle(h, read_ansi_z(cond, MSI_MAX_STR))
 }
 
@@ -386,7 +386,7 @@ priv fn cell_text_at(row: [FieldVal], col: u64) -> Option<str> {
 }
 
 /// Execute supported immediate custom actions (type 19 error, 35 set directory, 51 set property).
-pub fn custom_action(mut s: MsiCState, h: u32, action: str) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn custom_action(mut s: MsiCState, h: u32, action: str) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let .Some(inst) = MsiCHost.install_get(h) else { return ERROR_INVALID_HANDLE }
     let .Some(hdb) = MsiCHost.db_get(inst.db_handle) else { return ERROR_INVALID_HANDLE }
     let .Some(tbl) = hdb.db.tables.get_view("CustomAction") else { return ERROR_FUNCTION_NOT_CALLED }
@@ -491,7 +491,7 @@ priv fn dispatch_msi_sequence(
     h: u32,
     table: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let opt: Option<str> = if table == 0u64 {
         .None
     } else if wide {
@@ -516,12 +516,12 @@ priv fn dispatch_msi_sequence(
     ERROR_SUCCESS
 }
 
-pub fn api_msi_sequence_a(h: u32, table: u64, _mode: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_sequence_a(h: u32, table: u64, _mode: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let opt: Option<str> = if table == 0u64 { .None } else { .Some(read_ansi_z(table, MSI_MAX_STR)) }
     run_sequence(h, opt)
 }
 
-pub fn api_msi_sequence_w(h: u32, table: u64, _mode: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_sequence_w(h: u32, table: u64, _mode: i32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let opt: Option<str> = if table == 0u64 { .None } else { .Some(read_wide_z(table, MSI_MAX_STR)) }
     run_sequence(h, opt)
 }

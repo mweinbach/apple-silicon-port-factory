@@ -12,7 +12,7 @@ priv fn dispatch_band_0(
     mut state: MsiBState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(migrate10_cached_packages().to_u64()) // Migrate10CachedPackagesA@235
         1u32 => .Some(migrate10_cached_packages().to_u64()) // Migrate10CachedPackagesW@236
@@ -30,8 +30,8 @@ priv fn dispatch_band_0(
         13u32 => .Some(msi_begin_transaction(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9, true).to_u64()) // MsiBeginTransactionW@285
         14u32 => .Some(msi_collect_user_info(mut state, a.rcx, false).to_u64()) // MsiCollectUserInfoA@9
         15u32 => .Some(msi_collect_user_info(mut state, a.rcx, true).to_u64()) // MsiCollectUserInfoW@10
-        16u32 => .Some(msi_configure_feature(mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), false).to_u64()) // MsiConfigureFeatureA@11
-        17u32 => .Some(msi_configure_feature(mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), true).to_u64()) // MsiConfigureFeatureW@14
+        16u32 => .Some(msi_configure_feature_io(mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), false).to_u64()) // MsiConfigureFeatureA@11
+        17u32 => .Some(msi_configure_feature_io(mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), true).to_u64()) // MsiConfigureFeatureW@14
         18u32 => .Some(msi_create_and_verify_installer_dir(low_u32(a.rcx)).to_u64()) // MsiCreateAndVerifyInstallerDirectory@222
         19u32 => .Some(msi_end_transaction(mut state, low_u32(a.rcx)).to_u64()) // MsiEndTransaction@286
         20u32 => .Some(msi_enum_clients_ex(mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), false).to_u64()) // MsiEnumClientsExA@291
@@ -89,7 +89,7 @@ priv fn dispatch_band_1(
     mut state: MsiBState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     match id {
         64u32 => .Some(msi_provide_assembly(mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64), false).to_u64()) // MsiProvideAssemblyA@225
         65u32 => .Some(msi_provide_assembly(mut state, a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg(4u64), a.arg(5u64), true).to_u64()) // MsiProvideAssemblyW@226
@@ -105,8 +105,8 @@ priv fn dispatch_band_1(
         75u32 => .Some(msi_query_component_state(a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), true).to_u64()) // MsiQueryComponentStateW@250
         76u32 => .Some(msi_query_feature_state_ex(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), false).to_u64()) // MsiQueryFeatureStateExA@251
         77u32 => .Some(msi_query_feature_state_ex(mut state, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), true).to_u64()) // MsiQueryFeatureStateExW@252
-        78u32 => .Some(msi_reinstall_feature(mut state, a.rcx, a.rdx, low_u32(a.r8), false).to_u64()) // MsiReinstallFeatureA@126
-        79u32 => .Some(msi_reinstall_feature(mut state, a.rcx, a.rdx, low_u32(a.r8), true).to_u64()) // MsiReinstallFeatureW@129
+        78u32 => .Some(msi_reinstall_feature_io(mut state, a.rcx, a.rdx, low_u32(a.r8), false).to_u64()) // MsiReinstallFeatureA@126
+        79u32 => .Some(msi_reinstall_feature_io(mut state, a.rcx, a.rdx, low_u32(a.r8), true).to_u64()) // MsiReinstallFeatureW@129
         80u32 => .Some(msi_remove_patches(mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), a.r9, false).to_u64()) // MsiRemovePatchesA@237
         81u32 => .Some(msi_remove_patches(mut state, a.rcx, a.rdx, low_u32(a.r8).cast_signed(), a.r9, true).to_u64()) // MsiRemovePatchesW@238
         82u32 => .Some(msi_srclist_edit_media(a.rcx, a.rdx, low_u32(a.r8), low_u32(a.r9), a.arg_u32(4u64), a.arg(5u64), a.arg(6u64), false, false).to_u64()) // MsiSourceListAddMediaDiskA@273
@@ -148,11 +148,11 @@ priv fn dispatch_com_slot(
     mut state: MsiBState,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     match slot {
         // IDispatch (0..7)
-        0u64 => .Some(i32_to_u64(auto_obj_qi(mut state, a.rcx, a.rdx, a.r8)))
+        0u64 => .Some(i32_to_u64(auto_obj_qi_io(mut state, a.rcx, a.rdx, a.r8)))
         1u64 => .Some(auto_obj_add_ref(mut state, a.rcx).to_u64())
         2u64 => .Some(auto_obj_release(mut state, a.rcx).to_u64())
         3u64 => .Some(i32_to_u64(auto_type_info_count(a.rdx)))
@@ -171,11 +171,11 @@ priv fn dispatch_com_slot(
     }
 }
 
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: MsiBState,
     id: u32,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     if id < 64u32 {
         dispatch_band_0(mut state, id, args)
@@ -184,15 +184,25 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
-pub fn dispatch_at_with_host(
+pub fn dispatch_by_id_with_host(
+    mut state: MsiBState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
+}
+
+pub fn dispatch_at_with_host_io(
     mut state: MsiBState,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, args)
+        return dispatch_by_id_with_host_io(mut state, id, args)
     }
     if repl_id_from_va(base, stride, va) is .Some(rid) {
         return dispatch_repl_by_id(mut state, rid, args)
@@ -203,12 +213,34 @@ pub fn dispatch_at_with_host(
     .None
 }
 
+pub fn dispatch_at_with_host(
+    mut state: MsiBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_at_with_host_io(mut state, base, stride, va, args)
+    }
+}
+
+pub fn dispatch_va_with_host_io(
+    mut state: MsiBState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
+    dispatch_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
 pub fn dispatch_va_with_host(
     mut state: MsiBState,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiBHost } {
-    dispatch_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 pub fn dispatch_va(

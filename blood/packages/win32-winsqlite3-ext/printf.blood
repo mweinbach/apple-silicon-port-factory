@@ -46,7 +46,7 @@ priv fn PrintSlots.from_va_list(va_ptr: u64) -> PrintSlots {
     }
 }
 
-priv fn PrintSlots.take(mut ps: PrintSlots) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn PrintSlots.take(mut ps: PrintSlots) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if ps.is_va_list {
         if ps.va_cursor == 0u64 || !is_accessible(ps.va_cursor, 8u64, false) {
             return .None
@@ -320,7 +320,7 @@ priv fn fmt_local_conversion(
     spec: FmtSpec,
     longs: u32,
     raw_arg: u64,
-) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     match kind {
         's' | 'z' | 'q' | 'Q' | 'w' => {
             let is_owned = kind == 'z'
@@ -399,7 +399,7 @@ priv fn append_sqlite_format(
     builder: u64,
     fmt_va: u64,
     mut slots: PrintSlots,
-) -> bool needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if builder == 0u64 || fmt_va == 0u64 { return false }
     let .Some(fmt) = read_cstr_bytes_strict(fmt_va, 16u64 * 1024u64 * 1024u64) else {
         return false
@@ -575,7 +575,7 @@ priv fn sqlite_format_alloc(
     mut st: Winsqlite3ExtState,
     fmt_va: u64,
     move slots: PrintSlots,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let builder = sqlite3_str_new_fn(mut st, 0u64)
     if builder == 0u64 { return 0u64 }
     let s = slots
@@ -599,7 +599,7 @@ priv fn sqlite_format_copy(
     buf_va: u64,
     fmt_va: u64,
     move slots: PrintSlots,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if n <= 0i32 || buf_va == 0u64 || !is_accessible(buf_va, n.to_u64(), true) {
         return buf_va
     }
@@ -620,34 +620,34 @@ priv fn sqlite_format_copy(
     buf_va
 }
 
-priv fn sqlite3_vmprintf_fn(mut st: Winsqlite3ExtState, fmt_va: u64, va_list: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_vmprintf_fn(mut st: Winsqlite3ExtState, fmt_va: u64, va_list: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     sqlite_format_alloc(mut st, fmt_va, PrintSlots.from_va_list(va_list))
 }
 
-priv fn sqlite3_vsnprintf_fn(mut st: Winsqlite3ExtState, n: i32, buf_va: u64, fmt_va: u64, va_list: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_vsnprintf_fn(mut st: Winsqlite3ExtState, n: i32, buf_va: u64, fmt_va: u64, va_list: u64) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     sqlite_format_copy(mut st, n, buf_va, fmt_va, PrintSlots.from_va_list(va_list))
 }
 
-priv fn sqlite3_str_vappendf_fn(mut st: Winsqlite3ExtState, builder: u64, fmt_va: u64, va_list: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_str_vappendf_fn(mut st: Winsqlite3ExtState, builder: u64, fmt_va: u64, va_list: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let s = PrintSlots.from_va_list(va_list)
     let _ = append_sqlite_format(mut st, builder, fmt_va, mut s)
 }
 
-priv fn sqlite3_mprintf_fn(mut st: Winsqlite3ExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_mprintf_fn(mut st: Winsqlite3ExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     sqlite_format_alloc(mut st, a.rcx, PrintSlots.from_frame(a, 1u64))
 }
 
-priv fn sqlite3_snprintf_fn(mut st: Winsqlite3ExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_snprintf_fn(mut st: Winsqlite3ExtState, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let n = (a.rcx & 0xFFFF_FFFFu64).to_u32().cast_signed()
     sqlite_format_copy(mut st, n, a.rdx, a.r8, PrintSlots.from_frame(a, 3u64))
 }
 
-priv fn sqlite3_str_appendf_fn(mut st: Winsqlite3ExtState, a: Win64Args) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_str_appendf_fn(mut st: Winsqlite3ExtState, a: Win64Args) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let s = PrintSlots.from_frame(a, 2u64)
     let _ = append_sqlite_format(mut st, a.rcx, a.rdx, mut s)
 }
 
-priv fn sqlite3_log_fn(mut st: Winsqlite3ExtState, a: Win64Args) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn sqlite3_log_fn(mut st: Winsqlite3ExtState, a: Win64Args) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let err_code = (a.rcx & 0xFFFF_FFFFu64).to_u32().cast_signed()
     let result = sqlite_format_alloc(mut st, a.rdx, PrintSlots.from_frame(a, 2u64))
     if result != 0u64 {

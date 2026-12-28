@@ -35,13 +35,13 @@ pub fn vdisk_close_handle(mut st: DevStor2State, handle: u64) -> bool {
     st.vdisks.remove(handle).is_some()
 }
 
-priv fn read_storage_type(addr: u64) -> Option<VirtualStorageType> needs { port_guest_mem.GuestMemSys } {
+priv fn read_storage_type(addr: u64) -> Option<VirtualStorageType> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(dev) = guest_rd_u32(addr) else { return .None }
     let .Some(vendor) = read_guid(addr + 4u64) else { return .None }
     .Some(VirtualStorageType { device_id: dev, vendor_id: vendor })
 }
 
-priv fn write_storage_type(addr: u64, st: VirtualStorageType) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn write_storage_type(addr: u64, st: VirtualStorageType) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, st.device_id) && write_guid(addr + 4u64, st.vendor_id)
 }
 
@@ -163,7 +163,7 @@ priv fn vdisk_get_storage_dependency_info(
     size: u32,
     info: u64,
     used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if used != 0u64 {
         let _ = guest_wr_u32(used, STORAGE_DEPENDENCY_INFO_SIZE)
     }
@@ -181,7 +181,7 @@ priv fn vdisk_open(
     flags: u32,
     parameters_va: u64,
     handle_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if handle_out != 0u64 {
         let _ = guest_wr_u64(handle_out, INVALID_HANDLE_VALUE)
     }
@@ -243,7 +243,7 @@ priv fn vdisk_create(
     access_mask: u32,
     parameters_va: u64,
     handle_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if handle_out != 0u64 {
         let _ = guest_wr_u64(handle_out, INVALID_HANDLE_VALUE)
     }
@@ -341,7 +341,7 @@ priv fn vdisk_get_physical_path(
     handle: u64,
     path_size_bytes: u64,
     disk_path: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path_size_bytes == 0u64 { return ERROR_INVALID_PARAMETER }
     if is_invalid_handle(handle) { return ERROR_INVALID_HANDLE }
     let .Some(entry) = st.vdisks.get_view(handle) else { return ERROR_INVALID_HANDLE }
@@ -359,7 +359,7 @@ priv fn vdisk_get_all_attached_paths(
     st: DevStor2State,
     buf_size_bytes: u64,
     buf: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if buf_size_bytes == 0u64 { return ERROR_INVALID_PARAMETER }
     let out = std.bytes.Bytes.new()
     for k in st.vdisks.keys_view() {
@@ -379,7 +379,7 @@ priv fn vdisk_get_all_attached_paths(
     ERROR_SUCCESS
 }
 
-priv fn vdisk_write_size_used(size_used: u64, needed: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn vdisk_write_size_used(size_used: u64, needed: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size_used != 0u64 {
         let _ = guest_wr_u32(size_used, needed)
     }
@@ -391,7 +391,7 @@ priv fn vdisk_get_info(
     info_size: u64,
     info: u64,
     size_used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if info_size == 0u64 || info == 0u64 { return ERROR_INVALID_PARAMETER }
     if is_invalid_handle(handle) { return ERROR_INVALID_HANDLE }
     let .Some(cap) = guest_rd_u32(info_size) else { return ERROR_NOACCESS }
@@ -479,7 +479,7 @@ priv fn vdisk_get_info(
 priv fn vdisk_get_progress(
     handle: u64,
     progress: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if progress == 0u64 { return ERROR_INVALID_PARAMETER }
     if is_invalid_handle(handle) { return ERROR_INVALID_HANDLE }
     let _ = guest_wr_u32(progress, ERROR_SUCCESS)
@@ -495,7 +495,7 @@ priv fn vdisk_set_metadata(
     item_va: u64,
     meta_size: u32,
     meta_buffer: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = read_guid(item_va) else { return ERROR_INVALID_PARAMETER }
     if meta_size.to_u64() > MAX_VDISK_METADATA_BYTES { return ERROR_INVALID_PARAMETER }
     let .Some(entry) = st.vdisks.remove(handle) else { return ERROR_INVALID_HANDLE }
@@ -518,7 +518,7 @@ priv fn vdisk_get_metadata(
     item_va: u64,
     meta_size: u64,
     meta_buffer: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = read_guid(item_va) else { return ERROR_INVALID_PARAMETER }
     if meta_size == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(entry) = st.vdisks.get_view(handle) else { return ERROR_INVALID_HANDLE }
@@ -538,7 +538,7 @@ priv fn vdisk_delete_metadata(
     mut st: DevStor2State,
     handle: u64,
     item_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = read_guid(item_va) else { return ERROR_INVALID_PARAMETER }
     let .Some(entry) = st.vdisks.remove(handle) else { return ERROR_INVALID_HANDLE }
     let removed = entry.metadata.remove(id).is_some()
@@ -551,7 +551,7 @@ priv fn vdisk_enum_metadata(
     handle: u64,
     number_of_items: u64,
     items: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if number_of_items == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(entry) = st.vdisks.get_view(handle) else { return ERROR_INVALID_HANDLE }
     let keys = entry.metadata.keys_view()
@@ -571,7 +571,7 @@ pub fn dispatch_virtdisk(
     mut st: DevStor2State,
     local_id: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let code: u32 = match local_id {
         // 0: AddVirtualDiskParent, 2: BreakMirror, 3: Compact, 8: Expand,
         // 15: Merge, 16: Mirror, 18: Resize, 19: SetVirtualDiskInformation

@@ -203,7 +203,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            rd_u64(va) ?? 0u64
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
         }
     }
 }
@@ -303,96 +303,68 @@ pub fn is_valid_span(addr: u64, len: u64) -> bool {
     checked_add64(addr, len - 1u64).is_some()
 }
 
-pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+pub fn rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_span(addr, 2u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+pub fn rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_span(addr, 4u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+pub fn rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-pub fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+pub fn rd_i32(addr: u64) -> Option<i32> needs { win32_rt_base.GuestIo } {
     if rd_u32(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
 }
 
-pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_span(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+pub fn rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
-    true
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
 }
 
-pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_span(addr, 2u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
-    true
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(addr, v)
 }
 
-pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_span(addr, 4u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
-    true
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-pub fn wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn wr_i32(addr: u64, v: i32) -> bool needs { win32_rt_base.GuestIo } {
     wr_u32(addr, v.cast_unsigned())
 }
 
-pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_span(addr, 8u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
-    true
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-pub fn zero_guest(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return true }
-    if !is_valid_span(addr, len) { return false }
-    port_guest_mem.GuestMemSys.zero(addr, len)
-    true
+pub fn zero_guest(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.zero_io(addr, len)
 }
 
-pub fn wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    let n = data.len()
-    if n == 0u64 { return true }
-    if !is_valid_span(addr, n) { return false }
-    port_guest_mem.GuestMemSys.write_from(addr, data, n)
-    true
+pub fn wr_bytes(addr: u64, data: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.write_bytes_io(addr, data)
 }
 
-pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    let out: Vec<u8> = Vec.with_capacity(len)
-    if len == 0u64 { return .Some(move out) }
-    if !is_valid_span(addr, len) { return .None }
-    for _ in 0u64..len { out.push(0u8) }
-    port_guest_mem.GuestMemSys.read_into(addr, mut out.items.slice_mut(0u64, len), len)
-    .Some(move out)
+pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-pub fn rd_guid(addr: u64) -> Option<Guid> needs { port_guest_mem.GuestMemSys } {
+pub fn rd_guid(addr: u64) -> Option<Guid> needs { win32_rt_base.GuestIo } {
     if !is_valid_span(addr, 16u64) { return .None }
-    let d1 = port_guest_mem.GuestMemSys.rd_u32(addr)
-    let d2 = port_guest_mem.GuestMemSys.rd_u16(addr + 4u64)
-    let d3 = port_guest_mem.GuestMemSys.rd_u16(addr + 6u64)
+    let buf: [u8; 16] = [0u8; 16]
+    if !win32_rt_base.GuestIo.read_into(addr, mut buf) { return .None }
+    let d1 = std.bytes.load_u32_le(buf, 0u64)
+    let d2 = std.bytes.load_u16_le(buf, 4u64)
+    let d3 = std.bytes.load_u16_le(buf, 6u64)
     let d4: [u8; 8] = [
-        port_guest_mem.GuestMemSys.rd_u8(addr + 8u64),
-        port_guest_mem.GuestMemSys.rd_u8(addr + 9u64),
-        port_guest_mem.GuestMemSys.rd_u8(addr + 10u64),
-        port_guest_mem.GuestMemSys.rd_u8(addr + 11u64),
-        port_guest_mem.GuestMemSys.rd_u8(addr + 12u64),
-        port_guest_mem.GuestMemSys.rd_u8(addr + 13u64),
-        port_guest_mem.GuestMemSys.rd_u8(addr + 14u64),
-        port_guest_mem.GuestMemSys.rd_u8(addr + 15u64),
+        buf[8u64], buf[9u64], buf[10u64], buf[11u64],
+        buf[12u64], buf[13u64], buf[14u64], buf[15u64],
     ]
     .Some(Guid { d1, d2, d3, d4 })
 }
@@ -721,14 +693,14 @@ pub fn rsplit_once_slash(s: str) -> Option<(str, str)> {
 // Guest memory string I/O (`input.rs` + `msi.rs` + `registration.rs` + `patch.rs`)
 // ---------------------------------------------------------------------------
 
-pub fn host_accessible(addr: u64, len: u64, write: bool) -> bool needs { MsiBHost } {
+pub fn host_accessible(addr: u64, len: u64, write: bool) -> bool needs { MsiBHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return addr != 0u64 }
     if addr == 0u64 || checked_add64(addr, len).is_none() { return false }
-    MsiBHost.is_accessible(addr, len, write)
+    MsiBHost.is_accessible(addr, len, write) && win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
 /// Strict bounded snapshot matching `msi/input.rs` (max 32768 units, no U+FFFD).
-pub fn input_text(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn input_text(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if wide {
         let units: Vec<u16> = Vec.new()
@@ -767,7 +739,7 @@ pub fn input_text(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_
     }
 }
 
-pub fn input_optional(addr: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn input_optional(addr: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok(.None) }
     match input_text(addr, wide) {
         .Ok(s) => .Ok(.Some(move s))
@@ -775,12 +747,12 @@ pub fn input_optional(addr: u64, wide: bool) -> Result<Option<str>, u32> needs {
     }
 }
 
-pub fn input_writable(addr: u64, bytes: u64) -> bool needs { MsiBHost } {
+pub fn input_writable(addr: u64, bytes: u64) -> bool needs { MsiBHost, win32_rt_base.GuestIo } {
     addr != 0u64 && host_accessible(addr, bytes, true)
 }
 
 /// Lossy bounded NUL-terminated read (`from_ansi_opt` / `from_wide_opt` / `read_*_z`).
-pub fn read_text_opt(addr: u64, wide: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+pub fn read_text_opt(addr: u64, wide: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     if wide {
         .Some(read_wide_z_bounded(addr, max_units))
@@ -789,7 +761,7 @@ pub fn read_text_opt(addr: u64, wide: bool, max_units: u64) -> Option<str> needs
     }
 }
 
-pub fn read_ansi_z_bounded(addr: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys } {
+pub fn read_ansi_z_bounded(addr: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return "" }
     let bytes: Vec<u8> = Vec.new()
     for i in 0u64..max_bytes {
@@ -815,7 +787,7 @@ pub fn read_ansi_z_bounded(addr: u64, max_bytes: u64) -> str needs { port_guest_
     (try out.to_str()).ok() ?? ""
 }
 
-pub fn read_wide_z_bounded(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+pub fn read_wide_z_bounded(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return "" }
     let units: Vec<u16> = Vec.new()
     for i in 0u64..max_units {
@@ -827,7 +799,7 @@ pub fn read_wide_z_bounded(addr: u64, max_units: u64) -> str needs { port_guest_
 }
 
 /// Strict terminated read matching `interchange::read_input` (rejects missing NUL / empty).
-pub fn read_terminated_input(addr: u64, wide: bool, max_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+pub fn read_terminated_input(addr: u64, wide: bool, max_units: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if wide {
         let units: Vec<u16> = Vec.new()
@@ -857,7 +829,7 @@ pub fn read_terminated_input(addr: u64, wide: bool, max_units: u64) -> Result<st
     }
 }
 
-pub fn write_fixed_z(dst: u64, cap_units: u64, text: str, wide: bool) needs { port_guest_mem.GuestMemSys } {
+pub fn write_fixed_z(dst: u64, cap_units: u64, text: str, wide: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || cap_units == 0u64 { return }
     if wide {
         let units = str_to_utf16_units(text)
@@ -872,7 +844,7 @@ pub fn write_fixed_z(dst: u64, cap_units: u64, text: str, wide: bool) needs { po
 }
 
 /// Non-truncating output matching `registration::output` (leaves `dst` untouched on `ERROR_MORE_DATA`).
-pub fn reg_output(value: str, dst: u64, len_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn reg_output(value: str, dst: u64, len_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len_va == 0u64 {
         return if dst == 0u64 { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
     }
@@ -905,7 +877,7 @@ pub fn reg_output(value: str, dst: u64, len_va: u64, wide: bool) -> u32 needs { 
 }
 
 /// Truncating output matching `msi.rs` `write_msi_string_{a,w}` (copies `cap - 1` + NUL on `ERROR_MORE_DATA`).
-pub fn write_msi_string(value: str, dst: u64, len_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn write_msi_string(value: str, dst: u64, len_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len_va == 0u64 {
         return if dst == 0u64 { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
     }
@@ -954,7 +926,7 @@ pub fn write_msi_string(value: str, dst: u64, len_va: u64, wide: bool) -> u32 ne
 }
 
 /// Truncating patch output matching `registration/patch.rs` `patch_output`.
-priv fn patch_output(value: str, dst: u64, len_va: u64, wide: bool, extended: bool) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn patch_output(value: str, dst: u64, len_va: u64, wide: bool, extended: bool) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len_va == 0u64 {
         return if dst == 0u64 { ERROR_SUCCESS } else { ERROR_INVALID_PARAMETER }
     }

@@ -102,7 +102,8 @@ priv fn rm_state_empty() -> RmState {
 }
 
 priv fn rm_alloc_session_key_buf(mut state: OsAdmin2State, key: str) -> (u64, u32) needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let bytes = (CCH_RM_SESSION_KEY + 1u64) * 2u64
     let ptr: u64 = 0u64
@@ -193,7 +194,7 @@ priv fn rm_start_session(
     p_handle_va: u64,
     flags: u32,
     key_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if p_handle_va == 0u64 || key_va == 0u64 || flags != 0u32 {
         return ERROR_INVALID_PARAMETER
     }
@@ -241,7 +242,7 @@ priv fn rm_join_session(
     mut state: OsAdmin2State,
     p_handle_va: u64,
     key_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_handle_va == 0u64 || key_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let key = read_wide_z_opt(key_va, 128u64) ?? ""
     if key.len() != CCH_RM_SESSION_KEY { return ERROR_INVALID_PARAMETER }
@@ -289,7 +290,7 @@ priv fn rm_register_resources(
     apps_va: u64,
     n_svcs: u32,
     svcs_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
     if (n_files > 0u32 && files_va == 0u64)
         || (n_apps > 0u32 && apps_va == 0u64)
@@ -347,7 +348,7 @@ priv fn rm_get_list(
     p_count_va: u64,
     apps_va: u64,
     p_reasons_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if p_needed_va == 0u64 || p_count_va == 0u64 || p_reasons_va == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -467,7 +468,8 @@ priv fn rm_cancel_current_task(mut state: OsAdmin2State, handle: u32) -> u32 {
 }
 
 priv fn rm_parse_filter_target(file_va: u64, proc_va: u64, svc_va: u64) -> Option<RmFilterTarget> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let cnt: u32 = (if file_va != 0u64 { 1u32 } else { 0u32 })
         + (if proc_va != 0u64 { 1u32 } else { 0u32 })
@@ -496,7 +498,7 @@ priv fn rm_add_filter(
     proc_va: u64,
     svc_va: u64,
     action: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if action != RM_NO_RESTART && action != RM_NO_SHUTDOWN { return ERROR_INVALID_PARAMETER }
     let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
     let .Some(target) = rm_parse_filter_target(file_va, proc_va, svc_va) else {
@@ -522,7 +524,7 @@ priv fn rm_remove_filter(
     file_va: u64,
     proc_va: u64,
     svc_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
     let .Some(target) = rm_parse_filter_target(file_va, proc_va, svc_va) else {
         return ERROR_INVALID_PARAMETER
@@ -545,7 +547,7 @@ priv fn rm_get_filter_list(
     buf_va: u64,
     cb_buf: u32,
     p_needed_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_needed_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(entry) = state.rm.handles.lookup(handle) else { return ERROR_INVALID_HANDLE }
     let .Some(slot) = state.rm.sessions.get_view(entry.session_id) else { return ERROR_INVALID_HANDLE }
@@ -597,7 +599,8 @@ priv fn rm_get_filter_list(
 }
 
 priv fn rstrtmgr_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match rel_id {
         0u32 => .Some(rm_add_filter(mut state, a.u32(0u64), a.rdx, a.r8, a.r9, a.u32(4u64)).to_u64()) // RmAddFilter

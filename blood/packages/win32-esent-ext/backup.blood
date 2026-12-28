@@ -32,7 +32,7 @@ pub fn invoke_status(
     snp: u32,
     snt: u32,
     prog_opt: Option<JetSnprog>,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if pfn == 0u64 { return JET_ERR_SUCCESS }
     if !valid_callback(pfn) { return JET_ERR_INVALID_PARAMETER }
     let pv = if prog_opt is .Some(prog) {
@@ -77,7 +77,7 @@ pub fn instance_base_name(st: EsentExtState, inst_id: u64) -> [u8; 3] {
 pub fn read_opt_path(
     ptr: u64,
     wide: bool,
-) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok(.None) }
     let .Some(text) = read_terminated_text(ptr, wide, 4096u64) else {
         return .Err(JET_ERR_INVALID_PATH)
@@ -99,7 +99,7 @@ priv fn finish_backup(
     inst_id: u64,
     pfn_status: u64,
     err: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if st.instances.remove(inst_id) is .Some(inst) {
         inst.backup_active = false
         inst.backup_abort = false
@@ -130,7 +130,7 @@ pub fn backup_instance_inner(
     grbit: u32,
     pfn_status: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let valid_mask = BAK_BIT_INCREMENTAL | BAK_BIT_ATOMIC
     if (grbit & bitnot_u32(valid_mask)) != 0u32 || (grbit & valid_mask) == valid_mask {
         return JET_ERR_INVALID_GRBIT
@@ -347,7 +347,7 @@ priv fn fail_restore(
     mut st: EsentExtState,
     pfn: u64,
     err: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let _ = invoke_status(mut st, pfn, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_FAIL, .None)
     err
 }
@@ -360,7 +360,7 @@ priv fn restore_instance_inner(
     sz_dest: u64,
     pfn_status: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if pfn_status != 0u64 && !valid_callback(pfn_status) { return JET_ERR_INVALID_PARAMETER }
     let src_win = match db_filename(sz_source, wide) { .Ok(p) => p, .Err(e) => return e }
     let dest_win = match read_opt_path(sz_dest, wide) { .Ok(p) => p, .Err(e) => return e }

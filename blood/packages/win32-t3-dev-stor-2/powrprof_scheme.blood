@@ -273,7 +273,7 @@ priv fn find_timer_idx(subgroup: port_bytes.Guid, setting: port_bytes.Guid) -> O
     .None
 }
 
-priv fn readable_opt_guid(va: u64) -> bool needs { DevStor2Host } {
+priv fn readable_opt_guid(va: u64) -> bool needs { DevStor2Host, win32_rt_base.GuestIo } {
     va == 0u64 || host_accessible(va, GUID_SIZE, false)
 }
 
@@ -281,7 +281,7 @@ priv fn scheme_write_bytes(
     data: [u8],
     buf: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !host_accessible(size_va, 4u64, true) { return ERROR_NOACCESS }
     let .Some(cap) = guest_rd_u32(size_va) else { return ERROR_NOACCESS }
@@ -303,7 +303,7 @@ pub fn scheme_activate_guid(
     st: DevStor2State,
     root: u64,
     scheme_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if root != 0u64 || scheme_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !readable_opt_guid(scheme_va) { return ERROR_NOACCESS }
     let .Some(id) = read_guid(scheme_va) else { return ERROR_NOACCESS }
@@ -318,7 +318,7 @@ pub fn scheme_write_index(
     subgroup_va: u64,
     setting_va: u64,
     value: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if root != 0u64 || setting_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !readable_opt_guid(scheme_va) || !readable_opt_guid(subgroup_va) || !readable_opt_guid(setting_va) {
         return ERROR_NOACCESS
@@ -338,7 +338,7 @@ pub fn scheme_enumerate(
     index: u32,
     buf: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if root != 0u64 || size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let needs_scheme = accessor == POWER_ACCESS_SUBGROUP || accessor == POWER_ACCESS_INDIVIDUAL_SETTING
     let needs_group = accessor == POWER_ACCESS_INDIVIDUAL_SETTING
@@ -407,7 +407,7 @@ pub fn scheme_friendly_name(
     setting_va: u64,
     buf: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if root != 0u64 || size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !host_accessible(size_va, 4u64, true)
         || !readable_opt_guid(scheme_va)
@@ -467,7 +467,7 @@ pub fn scheme_index_internal(
     scheme_va: u64,
     subgroup_va: u64,
     setting_va: u64,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if root != 0u64 || setting_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !readable_opt_guid(scheme_va) || !readable_opt_guid(subgroup_va) || !readable_opt_guid(setting_va) {
         return .Err(ERROR_NOACCESS)
@@ -487,7 +487,7 @@ pub fn scheme_active_guid(
     st: DevStor2State,
     root: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if root != 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !host_accessible(out_va, 8u64, true) { return ERROR_NOACCESS }
     let id = match scheme_active_id(st) {
@@ -510,7 +510,7 @@ pub fn scheme_index(
     subgroup_va: u64,
     setting_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !host_accessible(out_va, 4u64, true) { return ERROR_NOACCESS }
     match scheme_index_internal(st, src, root, scheme_va, subgroup_va, setting_va) {
@@ -529,7 +529,7 @@ pub fn scheme_value(
     ty_va: u64,
     buf_va: u64,
     size_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let val = match scheme_index_internal(st, src, root, scheme_va, subgroup_va, setting_va) {
         .Ok(v) => v
@@ -846,7 +846,7 @@ priv fn snap_val(s: AppliedPowerSnapshot, idx: u64, is_dc: bool) -> Option<u32> 
     }
 }
 
-pub fn cm_apply(mut st: DevStor2State) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+pub fn cm_apply(mut st: DevStor2State) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let active = match scheme_active_id(st) { .Ok(id) => id, .Err(e) => return e }
     let to = DevStor2Host.query_power_timeouts()
     let active_src = to.source ?? .Ac

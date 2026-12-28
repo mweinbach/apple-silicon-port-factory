@@ -22,7 +22,7 @@ priv fn sq_make_open_fail(code: i32, reason: str) -> Option<OpenFailure> needs {
 
 priv fn ext_run_unlocked(
     db: u64,
-) -> Result<Option<OpenFailure>, ()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+) -> Result<Option<OpenFailure>, ()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .Err(()) }
     let gen: u64 = match conn_acquire_lease(mut st0, db) {
         .Ok(g) => g
@@ -108,7 +108,7 @@ priv fn ext_finish_open_unlocked(
     flags: i32,
     out_va: u64,
     bridge_id: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease, win32_rt_base.GuestIo } {
     let db = db_in
     let rc = rc_in
     let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
@@ -157,7 +157,7 @@ priv fn vfs_try_open_unlocked(
     requested_va: u64,
     wide: bool,
     out_va: u64,
-) -> Result<Option<i32>, ()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+) -> Result<Option<i32>, ()> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease, win32_rt_base.GuestIo } {
     let query: Option<str> = if requested_va == 0u64 {
         .None
     } else {
@@ -279,7 +279,7 @@ priv fn open_unlocked(
     pp_db: u64,
     flags_in: i32,
     vfs_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(pp_db, 8u64, true) { return .Some(SQLITE_MISUSE) }
     let _ = guest_wr_u64(pp_db, 0u64)
     let wide = mode == 2u32
@@ -315,7 +315,7 @@ priv fn file_control_unlocked(
     z_db_name: u64,
     op: i32,
     arg_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
     let lres = conn_acquire_lease(mut st0, db)
     Winsqlite3ExtStateLease.put(move st0)
@@ -508,7 +508,7 @@ priv fn create_module_unlocked(
     module_va: u64,
     aux: u64,
     destructor: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease, win32_rt_base.GuestIo } {
     if destructor != 0u64 && !is_callable(destructor) { return .Some(SQLITE_MISUSE) }
     let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
     let lres = conn_acquire_lease(mut st0, db)
@@ -619,7 +619,7 @@ priv fn create_module_unlocked(
 priv fn drop_modules_unlocked(
     db: u64,
     keep_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
     let lres = conn_acquire_lease(mut st0, db)
     Winsqlite3ExtStateLease.put(move st0)
@@ -663,7 +663,7 @@ priv fn rtree_register_unlocked(
     context: u64,
     destructor: u64,
     is_geometry: bool,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, Winsqlite3ExtStateLease, win32_rt_base.GuestIo } {
     if destructor != 0u64 && !is_callable(destructor) { return .Some(SQLITE_MISUSE) }
     let .Some(st0) = Winsqlite3ExtStateLease.take() else { return .None }
     let lres = conn_acquire_lease(mut st0, db)

@@ -17,7 +17,7 @@ priv fn wof_is_external_file(
     is_external: u64,
     provider: u64,
     buf_len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if file_path == 0u64 { return E_INVALIDARG }
     if is_external != 0u64 { let _ = guest_wr_i32(is_external, WIN32_FALSE) }
     if provider != 0u64 { let _ = guest_wr_u32(provider, 0u32) }
@@ -28,7 +28,7 @@ priv fn wof_is_external_file(
 priv fn wof_should_compress_binaries(
     volume: u64,
     algorithm: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if volume == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -44,7 +44,7 @@ priv fn wof_get_driver_version(
     handle: u64,
     provider: u32,
     wof_version: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if is_invalid_handle(handle) { return hresult_from_win32(ERROR_INVALID_HANDLE) }
     if !wof_valid_provider(provider) || wof_version == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u32(wof_version, 0u32)
@@ -66,13 +66,13 @@ priv fn wof_wim_add_entry(
     volume: u64,
     wim_path: u64,
     ds_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if volume == 0u64 || wim_path == 0u64 || ds_id == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_i64(ds_id, 0i64)
     hresult_from_win32(ERROR_NOT_SUPPORTED)
 }
 
-pub fn dispatch_wofutil(local_id: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wofutil(local_id: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match local_id {
         // 0: WofEnumEntries(vol, provider, enum_proc, user_data)
         0u64 => hr_to_rax(

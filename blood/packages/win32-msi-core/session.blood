@@ -64,7 +64,7 @@ priv fn write_feature_info_buf(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return ERROR_SUCCESS }
     let .Some(cap32) = rd_u32(size_va) else { return ERROR_INVALID_PARAMETER }
     let cap = cap32.to_u64()
@@ -96,7 +96,7 @@ pub fn msi_get_feature_info(
     help_va: u64,
     help_len_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let name_opt = if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }
     let .Some(name) = name_opt else { return ERROR_INVALID_PARAMETER }
     let .Some(inst) = st.installs.values.get_view(h) else { return ERROR_INVALID_HANDLE }
@@ -117,7 +117,7 @@ pub fn msi_set_feature_attributes(
     name_va: u64,
     attrs: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let name_opt = if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }
     let .Some(name) = name_opt else { return ERROR_UNKNOWN_FEATURE }
     if name.is_empty() { return ERROR_UNKNOWN_FEATURE }
@@ -255,7 +255,7 @@ priv fn msi_get_dir_path(
     len_va: u64,
     source: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     clear_error_record(mut st)
     let name_opt = if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }
     let .Some(name) = name_opt else { return ERROR_INVALID_PARAMETER }
@@ -268,13 +268,13 @@ priv fn msi_get_dir_path(
     if wide { write_msi_string_w(path, out_va, len_va) } else { write_msi_string_a(path, out_va, len_va) }
 }
 
-pub fn msi_set_target_path(
+pub fn msi_set_target_path_io(
     mut st: MsiCoreState,
     h: u32,
     name_va: u64,
     path_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     clear_error_record(mut st)
     let name_opt = if wide { read_wide_z(name_va, 4096u64) } else { read_ansi_z(name_va, 4096u64) }
     let path_opt = if wide { read_wide_z(path_va, 32768u64) } else { read_ansi_z(path_va, 32768u64) }
@@ -303,4 +303,16 @@ pub fn msi_set_target_path(
     let rc = feature_set_target_path(st, mut inst, name, slashed)
     st.installs.values.insert(h, move inst)
     rc
+}
+
+pub fn msi_set_target_path(
+    mut st: MsiCoreState,
+    h: u32,
+    name_va: u64,
+    path_va: u64,
+    wide: bool,
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        msi_set_target_path_io(mut st, h, name_va, path_va, wide)
+    }
 }

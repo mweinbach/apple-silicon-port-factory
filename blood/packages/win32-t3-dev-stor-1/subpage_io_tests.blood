@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused tests verifying `win32_t3_dev_stor_1.dispatch_va_with_host_io` routes guest probes, reads,
+/// and writes through `win32_rt_base.GuestIo` over a 16 KiB `PROT_NONE`
+/// mapping with subpage 1 (`[0x1000..0x2000)`) denied and subpage 0 aliased
+/// to a separate `PROT_RW` backing page.
+namespace win32_t3_dev_stor_1
+
+priv const SP_DS1_SPAN: u64 = 16384u64
+priv const SP_DS1_DENY_LO: u64 = 4096u64
+priv const SP_DS1_DENY_HI: u64 = 8192u64
+
+priv fn sp_ds1_xlate(guest_base: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Ok(end) = try std.u64.checked_add(addr, len) else { return .None }
+    let g_end = guest_base + SP_DS1_SPAN
+    if end <= guest_base || addr >= g_end { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    if off < SP_DS1_DENY_HI && off_end > SP_DS1_DENY_LO { return .None }
+    .Some(backing + off)
+}
+
+priv fn sp_ds1_bump(count_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(count_va + off)
+    port_guest_mem.GuestMemSys.wr_u64(count_va + off, cur + 1u64)
+}
+
+priv layer SubpageIo_sp_ds1(
+    guest_base: u64,
+    backing: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_ds1_xlate(guest_base, backing, addr, len) else { return false }
+        if tva != addr { sp_ds1_bump(count_va, 0u64) }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = sp_ds1_xlate(guest_base, backing, addr, dst.len()) else { return false }
+        if tva != addr { sp_ds1_bump(count_va, 8u64) }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = sp_ds1_xlate(guest_base, backing, addr, src.len()) else { return false }
+        if tva != addr { sp_ds1_bump(count_va, 16u64) }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        if addr < guest_base || addr >= guest_base + SP_DS1_SPAN {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = []
+        let cur = addr
+        sp_ds1_bump(count_va, 8u64)
+        for _ in 0u64..max_units {
+            let .Some(tva) = sp_ds1_xlate(guest_base, backing, cur, unit_bytes) else { return .None }
+            if unit_bytes == 1u64 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(tva)
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+        }
+        .None
+    }
+}
+
+test "t3_dev_stor_1 dispatch_va_with_host_io routes through mock GuestIo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_DS1_SPAN)
+        let guard = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guard, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.fill(backing, 0xAAu8, SP_DS1_SPAN)
+        port_guest_mem.GuestMemSys.zero(backing + 0x3F00u64, 64u64)
+        let count_va = backing + 0x3F00u64
+
+        let .Some(id) = export_id_by_name("bluetoothapis.dll", "BluetoothSdpGetElementData") else { assert false; return }
+        let .Some(va) = export_va_by_id(id) else { assert false; return }
+
+        // SDP UINT8 element: header 0x08 (type=1, size_desc=0), value 0x42.
+        port_guest_mem.GuestMemSys.wr_u8(backing + 0u64, 0x08u8)
+        port_guest_mem.GuestMemSys.wr_u8(backing + 1u64, 0x42u8)
+
+        provide { DevStor1Host.Unavailable } {
+            assert dispatch_va_with_host(mut st, va, Win64Args.from_host_call(backing, 2u64, backing + 256u64, 0u64, 0u64)) == .Some(ERROR_SUCCESS.to_u64())
+        }
+        assert port_guest_mem.GuestMemSys.rd_u8(backing + 264u64) == 0x42u8
+
+        provide { SubpageIo_sp_ds1(guard, backing, count_va) } {
+            provide { MockHost } {
+                assert dispatch_va_with_host_io(mut st, va, Win64Args.from_host_call(guard, 2u64, guard + 64u64, 0u64, 0u64)) == .Some(ERROR_SUCCESS.to_u64())
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + 72u64) == 0x42u8
+
+                // Denied subpage 1 output and straddling output reject cleanly without partial write.
+                assert dispatch_va_with_host_io(mut st, va, Win64Args.from_host_call(guard, 2u64, guard + 4096u64, 0u64, 0u64)) == .Some(ERROR_INVALID_PARAMETER.to_u64())
+                assert dispatch_va_with_host_io(mut st, va, Win64Args.from_host_call(guard, 2u64, guard + 4088u64, 0u64, 0u64)) == .Some(ERROR_INVALID_PARAMETER.to_u64())
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + 4088u64) == 0xAAu8
+                // Denied subpage 1 input rejects cleanly.
+                assert dispatch_va_with_host_io(mut st, va, Win64Args.from_host_call(guard + 4096u64, 2u64, guard + 128u64, 0u64, 0u64)) == .Some(ERROR_INVALID_PARAMETER.to_u64())
+            }
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 0u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 16u64) > 0u64
+    }
+}

@@ -355,7 +355,7 @@ priv fn post_odbc_component_error_impl(
     if locked { release_handle_lock(mut st, handle) }
 }
 
-pub fn api_post_odbc_component_error(mut st: OdbcExtState, params_va: u64) needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_post_odbc_component_error(mut st: OdbcExtState, params_va: u64) needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if params_va == 0u64 || mem_inaccessible(params_va, 0x28u64, false) { return }
     let cb = rd_u32(params_va) ?? 0u32
     if cb != 0x28u32 { return }
@@ -498,12 +498,12 @@ pub fn api_odbc_internal_connect_w(
     len2_ptr: u64,
     completion: u16,
     option: u16,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if option > 1u16 { return SQL_ERROR }
     api_sql_driver_connect_w(mut st, hdbc, hwnd, in_str, len1, out_str, buf_len, len2_ptr, completion)
 }
 
-pub fn api_odbc_qualify_file_dsn_w(file_dsn: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_odbc_qualify_file_dsn_w(file_dsn: u64) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if file_dsn == 0u64 { return SQL_ERROR }
     let .Some(input) = read_terminated_units_u16(file_dsn, MAX_PATH_CHARS) else { return SQL_ERROR }
     let name = clone_u16_vec(input.view_of())
@@ -541,7 +541,7 @@ pub fn api_odbc_qualify_file_dsn_w(file_dsn: u64) -> i16 needs { port_guest_mem.
     SQL_SUCCESS
 }
 
-pub fn api_post_component_error(mut st: OdbcExtState, params_va: u64) needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_post_component_error(mut st: OdbcExtState, params_va: u64) needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if params_va == 0u64 || mem_inaccessible(params_va, 0x40u64, false) { return }
     let cb = rd_u32(params_va) ?? 0u32
     if cb != 0u32 && cb != 0x40u32 { return }
@@ -582,7 +582,7 @@ pub fn api_search_status_code(
     mut st: OdbcExtState,
     handle: u64,
     sql_state_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || sql_state_va == 0u64 { return WIN32_FALSE }
     let locked = acquire_handle_lock(mut st, handle, .None)
     let found = if read_terminated_text(sql_state_va, true, MAX_SQLSTATE_SCAN) is .Some(needle) {
@@ -613,7 +613,7 @@ pub fn api_validate_error_queue(
     mut st: OdbcExtState,
     handle: u64,
     validator: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || !OdbcExtHost.valid_callback(validator) { return WIN32_FALSE }
     let scratch = ensure_scratch_page(mut st)
     if scratch == 0u64 { return WIN32_FALSE }

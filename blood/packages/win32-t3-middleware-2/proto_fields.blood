@@ -19,7 +19,7 @@ priv fn proto_get_empty_string_already_inited(
 priv fn proto_arena_string_ptr_ctor(
     this_va: u64,
     default_val: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let _ = guest_wr_u64(this_va, default_val)
     }
@@ -29,7 +29,7 @@ priv fn proto_arena_string_ptr_ctor(
 priv fn proto_arena_string_ptr_unsafe_set_default(
     this_va: u64,
     default_val: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let _ = guest_wr_u64(this_va, default_val)
     }
@@ -38,7 +38,7 @@ priv fn proto_arena_string_ptr_unsafe_set_default(
 priv fn proto_arena_string_ptr_get(
     mut st: Middleware2State,
     this_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 {
         return proto_ensure_empty_string(mut st)
     }
@@ -53,7 +53,7 @@ priv fn proto_arena_string_ptr_get(
 priv fn proto_arena_string_ptr_clear_to_empty(
     st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let empty_addr = proto_empty_string_va(st)
     let raw = (guest_rd_u64(this_va) ?? 0u64) & 0xFFFF_FFFF_FFFF_FFFEu64
@@ -66,7 +66,7 @@ priv fn proto_arena_string_ptr_mutable(
     mut st: Middleware2State,
     this_va: u64,
     arena_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return 0u64 }
     proto_ensure_mutable_string(mut st, this_va, arena_va)
 }
@@ -76,7 +76,7 @@ priv fn proto_arena_string_ptr_set_copy(
     this_va: u64,
     src_va: u64,
     arena_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let dst_va = proto_ensure_mutable_string(mut st, this_va, arena_va)
     if dst_va == 0u64 || src_va == 0u64 || dst_va == src_va { return }
@@ -97,7 +97,7 @@ priv fn proto_arena_string_ptr_set_move(
     this_va: u64,
     src_va: u64,
     arena_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let dst_va = proto_ensure_mutable_string(mut st, this_va, arena_va)
     if dst_va == 0u64 || src_va == 0u64 || dst_va == src_va { return }
@@ -109,7 +109,7 @@ priv fn proto_arena_string_ptr_set_move(
 priv fn proto_arena_string_ptr_swap(
     this_va: u64,
     other_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || other_va == 0u64 { return }
     let va = guest_rd_u64(this_va) ?? 0u64
     let vb = guest_rd_u64(other_va) ?? 0u64
@@ -121,7 +121,7 @@ priv fn proto_arena_string_ptr_destroy(
     mut st: Middleware2State,
     this_va: u64,
     arena_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let empty_addr = proto_ensure_empty_string(mut st)
     let raw = (guest_rd_u64(this_va) ?? 0u64) & 0xFFFF_FFFF_FFFF_FFFEu64
@@ -135,7 +135,7 @@ priv fn proto_arena_string_ptr_destroy(
 priv fn proto_arena_string_ptr_destroy_no_arena(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     proto_arena_string_ptr_destroy(mut st, this_va, 0u64)
 }
 
@@ -147,7 +147,7 @@ priv fn proto_repeated_ptr_field_base_reserve(
     mut st: Middleware2State,
     this_va: u64,
     new_size: i32,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let arena_va = guest_rd_u64(wrap_add_u64(this_va, PROTO_RPFB_OFF_ARENA)) ?? 0u64
     let cur_size = guest_rd_i32(wrap_add_u64(this_va, PROTO_RPFB_OFF_CUR)) ?? 0
@@ -185,7 +185,7 @@ priv fn proto_repeated_ptr_field_base_reserve(
 priv fn proto_repeated_ptr_field_base_dtor(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let arena_va = guest_rd_u64(wrap_add_u64(this_va, PROTO_RPFB_OFF_ARENA)) ?? 0u64
     let rep_va = guest_rd_u64(wrap_add_u64(this_va, PROTO_RPFB_OFF_REP)) ?? 0u64
@@ -200,7 +200,7 @@ priv fn proto_repeated_ptr_field_base_dtor(
 priv fn proto_repeated_ptr_field_base_internal_swap(
     this_va: u64,
     other_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || other_va == 0u64 || this_va == other_va { return }
     let a_cur = guest_rd_i32(wrap_add_u64(this_va, PROTO_RPFB_OFF_CUR)) ?? 0
     let a_tot = guest_rd_i32(wrap_add_u64(this_va, PROTO_RPFB_OFF_TOTAL)) ?? 0
@@ -224,7 +224,7 @@ priv fn proto_repeated_field_reserve_slot(
     mut st: Middleware2State,
     rf_va: u64,
     elem_size: u64,
-) -> Option<(u64, i32, i32, u64)> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<(u64, i32, i32, u64)> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if rf_va == 0u64 { return .None }
     let cur_size = guest_rd_i32(wrap_add_u64(rf_va, PROTO_RF_OFF_CUR)) ?? 0
     let total_size = guest_rd_i32(wrap_add_u64(rf_va, PROTO_RF_OFF_TOTAL)) ?? 0
@@ -269,7 +269,7 @@ priv fn proto_repeated_field_commit(
     new_cur: i32,
     new_tot: i32,
     new_ptr: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_i32(wrap_add_u64(rf_va, PROTO_RF_OFF_CUR), new_cur)
     let _ = guest_wr_i32(wrap_add_u64(rf_va, PROTO_RF_OFF_TOTAL), new_tot)
     let _ = guest_wr_u64(wrap_add_u64(rf_va, PROTO_RF_OFF_PTR), new_ptr)
@@ -279,7 +279,7 @@ priv fn proto_repeated_field_push_u8(
     mut st: Middleware2State,
     rf_va: u64,
     val: u8,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let .Some(slot) = proto_repeated_field_reserve_slot(mut st, rf_va, 1u64) else { return }
     let _ = guest_wr_u8(slot.0, val)
     proto_repeated_field_commit(rf_va, slot.1, slot.2, slot.3)
@@ -289,7 +289,7 @@ priv fn proto_repeated_field_push_u32(
     mut st: Middleware2State,
     rf_va: u64,
     val: u32,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let .Some(slot) = proto_repeated_field_reserve_slot(mut st, rf_va, 4u64) else { return }
     let _ = guest_wr_u32(slot.0, val)
     proto_repeated_field_commit(rf_va, slot.1, slot.2, slot.3)
@@ -299,7 +299,7 @@ priv fn proto_repeated_field_push_u64(
     mut st: Middleware2State,
     rf_va: u64,
     val: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let .Some(slot) = proto_repeated_field_reserve_slot(mut st, rf_va, 8u64) else { return }
     let _ = guest_wr_u64(slot.0, val)
     proto_repeated_field_commit(rf_va, slot.1, slot.2, slot.3)
@@ -308,7 +308,7 @@ priv fn proto_repeated_field_push_u64(
 priv fn proto_repeated_field_ctor(
     this_va: u64,
     arena_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         proto_repeated_field_commit(this_va, 0, 0, arena_va)
     }
@@ -318,7 +318,7 @@ priv fn proto_repeated_field_ctor(
 priv fn proto_repeated_field_dtor(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let total_size = guest_rd_i32(wrap_add_u64(this_va, PROTO_RF_OFF_TOTAL)) ?? 0
     let ptr_va = guest_rd_u64(wrap_add_u64(this_va, PROTO_RF_OFF_PTR)) ?? 0u64
@@ -332,18 +332,18 @@ priv fn proto_repeated_field_dtor(
     proto_repeated_field_commit(this_va, 0, 0, 0u64)
 }
 
-priv fn proto_repeated_field_size(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn proto_repeated_field_size(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return 0 }
     guest_rd_i32(wrap_add_u64(this_va, PROTO_RF_OFF_CUR)) ?? 0
 }
 
-priv fn proto_repeated_field_clear(this_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn proto_repeated_field_clear(this_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let _ = guest_wr_i32(wrap_add_u64(this_va, PROTO_RF_OFF_CUR), 0)
     }
 }
 
-priv fn proto_repeated_field_data(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn proto_repeated_field_data(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return 0u64 }
     let total_size = guest_rd_i32(wrap_add_u64(this_va, PROTO_RF_OFF_TOTAL)) ?? 0
     if total_size > 0 {
@@ -357,7 +357,7 @@ priv fn proto_repeated_field_add(
     mut st: Middleware2State,
     this_va: u64,
     val_ptr: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let val = if val_ptr == 0u64 { 0u64 } else { guest_rd_u64(val_ptr) ?? 0u64 }
     proto_repeated_field_push_u64(mut st, this_va, val)
@@ -367,7 +367,7 @@ priv fn proto_repeated_field_merge_from(
     mut st: Middleware2State,
     this_va: u64,
     other_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 || other_va == 0u64 || this_va == other_va { return }
     let other_cur = guest_rd_i32(wrap_add_u64(other_va, PROTO_RF_OFF_CUR)) ?? 0
     let other_tot = guest_rd_i32(wrap_add_u64(other_va, PROTO_RF_OFF_TOTAL)) ?? 0
@@ -384,18 +384,18 @@ priv fn proto_repeated_field_merge_from(
 // 4. `CachedSize` & `UnknownFieldSet`
 // ---------------------------------------------------------------------------
 
-priv fn proto_cached_size_ctor(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn proto_cached_size_ctor(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let _ = guest_wr_i32(this_va, 0)
     }
     this_va
 }
 
-priv fn proto_cached_size_get(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn proto_cached_size_get(this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 { 0 } else { guest_rd_i32(this_va) ?? 0 }
 }
 
-priv fn proto_cached_size_set(this_va: u64, val: i32) needs { port_guest_mem.GuestMemSys } {
+priv fn proto_cached_size_set(this_va: u64, val: i32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let _ = guest_wr_i32(this_va, val)
     }
@@ -446,7 +446,7 @@ priv fn proto_serialize_unknown_fields_into(
     entries: [ProtoUnknownFieldEntry],
     target_va: u64,
     stream_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let cur = target_va
     let scratch: Vec<u8> = []
     for i in 0u64..entries.len() {
@@ -494,7 +494,7 @@ priv fn proto_serialize_unknown_fields_into(
 priv fn proto_unknown_field_set_ctor(
     mut st: Middleware2State,
     this_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let _ = guest_zero(this_va, 16u64)
         let _ = st.proto.unknown_fields.remove(this_va)
@@ -511,7 +511,7 @@ priv fn proto_unknown_field_set_dtor(mut st: Middleware2State, this_va: u64) {
 priv fn proto_unknown_field_set_clear(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let _ = guest_zero(this_va, 16u64)
         let _ = st.proto.unknown_fields.remove(this_va)
@@ -541,7 +541,7 @@ priv fn proto_unknown_field_set_swap(
     mut st: Middleware2State,
     this_va: u64,
     other_va: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || other_va == 0u64 || this_va == other_va { return }
     let a0 = guest_rd_u64(this_va) ?? 0u64
     let a1 = guest_rd_u64(wrap_add_u64(this_va, 8u64)) ?? 0u64
@@ -568,7 +568,7 @@ priv fn proto_parse_unknown_field_entry(
     depth: u64,
     record: bool,
     mut out: Vec<ProtoUnknownFieldEntry>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 || depth > PROTO_MAX_GROUP_DEPTH { return .None }
     let field_number = low_u32(field_tag >> 3u64)
     let wire_type = low_u32(field_tag & 7u64)
@@ -684,7 +684,7 @@ priv fn proto_unknown_field_parse(
     unknown_va: u64,
     ptr_va: u64,
     ctx_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let record = unknown_va != 0u64 && !st.destroyed
     let parsed: Vec<ProtoUnknownFieldEntry> = []
     let .Some(next) = proto_parse_unknown_field_entry(field_tag, ptr_va, ctx_va, 0u64, record, mut parsed) else {
@@ -706,7 +706,7 @@ priv fn proto_internal_serialize_unknown_fields_to_array(
     unknown_va: u64,
     target_va: u64,
     stream_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if unknown_va == 0u64 || target_va == 0u64 { return target_va }
     let .Some(existing) = st.proto.unknown_fields.remove(unknown_va) else { return target_va }
     let eview = existing.view_of()
@@ -721,7 +721,7 @@ priv fn proto_compute_unknown_fields_size(
     metadata_va: u64,
     total_size: u64,
     cached_size_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let total = total_size
     if metadata_va != 0u64 {
         let raw = guest_rd_u64(metadata_va) ?? 0u64

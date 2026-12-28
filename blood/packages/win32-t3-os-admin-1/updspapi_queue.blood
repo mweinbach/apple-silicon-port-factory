@@ -18,7 +18,8 @@ priv fn updsp_close_file_queue(mut state: OsAdmin1State, h_q: u64) -> u64 {
 }
 
 priv fn updsp_queue_copy(mut state: OsAdmin1State, a: Win64Args, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let h_q = a.arg(0u64)
     let src_root = read_str_opt(a.arg(1u64), 512u64, wide)
@@ -52,7 +53,7 @@ priv fn updsp_queue_delete(
     p1: u64,
     p2: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let parts: [Option<str>; 2] = [read_str_opt(p1, 512u64, wide), read_str_opt(p2, 512u64, wide)]
     let target = updsp_join_win_path(parts)
     let .Some(q) = state.updsp.queues.remove(h_q) else {
@@ -127,7 +128,7 @@ priv fn updsp_queue_copy_section(
     h_inf: u64,
     sec_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let src_root = read_str_opt(src_root_va, 512u64, wide) ?? ""
     let .Some(sec) = read_str_opt(sec_va, 256u64, wide) else { return WIN32_FALSE }
     updsp_queue_section_ops(mut state, h_q, src_root, h_inf, sec, false)
@@ -139,7 +140,7 @@ priv fn updsp_queue_delete_section(
     h_inf: u64,
     sec_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sec) = read_str_opt(sec_va, 256u64, wide) else { return WIN32_FALSE }
     updsp_queue_section_ops(mut state, h_q, "", h_inf, sec, true)
 }
@@ -169,7 +170,8 @@ priv fn updsp_commit_file_queue(mut state: OsAdmin1State, h_q: u64) -> i32 needs
 }
 
 priv fn updsp_scan_file_queue(state: OsAdmin1State, h_q: u64, res_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !state.updsp.queues.contains(h_q) { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
     if res_va != 0u64 { let _ = guest_wr_u32(res_va, 1u32) }
@@ -193,7 +195,7 @@ priv fn updsp_install_from_inf_section(
     sec_va: u64,
     src_root_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     let q = updsp_open_file_queue(mut state)
     let ok = updsp_queue_copy_section(mut state, q, src_root_va, h_inf, sec_va, wide)
     let committed = if ok != 0i32 { updsp_commit_file_queue(mut state, q) } else { WIN32_FALSE }
@@ -202,7 +204,8 @@ priv fn updsp_install_from_inf_section(
 }
 
 priv fn updsp_iterate_cabinet(cab_va: u64, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(p) = read_str_opt(cab_va, 1024u64, wide) else {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
@@ -242,7 +245,7 @@ priv fn updsp_st_add_ex(
     flags: u32,
     extra_va: u64,
     extra_sz: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(text) = read_wide_z_opt(str_va, MAX_GUEST_STR) else { return i32_to_rax(-1i32) }
     let case_sens = (flags & ST_CASE_SENSITIVE_COMPARE) != 0u32
     let .Some(tbl) = state.updsp.string_tables.remove(h_tbl) else { return i32_to_rax(-1i32) }
@@ -274,7 +277,7 @@ priv fn updsp_st_lookup_ex(
     flags: u32,
     extra_va: u64,
     extra_sz: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(text) = read_wide_z_opt(str_va, MAX_GUEST_STR) else { return i32_to_rax(-1i32) }
     let case_sens = (flags & ST_CASE_SENSITIVE_COMPARE) != 0u32
     let .Some(tbl) = state.updsp.string_tables.get_view(h_tbl) else { return i32_to_rax(-1i32) }

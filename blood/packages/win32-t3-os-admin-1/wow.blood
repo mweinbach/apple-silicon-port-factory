@@ -61,7 +61,8 @@ priv fn wow32_pair_key(ty: u32, h: u64) -> str {
 }
 
 priv fn wow32_get_descriptor(state: OsAdmin1State, segptr: u32, ldt_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ldt_va == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     let sel = (segptr >> 16u32).to_u16()
@@ -108,7 +109,8 @@ priv fn wow32_get_vdm_pointer(
 }
 
 priv fn wow32_global_alloc16(mut state: OsAdmin1State, cb: u32) -> u16 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let size = std.num.max(cb.to_u64(), 1u64)
     if size > 64u64 * 1024u64 * 1024u64 {
@@ -157,7 +159,8 @@ priv fn wow32_global_lock16(mut state: OsAdmin1State, h_mem: u16) -> u32 needs {
 }
 
 priv fn wow32_global_lock_size16(mut state: OsAdmin1State, h_mem: u16, pcb: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(blk) = state.wow32.blocks.lookup(h_mem) else {
         if pcb != 0u64 { let _ = guest_wr_u32(pcb, 0u32) }
@@ -192,7 +195,8 @@ priv fn wow32_global_unlock16(mut state: OsAdmin1State, h_mem: u16) -> i32 needs
 }
 
 priv fn wow32_global_alloc_lock16(mut state: OsAdmin1State, cb: u32, ph_mem: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let h = wow32_global_alloc16(mut state, cb)
     if ph_mem != 0u64 { let _ = guest_wr_u16(ph_mem, h) }
@@ -246,7 +250,7 @@ priv fn wow32_callback16() -> u64 needs { port_guest_mem.GuestMemSys } {
     0u64
 }
 
-priv fn wow32_callback16_ex(pdw_ret: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wow32_callback16_ex(pdw_ret: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdw_ret != 0u64 { let _ = guest_wr_u32(pdw_ret, 0u32) }
     bool_to_rax(fail_bool(ERROR_NOT_SUPPORTED))
 }
@@ -412,7 +416,8 @@ priv fn wow64cpu_thread_term(mut state: OsAdmin1State, thread: u64) -> u64 needs
 }
 
 priv fn wow64cpu_get_context(state: OsAdmin1State, thread: u64, ctx_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
     let .Some(tid) = resolve_thread_tid_with_host(thread) else {
@@ -434,7 +439,8 @@ priv fn wow64cpu_get_context(state: OsAdmin1State, thread: u64, ctx_va: u64) -> 
 }
 
 priv fn wow64cpu_set_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
     let .Some(tid) = resolve_thread_tid_with_host(thread) else {
@@ -450,7 +456,8 @@ priv fn wow64cpu_set_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64)
 }
 
 priv fn wow64cpu_reset_to_consistent_state(mut state: OsAdmin1State, ptrs_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if ptrs_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
     let ctx_va = guest_rd_u64(ptrs_va + 8u64) ?? 0u64
@@ -473,7 +480,8 @@ priv fn wow64cpu_reset_to_consistent_state(mut state: OsAdmin1State, ptrs_va: u6
 }
 
 priv fn wow64cpu_suspend_local_thread(thread: u64, prev_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let prev = OsAdmin1Host.suspend_thread(thread)
     if prev == std.u32.MAX { return ntstatus_to_rax(STATUS_INVALID_HANDLE) }
@@ -485,13 +493,14 @@ priv fn wow64cpu_suspend_local_thread(thread: u64, prev_va: u64) -> u64 needs {
 // wow64win.dll — 10 Win32k service thunks + Wow64Win32Call
 // ---------------------------------------------------------------------------
 
-priv fn wow64win_rd32(args_va: u64, idx: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn wow64win_rd32(args_va: u64, idx: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if args_va == 0u64 { return 0u32 }
     guest_rd_u32(args_va + idx * 4u64) ?? 0u32
 }
 
 priv fn dispatch_wow64win_thunk(slot: u64, args_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => low_u32(OsAdmin1Host.get_foreground_window()).to_u64()
@@ -537,7 +546,8 @@ priv fn dispatch_wow64win_thunk(slot: u64, args_va: u64) -> u64 needs {
 }
 
 priv fn wow64win_call(service_id: u32, args_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let idx = (service_id & 0x0FFFu32).to_u64()
     if idx >= WOW64WIN_THUNK_COUNT { return ntstatus_to_rax(STATUS_INVALID_SYSTEM_SERVICE) }
@@ -611,7 +621,8 @@ priv fn xtajit_unimpl_sim() -> u64 needs { port_guest_mem.GuestMemSys } {
 }
 
 priv fn xtajit_get_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
     let .Some(tid) = resolve_thread_tid_with_host(thread) else {
@@ -643,7 +654,8 @@ priv fn xtajit_get_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64) -
 }
 
 priv fn xtajit_set_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if ctx_va == 0u64 { return ntstatus_to_rax(STATUS_INVALID_PARAMETER) }
     let .Some(tid) = resolve_thread_tid_with_host(thread) else {
@@ -658,7 +670,7 @@ priv fn xtajit_set_context(mut state: OsAdmin1State, thread: u64, ctx_va: u64) -
     ntstatus_to_rax(STATUS_SUCCESS)
 }
 
-priv fn xtajit_reset_to_consistent_state(ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn xtajit_reset_to_consistent_state(ctx_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx_va != 0u64 {
         let ef = guest_rd_u32(ctx_va + win32_abi_core.CTX_OFF_EFLAGS) ?? 0u32
         let _ = guest_wr_u32(ctx_va + win32_abi_core.CTX_OFF_EFLAGS, ef & (std.u32.MAX ^ 0x0004_0100u32))
@@ -674,7 +686,7 @@ priv fn xtajit_notify_memory_dirty(mut state: OsAdmin1State, addr: u64, size: u6
     0u64
 }
 
-priv fn xtajit_update_processor_info(info_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn xtajit_update_processor_info(info_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if info_va != 0u64 {
         let _ = guest_wr_u16(info_va, 9u16) // PROCESSOR_ARCHITECTURE_AMD64
         let _ = guest_wr_u16(info_va + 2u64, 21u16)

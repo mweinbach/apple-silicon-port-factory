@@ -160,7 +160,7 @@ pub fn nt_device_path_to_win32(nt: str) -> Option<str> {
 priv fn filter_connect_communication_port(
     lp_port_name: u64,
     h_port: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h_port == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u64(h_port, INVALID_HANDLE_VALUE)
     let .Some(name) = read_wide_z_opt(lp_port_name, FLTLIB_MAX_STR) else { return E_INVALIDARG }
@@ -168,7 +168,7 @@ priv fn filter_connect_communication_port(
     hresult_from_win32(ERROR_FILE_NOT_FOUND)
 }
 
-priv fn filter_invalid_handle_with_bytes(bytes_ret: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn filter_invalid_handle_with_bytes(bytes_ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bytes_ret != 0u64 {
         let _ = guest_wr_u32(bytes_ret, 0u32)
     }
@@ -178,7 +178,7 @@ priv fn filter_invalid_handle_with_bytes(bytes_ret: u64) -> i32 needs { port_gue
 priv fn filter_find_first_empty(
     bytes_ret: u64,
     find_handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bytes_ret != 0u64 {
         let _ = guest_wr_u32(bytes_ret, 0u32)
     }
@@ -188,7 +188,7 @@ priv fn filter_find_first_empty(
     hresult_from_win32(ERROR_NO_MORE_ITEMS)
 }
 
-priv fn filter_find_next_empty(bytes_ret: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn filter_find_next_empty(bytes_ret: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bytes_ret != 0u64 {
         let _ = guest_wr_u32(bytes_ret, 0u32)
     }
@@ -199,7 +199,7 @@ priv fn filter_get_dos_name(
     volume_name: u64,
     dos_name: u64,
     dos_name_buffer_size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(vol) = read_wide_z_opt(volume_name, FLTLIB_MAX_STR) else { return E_INVALIDARG }
     if dos_name == 0u64 || dos_name_buffer_size == 0u32 { return E_INVALIDARG }
     let resolved = match nt_device_path_to_win32(vol) {
@@ -225,7 +225,7 @@ priv fn filter_get_dos_name(
     S_OK
 }
 
-priv fn filter_create(filter_name: u64, h_filter: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn filter_create(filter_name: u64, h_filter: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h_filter != 0u64 {
         let _ = guest_wr_u64(h_filter, INVALID_HANDLE_VALUE)
     }
@@ -233,14 +233,14 @@ priv fn filter_create(filter_name: u64, h_filter: u64) -> i32 needs { port_guest
     hresult_from_win32(ERROR_FILE_NOT_FOUND)
 }
 
-priv fn filter_instance_create(h_instance: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn filter_instance_create(h_instance: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h_instance != 0u64 {
         let _ = guest_wr_u64(h_instance, INVALID_HANDLE_VALUE)
     }
     hresult_from_win32(ERROR_FILE_NOT_FOUND)
 }
 
-pub fn dispatch_fltlib(local_id: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_fltlib(local_id: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hr: i32 = match local_id {
         // 0: FilterAttach, 1: FilterAttachAtAltitude, 5: FilterDetach
         0u64 | 1u64 | 5u64 => hresult_from_win32(ERROR_NOT_SUPPORTED)

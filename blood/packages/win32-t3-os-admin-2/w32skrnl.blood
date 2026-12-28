@@ -41,7 +41,8 @@ priv fn w32s_get_current_task32() -> u64 needs { OsAdmin2Host } {
 }
 
 priv fn w32s_get_win32s_directory(mut state: OsAdmin2State) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let sys = OsAdmin2Host.get_system_directory() ?? ""
     let out = sys.clone()
@@ -75,14 +76,16 @@ priv fn w32s_ntstatus_to_dos_error(status: i32) -> u64 needs { OsAdmin2Host } {
 }
 
 priv fn w32s_alloc_kernel_heap(mut state: OsAdmin2State, size: u32, flags: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let req = if size == 0u32 { 1u64 } else { size.to_u64() }
     heap_alloc_mem(mut state, req, (flags & 0x08u32) != 0u32)
 }
 
 priv fn w32s_resize_kernel_heap(mut state: OsAdmin2State, ptr: u64, size: u32, flags: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let req = if size == 0u32 { 1u64 } else { size.to_u64() }
     heap_realloc_mem(mut state, ptr, req, (flags & 0x08u32) != 0u32)
@@ -127,7 +130,8 @@ priv fn w32s_heap_destroy(mut state: OsAdmin2State, h: u64) -> u64 needs {
 }
 
 priv fn w32s_heap_alloc(mut state: OsAdmin2State, h: u64, flags: u32, size: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if h == W32S_LOCAL_HEAP_BASE - 1u64 {
         return heap_alloc_mem(mut state, size.to_u64(), (flags & 0x08u32) != 0u32)
@@ -142,7 +146,8 @@ priv fn w32s_heap_alloc(mut state: OsAdmin2State, h: u64, flags: u32, size: u32)
 }
 
 priv fn w32s_heap_realloc(mut state: OsAdmin2State, h: u64, flags: u32, ptr: u64, size: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if h == W32S_LOCAL_HEAP_BASE - 1u64 {
         return heap_realloc_mem(mut state, ptr, size.to_u64(), (flags & 0x08u32) != 0u32)
@@ -179,7 +184,8 @@ priv fn w32s_heap_free(mut state: OsAdmin2State, h: u64, flags: u32, ptr: u64) -
 }
 
 priv fn w32s_query_perf_counter(counter_va: u64, freq_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if counter_va == 0u64 { return bool_to_rax(WIN32_FALSE) }
     let hr = OsAdmin2Host.nt_query_perf_counter()
@@ -210,7 +216,8 @@ priv fn w32s_unsupported_ntstatus() -> u64 {
 }
 
 priv fn w32s_dispatch(mut state: OsAdmin2State, name: str, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match name {
         "GetCurrentTask32" => .Some(w32s_get_current_task32())

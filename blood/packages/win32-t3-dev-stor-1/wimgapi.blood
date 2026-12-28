@@ -255,7 +255,7 @@ priv fn wim_create_file(
     flags_and_attr: u32,
     comp: u32,
     result_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     let .Some(win_path) = read_wide_z_opt(path_va, 4096u64) else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -350,7 +350,7 @@ priv fn wim_get_image_information(
     h: u64,
     ppv_va: u64,
     pcb_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 || pcb_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let _ = guest_wr_u32(pcb_va, 0u32)
@@ -375,7 +375,8 @@ priv fn wim_get_image_information(
 }
 
 priv fn wim_set_image_information(mut st: WimState, h: u64, pv_va: u64, cb: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if h == 0u64 || pv_va == 0u64 || cb < 2u32 || !readable(pv_va, cb.to_u64()) {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -445,7 +446,8 @@ priv fn wim_load_image(mut st: WimState, h: u64, idx: u32) -> u64 needs { port_g
 }
 
 priv fn wim_set_temp_path(mut st: WimState, h: u64, path_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_handle(h) { set_last_error(ERROR_INVALID_HANDLE); return WIN32_FALSE }
     let .Some(path) = read_wide_z_opt(path_va, 4096u64) else {
@@ -479,7 +481,8 @@ priv fn wim_set_temp_path(mut st: WimState, h: u64, path_va: u64) -> i32 needs {
 }
 
 priv fn wim_get_attributes(st: WimState, h: u64, info_va: u64, cb: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if h == 0u64 || info_va == 0u64 || cb < WIM_INFO_SIZE {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -596,26 +599,26 @@ priv fn wim_fail(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
     WIN32_FALSE
 }
 
-priv fn wim_get_mounted_images(len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wim_get_mounted_images(len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len_va == 0u64 { return wim_fail(ERROR_INVALID_PARAMETER) }
     let _ = guest_wr_u32(len_va, 0u32)
     set_last_error(ERROR_SUCCESS)
     WIN32_TRUE
 }
 
-priv fn wim_get_mounted_image_info(cnt_va: u64, ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wim_get_mounted_image_info(cnt_va: u64, ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cnt_va != 0u64 { let _ = guest_wr_u32(cnt_va, 0u32) }
     if ret_va != 0u64 { let _ = guest_wr_u32(ret_va, 0u32) }
     set_last_error(ERROR_SUCCESS)
     WIN32_TRUE
 }
 
-priv fn wim_get_mounted_image_info_from_file(ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wim_get_mounted_image_info_from_file(ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ret_va != 0u64 { let _ = guest_wr_u32(ret_va, 0u32) }
     wim_fail(ERROR_NOT_FOUND)
 }
 
-priv fn wim_get_mounted_image_handle(ph_wim: u64, ph_img: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wim_get_mounted_image_handle(ph_wim: u64, ph_img: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_null_out(ph_wim)
     guest_wr_null_out(ph_img)
     wim_fail(ERROR_NOT_FOUND)

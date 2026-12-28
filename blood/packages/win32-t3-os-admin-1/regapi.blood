@@ -49,7 +49,8 @@ priv fn regapi_valid_server(state: OsAdmin1State, h_server: u64) -> bool {
 }
 
 priv fn regapi_open_server(mut state: OsAdmin1State, name_va: u64, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let name = read_str_opt(name_va, MAX_GUEST_STR, wide) ?? ""
     if !is_local_server_basic(name) {
@@ -73,7 +74,7 @@ priv fn regapi_close_server(mut state: OsAdmin1State, h_server: u64) -> u64 need
     }
 }
 
-priv fn regapi_build_number_query(p_build: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn regapi_build_number_query(p_build: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_build == 0u64 { return ERROR_INVALID_PARAMETER.to_u64() }
     let _ = guest_wr_u32(p_build, win32_abi_core.OS_BUILD)
     ERROR_SUCCESS.to_u64()
@@ -83,7 +84,7 @@ priv fn regapi_get_tserver_version(
     state: OsAdmin1State,
     h_server: u64,
     p_version: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_version == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     if !regapi_valid_server(state, h_server) { return bool_to_rax(fail_bool(ERROR_INVALID_HANDLE)) }
     let _ = guest_wr_u32(p_version, REGAPI_TS_VERSION_WIN10)
@@ -91,7 +92,8 @@ priv fn regapi_get_tserver_version(
 }
 
 priv fn regapi_is_machine_policy_allow_help(p_allow: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if p_allow == 0u64 { return ERROR_INVALID_PARAMETER.to_u64() }
     let _ = guest_wr_u32(p_allow, 0u32)
@@ -99,7 +101,8 @@ priv fn regapi_is_machine_policy_allow_help(p_allow: u64) -> u64 needs {
 }
 
 priv fn regapi_query_oem_id(p_oem: u64, cch_max: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if p_oem == 0u64 || cch_max == 0u32 { return ERROR_INVALID_PARAMETER.to_u64() }
     let _ = guest_wr_u16(p_oem, 0u16)
@@ -119,7 +122,7 @@ priv fn regapi_ws_create(
     name_va: u64,
     b_create: i32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(name) = read_str_opt(name_va, MAX_GUEST_STR, wide) else {
         return ERROR_INVALID_PARAMETER.to_u64()
     }
@@ -148,7 +151,7 @@ priv fn regapi_ws_delete(
     h_server: u64,
     name_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(name) = read_str_opt(name_va, MAX_GUEST_STR, wide) else {
         return ERROR_INVALID_PARAMETER.to_u64()
     }
@@ -186,7 +189,7 @@ priv fn regapi_ws_enumerate(
     p_buffer: u64,
     p_bytes: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_index == 0u64 || p_entries == 0u64 || p_bytes == 0u64 {
         return ERROR_INVALID_PARAMETER.to_u64()
     }
@@ -226,7 +229,7 @@ priv fn regapi_ws_query_num_w(
     st_va: u64,
     val_va: u64,
     p_val: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(st_name) = read_wide_z_opt(st_va, MAX_GUEST_STR) else {
         return ERROR_INVALID_PARAMETER.to_u64()
     }
@@ -251,7 +254,7 @@ priv fn regapi_ws_set_num_w(
     st_va: u64,
     val_va: u64,
     dw_val: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(st_name) = read_wide_z_opt(st_va, MAX_GUEST_STR) else {
         return ERROR_INVALID_PARAMETER.to_u64()
     }
@@ -276,7 +279,7 @@ priv fn regapi_ws_query_value_w(
     data_va: u64,
     cb_size: u32,
     pcb_ret: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(st_name) = read_wide_z_opt(st_va, MAX_GUEST_STR) else {
         return ERROR_INVALID_PARAMETER.to_u64()
     }
@@ -315,7 +318,7 @@ priv fn regapi_ws_query(
     comment_va: u64,
     cch_comment: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(st_name) = read_str_opt(st_va, MAX_GUEST_STR, wide) else {
         return ERROR_INVALID_PARAMETER.to_u64()
     }

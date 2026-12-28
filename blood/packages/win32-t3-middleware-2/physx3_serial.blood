@@ -36,7 +36,7 @@ priv fn serializer_spec(idx: u64) -> (u16, u64, str) {
     }
 }
 
-priv fn collect_required_objects(ctype: u16, obj: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn collect_required_objects(ctype: u16, obj: u64) -> Vec<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u64> = []
     if obj == 0u64 { return out }
     match ctype {
@@ -85,7 +85,7 @@ priv fn collect_required_objects(ctype: u16, obj: u64) -> Vec<u64> needs { port_
     out
 }
 
-priv fn sctx_align(ctx: u64, vtbl: u64, align: u64) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+priv fn sctx_align(ctx: u64, vtbl: u64, align: u64) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let f = guest_rd_u64(vtbl + 24u64) ?? 0u64
     if f != 0u64 {
         let _ = host_call_guest8(f, ctx, align, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -98,7 +98,7 @@ priv fn sctx_write(
     vtbl: u64,
     data: u64,
     size: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if size == 0u64 { return }
     let f = guest_rd_u64(vtbl + 16u64) ?? 0u64
     if f == 0u64 { return }
@@ -113,14 +113,14 @@ priv fn sctx_write(
     }
 }
 
-priv fn sctx_write_name(ctx: u64, vtbl: u64, name: u64) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+priv fn sctx_write_name(ctx: u64, vtbl: u64, name: u64) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let f = guest_rd_u64(vtbl + 32u64) ?? 0u64
     if f != 0u64 {
         let _ = host_call_guest8(f, ctx, name, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
 }
 
-priv fn convex_hull_bytes(obj: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn convex_hull_bytes(obj: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let nb_edges = guest_rd_i16(obj + 0x44u64) ?? 0
     let nb_verts = (guest_rd_u8(obj + 0x46u64) ?? 0u8).to_u64()
     let nb_polys = (guest_rd_u8(obj + 0x47u64) ?? 0u8).to_u64()
@@ -140,7 +140,7 @@ priv fn trimesh_export_extra_data(
     obj: u64,
     ctx: u64,
     vtbl: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let nb_verts = (guest_rd_u32(obj + 0x20u64) ?? 0u32).to_u64()
     let nb_tris = (guest_rd_u32(obj + 0x24u64) ?? 0u32).to_u64()
     let flags = guest_rd_u8(obj + 0x5cu64) ?? 0u8
@@ -167,7 +167,7 @@ priv fn serializer_export_extra_data(
     this_va: u64,
     obj: u64,
     ctx: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 || obj == 0u64 || ctx == 0u64 { return }
     let vtbl = guest_rd_u64(ctx) ?? 0u64
     if vtbl == 0u64 { return }
@@ -284,14 +284,14 @@ priv fn serializer_export_extra_data(
     }
 }
 
-priv fn ctx_consume_extra(ctx: u64, align: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ctx_consume_extra(ctx: u64, align: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = guest_rd_u64(ctx + 0x08u64) ?? 0u64
     let aligned = if align <= 1u64 { cur } else { align_up_u64(cur, align) ?? cur }
     let _ = guest_wr_u64(ctx + 0x08u64, wrap_add_u64(aligned, bytes))
     aligned
 }
 
-priv fn ctx_read_name(ctx: u64, dst_ptr_slot: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ctx_read_name(ctx: u64, dst_ptr_slot: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p_extra = guest_rd_u64(ctx + 0x08u64) ?? 0u64
     if p_extra == 0u64 { return }
     let name_len = (guest_rd_u32(p_extra) ?? 0u32).to_u64()
@@ -305,7 +305,7 @@ priv fn ctx_ref_map_contains(
     ctx: u64,
     kind: u32,
     id: u64,
-) -> Option<bool> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<bool> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let map = guest_rd_u64(ctx + 0x28u64) ?? 0u64
     if map == 0u64 { return .None }
     let entries = guest_rd_u64(map + 0x08u64) ?? 0u64
@@ -350,7 +350,7 @@ priv fn ctx_resolve_ref(
     ctx: u64,
     kind: u32,
     id: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if ctx == 0u64 || id == 0u64 { return 0u64 }
     let vtbl = guest_rd_u64(ctx) ?? 0u64
     if vtbl == 0u64 { return 0u64 }
@@ -366,7 +366,7 @@ priv fn ctx_resolve_ref(
     host_call_guest8(resolve_fn, ctx, kind.to_u64(), id, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
 }
 
-priv fn trimesh_import_extra_data(obj: u64, ctx: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn trimesh_import_extra_data(obj: u64, ctx: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let nb_verts = (guest_rd_u32(obj + 0x20u64) ?? 0u32).to_u64()
     let nb_tris = (guest_rd_u32(obj + 0x24u64) ?? 0u32).to_u64()
     let flags = guest_rd_u8(obj + 0x5cu64) ?? 0u8
@@ -392,7 +392,7 @@ priv fn serializer_create_object(
     this_va: u64,
     address_ptr: u64,
     ctx: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if address_ptr == 0u64 || !px3_ensure_vtbls(mut st) { return 0u64 }
     let obj = guest_rd_u64(address_ptr) ?? 0u64
     if obj == 0u64 { return 0u64 }
@@ -644,7 +644,7 @@ priv fn serializer_create_object(
 pub fn px3_register_physics_serializers(
     mut st: Middleware2State,
     sr: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if !px3_ensure_vtbls(mut st) || sr == 0u64 { return }
     let vtbl = guest_rd_u64(sr) ?? 0u64
     if vtbl == 0u64 { return }
@@ -670,7 +670,7 @@ pub fn px3_register_physics_serializers(
 pub fn px3_unregister_physics_serializers(
     mut st: Middleware2State,
     sr: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if sr == 0u64 { return }
     let vtbl = guest_rd_u64(sr) ?? 0u64
     if vtbl == 0u64 { return }
@@ -690,7 +690,7 @@ pub fn px3_dispatch_serializer_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match vtid {
         VT_PX3_SER_TYPE_NAME => {
             if a.rcx == 0u64 {

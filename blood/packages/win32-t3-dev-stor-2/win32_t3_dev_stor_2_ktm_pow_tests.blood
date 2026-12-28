@@ -24,7 +24,7 @@ priv fn call_kp(
     ret
 }
 
-priv fn kp_wstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn kp_wstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = win32_rt_base.utf8_to_utf16le_z(s)
     let va = heap_alloc_copy(mut st, bytes.view_of())
     assert(va != 0u64)
@@ -91,7 +91,7 @@ priv fn release_kp_mock(move s: std.sync.Shared<std.sync.Mutex<KpMockData>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
-priv layer KpMockHost(move shared: std.sync.Shared<std.sync.Mutex<KpMockData>>): DevStor2Host needs { port_guest_mem.GuestMemSys } {
+priv layer KpMockHost(move shared: std.sync.Shared<std.sync.Mutex<KpMockData>>): DevStor2Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_kp_mock(move shared)
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
@@ -444,7 +444,7 @@ priv fn new_kp_mock() -> std.sync.Shared<std.sync.Mutex<KpMockData>> {
 }
 
 test "ktmw32 2pc single phase reject async iocp cancel and durable tm" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mock = new_kp_mock()
         let mc = mock.share()
         provide { KpMockHost(move mock) } {
@@ -595,7 +595,7 @@ test "ktmw32 2pc single phase reject async iocp cancel and durable tm" {
 }
 
 test "powrprof capabilities legacy journaling schemes and notifications" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mock = new_kp_mock()
         let mc = mock.share()
         provide { KpMockHost(move mock) } {

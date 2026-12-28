@@ -198,7 +198,7 @@ pub fn auto_alloc_entries(mut state: MsiBState, kind: AutoKind, handle: u32, ins
     let obj_va = heap_alloc_raw(mut state, 16u64, true)
     if obj_va == 0u64 { return 0u64 }
     if installer_va != 0u64 { let _ = auto_obj_add_ref(mut state, installer_va) }
-    let _ = wr_u64(obj_va, state.vt_dispatch)
+    let _ = (try port_guest_mem.wr_u64(obj_va, state.vt_dispatch)).is_ok()
     state.auto_objects.insert(obj_va, AutoObject { kind, handle, installer_va, refs: 1u32, entries: move entries })
     obj_va
 }
@@ -237,7 +237,7 @@ pub fn auto_obj_release(mut state: MsiBState, this_va: u64) -> u32 needs { port_
     0u32
 }
 
-pub fn auto_obj_qi(mut state: MsiBState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn auto_obj_qi_io(mut state: MsiBState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !host_accessible(out_va, 8u64, true) { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -253,25 +253,31 @@ pub fn auto_obj_qi(mut state: MsiBState, this_va: u64, riid_va: u64, out_va: u64
     E_NOINTERFACE
 }
 
-pub fn auto_type_info_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn auto_obj_qi(mut state: MsiBState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        auto_obj_qi_io(mut state, this_va, riid_va, out_va)
+    }
+}
+
+pub fn auto_type_info_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return E_POINTER }
     let _ = wr_u32(count_va, 0u32)
     S_OK
 }
 
-pub fn auto_type_info(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn auto_type_info(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     DISP_E_BADINDEX
 }
 
-pub fn auto_check(addr: u64, count: u64, elem_sz: u64, write: bool) -> i32 needs { MsiBHost } {
+pub fn auto_check(addr: u64, count: u64, elem_sz: u64, write: bool) -> i32 needs { MsiBHost, win32_rt_base.GuestIo } {
     let .Some(len) = checked_mul64(count, elem_sz) else { return E_INVALIDARG }
     if len != 0u64 && !host_accessible(addr, len, write) { return E_POINTER }
     S_OK
 }
 
-priv fn auto_reserved_iid(iid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_reserved_iid(iid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let c = auto_check(iid_va, 1u64, 16u64, false)
     if c != S_OK { return c }
     let .Some(g) = rd_guid(iid_va) else { return E_POINTER }
@@ -279,7 +285,7 @@ priv fn auto_reserved_iid(iid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys
     S_OK
 }
 
-priv fn auto_read_name_at(p: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_read_name_at(p: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let units: Vec<u16> = Vec.new()
     for i in 0u64..128u64 {
         let addr = p + i * 2u64
@@ -298,7 +304,7 @@ pub fn auto_get_ids_of_names(
     strings_va: u64,
     count: u32,
     ids_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let rr = auto_reserved_iid(iid_va)
     if rr != S_OK { return rr }
     if this_va == 0u64 || count == 0u32 || count > 0xFFFFu32 { return E_INVALIDARG }
@@ -339,7 +345,7 @@ priv struct AutoInput {
     index: u32 = 0u32
 }
 
-priv fn auto_read_input(raw_in: u64, index: u32) -> Result<AutoInput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_read_input(raw_in: u64, index: u32) -> Result<AutoInput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let raw = raw_in
     for _ in 0u64..8u64 {
         if auto_check(raw, 24u64, 1u64, false) != S_OK { return .Err(E_POINTER) }
@@ -409,7 +415,7 @@ priv fn args_set(mut a: AutoArgs, pos: u64, v: AutoInput) {
     }
 }
 
-priv fn args_bad(a: AutoArgs, index: u32, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn args_bad(a: AutoArgs, index: u32, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.err_va != 0u64 && (hr == DISP_E_TYPEMISMATCH || hr == DISP_E_PARAMNOTFOUND) {
         let _ = wr_u32(a.err_va, index)
     }
@@ -423,11 +429,11 @@ priv fn args_vt(a: AutoArgs, pos: u64) -> u16 {
 
 priv fn args_absent(a: AutoArgs, pos: u64) -> bool { !args_get(a, pos).present }
 
-priv fn args_mismatch(a: AutoArgs, pos: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn args_mismatch(a: AutoArgs, pos: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     args_bad(a, args_get(a, pos).index, DISP_E_TYPEMISMATCH)
 }
 
-priv fn args_convert(mut state: MsiBState, a: AutoArgs, pos: u64, target: u16) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn args_convert(mut state: MsiBState, a: AutoArgs, pos: u64, target: u16) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let inp = args_get(a, pos)
     if !inp.present { return .Err(DISP_E_PARAMNOTOPTIONAL) }
     if inp.vt == target { return .Ok(inp.data) }
@@ -447,7 +453,7 @@ priv fn args_convert(mut state: MsiBState, a: AutoArgs, pos: u64, target: u16) -
     if hr < 0i32 { .Err(args_bad(a, inp.index, hr)) } else { .Ok(val) }
 }
 
-priv fn args_int(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn args_int(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let inp = args_get(a, pos)
     if !inp.present { return .Err(DISP_E_PARAMNOTOPTIONAL) }
     if inp.vt == VT_I2 { return .Ok(u16_to_i16(low_u16(inp.data)).to_i32()) }
@@ -458,18 +464,18 @@ priv fn args_int(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<i32, i32
     }
 }
 
-priv fn args_opt_int(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn args_opt_int(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if args_absent(a, pos) { .Ok(0i32) } else { args_int(mut state, a, pos) }
 }
 
-priv fn args_bool(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn args_bool(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     match args_convert(mut state, a, pos, VT_BOOL) {
         .Ok(v) => .Ok(low_u16(v) != 0u16)
         .Err(hr) => .Err(hr)
     }
 }
 
-priv fn args_date_bits(a: AutoArgs, pos: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn args_date_bits(a: AutoArgs, pos: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let inp = args_get(a, pos)
     if !inp.present { return .Err(DISP_E_PARAMNOTOPTIONAL) }
     if inp.vt != VT_DATE { return .Err(args_mismatch(a, pos)) }
@@ -477,7 +483,7 @@ priv fn args_date_bits(a: AutoArgs, pos: u64) -> Result<u64, i32> needs { port_g
 }
 
 /// Read UTF-16 code units (WITHOUT trailing NUL), rejecting embedded NULs and `len >= 32768`.
-priv fn args_text_units(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn args_text_units(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let inp = args_get(a, pos)
     if !inp.present { return .Err(DISP_E_PARAMNOTOPTIONAL) }
     let owned_bstr = inp.vt != VT_BSTR
@@ -503,7 +509,7 @@ priv fn args_text_units(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<V
     .Ok(move units)
 }
 
-priv fn args_text_str(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn args_text_str(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let units = match args_text_units(mut state, a, pos) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     match utf16_units_to_str(units.view_of()) {
         .Some(s) => .Ok(move s)
@@ -511,7 +517,7 @@ priv fn args_text_str(mut state: MsiBState, a: AutoArgs, pos: u64) -> Result<str
     }
 }
 
-priv fn args_handle(state: MsiBState, a: AutoArgs, pos: u64, kind: AutoKind, optional: bool) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn args_handle(state: MsiBState, a: AutoArgs, pos: u64, kind: AutoKind, optional: bool) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if optional && args_absent(a, pos) { return .Ok(0u32) }
     let inp = args_get(a, pos)
     if !inp.present { return .Err(DISP_E_PARAMNOTOPTIONAL) }
@@ -525,7 +531,7 @@ priv fn args_handle(state: MsiBState, a: AutoArgs, pos: u64, kind: AutoKind, opt
     .Err(args_mismatch(a, pos))
 }
 
-priv fn auto_parse_args(member: AutoMember, flags: u16, lcid: u32, params_va: u64, err_va: u64) -> Result<AutoArgs, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_parse_args(member: AutoMember, flags: u16, lcid: u32, params_va: u64, err_va: u64) -> Result<AutoArgs, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if (flags != AUTO_METHOD && flags != AUTO_GET && flags != 3u16 && flags != AUTO_PUT)
         || (flags & member.flags) == 0u16
     {
@@ -612,7 +618,7 @@ priv fn alloc_bstr(units: [u16]) -> Result<u64, i32> needs { MsiBHost } {
     if p == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(p) }
 }
 
-pub fn auto_output_store(mut state: MsiBState, move out_val: AutoOutput, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn auto_output_store(mut state: MsiBState, move out_val: AutoOutput, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 {
         match out_val {
             .Object(va) => if va != 0u64 { let _ = auto_obj_release(mut state, va) }
@@ -636,7 +642,7 @@ pub fn auto_output_store(mut state: MsiBState, move out_val: AutoOutput, out_va:
     S_OK
 }
 
-priv fn auto_write_exception(member: AutoMember, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_write_exception(member: AutoMember, info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return S_OK }
     let _ = zero_guest(info_va, 64u64)
     let desc = member.name.clone()
@@ -671,7 +677,7 @@ pub fn auto_invoke(
     result_va: u64,
     info_va: u64,
     err_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let rr = auto_reserved_iid(iid_va)
     if rr != S_OK { return rr }
     if this_va == 0u64 { return E_INVALIDARG }

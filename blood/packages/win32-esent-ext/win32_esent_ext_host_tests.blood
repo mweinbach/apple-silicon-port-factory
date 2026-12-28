@@ -134,6 +134,30 @@ priv fn release_mock(move m: std.sync.Shared<std.sync.Mutex<MockEsentState>>) {
     std.sync.Shared.release_mutex(move m)
 }
 
+/// Pass-through `GuestIo` for `MockEsentHost` tests that use synthetic unmapped
+/// callback token addresses (`CB_ALLOC_VA..CB_SPACE_VA`) intercepted by
+/// `MockEsentHost.call_guest8`.
+priv layer MockEsentGuestIo: win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        if !write && len == 1u64 && addr >= CB_ALLOC_VA && addr <= CB_SPACE_VA && ((addr - CB_ALLOC_VA) % 0x1000u64) == 0u64 {
+            return true
+        }
+        win32_rt_base.direct_probe_span(addr, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        win32_rt_base.direct_read_into(addr, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        win32_rt_base.direct_write_from(addr, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+    }
+}
+
 priv layer MockEsentHost(
     move shared: std.sync.Shared<std.sync.Mutex<MockEsentState>>,
 ): EsentExtHost {
@@ -405,7 +429,7 @@ priv layer MockEsentHost(
 // ---------------------------------------------------------------------------
 
 test "host-backed exports fail closed under unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try new()) else { assert false; return }
         defer st.destroy()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
@@ -444,7 +468,7 @@ test "host-backed exports fail closed under unavailable host" {
 // ---------------------------------------------------------------------------
 
 test "backup restore external backup 10-arg external restore and os snapshots" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, MockEsentGuestIo } {
         let .Ok(st) = (try new()) else { assert false; return }
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             st.destroy()
@@ -567,7 +591,7 @@ test "backup restore external backup 10-arg external restore and os snapshots" {
 // ---------------------------------------------------------------------------
 
 test "callbacks local storage 10-arg enumerate columns and record size" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, MockEsentGuestIo } {
         let .Ok(st) = (try new()) else { assert false; return }
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             st.destroy()
@@ -665,7 +689,7 @@ test "callbacks local storage 10-arg enumerate columns and record size" {
 // ---------------------------------------------------------------------------
 
 test "maintenance tracing pages ecc reseed logs dbutil and crash dump wer" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, MockEsentGuestIo } {
         let .Ok(st) = (try new()) else { assert false; return }
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             st.destroy()

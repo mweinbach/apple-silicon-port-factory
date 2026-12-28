@@ -12,7 +12,7 @@ priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
     std.f64.is_finite(a) && std.f64.is_finite(b) && std.f64.abs(a - b) <= eps
 }
 
-priv fn wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(text)
     if raw.len() > 0u64 {
         let _ = guest_wr_bytes(va, raw.view_of())
@@ -20,7 +20,7 @@ priv fn wr_cstr(va: u64, text: str) needs { port_guest_mem.GuestMemSys } {
     let _ = guest_wr_u8(va + raw.len(), 0u8)
 }
 
-priv fn wr_stack(rsp: u64, k: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_stack(rsp: u64, k: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(rsp + WIN64_STACK_ARG_OFFSET + (k * 8u64), v)
 }
 
@@ -32,7 +32,7 @@ priv fn call_vslot(
     r8: u64,
     r9: u64,
     rsp: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = guest_rd_u64(obj) ?? 0u64
     assert vtbl != 0u64
     let fn_va = guest_rd_u64(vtbl + (slot * 8u64)) ?? 0u64
@@ -56,7 +56,7 @@ priv fn call_vslot_xmm(
     xmm1: u64,
     xmm2: u64,
     xmm3: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = guest_rd_u64(obj) ?? 0u64
     assert vtbl != 0u64
     let fn_va = guest_rd_u64(vtbl + (slot * 8u64)) ?? 0u64
@@ -116,7 +116,7 @@ priv const MOCK_CB_ON_FINISH: u64 = 0x0000_0000_7000_3010u64
 
 priv layer MockHost(
     move shared: std.sync.Shared<std.sync.Mutex<MockHostState>>,
-): Middleware2Host needs { port_guest_mem.GuestMemSys } {
+): Middleware2Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_mock_host(move shared)
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
@@ -334,7 +334,7 @@ test "register_exports preserves concrete and upgrades stubs and forwards" {
 // ---------------------------------------------------------------------------
 
 test "zstd compress decompress round trip and error paths" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let rsp = mw_alloc(mut st, 256u64, true)
         let .Some(vr) = dispatch_by_name(mut st, "ZSTD_versionNumber", Win64Args.zero()) else {
@@ -427,7 +427,7 @@ test "zstd compress decompress round trip and error paths" {
 // ---------------------------------------------------------------------------
 
 test "tbbmalloc alloc aligned realloc and msize semantics" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let .Some(vr) = dispatch_by_name(mut st, "TBB_runtime_interface_version", Win64Args.zero()) else {
         assert false
@@ -511,7 +511,7 @@ test "tbbmalloc alloc aligned realloc and msize semantics" {
 // ---------------------------------------------------------------------------
 
 test "cohtml lifecycle vtables formatting xmm and observer callbacks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let shared = std.sync.Shared.new_mutex(mock_host_new())
         let shared_chk = shared.share()
@@ -651,7 +651,7 @@ test "cohtml lifecycle vtables formatting xmm and observer callbacks" {
 // ---------------------------------------------------------------------------
 
 test "physx foundation sync slist thread snprintf math common and cooking" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let rsp = mw_alloc(mut st, 256u64, true)
 
@@ -787,7 +787,7 @@ test "physx foundation sync slist thread snprintf math common and cooking" {
 }
 
 test "physx3 physics material xmm shape actor scene and serializers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let rsp = mw_alloc(mut st, 256u64, true)
         let scale = mw_alloc(mut st, 8u64, true)
@@ -872,7 +872,7 @@ test "physx3 physics material xmm shape actor scene and serializers" {
 // ---------------------------------------------------------------------------
 
 test "libprotobuf empty string arena wire float double xmm and dispatch frame" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         assert ensure_data_exports(mut st) == 1u64
         let data_va = data_exports(st)[0].va
@@ -949,7 +949,7 @@ test "libprotobuf empty string arena wire float double xmm and dispatch frame" {
 // ---------------------------------------------------------------------------
 
 test "nvcloth factory cloth solver gravity step and pinned particle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let rsp = mw_alloc(mut st, 256u64, true)
         let _ = dispatch_by_name(mut st, "InitializeNvCloth", Win64Args.zero())

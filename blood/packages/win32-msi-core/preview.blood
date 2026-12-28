@@ -392,8 +392,8 @@ pub fn msi_enable_ui_preview(
     mut st: MsiCoreState,
     h_database: u32,
     out_preview_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
-    if out_preview_va == 0u64 || MsiCoreHost.is_inaccessible(out_preview_va, 4u64, true) {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
+    if out_preview_va == 0u64 || is_guest_inaccessible(out_preview_va, 4u64, true) {
         return ERROR_INVALID_PARAMETER
     }
     let db_id = match st.databases.values.lookup(h_database) {
@@ -514,7 +514,7 @@ priv fn update_preview(
     if success { ERROR_SUCCESS } else { ERROR_FUNCTION_FAILED }
 }
 
-priv fn preview_name_arg(va: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys } {
+priv fn preview_name_arg(va: u64, wide: bool) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Ok(.None) }
     match read_strict_text(va, wide, 73u64) {
         .Some(s) => .Ok(.Some(move s))
@@ -522,7 +522,7 @@ priv fn preview_name_arg(va: u64, wide: bool) -> Result<Option<str>, u32> needs 
     }
 }
 
-pub fn msi_preview_dialog(mut st: MsiCoreState, h: u32, dlg_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+pub fn msi_preview_dialog(mut st: MsiCoreState, h: u32, dlg_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     let val = match preview_name_arg(dlg_va, wide) {
         .Ok(v) => move v
         .Err(e) => return e
@@ -530,7 +530,7 @@ pub fn msi_preview_dialog(mut st: MsiCoreState, h: u32, dlg_va: u64, wide: bool)
     update_preview(mut st, h, .None, val)
 }
 
-pub fn msi_preview_billboard(mut st: MsiCoreState, h: u32, ctrl_va: u64, board_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+pub fn msi_preview_billboard(mut st: MsiCoreState, h: u32, ctrl_va: u64, board_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if ctrl_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let ctrl = match preview_name_arg(ctrl_va, wide) {
         .Ok(.Some(s)) if !s.is_empty() => move s

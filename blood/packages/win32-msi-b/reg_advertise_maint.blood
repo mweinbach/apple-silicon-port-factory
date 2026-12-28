@@ -449,7 +449,7 @@ pub fn msi_advertise_product_ex(
     platform: u32,
     options: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let raw_fn = match input_text(pkg_va, wide) { .Ok(s) => move s, .Err(e) => return e }
     let filename = raw_fn.replace("/", "\\")
     let transforms = match input_optional(transforms_va, wide) { .Ok(v) => v ?? "", .Err(e) => return e }
@@ -476,7 +476,7 @@ pub fn msi_advertise_product_ex(
     rc
 }
 
-priv fn adv_script_policy(file_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn adv_script_policy(file_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ ADV_SCRIPTFLAGS)) != 0u32 { return ERROR_INVALID_PARAMETER }
     let s = match input_text(file_va, wide) { .Ok(v) => move v, .Err(_) => return ERROR_INVALID_PARAMETER }
     if s.is_empty() { return ERROR_INVALID_PARAMETER }
@@ -485,11 +485,11 @@ priv fn adv_script_policy(file_va: u64, flags: u32, wide: bool) -> u32 needs { p
     ERROR_CALL_NOT_IMPLEMENTED
 }
 
-pub fn msi_advertise_script(script_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_advertise_script(script_va: u64, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     adv_script_policy(script_va, flags, wide)
 }
 
-pub fn msi_process_advertise_script(script_va: u64, icons_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_process_advertise_script(script_va: u64, icons_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if input_optional(icons_va, wide).is_err() { return ERROR_INVALID_PARAMETER }
     adv_script_policy(script_va, 0u32, wide)
 }
@@ -534,7 +534,7 @@ priv fn maint_verify(s: MaintSession) -> u32 needs { MsiBHost } {
     if tr != s.transforms || !c_ok { ERROR_BAD_CONFIGURATION } else { ERROR_SUCCESS }
 }
 
-priv fn run_maintenance(mut state: MsiBState, prod_va: u64, kind: u8, name: str, arg: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn run_maintenance(mut state: MsiBState, prod_va: u64, kind: u8, name: str, arg: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let prod_name = match input_text(prod_va, wide) { .Ok(s) => move s, .Err(e) => return e }
     let erc = tx_enter(mut state)
     if erc != ERROR_SUCCESS { return erc }
@@ -631,7 +631,7 @@ priv fn run_maintenance(mut state: MsiBState, prod_va: u64, kind: u8, name: str,
     rc
 }
 
-pub fn msi_collect_user_info(mut state: MsiBState, prod_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_collect_user_info(mut state: MsiBState, prod_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let prod_name = match input_text(prod_va, wide) { .Ok(s) => move s, .Err(e) => return e }
     let erc = tx_enter(mut state)
     if erc != ERROR_SUCCESS { return erc }
@@ -692,7 +692,7 @@ pub fn msi_collect_user_info(mut state: MsiBState, prod_va: u64, wide: bool) -> 
     out_rc
 }
 
-pub fn msi_configure_feature(mut state: MsiBState, prod_va: u64, feat_va: u64, st: i32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_configure_feature_io(mut state: MsiBState, prod_va: u64, feat_va: u64, st: i32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let feat = match input_text(feat_va, wide) { .Ok(s) => move s, .Err(e) => return e }
     if feat.is_empty() || st < INSTALLSTATE_ADVERTISED || st > INSTALLSTATE_DEFAULT {
         return ERROR_INVALID_PARAMETER
@@ -700,7 +700,13 @@ pub fn msi_configure_feature(mut state: MsiBState, prod_va: u64, feat_va: u64, s
     run_maintenance(mut state, prod_va, 0u8, feat, st.cast_unsigned(), wide)
 }
 
-pub fn msi_reinstall_feature(mut state: MsiBState, prod_va: u64, feat_va: u64, mode: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_configure_feature(mut state: MsiBState, prod_va: u64, feat_va: u64, st: i32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        msi_configure_feature_io(mut state, prod_va, feat_va, st, wide)
+    }
+}
+
+pub fn msi_reinstall_feature_io(mut state: MsiBState, prod_va: u64, feat_va: u64, mode: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let feat = match input_text(feat_va, wide) { .Ok(s) => move s, .Err(e) => return e }
     if feat.is_empty() || (mode & (0xFFFF_FFFFu32 ^ 0x7FFu32)) != 0u32 {
         return ERROR_INVALID_PARAMETER
@@ -708,7 +714,13 @@ pub fn msi_reinstall_feature(mut state: MsiBState, prod_va: u64, feat_va: u64, m
     run_maintenance(mut state, prod_va, 1u8, feat, mode, wide)
 }
 
-pub fn msi_install_missing_component(mut state: MsiBState, prod_va: u64, comp_va: u64, st: i32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_reinstall_feature(mut state: MsiBState, prod_va: u64, feat_va: u64, mode: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        msi_reinstall_feature_io(mut state, prod_va, feat_va, mode, wide)
+    }
+}
+
+pub fn msi_install_missing_component(mut state: MsiBState, prod_va: u64, comp_va: u64, st: i32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let code = match input_text(comp_va, wide) { .Ok(s) => move s, .Err(e) => return e }
     if !is_valid_guid_braced(code) || (st != INSTALLSTATE_LOCAL && st != INSTALLSTATE_SOURCE && st != INSTALLSTATE_DEFAULT) {
         return ERROR_INVALID_PARAMETER
@@ -716,7 +728,7 @@ pub fn msi_install_missing_component(mut state: MsiBState, prod_va: u64, comp_va
     run_maintenance(mut state, prod_va, 2u8, code, st.cast_unsigned(), wide)
 }
 
-pub fn msi_install_missing_file(mut state: MsiBState, prod_va: u64, file_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_install_missing_file(mut state: MsiBState, prod_va: u64, file_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let file = match input_text(file_va, wide) { .Ok(s) => move s, .Err(e) => return e }
     if file.is_empty() { return ERROR_INVALID_PARAMETER }
     run_maintenance(mut state, prod_va, 3u8, file, 0u32, wide)

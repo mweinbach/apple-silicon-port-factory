@@ -31,7 +31,7 @@ priv fn lt_rel_probe(move p: std.sync.Shared<std.sync.Mutex<LtProbe>>) {
     std.sync.Shared.release_mutex(move p)
 }
 
-priv fn lt_stk(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn lt_stk(mut h: win32_rt_base.GuestHeap, extra: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rsp = halloc(mut h, 32u64 + extra.len() * 8u64 + 16u64)
     for i in 0u64..extra.len() {
         let _ = guest_wr_u64(rsp + 32u64 + i * 8u64, extra[i])
@@ -51,7 +51,7 @@ priv layer LtLease(move cell: std.sync.Shared<std.sync.Mutex<LtSlot>>): EsentExt
 
 priv layer LtProbeHost(
     move probe: std.sync.Shared<std.sync.Mutex<LtProbe>>,
-): EsentExtHost needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+): EsentExtHost needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     defer lt_rel_probe(move probe)
     fn guest_inaccessible(addr: u64, len: u64, write: bool) -> bool { EsentExtHost.guest_inaccessible(addr, len, write) }
     fn is_valid_callback(addr: u64) -> bool { EsentExtHost.is_valid_callback(addr) }
@@ -99,7 +99,7 @@ priv layer LtProbeHost(
 }
 
 test "esent_ext lease dispatch fallback unavailable destroyed and callback reentrancy" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, MockEsentGuestIo } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         defer { let _ = (try h.destroy()).is_ok() }
         let bump = halloc(mut h, 4096u64)
@@ -140,33 +140,33 @@ test "esent_ext lease dispatch fallback unavailable destroyed and callback reent
                 // 1. JetDefragment2A callback re-enters JetDefragment -> 2000 (ALREADY_RUNNING)
                 std.sync.Shared.with_mutex(probe) { mut p => p.mode = 1u64; p.inst = inst; p.sid = sid; p.dbid = dbid; p.extra = 0i32 }
                 let rsp_d = lt_stk(mut h, [0u64, CB_SCAN_VA, DEFRAG_BIT_BATCH_START.to_u64()])
-                let r_d = try_dispatch_unlocked(va_defrag2, Win64Args.from_host_call(sid, dbid.to_u64(), 0u64, 0u64, rsp_d))
+                let r_d = try_dispatch_unlocked_io(va_defrag2, Win64Args.from_host_call(sid, dbid.to_u64(), 0u64, 0u64, rsp_d))
                 assert r_d is .Handled(0u64)
                 assert std.sync.Shared.with_mutex(probe) { p => p.extra } == JET_WRN_DEFRAG_ALREADY_RUNNING
 
                 // 2. JetDatabaseScan callback re-enters JetDatabaseScan -> 2002 (ALREADY_RUNNING)
                 std.sync.Shared.with_mutex(probe) { mut p => p.mode = 2u64; p.extra = 0i32 }
                 let rsp_s = lt_stk(mut h, [CB_SCAN_VA, SCAN_BIT_BATCH_START.to_u64()])
-                let r_s = try_dispatch_unlocked(va_scan, Win64Args.from_host_call(sid, dbid.to_u64(), 0u64, 0u64, rsp_s))
+                let r_s = try_dispatch_unlocked_io(va_scan, Win64Args.from_host_call(sid, dbid.to_u64(), 0u64, 0u64, rsp_s))
                 assert r_s is .Handled(0u64)
                 assert std.sync.Shared.with_mutex(probe) { p => p.extra } == JET_WRN_DATABASE_SCAN_ALREADY_RUNNING
 
                 // 3. JetBackupInstanceA callback calls JetStopBackupInstance -> -801
                 std.sync.Shared.with_mutex(probe) { mut p => p.mode = 3u64; p.extra = 0i32 }
                 let bak = hcstr(mut h, "C:\\ese\\lease_bak")
-                let r_b = try_dispatch_unlocked(va_bak, Win64Args.from_host_call(inst, bak, 0u64, CB_STATUS_VA, 0u64))
+                let r_b = try_dispatch_unlocked_io(va_bak, Win64Args.from_host_call(inst, bak, 0u64, CB_STATUS_VA, 0u64))
                 assert r_b is .Handled(v) && v == i32_to_rax(JET_ERR_BACKUP_ABORT_BY_SERVER)
 
                 // 4. JetTracing register tag + emit on JetGetVersion release lease
                 std.sync.Shared.with_mutex(probe) { mut p => p.mode = 0u64 }
-                assert try_dispatch_unlocked(va_trace, Win64Args.from_host_call(5u64, JET_TRACETAG_API.to_u64(), CB_TRACE_REG_VA, 0u64, 0u64)) is .Handled(0u64)
+                assert try_dispatch_unlocked_io(va_trace, Win64Args.from_host_call(5u64, JET_TRACETAG_API.to_u64(), CB_TRACE_REG_VA, 0u64, 0u64)) is .Handled(0u64)
                 let .Some(stt) = std.sync.Shared.with_mutex(slot) { mut s => std.mem.replace(mut s.st, .None) } else { assert false; return }
                 assert jcall(mut stt, "JetTracing", [7u64, 0u64, CB_TRACE_EMIT_VA]) == 0i32
                 assert jcall(mut stt, "JetTracing", [2u64, JET_TRACETAG_API.to_u64(), 1u64]) == 0i32
                 assert jcall(mut stt, "JetTracing", [1u64, 0u64, 1u64]) == 0i32
                 std.sync.Shared.with_mutex(slot) { mut s => s.st = .Some(move stt) }
                 let pver = halloc(mut h, 4u64)
-                assert try_dispatch_unlocked(va_ver, Win64Args.from_host_call(sid, pver, 0u64, 0u64, 0u64)) is .Handled(0u64)
+                assert try_dispatch_unlocked_io(va_ver, Win64Args.from_host_call(sid, pver, 0u64, 0u64, 0u64)) is .Handled(0u64)
             }
             let (hits, re, blk) = std.sync.Shared.with_mutex(probe) { p => (p.hits, p.reentered, p.blocked) }
             assert hits >= 6u64 && re == hits && blk == 0u64

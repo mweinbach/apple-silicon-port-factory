@@ -41,7 +41,7 @@ priv const BCP_TOKENS: [(i32, str); 23] = [
 
 /// Populate the caller-owned `dbprtypeA`/`dbprtypeW` static string page.
 /// Returns total bytes written on success, or `0` on overflow.
-pub fn bcp_populate_str_page(mut st: OdbcExtState, base: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn bcp_populate_str_page(mut st: OdbcExtState, base: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if cap < 8u64 { return 0u64 }
     st.bcp_empty_w = base
     let _ = wr_u16(base, 0u16)
@@ -111,7 +111,7 @@ pub fn api_bcp_init_w(
     sz_data_file: u64,
     sz_error_file: u64,
     direction: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if hdbc == 0u64 || sz_table == 0u64 { return BCP_FAIL }
     let table = read_wide_z(sz_table, 4096u64)
     let df: Option<str> = if sz_data_file != 0u64 { .Some(read_wide_z(sz_data_file, 32768u64)) } else { .None }
@@ -126,7 +126,7 @@ pub fn api_bcp_init_a(
     sz_data_file: u64,
     sz_error_file: u64,
     direction: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if hdbc == 0u64 || sz_table == 0u64 { return BCP_FAIL }
     let table = read_ansi_z(sz_table, 4096u64)
     let df: Option<str> = if sz_data_file != 0u64 { .Some(read_ansi_z(sz_data_file, 32768u64)) } else { .None }
@@ -226,7 +226,7 @@ pub fn api_bcp_getcolfmt(
     p_value: u64,
     cb_value: i32,
     pcb_len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sess) = st.bcp_sessions.get_view(hdbc) else { return BCP_FAIL }
     let .Some(b) = sess.bindings.lookup(field) else { return BCP_FAIL }
     let val: i32 = match property {
@@ -251,7 +251,7 @@ pub fn api_bcp_setcolfmt(
     property: i32,
     p_value: u64,
     cb_value: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_value == 0u64 || cb_value < 4i32 { return BCP_FAIL }
     let .Some(sess) = st.bcp_sessions.remove(hdbc) else { return BCP_FAIL }
     let val = rd_i32(p_value) ?? 0i32
@@ -300,7 +300,7 @@ pub fn api_bcp_done(mut st: OdbcExtState, hdbc: u64) -> i32 {
     sess.rows_sent
 }
 
-pub fn api_bcp_exec(st: OdbcExtState, hdbc: u64, pn_rows: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_bcp_exec(st: OdbcExtState, hdbc: u64, pn_rows: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pn_rows != 0u64 {
         let _ = wr_i64(pn_rows, 0i64)
     }
@@ -314,12 +314,12 @@ pub fn api_bcp_readfmt_w(_hdbc: u64, _sz_fmt: u64) -> i32 { BCP_FAIL }
 pub fn api_bcp_writefmt_a(_hdbc: u64, _sz_fmt: u64) -> i32 { BCP_FAIL }
 pub fn api_bcp_writefmt_w(_hdbc: u64, _sz_fmt: u64) -> i32 { BCP_FAIL }
 
-pub fn api_dbprtype_a(mut st: OdbcExtState, token: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn api_dbprtype_a(mut st: OdbcExtState, token: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_bcp_str_page(mut st) { return 0u64 }
     st.bcp_str_a.lookup(token) ?? st.bcp_empty_a
 }
 
-pub fn api_dbprtype_w(mut st: OdbcExtState, token: i32) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn api_dbprtype_w(mut st: OdbcExtState, token: i32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_bcp_str_page(mut st) { return 0u64 }
     st.bcp_str_w.lookup(token) ?? st.bcp_empty_w
 }
@@ -330,7 +330,7 @@ pub fn api_sql_get_next_enumeration(
     _henum: u64,
     _prg_data: u64,
     pi_len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pi_len != 0u64 {
         let _ = wr_i32(pi_len, 0i32)
     }

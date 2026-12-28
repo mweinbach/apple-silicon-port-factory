@@ -233,7 +233,7 @@ pub fn proto_ensure_empty_string(mut st: Middleware2State) -> u64 needs { port_g
     if st.proto.empty_string_va != 0u64 { return st.proto.empty_string_va }
     let va = mw_alloc_aligned(mut st, PROTO_STR_SIZE, 16u64, true)
     if va == 0u64 { return 0u64 }
-    let _ = guest_wr_u64(va + PROTO_STR_OFF_CAP, 15u64)
+    let _ = (try port_guest_mem.wr_u64(va + PROTO_STR_OFF_CAP, 15u64)).is_ok()
     st.proto.empty_string_va = va
     va
 }
@@ -244,7 +244,7 @@ pub fn proto_empty_string_va(st: Middleware2State) -> u64 {
     st.proto.empty_string_va
 }
 
-priv fn proto_ensure_msg_vtbl(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn proto_ensure_msg_vtbl(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return 0u64 }
     if st.proto.msg_vtbl_va != 0u64 { return st.proto.msg_vtbl_va }
     let va = mw_alloc_vtbl(mut st, [
@@ -278,7 +278,7 @@ priv fn proto_ensure_msg_vtbl(mut st: Middleware2State) -> u64 needs { port_gues
     va
 }
 
-priv fn proto_ensure_dummy_msg(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn proto_ensure_dummy_msg(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return 0u64 }
     if st.proto.dummy_msg_va != 0u64 { return st.proto.dummy_msg_va }
     let vtbl = proto_ensure_msg_vtbl(mut st)
@@ -340,7 +340,7 @@ priv fn proto_arena_alloc_tracked(
 priv fn proto_arena_destroy_state(
     mut st: Middleware2State,
     arena_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if arena_va == 0u64 { return 0u64 }
     let .Some(astate) = st.proto.arenas.remove(arena_va) else { return 0u64 }
     let freed_bytes = astate.total_bytes
@@ -431,13 +431,13 @@ priv fn proto_arena_own_destructor(
 // Unaligned-safe `MsvcString` helpers
 // ---------------------------------------------------------------------------
 
-priv fn proto_init_empty_string(dst_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn proto_init_empty_string(dst_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return }
     let _ = guest_zero(dst_va, PROTO_STR_OFF_CAP)
     let _ = guest_wr_u64(wrap_add_u64(dst_va, PROTO_STR_OFF_CAP), 15u64)
 }
 
-priv fn proto_msvc_string_data_and_len(s_va: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn proto_msvc_string_data_and_len(s_va: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return (0u64, 0u64) }
     let len = guest_rd_u64(wrap_add_u64(s_va, PROTO_STR_OFF_SIZE)) ?? 0u64
     let cap = guest_rd_u64(wrap_add_u64(s_va, PROTO_STR_OFF_CAP)) ?? 0u64
@@ -452,7 +452,7 @@ priv fn proto_msvc_string_data_and_len(s_va: u64) -> (u64, u64) needs { port_gue
 priv fn proto_free_msvc_string_buf(
     mut st: Middleware2State,
     s_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return }
     let cap = guest_rd_u64(wrap_add_u64(s_va, PROTO_STR_OFF_CAP)) ?? 0u64
     if cap >= 16u64 {
@@ -466,11 +466,11 @@ priv fn proto_free_msvc_string_buf(
 priv fn proto_msvc_string_arena_dtor(
     mut st: Middleware2State,
     obj_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     proto_free_msvc_string_buf(mut st, obj_va)
 }
 
-priv fn proto_msvc_string_clear(dst_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn proto_msvc_string_clear(dst_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return }
     let cap = guest_rd_u64(wrap_add_u64(dst_va, PROTO_STR_OFF_CAP)) ?? 0u64
     let _ = guest_wr_u64(wrap_add_u64(dst_va, PROTO_STR_OFF_SIZE), 0u64)
@@ -484,7 +484,7 @@ priv fn proto_msvc_string_clear(dst_va: u64) needs { port_guest_mem.GuestMemSys 
     }
 }
 
-priv fn proto_msvc_string_write_sso(dst_va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys } {
+priv fn proto_msvc_string_write_sso(dst_va: u64, src: [u8]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len = src.len()
     let _ = guest_zero(dst_va, 16u64)
     if len > 0u64 {
@@ -499,7 +499,7 @@ priv fn proto_msvc_string_alloc_heap(
     dst_va: u64,
     src: [u8],
     old_heap: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let len = src.len()
     let new_cap = len | 15u64
     let .Some(alloc_len) = checked_add_u64(new_cap, 1u64) else { return }
@@ -522,7 +522,7 @@ priv fn proto_msvc_string_assign_bytes(
     mut st: Middleware2State,
     dst_va: u64,
     src: [u8],
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if dst_va == 0u64 { return }
     let len = src.len()
     let cap = guest_rd_u64(wrap_add_u64(dst_va, PROTO_STR_OFF_CAP)) ?? 0u64
@@ -555,7 +555,7 @@ priv fn proto_msvc_string_append_bytes(
     mut st: Middleware2State,
     dst_va: u64,
     extra: [u8],
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if dst_va == 0u64 || extra.is_empty() { return }
     let (old_ptr, old_len) = proto_msvc_string_data_and_len(dst_va)
     let combined: Vec<u8> = if old_len > 0u64 && old_ptr != 0u64 {
@@ -573,7 +573,7 @@ priv fn proto_ensure_mutable_string(
     mut st: Middleware2State,
     this_va: u64,
     arena_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let empty_addr = proto_ensure_empty_string(mut st)
     let raw = (guest_rd_u64(this_va) ?? 0u64) & 0xFFFF_FFFF_FFFF_FFFEu64
     if raw == 0u64 || raw == empty_addr {

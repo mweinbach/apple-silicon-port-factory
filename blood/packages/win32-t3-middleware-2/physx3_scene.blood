@@ -23,7 +23,7 @@ priv const PXACTOR_STATIC_SIZE: u64 = 0xb0u64
 priv const PXACTOR_DYNAMIC_SIZE: u64 = 0x190u64
 
 /// Return the lazily initialized `PxPhysics` singleton guest VA.
-pub fn px3_get_or_init_physics(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn px3_get_or_init_physics(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.physx.px3_physics_va != 0u64 { return st.physx.px3_physics_va }
     if !px3_ensure_vtbls(mut st) { return 0u64 }
     let inst = mw_alloc(mut st, PXPHYS_INST_SIZE, true)
@@ -46,7 +46,7 @@ pub fn px3_physics_create_shape(
     material_count: u16,
     is_exclusive: u8,
     shape_flags_ptr: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if !px3_ensure_vtbls(mut st) { return 0u64 }
     let ptr = px_alloc_tagged(mut st, PXSHAPE_INST_SIZE, "NpShape")
     if ptr == 0u64 { return 0u64 }
@@ -76,7 +76,7 @@ pub fn px3_physics_create_shape(
 priv fn px3_scene_complete_task(
     this_va: u64,
     task: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if task == 0u64 { return }
     let vtbl = guest_rd_u64(task) ?? 0u64
     if vtbl != 0u64 {
@@ -114,7 +114,7 @@ priv fn px3_create_rigid_actor(
     mut st: Middleware2State,
     ctype: u16,
     pose: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if !px3_ensure_vtbls(mut st) { return 0u64 }
     let is_dyn = ctype == 6u16
     let sz = if is_dyn { PXACTOR_DYNAMIC_SIZE } else { PXACTOR_STATIC_SIZE }
@@ -139,7 +139,7 @@ priv fn px3_dispatch_scene_physics_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match vtid {
         VT_PX3_SCN_RELEASE => {
             if a.rcx != 0u64 { px_allocator_deallocate(mut st, 0u64, a.rcx) }
@@ -276,7 +276,7 @@ pub fn physx3_dispatch_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if vtid < VT_PX3_SCN_RELEASE {
         return px3_dispatch_object_vthunk(mut st, vtid, a)
     }
@@ -289,7 +289,7 @@ pub fn physx3_dispatch_vthunk(
 priv fn px3_shape_geom_helper_get(
     shape: u64,
     geom_out: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys } {
+) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if shape == 0u64 || geom_out == 0u64 { return 0u8 }
     let gtype = guest_rd_u32(shape + 0x98u64) ?? 0xFFFF_FFFFu32
     if gtype > 6u32 { return 0u8 }
@@ -301,7 +301,7 @@ pub fn physx3_dispatch_export(
     mut st: Middleware2State,
     local_id: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if local_id <= 23u64 {
         return ret_u64(a.rcx)
     }

@@ -104,7 +104,7 @@ pub fn api_sql_alloc_handle(
     handle_type: i16,
     input_handle: u64,
     output_handle: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if output_handle == 0u64 || !mem_writable_opt(output_handle, 8u64) { return SQL_ERROR }
     let _ = wr_u64(output_handle, 0u64)
     let needed: u64 = if handle_type == SQL_HANDLE_STMT { 5u64 } else { 1u64 }
@@ -188,7 +188,7 @@ pub fn api_sql_alloc_handle_std(
     handle_type: i16,
     input_handle: u64,
     output_handle: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let rc = api_sql_alloc_handle(mut st, handle_type, input_handle, output_handle)
     if rc == SQL_SUCCESS && handle_type == SQL_HANDLE_ENV && output_handle != 0u64 {
         let env = rd_u64(output_handle) ?? 0u64
@@ -368,7 +368,7 @@ pub fn api_sql_get_env_attr(
     value: u64,
     _buf_len: i32,
     str_len_ptr: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(ei) = st.env_slots.lookup(henv) else { return SQL_INVALID_HANDLE }
     st.envs[ei].diag.clear()
     let val: u64 = if attribute == SQL_ATTR_ODBC_VERSION {
@@ -395,7 +395,7 @@ pub fn set_connect_attr_impl(
     value: u64,
     str_len: i32,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if attribute == SQL_ATTR_TRACE {
         if hdbc == 0u64 {
             if value > SQL_OPT_TRACE_ON { return SQL_ERROR }
@@ -481,7 +481,7 @@ pub fn get_connect_attr_impl(
     buf_len: i32,
     str_len_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if attribute == SQL_ATTR_TRACE {
         let enabled = if hdbc == 0u64 {
             effective_process_trace(mut st)
@@ -634,7 +634,7 @@ pub fn api_sql_get_stmt_attr(
     value: u64,
     buf_len: i32,
     str_len_ptr: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     st.stmts[si].diag.clear()
     if st.stmts[si].pending.is_some() {
@@ -685,7 +685,7 @@ pub fn api_sql_get_connect_option(
     option: u16,
     value: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let opt = option.to_i32()
     let bl = if opt == SQL_ATTR_TRACEFILE {
         if wide { SQL_MAX_OPTION_STRING_LENGTH * 2i32 } else { SQL_MAX_OPTION_STRING_LENGTH }
@@ -708,7 +708,7 @@ pub fn api_sql_get_stmt_option(
     hstmt: u64,
     option: u16,
     value: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let opt = option.to_i32()
     if opt == SQL_MAX_ROWS || opt == SQL_ROW_NUMBER || opt == SQL_ROWSET_SIZE
         || opt == SQL_ATTR_RETRIEVE_DATA || opt == SQL_ATTR_USE_BOOKMARKS

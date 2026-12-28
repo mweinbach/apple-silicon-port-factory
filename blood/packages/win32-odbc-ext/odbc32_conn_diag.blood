@@ -59,7 +59,7 @@ pub fn enum_drivers_impl(
     cap2: i16,
     len2_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let drivers = cfg_list_installed_drivers(st.config)
     let .Some(ei) = st.env_slots.lookup(henv) else { return SQL_INVALID_HANDLE }
     st.envs[ei].diag.clear()
@@ -97,7 +97,7 @@ pub fn enum_data_sources_impl(
     cap2: i16,
     len2_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let dsns = cfg_list_data_sources(st.config)
     let .Some(ei) = st.env_slots.lookup(henv) else { return SQL_INVALID_HANDLE }
     st.envs[ei].diag.clear()
@@ -139,7 +139,7 @@ pub fn get_diag_rec_impl(
     buf_len: i16,
     len_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rec_number < 1i16 { return SQL_ERROR }
     let .Some(kind) = st.handle_kinds.lookup(handle) else { return SQL_INVALID_HANDLE }
     if kind != handle_type { return SQL_INVALID_HANDLE }
@@ -175,7 +175,7 @@ pub fn get_diag_field_impl(
     buf_len: i16,
     len_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(kind) = st.handle_kinds.lookup(handle) else { return SQL_INVALID_HANDLE }
     if kind != handle_type { return SQL_INVALID_HANDLE }
     let .Some(dlen) = handle_diag_len(st, handle) else { return SQL_INVALID_HANDLE }
@@ -244,7 +244,7 @@ pub fn sql_error_impl(
     buf_len: i16,
     len_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ht: i16 = if hstmt != 0u64 { SQL_HANDLE_STMT } else if hdbc != 0u64 { SQL_HANDLE_DBC } else { SQL_HANDLE_ENV }
     let h: u64 = if hstmt != 0u64 { hstmt } else if hdbc != 0u64 { hdbc } else { henv }
     let rc = get_diag_rec_impl(st, ht, h, 1i16, sqlstate, native_ptr, msg_buf, buf_len, len_ptr, wide)
@@ -325,7 +325,7 @@ pub fn browse_connect_impl(
     capacity: i16,
     out_len: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
     st.dbcs[di].diag.clear()
     if st.dbcs[di].connected {
@@ -400,7 +400,7 @@ pub fn driver_connect_impl(
     buf_len: i16,
     len2_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let conn = if wide { read_sql_str_w(in_str, len1.to_i32()) } else { read_sql_str_a(in_str, len1.to_i32()) }
     let kv = parse_conn_string(conn)
     if kv.get_view("DSN") is .Some(dsn) {
@@ -441,7 +441,7 @@ pub fn api_sql_driver_connect_w(
     buf_len: i16,
     len2_ptr: u64,
     _completion: u16,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     driver_connect_impl(mut st, hdbc, in_str, len1, out_str, buf_len, len2_ptr, true)
 }
 
@@ -451,7 +451,7 @@ pub fn connect_impl(
     server: u64,
     len1: i16,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let dsn = if wide { read_sql_str_w(server, len1.to_i32()) } else { read_sql_str_a(server, len1.to_i32()) }
     let drv: Option<str> = .None
     let db: Option<str> = .None
@@ -567,7 +567,7 @@ pub fn get_info_impl(
     capacity: i16,
     length: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
     st.dbcs[di].diag.clear()
     let small: Option<u16> = .None
@@ -665,7 +665,7 @@ pub fn api_sql_get_functions(
     hdbc: u64,
     function_id: u16,
     supported_ptr: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(di) = st.dbc_slots.lookup(hdbc) else { return SQL_INVALID_HANDLE }
     st.dbcs[di].diag.clear()
     let units: u64 = if function_id == 999u16 { 250u64 } else if function_id == 0u16 { 100u64 } else { 1u64 }
@@ -702,7 +702,7 @@ pub fn native_sql_impl(
     buf_len: i32,
     out_len_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if st.dbc_slots.lookup(hdbc).is_none() { return SQL_INVALID_HANDLE }
     let sql = if wide { read_sql_str_w(in_stmt, in_len) } else { read_sql_str_a(in_stmt, in_len) }
     let (_, n) = if wide { write_sql_str_w(sql, out_stmt, buf_len) } else { write_sql_str_a(sql, out_stmt, buf_len) }
@@ -716,7 +716,7 @@ pub fn set_cursor_name_impl(
     name_va: u64,
     name_len: i16,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let name = if wide { read_sql_str_w(name_va, name_len.to_i32()) } else { read_sql_str_a(name_va, name_len.to_i32()) }
     let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     st.stmts[si].cursor_name = move name
@@ -730,7 +730,7 @@ pub fn get_cursor_name_impl(
     buf_len: i16,
     len_ptr: u64,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(si) = st.stmt_slots.lookup(hstmt) else { return SQL_INVALID_HANDLE }
     let name = st.stmts[si].cursor_name.clone()
     let (_, n) = if wide { write_sql_str_w(name, buf_va, buf_len.to_i32()) } else { write_sql_str_a(name, buf_va, buf_len.to_i32()) }

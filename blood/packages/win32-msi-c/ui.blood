@@ -44,9 +44,9 @@ pub fn api_msi_set_external_ui_w(mut s: MsiCState, handler: u64, filter: u32, co
     register_ui_handler(mut s, handler, filter, context, true, false)
 }
 
-pub fn api_msi_set_external_ui_record(mut s: MsiCState, handler: u64, filter: u32, context: u64, prev_out: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_set_external_ui_record(mut s: MsiCState, handler: u64, filter: u32, context: u64, prev_out: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let prev = register_ui_handler(mut s, handler, filter, context, false, true)
-    if prev_out != 0u64 && !MsiCHost.guest_inaccessible(prev_out, 8u64, true) {
+    if prev_out != 0u64 && !is_guest_inaccessible(prev_out, 8u64, true) {
         let _ = wr_u64(prev_out, prev)
     }
     ERROR_SUCCESS
@@ -61,7 +61,7 @@ pub fn ui_error_text(install_h: u32, text: str) -> (Option<i32>, str) needs { Ms
     }
 }
 
-priv fn dispatch_external_ui(mut s: MsiCState, kind: u32, message: str, move record: MsiRecord) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn dispatch_external_ui(mut s: MsiCState, kind: u32, message: str, move record: MsiRecord) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let rec_h = s.ui_record
     if handler_wants(rec_h, kind) {
         if MsiCHost.record_alloc(move record) is .Some(handle) {
@@ -95,7 +95,7 @@ priv fn dispatch_external_ui(mut s: MsiCState, kind: u32, message: str, move rec
 }
 
 /// Present a type-19 custom-action error via external UI or `MsiMessageBoxW`.
-pub fn ui_show_error(mut s: MsiCState, level: u32, code: Option<i32>, message: str) needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn ui_show_error(mut s: MsiCState, level: u32, code: Option<i32>, message: str) needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let f1: FieldVal = match code {
         .Some(c) => .Int(c)
         .None => .Null
@@ -158,7 +158,7 @@ priv struct PreparedMessage {
     text: str
 }
 
-priv fn send_message(mut s: MsiCState, msg: PreparedMessage, level: u32, install_h: u32, has_log: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn send_message(mut s: MsiCState, msg: PreparedMessage, level: u32, install_h: u32, has_log: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let cls = msg.kind >> 24u32
     let ext = dispatch_external_ui(mut s, msg.kind, msg.text, msg.record.clone_rec())
     if ext != 0i32 { return ext }
@@ -188,7 +188,7 @@ priv fn send_message(mut s: MsiCState, msg: PreparedMessage, level: u32, install
     result
 }
 
-pub fn api_msi_process_message(mut s: MsiCState, h: u32, kind: u32, rec_h: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_process_message(mut s: MsiCState, h: u32, kind: u32, rec_h: u32) -> i32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let cls = kind >> 24u32
     if cls == 12u32 || cls == 13u32 {
         return -1i32 // INITIALIZE and TERMINATE are reserved to MSI.

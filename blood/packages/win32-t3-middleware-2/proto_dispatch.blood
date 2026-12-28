@@ -9,7 +9,7 @@ namespace win32_t3_middleware_2
 priv fn proto_refl_get_message(
     mut st: Middleware2State,
     msg_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if msg_va == 0u64 {
         proto_ensure_dummy_msg(mut st)
     } else {
@@ -17,7 +17,7 @@ priv fn proto_refl_get_message(
     }
 }
 
-priv fn proto_refl_list_fields(output_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn proto_refl_list_fields(output_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if output_va == 0u64 { return }
     let first = guest_rd_u64(output_va) ?? 0u64
     let _ = guest_wr_u64(wrap_add_u64(output_va, 8u64), first)
@@ -27,7 +27,7 @@ priv fn proto_dispatch_export_lo(
     mut st: Middleware2State,
     local_id: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     match local_id {
         0u64 => ret_u64(proto_repeated_field_ctor(a.rcx, a.rdx))
         1u64 => ret_u64(proto_repeated_field_ctor(a.rcx, a.rdx))
@@ -188,7 +188,7 @@ priv fn proto_dispatch_export_hi(
     mut st: Middleware2State,
     local_id: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     match local_id {
         88u64 => ret_u64(proto_packed_fixed32_parser(mut st, a.rcx, a.rdx, a.r8))
         89u64 => ret_u64(proto_packed_varint_parser(mut st, a.rcx, a.rdx, a.r8, PROTO_PACKED_U32))
@@ -313,16 +313,28 @@ priv fn proto_dispatch_export_hi(
     }
 }
 
+/// Dispatch sorted `libprotobuf.dll` `.FnPtr` export `local_id` in `0..176`
+/// with `Middleware2Host` and `win32_rt_base.GuestIo`.
+pub fn proto_dispatch_export_io(
+    mut st: Middleware2State,
+    local_id: u64,
+    a: Win64Args,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
+    if local_id < 88u64 {
+        proto_dispatch_export_lo(mut st, local_id, a)
+    } else {
+        proto_dispatch_export_hi(mut st, local_id, a)
+    }
+}
+
 /// Dispatch sorted `libprotobuf.dll` `.FnPtr` export `local_id` in `0..176`.
 pub fn proto_dispatch_export(
     mut st: Middleware2State,
     local_id: u64,
     a: Win64Args,
 ) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
-    if local_id < 88u64 {
-        proto_dispatch_export_lo(mut st, local_id, a)
-    } else {
-        proto_dispatch_export_hi(mut st, local_id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        proto_dispatch_export_io(mut st, local_id, a)
     }
 }
 
@@ -333,7 +345,7 @@ pub fn proto_dispatch_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match vtid {
         VT_PROTO_MSG_SCALAR_DTOR => ret_u64(a.rcx)
         VT_PROTO_MSG_GET_TYPE_NAME => ret_u64(proto_msg_sret_empty_string(a.rdx))

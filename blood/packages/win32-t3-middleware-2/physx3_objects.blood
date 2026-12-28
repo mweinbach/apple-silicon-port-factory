@@ -141,7 +141,7 @@ pub const VT_PX3_SER_DTOR: u64 = 117u64
 
 pub fn px3_vt(k: u64) -> u64 { vthunk_va(VTHUNK_PHYSX3_BASE + k) }
 
-pub fn px3_wr_identity_transform(addr: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn px3_wr_identity_transform(addr: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return }
     let _ = guest_wr_f32(addr, 0.0f32)
     let _ = guest_wr_f32(addr + 4u64, 0.0f32)
@@ -152,7 +152,7 @@ pub fn px3_wr_identity_transform(addr: u64) needs { port_guest_mem.GuestMemSys }
     let _ = guest_wr_f32(addr + 24u64, 0.0f32)
 }
 
-pub fn px3_wr_default_bounds(addr: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn px3_wr_default_bounds(addr: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return }
     let _ = guest_wr_f32(addr, -1.0f32)
     let _ = guest_wr_f32(addr + 4u64, -1.0f32)
@@ -166,7 +166,7 @@ priv fn px3_wr_bounds_from_center_ext(
     this_va: u64,
     off: u64,
     sret: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sret == 0u64 { return }
     if this_va == 0u64 {
         px3_wr_default_bounds(sret)
@@ -190,7 +190,7 @@ priv fn px3_wr_bounds_from_center_ext(
     }
 }
 
-priv fn px3_copy_pose_sanitized(src: u64, dst: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn px3_copy_pose_sanitized(src: u64, dst: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 { return }
     if src == 0u64 {
         px3_wr_identity_transform(dst)
@@ -234,7 +234,7 @@ pub fn px3_shape_copy_geom_if_type(
     out: u64,
     expected: u32,
     bytes: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys } {
+) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if shape == 0u64 || out == 0u64 { return 0u8 }
     let gtype = guest_rd_u32(shape + 0x98u64) ?? 0xFFFF_FFFFu32
     if gtype != expected { return 0u8 }
@@ -251,7 +251,7 @@ priv fn px3_set_base_slots(mut v: Vec<u64>) {
 }
 
 /// Lazily allocate and populate all 13 PhysX 3.4 core vtables in `st.heap`.
-pub fn px3_ensure_vtbls(mut st: Middleware2State) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn px3_ensure_vtbls(mut st: Middleware2State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.physx.px3_vtbls_ready { return true }
     if st.destroyed { return false }
     let r0 = px3_vt(VT_PX3_RET0)
@@ -477,7 +477,7 @@ pub fn px3_alloc_generic_base_obj(
     mut st: Middleware2State,
     ctype: u16,
     size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if !px3_ensure_vtbls(mut st) { return 0u64 }
     let ptr = px_alloc_tagged(mut st, max_u64(size, 0x40u64), "PxBase")
     if ptr == 0u64 { return 0u64 }
@@ -501,7 +501,7 @@ pub fn px3_alloc_generic_base_obj(
 priv fn px3_base_cleanup_subobjects(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let ctype = guest_rd_u16(this_va + 0x08u64) ?? 0u16
     if ctype == 6u16 || ctype == 7u16 || ctype == 16u16 {
@@ -531,7 +531,7 @@ priv fn px3_base_cleanup_subobjects(
 pub fn px3_base_release(
     mut st: Middleware2State,
     this_va: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let ctype = guest_rd_u16(this_va + 0x08u64) ?? 0u16
     if ctype == 8u16 || ctype == 9u16 {
@@ -605,7 +605,7 @@ pub fn px3_constraint_set_functions(
     this_va: u64,
     connector: u64,
     shaders: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return }
     let _ = guest_wr_u64(this_va + 0x58u64, connector)
     if shaders != 0u64 {
@@ -615,7 +615,7 @@ pub fn px3_constraint_set_functions(
     }
 }
 
-priv fn px3_actor_pose_va(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn px3_actor_pose_va(this_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ctype = guest_rd_u16(this_va + 0x08u64) ?? 6u16
     if ctype == 7u16 { this_va + 0x90u64 } else { this_va + 0xb0u64 }
 }
@@ -624,7 +624,7 @@ pub fn px3_actor_attach_shape(
     mut st: Middleware2State,
     this_va: u64,
     shape: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 || shape == 0u64 { return 0u8 }
     let _ = guest_atomic_inc_u32(shape + 0x20u64)
     let _ = guest_wr_u64(shape + 0x28u64, this_va)
@@ -665,7 +665,7 @@ priv fn px3_actor_detach_shape(
     mut st: Middleware2State,
     this_va: u64,
     shape: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 || shape == 0u64 { return }
     let nb = (guest_rd_u16(this_va + 0x30u64) ?? 0u16).to_u64()
     if nb == 0u64 { return }
@@ -712,7 +712,7 @@ pub fn px3_dispatch_object_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match vtid {
         VT_PX3_RET0 => ret_u64(0u64)
         VT_PX3_RET1 => ret_u8(1u8)

@@ -80,7 +80,7 @@ pub fn release_ordered(mut st: EsentExtState, tid: u64, move scan: OrderedScan) 
     }
 }
 
-priv fn valid_out(out: u64, cap: u32, actual: u64) -> bool needs { EsentExtHost } {
+priv fn valid_out(out: u64, cap: u32, actual: u64) -> bool needs { EsentExtHost, win32_rt_base.GuestIo } {
     valid_bytes(out, cap.to_u64(), true) && (actual == 0u64 || valid_array(actual, 4u64, 1u64, true))
 }
 
@@ -89,7 +89,7 @@ priv fn copy_key(
     out: u64,
     cap: u32,
     actual: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = min_u64(data.len(), cap.to_u64())
     if n > 0u64 {
         let slice = slice_u8(data, 0u64, n)
@@ -101,7 +101,7 @@ priv fn copy_key(
     n == data.len()
 }
 
-priv fn read_key(ptr: u64, n: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+priv fn read_key(ptr: u64, n: u32) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if n == 0u32 || n.to_u64() > NAV_MAX_BOOKMARK || !valid_bytes(ptr, n.to_u64(), false) {
         return .Err(JET_ERR_INVALID_BOOKMARK)
     }
@@ -171,7 +171,7 @@ pub fn nav_update(
     out: u64,
     cap: u32,
     actual: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_out(out, cap, actual) { return JET_ERR_INVALID_PARAMETER }
     let ev = match callback_before(mut st, sid, tid, false) {
         .Ok(e) => e
@@ -193,7 +193,7 @@ priv fn nav_update_body(
     cap: u32,
     actual: u64,
     ev: CallbackEvent,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let taken = match take_table_ro(mut st, sid, tid) {
         .Ok(t) => t
         .Err(e) => {
@@ -383,7 +383,7 @@ pub fn remove_row(mut st: EsentExtState, sid: u64, tid: u64, row_id: u32) -> Res
     .Ok(())
 }
 
-pub fn nav_delete(mut st: EsentExtState, sid: u64, tid: u64) -> i32 needs { EsentExtHost } {
+pub fn nav_delete(mut st: EsentExtState, sid: u64, tid: u64) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let ev = match callback_before(mut st, sid, tid, true) {
         .Ok(e) => e
         .Err(e) => return e
@@ -489,7 +489,7 @@ pub fn nav_count(
     tid: u64,
     out: u64,
     max_n: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(out, 4u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
     let scan = match acquire_ordered(mut st, sid, tid, false) { .Ok(s) => s, .Err(e) => return e }
     let res: Result<u32, i32> = if scan.entries.len() == 0u64 {
@@ -529,7 +529,7 @@ pub fn nav_make_key(
     data: u64,
     len: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if len.to_u64() > (16u64 * 1024u64 * 1024u64) || !valid_bytes(data, len.to_u64(), false) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -715,7 +715,7 @@ pub fn api_jet_retrieve_key(
     cap: u32,
     actual: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     if !valid_out(out, cap, actual) { return JET_ERR_INVALID_PARAMETER }
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
@@ -752,7 +752,7 @@ pub fn api_jet_get_bookmark(
     out: u64,
     cap: u32,
     actual: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_out(out, cap, actual) { return JET_ERR_INVALID_PARAMETER }
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
     let pos_opt: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.pos } else { .None }
@@ -779,7 +779,7 @@ pub fn api_jet_get_secondary_index_bookmark(
     cap_primary: u32,
     cb_primary: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
     if !valid_out(secondary, cap_secondary, cb_secondary) || !valid_out(primary, cap_primary, cb_primary) {
         return JET_ERR_INVALID_PARAMETER
@@ -813,7 +813,7 @@ pub fn api_jet_goto_bookmark(
     tid: u64,
     data: u64,
     len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let key = match read_key(data, len) { .Ok(k) => k, .Err(e) => return e }
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
     let sec: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.nav.secondary } else { .None }
@@ -861,7 +861,7 @@ pub fn api_jet_goto_secondary_index_bookmark(
     primary: u64,
     cb_primary: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     let key = match read_key(secondary, cb_secondary) { .Ok(k) => k, .Err(e) => return e }
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
@@ -914,7 +914,7 @@ pub fn api_jet_get_record_position(
     tid: u64,
     out: u64,
     cb: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if cb < 16u32 || !valid_bytes(out, 16u64, true) { return JET_ERR_INVALID_PARAMETER }
     let scan = match acquire_ordered(mut st, sid, tid, false) { .Ok(s) => s, .Err(e) => return e }
     let pos_opt: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.pos } else { .None }
@@ -934,7 +934,7 @@ pub fn api_jet_goto_position(
     sid: u64,
     tid: u64,
     recpos: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_bytes(recpos, 16u64, false) { return JET_ERR_INVALID_PARAMETER }
     let cb = guest_rd_u32(recpos) ?? 0u32
     let lt = guest_rd_u32(recpos + 4u64) ?? 0u32
@@ -991,7 +991,7 @@ pub fn api_jet_preread_keys(
     count: i32,
     actual: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if flags != 1u32 && flags != 2u32 { return JET_ERR_INVALID_GRBIT }
     if count <= 0i32 { return JET_ERR_INVALID_PARAMETER }
     let n = count.cast_unsigned().to_u64()

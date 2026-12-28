@@ -93,7 +93,7 @@ pub fn temp_open(
     cols_va: u64,
     key_max: u32,
     segment_max: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if count == 0u32
         || !valid_array(defs_va, JET_COLUMNDEF_SIZE, count.to_u64(), false)
         || !valid_array(cols_va, 4u64, count.to_u64(), true)
@@ -169,7 +169,7 @@ pub fn api_jet_open_temporary_table(
     mut st: EsentExtState,
     sid: u64,
     req_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_bytes(req_va, 64u64, true) { return JET_ERR_INVALID_PARAMETER }
     let cb = guest_rd_u32(req_va) ?? 0u32
     if cb != 64u32 { return JET_ERR_INVALID_PARAMETER }
@@ -195,7 +195,7 @@ pub fn api_jet_intersect_indexes(
     count: u32,
     list_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
     if count < 1u32
         || count > 64u32
@@ -320,7 +320,7 @@ priv fn publish_list(
     out_va: u64,
     cb: u32,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if cb < size { return JET_ERR_BUFFER_TOO_SMALL }
     if !valid_bytes(out_va, size.to_u64(), true) { return JET_ERR_INVALID_PARAMETER }
     let count = table.records.len().to_u32()
@@ -363,7 +363,7 @@ pub fn temp_objects(
     out_va: u64,
     cb: u32,
     stats: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
     let cat_id = match active_cat_id(st, sid) { .Ok(c) => c, .Err(e) => return e }
     let updatable = if (session_db_opt(st, sid, dbid) & 1u32) == 0u32 { 1u32 } else { 0u32 }
@@ -455,6 +455,6 @@ pub fn temp_publish_indexes(
     move rows: JetTable,
     out_va: u64,
     cb: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     publish_list(mut st, sid, move rows, out_va, cb, 88u32)
 }

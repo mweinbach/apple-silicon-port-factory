@@ -125,7 +125,7 @@ priv fn bt_get_service_pnp_instance(
     out_id_va: u64,
     cch_out: u32,
     ph_dev_key_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(pbt_addr_va, 8u64) || !readable(p_guid_va, 16u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -139,7 +139,7 @@ priv fn bt_get_service_pnp_instance(
             return ERROR_INVALID_PARAMETER
         }
     }
-    let addr = port_guest_mem.GuestMemSys.rd_u64(pbt_addr_va)
+    let addr = (win32_rt_base.rd_u64_io(pbt_addr_va) ?? 0u64)
     let .Some(guid) = guest_read_guid_bytes(p_guid_va) else { return ERROR_INVALID_PARAMETER }
     let target_id = bt_format_service_unique_id(addr, guid, ul_instance)
 
@@ -227,15 +227,16 @@ priv fn bt_is_incoming_spp_allowed(cod: u32) -> bool needs { DevStor1Host } {
 }
 
 priv fn bthp_enable_all_services(mut state: DevStor1State, h_radio: u64, pbdi_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
     if !readable(pbdi_va, BT_DEVICE_INFO_SIZE.to_u64()) { return ERROR_INVALID_PARAMETER }
-    let addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
-    let cod = port_guest_mem.GuestMemSys.rd_u32(pbdi_va + 0x10u64)
+    let addr = (win32_rt_base.rd_u64_io(pbdi_va + 8u64) ?? 0u64)
+    let cod = (win32_rt_base.rd_u32_io(pbdi_va + 0x10u64) ?? 0u32)
     let name_units: Vec<u16> = []
     for i in 0u64..(BLUETOOTH_MAX_NAME_SIZE - 1u64) {
-        let ch = port_guest_mem.GuestMemSys.rd_u16(pbdi_va + 0x40u64 + i * 2u64)
+        let ch = (win32_rt_base.rd_u16_io(pbdi_va + 0x40u64 + i * 2u64) ?? 0u16)
         if ch == 0u16 { break }
         name_units.push(ch)
     }
@@ -329,7 +330,7 @@ priv fn bthp_enable_radio_software(enabled: u32) -> u32 needs { DevStor1Host } {
     rc
 }
 
-priv fn bthp_is_radio_software_enabled(pf_enabled_va: u64) -> u32 needs { DevStor1Host } {
+priv fn bthp_is_radio_software_enabled(pf_enabled_va: u64) -> u32 needs { DevStor1Host, win32_rt_base.GuestIo } {
     let .Some(path) = bt_get_radio_support_path() else { return ERROR_PATH_NOT_FOUND }
     let hmod = match DevStor1Host.load_library_exact(path) {
         .Ok(h) => h

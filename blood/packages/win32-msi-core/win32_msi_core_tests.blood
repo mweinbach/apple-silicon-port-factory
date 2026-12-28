@@ -7,7 +7,7 @@
 /// Unit tests for `win32_msi_core` (slot `0x58`).
 namespace win32_msi_core
 
-priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = match try port_guest_mem.vm_alloc(0u64, bytes, port_guest_mem.PROT_RW, false) {
         .Ok(p) => p
         .Err(_) => 0u64
@@ -21,18 +21,18 @@ priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
     if va != 0u64 { let _ = (try port_guest_mem.vm_free(va, bytes)).is_ok() }
 }
 
-priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() { let _ = wr_u8(va + i, s.byte(i)) }
     let _ = wr_u8(va + s.len(), 0u8)
 }
 
-priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = win32_rt_base.utf8_to_utf16_units(s)
     for i in 0u64..u.len() { let _ = wr_u16(va + i * 2u64, u[i]) }
     let _ = wr_u16(va + u.len() * 2u64, 0u16)
 }
 
-priv fn t_wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = g.to_le_bytes()
     for i in 0u64..16u64 { let _ = wr_u8(va + i, b[i]) }
 }
@@ -72,12 +72,12 @@ priv fn t_make_table(name: str, cols: [(str, str, bool)], move rows: Vec<Vec<Fie
 /// - `0x054`: has_file_a (u32), `0x058`: file_a_len (u32), `0x05C`: reg_found (u32),
 /// - `0x100..0x300`: last log line text
 /// - `0x400..0x1800`: file_a bytes (for `C:\test.bin` / `Y:\data.aas` / `C:\pkg.msi`)
-priv fn inc32(va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn inc32(va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = rd_u32(va) ?? 0u32
     let _ = wr_u32(va, cur + 1u32)
 }
 
-priv layer MockHostLayer(page: u64): MsiCoreHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockHostLayer(page: u64): MsiCoreHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_inaccessible(va: u64, bytes: u64, _write: bool) -> bool {
         if bytes == 0u64 { return false }
         va < 0x1000u64 || checked_add64(va, bytes).is_none()
@@ -380,7 +380,7 @@ test "msi core registration ordinals sort no-clobber and stub upgrade" {
 }
 
 test "msi core dll entry points class factory md5 file hash and msgbox" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = t_alloc(8192u64)
         let buf = t_alloc(4096u64)
         let rsp = t_alloc(256u64)
@@ -476,7 +476,7 @@ test "msi core dll entry points class factory md5 file hash and msgbox" {
 }
 
 test "msi core compound codec cfb pfmsi logging summary and session" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = t_alloc(8192u64)
         let buf = t_alloc(4096u64)
         let rsp = t_alloc(256u64)
@@ -653,7 +653,7 @@ test "msi core compound codec cfb pfmsi logging summary and session" {
 }
 
 test "msi core feature costing upgrade search script preview and signature" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let page = t_alloc(8192u64)
         let buf = t_alloc(4096u64)
         let rsp = t_alloc(256u64)

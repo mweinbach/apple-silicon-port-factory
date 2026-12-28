@@ -593,11 +593,11 @@ priv fn resolve_installed(product: str, user: Option<str>, context: u32, mut bud
     .Ok((move base, move applied))
 }
 
-priv fn determine_inner(count: u32, info: u64, wide: bool, by_installed: bool, first_ptr: u64, user_ptr: u64, context: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn determine_inner(count: u32, info: u64, wide: bool, by_installed: bool, first_ptr: u64, user_ptr: u64, context: u32) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let n = count.to_u64()
     if n == 0u64 || n > PATCH_MAX_ENTRIES || info == 0u64 { return ERROR_INVALID_PARAMETER }
     let len = n * PATCH_INFO_SIZE
-    if MsiCHost.guest_inaccessible(info, len, false) || MsiCHost.guest_inaccessible(info, len, true) {
+    if is_guest_inaccessible(info, len, false) || is_guest_inaccessible(info, len, true) {
         return ERROR_INVALID_PARAMETER
     }
     let positions: Vec<PatchPosition> = Vec.with_capacity(n)
@@ -692,27 +692,27 @@ priv fn determine_inner(count: u32, info: u64, wide: bool, by_installed: bool, f
     err
 }
 
-pub fn api_msi_determine_applicable_patches_a(pkg: u64, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_determine_applicable_patches_a(pkg: u64, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     determine_inner(count, info, false, false, pkg, 0u64, 0u32)
 }
 
-pub fn api_msi_determine_applicable_patches_w(pkg: u64, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_determine_applicable_patches_w(pkg: u64, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     determine_inner(count, info, true, false, pkg, 0u64, 0u32)
 }
 
-pub fn api_msi_determine_patch_sequence_a(prod: u64, user: u64, ctx: u32, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_determine_patch_sequence_a(prod: u64, user: u64, ctx: u32, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     determine_inner(count, info, false, true, prod, user, ctx)
 }
 
-pub fn api_msi_determine_patch_sequence_w(prod: u64, user: u64, ctx: u32, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_determine_patch_sequence_w(prod: u64, user: u64, ctx: u32, count: u32, info: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     determine_inner(count, info, true, true, prod, user, ctx)
 }
 
-priv fn extract_xml_impl(path: u64, reserved: u32, buffer: u64, size: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn extract_xml_impl(path: u64, reserved: u32, buffer: u64, size: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     if reserved != 0u32
         || size == 0u64
-        || MsiCHost.guest_inaccessible(size, 4u64, true)
-        || (buffer != 0u64 && MsiCHost.guest_inaccessible(size, 4u64, false))
+        || is_guest_inaccessible(size, 4u64, true)
+        || (buffer != 0u64 && is_guest_inaccessible(size, 4u64, false))
     {
         return ERROR_INVALID_PARAMETER
     }
@@ -732,16 +732,16 @@ priv fn extract_xml_impl(path: u64, reserved: u32, buffer: u64, size: u64, wide:
         let count = min_u64(cap, content.len() + 1u64)
         let unit: u64 = if wide { 2u64 } else { 1u64 }
         let .Some(span) = checked_mul64(count, unit) else { return ERROR_INVALID_PARAMETER }
-        if MsiCHost.guest_inaccessible(buffer, span, true) { return ERROR_INVALID_PARAMETER }
+        if is_guest_inaccessible(buffer, span, true) { return ERROR_INVALID_PARAMETER }
     }
     if wide { write_msi_string_w(content, buffer, size) } else { write_msi_string_a(content, buffer, size) }
 }
 
-pub fn api_msi_extract_patch_xml_data_a(path: u64, reserved: u32, buffer: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_extract_patch_xml_data_a(path: u64, reserved: u32, buffer: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     extract_xml_impl(path, reserved, buffer, size, false)
 }
 
-pub fn api_msi_extract_patch_xml_data_w(path: u64, reserved: u32, buffer: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_extract_patch_xml_data_w(path: u64, reserved: u32, buffer: u64, size: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     extract_xml_impl(path, reserved, buffer, size, true)
 }
 

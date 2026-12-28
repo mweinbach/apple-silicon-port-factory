@@ -104,7 +104,7 @@ priv fn cld_find_root_index(st: CloudState, norm: str, exact: bool) -> Option<u6
     .None
 }
 
-priv fn cf_get_platform_info(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn cf_get_platform_info(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u32(out_va, 19041u32)
     let _ = guest_wr_u32(out_va + 4u64, 1u32)
@@ -134,7 +134,8 @@ priv fn cf_get_placeholder_state_from_attr_tag(attrs: u32, reparse_val: u32) -> 
 }
 
 priv fn cf_get_placeholder_state_from_file_info(buf_va: u64, info_class: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if buf_va == 0u64 { return CF_PLACEHOLDER_STATE_INVALID }
     match info_class {
@@ -161,7 +162,8 @@ priv fn cf_get_placeholder_state_from_file_info(buf_va: u64, info_class: u32) ->
 }
 
 priv fn cf_get_placeholder_state_from_find_data(find_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if find_va == 0u64 { return CF_PLACEHOLDER_STATE_INVALID }
     let .Some(attrs) = guest_rd_u32(find_va) else { return CF_PLACEHOLDER_STATE_INVALID }
@@ -175,7 +177,7 @@ priv fn cf_get_placeholder_info(
     buf_va: u64,
     buf_len: u32,
     ret_len_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, 0u32) }
     if !is_valid_handle(h_file) { return E_HANDLE }
     if info_class > CF_PLACEHOLDER_INFO_STANDARD || (buf_len > 0u32 && buf_va == 0u64) {
@@ -189,7 +191,7 @@ priv fn cf_register_sync_root(
     path_va: u64,
     reg_va: u64,
     pol_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(raw_path) = read_wide_z_opt(path_va, 4096u64) else { return E_INVALIDARG }
     let path = cld_normalize_path(raw_path)
     if path.is_empty() { return E_INVALIDARG }
@@ -256,7 +258,8 @@ priv fn cf_register_sync_root(
 }
 
 priv fn cf_unregister_sync_root(mut st: CloudState, path_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(raw_path) = read_wide_z_opt(path_va, 4096u64) else { return E_INVALIDARG }
     let path = cld_normalize_path(raw_path)
@@ -286,7 +289,7 @@ priv fn cf_connect_sync_root(
     cb_ctx: u64,
     flags: u32,
     key_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if key_out_va == 0u64 { return E_INVALIDARG }
     let .Some(raw_path) = read_wide_z_opt(path_va, 4096u64) else { return E_INVALIDARG }
     let path = cld_normalize_path(raw_path)
@@ -314,7 +317,7 @@ priv fn cf_get_sync_root_info_by_path(
     buf_va: u64,
     buf_len: u32,
     ret_len_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, 0u32) }
     if path_va == 0u64 || info_class > CF_SYNC_ROOT_INFO_PROVIDER { return E_INVALIDARG }
     if buf_len > 0u32 && buf_va == 0u64 { return E_INVALIDARG }
@@ -368,7 +371,7 @@ priv fn cf_get_sync_root_info_by_handle(
     buf_va: u64,
     buf_len: u32,
     ret_len_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ret_len_va != 0u64 { let _ = guest_wr_u32(ret_len_va, 0u32) }
     if !is_valid_handle(h_file) { return E_HANDLE }
     if info_class > CF_SYNC_ROOT_INFO_PROVIDER || (buf_len > 0u32 && buf_va == 0u64) {
@@ -384,7 +387,8 @@ priv fn cf_close_handle(h_file: u64) needs { DevStor1Host } {
 }
 
 priv fn cf_query_sync_provider_status(st: CloudState, conn_key: i64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if conn_key == 0i64 || out_va == 0u64 { return E_INVALIDARG }
     let .Some(conn) = st.connections.get_view(conn_key) else { return E_INVALIDARG }

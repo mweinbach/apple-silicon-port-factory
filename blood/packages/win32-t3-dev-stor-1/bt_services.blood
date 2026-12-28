@@ -48,7 +48,7 @@ priv fn bt_find_sdp_meta_for_guid(
     mut state: DevStor1State,
     addr: u64,
     target_guid: [u8; 16],
-) -> (u32, Vec<u16>) needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> (u32, Vec<u16>) needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     let .Some((h_svc, first_svc)) = bt_find_first_service_inner(mut state, addr, 0u64, 0u32) else {
         return (0u32, [])
     }
@@ -77,7 +77,7 @@ priv fn bt_collect_installed_services(
     mut state: DevStor1State,
     addr: u64,
     with_meta: bool,
-) -> Result<Vec<InstalledServiceRecord>, u32> needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> Result<Vec<InstalledServiceRecord>, u32> needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     let dev_path = BTH_DEVICES_KEY_PREFIX.clone()
     dev_path.push("\\")
     dev_path.push(format_bth_addr_key(addr))
@@ -123,12 +123,12 @@ priv fn bt_enum_installed_services(
     pc_inout_va: u64,
     out_va: u64,
     is_ex: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(pbtdi_va, 0x10u64) || !writable(pc_inout_va, 4u64) {
         return ERROR_INVALID_PARAMETER
     }
     if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
-    let addr = port_guest_mem.GuestMemSys.rd_u64(pbtdi_va + 8u64)
+    let addr = (win32_rt_base.rd_u64_io(pbtdi_va + 8u64) ?? 0u64)
     let records = match bt_collect_installed_services(mut state, addr, is_ex) {
         .Ok(r) => move r
         .Err(err) => return err
@@ -142,7 +142,7 @@ priv fn bt_enum_installed_services(
         let _ = guest_wr_u32(pc_inout_va, 0u32)
         return ERROR_SUCCESS
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(pc_inout_va)
+    let cap = (win32_rt_base.rd_u32_io(pc_inout_va) ?? 0u32)
     let copy_count = if cap < total { cap.to_u64() } else { total.to_u64() }
     let stride = if is_ex { BT_INSTALLED_SERVICE_INFO_SIZE } else { 16u64 }
     if copy_count > 0u64 {
@@ -170,7 +170,7 @@ priv fn bthp_set_service_state_inner(
     dw_flags: u32,
     check_group: u8,
     check_restrict: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if (dw_flags & (0xFFFF_FFFFu32 ^ BT_SERVICE_ENABLE)) != 0u32 { return ERROR_INVALID_PARAMETER }
     if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
     if want_guid.is_none() && ul_record_handle == 0u32 { return ERROR_INVALID_PARAMETER }
@@ -286,7 +286,7 @@ priv fn bthp_set_service_state_ex(
     dw_flags: u32,
     check_group: u8,
     check_restrict: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(pbtdi_va, 0x10u64) { return ERROR_INVALID_PARAMETER }
     let want_guid: Option<[u8; 16]> = if guid_va == 0u64 {
         .None
@@ -295,7 +295,7 @@ priv fn bthp_set_service_state_ex(
         let .Some(g) = guest_read_guid_bytes(guid_va) else { return ERROR_INVALID_PARAMETER }
         .Some(g)
     }
-    let addr = port_guest_mem.GuestMemSys.rd_u64(pbtdi_va + 8u64)
+    let addr = (win32_rt_base.rd_u64_io(pbtdi_va + 8u64) ?? 0u64)
     bthp_set_service_state_inner(mut state, h_radio, addr, ul_record_handle, want_guid, dw_flags, check_group, check_restrict)
 }
 
@@ -305,16 +305,17 @@ priv fn bt_set_service_state(
     pbtdi_va: u64,
     guid_va: u64,
     dw_flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if guid_va == 0u64 { return ERROR_INVALID_PARAMETER }
     bthp_set_service_state_ex(mut state, h_radio, pbtdi_va, 0u32, guid_va, dw_flags, 0u8, 0u8)
 }
 
 priv fn bthp_cleanup_device_remote_services(mut state: DevStor1State, pbdi_va: u64) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if !readable(pbdi_va, 0x10u64) { return }
-    let addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let addr = (win32_rt_base.rd_u64_io(pbdi_va + 8u64) ?? 0u64)
     let .Ok(list) = bt_collect_installed_services(mut state, addr, true) else { return }
     for i in 0u64..list.len() {
         let _ = bthp_set_service_state_inner(
@@ -376,7 +377,8 @@ priv fn bt_collect_local_services() -> Vec<LocalServiceEntry> needs { DevStor1Ho
 }
 
 priv fn bt_enum_local_services(h_radio: u64, pc_inout_va: u64, out_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if !writable(pc_inout_va, 4u64) { return ERROR_INVALID_PARAMETER }
     if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
@@ -390,7 +392,7 @@ priv fn bt_enum_local_services(h_radio: u64, pc_inout_va: u64, out_va: u64) -> u
         let _ = guest_wr_u32(pc_inout_va, 0u32)
         return ERROR_SUCCESS
     }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(pc_inout_va)
+    let cap = (win32_rt_base.rd_u32_io(pc_inout_va) ?? 0u32)
     let copy_count = if cap < total { cap.to_u64() } else { total.to_u64() }
     if copy_count > 0u64 {
         let .Some(byte_len) = checked_mul64(copy_count, BT_LOCAL_SERVICE_ENTRY_SIZE) else {
@@ -452,7 +454,7 @@ priv fn bt_get_local_service_info(
     guid_va: u64,
     ul_instance: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(guid_va, 16u64) || !writable(out_va, BT_LOCAL_SERVICE_INFO_SIZE.to_u64()) {
         return ERROR_INVALID_PARAMETER
     }
@@ -499,15 +501,15 @@ priv fn bt_set_local_service_info(
     guid_va: u64,
     ul_instance: u32,
     in_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(guid_va, 16u64) || !readable(in_va, BT_LOCAL_SERVICE_INFO_SIZE.to_u64()) {
         return ERROR_INVALID_PARAMETER
     }
     let .Some(guid) = guest_read_guid_bytes(guid_va) else { return ERROR_INVALID_PARAMETER }
     if h_radio != 0u64 { return ERROR_INVALID_HANDLE }
     if ul_instance >= BT_MAX_LOCAL_INSTANCES { return ERROR_INVALID_PARAMETER }
-    let enabled = port_guest_mem.GuestMemSys.rd_u32(in_va) != 0u32
-    let bt_addr = port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64)
+    let enabled = (win32_rt_base.rd_u32_io(in_va) ?? 0u32) != 0u32
+    let bt_addr = (win32_rt_base.rd_u64_io(in_va + 8u64) ?? 0u64)
     let .Some(name_units) = read_wide_z_checked(in_va + 0x10u64, 256u64) else {
         return STRSAFE_E_INSUFFICIENT_BUFFER
     }
@@ -535,7 +537,8 @@ priv fn bt_find_next_open_vcom_inner() -> Option<u32> needs { DevStor1Host } {
 }
 
 priv fn bt_find_next_open_vcom_port(out_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if !writable(out_va, 4u64) { return ERROR_INVALID_PARAMETER }
     match bt_find_next_open_vcom_inner() {
@@ -558,14 +561,15 @@ priv fn bt_install_incoming_com_port_inner(bt_addr: u64, name: [u16], ul_instanc
 }
 
 priv fn bt_install_incoming_com_port(pbdi_va: u64, ul_instance: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if pbdi_va == 0u64 {
         let empty: [u16; 0] = []
         return bt_install_incoming_com_port_inner(0u64, empty, ul_instance)
     }
     if !readable(pbdi_va, BT_DEVICE_INFO_SIZE.to_u64()) { return ERROR_INVALID_PARAMETER }
-    let bt_addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let bt_addr = (win32_rt_base.rd_u64_io(pbdi_va + 8u64) ?? 0u64)
     let .Some(name_units) = read_wide_z_checked(pbdi_va + 0x40u64, BLUETOOTH_MAX_NAME_SIZE) else {
         return STRSAFE_E_INSUFFICIENT_BUFFER
     }
@@ -573,10 +577,11 @@ priv fn bt_install_incoming_com_port(pbdi_va: u64, ul_instance: u32) -> u32 need
 }
 
 priv fn bthp_cleanup_device_local_services(pbdi_va: u64) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if !readable(pbdi_va, 0x10u64) { return }
-    let target_addr = port_guest_mem.GuestMemSys.rd_u64(pbdi_va + 8u64)
+    let target_addr = (win32_rt_base.rd_u64_io(pbdi_va + 8u64) ?? 0u64)
     let entries = bt_collect_local_services()
     let empty: [u16; 0] = []
     for i in 0u64..entries.len() {
@@ -597,16 +602,17 @@ priv fn bthp_cleanup_device_local_services(pbdi_va: u64) needs {
 }
 
 priv fn bt_update_device_record(pbtdi_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if !readable(pbtdi_va, BT_DEVICE_INFO_SIZE.to_u64()) { return ERROR_INVALID_PARAMETER }
-    if port_guest_mem.GuestMemSys.rd_u32(pbtdi_va) != BT_DEVICE_INFO_SIZE {
+    if (win32_rt_base.rd_u32_io(pbtdi_va) ?? 0u32) != BT_DEVICE_INFO_SIZE {
         return ERROR_REVISION_MISMATCH
     }
     let .Some(name_units) = read_wide_z_checked(pbtdi_va + 0x40u64, BLUETOOTH_MAX_NAME_SIZE) else {
         return ERROR_INVALID_PARAMETER
     }
-    let addr = port_guest_mem.GuestMemSys.rd_u64(pbtdi_va + 8u64)
+    let addr = (win32_rt_base.rd_u64_io(pbtdi_va + 8u64) ?? 0u64)
     let dev_path = BTH_DEVICES_KEY_PREFIX.clone()
     dev_path.push("\\")
     dev_path.push(format_bth_addr_key(addr))

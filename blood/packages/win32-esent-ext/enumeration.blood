@@ -31,7 +31,7 @@ priv fn col_is_tagged(def: JetColumnDef) -> bool {
     (def.grbit & COLUMN_TAGGED) != 0u32 || col_is_long(def.coltyp)
 }
 
-priv fn write_enum_elem(addr: u64, id: u32, status: i32, count: u32, data: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_enum_elem(addr: u64, id: u32, status: i32, count: u32, data: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(addr, id)
     let _ = guest_wr_u32(addr + 4u64, status.cast_unsigned())
     let _ = guest_wr_u32(addr + 8u64, count)
@@ -46,7 +46,7 @@ priv fn enum_snapshot(
     count: u32,
     requests_va: u64,
     flags: u32,
-) -> Result<EnumSnapshot, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<EnumSnapshot, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let allowed = ENUM_COPY
         | ENUM_IGNORE_DEFAULT
         | ENUM_PRESENCE
@@ -152,7 +152,7 @@ priv struct GuestArena {
     seen: Set<u64>
 }
 
-priv fn GuestArena.alloc(mut a: GuestArena, len: u64) -> Result<u64, i32> needs { EsentExtHost } {
+priv fn GuestArena.alloc(mut a: GuestArena, len: u64) -> Result<u64, i32> needs { EsentExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok(0u64) }
     if len > std.u32.MAX.to_u64() { return .Err(JET_ERR_OUT_OF_MEMORY) }
     let p = EsentExtHost.call_guest8(a.callback, a.context, 0u64, len, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64
@@ -183,7 +183,7 @@ pub fn api_jet_enumerate_columns(
     context: u64,
     _cb_data_most: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(actual_va, 4u64, 1u64, true) || !valid_array(out_va, 8u64, 1u64, true) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -204,7 +204,7 @@ priv fn enum_emit_snapshot(
     callback: u64,
     context: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let arena = GuestArena { callback, context, allocations: [], seen: Set.new() }
     let out_arr = match arena.alloc(snap.plans.len() * 24u64) {
         .Ok(p) => p
@@ -292,7 +292,7 @@ pub fn api_jet_retrieve_tagged_column_list(
     cap: u32,
     start: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (flags & bitnot_u32(ENUM_COPY | ENUM_IGNORE_DEFAULT | 0x10u32)) != 0u32 {
         return JET_ERR_INVALID_GRBIT
     }
@@ -349,7 +349,7 @@ pub fn enum_record_size(
     out_va: u64,
     flags: u32,
     words: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (flags & bitnot_u32(7u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     if !valid_bytes(out_va, words * 8u64, true) { return JET_ERR_INVALID_PARAMETER }
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }

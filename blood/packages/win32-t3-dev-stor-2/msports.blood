@@ -40,7 +40,7 @@ priv fn comdb_grow_to_fit(mut st: DevStor2State, port_1based: u32) -> bool {
     true
 }
 
-priv fn comdb_open(mut st: DevStor2State, ph_com_db: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn comdb_open(mut st: DevStor2State, ph_com_db: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ph_com_db == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(h) = alloc_comdb_handle(mut st) else { return ERROR_NOT_ENOUGH_MEMORY }
     let _ = st.comdb_handles.insert(h)
@@ -60,7 +60,7 @@ priv fn comdb_get_current_port_usage(
     buffer_size: u32,
     report_type: u32,
     max_ports_reported: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if report_type != CDB_REPORT_BITS && report_type != CDB_REPORT_BYTES {
         return ERROR_INVALID_PARAMETER
     }
@@ -114,7 +114,7 @@ priv fn comdb_claim_next_free_port(
     mut st: DevStor2State,
     h_com_db: u64,
     com_number: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if com_number == 0u64 { return ERROR_INVALID_PARAMETER }
     if !comdb_valid(st, h_com_db) {
         let _ = guest_wr_u32(com_number, 0u32)
@@ -144,7 +144,7 @@ priv fn comdb_claim_port(
     com_number: u32,
     force_claim: i32,
     forced: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if forced != 0u64 {
         let _ = guest_wr_i32(forced, WIN32_FALSE)
     }
@@ -192,7 +192,7 @@ pub fn dispatch_msports(
     mut st: DevStor2State,
     local_id: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match local_id {
         0u64 => comdb_claim_next_free_port(mut st, a.rcx, a.rdx).to_u64()
         1u64 => comdb_claim_port(mut st, a.rcx, low_u32(a.rdx), low_u32(a.r8).cast_signed(), a.r9).to_u64()

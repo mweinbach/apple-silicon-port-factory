@@ -14,7 +14,8 @@ pub const WPCFLAG_NO_RESTRICTION: u32 = 0u32
 pub const WPCFLAG_WEB_SETTING_NOTBLOCKED: u32 = 0u32
 
 priv fn wpc_create_settings(mut state: OsAdmin2State, kind: u32, voff: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let obj = com_alloc_single(mut state, kind, voff, 0u32, 0u64, 0i32)
     if obj != 0u64 {
@@ -29,7 +30,7 @@ priv fn wpc_cf_create_instance(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     if com_lookup(state, this_va).is_none() { return E_INVALIDARG }
@@ -56,7 +57,7 @@ priv fn wpc_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_INVALIDARG }
@@ -74,7 +75,8 @@ priv fn wpc_dll_can_unload_now(state: OsAdmin2State) -> i32 {
 }
 
 priv fn wpc_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match rel_id {
         0u32 => .Some(hresult_to_rax(E_NOTIMPL)) // ApplyParentalControlsW
@@ -86,7 +88,8 @@ priv fn wpc_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Opt
 }
 
 priv fn wpc_dispatch_com(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match tok {
         VT_TOK_WPC_GET_VISIBILITY => {

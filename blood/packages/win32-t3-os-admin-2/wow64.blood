@@ -47,7 +47,8 @@ priv fn wow64_tid() -> u32 needs { OsAdmin2Host } {
 }
 
 priv fn wow64_allocate_temp(mut state: OsAdmin2State, size: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let req = if size == 0u64 { 1u64 } else { size }
     let p = heap_alloc_mem(mut state, req, true)
@@ -80,7 +81,8 @@ priv fn wow64_ldrp_initialize(mut state: OsAdmin2State) needs { OsAdmin2Host } {
 }
 
 priv fn wow64_dispatch_nt_syscall(id: u32, args_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match id {
         SSN_NT_YIELD_EXECUTION => OsAdmin2Host.nt_yield_execution() ?? STATUS_SUCCESS
@@ -111,7 +113,8 @@ priv fn wow64_dispatch_nt_syscall(id: u32, args_va: u64) -> i32 needs {
 }
 
 priv fn wow64_system_service_ex(mut state: OsAdmin2State, num: u32, args_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let table_idx = (num >> 12u32) & 3u32
     let id = num & 0x0FFFu32
@@ -138,7 +141,8 @@ priv fn wow64_alloc_vmem64(
 }
 
 priv fn wow64_shallow_size_t_32to64(out_va: u64, src_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || src_va == 0u64 { return 0u64 }
     let .Some(v) = guest_rd_u32(src_va) else { return 0u64 }
@@ -147,7 +151,8 @@ priv fn wow64_shallow_size_t_32to64(out_va: u64, src_va: u64) -> u64 needs {
 }
 
 priv fn wow64_shallow_size_t_64to32(out_va: u64, src_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || src_va == 0u64 { return 0u64 }
     let .Some(v) = guest_rd_u64(src_va) else { return 0u64 }
@@ -157,7 +162,8 @@ priv fn wow64_shallow_size_t_64to32(out_va: u64, src_va: u64) -> u64 needs {
 }
 
 priv fn wow64_thunk_oa32_to_64(mut state: OsAdmin2State, oa32_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if oa32_va == 0u64 { return 0u64 }
     let .Some(len) = guest_rd_u32(oa32_va) else { return 0u64 }
@@ -196,7 +202,8 @@ priv fn wow64_thunk_oa32_to_64(mut state: OsAdmin2State, oa32_va: u64) -> u64 ne
 }
 
 priv fn wow64_thunk_qos32_to_64(mut state: OsAdmin2State, qos32_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if qos32_va == 0u64 { return 0u64 }
     let bytes = guest_read_bytes(qos32_va, 12u64)
@@ -207,7 +214,7 @@ priv fn wow64_thunk_qos32_to_64(mut state: OsAdmin2State, qos32_va: u64) -> u64 
     dst
 }
 
-priv fn wow64_init_scratch_ctx32(mut state: OsAdmin2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wow64_init_scratch_ctx32(mut state: OsAdmin2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ctx = priv_alloc_zero(mut state, WOW64_CTX_SIZE)
     if ctx == 0u64 { return 0u64 }
     let _ = guest_wr_u32(ctx, CONTEXT_I386_ALL)
@@ -217,7 +224,8 @@ priv fn wow64_init_scratch_ctx32(mut state: OsAdmin2State) -> u64 needs { port_g
 }
 
 priv fn wow64_apc_routine(mut state: OsAdmin2State, arg1: u64, arg2: u64, arg3: u64) needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let ctx = wow64_init_scratch_ctx32(mut state)
     if ctx == 0u64 { return }
@@ -233,7 +241,8 @@ priv fn wow64_apc_routine(mut state: OsAdmin2State, arg1: u64, arg2: u64, arg3: 
 }
 
 priv fn wow64_raise_exception(mut state: OsAdmin2State, code: i32, rec_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if rec_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let ctx = wow64_init_scratch_ctx32(mut state)
@@ -311,7 +320,8 @@ priv fn wow64_raise_exception(mut state: OsAdmin2State, code: i32, rec_va: u64) 
 }
 
 priv fn wow64_dispatch(mut state: OsAdmin2State, name: str, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match name {
         "Wow64AllocThreadHeap" | "Wow64AllocateHeap" => {

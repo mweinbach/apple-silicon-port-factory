@@ -23,7 +23,7 @@ priv fn halloc_page_aligned(
     (raw + 4095u64) & (4095u64 ^ std.u64.MAX)
 }
 
-priv fn hcstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn hcstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     b.push(0u8)
     let p = halloc(mut h, b.len())
@@ -31,20 +31,20 @@ priv fn hcstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_
     p
 }
 
-priv fn hwstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn hwstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = win32_rt_base.utf8_to_utf16le_z(s)
     let p = halloc(mut h, b.len())
     let _ = guest_write_bytes(p, b.view_of())
     p
 }
 
-priv fn hbytes(mut h: win32_rt_base.GuestHeap, b: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn hbytes(mut h: win32_rt_base.GuestHeap, b: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = halloc(mut h, b.len())
     let _ = guest_write_bytes(p, b)
     p
 }
 
-priv fn hu32(mut h: win32_rt_base.GuestHeap, v: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn hu32(mut h: win32_rt_base.GuestHeap, v: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = halloc(mut h, 4u64)
     let _ = guest_wr_u32(p, v)
     p
@@ -58,7 +58,7 @@ priv fn jcall(
     mut st: EsentExtState,
     name: str,
     args: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let va = va_of(name)
     assert va != 0u64
     let rcx = if args.len() > 0u64 { args[0u64] } else { 0u64 }
@@ -73,7 +73,7 @@ priv fn jcall(
         }
         frame
     } else { 0u64 }
-    let res = dispatch_host_call_with_host(mut st, va, rcx, rdx, r8, r9, rsp)
+    let res = dispatch_va_with_host_io(mut st, va, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
     if rsp != 0u64 {
         free_temp_va(mut st, rsp)
     }
@@ -88,13 +88,13 @@ priv fn jcall_unavail(
     mut st: EsentExtState,
     name: str,
     args: [u64],
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     provide { EsentExtHost.Unavailable } {
         jcall(mut st, name, args)
     }
 }
 
-priv fn write_coldef_buf(p: u64, coltyp: u32, cp: u16, cb_max: u32, grbit: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn write_coldef_buf(p: u64, coltyp: u32, cp: u16, cb_max: u32, grbit: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(p, 28u32)
     let _ = guest_wr_u32(p + 4u64, 0u32)
     let _ = guest_wr_u32(p + 8u64, coltyp)
@@ -111,7 +111,7 @@ priv fn open_basic_env(
     mut h: win32_rt_base.GuestHeap,
     inst_name: str,
     db_path: str,
-) -> (u64, u64, u32) needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> (u64, u64, u32) needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let p_inst = halloc(mut h, 8u64)
     let nm = hcstr(mut h, inst_name)
     assert jcall(mut st, "JetCreateInstanceA", [p_inst, nm]) == 0i32
@@ -234,7 +234,7 @@ test "register_exports validates bounds preserves concrete and upgrades placehol
 // ---------------------------------------------------------------------------
 
 test "state lifecycle destroy is idempotent and releases catalog pool" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try new()) else { assert false; return }
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             st.destroy()
@@ -292,7 +292,7 @@ test "state lifecycle destroy is idempotent and releases catalog pool" {
 // ---------------------------------------------------------------------------
 
 test "instances system params resource params and sessions with unaligned outputs" {
-    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, EsentExtHost.Unavailable } {
         let .Ok(st) = (try new()) else { assert false; return }
         defer st.destroy()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
@@ -367,7 +367,7 @@ test "instances system params resource params and sessions with unaligned output
 // ---------------------------------------------------------------------------
 
 test "crud batch columns long values multi values and metadata queries" {
-    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, EsentExtHost.Unavailable } {
         let .Ok(st) = (try new()) else { assert false; return }
         defer st.destroy()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
@@ -490,7 +490,7 @@ test "crud batch columns long values multi values and metadata queries" {
 // ---------------------------------------------------------------------------
 
 test "indexes navigation seek range bookmarks and positions" {
-    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, EsentExtHost.Unavailable } {
         let .Ok(st) = (try new()) else { assert false; return }
         defer st.destroy()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
@@ -589,7 +589,7 @@ test "indexes navigation seek range bookmarks and positions" {
 // ---------------------------------------------------------------------------
 
 test "schema ddl combined create temporary tables intersect and convert ddl" {
-    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, EsentExtHost.Unavailable } {
         let .Ok(st) = (try new()) else { assert false; return }
         defer st.destroy()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
@@ -707,7 +707,7 @@ test "schema ddl combined create temporary tables intersect and convert ddl" {
 // ---------------------------------------------------------------------------
 
 test "transactions savepoints conflict isolation autoinc lock and escrow" {
-    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, EsentExtHost.Unavailable } {
         let .Ok(st) = (try new()) else { assert false; return }
         defer st.destroy()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
@@ -790,7 +790,7 @@ test "transactions savepoints conflict isolation autoinc lock and escrow" {
 // ---------------------------------------------------------------------------
 
 test "database sizing file info instance info and free buffer" {
-    provide { port_guest_mem.GuestMemSys, EsentExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, EsentExtHost.Unavailable } {
         let .Ok(st) = (try new()) else { assert false; return }
         defer st.destroy()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }

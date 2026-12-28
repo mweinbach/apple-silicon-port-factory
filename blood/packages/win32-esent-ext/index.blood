@@ -308,7 +308,7 @@ priv fn parse_index_parts(
     key_va: u64,
     cb: u32,
     wide: bool,
-) -> Result<Vec<IndexPart>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<Vec<IndexPart>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if cb < 4u32 || cb > 8192u32 || (wide && (cb % 2u32) != 0u32) || !valid_bytes(key_va, cb.to_u64(), false) {
         return .Err(JET_ERR_INDEX_INVALID_DEF)
     }
@@ -378,7 +378,7 @@ priv fn build_index_def(
     id: u32,
     req: CreateIndexReq,
     wide: bool,
-) -> Result<JetIndex, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<JetIndex, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let name = match object_name(req.name, wide) {
         .Ok(n) => n
         .Err(e) => return .Err(e)
@@ -449,7 +449,7 @@ priv fn build_index_def(
     .Ok(move idx)
 }
 
-priv fn read_create_req(src: u64, stride: u64) -> CreateIndexReq needs { port_guest_mem.GuestMemSys } {
+priv fn read_create_req(src: u64, stride: u64) -> CreateIndexReq needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     CreateIndexReq {
         cb: guest_rd_u32(src) ?? 0u32,
         name: guest_rd_u64(src + 8u64) ?? 0u64,
@@ -472,7 +472,7 @@ priv fn index_create_batch_on_table(
     count: u32,
     latest: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if count == 0u32 || !valid_bytes(reqs_va, 4u64, false) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -526,7 +526,7 @@ pub fn index_create_one(
     cb: u32,
     density: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let taken = match take_table_mut(mut st, sid, tid) {
         .Ok(t) => t
         .Err(e) => return e
@@ -571,7 +571,7 @@ priv fn index_create_batch(
     count: u32,
     latest: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let taken = match take_table_mut(mut st, sid, tid) {
         .Ok(t) => t
         .Err(e) => return e
@@ -587,7 +587,7 @@ pub fn index_delete(
     tid: u64,
     name_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let name = match object_name(name_va, wide) { .Ok(n) => n, .Err(e) => return e }
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
     let pos_opt: Option<u64> = .None
@@ -626,7 +626,7 @@ pub fn index_select(
     index_id_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (flags & bitnot_u32(2u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
     let target_sec: Option<u32> = .None
@@ -711,7 +711,7 @@ pub fn index_current(
     buf_va: u64,
     count: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
     let sec: Option<u32> = if st.cursors.get_view(tid) is .Some(c) { c.nav.secondary } else { .None }
     let name = if table_index_pos(taken.table, sec) is .Some(p) {
@@ -724,9 +724,9 @@ pub fn index_current(
         return JET_ERR_INVALID_PARAMETER
     }
     if wide {
-        let _ = (try win32_rt_base.write_wstr_u16_trunc(buf_va, count.to_u64(), name)).is_ok()
+        guest_write_wstr_trunc(buf_va, count.to_u64(), name)
     } else {
-        let _ = (try win32_rt_base.write_cstr_u8_trunc(buf_va, count.to_u64(), name)).is_ok()
+        guest_write_cstr_trunc(buf_va, count.to_u64(), name)
     }
     JET_ERR_SUCCESS
 }
@@ -740,7 +740,7 @@ priv fn index_get_info_on_table(
     bytes: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if level == 7u32 {
         return jet_info_out_u32(out_va, bytes, table.indexes.len().to_u32())
     }
@@ -789,7 +789,7 @@ pub fn index_get_table_info(
     bytes: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
     let rc = index_get_info_on_table(mut st, sid, taken.table, name_va, out_va, bytes, level, wide)
     put_table(mut st, move taken)
@@ -806,7 +806,7 @@ pub fn index_get_named_info(
     bytes: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let tkey = match object_name(table_name_va, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
     let db_key = match session_db_key(st, sid, dbid) { .Ok(k) => k, .Err(e) => return e }
     let cat_id = match active_cat_id(st, sid) { .Ok(c) => c, .Err(e) => return e }

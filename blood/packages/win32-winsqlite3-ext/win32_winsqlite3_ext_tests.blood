@@ -40,7 +40,7 @@ priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
 }
 
-priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     if !raw.is_empty() {
         let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
@@ -59,7 +59,7 @@ priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
     let _ = (try port_guest_mem.write_from(va, raw.view_of())).is_ok()
 }
 
-priv fn t_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     for i in 0u64..1024u64 {
         let b = guest_rd_u8(va + i) ?? 0u8
@@ -69,7 +69,7 @@ priv fn t_rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     bytes_to_utf8_lossy(out.view_of())
 }
 
-priv fn t_rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out = std.bytes.Bytes.new()
     for i in 0u64..512u64 {
         let u = guest_rd_u16(va + i * 2u64) ?? 0u16
@@ -151,7 +151,7 @@ priv struct MockState {
     file_ctrl_native_ret: u64 = 0u64
 }
 
-priv layer MockSqlHost(move ms: std.sync.Shared<std.sync.Mutex<MockState>>): Winsqlite3Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockSqlHost(move ms: std.sync.Shared<std.sync.Mutex<MockState>>): Winsqlite3Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn check_guest_range(addr: u64, len: u64, _write: bool) -> Option<bool> {
         if addr == 0u64 { return .Some(false) }
         if addr >= MOCK_DENIED_LO && addr < MOCK_DENIED_HI { return .Some(false) }
@@ -521,7 +521,7 @@ test "winsqlite3 catalog registration data exports and idempotent destroy" {
     assert is_dispatch_va(VFS_UTIL_RANDOM_VA)
     assert is_dispatch_va(VFS_UTIL_TIME64_VA)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try new() else {
             assert false
             return
@@ -576,7 +576,7 @@ test "winsqlite3 catalog registration data exports and idempotent destroy" {
 }
 
 test "winsqlite3 fail closed defaults errstr and allocator" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let .Ok(st) = try new() else {
@@ -661,7 +661,7 @@ test "winsqlite3 fail closed defaults errstr and allocator" {
 }
 
 test "winsqlite3 string helpers printf varargs and win32 codecs" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let .Ok(st) = try new() else {
@@ -768,7 +768,7 @@ test "winsqlite3 string helpers printf varargs and win32 codecs" {
 }
 
 test "winsqlite3 xmm f64 abi and mock host engine lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let fake_db = buf + 4096u64
@@ -942,7 +942,7 @@ test "winsqlite3 xmm f64 abi and mock host engine lifecycle" {
 }
 
 test "winsqlite3 vfs vtab and rtree validation and callbacks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let fake_db = buf + 4096u64

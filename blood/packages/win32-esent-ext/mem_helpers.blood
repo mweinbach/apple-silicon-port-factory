@@ -79,64 +79,91 @@ pub fn is_valid_page_size(sz: u64) -> bool {
 // Unaligned-safe `port_guest_mem` reads & writes (align 1)
 // ---------------------------------------------------------------------------
 
-pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u8(addr)).ok()
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u16(addr)).ok()
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u32(addr)).ok()
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.rd_u64(addr)).ok()
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
 }
 
-pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(addr, v)
 }
 
-pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return true }
-    (try port_guest_mem.zero(addr, len)).is_ok()
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.zero_io(addr, len)
 }
 
-pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    if src.len() == 0u64 { return true }
-    (try port_guest_mem.write_from(addr, src)).is_ok()
+pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.write_bytes_io(addr, src)
 }
 
-pub fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return .Some([]) }
-    let out = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(addr, mut out.view_of_mut())).is_err() {
-        return .None
+pub fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(addr, len)
+}
+
+pub fn guest_write_wstr_trunc(addr: u64, cap_units: u64, text: str) needs { win32_rt_base.GuestIo } {
+    if addr == 0u64 || cap_units == 0u64 { return }
+    let encoded = win32_rt_base.utf8_to_utf16le(text)
+    let total_units = encoded.len() / 2u64
+    let max_payload = cap_units - 1u64
+    let take_units = if total_units <= max_payload { total_units } else { max_payload }
+    if take_units > 0u64 && take_units < total_units {
+        let last_unit = std.bytes.load_u16_le(encoded.view_of(), (take_units - 1u64) * 2u64)
+        if last_unit >= 0xD800u16 && last_unit <= 0xDBFFu16 {
+            take_units -= 1u64
+        }
     }
-    .Some(move out)
+    let out = std.bytes.Bytes.with_capacity((take_units + 1u64) * 2u64)
+    if take_units > 0u64 {
+        out.push_bytes(encoded.view_of()[0u64..(take_units * 2u64)])
+    }
+    out.push_u16_le(0u16)
+    let _ = win32_rt_base.write_bytes_io(addr, out.view_of())
 }
 
-pub fn valid_bytes(addr: u64, bytes: u64, write: bool) -> bool needs { EsentExtHost } {
+pub fn guest_write_cstr_trunc(addr: u64, cap_bytes: u64, text: str) needs { win32_rt_base.GuestIo } {
+    if addr == 0u64 || cap_bytes == 0u64 { return }
+    let n = text.len()
+    let max_payload = cap_bytes - 1u64
+    let cut = if n <= max_payload { n } else { text.floor_char_boundary(max_payload) }
+    let out = std.bytes.Bytes.with_capacity(cut + 1u64)
+    if cut > 0u64 {
+        let prefix = std.bytes.of_str(text[0u64..cut])
+        out.push_bytes(prefix.view_of())
+    }
+    out.push_byte(0u8)
+    let _ = win32_rt_base.write_bytes_io(addr, out.view_of())
+}
+
+pub fn valid_bytes(addr: u64, bytes: u64, write: bool) -> bool needs { EsentExtHost, win32_rt_base.GuestIo } {
     if bytes == 0u64 { return true }
     if addr == 0u64 { return false }
-    !EsentExtHost.guest_inaccessible(addr, bytes, write)
+    !EsentExtHost.guest_inaccessible(addr, bytes, write) && win32_rt_base.GuestIo.probe(addr, bytes, write)
 }
 
-pub fn valid_array(addr: u64, elem_size: u64, count: u64, write: bool) -> bool needs { EsentExtHost } {
+pub fn valid_array(addr: u64, elem_size: u64, count: u64, write: bool) -> bool needs { EsentExtHost, win32_rt_base.GuestIo } {
     let .Some(n) = checked_mul_u64(count, elem_size) else { return false }
     valid_bytes(addr, n, write)
 }
@@ -145,7 +172,7 @@ pub fn valid_array(addr: u64, elem_size: u64, count: u64, write: bool) -> bool n
 // `JET_COLUMNDEF` and `JetObjectInfo` unaligned guest read/write
 // ---------------------------------------------------------------------------
 
-pub fn read_columndef(addr: u64) -> Option<JetColumnDef> needs { port_guest_mem.GuestMemSys } {
+pub fn read_columndef(addr: u64) -> Option<JetColumnDef> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cb_struct = guest_rd_u32(addr) ?? return .None
     let columnid = guest_rd_u32(addr + 4u64) ?? return .None
     let coltyp = guest_rd_u32(addr + 8u64) ?? return .None
@@ -158,7 +185,7 @@ pub fn read_columndef(addr: u64) -> Option<JetColumnDef> needs { port_guest_mem.
     .Some(JetColumnDef { cb_struct, columnid, coltyp, w_country, langid, cp, w_collate, cb_max, grbit })
 }
 
-pub fn write_columndef(addr: u64, def: JetColumnDef) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn write_columndef(addr: u64, def: JetColumnDef) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, def.cb_struct)
         && guest_wr_u32(addr + 4u64, def.columnid)
         && guest_wr_u32(addr + 8u64, def.coltyp)
@@ -177,7 +204,7 @@ pub fn write_object_info(
     flags: u32,
     records: u32,
     pages: u32,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, 40u32)
         && guest_wr_u32(addr + 4u64, objtyp)
         && guest_wr_u64(addr + 8u64, 0u64)
@@ -188,7 +215,7 @@ pub fn write_object_info(
         && guest_wr_u32(addr + 36u64, pages)
 }
 
-pub fn jet_info_out_u16(dst: u64, cb: u32, v: u16) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+pub fn jet_info_out_u16(dst: u64, cb: u32, v: u16) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if dst == 0u64 { return JET_ERR_INVALID_PARAMETER }
     if cb < 2u32 { return JET_ERR_INVALID_BUFFER_SIZE }
     if !valid_bytes(dst, 2u64, true) { return JET_ERR_INVALID_PARAMETER }
@@ -196,7 +223,7 @@ pub fn jet_info_out_u16(dst: u64, cb: u32, v: u16) -> i32 needs { port_guest_mem
     JET_ERR_SUCCESS
 }
 
-pub fn jet_info_out_u32(dst: u64, cb: u32, v: u32) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+pub fn jet_info_out_u32(dst: u64, cb: u32, v: u32) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if dst == 0u64 { return JET_ERR_INVALID_PARAMETER }
     if cb < 4u32 { return JET_ERR_INVALID_BUFFER_SIZE }
     if !valid_bytes(dst, 4u64, true) { return JET_ERR_INVALID_PARAMETER }
@@ -204,7 +231,7 @@ pub fn jet_info_out_u32(dst: u64, cb: u32, v: u32) -> i32 needs { port_guest_mem
     JET_ERR_SUCCESS
 }
 
-pub fn jet_info_out_bytes(dst: u64, cb: u32, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+pub fn jet_info_out_bytes(dst: u64, cb: u32, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if dst == 0u64 { return JET_ERR_INVALID_PARAMETER }
     if cb.to_u64() < data.len() { return JET_ERR_INVALID_BUFFER_SIZE }
     if !valid_bytes(dst, data.len(), true) { return JET_ERR_INVALID_PARAMETER }
@@ -233,14 +260,14 @@ pub fn read_terminated_text(
     addr: u64,
     wide: bool,
     max_units: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || max_units == 0u64 { return .None }
     let unit_sz = if wide { 2u64 } else { 1u64 }
     let raw: Vec<u8> = []
     for i in 0u64..max_units {
         let off = i * unit_sz
         let .Some(p) = checked_add_u64(addr, off) else { return .None }
-        if EsentExtHost.guest_inaccessible(p, unit_sz, false) { return .None }
+        if !valid_bytes(p, unit_sz, false) { return .None }
         if wide {
             let u = guest_rd_u16(p) ?? return .None
             if u == 0u16 {
@@ -263,13 +290,13 @@ pub fn read_z_lossy(
     addr: u64,
     wide: bool,
     max_units: u64,
-) -> str needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> str needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || max_units == 0u64 { return "" }
     let unit_sz = if wide { 2u64 } else { 1u64 }
     let raw: Vec<u8> = []
     for i in 0u64..max_units {
         let .Some(p) = checked_add_u64(addr, i * unit_sz) else { break }
-        if EsentExtHost.guest_inaccessible(p, unit_sz, false) { break }
+        if !valid_bytes(p, unit_sz, false) { break }
         if wide {
             let .Some(u) = guest_rd_u16(p) else { break }
             if u == 0u16 { break }
@@ -347,7 +374,7 @@ priv fn read_object_name(
     ptr: u64,
     wide: bool,
     allow_empty: bool,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(JET_ERR_INVALID_PARAMETER) }
     let .Some(value) = read_terminated_text(ptr, wide, 65u64) else {
         return .Err(JET_ERR_INVALID_NAME)
@@ -378,7 +405,7 @@ priv fn read_object_name(
     .Ok(value)
 }
 
-pub fn object_name(ptr: u64, wide: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+pub fn object_name(ptr: u64, wide: bool) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     read_object_name(ptr, wide, false)
 }
 
@@ -388,7 +415,7 @@ pub fn jet_name_out(
     cb: u32,
     name: str,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if dst == 0u64 { return JET_ERR_INVALID_PARAMETER }
     let raw = text_z(name, wide)
     if cb.to_u64() < raw.len() { return JET_ERR_BUFFER_TOO_SMALL }
@@ -443,7 +470,7 @@ pub fn write_szz_out(
     pcb_actual: u64,
     items: [str],
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if pcb_actual != 0u64 && !valid_array(pcb_actual, 4u64, 1u64, true) {
         return JET_ERR_INVALID_PARAMETER
     }

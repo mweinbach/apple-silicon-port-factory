@@ -338,7 +338,7 @@ priv fn dispatch_export_id(
     mut st: DevStor2State,
     id: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if id < 29u64 { return dispatch_fltlib(id, a) }
     if id < 70u64 { return dispatch_ktmw32(mut st, id - 29u64, a) }
     if id < 81u64 { return dispatch_msports(mut st, id - 70u64, a) }
@@ -349,13 +349,23 @@ priv fn dispatch_export_id(
     dispatch_wofutil(id - 173u64, a)
 }
 
+pub fn dispatch_by_id_with_host_io(
+    mut st: DevStor2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
+    if st.destroyed || id >= EXPORT_COUNT { return .None }
+    .Some(dispatch_export_id(mut st, id, a))
+}
+
 pub fn dispatch_by_id_with_host(
     mut st: DevStor2State,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
-    if st.destroyed || id >= EXPORT_COUNT { return .None }
-    .Some(dispatch_export_id(mut st, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 pub fn dispatch_by_id(
@@ -368,7 +378,7 @@ pub fn dispatch_by_id(
     }
 }
 
-priv fn read_guid_arg(addr: u64) -> Result<[u8; 16], u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+priv fn read_guid_arg(addr: u64) -> Result<[u8; 16], u32> needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !host_accessible(addr, GUID_SIZE, false) { return .Err(ERROR_NOACCESS) }
     let .Some(g) = read_guid(addr) else { return .Err(ERROR_NOACCESS) }
@@ -379,7 +389,7 @@ priv fn dispatch_internal_w25(
     mut st: DevStor2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => scheme_active_guid(st, a.rcx, a.rdx).to_u64()
         1u64 => scheme_index(st, .Ac, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64)).to_u64()
@@ -408,13 +418,13 @@ priv fn dispatch_internal_w25(
     }
 }
 
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut st: DevStor2State,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if base == DISPATCH_BASE && stride == DISPATCH_STRIDE && is_internal_w25_va(va) {
         let slot = (va - INTERNAL_W25_BASE) / DISPATCH_STRIDE
@@ -422,6 +432,18 @@ pub fn dispatch_va_at_with_host(
     }
     let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
     .Some(dispatch_export_id(mut st, id, a))
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: DevStor2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 pub fn dispatch_va_at(
@@ -436,12 +458,22 @@ pub fn dispatch_va_at(
     }
 }
 
+pub fn dispatch_va_with_host_io(
+    mut st: DevStor2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut st: DevStor2State,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 pub fn dispatch_va(

@@ -295,7 +295,7 @@ pub fn is_valid_dsn_str(dsn: str) -> bool {
     true
 }
 
-priv fn write_multistring_a(items: [str], buf: u64, cap: u16, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_multistring_a(items: [str], buf: u64, cap: u16, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.Bytes.new()
     for i in 0u64..items.len() {
         raw.push_str(items[i])
@@ -326,7 +326,7 @@ priv fn write_multistring_a(items: [str], buf: u64, cap: u16, out_len: u64) -> i
     WIN32_TRUE
 }
 
-priv fn write_multistring_w(items: [str], buf: u64, cap: u16, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_multistring_w(items: [str], buf: u64, cap: u16, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units: Vec<u16> = Vec.new()
     for i in 0u64..items.len() {
         let u = str_to_utf16(items[i])
@@ -358,7 +358,7 @@ priv fn write_multistring_w(items: [str], buf: u64, cap: u16, out_len: u64) -> i
     WIN32_TRUE
 }
 
-priv fn parse_double_nul_a(p: u64) -> Vec<(str, str)> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+priv fn parse_double_nul_a(p: u64) -> Vec<(str, str)> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let out: Vec<(str, str)> = Vec.new()
     if p == 0u64 { return move out }
     let off: u64 = 0u64
@@ -385,7 +385,7 @@ priv fn parse_double_nul_a(p: u64) -> Vec<(str, str)> needs { port_guest_mem.Gue
     move out
 }
 
-priv fn parse_double_nul_w(p: u64) -> Vec<(str, str)> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+priv fn parse_double_nul_w(p: u64) -> Vec<(str, str)> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let out: Vec<(str, str)> = Vec.new()
     if p == 0u64 { return move out }
     let off: u64 = 0u64
@@ -424,7 +424,7 @@ pub fn api_sql_installer_error_w(
     lpsz_msg: u64,
     cb_max: u16,
     pcb_msg: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if i_error == 0u16 { return SQL_ERROR }
     let idx = (i_error - 1u16).to_u64()
     if idx >= st.config.errors.len() {
@@ -456,7 +456,7 @@ pub fn api_sql_installer_error_a(
     lpsz_msg: u64,
     cb_max: u16,
     pcb_msg: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys } {
+) -> i16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if i_error == 0u16 { return SQL_ERROR }
     let idx = (i_error - 1u16).to_u64()
     if idx >= st.config.errors.len() {
@@ -483,7 +483,7 @@ pub fn api_sql_post_installer_error_w(
     mut st: OdbcExtState,
     code: u32,
     sz_msg: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let msg = if sz_msg == 0u64 { "" } else { read_wide_z(sz_msg, 4096u64) }
     if st.config.errors.len() == MAX_INSTALLER_ERRORS { return SQL_SUCCESS_WITH_INFO }
     cfg_push_error(mut st.config, code, msg)
@@ -494,14 +494,14 @@ pub fn api_sql_post_installer_error_a(
     mut st: OdbcExtState,
     code: u32,
     sz_msg: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let msg = if sz_msg == 0u64 { "" } else { read_ansi_z(sz_msg, 4096u64) }
     if st.config.errors.len() == MAX_INSTALLER_ERRORS { return SQL_SUCCESS_WITH_INFO }
     cfg_push_error(mut st.config, code, msg)
     SQL_SUCCESS
 }
 
-pub fn api_sql_get_config_mode(mut st: OdbcExtState, pw_mode: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_sql_get_config_mode(mut st: OdbcExtState, pw_mode: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if pw_mode != 0u64 { let _ = wr_u16(pw_mode, st.config.config_mode) }
     WIN32_TRUE
@@ -517,14 +517,14 @@ pub fn api_sql_set_config_mode(mut st: OdbcExtState, mode: u16) -> i32 {
     WIN32_FALSE
 }
 
-pub fn api_sql_valid_dsn_a(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_valid_dsn_a(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if lpsz_dsn == 0u64 { return WIN32_FALSE }
     let bytes = read_ansi_bytes_z(lpsz_dsn, 33u64)
     if bytes.len() <= 32u64 && is_valid_dsn_str(utf8_lossy(bytes.view_of())) { WIN32_TRUE } else { WIN32_FALSE }
 }
 
-pub fn api_sql_valid_dsn_w(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_valid_dsn_w(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if lpsz_dsn == 0u64 { return WIN32_FALSE }
     let s = read_wide_z(lpsz_dsn, 33u64)
@@ -536,7 +536,7 @@ pub fn api_sql_get_installed_drivers_a(
     buf: u64,
     cb_max: u16,
     pcb_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if buf == 0u64 || cb_max == 0u16 {
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length")
@@ -551,7 +551,7 @@ pub fn api_sql_get_installed_drivers_w(
     buf: u64,
     cb_max: u16,
     pcb_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if buf == 0u64 || cb_max == 0u16 {
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length")
@@ -567,7 +567,7 @@ pub fn api_sql_write_private_profile_string_a(
     lpsz_entry: u64,
     lpsz_val: u64,
     lpsz_file: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if lpsz_sec == 0u64 {
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL section")
@@ -587,7 +587,7 @@ pub fn api_sql_write_private_profile_string_w(
     lpsz_entry: u64,
     lpsz_val: u64,
     lpsz_file: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if lpsz_sec == 0u64 {
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL section")
@@ -647,7 +647,7 @@ priv fn write_profile_result_a(
     res: ProfileQuery,
     ret_buf: u64,
     cb_ret: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match res {
         .List(list) => {
             let cap_u = min_i32(cb_ret, std.u16.MAX.to_i32()).cast_unsigned().to_u16()
@@ -672,7 +672,7 @@ priv fn write_profile_result_w(
     res: ProfileQuery,
     ret_buf: u64,
     cb_ret: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match res {
         .List(list) => {
             let cap_u = min_i32(cb_ret, std.u16.MAX.to_i32()).cast_unsigned().to_u16()
@@ -703,7 +703,7 @@ pub fn api_sql_get_private_profile_string_a(
     ret_buf: u64,
     cb_ret: i32,
     lpsz_file: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if ret_buf == 0u64 || cb_ret <= 0i32 { return 0i32 }
     let sec: Option<str> = if lpsz_sec != 0u64 { .Some(read_ansi_z(lpsz_sec, 1024u64)) } else { .None }
     let entry: Option<str> = if lpsz_entry != 0u64 { .Some(read_ansi_z(lpsz_entry, 1024u64)) } else { .None }
@@ -721,7 +721,7 @@ pub fn api_sql_get_private_profile_string_w(
     ret_buf: u64,
     cb_ret: i32,
     lpsz_file: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if ret_buf == 0u64 || cb_ret <= 0i32 { return 0i32 }
     let sec: Option<str> = if lpsz_sec != 0u64 { .Some(read_wide_z(lpsz_sec, 1024u64)) } else { .None }
     let entry: Option<str> = if lpsz_entry != 0u64 { .Some(read_wide_z(lpsz_entry, 1024u64)) } else { .None }
@@ -742,7 +742,7 @@ priv fn write_dsn_to_ini_impl(mut st: OdbcExtState, dsn: str, driver: str) -> i3
     WIN32_TRUE
 }
 
-pub fn api_sql_write_dsn_to_ini_w(mut st: OdbcExtState, lpsz_dsn: u64, lpsz_drv: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_write_dsn_to_ini_w(mut st: OdbcExtState, lpsz_dsn: u64, lpsz_drv: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_dsn == 0u64 || lpsz_drv == 0u64 {
         cfg_clear_errors(mut st.config)
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Invalid DSN or driver")
@@ -751,7 +751,7 @@ pub fn api_sql_write_dsn_to_ini_w(mut st: OdbcExtState, lpsz_dsn: u64, lpsz_drv:
     write_dsn_to_ini_impl(mut st, read_wide_z(lpsz_dsn, 256u64), read_wide_z(lpsz_drv, 256u64))
 }
 
-pub fn api_sql_write_dsn_to_ini_a(mut st: OdbcExtState, lpsz_dsn: u64, lpsz_drv: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_write_dsn_to_ini_a(mut st: OdbcExtState, lpsz_dsn: u64, lpsz_drv: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_dsn == 0u64 || lpsz_drv == 0u64 {
         cfg_clear_errors(mut st.config)
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "Invalid DSN or driver")
@@ -771,7 +771,7 @@ priv fn remove_dsn_impl(mut st: OdbcExtState, dsn: str) -> i32 {
     WIN32_TRUE
 }
 
-pub fn api_sql_remove_dsn_from_ini_w(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_remove_dsn_from_ini_w(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_dsn == 0u64 {
         cfg_clear_errors(mut st.config)
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_DSN, "NULL DSN")
@@ -780,7 +780,7 @@ pub fn api_sql_remove_dsn_from_ini_w(mut st: OdbcExtState, lpsz_dsn: u64) -> i32
     remove_dsn_impl(mut st, read_wide_z(lpsz_dsn, 256u64))
 }
 
-pub fn api_sql_remove_dsn_from_ini_a(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_remove_dsn_from_ini_a(mut st: OdbcExtState, lpsz_dsn: u64) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_dsn == 0u64 { return WIN32_FALSE }
     remove_dsn_impl(mut st, read_ansi_z(lpsz_dsn, 256u64))
 }
@@ -841,7 +841,7 @@ pub fn api_sql_config_data_source_w(
     f_request: u16,
     lpsz_drv: u64,
     lpsz_attrs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_drv == 0u64 {
         cfg_clear_errors(mut st.config)
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL driver")
@@ -858,7 +858,7 @@ pub fn api_sql_config_data_source_a(
     f_request: u16,
     lpsz_drv: u64,
     lpsz_attrs: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_drv == 0u64 {
         cfg_clear_errors(mut st.config)
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL driver")
@@ -895,7 +895,7 @@ pub fn api_sql_install_driver_ex_w(
     pcb_out: u64,
     _f_request: u16,
     lpdw_usage: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_drv == 0u64 {
         cfg_clear_errors(mut st.config)
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL driver")
@@ -927,7 +927,7 @@ pub fn api_sql_install_driver_ex_a(
     pcb_out: u64,
     _f_request: u16,
     lpdw_usage: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_drv == 0u64 { return WIN32_FALSE }
     let parts = parse_double_nul_a(lpsz_drv)
     let .Some(usage) = install_driver_ex_core(mut st, parts.view_of()) else { return WIN32_FALSE }
@@ -941,7 +941,7 @@ pub fn api_sql_install_driver_ex_a(
     WIN32_TRUE
 }
 
-priv fn remove_driver_impl(mut st: OdbcExtState, name: str, lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn remove_driver_impl(mut st: OdbcExtState, name: str, lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     let .Some(cur) = st.config.driver_usage.lookup(name) else {
         cfg_push_error(mut st.config, ODBC_ERROR_COMPONENT_NOT_FOUND, "Driver not found")
@@ -964,7 +964,7 @@ pub fn api_sql_remove_driver_w(
     lpsz_drv: u64,
     _f_remove_dsn: i32,
     lpdw_usage: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_drv == 0u64 {
         cfg_clear_errors(mut st.config)
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_STR, "NULL driver")
@@ -978,7 +978,7 @@ pub fn api_sql_remove_driver_a(
     lpsz_drv: u64,
     _f_remove_dsn: i32,
     lpdw_usage: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if lpsz_drv == 0u64 { return WIN32_FALSE }
     remove_driver_impl(mut st, read_ansi_z(lpsz_drv, 256u64), lpdw_usage)
 }
@@ -988,7 +988,7 @@ pub fn api_sql_install_driver_manager_w(
     lpsz_path: u64,
     cb_max: u16,
     pcb_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if lpsz_path == 0u64 || cb_max < 260u16 {
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length")
@@ -1005,7 +1005,7 @@ pub fn api_sql_install_driver_manager_a(
     lpsz_path: u64,
     cb_max: u16,
     pcb_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if lpsz_path == 0u64 || cb_max < 260u16 {
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_BUFF_LEN, "Invalid buffer length")
@@ -1017,7 +1017,7 @@ pub fn api_sql_install_driver_manager_a(
     WIN32_TRUE
 }
 
-pub fn api_sql_remove_driver_manager(lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_sql_remove_driver_manager(lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, 1u32) }
     WIN32_TRUE
 }
@@ -1030,7 +1030,7 @@ pub fn api_sql_read_file_dsn_w(
     out: u64,
     cb: u16,
     pcb: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if file == 0u64 { return WIN32_FALSE }
     let sec: Option<str> = if app != 0u64 { .Some(read_wide_z(app, 1024u64)) } else { .None }
     let ent: Option<str> = if key != 0u64 { .Some(read_wide_z(key, 1024u64)) } else { .None }
@@ -1053,7 +1053,7 @@ pub fn api_sql_read_file_dsn_a(
     out: u64,
     cb: u16,
     pcb: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if file == 0u64 { return WIN32_FALSE }
     let sec: Option<str> = if app != 0u64 { .Some(read_ansi_z(app, 1024u64)) } else { .None }
     let ent: Option<str> = if key != 0u64 { .Some(read_ansi_z(key, 1024u64)) } else { .None }
@@ -1068,18 +1068,18 @@ pub fn api_sql_read_file_dsn_a(
     WIN32_TRUE
 }
 
-pub fn api_sql_config_driver(pcb_msg_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_sql_config_driver(pcb_msg_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pcb_msg_out != 0u64 { let _ = wr_u16(pcb_msg_out, 0u16) }
     WIN32_TRUE
 }
 
-pub fn api_sql_install_translator(pcb_path_out: u64, lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_sql_install_translator(pcb_path_out: u64, lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pcb_path_out != 0u64 { let _ = wr_u16(pcb_path_out, 0u16) }
     if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, 1u32) }
     WIN32_TRUE
 }
 
-pub fn api_sql_remove_translator(lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn api_sql_remove_translator(lpdw_usage: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpdw_usage != 0u64 { let _ = wr_u32(lpdw_usage, 0u32) }
     WIN32_TRUE
 }
@@ -1142,7 +1142,7 @@ priv fn probe_sqlite_memory_connection() -> bool needs { OdbcExtHost } {
 pub fn api_sql_create_data_source_ex_w(
     mut st: OdbcExtState,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     cfg_clear_errors(mut st.config)
     if info_va == 0u64 || mem_inaccessible(info_va, 560u64, true) {
         cfg_push_error(mut st.config, ODBC_ERROR_INVALID_PARAM_SEQUENCE, "NULL creation info pointer")

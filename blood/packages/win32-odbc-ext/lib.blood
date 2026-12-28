@@ -134,7 +134,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            rd_u64(va) ?? 0u64
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
         }
     }
 }
@@ -871,7 +871,7 @@ priv fn alloc_rw_page(min_bytes: u64) -> Option<(u64, u64)> needs { port_guest_m
     let len = if rem == 0u64 { min_bytes } else { min_bytes + (ps - rem) }
     let prot = port_guest_mem.PROT_READ | port_guest_mem.PROT_WRITE
     let .Ok(va) = (try port_guest_mem.vm_alloc(0u64, len, prot, false)) else { return .None }
-    let _ = zero_guest_bytes(va, len)
+    let _ = (try port_guest_mem.zero(va, len)).is_ok()
     .Some((va, len))
 }
 
@@ -882,7 +882,7 @@ pub fn OdbcExtState.init_data(mut st: OdbcExtState) -> bool needs { port_guest_m
     let .Some((va, len)) = alloc_rw_page(MIN_DATA_PAGE_BYTES) else { return false }
     st.data_page_va = va
     st.data_page_len = len
-    let _ = wr_u32(va, 0u32)
+    let _ = (try port_guest_mem.wr_u32(va, 0u32)).is_ok()
     st.shared_trace_snapshot = 0u32
     true
 }
@@ -903,7 +903,7 @@ pub fn ensure_scratch_page(mut st: OdbcExtState) -> u64 needs { port_guest_mem.G
 }
 
 /// Lazily allocate the owned RO guest string table page for `dbprtypeA`/`dbprtypeW`.
-pub fn ensure_bcp_str_page(mut st: OdbcExtState) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_bcp_str_page(mut st: OdbcExtState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return false }
     if st.bcp_str_page_va != 0u64 { return true }
     let .Some((va, len)) = alloc_rw_page(MIN_BCP_STR_PAGE_BYTES) else { return false }
@@ -1200,7 +1200,7 @@ priv fn vec_pop_front_diag(mut v: Vec<DiagRecord>) {
 
 pub fn load_shared_trace_flag(st: OdbcExtState) -> u32 needs { port_guest_mem.GuestMemSys } {
     if st.data_page_va == 0u64 { return 0u32 }
-    (try port_guest_mem.atomic_load_u32(st.data_page_va, .Relaxed)).ok() ?? (rd_u32(st.data_page_va) ?? 0u32)
+    (try port_guest_mem.atomic_load_u32(st.data_page_va, .Relaxed)).ok() ?? ((try port_guest_mem.rd_u32(st.data_page_va)).ok() ?? 0u32)
 }
 
 pub fn effective_process_trace(mut st: OdbcExtState) -> bool needs { port_guest_mem.GuestMemSys } {

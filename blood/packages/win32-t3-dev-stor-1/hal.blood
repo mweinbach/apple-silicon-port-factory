@@ -85,7 +85,8 @@ priv fn hal_lock_rel(mut st: HalState, kind: u8, key: u64) needs { DevStor1Host 
 // ---------------------------------------------------------------------------
 
 priv fn ke_query_performance_counter(freq_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     match DevStor1Host.query_performance_counter() {
         .Some((counter, freq)) => {
@@ -114,14 +115,16 @@ priv fn ke_flush_write_buffer() needs { port_guest_mem.GuestMemSys } {
 // ---------------------------------------------------------------------------
 
 priv fn ke_raise_irql(mut st: HalState, new_irql: u8, old_va: u64) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     let old = hal_set_irql(mut st, new_irql)
     if old_va != 0u64 { let _ = guest_wr_u8(old_va, old) }
 }
 
 priv fn ke_acquire_spin_lock(mut st: HalState, lock_va: u64, old_va: u64) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     let old = hal_set_irql(mut st, DISPATCH_LEVEL)
     if old_va != 0u64 { let _ = guest_wr_u8(old_va, old) }
@@ -132,7 +135,8 @@ priv fn ke_acquire_spin_lock(mut st: HalState, lock_va: u64, old_va: u64) needs 
 }
 
 priv fn ke_release_spin_lock(mut st: HalState, lock_va: u64, new_irql: u8) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if lock_va != 0u64 {
         let _ = guest_wr_u64(lock_va, 0u64)
@@ -142,7 +146,8 @@ priv fn ke_release_spin_lock(mut st: HalState, lock_va: u64, new_irql: u8) needs
 }
 
 priv fn kf_acquire_spin_lock(mut st: HalState, lock_va: u64) -> u8 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     let old = hal_set_irql(mut st, DISPATCH_LEVEL)
     if lock_va != 0u64 {
@@ -153,7 +158,8 @@ priv fn kf_acquire_spin_lock(mut st: HalState, lock_va: u64) -> u8 needs {
 }
 
 priv fn ke_acquire_spin_lock_raise_to_synch(mut st: HalState, lock_va: u64) -> u8 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     let old = hal_set_irql(mut st, SYNCH_LEVEL)
     if lock_va != 0u64 {
@@ -164,7 +170,8 @@ priv fn ke_acquire_spin_lock_raise_to_synch(mut st: HalState, lock_va: u64) -> u
 }
 
 priv fn ke_acquire_in_stack_queued(mut st: HalState, lock_va: u64, handle_va: u64, synch: bool) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     let old = if synch {
         ke_acquire_spin_lock_raise_to_synch(mut st, lock_va)
@@ -180,7 +187,8 @@ priv fn ke_acquire_in_stack_queued(mut st: HalState, lock_va: u64, handle_va: u6
 }
 
 priv fn ke_release_in_stack_queued(mut st: HalState, handle_va: u64) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if handle_va == 0u64 { return }
     let lock_va = guest_rd_u64(handle_va + 8u64) ?? 0u64
@@ -208,7 +216,7 @@ priv fn ke_try_acquire_queued_spin_lock(
     num: u64,
     old_va: u64,
     target_irql: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if hal_lock_try(mut st, HAL_LOCK_QUEUED_SPIN, num) {
         let old = hal_set_irql(mut st, target_irql)
         if old_va != 0u64 { let _ = guest_wr_u8(old_va, old) }
@@ -223,7 +231,8 @@ priv fn ke_try_acquire_queued_spin_lock(
 // ---------------------------------------------------------------------------
 
 priv fn ex_acquire_fast_mutex(mut st: HalState, fm_va: u64) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if fm_va == 0u64 { return }
     hal_lock_acq(mut st, HAL_LOCK_FAST_MUTEX, fm_va)
@@ -234,7 +243,8 @@ priv fn ex_acquire_fast_mutex(mut st: HalState, fm_va: u64) needs {
 }
 
 priv fn ex_release_fast_mutex(mut st: HalState, fm_va: u64) needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if fm_va == 0u64 { return }
     let old_irql = ((guest_rd_u32(fm_va + 48u64) ?? 0u32) & 0xFFu32).to_u8()
@@ -245,7 +255,8 @@ priv fn ex_release_fast_mutex(mut st: HalState, fm_va: u64) needs {
 }
 
 priv fn ex_try_acquire_fast_mutex(mut st: HalState, fm_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if fm_va == 0u64 { return 0u64 }
     let .Some(count) = guest_rd_i32(fm_va) else { return 0u64 }
@@ -263,7 +274,8 @@ priv fn ex_try_acquire_fast_mutex(mut st: HalState, fm_va: u64) -> u64 needs {
 // ---------------------------------------------------------------------------
 
 priv fn hal_query_real_time_clock(tf_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if tf_va == 0u64 { return 0u64 }
     // get_system_time: [year, month, day_of_week, day, hour, min, sec, ms]
@@ -281,7 +293,8 @@ priv fn hal_query_real_time_clock(tf_va: u64) -> u64 needs {
 }
 
 priv fn hal_read_port_buffer(buf_va: u64, count: u32, elem_bytes: u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if buf_va != 0u64 && count > 0u32 {
         if checked_mul64(count.to_u64(), elem_bytes) is .Some(total) {

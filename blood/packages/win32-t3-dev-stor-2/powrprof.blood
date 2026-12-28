@@ -55,7 +55,7 @@ priv fn build_powerbroadcast_setting(guid: port_bytes.Guid, data: [u8]) -> Vec<u
 priv fn parse_notify_target(
     flags: u32,
     recipient: u64,
-) -> Result<PowerNotifyTarget, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> Result<PowerNotifyTarget, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if recipient == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     match flags {
         DEVICE_NOTIFY_WINDOW_HANDLE => .Ok(.Window(recipient))
@@ -80,7 +80,7 @@ priv fn deliver_setting_target(
     mut st: DevStor2State,
     target: PowerNotifyTarget,
     pkt: [u8],
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let pkt_va = heap_alloc_copy(mut st, pkt)
     if pkt_va == 0u64 { return }
     match target {
@@ -142,7 +142,7 @@ pub fn dispatch_power_setting_change(
     mut st: DevStor2State,
     guid: port_bytes.Guid,
     data: [u8],
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     let targets: Vec<(u64, PowerNotifyTarget)> = []
     for h in st.pow_notifies.keys_view() {
@@ -165,7 +165,7 @@ pub fn dispatch_power_setting_change(
 pub fn dispatch_display_power_state(
     mut st: DevStor2State,
     on: bool,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let val = if on { 1u8 } else { 0u8 }
     if st.pow_last_display_state == val { return }
     st.pow_last_display_state = val
@@ -252,7 +252,7 @@ priv fn eff_drain(
 pub fn dispatch_low_power_mode(
     mut st: DevStor2State,
     saving: bool,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     let push_it = st.pow_lpm_queue.is_empty()
         || st.pow_lpm_queue[st.pow_lpm_queue.len() - 1u64] != saving
@@ -296,7 +296,7 @@ pub fn power_setting_register_notification(
     flags: u32,
     recipient: u64,
     reg_handle_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if setting_guid_va == 0u64 || reg_handle_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !host_accessible(setting_guid_va, GUID_SIZE, false) || !host_accessible(reg_handle_va, 8u64, true) {
         return ERROR_NOACCESS
@@ -340,7 +340,7 @@ priv fn power_register_effective_mode(
     callback: u64,
     context: u64,
     handle_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if (version != 1u32 && version != 2u32) || callback == 0u64 || !host_accessible(handle_va, 8u64, true) {
         return E_INVALIDARG
     }
@@ -376,7 +376,7 @@ priv fn power_unregister_effective_mode(mut st: DevStor2State, handle: u64) -> i
     S_OK
 }
 
-priv fn power_get_capabilities(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+priv fn power_get_capabilities(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let status = power_get_capabilities_status(out_va, POWER_CAPABILITIES_SIZE.to_u32())
     set_last_error(ntstatus_to_win32(status))
     if status == STATUS_SUCCESS { 1u64 } else { 0u64 }
@@ -394,7 +394,7 @@ pub fn dispatch_powrprof(
     mut st: DevStor2State,
     local_id: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     match local_id {
         0u64 => pow_can_write()
         1u64 => pow_delete_scheme(low_u32(a.rcx))

@@ -439,7 +439,7 @@ pub fn heap_free_raw(mut state: MsiBState, ptr: u64) needs { port_guest_mem.Gues
     state.heap = .Some(move h)
 }
 
-pub fn alloc_scratch_wide_z(mut state: MsiBState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn alloc_scratch_wide_z(mut state: MsiBState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = (units.len() + 1u64) * 2u64
     let p = heap_alloc_raw(mut state, bytes, true)
     if p == 0u64 { return 0u64 }
@@ -458,8 +458,8 @@ pub fn ensure_com_vtables(mut state: MsiBState) -> bool needs { port_guest_mem.G
         return false
     }
     for i in 0u64..7u64 {
-        let _ = wr_u64(vd + i * 8u64, COM_VTABLE_BASE + i * DISPATCH_STRIDE)
-        let _ = wr_u64(ve + i * 8u64, COM_VTABLE_BASE + (7u64 + i) * DISPATCH_STRIDE)
+        let _ = (try port_guest_mem.wr_u64(vd + i * 8u64, COM_VTABLE_BASE + i * DISPATCH_STRIDE)).is_ok()
+        let _ = (try port_guest_mem.wr_u64(ve + i * 8u64, COM_VTABLE_BASE + (7u64 + i) * DISPATCH_STRIDE)).is_ok()
     }
     state.vt_dispatch = vd
     state.vt_enum = ve

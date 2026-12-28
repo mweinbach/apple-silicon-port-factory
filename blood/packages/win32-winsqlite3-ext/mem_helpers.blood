@@ -47,18 +47,18 @@ priv fn is_valid_guest_span(addr: u64, len: u64) -> bool {
     checked_add64(addr, len - 1u64).is_some()
 }
 
-priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { Winsqlite3Host } {
+priv fn is_accessible(addr: u64, len: u64, write: bool) -> bool needs { Winsqlite3Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if addr == 0u64 || len > MAX_ACCESSIBLE_BYTES || !is_valid_guest_span(addr, len) {
         return false
     }
     match Winsqlite3Host.check_guest_range(addr, len, write) {
-        .Some(ok) => ok
-        .None => true
+        .Some(ok) => ok && win32_rt_base.GuestIo.probe(addr, len, write)
+        .None => win32_rt_base.GuestIo.probe(addr, len, write)
     }
 }
 
-priv fn is_accessible_nonnull(addr: u64, len: u64, write: bool) -> bool needs { Winsqlite3Host } {
+priv fn is_accessible_nonnull(addr: u64, len: u64, write: bool) -> bool needs { Winsqlite3Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return false }
     is_accessible(addr, len, write)
 }
@@ -68,7 +68,7 @@ priv fn is_callable(addr: u64) -> bool needs { Winsqlite3Host } {
     Winsqlite3Host.is_callable(addr)
 }
 
-priv fn mapped_sqlite_handle(handle: u64) -> bool needs { Winsqlite3Host } {
+priv fn mapped_sqlite_handle(handle: u64) -> bool needs { Winsqlite3Host, win32_rt_base.GuestIo } {
     handle != 0u64 && (handle & 7u64) == 0u64 && is_accessible(handle, 8u64, false)
 }
 
@@ -86,81 +86,82 @@ priv fn invoke_custom_destructor(dtor: u64, ptr: u64) needs { Winsqlite3Host } {
 // Unaligned-safe `port_guest_mem` accessors
 // ---------------------------------------------------------------------------
 
-priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 2u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-priv fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_i32(addr: u64) -> Option<i32> needs { win32_rt_base.GuestIo } {
     let .Some(u) = guest_rd_u32(addr) else { return .None }
     .Some(u.cast_signed())
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
-    true
+priv fn guest_wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
 }
 
-priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 4u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
-    true
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { win32_rt_base.GuestIo } {
     guest_wr_u32(addr, v.cast_unsigned())
 }
 
-priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !is_valid_guest_span(addr, 8u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
-    true
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-priv fn guest_wr_i64(addr: u64, v: i64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_i64(addr: u64, v: i64) -> bool needs { win32_rt_base.GuestIo } {
     guest_wr_u64(addr, v.cast_unsigned())
 }
 
-priv fn guest_wr_f64(addr: u64, v: f64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_f64(addr: u64, v: f64) -> bool needs { win32_rt_base.GuestIo } {
     guest_wr_u64(addr, std.f64.to_bits(v))
 }
 
-priv fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return .Some([]) }
-    if !is_valid_guest_span(addr, len) { return .None }
-    let out: Vec<u8> = Vec.with_capacity(len)
-    for i in 0u64..len {
-        out.push(port_guest_mem.GuestMemSys.rd_u8(addr + i))
-    }
-    .Some(move out)
+priv fn guest_read_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-priv fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    let n = data.len()
-    if n == 0u64 { return true }
-    if !is_valid_guest_span(addr, n) { return false }
-    (try port_guest_mem.write_from(addr, data)).is_ok()
+priv fn guest_write_bytes(addr: u64, data: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.write_bytes_io(addr, data)
+}
+
+priv fn guest_copy_bytes(dst: u64, src: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
+    if len == 0u64 { return true }
+    if !is_valid_guest_span(dst, len) || !is_valid_guest_span(src, len) { return false }
+    if !win32_rt_base.GuestIo.probe(dst, len, true) || !win32_rt_base.GuestIo.probe(src, len, false) {
+        return false
+    }
+    if dst == src { return true }
+    let backward = dst > src && (dst - src) < len
+    let buf: [u8; 4096] = [0u8; 4096]
+    let done: u64 = 0u64
+    while done < len {
+        let chunk = std.num.min(len - done, 4096u64)
+        let off = if backward { len - done - chunk } else { done }
+        if !win32_rt_base.GuestIo.read_into(src + off, mut buf[0u64..chunk]) { return false }
+        if !win32_rt_base.GuestIo.write_from(dst + off, buf[0u64..chunk]) { return false }
+        done += chunk
+    }
+    true
 }
 
 /// Check each guest page through the terminating NUL without crossing into an
 /// inaccessible suffix page (matches `readable_sqlite_text` in `winsqlite3.rs`).
-priv fn readable_sqlite_text(start: u64) -> bool needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn readable_sqlite_text(start: u64) -> bool needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if start == 0u64 { return false }
     let cur = start
     let seen: u64 = 0u64
@@ -171,8 +172,11 @@ priv fn readable_sqlite_text(start: u64) -> bool needs { port_guest_mem.GuestMem
         if check == 1u64 && !is_accessible(cur, 1u64, false) {
             return false
         }
+        let .Some(chunk) = win32_rt_base.read_bytes_io(cur, check) else {
+            return false
+        }
         for i in 0u64..check {
-            if port_guest_mem.GuestMemSys.rd_u8(cur + i) == 0u8 {
+            if chunk[i] == 0u8 {
                 return true
             }
         }
@@ -185,7 +189,7 @@ priv fn readable_sqlite_text(start: u64) -> bool needs { port_guest_mem.GuestMem
 
 /// Scan a NUL-terminated single-byte string without reading past the NUL or an
 /// inaccessible page. Returns byte length excluding NUL, or `SQLITE_MISUSE` / `SQLITE_TOOBIG`.
-priv fn scan_cstr_len(ptr: u64, max: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn scan_cstr_len(ptr: u64, max: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(SQLITE_MISUSE) }
     let n: u64 = 0u64
     while n <= max {
@@ -199,8 +203,11 @@ priv fn scan_cstr_len(ptr: u64, max: u64) -> Result<u64, i32> needs { port_guest
                 return .Err(SQLITE_MISUSE)
             }
         }
+        let .Some(chunk) = win32_rt_base.read_bytes_io(addr, span) else {
+            return .Err(SQLITE_MISUSE)
+        }
         for i in 0u64..span {
-            if port_guest_mem.GuestMemSys.rd_u8(addr + i) == 0u8 {
+            if chunk[i] == 0u8 {
                 return .Ok(n + i)
             }
         }
@@ -211,7 +218,7 @@ priv fn scan_cstr_len(ptr: u64, max: u64) -> Result<u64, i32> needs { port_guest
 
 /// Scan a NUL-terminated UTF-16 string (`u16` units, unaligned-safe).
 /// Returns byte length (always even) excluding NUL, or `SQLITE_MISUSE` / `SQLITE_TOOBIG`.
-priv fn scan_wstr_bytes_len(ptr: u64, max_bytes: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn scan_wstr_bytes_len(ptr: u64, max_bytes: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(SQLITE_MISUSE) }
     let n: u64 = 0u64
     while n <= max_bytes {
@@ -227,9 +234,12 @@ priv fn scan_wstr_bytes_len(ptr: u64, max_bytes: u64) -> Result<u64, i32> needs 
             }
         }
         let units = span / 2u64
+        let .Some(chunk) = win32_rt_base.read_bytes_io(addr, units * 2u64) else {
+            return .Err(SQLITE_MISUSE)
+        }
         for u in 0u64..units {
             let off = u * 2u64
-            if port_guest_mem.GuestMemSys.rd_u16(addr + off) == 0u16 {
+            if std.bytes.load_u16_le(chunk.view_of(), off) == 0u16 {
                 return .Ok(n + off)
             }
         }
@@ -238,14 +248,14 @@ priv fn scan_wstr_bytes_len(ptr: u64, max_bytes: u64) -> Result<u64, i32> needs 
     .Err(SQLITE_TOOBIG)
 }
 
-priv fn read_cstr_bytes_z(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn read_cstr_bytes_z(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     let out: Vec<u8> = []
     let i: u64 = 0u64
     while i < max_bytes {
         let .Some(cur) = checked_add64(addr, i) else { break }
         if !is_accessible(cur, 1u64, false) { return .None }
-        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        let .Some(b) = win32_rt_base.rd_u8_io(cur) else { return .None }
         if b == 0u8 { break }
         out.push(b)
         i += 1u64
@@ -253,7 +263,7 @@ priv fn read_cstr_bytes_z(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { 
     .Some(move out)
 }
 
-priv fn read_cstr_bytes_strict(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn read_cstr_bytes_strict(addr: u64, max_bytes: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let .Ok(n) = scan_cstr_len(addr, max_bytes) else { return .None }
     guest_read_bytes(addr, n)
 }
@@ -321,12 +331,12 @@ priv fn bytes_to_utf8_lossy(raw: [u8]) -> str {
     (try b.to_str()).ok() ?? ""
 }
 
-priv fn read_cstr_lossy(addr: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn read_cstr_lossy(addr: u64, max_bytes: u64) -> str needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let .Some(raw) = read_cstr_bytes_z(addr, max_bytes) else { return "" }
     bytes_to_utf8_lossy(raw.view_of())
 }
 
-priv fn read_wstr_lossy(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn read_wstr_lossy(addr: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if addr == 0u64 { return "" }
     let raw = std.bytes.Bytes.new()
     let i: u64 = 0u64
@@ -334,7 +344,7 @@ priv fn read_wstr_lossy(addr: u64, max_units: u64) -> str needs { port_guest_mem
         let .Some(off) = checked_mul64(i, 2u64) else { break }
         let .Some(cur) = checked_add64(addr, off) else { break }
         if !is_accessible(cur, 2u64, false) { break }
-        let u = port_guest_mem.GuestMemSys.rd_u16(cur)
+        let .Some(u) = win32_rt_base.rd_u16_io(cur) else { break }
         if u == 0u16 { break }
         raw.push_u16_le(u)
         i += 1u64

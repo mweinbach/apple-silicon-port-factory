@@ -88,14 +88,16 @@ priv fn adv_delnode_str(name: str, flags: u32) -> i32 needs { OsAdmin2Host } {
 }
 
 priv fn adv_delnode(path_va: u64, flags: u32, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(name) = read_str_opt(path_va, 65536u64, wide) else { return E_FAIL }
     adv_delnode_str(name, flags)
 }
 
 priv fn adv_delnode_rundll32(cmdline_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(line) = read_str_opt(cmdline_va, 65536u64, wide) else { return E_FAIL }
     let params = adv_split_params(line, 44u8, true)
@@ -115,7 +117,7 @@ priv fn adv_add_del_backup_entry(
     base_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     let files = read_double_nul_strings(list_va, wide)
     if files.is_empty() || base_va == 0u64 { return S_OK }
     let base_name = read_str_opt(base_va, 4096u64, wide) ?? ""
@@ -215,7 +217,7 @@ priv fn adv_file_save_restore(
     base_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if base_va == 0u64 { return E_INVALIDARG }
     let base = read_str_opt(base_va, 4096u64, wide) ?? ""
     let dir_opt = read_str_opt(dir_va, 4096u64, wide)
@@ -230,7 +232,7 @@ priv fn adv_file_save_restore_on_inf(
     base_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if inf_va == 0u64 || base_va == 0u64 { return E_INVALIDARG }
     let inf = read_str_opt(inf_va, 4096u64, wide) ?? ""
     let sec_raw = read_str_opt(sec_va, 4096u64, wide) ?? ""
@@ -305,7 +307,8 @@ priv fn adv_install_file_str(
 }
 
 priv fn adv_install_file(a: Win64Args, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
     let src_dir = read_str_opt(a.rdx, 4096u64, wide) ?? ""
@@ -357,7 +360,8 @@ priv fn adv_extract_files_str(
 }
 
 priv fn adv_extract_files(a: Win64Args, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if a.rcx == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
     let cab_name = read_str_opt(a.rcx, 4096u64, wide) ?? ""

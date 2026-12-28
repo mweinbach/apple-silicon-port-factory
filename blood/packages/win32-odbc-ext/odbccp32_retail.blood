@@ -81,7 +81,7 @@ priv struct SelectTransParams {
     pv_option: u64 = 0u64
 }
 
-priv fn read_trans_params(va: u64) -> Option<SelectTransParams> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+priv fn read_trans_params(va: u64) -> Option<SelectTransParams> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if va == 0u64 || mem_inaccessible(va, 0x38u64, false) { return .None }
     .Some(SelectTransParams {
         lpsz_name: rd_u64(va) ?? 0u64
@@ -94,7 +94,7 @@ priv fn read_trans_params(va: u64) -> Option<SelectTransParams> needs { port_gue
     })
 }
 
-priv fn write_scratch_wide(scratch: u64, off: u64, text: str) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_scratch_wide(scratch: u64, off: u64, text: str) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let va = scratch + off
     let units = str_to_utf16(text)
     let n = min_u64(units.len(), SCR_TEXT_CAP_UNITS - 1u64)
@@ -139,7 +139,7 @@ priv fn center_window(hwnd: u64) needs { OdbcExtHost } {
     let _ = OdbcExtHost.move_window(hwnd, x, y, w, h, true)
 }
 
-priv fn find_exact_listbox_index(scratch: u64, list_hwnd: u64, needle: str) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+priv fn find_exact_listbox_index(scratch: u64, list_hwnd: u64, needle: str) -> i32 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (va, n_units) = write_scratch_wide(scratch, SCR_TEXT_OFF, needle)
     let needle_len = n_units.cast_signed()
     let start: i64 = -1i64
@@ -163,7 +163,7 @@ priv fn find_exact_listbox_index(scratch: u64, list_hwnd: u64, needle: str) -> i
     0i32
 }
 
-priv fn write_wide_bounded_safe(dst: u64, cap: u16, text: str) -> u16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+priv fn write_wide_bounded_safe(dst: u64, cap: u16, text: str) -> u16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if dst == 0u64 || cap == 0u16 { return 0u16 }
     let cap_u = cap.to_u64()
     if mem_inaccessible(dst, cap_u * 2u64, true) { return 0u16 }
@@ -184,7 +184,7 @@ priv fn select_trans_ok_with_driver(
     selected: str,
     params_va: u64,
     params: SelectTransParams,
-) -> bool needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let .Some(setup_path) = cfg_get_value_ci(st.config, "ODBCINST.INI", selected, "Setup") else { return false }
     if setup_path.is_empty() || !OdbcExtHost.has_loader() { return false }
     let hmod = OdbcExtHost.load_library_ex(setup_path, LOAD_WITH_ALTERED_SEARCH_PATH)
@@ -249,7 +249,7 @@ pub fn api_select_trans_dlg(
     msg: u32,
     wparam: u64,
     lparam: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i64 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if hdlg == 0u64 || !OdbcExtHost.is_window(hdlg) { return 0i64 }
     let scratch = ensure_scratch_page(mut st)
     if scratch == 0u64 { return 0i64 }
@@ -325,7 +325,7 @@ pub fn api_select_trans_dlg(
     0i64
 }
 
-priv fn set_lv_subitem_text(scratch: u64, hwnd: u64, item_idx: i32, sub_item: i32, text: str) needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+priv fn set_lv_subitem_text(scratch: u64, hwnd: u64, item_idx: i32, sub_item: i32, text: str) needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (tva, _) = write_scratch_wide(scratch, SCR_TEXT_OFF, text)
     let lvi = scratch + SCR_STRUCT_OFF
     let _ = zero_guest_bytes(lvi, 0x58u64)
@@ -335,7 +335,7 @@ priv fn set_lv_subitem_text(scratch: u64, hwnd: u64, item_idx: i32, sub_item: i3
 }
 
 /// Retail `odbccp32.dll` `#231` (`SQLLoadDriverListBox`).
-pub fn api_sql_load_driver_list_box(mut st: OdbcExtState, hwnd: u64) needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_load_driver_list_box(mut st: OdbcExtState, hwnd: u64) needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || !OdbcExtHost.is_window(hwnd) { return }
     let scratch = ensure_scratch_page(mut st)
     if scratch == 0u64 { return }
@@ -424,7 +424,7 @@ priv fn dsn_platform_label(mode: u16, flags: u32) -> Option<str> {
 }
 
 /// Retail `odbccp32.dll` `#232` (`SQLLoadDataSourcesListBox`).
-pub fn api_sql_load_data_sources_list_box(mut st: OdbcExtState, hwnd: u64) needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn api_sql_load_data_sources_list_box(mut st: OdbcExtState, hwnd: u64) needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || !OdbcExtHost.is_window(hwnd) { return }
     let scratch = ensure_scratch_page(mut st)
     if scratch == 0u64 { return }

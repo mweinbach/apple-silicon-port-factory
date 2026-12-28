@@ -14,7 +14,7 @@ pub fn nvcloth_dispatch_export(
     mut st: Middleware2State,
     local_id: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     match local_id {
         0u64 => {
             nv_initialize(mut st)
@@ -37,7 +37,7 @@ pub fn nvcloth_dispatch_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if vtid >= NV_VT_TOTAL { return .None }
     if vtid < NV_VT_FABRIC_BASE {
         return nv_dispatch_factory(mut st, vtid - NV_VT_FACTORY_BASE, a)
@@ -66,7 +66,7 @@ priv fn nv_dispatch_factory(
     mut st: Middleware2State,
     slot: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let res = match slot {
         0u64 => ret_u64(nv_factory_dtor(mut st, a.rcx, a.u32_arg(1u64)))
         1u64 => ret_u32(0u32) // Platform::CPU
@@ -193,7 +193,7 @@ priv fn nv_dispatch_solver(
     mut st: Middleware2State,
     slot: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match slot {
         0u64 => ret_u64(nv_solver_dtor(mut st, a.rcx, a.u32_arg(1u64)))
         1u64 => {
@@ -340,7 +340,7 @@ priv fn nv_dispatch_cloth_lo(
     mut st: Middleware2State,
     slot: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match slot {
         0u64 => ret_u64(nv_cloth_dtor(mut st, a.rcx, a.u32_arg(1u64)))
         1u64 => ret_u64(nv_factory_clone(mut st, a.rdx, a.rcx))
@@ -523,7 +523,7 @@ priv fn nv_dispatch_cloth_hi(
     mut st: Middleware2State,
     sub: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     // `sub = cloth_slot - 64` (0..=49 maps to cloth slots 64..=113).
     let res = match sub {
         0u64 => { // 64

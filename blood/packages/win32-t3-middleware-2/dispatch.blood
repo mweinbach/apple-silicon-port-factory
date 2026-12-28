@@ -340,16 +340,18 @@ pub fn register_all_exports(
 // ---------------------------------------------------------------------------
 
 /// Dispatch dense `.FnPtr` export ID `0..349` with active `Middleware2Host`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch an export by dense ID `0..EXPORT_COUNT` with active `Middleware2Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: Middleware2State,
     id: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if id < PROTOBUF_ID_BASE {
         return .Some(cohtml_dispatch_export(mut st, id - COHTML_ID_BASE, a))
     }
     if id < NVCLOTH_ID_BASE {
-        return .Some(proto_dispatch_export(mut st, id - PROTOBUF_ID_BASE, a))
+        return .Some(proto_dispatch_export_io(mut st, id - PROTOBUF_ID_BASE, a))
     }
     if id < PHYSX3_ID_BASE {
         return .Some(nvcloth_dispatch_export(mut st, id - NVCLOTH_ID_BASE, a))
@@ -378,12 +380,24 @@ pub fn dispatch_by_id_with_host(
     .None
 }
 
-/// Dispatch an internal vtable thunk ID `0..VTHUNK_COUNT` with active `Middleware2Host`.
-pub fn dispatch_vthunk_with_host(
+/// Dispatch an export by dense ID `0..EXPORT_COUNT` with active `Middleware2Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Middleware2State,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch an internal vtable thunk ID `0..VTHUNK_COUNT` with active `Middleware2Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_vthunk_with_host_io(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if vtid < VTHUNK_PXFOUND_BASE {
         return cohtml_dispatch_vthunk(mut st, vtid - VTHUNK_COHTML_BASE, a)
     }
@@ -408,6 +422,35 @@ pub fn dispatch_vthunk_with_host(
     .None
 }
 
+/// Dispatch an internal vtable thunk ID `0..VTHUNK_COUNT` with active `Middleware2Host`.
+pub fn dispatch_vthunk_with_host(
+    mut st: Middleware2State,
+    vtid: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_vthunk_with_host_io(mut st, vtid, a)
+    }
+}
+
+/// Dispatch an export VA at `(base_va, stride)` or an internal vtable thunk VA
+/// in `[VTHUNK_BASE, VTHUNK_END)` with active `Middleware2Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: Middleware2State,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
+    if export_id_from_va_at(base_va, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut st, id, a)
+    }
+    if vthunk_id_from_va(va) is .Some(vtid) {
+        return dispatch_vthunk_with_host_io(mut st, vtid, a)
+    }
+    .None
+}
+
 /// Dispatch an export VA at `(base_va, stride)` or an internal vtable thunk VA
 /// in `[VTHUNK_BASE, VTHUNK_END)` with active `Middleware2Host`.
 pub fn dispatch_va_at_with_host(
@@ -417,13 +460,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
-    if export_id_from_va_at(base_va, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base_va, stride, va, a)
     }
-    if vthunk_id_from_va(va) is .Some(vtid) {
-        return dispatch_vthunk_with_host(mut st, vtid, a)
-    }
-    .None
 }
 
 /// Dispatch an export or vtable thunk VA at `(base_va, stride)` under
@@ -441,13 +480,25 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch `va` in `[DISPATCH_BASE, DISPATCH_END)` or `[VTHUNK_BASE, VTHUNK_END)`
+/// with active `Middleware2Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: Middleware2State,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
+/// Dispatch `va` in `[DISPATCH_BASE, DISPATCH_END)` or `[VTHUNK_BASE, VTHUNK_END)`
 /// with active `Middleware2Host`.
 pub fn dispatch_va_with_host(
     mut st: Middleware2State,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch `va` under `Middleware2Host.Unavailable`.

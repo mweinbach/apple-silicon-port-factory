@@ -184,7 +184,8 @@ priv fn winsta_session_list(state: OsAdmin1State) -> Vec<(u32, str, u32)> needs 
 }
 
 priv fn winsta_write_session_w(addr: u64, sid: u32, name: str, st: u32) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let _ = guest_zero(addr, WINSTA_SESSIONIDW_SIZE)
     let _ = guest_wr_u32(addr, sid)
@@ -193,7 +194,8 @@ priv fn winsta_write_session_w(addr: u64, sid: u32, name: str, st: u32) needs {
 }
 
 priv fn winsta_write_session_a(addr: u64, sid: u32, name: str, st: u32) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let _ = guest_zero(addr, WINSTA_SESSIONIDA_SIZE)
     let _ = guest_wr_u32(addr, sid)
@@ -202,7 +204,8 @@ priv fn winsta_write_session_a(addr: u64, sid: u32, name: str, st: u32) needs {
 }
 
 priv fn winsta_open_server(mut state: OsAdmin1State, name_va: u64, wide: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let name = read_str_opt(name_va, MAX_GUEST_STR, wide) ?? ""
     let is_local = winsta_is_local_server(name)
@@ -239,7 +242,7 @@ priv fn winsta_enumerate(
     pp_ids: u64,
     p_count: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if pp_ids == 0u64 || p_count == 0u64 {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
     }
@@ -276,7 +279,7 @@ priv fn winsta_name_from_logon_id(
     logon_id: u32,
     p_name: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if p_name == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
     let info = match winsta_resolve_logon_id(state, logon_id) {
@@ -297,7 +300,7 @@ priv fn winsta_logon_id_from_name(
     name_va: u64,
     p_logon_id: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if name_va == 0u64 || p_logon_id == 0u64 {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
     }
@@ -311,7 +314,8 @@ priv fn winsta_logon_id_from_name(
 }
 
 priv fn winsta_check_buf(p_info: u64, info_len: u32, need: u64, p_ret: u64) -> bool needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if p_ret != 0u64 { let _ = guest_wr_u32(p_ret, need.to_u32()) }
     if p_info == 0u64 || info_len.to_u64() < need {
@@ -330,7 +334,7 @@ priv fn winsta_query_information(
     info_len: u32,
     p_ret: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if winsta_validate_server(state, h_server) is .Err(e) {
         if p_ret != 0u64 { let _ = guest_wr_u32(p_ret, 0u32) }
         return bool_to_rax(fail_bool(e))
@@ -434,7 +438,7 @@ priv fn winsta_get_process_sid(
     pid: u32,
     p_sid: u64,
     p_size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if p_size == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
     let cur_pid = OsAdmin1Host.get_current_process_id()
@@ -458,7 +462,7 @@ priv fn winsta_write_sys_proc(
     name_ptr: u64,
     pid: u32,
     sid_id: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(proc_ptr, 0u32) // NextEntryOffset
     let _ = guest_wr_u32(proc_ptr + 4u64, 1u32) // NumberOfThreads
     let _ = guest_wr_u64(proc_ptr + 0x20u64, boot_ft) // CreateTime
@@ -489,7 +493,7 @@ priv fn winsta_get_all_processes(
     level: u32,
     p_count: u64,
     pp_info: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if p_count == 0u64 || pp_info == 0u64 {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
     }
@@ -537,7 +541,7 @@ priv fn winsta_enumerate_processes(
     mut state: OsAdmin1State,
     h_server: u64,
     pp_procs: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if pp_procs == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     guest_wr_null_out(pp_procs)
     if winsta_validate_server(state, h_server) is .Err(e) { return bool_to_rax(fail_bool(e)) }
@@ -564,7 +568,7 @@ priv fn winsta_get_termsrv_counters(
     h_server: u64,
     count: u32,
     p_counters: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if count > 0u32 && p_counters == 0u64 {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
     }
@@ -573,14 +577,14 @@ priv fn winsta_get_termsrv_counters(
     let .Some(byte_len) = checked_mul64(count.to_u64(), WINSTA_TS_COUNTER_SIZE) else {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
     }
-    if !OsAdmin1Host.is_accessible(p_counters, byte_len, true) {
+    if !guest_accessible(p_counters, byte_len, true) {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
     }
     let has_svc = OsAdmin1Host.get_current_session_id() != 0u32
     let boot_ft = winsta_boot_ft(mut state)
     for i in 0u64..count.to_u64() {
         let slot = p_counters + i * WINSTA_TS_COUNTER_SIZE
-        let cid = port_guest_mem.GuestMemSys.rd_u32(slot)
+        let cid = (win32_rt_base.rd_u32_io(slot) ?? 0u32)
         let mapped: Option<u32> = match cid {
             1u32 => .Some(if has_svc { 2u32 } else { 1u32 })
             2u32 => .Some(if has_svc { 1u32 } else { 0u32 })
@@ -674,7 +678,7 @@ priv fn winsta_wait_system_event(
     state: OsAdmin1State,
     h_server: u64,
     p_event_flags: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_event_flags != 0u64 { let _ = guest_wr_u32(p_event_flags, 0u32) }
     winsta_unsupported(state, h_server, ERROR_NOT_SUPPORTED)
 }

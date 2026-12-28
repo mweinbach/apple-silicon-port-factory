@@ -98,7 +98,7 @@ pub fn CohtmlState.new() -> CohtmlState {
     }
 }
 
-priv fn cohtml_ensure_init(mut st: Middleware2State) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn cohtml_ensure_init(mut st: Middleware2State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.cohtml.base_vtbl_va != 0u64 { return true }
     if st.destroyed { return false }
     let r0 = co_vt(VT_CO_RET0)
@@ -194,7 +194,7 @@ priv fn cohtml_ensure_init(mut st: Middleware2State) -> bool needs { port_guest_
 pub fn cohtml_fire_event_0(
     mut st: Middleware2State,
     handler: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if handler == 0u64 || !cohtml_ensure_init(mut st) { return }
     let vtbl = guest_rd_u64(handler) ?? 0u64
     if vtbl == 0u64 { return }
@@ -214,7 +214,7 @@ priv fn cohtml_write_to_string_buf(
     text: str,
     buf: u64,
     inout_len: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys } {
+) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if inout_len == 0u64 { return 0u8 }
     let raw = std.bytes.of_str(text)
     let cap = guest_rd_u64(inout_len) ?? 0u64
@@ -233,7 +233,7 @@ priv fn cohtml_to_string_cstr(
     val: u64,
     buf: u64,
     inout_len: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys } {
+) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if inout_len == 0u64 { return 0u8 }
     if val == 0u64 {
         let _ = guest_wr_u64(inout_len, 0u64)
@@ -266,7 +266,7 @@ priv fn cohtml_decode_url_string(
     len: u32,
     out: u64,
     out_len: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let slice: Vec<u8> = if url == 0u64 || len == 0u32 {
         []
     } else {
@@ -300,7 +300,7 @@ priv fn cohtml_decode_url_string(
     }
 }
 
-priv fn cohtml_library_initialize(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn cohtml_library_initialize(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !cohtml_ensure_init(mut st) { return 0u64 }
     let lib = mw_alloc(mut st, COHTML_LIBRARY_SIZE, true)
     if lib != 0u64 {
@@ -312,7 +312,7 @@ priv fn cohtml_library_initialize(mut st: Middleware2State) -> u64 needs { port_
 priv fn cohtml_system_create_view(
     mut st: Middleware2State,
     settings: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !cohtml_ensure_init(mut st) { return 0u64 }
     let listener = 0u64
     let width = 1920u32
@@ -342,7 +342,7 @@ priv fn cohtml_system_create_view(
 priv fn cohtml_view_advance(
     mut st: Middleware2State,
     this_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let prev = guest_rd_u32(this_va + 0x48u64) ?? 0u32
         let adv = sat_add_u32(prev, 1u32)
@@ -375,7 +375,7 @@ pub fn cohtml_dispatch_export(
     mut st: Middleware2State,
     local_id: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if local_id <= 10u64 {
         if cohtml_ensure_init(mut st) && a.rcx != 0u64 {
             let _ = guest_wr_u64(a.rcx, st.cohtml.base_vtbl_va)
@@ -440,7 +440,7 @@ pub fn cohtml_dispatch_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match vtid {
         VT_CO_RET0 => ret_u64(0u64)
         VT_CO_ARGS_GET_ARG => {

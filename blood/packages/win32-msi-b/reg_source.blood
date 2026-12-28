@@ -107,7 +107,7 @@ priv fn src_location_registration(mode: RegContext, user: str, code: str, is_pat
     SourceLocation { name: move name, root, patch: move owner }
 }
 
-priv fn src_location_new(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> Result<SourceLocation, u32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn src_location_new(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> Result<SourceLocation, u32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let .Some(raw) = read_text_opt(code_va, wide, 256u64) else { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(code) = pack_guid(raw) else { return .Err(ERROR_INVALID_PARAMETER) }
     let req = read_text_opt(sid_va, wide, 512u64)
@@ -569,7 +569,7 @@ priv fn legacy_src_location(product: str, account: str) -> Result<SourceLocation
 // Public dispatch targets (`26` `MsiSourceList*` exports)
 // ---------------------------------------------------------------------------
 
-pub fn msi_srclist_clear_all(code_va: u64, user_va: u64, reserved: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_srclist_clear_all(code_va: u64, user_va: u64, reserved: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(prod) = read_text_opt(code_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
     let acct = read_text_opt(user_va, wide, 512u64) ?? ""
@@ -590,7 +590,7 @@ pub fn msi_srclist_clear_all(code_va: u64, user_va: u64, reserved: u32, wide: bo
     rc
 }
 
-pub fn msi_srclist_add_source(code_va: u64, user_va: u64, reserved: u32, src_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_srclist_add_source(code_va: u64, user_va: u64, reserved: u32, src_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let .Some(val) = read_text_opt(src_va, wide, 32_768u64) else { return ERROR_INVALID_PARAMETER }
     if val.is_empty() || reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(prod) = read_text_opt(code_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
@@ -615,7 +615,7 @@ pub fn msi_srclist_add_source(code_va: u64, user_va: u64, reserved: u32, src_va:
     rc
 }
 
-pub fn msi_srclist_force_resolution(code_va: u64, user_va: u64, reserved: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_srclist_force_resolution(code_va: u64, user_va: u64, reserved: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(prod) = read_text_opt(code_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
     let acct = read_text_opt(user_va, wide, 512u64) ?? ""
@@ -636,7 +636,7 @@ pub fn msi_srclist_force_resolution(code_va: u64, user_va: u64, reserved: u32, w
     rc
 }
 
-pub fn msi_srclist_clear_all_ex(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_srclist_clear_all_ex(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let kind = flags & (0xFFFF_FFFFu32 ^ SRC_PATCH_FLAG)
     if kind != SRC_NETWORK && kind != SRC_URL && kind != SRC_MEDIA { return ERROR_INVALID_PARAMETER }
     let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
@@ -658,7 +658,7 @@ pub fn msi_srclist_clear_all_ex(code_va: u64, sid_va: u64, ctx: u32, flags: u32,
     rc
 }
 
-priv fn msi_srclist_edit_source(code_va: u64, sid_va: u64, ctx: u32, flags: u32, src_va: u64, index: u32, remove: bool, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn msi_srclist_edit_source(code_va: u64, sid_va: u64, ctx: u32, flags: u32, src_va: u64, index: u32, remove: bool, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if src_kind(flags) is .Err(e) { return e }
     let .Some(val) = read_text_opt(src_va, wide, 32_768u64) else { return ERROR_INVALID_PARAMETER }
     if val.is_empty() { return ERROR_INVALID_PARAMETER }
@@ -703,7 +703,7 @@ pub fn msi_srclist_enum_sources(
     out_va: u64,
     len_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let (branch, _) = match src_kind(flags) { .Ok(v) => move v, .Err(e) => return e }
     if out_va != 0u64 && len_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
@@ -745,7 +745,7 @@ pub fn msi_srclist_get_info(
     out_va: u64,
     len_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let vr = src_validate_flags(flags)
     if vr != ERROR_SUCCESS { return vr }
     if out_va != 0u64 && len_va == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -820,7 +820,7 @@ pub fn msi_srclist_set_info(
     prop_va: u64,
     val_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let .Some(name) = read_text_opt(prop_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
     let .Some(value) = read_text_opt(val_va, wide, 32_768u64) else { return ERROR_UNKNOWN_PROPERTY }
     if name == SRC_LAST {
@@ -866,7 +866,7 @@ pub fn msi_srclist_set_info(
     rc
 }
 
-pub fn msi_srclist_force_resolution_ex(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_srclist_force_resolution_ex(code_va: u64, sid_va: u64, ctx: u32, flags: u32, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let vr = src_validate_flags(flags)
     if vr != ERROR_SUCCESS { return vr }
     let loc = match src_location_new(code_va, sid_va, ctx, flags, wide) { .Ok(l) => move l, .Err(e) => return e }
@@ -894,7 +894,7 @@ priv fn msi_srclist_edit_media(
     prompt_va: u64,
     remove: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let vr = src_validate_flags(flags)
     if vr != ERROR_SUCCESS { return vr }
     let label = read_text_opt(label_va, wide, 32_768u64)
@@ -973,7 +973,7 @@ pub fn msi_srclist_enum_media_disks(
     prompt_va: u64,
     prompt_len_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let vr = src_validate_flags(flags)
     if vr != ERROR_SUCCESS { return vr }
     if (label_va != 0u64 && label_len_va == 0u64) || (prompt_va != 0u64 && prompt_len_va == 0u64) {

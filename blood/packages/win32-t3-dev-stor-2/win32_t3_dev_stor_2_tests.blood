@@ -39,14 +39,14 @@ priv fn call_sym(
     ret
 }
 
-priv fn alloc_wstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_wstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = win32_rt_base.utf8_to_utf16le_z(s)
     let va = heap_alloc_copy(mut st, bytes.view_of())
     assert(va != 0u64)
     va
 }
 
-priv fn alloc_cstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_cstr(mut st: DevStor2State, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
     b.push_str(s)
     b.push_byte(0u8)
@@ -68,7 +68,7 @@ priv fn release_dev_mock(move s: std.sync.Shared<std.sync.Mutex<DevMockData>>) {
     std.sync.Shared.release_mutex(move s)
 }
 
-priv layer DevMockHost(move shared: std.sync.Shared<std.sync.Mutex<DevMockData>>): DevStor2Host needs { port_guest_mem.GuestMemSys } {
+priv layer DevMockHost(move shared: std.sync.Shared<std.sync.Mutex<DevMockData>>): DevStor2Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_dev_mock(move shared)
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
@@ -292,7 +292,7 @@ test "export table integrity registration preservation and destroy" {
 }
 
 test "fltlib communication port enumeration and dos name" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { DevStor2Host.Unavailable } {
             let st = new()
             let sp = heap_alloc(mut st, 0x80u64)
@@ -338,7 +338,7 @@ test "fltlib communication port enumeration and dos name" {
 }
 
 test "msports comdb lifecycle and installer entries" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         provide { DevStor2Host.Unavailable } {
             let st = new()
             let sp = heap_alloc(mut st, 0x80u64)
@@ -384,7 +384,7 @@ test "msports comdb lifecycle and installer entries" {
 }
 
 test "newdev virtdisk winusb and wofutil" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = new()
         let sp = heap_alloc(mut st, 0x80u64)
         let reboot = heap_alloc(mut st, 8u64)

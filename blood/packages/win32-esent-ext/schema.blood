@@ -47,7 +47,7 @@ pub fn schema_create_named(
     density: u32,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(out, 8u64, 1u64, true) || density > 100u32 {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -66,7 +66,7 @@ priv fn read_default_value(
     def: JetColumnDef,
     ptr: u64,
     cb: u32,
-) -> Result<Option<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<Option<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if cb == 0u32 { return .Ok(.None) }
     let size = if col_is_long(def.coltyp) { min_u32(cb, 255u32).to_u64() } else { cb.to_u64() }
     if size > 255u64 { return .Err(JET_ERR_COLUMN_TOO_BIG) }
@@ -82,7 +82,7 @@ pub fn table_add_column(
     mut def: JetColumnDef,
     default_ptr: u64,
     cb: u32,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if table.column_by_name(name).is_ok() { return .Err(JET_ERR_COLUMN_DUPLICATE) }
     if !col_is_valid_type(def.coltyp) { return .Err(JET_ERR_INVALID_COLUMN_TYPE) }
     let flags = def.grbit
@@ -171,7 +171,7 @@ pub fn schema_add_column(
     cb: u32,
     id_out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(def_va, JET_COLUMNDEF_SIZE, 1u64, false)
         || (id_out != 0u64 && !valid_array(id_out, 4u64, 1u64, true))
     {
@@ -210,7 +210,7 @@ pub fn schema_combined(
     tc_va: u64,
     version: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let (size, off_flags, off_id): (u64, u64, u64) = if version == 1u32 {
         (80u64, 60u64, 64u64)
     } else if version == 2u32 {
@@ -307,7 +307,7 @@ pub fn schema_rename_table(
     old_va: u64,
     new_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let old_k = match object_name(old_va, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
     let new_name = match object_name(new_va, wide) { .Ok(n) => n, .Err(e) => return e }
     let new_k = ascii_lower(new_name)
@@ -341,7 +341,7 @@ pub fn schema_rename_column(
     new_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
     let old_name = match object_name(old_va, wide) { .Ok(n) => n, .Err(e) => return e }
     let new_name = match object_name(new_va, wide) { .Ok(n) => n, .Err(e) => return e }
@@ -374,7 +374,7 @@ pub fn schema_delete_column(
     name_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     let name = match object_name(name_va, wide) { .Ok(n) => n, .Err(e) => return e }
     let taken = match take_table_ro(mut st, sid, tid) { .Ok(t) => t, .Err(e) => return e }
@@ -421,7 +421,7 @@ pub fn schema_set_default(
     cb: u32,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return JET_ERR_INVALID_GRBIT }
     if cb == 0u32 || data_va == 0u64 { return JET_ERR_NULL_INVALID }
     let tkey = match object_name(table_va, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
@@ -471,7 +471,7 @@ pub fn schema_get_object(
     cb: u32,
     level: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if kind > 1u32 || container_va != 0u64 || out_va == 0u64 {
         return JET_ERR_INVALID_PARAMETER
     }

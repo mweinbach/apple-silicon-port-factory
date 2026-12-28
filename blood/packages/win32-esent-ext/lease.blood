@@ -40,7 +40,7 @@ priv fn tracing_emit_unlocked(
     tag_id: u32,
     dbid: Option<u32>,
     message: str,
-) needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = ese_take_live() else { return }
     let pt_opt = tracing_prepare(mut st0, tag_id, dbid, message)
     EsentExtStateLease.put(move st0)
@@ -65,7 +65,7 @@ priv fn tracing_emit_unlocked(
 priv fn register_single_tag_unlocked(
     tag_id: u32,
     cb: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let idx = tag_id.to_u64()
     if idx == 0u64 || idx >= JET_TRACETAG_MAX || !valid_callback(cb) {
         return .Some(JET_ERR_INVALID_PARAMETER)
@@ -107,7 +107,7 @@ priv fn tracing_unlocked(
     traceop: u32,
     tracetag: u32,
     ul: u64,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     if traceop != JET_TRACEOP_REGISTER_TAG && traceop != JET_TRACEOP_REGISTER_ALL_TAGS {
         return .Fallback
     }
@@ -131,7 +131,7 @@ priv fn callback_event_emit_unlocked(
     ev: CallbackEvent,
     reason: u32,
     stop_on_error: bool,
-) -> Option<Result<(), i32>> needs { EsentExtHost, EsentExtStateLease } {
+) -> Option<Result<(), i32>> needs { EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     if !ev.active { return .Some(.Ok(())) }
     let .Some(st0) = ese_take_live() else { return .None }
     let ids = callback_collect_ids(st0, ev.table, reason)
@@ -175,7 +175,7 @@ priv fn update_unlocked(
     out: u64,
     cap: u32,
     actual: u64,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         EsentExtStateLease.put(move st0)
@@ -226,7 +226,7 @@ priv fn update_unlocked(
 priv fn delete_unlocked(
     sid: u64,
     tid: u64,
-) -> EsentExtUnlockedResult needs { EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         EsentExtStateLease.put(move st0)
@@ -280,7 +280,7 @@ priv fn enumerate_columns_unlocked(
     callback: u64,
     context: u64,
     flags: u32,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         EsentExtStateLease.put(move st0)
@@ -316,7 +316,7 @@ priv fn defragment_unlocked(
     pv_context: u64,
     grbit: u32,
     wide: bool,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     if callback == 0u64 { return .Fallback }
     let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
@@ -357,7 +357,7 @@ priv fn database_scan_unlocked(
     pc_seconds: u64,
     pfn_callback: u64,
     grbit: u32,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         EsentExtStateLease.put(move st0)
@@ -418,7 +418,7 @@ priv fn database_scan_unlocked(
 priv fn dbutilities_unlocked(
     pdbutil: u64,
     wide: bool,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     if !valid_bytes(pdbutil, JET_DBUTIL_SIZE, false) { return .Fallback }
     let cb_struct = guest_rd_u32(pdbutil) ?? 0u32
     let sesid = guest_rd_u64(pdbutil + 8u64) ?? 0u64
@@ -481,7 +481,7 @@ priv fn dbutilities_unlocked(
 priv fn flush_and_trace_unlocked(
     id: u64,
     a: Win64Args,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         EsentExtStateLease.put(move st0)
@@ -520,7 +520,7 @@ priv fn flush_and_trace_unlocked(
 priv fn traced_simple_unlocked(
     id: u64,
     a: Win64Args,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = EsentExtStateLease.take() else { return .StateUnavailable }
     if st0.destroyed || !tracing_is_active(st0) {
         EsentExtStateLease.put(move st0)
@@ -564,10 +564,10 @@ priv fn traced_simple_unlocked(
 /// Dispatch `esent.dll` export `va` using `EsentExtStateLease` whenever the
 /// export may invoke a guest callback, releasing the lease across every guest
 /// call. Returns `.Fallback` for non-callback exports or unknown VAs.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .Fallback }
     match id {
         10u64 | 11u64 => backup_instance_unlocked(0u64, a.rcx, low_u32(a.rdx), a.r8, false)
@@ -602,5 +602,14 @@ pub fn try_dispatch_unlocked(
         310u64 => tracing_unlocked(low_u32(a.rcx), low_u32(a.rdx), a.r8)
         314u64 | 315u64 => update_unlocked(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64))
         _ => .Fallback
+    }
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> EsentExtUnlockedResult needs { port_guest_mem.GuestMemSys, EsentExtHost, EsentExtStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

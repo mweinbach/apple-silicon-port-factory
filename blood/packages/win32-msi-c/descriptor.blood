@@ -149,25 +149,25 @@ pub fn advertised_target(input: [u16]) -> Result<AdvertisedTarget, u32> needs { 
     })
 }
 
-priv fn write_descriptor_w(d: ParsedDescriptor, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn write_descriptor_w(d: ParsedDescriptor, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     write_wide_z(product, 39u64, d.product)
     write_wide_z(component, 39u64, d.component)
     if feature != 0u64 {
         let .Some(span) = checked_mul64(d.feature.len() + 1u64, 2u64) else { return ERROR_INVALID_PARAMETER }
-        if !MsiCHost.guest_inaccessible(feature, span, true) {
+        if !is_guest_inaccessible(feature, span, true) {
             for i in 0u64..d.feature.len() {
                 let _ = wr_u16(feature + (i * 2u64), d.feature[i])
             }
             let _ = wr_u16(feature + (d.feature.len() * 2u64), 0u16)
         }
     }
-    if used != 0u64 && !MsiCHost.guest_inaccessible(used, 4u64, true) {
+    if used != 0u64 && !is_guest_inaccessible(used, 4u64, true) {
         let _ = wr_u32(used, d.used)
     }
     ERROR_SUCCESS
 }
 
-priv fn write_descriptor_a(d: ParsedDescriptor, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn write_descriptor_a(d: ParsedDescriptor, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let name = utf16_units_to_utf8_lossy(d.feature.view_of())
     if feature != 0u64 && name.len() > DESC_MAX_FEATURE {
         return ERROR_MORE_DATA
@@ -175,13 +175,13 @@ priv fn write_descriptor_a(d: ParsedDescriptor, product: u64, feature: u64, comp
     write_ansi_z(product, 39u64, d.product)
     write_ansi_z(feature, 39u64, name)
     write_ansi_z(component, 39u64, d.component)
-    if used != 0u64 && !MsiCHost.guest_inaccessible(used, 4u64, true) {
+    if used != 0u64 && !is_guest_inaccessible(used, 4u64, true) {
         let _ = wr_u32(used, d.used)
     }
     ERROR_SUCCESS
 }
 
-pub fn api_msi_decompose_descriptor_w(input: u64, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_decompose_descriptor_w(input: u64, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let text = read_wide_units_z(input, DESC_MAX_LEN)
     match parse_descriptor(text.view_of(), feature != 0u64) {
         .Ok(d) => write_descriptor_w(d, product, feature, component, used)
@@ -189,7 +189,7 @@ pub fn api_msi_decompose_descriptor_w(input: u64, product: u64, feature: u64, co
     }
 }
 
-pub fn api_msi_decompose_descriptor_a(input: u64, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_decompose_descriptor_a(input: u64, product: u64, feature: u64, component: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let s = read_ansi_z(input, (2u64 * DESC_GUID_CHARS) + (DESC_MAX_FEATURE * 3u64) + 1u64)
     let all = str_to_utf16(s)
     let take_n = min_u64(all.len(), DESC_MAX_LEN)
@@ -288,14 +288,14 @@ priv fn read_shortcut(path: str, need_feature: bool) -> Result<ParsedDescriptor,
     parse_descriptor(text.view_of(), need_feature)
 }
 
-pub fn api_msi_get_shortcut_target_w(path: u64, product: u64, feature: u64, component: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_get_shortcut_target_w(path: u64, product: u64, feature: u64, component: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     match read_shortcut(read_wide_z(path, MSI_MAX_STR), feature != 0u64) {
         .Ok(d) => write_descriptor_w(d, product, feature, component, 0u64)
         .Err(e) => e
     }
 }
 
-pub fn api_msi_get_shortcut_target_a(path: u64, product: u64, feature: u64, component: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_get_shortcut_target_a(path: u64, product: u64, feature: u64, component: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     match read_shortcut(read_ansi_z(path, MSI_MAX_STR), feature != 0u64) {
         .Ok(d) => write_descriptor_a(d, product, feature, component, 0u64)
         .Err(e) => e

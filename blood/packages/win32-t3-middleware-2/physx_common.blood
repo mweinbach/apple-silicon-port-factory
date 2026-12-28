@@ -48,7 +48,7 @@ priv const VT_COL_DTOR: u64 = 15u64
 
 priv fn col_vt(k: u64) -> u64 { vthunk_va(VTHUNK_PXCOMMON_BASE + k) }
 
-priv fn ensure_collection_vtbl(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_collection_vtbl(mut st: Middleware2State) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.physx.collection_vtbl_va != 0u64 { return st.physx.collection_vtbl_va }
     let va = mw_alloc_vtbl(mut st, [
         col_vt(VT_COL_ADD_COL),
@@ -102,7 +102,7 @@ priv fn hb_init(
     mut st: Middleware2State,
     h: u64,
     initial_size: u32,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let _ = guest_zero(h, 0x38u64)
     let _ = guest_wr_f32(h + HB_OFF_LOAD, 0.75f32)
     let _ = guest_wr_u32(h + HB_OFF_FREE_LIST, HASH_EOL)
@@ -115,7 +115,7 @@ priv fn hb_reserve(
     mut st: Middleware2State,
     h: u64,
     req_size: u32,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let new_hash_size = if is_pow2_u32(req_size) { req_size } else { next_pow2_u32(req_size) }
     let load = guest_rd_f32(h + HB_OFF_LOAD) ?? 0.75f32
     let cap_f = new_hash_size.to_f32() * load
@@ -170,7 +170,7 @@ priv fn hb_reserve(
     let _ = guest_wr_u32(h + HB_OFF_CAP, new_cap)
 }
 
-priv fn hb_find(h: u64, key: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn hb_find(h: u64, key: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hash_va = guest_rd_u64(h + HB_OFF_HASH) ?? 0u64
     let hash_sz = guest_rd_u32(h + HB_OFF_HASH_SIZE) ?? 0u32
     if hash_va == 0u64 || hash_sz == 0u32 { return 0u64 }
@@ -197,7 +197,7 @@ priv fn hb_insert(
     h: u64,
     key: u64,
     val: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let existing = hb_find(h, key)
     if existing != 0u64 {
         let _ = guest_wr_u64(existing + 8u64, val)
@@ -239,7 +239,7 @@ priv fn hb_insert(
     true
 }
 
-priv fn hb_erase(h: u64, key: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+priv fn hb_erase(h: u64, key: u64) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let count = guest_rd_u32(h + HB_OFF_COUNT) ?? 0u32
     let hash_va = guest_rd_u64(h + HB_OFF_HASH) ?? 0u64
     let hash_sz = guest_rd_u32(h + HB_OFF_HASH_SIZE) ?? 0u32
@@ -303,7 +303,7 @@ priv fn col_add_object(
     this_va: u64,
     obj: u64,
     id: u64,
-) needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 || obj == 0u64 { return }
     if id != 0u64 {
         let _ = hb_insert(mut st, this_va + CM_OFF_IDS, id, obj)
@@ -311,7 +311,7 @@ priv fn col_add_object(
     let _ = hb_insert(mut st, this_va + CM_OFF_OBJECTS, obj, id)
 }
 
-priv fn col_remove_object(this_va: u64, obj: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn col_remove_object(this_va: u64, obj: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || obj == 0u64 { return }
     if hb_erase(this_va + CM_OFF_OBJECTS, obj) is .Some(pair) {
         if pair.1 != 0u64 {
@@ -324,7 +324,7 @@ priv fn col_dtor(
     mut st: Middleware2State,
     this_va: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va != 0u64 {
         let ids_buf = guest_rd_u64(this_va + CM_OFF_IDS + HB_OFF_BUFFER) ?? 0u64
         if ids_buf != 0u64 {
@@ -346,7 +346,7 @@ priv fn col_dtor(
 /// `PxCreateCollection() -> PxCollection*`.
 pub fn px_create_collection(
     mut st: Middleware2State,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let host_col = Middleware2Host.create_physx_collection()
     if host_col != 0u64 { return host_col }
     let vtbl = ensure_collection_vtbl(mut st)
@@ -366,7 +366,7 @@ pub fn physx_common_dispatch_export(
     mut st: Middleware2State,
     local_id: u64,
     _a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     match local_id {
         0u64 => ret_u64(px_create_collection(mut st))
         1u64 => ret_u64(px_get_foundation(mut st))
@@ -379,7 +379,7 @@ pub fn physx_common_dispatch_vthunk(
     mut st: Middleware2State,
     vtid: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let res = match vtid {
         VT_COL_ADD_COL => {
             if a.rcx != 0u64 && a.rdx != 0u64 && a.rcx != a.rdx {

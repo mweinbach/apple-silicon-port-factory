@@ -304,7 +304,7 @@ priv fn tx_commit_no_flush(mut st: EsentExtState, sid: u64, flags: u32) -> i32 n
     JET_ERR_SUCCESS
 }
 
-pub fn tx_commit(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
+pub fn tx_commit(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let rc = tx_commit_no_flush(mut st, sid, flags)
     if rc == JET_ERR_SUCCESS && flags != 2u32 && flags != 8u32 {
         callbacks_flush(mut st)
@@ -349,7 +349,7 @@ priv fn tx_rollback_no_flush(mut st: EsentExtState, sid: u64, flags: u32) -> i32
     JET_ERR_SUCCESS
 }
 
-pub fn tx_rollback(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost } {
+pub fn tx_rollback(mut st: EsentExtState, sid: u64, flags: u32) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let rc = tx_rollback_no_flush(mut st, sid, flags)
     if rc == JET_ERR_SUCCESS { callbacks_flush(mut st) }
     rc
@@ -361,7 +361,7 @@ pub fn api_jet_get_session_info(
     out: u64,
     cb: u32,
     level: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if level != 0u32 { return JET_ERR_INVALID_PARAMETER }
     if cb < 24u32 { return JET_ERR_BUFFER_TOO_SMALL }
     let .Some(s) = st.sessions.get_view(sid) else { return JET_ERR_INVALID_SESID }
@@ -523,7 +523,7 @@ pub fn api_jet_escrow_update(
     cap: u32,
     actual: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (flags & bitnot_u32(1u32)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     if flags != 0u32 { return JET_ERR_FEATURE_NOT_AVAILABLE }
     let ro = match check_cursor_meta(st, sid, tid) {

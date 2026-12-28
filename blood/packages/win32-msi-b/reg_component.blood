@@ -208,7 +208,7 @@ pub fn reg_component_codes(component: Option<str>) -> Result<Vec<str>, u32> need
     .Ok(move out)
 }
 
-priv fn write_fixed_len_output(value: str, dst: u64, wide: bool) needs { port_guest_mem.GuestMemSys } {
+priv fn write_fixed_len_output(value: str, dst: u64, wide: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 { return }
     write_fixed_z(dst, 39u64, value, wide)
 }
@@ -226,7 +226,7 @@ priv fn enum_components_impl(
     len_va: u64,
     extended: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if (!extended && code_va == 0u64) || (owner_va != 0u64 && len_va == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -296,7 +296,7 @@ priv fn str_len_for_width(s: str, wide: bool) -> u64 {
     if wide { str_utf16_len(s) } else { s.len() }
 }
 
-pub fn msi_enum_components(mut state: MsiBState, index: u32, code_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_enum_components(mut state: MsiBState, index: u32, code_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     enum_components_impl(mut state, false, 0u64, 0u64, ALL_CONTEXTS, index, code_va, 0u64, 0u64, 0u64, false, wide)
 }
 
@@ -310,7 +310,7 @@ pub fn msi_enum_components_ex(
     owner_va: u64,
     len_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     enum_components_impl(mut state, false, 0u64, sid_va, ctx, index, code_va, out_ctx_va, owner_va, len_va, true, wide)
 }
 
@@ -325,7 +325,7 @@ pub fn msi_enum_clients_ex(
     owner_va: u64,
     len_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     enum_components_impl(mut state, true, comp_va, sid_va, ctx, index, prod_va, out_ctx_va, owner_va, len_va, true, wide)
 }
 
@@ -389,7 +389,7 @@ pub fn msi_create_and_verify_installer_dir(reserved: u32) -> u32 needs { MsiBHos
 // `sid_change.rs`: `MsiNotifySidChange{A,W}`
 // ---------------------------------------------------------------------------
 
-priv fn canonical_sid_arg(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn canonical_sid_arg(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let text = match input_text(va, wide) { .Ok(s) => move s, .Err(e) => return .Err(e) }
     if text.len() > 255u64 || !str_starts_with_ci(text, "S-1-") {
         return .Err(ERROR_INVALID_PARAMETER)
@@ -451,7 +451,7 @@ priv fn move_transforms_sid(before: Map<str, CachedTransform>, from: str, to: st
     .Ok(move out)
 }
 
-priv fn notify_sid_change_inner(mut state: MsiBState, old_va: u64, new_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn notify_sid_change_inner(mut state: MsiBState, old_va: u64, new_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let pin = MsiBHost.offline_context_pin_acquire(true)
     if pin != ERROR_SUCCESS { return pin }
     let rc = match canonical_sid_arg(old_va, wide) {
@@ -498,7 +498,7 @@ priv fn notify_sid_change_inner(mut state: MsiBState, old_va: u64, new_va: u64, 
     rc
 }
 
-pub fn msi_notify_sid_change(mut state: MsiBState, old_va: u64, new_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_notify_sid_change(mut state: MsiBState, old_va: u64, new_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let rc = notify_sid_change_inner(mut state, old_va, new_va, wide)
     set_last_error(saved)

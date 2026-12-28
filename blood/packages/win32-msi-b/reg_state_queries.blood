@@ -292,7 +292,7 @@ pub fn msi_get_component_path_ex(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if prod_va == 0u64 || comp_va == 0u64 || (out_va != 0u64 && size_va == 0u64) {
         return INSTALLSTATE_INVALIDARG
     }
@@ -310,7 +310,7 @@ pub fn msi_get_component_path_ex(
     }
 }
 
-pub fn msi_locate_component(comp_va: u64, out_va: u64, size_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_locate_component(comp_va: u64, out_va: u64, size_va: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if comp_va == 0u64 { return INSTALLSTATE_INVALIDARG }
     let comp = read_text_opt(comp_va, wide, 39u64) ?? ""
     match reg_component_product(comp) {
@@ -338,7 +338,7 @@ pub fn msi_query_component_state(
     comp_va: u64,
     out_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(prod_s) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
     let .Some(code) = pack_guid(prod_s) else { return ERROR_INVALID_PARAMETER }
@@ -395,7 +395,7 @@ pub fn msi_query_feature_state_ex(
     feat_va: u64,
     out_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if prod_va == 0u64 || feat_va == 0u64 || out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let prod = if wide { read_wide_z_bounded(prod_va, 1024u64) } else { read_ansi_z_bounded(prod_va, 128u64) }
     let sid = read_text_opt(sid_va, wide, 256u64)
@@ -416,7 +416,7 @@ pub fn msi_query_feature_state_ex(
 // `queries.rs`: `MsiIsProductElevated{A,W}`, `MsiEnumComponentQualifiers{A,W}`
 // ---------------------------------------------------------------------------
 
-pub fn msi_is_product_elevated(prod_va: u64, result_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn msi_is_product_elevated(prod_va: u64, result_va: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if result_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(ps) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INVALID_PARAMETER }
     let .Some(code) = pack_guid(ps) else { return ERROR_INVALID_PARAMETER }
@@ -530,7 +530,7 @@ pub fn msi_enum_component_qualifiers(
     app_va: u64,
     app_len_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if qual_len_va == 0u64 || (app_va != 0u64 && app_len_va == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -598,7 +598,7 @@ pub fn msi_use_feature_ex(
     mode: u32,
     reserved: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 || (mode != 0u32 && mode != INSTALLMODE_NODETECTION) {
         return INSTALLSTATE_INVALIDARG
     }
@@ -614,7 +614,7 @@ pub fn msi_get_feature_usage(
     count_va: u64,
     date_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 || date_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(prod) = read_text_opt(prod_va, wide, 256u64) else { return ERROR_INSTALL_FAILURE }
     let .Some(feat) = read_text_opt(feat_va, wide, 256u64) else { return ERROR_INSTALL_FAILURE }

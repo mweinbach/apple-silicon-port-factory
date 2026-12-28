@@ -13,7 +13,7 @@ priv const CB_ALL_MUTATIONS: u32 = 0x7Eu32
 priv const CB_FREE_CURSOR: u32 = 0x200u32
 priv const CB_FREE_TABLE: u32 = 0x400u32
 
-pub fn valid_callback(callback: u64) -> bool needs { EsentExtHost } {
+pub fn valid_callback(callback: u64) -> bool needs { EsentExtHost, win32_rt_base.GuestIo } {
     callback != 0u64 && EsentExtHost.is_valid_callback(callback) && valid_bytes(callback, 1u64, false)
 }
 
@@ -25,7 +25,7 @@ pub fn api_jet_register_callback(
     callback: u64,
     context: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if flags == 0u32 || !valid_callback(callback) || !valid_array(out, 8u64, 1u64, true) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -96,7 +96,7 @@ pub fn api_jet_get_ls(
     tid: u64,
     out: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(out, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
     let identity = match check_cursor_meta(st, sid, tid) {
         .Ok((_, id, _)) => id
@@ -122,7 +122,7 @@ pub fn api_jet_set_ls(
     tid: u64,
     value: u64,
     flags: u32,
-) -> i32 needs { EsentExtHost } {
+) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let identity = match check_cursor_meta(st, sid, tid) {
         .Ok((_, id, _)) => id
         .Err(e) => return e
@@ -205,7 +205,7 @@ priv fn callbacks_take_flush(mut st: EsentExtState) -> Vec<FlushEntry> {
     move out
 }
 
-priv fn callbacks_emit_flush(items: [FlushEntry]) needs { EsentExtHost } {
+priv fn callbacks_emit_flush(items: [FlushEntry]) needs { EsentExtHost, win32_rt_base.GuestIo } {
     for i in 0u64..items.len() {
         let item = items[i]
         if valid_callback(item.callback) {
@@ -226,7 +226,7 @@ priv fn callbacks_emit_flush(items: [FlushEntry]) needs { EsentExtHost } {
 
 /// Evict callback registrations and local-storage entries whose owning cursor
 /// or table has no remaining open cursors, firing the stored callback for each.
-pub fn callbacks_flush(mut st: EsentExtState) needs { EsentExtHost } {
+pub fn callbacks_flush(mut st: EsentExtState) needs { EsentExtHost, win32_rt_base.GuestIo } {
     let items = callbacks_take_flush(mut st)
     callbacks_emit_flush(items.view_of())
 }
@@ -262,7 +262,7 @@ priv fn callback_event_emit(
     ev: CallbackEvent,
     reason: u32,
     stop_on_error: bool,
-) -> Result<(), i32> needs { EsentExtHost } {
+) -> Result<(), i32> needs { EsentExtHost, win32_rt_base.GuestIo } {
     if !ev.active { return .Ok(()) }
     let ids = callback_collect_ids(st, ev.table, reason)
     for i in 0u64..ids.len() {
@@ -339,7 +339,7 @@ pub fn callback_before(
     sid: u64,
     tid: u64,
     delete: bool,
-) -> Result<CallbackEvent, i32> needs { EsentExtHost } {
+) -> Result<CallbackEvent, i32> needs { EsentExtHost, win32_rt_base.GuestIo } {
     let ev = match callback_before_prepare(mut st, sid, tid, delete) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -368,7 +368,7 @@ pub fn callback_confirm(c: JetCursor, ev: CallbackEvent) -> Result<(), i32> {
     .Ok(())
 }
 
-pub fn callback_after(mut st: EsentExtState, ev: CallbackEvent) needs { EsentExtHost } {
+pub fn callback_after(mut st: EsentExtState, ev: CallbackEvent) needs { EsentExtHost, win32_rt_base.GuestIo } {
     let _ = callback_event_emit(mut st, ev, ev.reason << 1u32, false)
 }
 

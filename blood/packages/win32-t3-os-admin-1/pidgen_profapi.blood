@@ -64,7 +64,7 @@ priv fn pidgen_compute_pid2(clean_key: str, mpc: str, f_oem: bool) -> (str, u32)
     (move out, seq)
 }
 
-priv fn pidgen_write_digital_pid(lpb_dig_pid: u64, pid2: str) needs { port_guest_mem.GuestMemSys } {
+priv fn pidgen_write_digital_pid(lpb_dig_pid: u64, pid2: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpb_dig_pid == 0u64 { return }
     let .Some(cap_u32) = guest_rd_u32(lpb_dig_pid) else { return }
     let cap = cap_u32.to_u64()
@@ -109,7 +109,7 @@ priv fn pidgen_common(
     ccp_va: u64,
     pss_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(raw_key) = read_str_opt(key_va, MAX_GUEST_STR, wide) else {
         return bool_to_rax(WIN32_FALSE)
     }
@@ -136,7 +136,7 @@ priv fn pidgen_common(
     bool_to_rax(WIN32_TRUE)
 }
 
-priv fn pidgen_gen(a: Win64Args, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn pidgen_gen(a: Win64Args, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     pidgen_common(
         a.arg(0u64),
         a.arg(1u64),
@@ -151,7 +151,7 @@ priv fn pidgen_gen(a: Win64Args, wide: bool) -> u64 needs { port_guest_mem.Guest
     )
 }
 
-priv fn pidgen_setup(a: Win64Args, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn pidgen_setup(a: Win64Args, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     pidgen_common(
         a.arg(0u64),
         a.arg(1u64),
@@ -166,12 +166,12 @@ priv fn pidgen_setup(a: Win64Args, wide: bool) -> u64 needs { port_guest_mem.Gue
     )
 }
 
-priv fn pidgen_simp(cd_key: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn pidgen_simp(cd_key: u64, wide: bool) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = read_str_opt(cd_key, MAX_GUEST_STR, wide)
     0u64
 }
 
-priv fn pidgen_verify_sequence_w(pid_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn pidgen_verify_sequence_w(pid_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(pid) = read_wide_z_opt(pid_va, 256u64) else {
         return bool_to_rax(WIN32_FALSE)
     }
@@ -335,7 +335,8 @@ priv fn prof_sanitize_component(raw: str) -> str {
 }
 
 priv fn prof_load_profile_basic(mut state: OsAdmin1State, sid: u64, out_hkey: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(sid_str) = read_wide_z_opt(sid, MAX_GUEST_STR) else {
         return hresult_to_rax(E_INVALIDARG)
@@ -352,7 +353,8 @@ priv fn prof_load_profile_basic(mut state: OsAdmin1State, sid: u64, out_hkey: u6
 }
 
 priv fn prof_unload_profile_basic(mut state: OsAdmin1State, sid: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(sid_str) = read_wide_z_opt(sid, MAX_GUEST_STR) else {
         return hresult_to_rax(E_INVALIDARG)
@@ -372,7 +374,7 @@ priv fn prof_get_folder_path_alloc(
     folder_type: u32,
     sid: u64,
     out_path: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if out_path == 0u64 { return hresult_to_rax(E_POINTER) }
     guest_wr_null_out(out_path)
     let sid_opt = read_wide_z_opt(sid, MAX_GUEST_STR)
@@ -391,7 +393,7 @@ priv fn prof_get_folder_path_ex(
     flags: u32,
     out_path: u64,
     cch_out: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if out_path == 0u64 || cch_out == 0u32 { return hresult_to_rax(E_INVALIDARG) }
     let sid_opt = read_wide_z_opt(sid, MAX_GUEST_STR)
     let .Some(dir) = prof_resolve_folder(folder_type, sid_opt) else {
@@ -413,7 +415,7 @@ priv fn prof_create_env_block(
     mut state: OsAdmin1State,
     out_env: u64,
     inherit: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if out_env == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     guest_wr_null_out(out_env)
     let pairs = prof_standard_env_pairs()
@@ -459,7 +461,8 @@ priv fn prof_destroy_env_block(mut state: OsAdmin1State, env: u64) -> u64 needs 
 }
 
 priv fn prof_expand_env_string(src: u64, dst: u64, cch_dst: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if src == 0u64 || dst == 0u64 || cch_dst == 0u32 {
         return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER))
@@ -479,7 +482,7 @@ priv fn prof_get_app_container_path(
     mut state: OsAdmin1State,
     name_va: u64,
     out_path: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if out_path == 0u64 { return hresult_to_rax(E_POINTER) }
     guest_wr_null_out(out_path)
     let .Some(name) = read_wide_z_opt(name_va, MAX_GUEST_STR) else {
@@ -497,7 +500,8 @@ priv fn prof_get_app_container_path(
 }
 
 priv fn prof_get_app_container_reg_handle(out_hkey: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_hkey == 0u64 { return hresult_to_rax(E_POINTER) }
     guest_wr_null_out(out_hkey)
@@ -505,7 +509,8 @@ priv fn prof_get_app_container_reg_handle(out_hkey: u64) -> u64 needs {
 }
 
 priv fn prof_get_app_container_reg_handle_from_name(name_va: u64, out_hkey: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_hkey == 0u64 { return hresult_to_rax(E_POINTER) }
     guest_wr_null_out(out_hkey)
@@ -517,7 +522,7 @@ priv fn prof_get_app_container_reg_path(
     sid_va: u64,
     out_path: u64,
     cch_out: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_path == 0u64 || cch_out == 0u32 { return hresult_to_rax(E_INVALIDARG) }
     let .Some(sid) = read_wide_z_opt(sid_va, MAX_GUEST_STR) else {
         return hresult_to_rax(E_INVALIDARG)
@@ -540,7 +545,7 @@ priv fn prof_get_app_container_sub_path(
     sid_va: u64,
     sub_va: u64,
     out_path: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if out_path == 0u64 { return hresult_to_rax(E_POINTER) }
     guest_wr_null_out(out_path)
     let .Some(sid) = read_wide_z_opt(sid_va, MAX_GUEST_STR) else {
@@ -566,7 +571,8 @@ priv fn prof_get_app_container_sub_path(
 }
 
 priv fn prof_create_enumerator(mut state: OsAdmin1State, out_enum: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_enum == 0u64 { return hresult_to_rax(E_POINTER) }
     let id = state.prof.next_enum_id.to_u64()
@@ -590,7 +596,7 @@ priv fn prof_get_next_sid(
     mut state: OsAdmin1State,
     h_enum: u64,
     out_sid: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if out_sid == 0u64 { return hresult_to_rax(E_POINTER) }
     guest_wr_null_out(out_sid)
     if h_enum == 0u64 { return hresult_to_rax(E_INVALIDARG) }

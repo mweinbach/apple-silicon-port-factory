@@ -74,7 +74,8 @@ pub fn msimsg_lookup_rcdata(id: u32) -> Option<Vec<u8>> {
 priv fn msimsg_dll_can_unload_now() -> i32 { S_OK }
 
 priv fn msimsg_dll_get_class_object(rclsid: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv)
@@ -190,7 +191,8 @@ priv fn expand_branding_string(format: str, edition_override: Option<str>) -> st
 }
 
 priv fn alloc_wide_heap_string(mut state: OsAdmin2State, s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let units = win32_rt_base.utf8_to_utf16_units(s)
     let byte_len = (units.len() + 1u64) * 2u64
@@ -208,7 +210,8 @@ priv fn alloc_wide_heap_string(mut state: OsAdmin2State, s: str) -> u64 needs {
 }
 
 priv fn winbrand_format_string(mut state: OsAdmin2State, fmt_va: u64, edition_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(fmt) = read_wide_z_opt(fmt_va, 65536u64) else {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -220,7 +223,8 @@ priv fn winbrand_format_string(mut state: OsAdmin2State, fmt_va: u64, edition_va
 }
 
 priv fn winbrand_load_string(u_id: u32, buf_va: u64, cch_buf: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if buf_va == 0u64 || cch_buf <= 0i32 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -242,7 +246,8 @@ priv fn winbrand_load_string(u_id: u32, buf_va: u64, cch_buf: i32) -> i32 needs 
 }
 
 priv fn winbrand_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match rel_id {
         0u32 => .Some(winbrand_format_string(mut state, a.rcx, 0u64)) // BrandingFormatString
@@ -272,7 +277,7 @@ priv fn hvsi_dll_get_activation_factory(
     mut state: OsAdmin2State,
     class_id: u64,
     factory_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if factory_out == 0u64 { return E_POINTER }
     guest_wr_null_out(factory_out)
     let cname = hstring_read(state, class_id)
@@ -286,7 +291,7 @@ priv fn hvsi_dll_get_activation_factory(
     S_OK
 }
 
-priv fn hvsi_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hvsi_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_null_out(ppv)
     CLASS_E_CLASSNOTAVAILABLE
 }
@@ -296,7 +301,8 @@ priv fn hvsi_dll_can_unload_now(state: OsAdmin2State) -> i32 {
 }
 
 priv fn hvsi_dispatch_com(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match tok {
         VT_TOK_HVSI_GET_IIDS => {

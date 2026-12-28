@@ -14,7 +14,7 @@ namespace win32_odbc_ext
 // Bounded scanners & SQL metadata helpers
 // ---------------------------------------------------------------------------
 
-pub fn terminated_bytes(text: u64, wide: bool, max_bytes: u64) -> Result<Option<u64>, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn terminated_bytes(text: u64, wide: bool, max_bytes: u64) -> Result<Option<u64>, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let unit: u64 = if wide { 2u64 } else { 1u64 }
     let offset: u64 = 0u64
     while offset <= max_bytes {
@@ -45,7 +45,7 @@ pub fn terminated_bytes(text: u64, wide: bool, max_bytes: u64) -> Result<Option<
     .Ok(.None)
 }
 
-pub fn statement_text(text: u64, length: i32, wide: bool) -> Result<str, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+pub fn statement_text(text: u64, length: i32, wide: bool) -> Result<str, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let max_chars: u64 = 1024u64 * 1024u64
     if text == 0u64 { return .Err(diag_new("HY009", 0i32, "Inaccessible statement text")) }
     let unit: u64 = if wide { 2u64 } else { 1u64 }
@@ -602,7 +602,7 @@ pub fn api_sql_describe_param(
     size: u64,
     decimal_digits: u64,
     nullable: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (si, db, _, _) = match connected_statement(mut st, hstmt) {
         .Ok(p) => p
         .Err(rc) => return rc
@@ -647,7 +647,7 @@ priv const SQL_PARAM_SUCCESS: u16 = 0u16
 priv const SQL_PARAM_ERROR: u16 = 5u16
 priv const SQL_PARAM_UNUSED: u16 = 7u16
 
-priv fn param_check_read(addr: u64, len: u64) -> Result<(), DiagRecord> needs { OdbcExtHost } {
+priv fn param_check_read(addr: u64, len: u64) -> Result<(), DiagRecord> needs { OdbcExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || mem_inaccessible(addr, len, false) {
         return .Err(diag_new("HY009", 0i32, "Inaccessible parameter buffer"))
     }
@@ -666,7 +666,7 @@ priv fn is_deferred_ind(ind: i64) -> bool {
     ind == -2i64 || ind <= -100i64
 }
 
-priv fn param_indicator(p: BoundParam) -> Result<i64, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+priv fn param_indicator(p: BoundParam) -> Result<i64, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if p.ind_ptr != 0u64 {
         if param_check_read(p.ind_ptr, 8u64) is .Err(d) { return .Err(move d) }
         let v = rd_i64(p.ind_ptr) ?? 0i64
@@ -677,7 +677,7 @@ priv fn param_indicator(p: BoundParam) -> Result<i64, DiagRecord> needs { port_g
     .Ok(rd_i64(p.len_ptr) ?? 0i64)
 }
 
-priv fn param_bind_one(p: BoundParam, native: u64, idx: i32, ind: i64, limit: u64) -> Result<i32, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+priv fn param_bind_one(p: BoundParam, native: u64, idx: i32, ind: i64, limit: u64) -> Result<i32, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if ind == SQL_NULL_DATA { return .Ok(OdbcExtHost.sqlite_bind_null(native, idx)) }
     if p.param_ptr == 0u64 { return .Err(diag_new("HY009", 0i32, "Inaccessible parameter buffer")) }
     if ind < 0i64 && ind != SQL_NTS.to_i64() {
@@ -773,18 +773,18 @@ pub fn capture_param_layout(st: OdbcExtState, hstmt: u64) -> Option<ParamLayout>
     })
 }
 
-priv fn layout_check_outputs(l: ParamLayout) -> Result<(), DiagRecord> needs { OdbcExtHost } {
+priv fn layout_check_outputs(l: ParamLayout) -> Result<(), DiagRecord> needs { OdbcExtHost, win32_rt_base.GuestIo } {
     if !mem_writable_opt(l.processed, 8u64) || !mem_writable_opt(l.status, l.size * 2u64) {
         return .Err(diag_new("HY009", 0i32, "Inaccessible parameter status output"))
     }
     .Ok(())
 }
 
-priv fn layout_set_status(l: ParamLayout, row: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+priv fn layout_set_status(l: ParamLayout, row: u64, v: u16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if l.status != 0u64 { let _ = wr_u16(l.status + row * 2u64, v) }
 }
 
-priv fn layout_set_processed(l: ParamLayout, count: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn layout_set_processed(l: ParamLayout, count: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if l.processed != 0u64 { let _ = wr_u64(l.processed, count) }
 }
 
@@ -823,7 +823,7 @@ priv fn batch_bind_row(
     db: u64,
     limit: u64,
     supplied: [DeferredInput],
-) -> Result<Vec<DeferredInput>, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> Result<Vec<DeferredInput>, DiagRecord> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let requested: Vec<DeferredInput> = Vec.new()
     let sup_pos: u64 = 0u64
     let cnt = batch.count
@@ -905,7 +905,7 @@ pub fn input_execute(
     count: i32,
     move layout_opt: Option<ParamLayout>,
     move ready_opt: Option<PendingExecution>,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let (batch, supplied, limit) = if move ready_opt is .Some(ready) {
         if ready.batch.count != count {
             return stmt_error(mut s, "HY010", "Parameter count changed during input")

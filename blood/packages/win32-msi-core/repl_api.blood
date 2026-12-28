@@ -140,7 +140,7 @@ pub fn register_repl_exports_at(
 // Handle lifecycle & database open
 // ---------------------------------------------------------------------------
 
-priv fn repl_read_path(va: u64, wide: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
+priv fn repl_read_path(va: u64, wide: bool, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if wide { read_wide_z(va, max_units) } else { read_ansi_z(va, max_units) }
 }
 
@@ -157,10 +157,10 @@ priv fn repl_msi_open_database(
     persist_va: u64,
     ph_db_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     clear_error_record(mut st)
     if st.destroyed { return ERROR_INVALID_HANDLE }
-    if path_va == 0u64 || ph_db_va == 0u64 || MsiCoreHost.is_inaccessible(ph_db_va, 4u64, true) {
+    if path_va == 0u64 || ph_db_va == 0u64 || is_guest_inaccessible(ph_db_va, 4u64, true) {
         return ERROR_INVALID_PARAMETER
     }
     let _ = wr_u32(ph_db_va, 0u32)
@@ -300,7 +300,7 @@ priv fn repl_msi_record_get_string(
     buf_va: u64,
     pcch_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return ERROR_INVALID_HANDLE }
     if pcch_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(rec) = st.records.values.get_view(h_rec) else { return ERROR_INVALID_HANDLE }
@@ -328,7 +328,7 @@ priv fn repl_msi_record_set_string(
     field: u32,
     val_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return ERROR_INVALID_HANDLE }
     let .Some(rec) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
     let idx = field.to_u64()
@@ -369,7 +369,7 @@ priv fn repl_msi_record_read_stream(
     field: u32,
     buf_va: u64,
     pcb_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return ERROR_INVALID_HANDLE }
     if pcb_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(rec) = st.records.values.remove(h_rec) else { return ERROR_INVALID_HANDLE }
@@ -426,7 +426,7 @@ priv fn repl_msi_get_summary_info(
     update_count: u32,
     ph_si_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return ERROR_INVALID_HANDLE }
     if ph_si_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = wr_u32(ph_si_va, 0u32)
@@ -486,7 +486,7 @@ priv fn repl_msi_summary_get_prop_count(
     st: MsiCoreState,
     h_si: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return ERROR_INVALID_HANDLE }
     if out_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(si) = st.summaries.values.get_view(h_si) else { return ERROR_INVALID_HANDLE }
@@ -504,7 +504,7 @@ priv fn repl_msi_summary_get_prop(
     buf_va: u64,
     pcch_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return ERROR_INVALID_HANDLE }
     if pvt_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(si) = st.summaries.values.get_view(h_si) else { return ERROR_INVALID_HANDLE }
@@ -547,7 +547,7 @@ priv fn repl_msi_get_file_version(
     lang_va: u64,
     pcch_lang: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if (ver_va != 0u64 && pcch_ver == 0u64) || (lang_va != 0u64 && pcch_lang == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -588,7 +588,7 @@ priv fn repl_msi_set_internal_ui(
     mut st: MsiCoreState,
     dw_level: u32,
     ph_wnd: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed { return INSTALLUILEVEL_NOCHANGE }
     let base = dw_level & 0x1Fu32
     let flags = dw_level & (std.u32.MAX ^ 0x1Fu32)
@@ -596,7 +596,7 @@ priv fn repl_msi_set_internal_ui(
         return INSTALLUILEVEL_NOCHANGE
     }
     let prev = st.ui_level
-    let can_hwnd = ph_wnd != 0u64 && !MsiCoreHost.is_inaccessible(ph_wnd, 8u64, true)
+    let can_hwnd = ph_wnd != 0u64 && !is_guest_inaccessible(ph_wnd, 8u64, true)
     if dw_level != INSTALLUILEVEL_NOCHANGE {
         st.ui_level = dw_level
         if can_hwnd {
@@ -615,7 +615,7 @@ pub fn dispatch_repl_by_id(
     mut st: MsiCoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if st.destroyed || id.to_u64() >= REPL_EXPORT_COUNT { return .None }
     match id {
         0u32 => .Some(repl_msi_close_handle(mut st, a.arg_u32(0u64)).to_u64())

@@ -45,7 +45,7 @@ priv fn dispatch_external_ui_unlocked(
     kind: u32,
     message: str,
     move record: MsiRecord,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease, win32_rt_base.GuestIo } {
     let .Some(s0) = MsiCStateLease.take() else { return .None }
     let rec_h = s0.ui_record
     MsiCStateLease.put(move s0)
@@ -89,11 +89,11 @@ priv fn dispatch_external_ui_unlocked(
 /// Present a type-19 custom-action error (or LaunchCondition description) via
 /// external UI or `MsiMessageBoxW` without holding `MsiCStateLease` across the
 /// guest callback. Returns `false` only if `MsiCStateLease.take()` failed.
-pub fn ui_show_error_unlocked(
+pub fn ui_show_error_unlocked_io(
     level: u32,
     code: Option<i32>,
     message: str,
-) -> bool needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+) -> bool needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease, win32_rt_base.GuestIo } {
     let f1: FieldVal = match code {
         .Some(c) => .Int(c)
         .None => .Null
@@ -109,12 +109,22 @@ pub fn ui_show_error_unlocked(
     true
 }
 
+pub fn ui_show_error_unlocked(
+    level: u32,
+    code: Option<i32>,
+    message: str,
+) -> bool needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        ui_show_error_unlocked_io(level, code, message)
+    }
+}
+
 /// Execute supported immediate custom actions (type 19 error, 35 set directory,
-/// 51 set property) without holding `MsiCStateLease` across callbacks.
-pub fn custom_action_unlocked(
+/// 51 set property) without holding `MsiCStateLease` across callbacks, with `win32_rt_base.GuestIo`.
+pub fn custom_action_unlocked_io(
     h: u32,
     action: str,
-) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease, win32_rt_base.GuestIo } {
     let .Some(inst) = MsiCHost.install_get(h) else { return .Handled(ERROR_INVALID_HANDLE.to_u64()) }
     let .Some(hdb) = MsiCHost.db_get(inst.db_handle) else { return .Handled(ERROR_INVALID_HANDLE.to_u64()) }
     let .Some(tbl) = hdb.db.tables.get_view("CustomAction") else { return .Handled(ERROR_FUNCTION_NOT_CALLED.to_u64()) }
@@ -149,7 +159,7 @@ pub fn custom_action_unlocked(
     }
     if kind == 19i32 {
         let (code, text) = ui_error_text(h, formatted)
-        if !ui_show_error_unlocked(inst.ui_level, code, text) {
+        if !ui_show_error_unlocked_io(inst.ui_level, code, text) {
             return .StateUnavailable
         }
         return .Handled(ERROR_INSTALL_FAILURE.to_u64())
@@ -165,12 +175,21 @@ pub fn custom_action_unlocked(
     .Handled(rc.to_u64())
 }
 
+pub fn custom_action_unlocked(
+    h: u32,
+    action: str,
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        custom_action_unlocked_io(h, action)
+    }
+}
+
 priv fn send_message_unlocked(
     msg: PreparedMessage,
     level: u32,
     install_h: u32,
     has_log: bool,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease, win32_rt_base.GuestIo } {
     let cls = msg.kind >> 24u32
     let .Some(ext) = dispatch_external_ui_unlocked(msg.kind, msg.text, msg.record.clone_rec()) else {
         return .None
@@ -206,7 +225,7 @@ priv fn process_message_unlocked(
     h: u32,
     kind: u32,
     rec_h: u32,
-) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease, win32_rt_base.GuestIo } {
     match check_live_unlocked() {
         .Ready => {}
         .Destroyed => return .Fallback
@@ -346,7 +365,7 @@ priv fn sequence_unlocked(
     h: u32,
     table: u64,
     wide: bool,
-) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease, win32_rt_base.GuestIo } {
     match check_live_unlocked() {
         .Ready => {}
         .Destroyed => return .Fallback
@@ -369,7 +388,7 @@ priv fn sequence_unlocked(
         if ev == MSICONDITION_ERROR { return .Handled(ERROR_FUNCTION_FAILED.to_u64()) }
         let rc = MsiCHost.install_do_action(h, act.name)
         if rc == ERROR_FUNCTION_NOT_CALLED {
-            match custom_action_unlocked(h, act.name) {
+            match custom_action_unlocked_io(h, act.name) {
                 .Handled(v) => rc = low_u32(v)
                 .StateUnavailable => return .StateUnavailable
                 .Fallback => {}
@@ -382,10 +401,10 @@ priv fn sequence_unlocked(
 
 /// Dispatch callback-invoking and cross-slice `win32_msi_c` exports with
 /// `MsiCStateLease` released across guest callbacks and `MsiCHost` re-entry.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease, win32_rt_base.GuestIo } {
     let .Some(id) = export_id_from_va(va) else { return .Fallback }
     match id {
         0u64 | 1u64 | 22u64 | 23u64 | 26u64 | 27u64 | 33u64 | 34u64 | 35u64 | 36u64 => {
@@ -412,5 +431,14 @@ pub fn try_dispatch_unlocked(
         37u64 => sequence_unlocked(a.u32(0u64), a.arg(1u64), false)
         38u64 => sequence_unlocked(a.u32(0u64), a.arg(1u64), true)
         _ => .Fallback
+    }
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MsiCUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCHost, MsiCStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

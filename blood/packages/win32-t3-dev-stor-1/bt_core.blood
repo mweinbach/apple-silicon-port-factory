@@ -165,7 +165,8 @@ priv fn bt_alloc_service_handle(mut bt: BtState) -> Option<u64> {
 // ---------------------------------------------------------------------------
 
 priv fn bt_find_first_radio(params_va: u64, ph_radio_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if params_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -195,7 +196,7 @@ priv fn bt_find_close_invalid() -> i32 needs { port_guest_mem.GuestMemSys } {
     WIN32_FALSE
 }
 
-priv fn bt_get_radio_info(h_radio: u64, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn bt_get_radio_info(h_radio: u64, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h_radio == 0u64 || info_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let dw_size = guest_rd_u32(info_va) ?? 0u32
     if dw_size != BT_RADIO_INFO_SIZE { return ERROR_REVISION_MISMATCH }
@@ -203,7 +204,8 @@ priv fn bt_get_radio_info(h_radio: u64, info_va: u64) -> u32 needs { port_guest_
 }
 
 priv fn bt_find_first_device(params_va: u64, info_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if params_va == 0u64 || info_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -225,7 +227,7 @@ priv fn bt_find_first_device(params_va: u64, info_va: u64) -> u64 needs {
     0u64
 }
 
-priv fn bt_get_device_info(h_radio: u64, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn bt_get_device_info(h_radio: u64, info_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h_radio == 0u64 { return E_HANDLE.cast_unsigned() }
     if info_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let dw_size = guest_rd_u32(info_va) ?? 0u32
@@ -248,7 +250,7 @@ priv fn bt_register_auth_common(
     cb: u64,
     param: u64,
     is_ex: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ph_reg_va == 0u64 || cb == 0u64 { return ERROR_INVALID_PARAMETER }
     let all_devices = true
     let addr: u64 = 0u64
@@ -279,7 +281,8 @@ priv fn bt_unregister_auth(mut bt: BtState, h_reg: u64) -> i32 needs { port_gues
 }
 
 priv fn bt_authenticate_device_ex(dev_va: u64, auth_req: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if dev_va == 0u64 || (auth_req > 5u32 && auth_req != MITM_PROTECTION_NOT_DEFINED) {
         return ERROR_INVALID_PARAMETER
@@ -290,7 +293,8 @@ priv fn bt_authenticate_device_ex(dev_va: u64, auth_req: u32) -> u32 needs {
 }
 
 priv fn bt_send_auth_response_ex(bt: BtState, h_radio: u64, resp_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if resp_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let method = guest_rd_u32(resp_va + 8u64) ?? 0u32
@@ -307,7 +311,7 @@ priv fn bt_send_auth_response_ex(bt: BtState, h_radio: u64, resp_va: u64) -> u32
     ERROR_INVALID_PARAMETER
 }
 
-priv fn bt_remove_device(addr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn bt_remove_device(addr_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_rd_u64(addr_va)
     ERROR_NOT_FOUND
@@ -350,28 +354,29 @@ priv fn sdp_basic_specific_type(elem_type: u32, size_desc: u8) -> u32 {
 }
 
 priv fn sdp_read_var_size(stream_va: u64, stream_size: u64, size_desc: u8) -> Option<(u64, u32)> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match size_desc {
         5u8 => {
             if stream_size < 1u64 { return .None }
-            .Some((1u64, port_guest_mem.GuestMemSys.rd_u8(stream_va).to_u32()))
+            .Some((1u64, (win32_rt_base.rd_u8_io(stream_va) ?? 0u8).to_u32()))
         }
         6u8 => {
             if stream_size < 2u64 { return .None }
             let v = be_u16(
-                port_guest_mem.GuestMemSys.rd_u8(stream_va),
-                port_guest_mem.GuestMemSys.rd_u8(stream_va + 1u64),
+                (win32_rt_base.rd_u8_io(stream_va) ?? 0u8),
+                (win32_rt_base.rd_u8_io(stream_va + 1u64) ?? 0u8),
             )
             .Some((2u64, v.to_u32()))
         }
         7u8 => {
             if stream_size < 4u64 { return .None }
             let v = be_u32(
-                port_guest_mem.GuestMemSys.rd_u8(stream_va),
-                port_guest_mem.GuestMemSys.rd_u8(stream_va + 1u64),
-                port_guest_mem.GuestMemSys.rd_u8(stream_va + 2u64),
-                port_guest_mem.GuestMemSys.rd_u8(stream_va + 3u64),
+                (win32_rt_base.rd_u8_io(stream_va) ?? 0u8),
+                (win32_rt_base.rd_u8_io(stream_va + 1u64) ?? 0u8),
+                (win32_rt_base.rd_u8_io(stream_va + 2u64) ?? 0u8),
+                (win32_rt_base.rd_u8_io(stream_va + 3u64) ?? 0u8),
             )
             .Some((4u64, v))
         }
@@ -401,10 +406,11 @@ priv fn sdp_store_u64_le(mut d: [u8; 16], off: u64, v: u64) -> [u8; 16] {
 }
 
 priv fn sdp_read_element_data(stream_va: u64, stream_size: u64) -> Result<(SdpElementData, u64), u32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if stream_size < 1u64 { return .Err(ERROR_INVALID_PARAMETER) }
-    let elem = port_guest_mem.GuestMemSys.rd_u8(stream_va)
+    let elem = (win32_rt_base.rd_u8_io(stream_va) ?? 0u8)
     let elem_type = ((elem & 0xF8u8) >> 3).to_u32()
     let size_desc = elem & 0x07u8
     let body = stream_va + 1u64
@@ -422,41 +428,41 @@ priv fn sdp_read_element_data(stream_va: u64, stream_size: u64) -> Result<(SdpEl
         let consumed: u64 = 0u64
         if st == SDP_ST_UINT8 || st == SDP_ST_INT8 {
             if rem < 1u64 { return .Err(ERROR_INVALID_PARAMETER) }
-            out.data[0u64] = port_guest_mem.GuestMemSys.rd_u8(body)
+            out.data[0u64] = (win32_rt_base.rd_u8_io(body) ?? 0u8)
             consumed = 1u64
         } else if st == SDP_ST_UINT16 || st == SDP_ST_INT16 || st == SDP_ST_UUID16 {
             if rem < 2u64 { return .Err(ERROR_INVALID_PARAMETER) }
-            let val = bswap16(port_guest_mem.GuestMemSys.rd_u16(body))
+            let val = bswap16((win32_rt_base.rd_u16_io(body) ?? 0u16))
             out.data = sdp_store_u16_le(mut out.data, 0u64, val)
             consumed = 2u64
         } else if st == SDP_ST_UINT32 || st == SDP_ST_INT32 {
             // Note: SDP_ST_UUID32 == SDP_ST_INT32 (0x0220).
             if rem < 4u64 { return .Err(ERROR_INVALID_PARAMETER) }
-            let val = bswap32(port_guest_mem.GuestMemSys.rd_u32(body))
+            let val = bswap32((win32_rt_base.rd_u32_io(body) ?? 0u32))
             out.data = sdp_store_u32_le(mut out.data, 0u64, val)
             consumed = 4u64
         } else if st == SDP_ST_UINT64 || st == SDP_ST_INT64 {
             if rem < 8u64 { return .Err(ERROR_INVALID_PARAMETER) }
-            let val = bswap64(port_guest_mem.GuestMemSys.rd_u64(body))
+            let val = bswap64((win32_rt_base.rd_u64_io(body) ?? 0u64))
             out.data = sdp_store_u64_le(mut out.data, 0u64, val)
             consumed = 8u64
         } else if st == SDP_ST_UINT128 || st == SDP_ST_INT128 {
             if rem < 16u64 { return .Err(ERROR_INVALID_PARAMETER) }
-            let hi = bswap64(port_guest_mem.GuestMemSys.rd_u64(body))
-            let lo = bswap64(port_guest_mem.GuestMemSys.rd_u64(body + 8u64))
+            let hi = bswap64((win32_rt_base.rd_u64_io(body) ?? 0u64))
+            let lo = bswap64((win32_rt_base.rd_u64_io(body + 8u64) ?? 0u64))
             out.data = sdp_store_u64_le(mut out.data, 0u64, lo)
             out.data = sdp_store_u64_le(mut out.data, 8u64, hi)
             consumed = 16u64
         } else if st == SDP_ST_UUID128 {
             if rem < 16u64 { return .Err(ERROR_INVALID_PARAMETER) }
-            let d1 = bswap32(port_guest_mem.GuestMemSys.rd_u32(body))
-            let d2 = bswap16(port_guest_mem.GuestMemSys.rd_u16(body + 4u64))
-            let d3 = bswap16(port_guest_mem.GuestMemSys.rd_u16(body + 6u64))
+            let d1 = bswap32((win32_rt_base.rd_u32_io(body) ?? 0u32))
+            let d2 = bswap16((win32_rt_base.rd_u16_io(body + 4u64) ?? 0u16))
+            let d3 = bswap16((win32_rt_base.rd_u16_io(body + 6u64) ?? 0u16))
             out.data = sdp_store_u32_le(mut out.data, 0u64, d1)
             out.data = sdp_store_u16_le(mut out.data, 4u64, d2)
             out.data = sdp_store_u16_le(mut out.data, 6u64, d3)
             for i in 8u64..16u64 {
-                out.data[i] = port_guest_mem.GuestMemSys.rd_u8(body + i)
+                out.data[i] = (win32_rt_base.rd_u8_io(body + i) ?? 0u8)
             }
             consumed = 16u64
         } else {
@@ -467,7 +473,7 @@ priv fn sdp_read_element_data(stream_va: u64, stream_size: u64) -> Result<(SdpEl
     }
     if elem_type == SDP_TYPE_BOOLEAN {
         if size_desc != 0u8 || rem < 1u64 { return .Err(ERROR_INVALID_PARAMETER) }
-        out.data[0u64] = port_guest_mem.GuestMemSys.rd_u8(body)
+        out.data[0u64] = (win32_rt_base.rd_u8_io(body) ?? 0u8)
         return .Ok((out, 2u64))
     }
     if elem_type == SDP_TYPE_STRING || elem_type == SDP_TYPE_URL
@@ -492,7 +498,7 @@ priv fn sdp_read_element_data(stream_va: u64, stream_size: u64) -> Result<(SdpEl
     .Err(ERROR_INVALID_PARAMETER)
 }
 
-priv fn sdp_write_elem(out_va: u64, elem: SdpElementData) needs { port_guest_mem.GuestMemSys } {
+priv fn sdp_write_elem(out_va: u64, elem: SdpElementData) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(out_va, elem.elem_type)
     let _ = guest_wr_u32(out_va + 4u64, elem.specific_type)
     let _ = guest_write_bytes(out_va + 8u64, elem.data)
@@ -502,7 +508,7 @@ priv fn bt_sdp_get_elem_data_inner(
     stream_va: u64,
     stream_size: u32,
     mut out: SdpElementData,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(stream_va, stream_size.to_u64()) { return ERROR_INVALID_PARAMETER }
     match sdp_read_element_data(stream_va, stream_size.to_u64()) {
         .Ok((elem, _)) => {
@@ -514,7 +520,8 @@ priv fn bt_sdp_get_elem_data_inner(
 }
 
 priv fn bt_sdp_get_element_data(stream_va: u64, stream_size: u32, out_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if !writable(out_va, 24u64) { return ERROR_INVALID_PARAMETER }
     let elem = SdpElementData.default()
@@ -528,10 +535,10 @@ priv fn bt_sdp_get_container_elem_inner(
     stream_size: u32,
     mut cursor: u64,
     mut out: SdpElementData,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !readable(stream_va, stream_size.to_u64()) { return ERROR_INVALID_PARAMETER }
     let total_size = stream_size.to_u64()
-    let header = port_guest_mem.GuestMemSys.rd_u8(stream_va)
+    let header = (win32_rt_base.rd_u8_io(stream_va) ?? 0u8)
     let et = (header >> 3).to_u32()
     if et != SDP_TYPE_SEQUENCE && et != SDP_TYPE_ALTERNATIVE { return ERROR_INVALID_PARAMETER }
     let .Some((size_bytes, payload_len)) = sdp_read_var_size(stream_va + 1u64, total_size - 1u64, header & 7u8) else {
@@ -559,9 +566,9 @@ priv fn bt_sdp_get_container_element_data(
     stream_size: u32,
     handle_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !writable(handle_va, 8u64) || !writable(out_va, 24u64) { return ERROR_INVALID_PARAMETER }
-    let cursor = port_guest_mem.GuestMemSys.rd_u64(handle_va)
+    let cursor = (win32_rt_base.rd_u64_io(handle_va) ?? 0u64)
     let elem = SdpElementData.default()
     let rc = bt_sdp_get_container_elem_inner(stream_va, stream_size, mut cursor, mut elem)
     if rc == ERROR_SUCCESS {
@@ -576,7 +583,7 @@ priv fn bt_sdp_enum_attributes(
     stream_size: u32,
     cb_va: u64,
     param: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if stream_va == 0u64 || cb_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -622,7 +629,7 @@ priv fn bt_sdp_get_attr_value_inner(
     stream_size: u32,
     attr_id: u16,
     mut out: SdpElementData,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if stream_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let root = SdpElementData.default()
     if bt_sdp_get_elem_data_inner(stream_va, stream_size, mut root) != ERROR_SUCCESS
@@ -657,7 +664,7 @@ priv fn bt_sdp_get_attribute_value(
     stream_size: u32,
     attr_id: u16,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if !writable(out_va, 24u64) { return ERROR_INVALID_PARAMETER }
     let elem = SdpElementData.default()
     let rc = bt_sdp_get_attr_value_inner(stream_va, stream_size, attr_id, mut elem)
@@ -670,7 +677,7 @@ priv fn bt_sdp_get_string_units(
     record_len: u32,
     string_data_va: u64,
     string_offset: u16,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if record_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let base_attr: u16 = 0u16
     let mib: u16 = 0u16
@@ -684,8 +691,8 @@ priv fn bt_sdp_get_string_units(
         }
     } else {
         if !readable(string_data_va, 6u64) { return .Err(ERROR_INVALID_PARAMETER) }
-        mib = port_guest_mem.GuestMemSys.rd_u16(string_data_va + 2u64)
-        base_attr = port_guest_mem.GuestMemSys.rd_u16(string_data_va + 4u64)
+        mib = (win32_rt_base.rd_u16_io(string_data_va + 2u64) ?? 0u16)
+        base_attr = (win32_rt_base.rd_u16_io(string_data_va + 4u64) ?? 0u16)
     }
     let .Some(target_attr) = checked_add16(base_attr, string_offset) else {
         return .Err(ERROR_INVALID_PARAMETER)
@@ -707,7 +714,7 @@ priv fn bt_sdp_get_string(
     string_offset: u16,
     out_va: u64,
     pcch_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if record_va == 0u64 || !writable(pcch_va, 4u64) { return ERROR_INVALID_PARAMETER }
     let wide = match bt_sdp_get_string_units(record_va, record_len, string_data_va, string_offset) {
         .Ok(w) => move w
@@ -715,7 +722,7 @@ priv fn bt_sdp_get_string(
     }
     if wide.len() > std.u32.MAX.to_u64() { return ERROR_INVALID_DATA }
     let required = low_u32(wide.len())
-    let cap = port_guest_mem.GuestMemSys.rd_u32(pcch_va)
+    let cap = (win32_rt_base.rd_u32_io(pcch_va) ?? 0u32)
     let enough = out_va != 0u64 && cap >= required
     let _ = guest_wr_u32(pcch_va, required)
     if !enough { return ERROR_MORE_DATA }
@@ -731,7 +738,8 @@ priv fn bt_sdp_get_string(
 // ---------------------------------------------------------------------------
 
 priv fn bt_gatt_get_services(h_dev: u64, count: u16, buf_va: u64, actual_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if actual_va == 0u64 { return E_POINTER }
     if (buf_va == 0u64) != (count == 0u16) { return E_INVALIDARG }
@@ -741,7 +749,8 @@ priv fn bt_gatt_get_services(h_dev: u64, count: u16, buf_va: u64, actual_va: u64
 }
 
 priv fn bt_gatt_get_characteristics(h_dev: u64, count: u16, buf_va: u64, actual_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if actual_va == 0u64 { return E_POINTER }
     if buf_va != 0u64 && count == 0u16 { return E_INVALIDARG }

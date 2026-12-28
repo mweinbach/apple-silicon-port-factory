@@ -395,17 +395,17 @@ pub fn msi_get_file_signature_info(
     hash_va: u64,
     size_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MsiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MsiCoreHost, win32_rt_base.GuestIo } {
     if (flags & 0xFFFF_FFFEu32) != 0u32
         || cert_va == 0u64
-        || MsiCoreHost.is_inaccessible(cert_va, 8u64, true)
+        || is_guest_inaccessible(cert_va, 8u64, true)
     {
         return E_INVALIDARG
     }
     if hash_va != 0u64 {
         if size_va == 0u64
-            || MsiCoreHost.is_inaccessible(size_va, 4u64, true)
-            || MsiCoreHost.is_inaccessible(size_va, 4u64, false)
+            || is_guest_inaccessible(size_va, 4u64, true)
+            || is_guest_inaccessible(size_va, 4u64, false)
         {
             return E_INVALIDARG
         }
@@ -452,7 +452,7 @@ pub fn msi_get_file_signature_info(
             let _ = wr_u32(size_va, count.to_u32())
             return HR_MORE_DATA
         }
-        if MsiCoreHost.is_inaccessible(hash_va, count, true) { return E_INVALIDARG }
+        if is_guest_inaccessible(hash_va, count, true) { return E_INVALIDARG }
     }
     let owned = MsiCoreHost.cert_create_context(tr.cert_encoding, tr.cert_der.view_of())
     if owned == 0u64 { return HR_FUNCTION_FAILED }

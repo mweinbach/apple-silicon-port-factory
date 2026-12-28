@@ -268,7 +268,8 @@ priv fn load_file_version_blob(win_path: str) -> Result<Option<Vec<u8>>, u32> ne
 // ---------------------------------------------------------------------------
 
 priv fn ver_language_name(lang: u32, dst_va: u64, wide: bool, cap: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if (cap != 0u32 && dst_va == 0u64) || cap > 0x7FFF_FFFFu32 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -341,7 +342,8 @@ priv struct PreparedVerDir {
 }
 
 priv fn ver_prepare_dir(dst: u64, size: u64, text: str, wide: bool) -> Result<Option<PreparedVerDir>, u32> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if dst == 0u64 || size == 0u64 { return .Ok(.None) }
     if !guest_accessible(size, 4u64, false) || !guest_accessible(size, 4u64, true) {
@@ -377,7 +379,7 @@ priv fn ver_find_file(
     cur_len_va: u64,
     dest_va: u64,
     dest_len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     let file_opt: Option<str> = if filename_va == 0u64 {
         .None
     } else if wide {
@@ -571,7 +573,8 @@ priv fn ver_valid_filename(s: str) -> bool {
 }
 
 priv fn ver_read_input(addr: u64, wide: bool, limit: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if addr == 0u64 { return .None }
     if wide {
@@ -598,7 +601,7 @@ priv fn ver_install_file(
     tmp_va: u64,
     cnt_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if (flags & 0xFFFF_FFFCu32) != 0u32 { return VIF_CANNOTREADSRC }
     let .Some(source) = ver_read_input(src_va, wide, 32768u64) else { return VIF_CANNOTREADSRC }
     let .Some(file) = ver_read_input(dst_va, wide, 32768u64) else { return VIF_CANNOTREADDST }
@@ -727,7 +730,8 @@ priv fn ver_install_file(
 }
 
 priv fn version_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match rel_id {
         0u32 => .Some(ver_find_file(a.u32(0u64), false, a.rdx, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64)).to_u64()) // VerFindFileA

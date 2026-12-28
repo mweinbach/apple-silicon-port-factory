@@ -239,7 +239,8 @@ priv fn sxs_parse_manifest_attr(tag: str, attr: str) -> Option<str> {
 }
 
 priv fn sxs_create_assembly_cache(mut state: OsAdmin2State, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_INVALIDARG }
     guest_wr_null_out(out_va)
@@ -254,7 +255,7 @@ priv fn sxs_create_assembly_name_object(
     out_va: u64,
     asm_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     guest_wr_null_out(out_va)
     if flags != CANOF_PARSE_DISPLAY_NAME { return E_INVALIDARG }
@@ -276,7 +277,8 @@ priv fn sxs_create_assembly_name_object(
 }
 
 priv fn sxs_generate_manifest_path(id_va: u64, buf_va: u64, size_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if size_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
     let .Some(id_str) = read_wide_z_opt(id_va, 4096u64) else {
@@ -312,7 +314,7 @@ priv fn sxs_generate_manifest_path(id_va: u64, buf_va: u64, size_va: u64) -> i32
     WIN32_TRUE
 }
 
-priv fn sxs_lookup_clr_guid(clsid_va: u64, req_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn sxs_lookup_clr_guid(clsid_va: u64, req_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if guest_read_guid(clsid_va).is_none() {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -323,7 +325,8 @@ priv fn sxs_lookup_clr_guid(clsid_va: u64, req_va: u64) -> i32 needs { port_gues
 }
 
 priv fn sxs_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match rel_id {
         0u32 => .Some(hresult_to_rax(sxs_create_assembly_cache(mut state, a.rcx))) // CreateAssemblyCache
@@ -335,7 +338,8 @@ priv fn sxs_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Opt
 }
 
 priv fn sxs_dispatch_com(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match tok {
         VT_TOK_SXS_NAME_GET_DISPLAY_NAME => {
@@ -417,7 +421,7 @@ priv fn sxs_cache_uninstall(
     asm_va: u64,
     ref_va: u64,
     disp_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if com_lookup(state, this_va).is_none() { return E_INVALIDARG }
     if ref_va != 0u64 { return E_NOTIMPL }
     let .Some(asm_str) = read_wide_z_opt(asm_va, 4096u64) else { return E_INVALIDARG }
@@ -447,7 +451,7 @@ priv fn sxs_cache_query_info(
     flags: u32,
     asm_va: u64,
     info_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if com_lookup(state, this_va).is_none() || flags != 0u32 { return E_INVALIDARG }
     if info_va != 0u64 {
         if (guest_rd_u32(info_va) ?? 0u32) != 32u32 { return E_INVALIDARG }
@@ -488,7 +492,8 @@ priv fn sxs_cache_query_info(
 }
 
 priv fn sxs_cache_install(state: OsAdmin2State, this_va: u64, man_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if com_lookup(state, this_va).is_none() { return E_INVALIDARG }
     let .Some(win_path) = read_wide_z_opt(man_va, 4096u64) else { return E_INVALIDARG }

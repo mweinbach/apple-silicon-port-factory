@@ -38,20 +38,20 @@ priv fn t_free_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.Guest
     if (try h.destroy()) is .Err(_) {}
 }
 
-priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(s)
     let p = t_alloc(mut h, enc.len() + 2u64)
     let _ = guest_write_bytes(p, enc.view_of())
     p
 }
 
-priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut h, s.len() + 2u64)
     let _ = write_ansi_z(p, s.len() + 1u64, s)
     p
 }
 
-priv fn t_bstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_bstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(s)
     let body_bytes = if enc.len() >= 2u64 { enc.len() - 2u64 } else { 0u64 }
     let base = t_alloc(mut h, 4u64 + enc.len())
@@ -61,7 +61,8 @@ priv fn t_bstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest
 }
 
 priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let p = t_alloc(mut h, 20u64)
     let _ = guest_write_guid(p, g)
@@ -79,7 +80,8 @@ priv fn t_stack(mut h: win32_rt_base.GuestHeap, vals: [u64]) -> u64 needs {
 }
 
 priv fn t_sid(mut h: win32_rt_base.GuestHeap, raw: [u8]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let p = t_alloc(mut h, raw.len() + 4u64)
     let _ = guest_write_bytes(p, raw)
@@ -162,7 +164,7 @@ priv fn t_check_lnk_bytes(data: [u8]) -> bool {
     std.bytes.load_u32_le(data, data.len() - 4u64) == 0u32
 }
 
-priv layer MockOsAdminHost: OsAdmin1Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockOsAdminHost: OsAdmin1Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn call_guest(_fn_va: u64, _args: [u64]) -> Option<u64> { .None }
 
@@ -570,7 +572,7 @@ test "catalog layout, registration, ordinals, forwards, overlap and destroy" {
 // ---------------------------------------------------------------------------
 
 test "apisetschema, sfc and schedsvc exports" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         t_eq(apiset_resolve(mut s, "api-ms-win-crt-runtime-l1-1-0.dll"), .Some("ucrtbase.dll"))
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
@@ -682,7 +684,7 @@ test "apisetschema, sfc and schedsvc exports" {
 // ---------------------------------------------------------------------------
 
 test "pidgen, profapi and regapi exports" {
-    provide { port_guest_mem.GuestMemSys, MockOsAdminHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockOsAdminHost } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
 
@@ -796,7 +798,7 @@ test "pidgen, profapi and regapi exports" {
 // ---------------------------------------------------------------------------
 
 test "userenv exports, shortcut #138 and deferred GP notifications" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let flags = t_alloc(mut h, 4u64)
@@ -918,7 +920,7 @@ test "userenv exports, shortcut #138 and deferred GP notifications" {
 // ---------------------------------------------------------------------------
 
 test "utildll and winsta exports" {
-    provide { port_guest_mem.GuestMemSys, MockOsAdminHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockOsAdminHost } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
 
@@ -1058,7 +1060,7 @@ test "utildll and winsta exports" {
 // ---------------------------------------------------------------------------
 
 test "wow32, wow64cpu, wow64win and xtajit64 exports" {
-    provide { port_guest_mem.GuestMemSys, MockOsAdminHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockOsAdminHost } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
 
@@ -1159,7 +1161,7 @@ test "wow32, wow64cpu, wow64win and xtajit64 exports" {
 // ---------------------------------------------------------------------------
 
 test "updspapi decompression, INF parser, queue and string table" {
-    provide { port_guest_mem.GuestMemSys, MockOsAdminHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockOsAdminHost } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
 
@@ -1247,7 +1249,7 @@ test "updspapi decompression, INF parser, queue and string table" {
 // ---------------------------------------------------------------------------
 
 test "mstask and wuapi COM lifecycles" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let ppv = t_alloc(mut h, 8u64)

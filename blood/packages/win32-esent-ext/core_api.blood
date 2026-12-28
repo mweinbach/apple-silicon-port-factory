@@ -37,7 +37,7 @@ pub fn api_jet_create_instance(
     sz_disp: u64,
     _grbit: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(pinstance, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
     let name = if sz_name == 0u64 { "" } else { read_z_lossy(sz_name, wide, 1024u64) }
     let disp = if sz_disp == 0u64 { name.clone() } else { read_z_lossy(sz_disp, wide, 1024u64) }
@@ -55,7 +55,7 @@ pub fn api_jet_init(
     pinstance: u64,
     _prst_info: u64,
     _grbit: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let req = if pinstance == 0u64 {
         0u64
     } else if valid_array(pinstance, 8u64, 1u64, false) {
@@ -126,7 +126,7 @@ pub fn api_jet_term(
     mut st: EsentExtState,
     instance: u64,
     grbit: u32,
-) -> i32 needs { EsentExtHost } {
+) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let rc = api_jet_term_no_flush(mut st, instance, grbit)
     callbacks_flush(mut st)
     rc
@@ -140,7 +140,7 @@ pub fn api_jet_set_system_parameter(
     lparam: u64,
     sz_param: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let sval: Option<str> = if sz_param == 0u64 { .None } else { .Some(read_z_lossy(sz_param, wide, 4096u64)) }
     let inst_id: Option<u64> = if pinstance == 0u64 || !valid_array(pinstance, 8u64, 1u64, false) {
         .None
@@ -169,7 +169,7 @@ pub fn api_jet_get_system_parameter(
     sz_param: u64,
     cb_max: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let (nval, sval) = if resolve_instance(st, instance) is .Some(id) {
         (get_param_num(st, id, paramid), get_param_str(st, id, paramid))
     } else {
@@ -181,9 +181,9 @@ pub fn api_jet_get_system_parameter(
     if sz_param != 0u64 {
         let s = sval ?? ""
         if wide && cb_max >= 2u32 && valid_bytes(sz_param, cb_max.to_u64(), true) {
-            let _ = (try win32_rt_base.write_wstr_u16_trunc(sz_param, (cb_max / 2u32).to_u64(), s)).is_ok()
+            guest_write_wstr_trunc(sz_param, (cb_max / 2u32).to_u64(), s)
         } else if !wide && cb_max >= 1u32 && valid_bytes(sz_param, cb_max.to_u64(), true) {
-            let _ = (try win32_rt_base.write_cstr_u8_trunc(sz_param, cb_max.to_u64(), s)).is_ok()
+            guest_write_cstr_trunc(sz_param, cb_max.to_u64(), s)
         }
     }
     JET_ERR_SUCCESS
@@ -227,7 +227,7 @@ pub fn api_jet_get_resource_param(
     operation: u32,
     resource: u32,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(value_va, 8u64, 1u64, true) || operation == 0u32 || resource == 0u32 {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -269,7 +269,7 @@ pub fn api_jet_begin_session(
     mut st: EsentExtState,
     instance: u64,
     psesid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(psesid, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
     let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_NOT_INITIALIZED }
     let is_init = if st.instances.get_view(id) is .Some(inst) { inst.initialized } else { false }
@@ -293,7 +293,7 @@ pub fn api_jet_dup_session(
     mut st: EsentExtState,
     sesid: u64,
     psesid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(psesid, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
     let inst_id = if st.sessions.get_view(sesid) is .Some(s) { s.instance_id } else { return JET_ERR_INVALID_SESID }
     let sid = st.next_sesid
@@ -334,7 +334,7 @@ pub fn api_jet_end_session(
     mut st: EsentExtState,
     sesid: u64,
     grbit: u32,
-) -> i32 needs { EsentExtHost } {
+) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let rc = api_jet_end_session_no_flush(mut st, sesid, grbit)
     if rc == JET_ERR_SUCCESS { callbacks_flush(mut st) }
     rc
@@ -344,7 +344,7 @@ pub fn api_jet_get_version(
     mut st: EsentExtState,
     sesid: u64,
     pw_version: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(pw_version, 4u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
     if !st.sessions.contains(sesid) { return JET_ERR_INVALID_SESID }
     let _ = guest_wr_u32(pw_version, 0x0500_0000u32)
@@ -363,7 +363,7 @@ pub fn api_jet_begin_transaction(
     mut st: EsentExtState,
     sesid: u64,
     grbit: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let rc = tx_begin(mut st, sesid, grbit)
     if rc == JET_ERR_SUCCESS {
         tracing_emit(mut st, JET_TRACETAG_TRANSACTIONS, .None, "JetBeginTransaction")
@@ -375,7 +375,7 @@ pub fn api_jet_commit_transaction(
     mut st: EsentExtState,
     sesid: u64,
     grbit: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let rc = tx_commit(mut st, sesid, grbit)
     if rc == JET_ERR_SUCCESS {
         tracing_emit(mut st, JET_TRACETAG_TRANSACTIONS, .None, "JetCommitTransaction")
@@ -387,7 +387,7 @@ pub fn api_jet_rollback(
     mut st: EsentExtState,
     sesid: u64,
     grbit: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let rc = tx_rollback(mut st, sesid, grbit)
     if rc == JET_ERR_SUCCESS {
         tracing_emit(mut st, JET_TRACETAG_TRANSACTIONS, .None, "JetRollback")
@@ -407,7 +407,7 @@ pub fn api_jet_create_database2(
     pdbid: u64,
     grbit: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let rc = db_create(mut st, sesid, sz_filename, cpg_max, pdbid, grbit, wide)
     if rc == JET_ERR_SUCCESS && pdbid != 0u64 {
         let dbid = guest_rd_u32(pdbid) ?? 0u32
@@ -451,7 +451,7 @@ pub fn api_jet_close_database(
     sesid: u64,
     dbid: u32,
     grbit: u32,
-) -> i32 needs { EsentExtHost } {
+) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let rc = api_jet_close_database_no_flush(mut st, sesid, dbid, grbit)
     if rc == JET_ERR_SUCCESS { callbacks_flush(mut st) }
     rc
@@ -467,7 +467,7 @@ pub fn api_jet_open_table(
     grbit: u32,
     ptableid: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if sz_table_name == 0u64 || !valid_array(ptableid, 8u64, 1u64, true) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -514,7 +514,7 @@ pub fn api_jet_close_table(
     mut st: EsentExtState,
     sesid: u64,
     tableid: u64,
-) -> i32 needs { EsentExtHost } {
+) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let rc = api_jet_close_table_no_flush(mut st, sesid, tableid)
     if rc == JET_ERR_SUCCESS { callbacks_flush(mut st) }
     rc
@@ -526,7 +526,7 @@ pub fn api_jet_delete_table(
     dbid: u32,
     sz_table_name: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let key = match object_name(sz_table_name, wide) { .Ok(n) => ascii_lower(n), .Err(e) => return e }
     let db_key = match session_db_key(st, sesid, dbid) { .Ok(k) => k, .Err(e) => return e }
     let cat_id = match active_cat_id(st, sesid) { .Ok(c) => c, .Err(e) => return e }
@@ -554,7 +554,7 @@ pub fn api_jet_dup_cursor(
     tableid: u64,
     out_va: u64,
     grbit: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(out_va, 8u64, 1u64, true) { return JET_ERR_INVALID_PARAMETER }
     if grbit != 0u32 { return JET_ERR_INVALID_GRBIT }
     let taken = match take_table_ro(mut st, sesid, tableid) { .Ok(t) => t, .Err(e) => return e }
@@ -588,7 +588,7 @@ pub fn api_jet_update(
     pv_bm: u64,
     cb_bm: u32,
     pcb_actual: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let rc = nav_update(mut st, sesid, tableid, pv_bm, cb_bm, pcb_actual)
     if rc >= 0i32 { stats_record_dirty(mut st, 1u32) }
     rc
@@ -604,7 +604,7 @@ pub fn api_jet_retrieve_column(
     pcb_actual: u64,
     grbit: u32,
     pretinfo: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let rc = columns_get_one(mut st, sesid, tableid, columnid, pv_data, cb_data, pcb_actual, grbit, pretinfo)
     if rc >= 0i32 { stats_record_read(mut st, 1u32) }
     rc
@@ -626,7 +626,7 @@ pub fn api_jet_delete(
     mut st: EsentExtState,
     sesid: u64,
     tableid: u64,
-) -> i32 needs { EsentExtHost } {
+) -> i32 needs { EsentExtHost, win32_rt_base.GuestIo } {
     let rc = nav_delete(mut st, sesid, tableid)
     if rc >= 0i32 { stats_record_dirty(mut st, 1u32) }
     rc
@@ -650,7 +650,7 @@ pub fn api_jet_enable_multi_instance(
     _pset: u64,
     _cset: u32,
     pcsetsucceed: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if pcsetsucceed != 0u64 && valid_array(pcsetsucceed, 4u64, 1u64, true) {
         let _ = guest_wr_u32(pcsetsucceed, 0u32)
     }

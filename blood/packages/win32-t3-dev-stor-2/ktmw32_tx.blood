@@ -225,7 +225,7 @@ priv fn start_rollback_phase(
 pub fn ktm_release_en(
     mut st: DevStor2State,
     en_id: u32,
-) needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(en) = st.ktm_ens.remove(en_id) else { return }
     if en.strong_refs > 1u32 {
         en.strong_refs -= 1u32
@@ -427,7 +427,7 @@ pub fn ktm_initiate_commit(
     mut st: DevStor2State,
     tx_id: u32,
     synchronous: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(tx) = st.ktm_txs.remove(tx_id) else { return ERROR_INVALID_HANDLE }
     tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
     let err = check_outcome_undetermined(tx.outcome)
@@ -489,7 +489,7 @@ pub fn ktm_initiate_rollback(
     mut st: DevStor2State,
     tx_id: u32,
     synchronous: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(tx) = st.ktm_txs.remove(tx_id) else { return ERROR_INVALID_HANDLE }
     tx.enlistments = prune_dead_enlistments(st, move tx.enlistments)
     let err = check_outcome_undetermined(tx.outcome)
@@ -537,7 +537,7 @@ pub fn ktm_superior_phase(
     en_id: u32,
     supplied_clock: Option<i64>,
     phase_kind: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
     if !ctx.superior { return ERROR_ENLISTMENT_NOT_SUPERIOR }
     let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
@@ -572,7 +572,7 @@ pub fn ktm_en_complete_step(
     en_id: u32,
     supplied_clock: Option<i64>,
     is_prepare: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
     let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
     let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
@@ -616,7 +616,7 @@ pub fn ktm_commit_complete(
     mut st: DevStor2State,
     en_id: u32,
     supplied_clock: Option<i64>,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
     let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
     let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
@@ -659,7 +659,7 @@ pub fn ktm_rollback_enlistment(
     mut st: DevStor2State,
     en_id: u32,
     supplied_clock: Option<i64>,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
     let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
     let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
@@ -694,7 +694,7 @@ pub fn ktm_rollback_complete(
     mut st: DevStor2State,
     en_id: u32,
     supplied_clock: Option<i64>,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
     let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
     let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
@@ -730,7 +730,7 @@ pub fn ktm_readonly_enlistment(
     mut st: DevStor2State,
     en_id: u32,
     supplied_clock: Option<i64>,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
     if ctx.superior { return ERROR_TRANSACTION_REQUEST_NOT_VALID }
     let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
@@ -783,7 +783,7 @@ pub fn ktm_single_phase_reject(
     mut st: DevStor2State,
     en_id: u32,
     supplied_clock: Option<i64>,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
     let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, supplied_clock)
     let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
@@ -815,7 +815,7 @@ pub fn ktm_recover_enlistment(
     mut st: DevStor2State,
     en_id: u32,
     new_key: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     let .Some(ctx) = ktm_en_ctx(st, en_id) else { return ERROR_INVALID_HANDLE }
     let clock = ktm_tm_advance_clock(mut st, ctx.tm_id, .None)
     let .Some(tx) = st.ktm_txs.remove(ctx.tx_id) else { return ERROR_INVALID_HANDLE }
@@ -860,7 +860,7 @@ pub fn ktm_set_recovery_info(
     en_id: u32,
     buf_size: u32,
     buf: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let len = buf_size.to_u64()
     if len > MAX_RECOVERY_INFO_BYTES || (len > 0u64 && buf == 0u64) {
         return ERROR_INVALID_PARAMETER
@@ -878,7 +878,7 @@ pub fn ktm_get_recovery_info(
     buf_size: u32,
     buf: u64,
     buf_used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(en) = st.ktm_ens.get_view(en_id) else { return ERROR_INVALID_HANDLE }
     let needed = en.recovery_info.len().to_u32()
     if buf_used != 0u64 {
@@ -905,7 +905,7 @@ pub fn ktm_priv_create_transaction(
     isolation_flags: u32,
     timeout: u32,
     desc_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if (create_options & (TRANSACTION_MAXIMUM_OPTION ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return INVALID_HANDLE_VALUE

@@ -12,7 +12,7 @@ priv fn dispatch_band_0(
     mut st: Winsqlite3ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(ret_u64(match Winsqlite3Host.aggregate_context(a.rcx, a.i32_arg(1u64)) { .Handled(v) => v, .Unavailable => 0u64 }))
         1u32 => .Some(ret_i32(host_ptr_i32(.AggregateCount, a.rcx, 0i32)))
@@ -72,7 +72,7 @@ priv fn dispatch_band_1(
     mut st: Winsqlite3ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     match id {
         50u32 => .Some(ret_i32(host_ptr_i32_i32(.ColumnInt, a.rcx, a.i32_arg(1u64), 0i32)))
         51u32 => .Some(ret_i64(match Winsqlite3Host.op_ptr_i32_i64(a.rcx, a.i32_arg(1u64)) { .Handled(v) => v, .Unavailable => 0i64 }))
@@ -172,7 +172,7 @@ priv fn dispatch_band_2(
     mut st: Winsqlite3ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     match id {
         100u32 => .Some(ret_u64(sqlite3_errstr_fn(mut st, a.i32_arg(0u64))))
         101u32 => .Some(ret_i32(sqlite3_exec_fn(mut st, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))))
@@ -256,7 +256,7 @@ priv fn dispatch_band_3(
     mut st: Winsqlite3ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     match id {
         150u32 => .Some(ret_i32(match Winsqlite3Host.overload_function(a.rcx, a.rdx, a.i32_arg(2u64)) { .Handled(v) => v, .Unavailable => SQLITE_ERROR }))
         151u32 => .Some(ret_i32(prepare_run(mut st, a.rcx, 1u32, false, a.rdx, a.i32_arg(2u64), 0u32, a.r9, a.arg(4u64))))
@@ -403,7 +403,7 @@ priv fn dispatch_band_4(
     mut st: Winsqlite3ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     match id {
         200u32 => .Some(ret_i64(sqlite3_soft_heap_limit64_fn(mut st, a.i64_arg(0u64))))
         201u32 => .Some(ret_u64(sqlite3_sourceid_fn(st)))
@@ -491,7 +491,7 @@ priv fn dispatch_band_5(
     mut st: Winsqlite3ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     match id {
         250u32 => .Some(ret_i32(host_ptr_i32(.ValueFromBind, a.rcx, 0i32)))
         251u32 => .Some(ret_i32(host_ptr_i32(.ValueInt, a.rcx, 0i32)))
@@ -545,7 +545,7 @@ priv fn dispatch_band_5(
     }
 }
 
-priv fn dispatch_vfs_util(va: u64, a: Win64Args) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn dispatch_vfs_util(va: u64, a: Win64Args) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if va == VFS_UTIL_RANDOM_VA {
         return .Some(ret_i32(vfs_util_random(a.i32_arg(1u64), a.r8)))
     }
@@ -561,12 +561,13 @@ priv fn dispatch_vfs_util(va: u64, a: Win64Args) -> Option<DispatchResult> needs
     .None
 }
 
-/// Dispatch dense local export `id` (`0..292`) using the active `Winsqlite3Host`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch dense local export `id` (`0..292`) using the active `Winsqlite3Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: Winsqlite3ExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 50u32 { return dispatch_band_0(mut st, id, a) }
     if id < 100u32 { return dispatch_band_1(mut st, id, a) }
@@ -575,6 +576,17 @@ pub fn dispatch_by_id_with_host(
     if id < 250u32 { return dispatch_band_4(mut st, id, a) }
     if id < 292u32 { return dispatch_band_5(mut st, id, a) }
     .None
+}
+
+/// Dispatch dense local export `id` (`0..292`) using the active `Winsqlite3Host`.
+pub fn dispatch_by_id_with_host(
+    mut st: Winsqlite3ExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch dense local export `id` (`0..292`) using `Winsqlite3Host.Unavailable`.
@@ -589,6 +601,21 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` (or `VFS_UTIL_*_VA`)
+/// using the active `Winsqlite3Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: Winsqlite3ExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if is_vfs_util_va(va) { return dispatch_vfs_util(va, a) }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
+/// Dispatch a synthetic VA relative to `(base, stride)` (or `VFS_UTIL_*_VA`)
 /// using the active `Winsqlite3Host`.
 pub fn dispatch_va_at_with_host(
     mut st: Winsqlite3ExtState,
@@ -597,10 +624,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
-    if st.destroyed { return .None }
-    if is_vfs_util_va(va) { return dispatch_vfs_util(va, a) }
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using `Winsqlite3Host.Unavailable`.
@@ -616,13 +642,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a VA in the default slot `0x68` band using the active `Winsqlite3Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: Winsqlite3ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch a VA in the default slot `0x68` band using the active `Winsqlite3Host`.
 pub fn dispatch_va_with_host(
     mut st: Winsqlite3ExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a VA in the default slot `0x68` band using `Winsqlite3Host.Unavailable`.
@@ -680,6 +718,24 @@ pub fn dispatch_host_call(
     dispatch_va(mut st, token, Win64Args.from_host_call(rcx, rdx, r8, r9, rsp))
 }
 
+/// Dispatch an `InterpStop.HostCall` frame with `xmm0..xmm3` using the active `Winsqlite3Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_host_call_xmm_with_host_io(
+    mut st: Winsqlite3ExtState,
+    token: u64,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    rsp: u64,
+    xmm0: u64,
+    xmm1: u64,
+    xmm2: u64,
+    xmm3: u64,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut st, token, Win64Args.from_regs_xmm(rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3))
+}
+
 /// Dispatch an `InterpStop.HostCall` frame with `xmm0..xmm3` using the active `Winsqlite3Host`.
 pub fn dispatch_host_call_xmm_with_host(
     mut st: Winsqlite3ExtState,
@@ -694,7 +750,9 @@ pub fn dispatch_host_call_xmm_with_host(
     xmm2: u64,
     xmm3: u64,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
-    dispatch_va_with_host(mut st, token, Win64Args.from_regs_xmm(rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_host_call_xmm_with_host_io(mut st, token, rcx, rdx, r8, r9, rsp, xmm0, xmm1, xmm2, xmm3)
+    }
 }
 
 /// Dispatch an `InterpStop.HostCall` frame with `xmm0..xmm3` using `Winsqlite3Host.Unavailable`.

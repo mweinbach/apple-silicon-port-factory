@@ -14,7 +14,7 @@ namespace win32_msi_b
 // `IEnumVARIANT` (7 vtable slots at `COM_VTABLE_BASE + (7..14) * 16`)
 // ---------------------------------------------------------------------------
 
-priv fn auto_enum_new(mut state: MsiBState, list_va: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn auto_enum_new(mut state: MsiBState, list_va: u64, pos: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_com_vtables(mut state) { return 0u64 }
     let va = heap_alloc_raw(mut state, 16u64, true)
     if va == 0u64 { return 0u64 }
@@ -46,7 +46,7 @@ pub fn auto_enum_release(mut state: MsiBState, this_va: u64) -> u32 needs { port
     0u32
 }
 
-pub fn auto_enum_qi(mut state: MsiBState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn auto_enum_qi(mut state: MsiBState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if auto_check(out_va, 1u64, 8u64, true) != S_OK { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     if auto_check(riid_va, 1u64, 16u64, false) != S_OK { return E_POINTER }
@@ -60,7 +60,7 @@ pub fn auto_enum_qi(mut state: MsiBState, this_va: u64, riid_va: u64, out_va: u6
     E_NOINTERFACE
 }
 
-pub fn auto_enum_next(mut state: MsiBState, this_va: u64, count: u32, out_va: u64, fetched_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn auto_enum_next(mut state: MsiBState, this_va: u64, count: u32, out_va: u64, fetched_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if !state.auto_enums.contains(this_va) { return E_INVALIDARG }
     if fetched_va != 0u64 {
         if auto_check(fetched_va, 1u64, 4u64, true) != S_OK { return E_POINTER }
@@ -109,7 +109,7 @@ pub fn auto_enum_reset(mut state: MsiBState, this_va: u64) -> i32 {
     S_OK
 }
 
-pub fn auto_enum_clone(mut state: MsiBState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn auto_enum_clone(mut state: MsiBState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if auto_check(out_va, 1u64, 8u64, true) != S_OK { return E_POINTER }
     let _ = wr_u64(out_va, 0u64)
     let info: Option<(u64, u64)> = if state.auto_enums.get_view(this_va) is .Some(e) { .Some((e.list_va, e.pos)) } else { .None }
@@ -124,7 +124,7 @@ pub fn auto_enum_clone(mut state: MsiBState, this_va: u64, out_va: u64) -> i32 n
 // `automation/lists.rs` & `automation/registry.rs`
 // ---------------------------------------------------------------------------
 
-priv fn auto_lists_lookup(mut state: MsiBState, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_lists_lookup(mut state: MsiBState, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if id == 23i32 || id == 33i32 || id == 34i32 || id == 36i32 || id == 39i32 {
         let group = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
         let pairs_r = if id == 23i32 || id == 36i32 {
@@ -170,7 +170,7 @@ priv fn auto_lists_lookup(mut state: MsiBState, id: i32, args: AutoArgs) -> Resu
     if va == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(.Object(va)) }
 }
 
-priv fn auto_list_run(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_list_run(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if id == -4i32 {
         let ev = auto_enum_new(mut state, this_va, 0u64)
         return if ev == 0u64 { .Err(E_OUTOFMEMORY) } else { .Ok(.Enumerator(ev)) }
@@ -191,7 +191,7 @@ priv fn auto_list_run(mut state: MsiBState, this_va: u64, id: i32, args: AutoArg
     .Err(DISP_E_MEMBERNOTFOUND)
 }
 
-priv fn auto_env(mut state: MsiBState, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_env(mut state: MsiBState, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let name = match args_text_str(mut state, args, 0u64) { .Ok(s) => move s, .Err(hr) => return .Err(hr) }
     if name.is_empty() || str_contains_byte(name, 61u8) { return .Err(DISP_E_EXCEPTION) }
     if args.put {
@@ -237,7 +237,7 @@ priv fn auto_decode_reg_value(kind: u32, bytes: [u8]) -> Result<AutoOutput, i32>
     .Err(DISP_E_BADINDEX)
 }
 
-priv fn auto_reg_read(mut state: MsiBState, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_reg_read(mut state: MsiBState, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if args_vt(args, 0u64) == VT_BSTR { return .Err(DISP_E_BADINDEX) }
     let raw_root = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned(), .Err(hr) => return .Err(hr) }
     let root: u64 = if raw_root <= 6u32 { (raw_root | 0x8000_0000u32).to_u64() }
@@ -335,7 +335,7 @@ priv fn host_call_u32(name: str, args: [u64]) -> Result<u32, i32> needs { MsiBHo
 }
 
 /// Invoke an MSI wide string getter via `MsiBHost.msi_call_export`, placing `(buf_va, len_va)` at the last two positions.
-priv fn host_call_wstr(mut state: MsiBState, name: str, prefix: [u64]) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn host_call_wstr(mut state: MsiBState, name: str, prefix: [u64]) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let cap: u64 = 128u64
     let buf_va = heap_alloc_raw(mut state, cap * 2u64 + 8u64, true)
     if buf_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -376,7 +376,7 @@ priv fn host_call_wstr(mut state: MsiBState, name: str, prefix: [u64]) -> Result
     .Ok(.Text(move units))
 }
 
-priv fn auto_open_summary(mut state: MsiBState, db_h: u32, file_va: u64, count_i: i32) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_open_summary(mut state: MsiBState, db_h: u32, file_va: u64, count_i: i32) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if count_i < 0i32 { return .Err(DISP_E_EXCEPTION) }
     let out_va = heap_alloc_raw(mut state, 4u64, true)
     if out_va == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -390,7 +390,7 @@ priv fn auto_open_summary(mut state: MsiBState, db_h: u32, file_va: u64, count_i
     auto_wrap_obj(mut state, .Summary, si)
 }
 
-priv fn auto_installer(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_installer(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if id == 1i32 {
         let n = match args_int(mut state, args, 0u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
         let ca: [u64; 1] = [n.cast_unsigned().to_u64()]
@@ -731,7 +731,7 @@ priv fn auto_installer(mut state: MsiBState, this_va: u64, id: i32, args: AutoAr
     .Err(DISP_E_MEMBERNOTFOUND)
 }
 
-priv fn auto_record(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_record(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if id == 0i32 {
         let ca: [u64; 1] = [h.to_u64()]
         return match host_call_u32("MsiRecordGetFieldCount", ca) { .Ok(v) => .Ok(.Number(v.cast_signed())), .Err(hr) => .Err(hr) }
@@ -843,7 +843,7 @@ priv fn auto_record(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Re
     .Err(DISP_E_MEMBERNOTFOUND)
 }
 
-priv fn auto_database(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_database(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if id == 1i32 {
         let ca: [u64; 1] = [h.to_u64()]
         return match host_call_u32("MsiGetDatabaseState", ca) { .Ok(v) => .Ok(.Number(v.cast_signed())), .Err(hr) => .Err(hr) }
@@ -948,7 +948,7 @@ priv fn auto_database(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> 
     .Err(DISP_E_MEMBERNOTFOUND)
 }
 
-priv fn auto_view(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_view(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if id == 1i32 {
         let rh = match args_handle(state, args, 0u64, .Record, true) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
         let ca: [u64; 2] = [h.to_u64(), rh.to_u64()]
@@ -989,7 +989,7 @@ priv fn auto_view(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Resu
     .Err(DISP_E_MEMBERNOTFOUND)
 }
 
-priv fn auto_session(mut state: MsiBState, h: u32, inst_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_session(mut state: MsiBState, h: u32, inst_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if id == 1i32 {
         let _ = auto_obj_add_ref(mut state, inst_va)
         return .Ok(.Object(inst_va))
@@ -1130,7 +1130,7 @@ priv fn auto_session(mut state: MsiBState, h: u32, inst_va: u64, id: i32, args: 
     .Err(DISP_E_MEMBERNOTFOUND)
 }
 
-priv fn auto_summary(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+priv fn auto_summary(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     if id == 1i32 {
         let pid = match args_int(mut state, args, 0u64) { .Ok(v) => v.cast_unsigned(), .Err(hr) => return .Err(hr) }
         if args.put {
@@ -1202,7 +1202,7 @@ priv fn auto_summary(mut state: MsiBState, h: u32, id: i32, args: AutoArgs) -> R
     .Err(DISP_E_MEMBERNOTFOUND)
 }
 
-pub fn auto_ops_run(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost } {
+pub fn auto_ops_run(mut state: MsiBState, this_va: u64, id: i32, args: AutoArgs) -> Result<AutoOutput, i32> needs { port_guest_mem.GuestMemSys, MsiBHost, win32_rt_base.GuestIo } {
     let info: Option<(AutoKind, u32, u64)> = if state.auto_objects.get_view(this_va) is .Some(o) {
         .Some((o.kind, o.handle, o.installer_va))
     } else {

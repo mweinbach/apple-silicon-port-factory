@@ -48,7 +48,7 @@ priv fn dispatch_cat3(
     opt0: u16,
     opt1: u16,
     opt2: u16,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let pts: [(u64, i16); 3] = [
         (a.rdx, a.i16(2u64)),
         (a.r9, a.i16(4u64)),
@@ -62,7 +62,7 @@ priv fn dispatch_cat4(
     a: Win64Args,
     op: u32,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let pts: [(u64, i16); 4] = [
         (a.rdx, a.i16(2u64)),
         (a.r9, a.i16(4u64)),
@@ -76,7 +76,7 @@ priv fn dispatch_cat6(
     mut st: OdbcExtState,
     a: Win64Args,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let pts: [(u64, i16); 6] = [
         (a.rdx, a.i16(2u64)),
         (a.r9, a.i16(4u64)),
@@ -92,7 +92,7 @@ priv fn dispatch_special_cols(
     mut st: OdbcExtState,
     a: Win64Args,
     wide: bool,
-) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> i16 needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     let pts: [(u64, i16); 3] = [
         (a.r8, a.i16(3u64)),
         (a.arg(4u64), a.i16(5u64)),
@@ -105,7 +105,7 @@ priv fn dispatch_odbc32_0_83(
     mut st: OdbcExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some((api_close_odbc_perf_data(mut st)).to_u64()) // CloseODBCPerfData
         1u32 => .Some((api_collect_odbc_perf_data(st, a.rcx, a.rdx, a.r8, a.r9)).to_u64()) // CollectODBCPerfData
@@ -211,7 +211,7 @@ priv fn dispatch_odbc32_84_166(
     mut st: OdbcExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     match id {
         84u32 => .Some(i16_to_rax(get_desc_field_impl(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.r9, a.i32(4u64), a.arg(5u64), false))) // SQLGetDescField
         85u32 => .Some(i16_to_rax(get_desc_field_impl(mut st, a.rcx, a.i16(1u64), a.i16(2u64), a.r9, a.i32(4u64), a.arg(5u64), false))) // SQLGetDescFieldA
@@ -307,7 +307,7 @@ priv fn dispatch_odbcbcp_167_194(
     mut st: OdbcExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     match id {
         167u32 => .Some(i32_to_rax(api_bcp_lib_main(a.rcx, a.u32(1u64), a.r8))) // LibMain
         168u32 => {
@@ -348,7 +348,7 @@ priv fn dispatch_odbccp32_195_250(
     mut st: OdbcExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     match id {
         195u32 => .Some(0u64) // ODBCCPlApplet
         196u32 => .Some(i32_to_rax(api_sql_config_data_source_a(mut st, a.rcx, a.u16(1u64), a.r8, a.r9))) // SQLConfigDataSource
@@ -416,13 +416,13 @@ priv fn dispatch_odbccp32_195_250(
     }
 }
 
-/// Dispatch local slot `id` (`0..251`) using the active `OdbcExtHost`.
+/// Dispatch local slot `id` (`0..251`) using the active `OdbcExtHost` and `win32_rt_base.GuestIo`.
 /// Returns `.None` when `st.destroyed` is true or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut st: OdbcExtState,
     id: u32,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 84u32 {
         dispatch_odbc32_0_83(mut st, id, args)
@@ -437,6 +437,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch local slot `id` (`0..251`) using the active `OdbcExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: OdbcExtState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, args)
+    }
+}
+
 /// Dispatch local slot `id` (`0..251`) under `OdbcExtHost.Unavailable`.
 pub fn dispatch_by_id(
     mut st: OdbcExtState,
@@ -448,6 +459,19 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `OdbcExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: OdbcExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, args)
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` with active `OdbcExtHost`.
 pub fn dispatch_va_at_with_host(
     mut st: OdbcExtState,
@@ -456,8 +480,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, args)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` under `OdbcExtHost.Unavailable`.
@@ -473,13 +498,24 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band synthetic VA with active `OdbcExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: OdbcExtState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
 /// Dispatch a default-band synthetic VA with active `OdbcExtHost`.
 pub fn dispatch_va_with_host(
     mut st: OdbcExtState,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, OdbcExtHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, args)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under `OdbcExtHost.Unavailable`.

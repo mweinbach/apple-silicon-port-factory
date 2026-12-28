@@ -53,7 +53,7 @@ priv fn aspi_get_support_info() -> u32 needs { DevStor1Host } {
     }
 }
 
-priv fn aspi_send_command(srb_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host } {
+priv fn aspi_send_command(srb_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, DevStor1Host, win32_rt_base.GuestIo } {
     if srb_va == 0u64 || !is_valid_guest_span(srb_va, 8u64) { return SS_INVALID_SRB.to_u32() }
     let cmd = guest_rd_u8(srb_va) ?? return SS_INVALID_SRB.to_u32()
     let ha_id = guest_rd_u8(srb_va + 2u64) ?? return SS_INVALID_SRB.to_u32()
@@ -103,7 +103,8 @@ priv fn aspi_translate_address(pdw_path: u64, pdw_devnode: u64) -> i32 needs { p
 }
 
 priv fn aspi_get_buffer(mut state: DevStor1State, pab_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     // ASPI32BUFF (packed, 20 B): AB_BufPointer +0 (u64), AB_BufLen +8 (u32), AB_ZeroFill +12 (u32), AB_Reserved +16 (u32).
     if pab_va == 0u64 || !is_valid_guest_span(pab_va, 20u64) { return WIN32_FALSE }
@@ -119,7 +120,8 @@ priv fn aspi_get_buffer(mut state: DevStor1State, pab_va: u64) -> i32 needs {
 }
 
 priv fn aspi_free_buffer(mut state: DevStor1State, pab_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DevStor1Host
+    port_guest_mem.GuestMemSys, DevStor1Host,
+    win32_rt_base.GuestIo
 } {
     if pab_va == 0u64 || !is_valid_guest_span(pab_va, 20u64) { return WIN32_FALSE }
     let buf = guest_rd_u64(pab_va) ?? return WIN32_FALSE

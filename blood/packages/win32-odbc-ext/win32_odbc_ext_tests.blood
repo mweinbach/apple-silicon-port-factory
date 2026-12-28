@@ -50,7 +50,7 @@ priv const CTL_EXEC_COMMITS: u64 = 144u64
 priv const CTL_EXEC_ROLLBACKS: u64 = 152u64
 priv const CTL_LB_ADDS: u64 = 160u64
 
-priv fn t_alloc_page(bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc_page(bytes: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ps = max_u64(port_guest_mem.page_size(), 4096u64)
     let rem = bytes % ps
     let len = if rem == 0u64 { bytes } else { bytes + (ps - rem) }
@@ -69,7 +69,7 @@ priv fn t_free_page(va: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn t_put_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bs = str_to_bytes(s)
     if !bs.is_empty() {
         assert(write_guest_bytes(va, bs.view_of()))
@@ -77,14 +77,14 @@ priv fn t_put_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
     assert(wr_u8(va + bs.len(), 0u8))
 }
 
-priv fn t_put_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let us = str_to_utf16(s)
     us.push(0u16)
     let raw = u16_slice_to_le_bytes(us.view_of())
     assert(write_guest_bytes(va, raw.view_of()))
 }
 
-priv fn t_put_zz_a(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_zz_a(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let off = 0u64
     for i in 0u64..items.len() {
         let bs = str_to_bytes(items[i])
@@ -98,7 +98,7 @@ priv fn t_put_zz_a(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys } {
     assert(wr_u8(va + off, 0u8))
 }
 
-priv fn t_put_zz_w(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_put_zz_w(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let off = 0u64
     for i in 0u64..items.len() {
         let us = str_to_utf16(items[i])
@@ -113,7 +113,7 @@ priv fn t_put_zz_w(va: u64, items: [str]) needs { port_guest_mem.GuestMemSys } {
     assert(wr_u16(va + off, 0u16))
 }
 
-priv fn t_read_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_read_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = Vec.new()
     for i in 0u64..max_len {
         let b = rd_u8(va + i) ?? 0u8
@@ -123,7 +123,7 @@ priv fn t_read_a(va: u64, max_len: u64) -> str needs { port_guest_mem.GuestMemSy
     utf8_lossy(out.view_of())
 }
 
-priv fn t_read_w(va: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_read_w(va: u64, max_units: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u16> = Vec.new()
     for i in 0u64..max_units {
         let u = rd_u16(va + i * 2u64) ?? 0u16
@@ -246,7 +246,7 @@ priv fn t_set_u32(mut buf: Vec<u8>, off: u64, v: u32) {
     buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
 }
 
-priv layer MockOdbcHost(ctl: u64): OdbcExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockOdbcHost(ctl: u64): OdbcExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn guest_inaccessible(addr: u64, len: u64, _write: bool) -> bool {
         if addr <= 0xFFFFu64 { return true }
         len != 0u64 && checked_add64(addr, len).is_none()
@@ -666,7 +666,7 @@ test "band constants sorted unique tables and registry invariants" {
 }
 
 test "odbcbcp session bindings colfmt dbprtype and fail closed" {
-    provide { port_guest_mem.GuestMemSys, OdbcExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, OdbcExtHost.Unavailable } {
         let st = OdbcExtState.new()
         let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
         t_put_a(pg, "dbo.items")
@@ -708,7 +708,7 @@ test "odbcbcp session bindings colfmt dbprtype and fail closed" {
 }
 
 test "odbccp32 installer profile dsn driver manager and try wait" {
-    provide { port_guest_mem.GuestMemSys, OdbcExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, OdbcExtHost.Unavailable } {
         let st = OdbcExtState.new()
         let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
 
@@ -798,7 +798,7 @@ test "odbccp32 installer profile dsn driver manager and try wait" {
 }
 
 test "odbc32 handles trace flag diagnostics locks and fail closed" {
-    provide { port_guest_mem.GuestMemSys, OdbcExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, OdbcExtHost.Unavailable } {
         let st = OdbcExtState.new()
         let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
         assert(st.init_data())
@@ -871,7 +871,7 @@ test "odbc32 handles trace flag diagnostics locks and fail closed" {
 }
 
 test "odbc32 mock host sqlite query descriptors catalog perf odbcint and retail ui" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let (ctl, clen) = t_alloc_page(4096u64)
         let (pg, plen) = t_alloc_page(TEST_PAGE_BYTES)
         assert(wr_u64(ctl + CTL_THREAD_ID, 1u64))

@@ -162,7 +162,7 @@ priv fn build_power_capabilities(standby: bool, lid: bool, batteries: Batteries)
 pub fn power_get_capabilities_status(
     out_buf: u64,
     out_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if out_buf == 0u64 || out_len.to_u64() < POWER_CAPABILITIES_SIZE {
         return STATUS_BUFFER_TOO_SMALL
     }
@@ -536,7 +536,7 @@ pub fn pow_can_write() -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host }
 pub fn pow_disk_spindown_range(
     max_va: u64,
     min_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if max_va == 0u64 || min_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
     if !host_accessible(max_va, 4u64, true) || !host_accessible(min_va, 4u64, true) {
         return pow_complete(ERROR_NOACCESS)
@@ -553,7 +553,7 @@ pub fn pow_disk_spindown_range(
     pow_complete(ERROR_SUCCESS)
 }
 
-pub fn pow_active(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+pub fn pow_active(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
     if !host_accessible(out_va, 4u64, true) { return pow_complete(ERROR_NOACCESS) }
     let u = match DevStor2Host.reg_open_key(HKEY_CURRENT_USER, USER_POWER_CFG, KEY_READ) {
@@ -635,7 +635,7 @@ priv fn open_roots_write() -> Result<(u64, u64), u32> needs { DevStor2Host } {
     }
 }
 
-pub fn pow_read_global(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+pub fn pow_read_global(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
     if !host_accessible(out_va, GLOBAL_POLICY_BYTES, true) { return pow_complete(ERROR_NOACCESS) }
     let pair = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
@@ -648,7 +648,7 @@ pub fn pow_read_global(out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, D
     }
 }
 
-pub fn pow_read_scheme(id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+pub fn pow_read_scheme(id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
     if !host_accessible(out_va, SCHEME_POLICY_BYTES, true) { return pow_complete(ERROR_NOACCESS) }
     let pair = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
@@ -661,7 +661,7 @@ pub fn pow_read_scheme(id: u32, out_va: u64) -> u64 needs { port_guest_mem.Guest
     }
 }
 
-pub fn pow_read_processor(id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+pub fn pow_read_processor(id: u32, out_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
     if !host_accessible(out_va, PROCESSOR_POLICY_BYTES, true) { return pow_complete(ERROR_NOACCESS) }
     let path_str = join_reg_path_u32(MACHINE_POWER_CFG, SUBKEY_PROCESSORS, id)
@@ -680,7 +680,7 @@ pub fn pow_read_processor(id: u32, out_va: u64) -> u64 needs { port_guest_mem.Gu
 pub fn pow_get_current(
     global_va: u64,
     policy_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if global_va == 0u64 && policy_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
     if (global_va != 0u64 && !host_accessible(global_va, GLOBAL_POLICY_BYTES, true))
         || (policy_va != 0u64 && !host_accessible(policy_va, SCHEME_POLICY_BYTES, true))
@@ -714,7 +714,7 @@ pub fn pow_get_current(
     pow_complete(ERROR_SUCCESS)
 }
 
-pub fn pow_write_global(data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+pub fn pow_write_global(data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
     if !host_accessible(data_va, GLOBAL_POLICY_BYTES, false) { return pow_complete(ERROR_NOACCESS) }
     let .Some(raw) = guest_read_vec(data_va, GLOBAL_POLICY_BYTES) else { return pow_complete(ERROR_NOACCESS) }
@@ -743,7 +743,7 @@ pub fn pow_write_global(data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys,
     pow_complete(rc)
 }
 
-pub fn pow_write_processor(id: u32, data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+pub fn pow_write_processor(id: u32, data_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if data_va == 0u64 || id == NEWSCHEME { return pow_complete(ERROR_INVALID_PARAMETER) }
     if !host_accessible(data_va, PROCESSOR_POLICY_BYTES, false) { return pow_complete(ERROR_NOACCESS) }
     let .Some(raw) = guest_read_vec(data_va, PROCESSOR_POLICY_BYTES) else { return pow_complete(ERROR_NOACCESS) }
@@ -757,7 +757,7 @@ pub fn pow_write_processor(id: u32, data_va: u64) -> u64 needs { port_guest_mem.
     pow_complete(rc)
 }
 
-priv fn stage_guest_text_z(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+priv fn stage_guest_text_z(va: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Ok([0u8, 0u8]) }
     match read_wide_z_raw_checked(va, POLICY_MAX_GUEST_STR) {
         .Ok(b) => .Ok(move b)
@@ -770,7 +770,7 @@ pub fn pow_write_scheme(
     name_va: u64,
     desc_va: u64,
     data_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if id_va == 0u64 || name_va == 0u64 || data_va == 0u64 {
         return pow_complete(ERROR_INVALID_PARAMETER)
     }
@@ -852,7 +852,7 @@ pub fn pow_set_active_scheme(
     id: u32,
     global_va: u64,
     local_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if id == NEWSCHEME { return pow_complete(ERROR_INVALID_PARAMETER) }
     if (global_va != 0u64 && !host_accessible(global_va, GLOBAL_POLICY_BYTES, false))
         || (local_va != 0u64 && !host_accessible(local_va, SCHEME_POLICY_BYTES, false))
@@ -1052,7 +1052,7 @@ pub fn pow_enum_schemes(
     mut st: DevStor2State,
     callback: u64,
     context: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     if callback == 0u64 { return pow_complete(ERROR_INVALID_PARAMETER) }
     let rp = match open_roots_read() { .Ok(p) => p, .Err(e) => return pow_complete(e) }
     let ids_res = reg_read_decimal_ids(rp.0)

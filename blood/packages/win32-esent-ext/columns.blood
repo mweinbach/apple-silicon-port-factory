@@ -87,7 +87,7 @@ pub fn col_check_value(def: JetColumnDef, size: u64) -> Result<(), i32> {
     .Ok(())
 }
 
-priv fn read_set_req(addr: u64) -> SetColReq needs { port_guest_mem.GuestMemSys } {
+priv fn read_set_req(addr: u64) -> SetColReq needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     SetColReq {
         column: guest_rd_u32(addr) ?? 0u32,
         data: guest_rd_u64(addr + 8u64) ?? 0u64,
@@ -99,7 +99,7 @@ priv fn read_set_req(addr: u64) -> SetColReq needs { port_guest_mem.GuestMemSys 
     }
 }
 
-priv fn read_get_req(addr: u64) -> GetColReq needs { port_guest_mem.GuestMemSys } {
+priv fn read_get_req(addr: u64) -> GetColReq needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     GetColReq {
         column: guest_rd_u32(addr) ?? 0u32,
         data: guest_rd_u64(addr + 8u64) ?? 0u64,
@@ -118,7 +118,7 @@ priv fn stage_one(
     prep: u32,
     mut row: JetRow,
     item: SetColReq,
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let ci = match table.column_idx(item.column) {
         .Ok(i) => i
         .Err(e) => return .Err(e)
@@ -258,7 +258,7 @@ pub fn columns_set_batch(
     tid: u64,
     requests_va: u64,
     count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(requests_va, SET_COL_SIZE, count, true) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -310,7 +310,7 @@ pub fn columns_set_one(
     size: u32,
     flags: u32,
     info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let offset = 0u32
     let sequence = 1u32
     if info != 0u64 {
@@ -357,7 +357,7 @@ pub fn api_jet_set_columns(
     tableid: u64,
     requests: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     columns_set_batch(mut st, sesid, tableid, requests, count.to_u64())
 }
 
@@ -435,7 +435,7 @@ pub fn columns_get_batch(
     tid: u64,
     requests_va: u64,
     count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(requests_va, GET_COL_SIZE, count, true) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -494,7 +494,7 @@ pub fn columns_get_one(
     actual: u64,
     flags: u32,
     info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if actual != 0u64 && !valid_array(actual, 4u64, 1u64, true) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -557,6 +557,6 @@ pub fn api_jet_retrieve_columns(
     tableid: u64,
     requests: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     columns_get_batch(mut st, sesid, tableid, requests, count.to_u64())
 }

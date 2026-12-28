@@ -52,7 +52,7 @@ priv fn validate_input(
     length: InputLength,
     encoding_in: i32,
     max_in: u64,
-) -> Result<StagedInput, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Result<StagedInput, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let wide = match encoding_in {
         2i32 | 3i32 | 4i32 => true
         1i32 | 16i32 | -1i32 => false
@@ -81,7 +81,8 @@ priv fn validate_input(
     let encoding = if encoding_in == SQLITE_UTF8_ZT {
         let .Some(at) = checked_add64(ptr, n) else { return .Err(SQLITE_MISUSE) }
         if !is_accessible(at, 1u64, false) { return .Err(SQLITE_MISUSE) }
-        if port_guest_mem.GuestMemSys.rd_u8(at) != 0u8 { return .Err(SQLITE_MISUSE) }
+        let .Some(zb) = win32_rt_base.rd_u8_io(at) else { return .Err(SQLITE_MISUSE) }
+        if zb != 0u8 { return .Err(SQLITE_MISUSE) }
         SQLITE_UTF8
     } else {
         encoding_in
@@ -95,8 +96,9 @@ priv fn validate_input(
     }
     let stage_bytes = ((n + 1u64) / 2u64 + 1u64) * 2u64
     let .Some(va) = heap_alloc_temp(mut st, stage_bytes) else { return .Err(SQLITE_NOMEM) }
-    if n > 0u64 {
-        port_guest_mem.GuestMemSys.copy(va, ptr, n)
+    if n > 0u64 && !guest_copy_bytes(va, ptr, n) {
+        heap_free_temp(mut st, va)
+        return .Err(SQLITE_MISUSE)
     }
     .Ok(StagedInput { ptr: va, len: n.to_i32(), encoding, staged_va: va })
 }
@@ -106,7 +108,7 @@ priv fn validate_sql_input(
     ptr: u64,
     bytes: i32,
     encoding: i32,
-) -> Result<StagedInput, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Result<StagedInput, i32> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Err(SQLITE_MISUSE) }
     let is_wide = encoding == SQLITE_UTF16
     let unit: u64 = if is_wide { 2u64 } else { 1u64 }
@@ -146,7 +148,7 @@ priv fn values_bind(
     length: InputLength,
     encoding: i32,
     destructor: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !valid_destructor(destructor, ptr) { return SQLITE_MISUSE }
     let rc: i32 = if !mapped_sqlite_handle(stmt) {
         SQLITE_MISUSE
@@ -202,7 +204,7 @@ priv fn values_send(
     length: InputLength,
     encoding: i32,
     destructor: u64,
-) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let valid = mapped_sqlite_handle(ctx)
     if !valid_destructor(destructor, ptr) {
         if valid { result_fail(ctx, SQLITE_MISUSE) }
@@ -242,7 +244,7 @@ priv fn values_error(
     ptr: u64,
     length: i32,
     encoding: i32,
-) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !mapped_sqlite_handle(ctx) { return }
     let db = sqlite3_context_db_handle_fn(ctx)
     match validate_input(mut st, ptr, length_from_i32(length), encoding, db_length_limit(db)) {
@@ -260,7 +262,7 @@ priv fn values_error(
 // `sqlite3_prepare*` family (`prepare.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn prepare_outputs_writable(stmt_out: u64, tail_out: u64) -> bool needs { Winsqlite3Host } {
+priv fn prepare_outputs_writable(stmt_out: u64, tail_out: u64) -> bool needs { Winsqlite3Host, win32_rt_base.GuestIo } {
     if !is_accessible_nonnull(stmt_out, 8u64, true) { return false }
     if tail_out == 0u64 { return true }
     abs_diff64(tail_out, stmt_out) >= 8u64 && is_accessible(tail_out, 8u64, true)
@@ -276,7 +278,7 @@ priv fn prepare_run(
     prep_flags: u32,
     stmt_out: u64,
     tail_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !prepare_outputs_writable(stmt_out, tail_out) { return SQLITE_MISUSE }
     let stmt: u64 = 0u64
     let guest_tail: u64 = sql_va
@@ -358,7 +360,7 @@ priv fn sqlite3_clear_bindings_fn(stmt: u64) -> i32 needs { Winsqlite3Host } {
     }
 }
 
-priv fn write_exec_db_err(mut st: Winsqlite3ExtState, db: u64, errmsg: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+priv fn write_exec_db_err(mut st: Winsqlite3ExtState, db: u64, errmsg: u64) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if errmsg == 0u64 || !is_accessible(errmsg, 8u64, true) { return }
     let msg_ptr = sqlite3_errmsg_fn(st, db)
     let msg = if msg_ptr == 0u64 { "SQL error" } else { read_cstr_lossy(msg_ptr, 64u64 * 1024u64) }
@@ -372,7 +374,7 @@ priv fn sqlite3_exec_fn(
     callback: u64,
     arg: u64,
     errmsg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if errmsg != 0u64 && is_accessible(errmsg, 8u64, true) {
         let _ = guest_wr_u64(errmsg, 0u64)
     }
@@ -383,7 +385,10 @@ priv fn sqlite3_exec_fn(
     let tail_slot = scratch + 8u64
     let cur = sql_va
     while is_accessible(cur, 1u64, false) {
-        let b = port_guest_mem.GuestMemSys.rd_u8(cur)
+        let .Some(b) = win32_rt_base.rd_u8_io(cur) else {
+            heap_free_temp(mut st, scratch)
+            return SQLITE_MISUSE
+        }
         while b != 0u8 && is_ascii_space(b) {
             let .Some(nxt) = checked_add64(cur, 1u64) else {
                 heap_free_temp(mut st, scratch)
@@ -394,7 +399,11 @@ priv fn sqlite3_exec_fn(
                 heap_free_temp(mut st, scratch)
                 return SQLITE_MISUSE
             }
-            b = port_guest_mem.GuestMemSys.rd_u8(cur)
+            let .Some(nb) = win32_rt_base.rd_u8_io(cur) else {
+                heap_free_temp(mut st, scratch)
+                return SQLITE_MISUSE
+            }
+            b = nb
         }
         if b == 0u8 { break }
         let _ = guest_wr_u64(stmt_slot, 0u64)
@@ -485,7 +494,7 @@ priv fn sqlite3_get_table_fn(
     pn_row: u64,
     pn_col: u64,
     pz_errmsg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let gen: u64 = match conn_acquire_lease(mut st, db) {
         .Ok(g) => g
         .Err(rc) => return rc
@@ -603,7 +612,7 @@ priv fn sqlite3_value_double_fn(val: u64) -> u64 needs { Winsqlite3Host } {
     }
 }
 
-priv fn sqlite3_bind_zeroblob64_fn(stmt: u64, idx: i32, n: u64) -> i32 needs { Winsqlite3Host } {
+priv fn sqlite3_bind_zeroblob64_fn(stmt: u64, idx: i32, n: u64) -> i32 needs { Winsqlite3Host, win32_rt_base.GuestIo } {
     match Winsqlite3Host.op_ptr_i32_u64_i32(.BindZeroblob64, stmt, idx, n) {
         .Handled(v) => return v
         .Unavailable => {}
@@ -618,7 +627,7 @@ priv fn sqlite3_bind_zeroblob64_fn(stmt: u64, idx: i32, n: u64) -> i32 needs { W
     }
 }
 
-priv fn sqlite3_result_zeroblob64_fn(ctx: u64, n: u64) -> i32 needs { Winsqlite3Host } {
+priv fn sqlite3_result_zeroblob64_fn(ctx: u64, n: u64) -> i32 needs { Winsqlite3Host, win32_rt_base.GuestIo } {
     match Winsqlite3Host.result_zeroblob64(ctx, n) {
         .Handled(v) => return v
         .Unavailable => {}
@@ -638,7 +647,7 @@ priv fn create_guest_pointer(
     pointer: u64,
     type_name_va: u64,
     destructor: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if destructor != 0u64 && !is_callable(destructor) { return .None }
     if !readable_sqlite_text(type_name_va) {
         if destructor != 0u64 { let _ = call_guest1(destructor, pointer) }
@@ -664,7 +673,7 @@ priv fn sqlite3_bind_pointer_fn(
     ptr: u64,
     type_name_va: u64,
     destructor: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let .Some(id) = create_guest_pointer(mut st, ptr, type_name_va, destructor) else {
         return SQLITE_MISUSE
     }
@@ -687,7 +696,7 @@ priv fn sqlite3_result_pointer_fn(
     ptr: u64,
     type_name_va: u64,
     destructor: u64,
-) needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     let valid_ctx = mapped_sqlite_handle(ctx)
     let .Some(id) = create_guest_pointer(mut st, ptr, type_name_va, destructor) else {
         if valid_ctx { result_fail(ctx, SQLITE_MISUSE) }
@@ -707,7 +716,7 @@ priv fn sqlite3_value_pointer_fn(
     st: Winsqlite3ExtState,
     val: u64,
     type_name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Winsqlite3Host, win32_rt_base.GuestIo } {
     if !mapped_sqlite_handle(val) || !readable_sqlite_text(type_name_va) { return 0u64 }
     let .Handled(id) = Winsqlite3Host.value_guest_pointer(val) else { return 0u64 }
     let .Some(rec) = st.guest_pointers.get_view(id) else { return 0u64 }

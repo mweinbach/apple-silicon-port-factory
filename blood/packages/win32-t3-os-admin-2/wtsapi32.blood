@@ -171,7 +171,7 @@ priv fn wts_set_session_info(
     buf_va: u64,
     data_len: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if wts_validate_server(state, server) is .Err(e) {
         set_last_error(e); return WIN32_FALSE
     }
@@ -273,7 +273,7 @@ priv fn wts_enum_sessions(
     pp_info_va: u64,
     p_count_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if reserved != 0u32 || version != 1u32 || pp_info_va == 0u64 || p_count_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
     }
@@ -312,7 +312,7 @@ priv fn wts_enum_sessions_ex(
     pp_info_va: u64,
     p_count_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if p_level_va == 0u64 || filter != 0u32 || pp_info_va == 0u64 || p_count_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
     }
@@ -392,7 +392,7 @@ priv fn wts_enum_processes_ex(
     pp_info_va: u64,
     p_count_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if level > 1u32 || pp_info_va == 0u64 || p_count_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
     }
@@ -455,7 +455,7 @@ priv fn wts_enum_servers(
     pp_info_va: u64,
     p_count_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if reserved != 0u32 || version != 1u32 || pp_info_va == 0u64 || p_count_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE
     }
@@ -509,7 +509,8 @@ priv fn wts_unregister_notif_ex(mut state: OsAdmin2State, server: u64, hwnd: u64
 }
 
 priv fn wts_query_user_token(session_id: u32, ph_token_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if ph_token_va == 0u64 { set_last_error(ERROR_INVALID_PARAMETER); return WIN32_FALSE }
     let console_id = wts_current_sid()
@@ -544,7 +545,7 @@ pub fn wts_query_session_info(
     pp_buf_va: u64,
     p_bytes_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if pp_buf_va == 0u64 || p_bytes_va == 0u64 {
         set_last_error(ERROR_INVALID_USER_BUFFER); return WIN32_FALSE
     }
@@ -646,7 +647,7 @@ priv fn wts_write_alloc_str(
     p_bytes: u64,
     s: str,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     let raw: Vec<u8> = if wide {
         win32_rt_base.utf8_to_utf16le_z(s)
     } else {
@@ -667,7 +668,7 @@ priv fn wts_write_alloc_u32(
     pp_buf: u64,
     p_bytes: u64,
     val: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     let p = heap_alloc_mem(mut state, 4u64, true)
     if p == 0u64 { set_last_error(ERROR_OUTOFMEMORY); return WIN32_FALSE }
     let _ = guest_wr_u32(p, val)
@@ -687,7 +688,8 @@ priv fn wts_fail_after_server(state: OsAdmin2State, server: u64, err: u32) -> i3
 }
 
 priv fn wts_dispatch(mut state: OsAdmin2State, name: str, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match name {
         "WTSCloseServer" => { wts_close_server(mut state, a.rcx); .Some(0u64) }

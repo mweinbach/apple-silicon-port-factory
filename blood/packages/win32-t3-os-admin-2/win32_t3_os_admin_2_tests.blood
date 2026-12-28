@@ -23,21 +23,22 @@ priv fn t_free_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.Guest
     if (try h.destroy()) is .Err(_) {}
 }
 
-priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(s)
     let p = t_alloc(mut h, enc.len() + 2u64)
     let _ = guest_write_bytes(p, enc.view_of())
     p
 }
 
-priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut h, s.len() + 2u64)
     write_ansi_z(p, s.len() + 1u64, s)
     p
 }
 
 priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let p = t_alloc(mut h, 20u64)
     let _ = guest_write_guid(p, g)
@@ -83,7 +84,8 @@ priv fn t_com_s(mut s: OsAdmin2State, obj: u64, slot: u64, rdx: u64, r8: u64, r9
 }
 
 priv fn t_var_bstr(mut h: win32_rt_base.GuestHeap, text: str) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let ws = t_wstr(mut h, text)
     let v = t_alloc(mut h, 24u64)
@@ -93,7 +95,8 @@ priv fn t_var_bstr(mut h: win32_rt_base.GuestHeap, text: str) -> u64 needs {
 }
 
 priv fn t_var_i4(mut h: win32_rt_base.GuestHeap, val: i32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let v = t_alloc(mut h, 24u64)
     let _ = guest_wr_u16(v, 3u16)
@@ -147,7 +150,7 @@ priv fn t_make_pcmh_v1() -> Vec<u8> {
 priv const MOCK_SAMPLE_INF: str = "[Version]\r\nSignature=\"$$Windows NT$$\"\r\n[DefaultInstall]\r\nCustomDestination=MyDest\r\nAddReg=MyAddReg\r\n[MyDest]\r\n49000=CustomSec,5\r\n[CustomSec]\r\nHKLM,Software\\Missing,Dir,,\"C:\\Fallback\"\r\n[MyAddReg]\r\nHKCU,Software\\Demo,Ver,0x00010001,7\r\n[Strings]\r\nAPP=\"TestApp\"\r\nGREET=\"Hi %APP% in %10% and %49000%\"\r\n"
 
 // Stateless deterministic mock host for unit tests.
-priv layer OsAdmin2Host.Mock: OsAdmin2Host {
+priv layer MockOsAdmin2Host: OsAdmin2Host {
     fn probe_memory(addr: u64, _l: u64, _w: bool) -> Option<bool> {
         .Some(addr != 0xDEADu64)
     }
@@ -528,7 +531,7 @@ test "os_admin_2 tzres, msimsg, sas, winbrand and wuaueng behavior" {
     assert(tzres_resolve_mui_string("@tzres.dll,-160").is_some())
     assert(msimsg_lookup_rcdata(1703u32).is_some())
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             assert(false)
@@ -556,7 +559,7 @@ test "os_admin_2 tzres, msimsg, sas, winbrand and wuaueng behavior" {
 }
 
 test "os_admin_2 hvsi dual vtable and wpc parental controls" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             assert(false)
@@ -605,7 +608,7 @@ test "os_admin_2 hvsi dual vtable and wpc parental controls" {
 // ---------------------------------------------------------------------------
 
 test "os_admin_2 sxs assembly name and rstrtmgr session lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             assert(false)
@@ -644,7 +647,7 @@ test "os_admin_2 sxs assembly name and rstrtmgr session lifecycle" {
 }
 
 test "os_admin_2 sfc_os, version, wow64, w32skrnl and wtsapi32 with mock host" {
-    provide { port_guest_mem.GuestMemSys, OsAdmin2Host.Mock } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockOsAdmin2Host } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             assert(false)
@@ -718,7 +721,7 @@ test "os_admin_2 sfc_os, version, wow64, w32skrnl and wtsapi32 with mock host" {
 // ---------------------------------------------------------------------------
 
 test "os_admin_2 taskschd service, folder, task CRUD and enumerator" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             assert(false)
@@ -803,7 +806,7 @@ test "os_admin_2 taskschd service, folder, task CRUD and enumerator" {
 }
 
 test "os_admin_2 advpack INF expand, version, DelNode, ExtractFiles and RegSaveRestore" {
-    provide { port_guest_mem.GuestMemSys, OsAdmin2Host.Mock } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockOsAdmin2Host } {
         let s = new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else {
             assert(false)

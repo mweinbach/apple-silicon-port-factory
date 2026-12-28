@@ -19,7 +19,7 @@ pub const PROTO_PACKED_BOOL: u8 = 4u8
 priv fn proto_eps_set_error_sink(
     mut st: Middleware2State,
     this_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let patch_ptr = wrap_add_u64(this_va, PROTO_EPS_OUT_OFF_BUFFER)
     let _ = guest_wr_u8(wrap_add_u64(this_va, PROTO_EPS_OUT_OFF_HAD_ERROR), 1u8)
     let _ = guest_wr_u64(
@@ -34,7 +34,7 @@ priv fn proto_eps_ensure_space_fallback(
     mut st: Middleware2State,
     this_va: u64,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if this_va == 0u64 || ptr_va == 0u64 { return ptr_va }
     let end_va = guest_rd_u64(wrap_add_u64(this_va, PROTO_EPS_OUT_OFF_END)) ?? 0u64
     let stream_va = guest_rd_u64(wrap_add_u64(this_va, PROTO_EPS_OUT_OFF_STREAM)) ?? 0u64
@@ -143,7 +143,7 @@ priv fn proto_eps_write_guest_bytes(
     src_va: u64,
     total_len: u64,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 || src_va == 0u64 || total_len == 0u64 { return ptr_va }
     if this_va == 0u64 {
         let _ = guest_copy(ptr_va, src_va, total_len)
@@ -185,7 +185,7 @@ priv fn proto_eps_write_host_bytes(
     this_va: u64,
     src: [u8],
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let total_len = src.len()
     if ptr_va == 0u64 || total_len == 0u64 { return ptr_va }
     if this_va == 0u64 {
@@ -227,7 +227,7 @@ priv fn proto_eps_write_raw(
     data_va: u64,
     size: i32,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if size <= 0 { return ptr_va }
     proto_eps_write_guest_bytes(mut st, this_va, data_va, size.to_u64(), ptr_va)
 }
@@ -238,7 +238,7 @@ priv fn proto_eps_write_length_delim(
     num: i32,
     size: u32,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return 0u64 }
     let hdr: Vec<u8> = []
     proto_append_varint32(mut hdr, proto_make_tag(num, PROTO_WIRETYPE_LENGTH_DELIMITED))
@@ -253,7 +253,7 @@ priv fn proto_eps_write_string_maybe_aliased(
     num: u32,
     s_va: u64,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return 0u64 }
     let (data_va, len) = proto_msvc_string_data_and_len(s_va)
     let hdr: Vec<u8> = []
@@ -276,7 +276,7 @@ priv fn proto_init_parse_context(
     ctx_va: u64,
     data_va: u64,
     size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let patch_ptr = wrap_add_u64(ctx_va, PROTO_EPS_IN_OFF_BUFFER)
     let _ = guest_zero(ctx_va, PROTO_EPS_IN_SIZE)
     let _ = guest_wr_i32(wrap_add_u64(ctx_va, PROTO_EPS_IN_OFF_DEPTH), PROTO_MAX_GROUP_DEPTH_I32)
@@ -304,7 +304,7 @@ priv fn proto_init_parse_context(
 priv fn proto_ctx_remaining_limit(
     ctx_va: u64,
     ptr_va: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buffer_end = guest_rd_u64(wrap_add_u64(ctx_va, PROTO_EPS_IN_OFF_BUFFER_END)) ?? 0u64
     if buffer_end == 0u64 { return 0i64 }
     let limit = guest_rd_i32(wrap_add_u64(ctx_va, PROTO_EPS_IN_OFF_LIMIT)) ?? 0
@@ -316,7 +316,7 @@ priv fn proto_ctx_switch_chunk(
     chunk_va: u64,
     chunk_sz_i32: i32,
     old_limit: i32,
-) -> (u64, i32, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (u64, i32, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let new_buf_end = wrap_add_u64(chunk_va, chunk_sz_i32.to_u64())
     let new_limit = wrap_sub_i32(old_limit, chunk_sz_i32)
     let new_limit_end = proto_eps_limit_end(new_buf_end, new_limit)
@@ -333,7 +333,7 @@ priv fn proto_ctx_read_bytes(
     ptr_va: u64,
     len: u64,
     mut out: Vec<u8>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     out.clear()
     if ptr_va == 0u64 { return .None }
     if len == 0u64 { return .Some(ptr_va) }
@@ -390,7 +390,7 @@ priv fn proto_ctx_read_byte_at(
     ctx_va: u64,
     ptr_va: u64,
     offset: u64,
-) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u8> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 {
         return guest_rd_u8(wrap_add_u64(ptr_va, offset))
     }
@@ -416,7 +416,7 @@ priv fn proto_ctx_advance(
     ctx_va: u64,
     ptr_va: u64,
     count: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ctx_va == 0u64 { return .Some(wrap_add_u64(ptr_va, count)) }
     let buffer_end = guest_rd_u64(wrap_add_u64(ctx_va, PROTO_EPS_IN_OFF_BUFFER_END)) ?? 0u64
     let next_chunk = guest_rd_u64(wrap_add_u64(ctx_va, PROTO_EPS_IN_OFF_NEXT_CHUNK)) ?? 0u64
@@ -438,7 +438,7 @@ priv fn proto_ctx_advance(
 priv fn proto_ctx_read_varint64(
     ctx_va: u64,
     ptr_va: u64,
-) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u64, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return .None }
     if ctx_va == 0u64 { return proto_decode_varint64_raw(ptr_va) }
     if proto_ctx_remaining_limit(ctx_va, ptr_va) <= 0i64 { return .None }
@@ -457,7 +457,7 @@ priv fn proto_ctx_read_varint64(
 priv fn proto_ctx_read_tag(
     ctx_va: u64,
     ptr_va: u64,
-) -> Option<(u64, u32)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u64, u32)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return .None }
     if ctx_va == 0u64 { return proto_decode_tag_raw(ptr_va) }
     if proto_ctx_remaining_limit(ctx_va, ptr_va) <= 0i64 { return .None }
@@ -476,7 +476,7 @@ priv fn proto_ctx_read_tag(
 priv fn proto_ctx_read_size(
     ctx_va: u64,
     ptr_va: u64,
-) -> Option<(u64, i32)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u64, i32)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return .None }
     if ctx_va == 0u64 { return proto_decode_size_raw(ptr_va) }
     if proto_ctx_remaining_limit(ctx_va, ptr_va) <= 0i64 { return .None }
@@ -503,7 +503,7 @@ priv fn proto_eps_push_limit(
     this_va: u64,
     ptr_va: u64,
     limit: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || ptr_va == 0u64 || limit < 0 { return -1 }
     let buffer_end = guest_rd_u64(wrap_add_u64(this_va, PROTO_EPS_IN_OFF_BUFFER_END)) ?? 0u64
     if buffer_end == 0u64 { return -1 }
@@ -529,7 +529,7 @@ priv fn proto_eps_push_limit(
 priv fn proto_eps_pop_limit(
     this_va: u64,
     delta: i32,
-) -> u8 needs { port_guest_mem.GuestMemSys } {
+) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || delta < 0 { return 0u8 }
     let buffer_end = guest_rd_u64(wrap_add_u64(this_va, PROTO_EPS_IN_OFF_BUFFER_END)) ?? 0u64
     if buffer_end == 0u64 { return 0u8 }
@@ -546,7 +546,7 @@ priv fn proto_eps_pop_limit(
 priv fn proto_parse_context_done_val(
     this_va: u64,
     ptr_va: u64,
-) -> (bool, u64) needs { port_guest_mem.GuestMemSys } {
+) -> (bool, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || ptr_va == 0u64 { return (true, ptr_va) }
     let limit_end = guest_rd_u64(wrap_add_u64(this_va, PROTO_EPS_IN_OFF_LIMIT_END)) ?? 0u64
     let buffer_end = guest_rd_u64(wrap_add_u64(this_va, PROTO_EPS_IN_OFF_BUFFER_END)) ?? 0u64
@@ -579,7 +579,7 @@ priv fn proto_parse_context_done_val(
 priv fn proto_parse_context_done(
     this_va: u64,
     ptr_slot_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys } {
+) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || ptr_slot_va == 0u64 { return 1u8 }
     let ptr_va = guest_rd_u64(ptr_slot_va) ?? 0u64
     if ptr_va == 0u64 { return 1u8 }
@@ -598,7 +598,7 @@ priv fn proto_write_sret_pair(
     sret_va: u64,
     first: u64,
     second: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sret_va != 0u64 {
         let _ = guest_wr_u64(sret_va, first)
         let _ = guest_wr_u64(wrap_add_u64(sret_va, 8u64), second)
@@ -609,7 +609,7 @@ priv fn proto_write_sret_pair(
 priv fn proto_varint_parse_slow32(
     sret_va: u64,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match proto_decode_varint32_raw(ptr_va) {
         .Some(pair) => proto_write_sret_pair(sret_va, pair.0, pair.1.to_u64())
         .None => proto_write_sret_pair(sret_va, 0u64, 0u64)
@@ -619,7 +619,7 @@ priv fn proto_varint_parse_slow32(
 priv fn proto_varint_parse_slow64(
     sret_va: u64,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match proto_decode_varint64_raw(ptr_va) {
         .Some(pair) => proto_write_sret_pair(sret_va, pair.0, pair.1)
         .None => proto_write_sret_pair(sret_va, 0u64, 0u64)
@@ -629,7 +629,7 @@ priv fn proto_varint_parse_slow64(
 priv fn proto_read_tag_fallback(
     sret_va: u64,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match proto_decode_tag_raw(ptr_va) {
         .Some(pair) => proto_write_sret_pair(sret_va, pair.0, pair.1.to_u64())
         .None => proto_write_sret_pair(sret_va, 0u64, 0u64)
@@ -639,7 +639,7 @@ priv fn proto_read_tag_fallback(
 priv fn proto_read_size_fallback(
     sret_va: u64,
     ptr_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match proto_decode_size_raw(ptr_va) {
         .Some(pair) => proto_write_sret_pair(sret_va, pair.0, pair.1.cast_unsigned().to_u64())
         .None => proto_write_sret_pair(sret_va, 0u64, 0u64)
@@ -655,7 +655,7 @@ priv fn proto_inline_greedy_string_parser(
     s_va: u64,
     ptr_va: u64,
     ctx_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if s_va == 0u64 || ptr_va == 0u64 { return 0u64 }
     let .Some(spair) = proto_ctx_read_size(ctx_va, ptr_va) else { return 0u64 }
     if spair.1 < 0 { return 0u64 }
@@ -673,7 +673,7 @@ priv fn proto_inline_greedy_string_parser_utf8(
     s_va: u64,
     ptr_va: u64,
     ctx_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     let next = proto_inline_greedy_string_parser(mut st, s_va, ptr_va, ctx_va)
     if next == 0u64 { return 0u64 }
     let (data_va, len) = proto_msvc_string_data_and_len(s_va)
@@ -685,7 +685,7 @@ priv fn proto_read_packed_payload(
     ptr_va: u64,
     ctx_va: u64,
     mut out: Vec<u8>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return .None }
     let .Some(spair) = proto_ctx_read_size(ctx_va, ptr_va) else { return .None }
     if spair.1 < 0 { return .None }
@@ -698,7 +698,7 @@ priv fn proto_packed_varint_parser(
     ptr_va: u64,
     ctx_va: u64,
     mode: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if object_va == 0u64 { return 0u64 }
     let payload: Vec<u8> = []
     let .Some(next) = proto_read_packed_payload(ptr_va, ctx_va, mut payload) else { return 0u64 }
@@ -729,7 +729,7 @@ priv fn proto_packed_fixed32_parser(
     object_va: u64,
     ptr_va: u64,
     ctx_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if object_va == 0u64 { return 0u64 }
     let payload: Vec<u8> = []
     let .Some(next) = proto_read_packed_payload(ptr_va, ctx_va, mut payload) else { return 0u64 }
@@ -749,7 +749,7 @@ priv fn proto_packed_fixed64_parser(
     object_va: u64,
     ptr_va: u64,
     ctx_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Middleware2Host, win32_rt_base.GuestIo } {
     if object_va == 0u64 { return 0u64 }
     let payload: Vec<u8> = []
     let .Some(next) = proto_read_packed_payload(ptr_va, ctx_va, mut payload) else { return 0u64 }

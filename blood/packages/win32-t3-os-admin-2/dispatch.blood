@@ -9,7 +9,8 @@
 namespace win32_t3_os_admin_2
 
 priv fn dispatch_primary(mut state: OsAdmin2State, id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let idx = id.to_u64()
     if idx >= EXPORT_COUNT { return .None }
@@ -65,7 +66,8 @@ priv fn dispatch_primary(mut state: OsAdmin2State, id: u32, a: Win64Args) -> Opt
 }
 
 priv fn dispatch_com_shared(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match tok {
         VT_TOK_QI => hresult_to_rax(com_qi_iface(mut state, a.rcx, a.rdx, a.r8))
@@ -109,7 +111,8 @@ priv fn dispatch_com_shared(mut state: OsAdmin2State, tok: u64, a: Win64Args) ->
 }
 
 priv fn dispatch_com_vtable(mut state: OsAdmin2State, tok: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if tok < 10u64 {
         dispatch_com_shared(mut state, tok, a)
@@ -128,7 +131,7 @@ priv fn dispatch_internal_w25(
     mut state: OsAdmin2State,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => .Some(bool_to_rax(wts_query_session_info(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), false)))
         1u64 => .Some(bool_to_rax(wts_query_session_info(mut state, a.rcx, a.u32(1u64), a.u32(2u64), a.r9, a.arg(4u64), true)))
@@ -146,14 +149,14 @@ priv fn dispatch_internal_w25(
 }
 
 /// Dispatch a synthetic VA at `(base, stride)` (or an internal COM vtable token)
-/// using the caller-provided `OsAdmin2Host` service layer.
-pub fn dispatch_va_at_with_host(
+/// using the caller-provided `OsAdmin2Host` service layer and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: OsAdmin2State,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_primary(mut state, id, args)
@@ -169,6 +172,20 @@ pub fn dispatch_va_at_with_host(
     .None
 }
 
+/// Dispatch a synthetic VA at `(base, stride)` (or an internal COM vtable token)
+/// using the caller-provided `OsAdmin2Host` service layer.
+pub fn dispatch_va_at_with_host(
+    mut state: OsAdmin2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
+}
+
 /// Dispatch a synthetic VA at `(base, stride)` using `OsAdmin2Host.Unavailable`.
 pub fn dispatch_va_at(
     mut state: OsAdmin2State,
@@ -182,6 +199,18 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a synthetic VA using `state`'s configured `(dispatch_base, dispatch_stride)`,
+/// the caller-provided `OsAdmin2Host` service layer, and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: OsAdmin2State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
+    let base = state.dispatch_base
+    let stride = state.dispatch_stride
+    dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+}
+
 /// Dispatch a synthetic VA using `state`'s configured `(dispatch_base, dispatch_stride)`
 /// and the caller-provided `OsAdmin2Host` service layer.
 pub fn dispatch_va_with_host(
@@ -189,9 +218,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
-    let base = state.dispatch_base
-    let stride = state.dispatch_stride
-    dispatch_va_at_with_host(mut state, base, stride, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch a synthetic VA using `state`'s configured band and `OsAdmin2Host.Unavailable`.
@@ -205,14 +234,26 @@ pub fn dispatch_va(
     }
 }
 
+/// Dispatch dense primary `.FnPtr` export `id` (`0..341`) with `OsAdmin2Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: OsAdmin2State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
 /// Dispatch dense primary `.FnPtr` export `id` (`0..341`) with `OsAdmin2Host`.
 pub fn dispatch_by_id_with_host(
     mut state: OsAdmin2State,
     id: u32,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
-    if state.destroyed { return .None }
-    dispatch_primary(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
 }
 
 /// Dispatch dense primary `.FnPtr` export `id` (`0..341`) with `OsAdmin2Host.Unavailable`.
@@ -249,14 +290,39 @@ pub fn dispatch_by_dll_and_name(
     }
 }
 
+/// Dispatch dense export `id` returning `DispatchResult` with `OsAdmin2Host`
+/// and `win32_rt_base.GuestIo` (no XMM-returning exports).
+pub fn dispatch_by_id_xmm_with_host_io(
+    mut state: OsAdmin2State,
+    id: u32,
+    args: Win64Args,
+    _xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
+    let .Some(rax) = dispatch_by_id_with_host_io(mut state, id, args) else { return .None }
+    .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+}
+
 /// Dispatch dense export `id` returning `DispatchResult` (no XMM-returning exports).
 pub fn dispatch_by_id_xmm_with_host(
     mut state: OsAdmin2State,
     id: u32,
     args: Win64Args,
-    _xmm: Win64XmmArgs,
+    xmm: Win64XmmArgs,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
-    let .Some(rax) = dispatch_by_id_with_host(mut state, id, args) else { return .None }
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_xmm_with_host_io(mut state, id, args, xmm)
+    }
+}
+
+/// Dispatch synthetic VA returning `DispatchResult` with `OsAdmin2Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_xmm_with_host_io(
+    mut state: OsAdmin2State,
+    va: u64,
+    args: Win64Args,
+    _xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
+    let .Some(rax) = dispatch_va_with_host_io(mut state, va, args) else { return .None }
     .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
 }
 
@@ -265,10 +331,11 @@ pub fn dispatch_va_xmm_with_host(
     mut state: OsAdmin2State,
     va: u64,
     args: Win64Args,
-    _xmm: Win64XmmArgs,
+    xmm: Win64XmmArgs,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
-    let .Some(rax) = dispatch_va_with_host(mut state, va, args) else { return .None }
-    .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_xmm_with_host_io(mut state, va, args, xmm)
+    }
 }
 
 /// Dispatch synthetic VA returning `DispatchResult` with `OsAdmin2Host.Unavailable`.

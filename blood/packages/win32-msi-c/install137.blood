@@ -268,7 +268,7 @@ priv fn close_opt_key(h: Option<u64>) needs { MsiCHost } {
     }
 }
 
-priv fn set_offline_context_inner(mut s: MsiCState, dw_context: u32, sz_path: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn set_offline_context_inner(mut s: MsiCState, dw_context: u32, sz_path: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     if MsiCHost.install_running_or_tx_open() || s.offline.active_teardowns > 0u64 || s.offline.configuring || s.offline.consumers != 0u64 {
         return ERROR_FUNCTION_NOT_CALLED
     }
@@ -409,7 +409,7 @@ priv fn set_offline_context_inner(mut s: MsiCState, dw_context: u32, sz_path: u6
     rc
 }
 
-pub fn api_msi_set_offline_context_w(mut s: MsiCState, dw_context: u32, sz_path: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_set_offline_context_w(mut s: MsiCState, dw_context: u32, sz_path: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let rc = set_offline_context_inner(mut s, dw_context, sz_path)
     set_last_error(saved)
@@ -819,7 +819,7 @@ priv fn preflight_cached_phase(
     .Ok(())
 }
 
-priv fn delete_user_data_inner(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+priv fn delete_user_data_inner(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64, wide: bool) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     if pv_reserved != 0u64 { return ERROR_INVALID_PARAMETER }
     if sz_product != 0u64 {
         if input_text_strict(sz_product, wide, MSI_MAX_STR).is_err() { return ERROR_INVALID_PARAMETER }
@@ -980,14 +980,14 @@ priv fn run_delete_user_data_guarded(sid: str) -> u32 needs { MsiCHost } {
     first_err
 }
 
-pub fn api_msi_delete_user_data_a(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_delete_user_data_a(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let rc = delete_user_data_inner(mut s, sz_sid, sz_product, pv_reserved, false)
     set_last_error(saved)
     rc
 }
 
-pub fn api_msi_delete_user_data_w(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost } {
+pub fn api_msi_delete_user_data_w(mut s: MsiCState, sz_sid: u64, sz_product: u64, pv_reserved: u64) -> u32 needs { port_guest_mem.GuestMemSys, MsiCHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let rc = delete_user_data_inner(mut s, sz_sid, sz_product, pv_reserved, true)
     set_last_error(saved)

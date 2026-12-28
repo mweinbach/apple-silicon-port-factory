@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused tests verifying `win32_winsqlite3_ext.dispatch_host_call_xmm_with_host_io` routes guest probes, reads,
+/// and writes through `win32_rt_base.GuestIo` over a 16 KiB `PROT_NONE`
+/// mapping with subpage 1 (`[0x1000..0x2000)`) denied and subpage 0 aliased
+/// to a separate `PROT_RW` backing page.
+namespace win32_winsqlite3_ext
+
+priv const SP_SQ_SPAN: u64 = 16384u64
+priv const SP_SQ_DENY_LO: u64 = 4096u64
+priv const SP_SQ_DENY_HI: u64 = 8192u64
+
+priv fn sp_sq_xlate(guest_base: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Ok(end) = try std.u64.checked_add(addr, len) else { return .None }
+    let g_end = guest_base + SP_SQ_SPAN
+    if end <= guest_base || addr >= g_end { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    if off < SP_SQ_DENY_HI && off_end > SP_SQ_DENY_LO { return .None }
+    .Some(backing + off)
+}
+
+priv fn sp_sq_bump(count_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(count_va + off)
+    port_guest_mem.GuestMemSys.wr_u64(count_va + off, cur + 1u64)
+}
+
+priv layer SubpageIo_sp_sq(
+    guest_base: u64,
+    backing: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_sq_xlate(guest_base, backing, addr, len) else { return false }
+        if tva != addr { sp_sq_bump(count_va, 0u64) }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = sp_sq_xlate(guest_base, backing, addr, dst.len()) else { return false }
+        if tva != addr { sp_sq_bump(count_va, 8u64) }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = sp_sq_xlate(guest_base, backing, addr, src.len()) else { return false }
+        if tva != addr { sp_sq_bump(count_va, 16u64) }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        if addr < guest_base || addr >= guest_base + SP_SQ_SPAN {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let out: Vec<u8> = []
+        let cur = addr
+        sp_sq_bump(count_va, 8u64)
+        for _ in 0u64..max_units {
+            let .Some(tva) = sp_sq_xlate(guest_base, backing, cur, unit_bytes) else { return .None }
+            if unit_bytes == 1u64 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(tva)
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+        }
+        .None
+    }
+}
+
+test "winsqlite3_ext dispatch_host_call_xmm_with_host_io routes through mock GuestIo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_SQ_SPAN)
+        let guard = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = Winsqlite3ExtState.new()?
+        let ms = std.sync.Shared.new_mutex(MockState {})
+        defer {
+            st.destroy()
+            std.sync.Shared.release_mutex(move ms)
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guard, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.fill(backing, 0xCCu8, SP_SQ_SPAN)
+        port_guest_mem.GuestMemSys.zero(backing + 0x3F00u64, 64u64)
+        let count_va = backing + 0x3F00u64
+
+        let .Some(sid) = export_id_by_name("sqlite3_stricmp") else { assert false; return }
+        let sva = DISPATCH_BASE + sid.to_u64() * DISPATCH_STRIDE
+        let .Some(rid) = export_id_by_name("sqlite3_randomness") else { assert false; return }
+        let rva = DISPATCH_BASE + rid.to_u64() * DISPATCH_STRIDE
+
+        // "Ab\0" at +0 and "aC\0" ending right at +4096 (+4093..+4096).
+        port_guest_mem.GuestMemSys.wr_u8(backing + 0u64, 'A')
+        port_guest_mem.GuestMemSys.wr_u8(backing + 1u64, 'b')
+        port_guest_mem.GuestMemSys.wr_u8(backing + 2u64, 0u8)
+        port_guest_mem.GuestMemSys.wr_u8(backing + 4093u64, 'a')
+        port_guest_mem.GuestMemSys.wr_u8(backing + 4094u64, 'C')
+        port_guest_mem.GuestMemSys.wr_u8(backing + 4095u64, 0u8)
+
+        provide { Winsqlite3Host.Unavailable } {
+            let .Some(r0) = dispatch_host_call_xmm_with_host(mut st, sva, backing, backing + 4093u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+                assert false
+                return
+            }
+            assert r0.rax != 0u64
+        }
+
+        let ms_layer = ms.share()
+        provide { SubpageIo_sp_sq(guard, backing, count_va) } {
+            provide { MockSqlHost(move ms_layer) } {
+                let .Some(r1) = dispatch_host_call_xmm_with_host_io(mut st, sva, guard, guard + 4093u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+                    assert false
+                    return
+                }
+                assert r1.rax != 0u64
+                // Denied subpage 1 returns 0 cleanly without trapping.
+                let .Some(re1) = dispatch_host_call_xmm_with_host_io(mut st, sva, guard, guard + 4096u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) else {
+                    assert false
+                    return
+                }
+                assert re1.rax == 0u64
+
+                // Write path: allowed subpage 0 vs denied subpage 1.
+                assert dispatch_host_call_xmm_with_host_io(mut st, rva, 16u64, guard + 64u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+                assert dispatch_host_call_xmm_with_host_io(mut st, rva, 16u64, guard + 4096u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+                assert port_guest_mem.GuestMemSys.rd_u64(backing + 4096u64) == 0xCCCC_CCCC_CCCC_CCCCu64
+                assert dispatch_host_call_xmm_with_host_io(mut st, rva, 16u64, guard + 4090u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64).is_some()
+                assert port_guest_mem.GuestMemSys.rd_u8(backing + 4090u64) == 0xCCu8
+            }
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 0u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 16u64) > 0u64
+    }
+}

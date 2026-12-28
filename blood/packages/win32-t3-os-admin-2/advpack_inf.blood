@@ -156,7 +156,7 @@ priv fn adv_write_wide_exact_or_size(
     buf_va: u64,
     buf_chars: u32,
     req_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = win32_rt_base.utf8_to_utf16_units(text)
     let req = (units.len() + 1u64).to_u32()
     if req_va != 0u64 { let _ = guest_wr_u32(req_va, req) }
@@ -174,7 +174,7 @@ priv fn adv_write_ansi_exact_or_size(
     buf_va: u64,
     buf_bytes: u32,
     req_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let req = (text.len() + 1u64).to_u32()
     if req_va != 0u64 { let _ = guest_wr_u32(req_va, req) }
     if buf_va == 0u64 { return S_OK }
@@ -637,7 +637,7 @@ priv fn adv_open_inf_engine(
     sec_va: u64,
     ph_inf_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if file_va == 0u64 || ph_inf_va == 0u64 { return E_INVALIDARG }
     let filename = read_str_opt(file_va, 4096u64, wide) ?? ""
     if filename.is_empty() { return hresult_from_win32(ERROR_FILE_NOT_FOUND) }
@@ -660,7 +660,8 @@ priv fn adv_close_inf_engine(mut state: OsAdmin2State, h_inf: u64) -> i32 {
 }
 
 priv fn adv_translate_inf_string(a: Win64Args, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let req_va = a.arg(6u64)
     if a.rcx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 || req_va == 0u64 { return E_INVALIDARG }
@@ -684,7 +685,8 @@ priv fn adv_translate_inf_string(a: Win64Args, wide: bool) -> i32 needs {
 }
 
 priv fn adv_translate_inf_string_ex(state: OsAdmin2State, a: Win64Args, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let h_inf = a.rcx
     let req_va = a.arg(6u64)
@@ -731,7 +733,7 @@ priv fn adv_get_version_from_file(
     ls_va: u64,
     b_version: i32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if ms_va != 0u64 { let _ = guest_wr_u32(ms_va, 0u32) }
     if ls_va != 0u64 { let _ = guest_wr_u32(ls_va, 0u32) }
     let .Some(name) = read_str_opt(file_va, 4096u64, wide) else { return S_OK }
@@ -742,7 +744,8 @@ priv fn adv_get_version_from_file(
 }
 
 priv fn adv_reboot_check_on_install(inf_va: u64, sec_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if inf_va == 0u64 { return E_INVALIDARG }
     if !wide && sec_va == 0u64 { return E_INVALIDARG }

@@ -80,7 +80,8 @@ priv fn sfc_fail(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
 // ---------------------------------------------------------------------------
 
 priv fn sfc_get_next_protected_file(rpc: u64, data_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if rpc != 0u64 { return sfc_fail(ERROR_INVALID_HANDLE) }
     if data_va == 0u64 { return sfc_fail(ERROR_INVALID_PARAMETER) }
@@ -94,7 +95,8 @@ priv fn sfc_get_next_protected_file(rpc: u64, data_va: u64) -> i32 needs {
 }
 
 priv fn sfc_is_file_protected(rpc: u64, file_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if rpc != 0u64 { return sfc_fail(ERROR_INVALID_HANDLE) }
     if file_va == 0u64 { return sfc_fail(ERROR_INVALID_PARAMETER) }
@@ -108,7 +110,8 @@ priv fn sfc_is_file_protected(rpc: u64, file_va: u64) -> i32 needs {
 }
 
 priv fn sfc_is_key_protected(key: u64, subkey_va: u64, sam: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let hi = key >> 32u64
     let root = low_u32(key)
@@ -127,7 +130,8 @@ priv fn sfc_is_key_protected(key: u64, subkey_va: u64, sam: u32) -> i32 needs {
 }
 
 priv fn sfc_verify_file(file_va: u64, error_va: u64, size: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if file_va == 0u64 || (size != 0u32 && error_va == 0u64) {
         return sfc_fail(ERROR_INVALID_PARAMETER)
@@ -142,7 +146,8 @@ priv fn sfc_verify_file(file_va: u64, error_va: u64, size: u32) -> i32 needs {
 }
 
 priv fn sfc_restore_point(spec_va: u64, size: u64, status_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if spec_va == 0u64 || status_va == 0u64 { return sfc_fail(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(spec_va, size, false) || !guest_accessible(status_va, 12u64, true) {
@@ -388,7 +393,7 @@ priv fn sfc_begin_file_map_enum(
     dw_flags: u32,
     win_dir_va: u64,
     ph_enum_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if ph_enum_va == 0u64 { return sfc_fail(ERROR_INVALID_PARAMETER) }
     if !guest_accessible(ph_enum_va, 8u64, true) { return sfc_fail(ERROR_NOACCESS) }
     let _ = guest_wr_u64(ph_enum_va, 0u64)
@@ -490,7 +495,7 @@ priv fn sfc_get_next_file_map_content(
     cb_buffer: u64,
     pv_buffer: u64,
     pcb_required: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if pcb_required != 0u64 {
         if !guest_accessible(pcb_required, 8u64, true) { return sfc_fail(ERROR_NOACCESS) }
         let _ = guest_wr_u64(pcb_required, 0u64)
@@ -594,7 +599,8 @@ priv fn sfc_close_file_map_enum(mut state: OsAdmin2State, h_enum: u64) -> i32 ne
 }
 
 priv fn sfc_os_dispatch(mut state: OsAdmin2State, rel_id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match rel_id {
         0u32 => .Some(bool_to_rax(sfc_begin_file_map_enum(mut state, a.u32(0u64), a.rdx, a.r8))) // BeginFileMapEnumeration

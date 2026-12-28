@@ -81,7 +81,7 @@ pub fn api_jet_begin_surrogate_backup(
     lgen_first: u32,
     lgen_last: u32,
     grbit: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if (grbit & bitnot_u32(BAK_BIT_INCREMENTAL)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     if lgen_first > lgen_last { return JET_ERR_INVALID_PARAMETER }
     let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
@@ -120,7 +120,7 @@ pub fn api_jet_end_surrogate_backup(
     mut st: EsentExtState,
     instance: u64,
     grbit: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let valid_mask = BAK_BIT_END_NORMAL | BAK_BIT_END_ABORT | BAK_BIT_TRUNCATE_DONE
     if (grbit & bitnot_u32(valid_mask)) != 0u32 { return JET_ERR_INVALID_GRBIT }
     let normal = (grbit & BAK_BIT_END_NORMAL) != 0u32
@@ -167,7 +167,7 @@ pub fn attach_info_inner(
     cb_max: u32,
     pcb_actual: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
     let items: Vec<str> = []
     if st.instances.get_view(id) is .Some(inst) {
@@ -188,7 +188,7 @@ pub fn log_info_inner(
     pcb_actual: u64,
     plog_info: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if plog_info != 0u64 {
         let needed = if wide { 20u64 } else { 16u64 }
         if !valid_bytes(plog_info, needed, true) { return JET_ERR_INVALID_PARAMETER }
@@ -229,7 +229,7 @@ pub fn truncate_log_info_inner(
     cb_max: u32,
     pcb_actual: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let .Some(id) = resolve_instance(st, instance) else { return JET_ERR_INVALID_INSTANCE }
     if st.instances.get_view(id) is .Some(inst) {
         if inst.ext_backup.is_none() { return JET_ERR_NO_BACKUP }
@@ -260,7 +260,7 @@ pub fn open_file_inner(
     pul_high: u64,
     wide: bool,
     offset: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(phf_file, 8u64, 1u64, true)
         || (pul_low != 0u64 && !valid_array(pul_low, 4u64, 1u64, true))
         || (pul_high != 0u64 && !valid_array(pul_high, 4u64, 1u64, true))
@@ -316,7 +316,7 @@ pub fn open_file_section_inner(
     low: u64,
     high: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if sections > 1i32 { return JET_WRN_NYI }
     open_file_inner(mut st, instance, name, handle, low, high, wide, offset)
 }
@@ -328,7 +328,7 @@ pub fn api_jet_read_file_instance(
     pv: u64,
     cb: u32,
     pcb_actual: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if !valid_array(pcb_actual, 4u64, 1u64, true) || !valid_bytes(pv, cb.to_u64(), true) {
         return JET_ERR_INVALID_PARAMETER
     }
@@ -397,7 +397,7 @@ priv fn fail_ext_restore(
     mut st: EsentExtState,
     pfn: u64,
     err: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     let _ = invoke_status(mut st, pfn, JET_SESID_NIL, JET_SNP_RESTORE, JET_SNT_FAIL, .None)
     err
 }
@@ -417,7 +417,7 @@ pub fn external_restore_inner(
     sz_target_ckpt: u64,
     pfn_status: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, EsentExtHost, win32_rt_base.GuestIo } {
     if crstfilemap < 0i32
         || (crstfilemap > 0i32 && !valid_array(rgrstmap, 16u64, crstfilemap.cast_unsigned().to_u64(), false))
     {

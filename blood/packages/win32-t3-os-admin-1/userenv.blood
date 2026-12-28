@@ -52,7 +52,8 @@ priv fn userenv_state_empty() -> UserEnvState {
 // ---------------------------------------------------------------------------
 
 priv fn shortcut_read_text(ptr: u64) -> Result<str, u32> needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Ok("") }
     let raw = match read_terminated_checked(ptr, 1u64, 4u64 * 260u64) {
@@ -196,7 +197,8 @@ priv fn shortcut_csidl_allowed(csidl: i32) -> bool {
 }
 
 priv fn userenv_shortcut_create(a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     let csidl = a.i32(0u64)
     let directory_va = a.arg(1u64)
@@ -291,7 +293,8 @@ priv fn userenv_shortcut_create(a: Win64Args) -> u64 needs {
 // ---------------------------------------------------------------------------
 
 priv fn userenv_get_profile_type(flags_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if flags_va == 0u64 { return bool_to_rax(fail_bool(ERROR_INVALID_PARAMETER)) }
     let dir = match OsAdmin1Host.get_user_profile_dir(CURRENT_PROCESS_TOKEN) {
@@ -305,10 +308,10 @@ priv fn userenv_get_profile_type(flags_va: u64) -> u64 needs {
     {
         return bool_to_rax(fail_bool(ERROR_NOT_SUPPORTED))
     }
-    if !OsAdmin1Host.is_accessible(flags_va, 4u64, true) {
+    if !guest_accessible(flags_va, 4u64, true) {
         return bool_to_rax(fail_bool(ERROR_NOACCESS))
     }
-    port_guest_mem.GuestMemSys.wr_u32(flags_va, 0u32)
+    let _ = win32_rt_base.wr_u32_io(flags_va, 0u32)
     bool_to_rax(WIN32_TRUE)
 }
 
@@ -543,7 +546,8 @@ priv fn userenv_leave_critical_policy_section(
 }
 
 priv fn userenv_read_wide_strict(ptr: u64) -> Result<str, u32> needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let raw = match read_terminated_checked(ptr, 2u64, USERENV_MAX_CHARS) {
@@ -562,7 +566,7 @@ priv fn userenv_get_applied_gpo_list_w(
     sid_va: u64,
     ext_va: u64,
     list_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if (flags & (std.u32.MAX ^ 1u32)) != 0u32 || list_va == 0u64 {
         return ERROR_INVALID_PARAMETER.to_u64()
     }
@@ -582,11 +586,11 @@ priv fn userenv_get_applied_gpo_list_w(
         }
     }
     if flags == 0u32 && sid_va != 0u64 {
-        if !OsAdmin1Host.is_accessible(sid_va, 8u64, false) {
+        if !guest_accessible(sid_va, 8u64, false) {
             return ERROR_INVALID_SID.to_u64()
         }
-        let rev = port_guest_mem.GuestMemSys.rd_u8(sid_va)
-        let sub_cnt = port_guest_mem.GuestMemSys.rd_u8(sid_va + 1u64)
+        let rev = (win32_rt_base.rd_u8_io(sid_va) ?? 0u8)
+        let sub_cnt = (win32_rt_base.rd_u8_io(sid_va + 1u64) ?? 0u8)
         if rev != 1u8 || sub_cnt > 15u8 { return ERROR_INVALID_SID.to_u64() }
         let .Some(local) = OsAdmin1Host.get_token_user_sid() else {
             return ERROR_NO_TOKEN.to_u64()
@@ -594,22 +598,22 @@ priv fn userenv_get_applied_gpo_list_w(
         if local.len() < 8u64 || sub_cnt != local[1u64] {
             return ERROR_NO_SUCH_USER.to_u64()
         }
-        if !OsAdmin1Host.is_accessible(sid_va, local.len(), false) {
+        if !guest_accessible(sid_va, local.len(), false) {
             return ERROR_NOACCESS.to_u64()
         }
         for i in 0u64..local.len() {
-            if port_guest_mem.GuestMemSys.rd_u8(sid_va + i) != local[i] {
+            if (win32_rt_base.rd_u8_io(sid_va + i) ?? 0u8) != local[i] {
                 return ERROR_NO_SUCH_USER.to_u64()
             }
         }
     }
-    if ext_va != 0u64 && !OsAdmin1Host.is_accessible(ext_va, 16u64, false) {
+    if ext_va != 0u64 && !guest_accessible(ext_va, 16u64, false) {
         return ERROR_NOACCESS.to_u64()
     }
-    if !OsAdmin1Host.is_accessible(list_va, 8u64, true) {
+    if !guest_accessible(list_va, 8u64, true) {
         return ERROR_NOACCESS.to_u64()
     }
-    port_guest_mem.GuestMemSys.wr_u64(list_va, 0u64)
+    let _ = win32_rt_base.wr_u64_io(list_va, 0u64)
     ERROR_SUCCESS.to_u64()
 }
 
@@ -621,7 +625,8 @@ priv const PROFILEINFO_WIN64_SIZE: u32 = 56u32
 priv const PROFILEINFO_KEY_ALL_ACCESS: u32 = 0x000F_003Fu32
 
 priv fn userenv_read_profile_text(ptr: u64, wide: bool) -> Result<str, u32> needs {
-    port_guest_mem.GuestMemSys, OsAdmin1Host
+    port_guest_mem.GuestMemSys, OsAdmin1Host,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if wide {
@@ -662,27 +667,27 @@ priv fn userenv_load_profile_inner(
     token: u64,
     info_va: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
-    if !OsAdmin1Host.is_accessible(info_va, 4u64, false) { return .Err(ERROR_NOACCESS) }
-    if port_guest_mem.GuestMemSys.rd_u32(info_va) != PROFILEINFO_WIN64_SIZE {
+    if !guest_accessible(info_va, 4u64, false) { return .Err(ERROR_NOACCESS) }
+    if (win32_rt_base.rd_u32_io(info_va) ?? 0u32) != PROFILEINFO_WIN64_SIZE {
         return .Err(ERROR_INVALID_PARAMETER)
     }
-    if !OsAdmin1Host.is_accessible(info_va, 48u64, false) { return .Err(ERROR_NOACCESS) }
-    let flags = port_guest_mem.GuestMemSys.rd_u32(info_va + 4u64)
+    if !guest_accessible(info_va, 48u64, false) { return .Err(ERROR_NOACCESS) }
+    let flags = (win32_rt_base.rd_u32_io(info_va + 4u64) ?? 0u32)
     if (flags & ~3u32) != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
-    let name_ptr = port_guest_mem.GuestMemSys.rd_u64(info_va + 8u64)
-    let profile_ptr = port_guest_mem.GuestMemSys.rd_u64(info_va + 16u64)
-    let default_ptr = port_guest_mem.GuestMemSys.rd_u64(info_va + 24u64)
-    let server_ptr = port_guest_mem.GuestMemSys.rd_u64(info_va + 32u64)
-    let policy_ptr = port_guest_mem.GuestMemSys.rd_u64(info_va + 40u64)
+    let name_ptr = (win32_rt_base.rd_u64_io(info_va + 8u64) ?? 0u64)
+    let profile_ptr = (win32_rt_base.rd_u64_io(info_va + 16u64) ?? 0u64)
+    let default_ptr = (win32_rt_base.rd_u64_io(info_va + 24u64) ?? 0u64)
+    let server_ptr = (win32_rt_base.rd_u64_io(info_va + 32u64) ?? 0u64)
+    let policy_ptr = (win32_rt_base.rd_u64_io(info_va + 40u64) ?? 0u64)
     let name = match userenv_read_profile_text(name_ptr, wide) {
         .Ok(s) => move s
         .Err(e) => return .Err(e)
     }
     if name.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
     let out_va = info_va + 48u64
-    if !OsAdmin1Host.is_accessible(out_va, 8u64, true) { return .Err(ERROR_NOACCESS) }
+    if !guest_accessible(out_va, 8u64, true) { return .Err(ERROR_NOACCESS) }
     let sid = match OsAdmin1Host.token_user_sid(token) {
         .Ok(s) => move s
         .Err(e) => return .Err(e)
@@ -726,11 +731,11 @@ priv fn userenv_load_profile_inner(
         .Ok(k) => k
         .Err(e) => return .Err(e)
     }
-    if key == 0u64 || !OsAdmin1Host.is_accessible(out_va, 8u64, true) {
+    if key == 0u64 || !guest_accessible(out_va, 8u64, true) {
         if key != 0u64 { let _ = OsAdmin1Host.reg_close_key(key) }
         return .Err(if key == 0u64 { ERROR_INVALID_HANDLE } else { ERROR_NOACCESS })
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, key)
+    let _ = win32_rt_base.wr_u64_io(out_va, key)
     let existing: Option<u64> = .None
     for i in 0u64..state.userenv.loaded_profiles.len() {
         if state.userenv.loaded_profiles[i].key == key {
@@ -751,7 +756,7 @@ priv fn userenv_load_profile(
     token: u64,
     info_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, OsAdmin1Host, win32_rt_base.GuestIo } {
     match userenv_load_profile_inner(mut state, token, info_va, wide) {
         .Ok(()) => bool_to_rax(WIN32_TRUE)
         .Err(e) => bool_to_rax(fail_bool(e))

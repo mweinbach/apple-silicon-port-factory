@@ -21,7 +21,7 @@ priv fn record_installed_inf(mut st: DevStor2State, inf: str) {
 priv fn valid_devinfo_data(
     dev_set: u64,
     dev_data: u64,
-) -> bool needs { port_guest_mem.GuestMemSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if is_invalid_handle(dev_set) || dev_data == 0u64 { return false }
     (guest_rd_u32(dev_data) ?? 0u32) == SP_DEVINFO_DATA_SIZE
 }
@@ -46,13 +46,13 @@ priv fn multi_sz_hardware_id_matches(target_id: str, buf: [u8]) -> bool {
     false
 }
 
-priv fn newdev_zero_reboot(p_reboot: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn newdev_zero_reboot(p_reboot: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_reboot != 0u64 {
         let _ = guest_wr_u32(p_reboot, 0u32)
     }
 }
 
-priv fn newdev_install_simple(p_reboot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn newdev_install_simple(p_reboot: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     newdev_zero_reboot(p_reboot)
     set_last_error(ERROR_SUCCESS)
     1u64
@@ -99,7 +99,7 @@ priv fn newdev_update_pnp_w(
     inf_path: u64,
     flags: u32,
     reboot: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     newdev_zero_reboot(reboot)
     if (flags & (INSTALLFLAG_BITS ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERROR_INVALID_FLAGS)
@@ -122,7 +122,7 @@ priv fn newdev_update_pnp_a(
     inf_path: u64,
     flags: u32,
     reboot: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     newdev_zero_reboot(reboot)
     let .Some(hw_id) = read_ansi_z_opt(hardware_id, NEWDEV_MAX_STR) else {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -158,7 +158,7 @@ priv fn newdev_install_driver_w(
     inf_path: u64,
     flags: u32,
     reboot: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     newdev_zero_reboot(reboot)
     if (flags & (DIIRFLAG_SYSTEM_BITS ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_error(ERROR_INVALID_FLAGS)
@@ -176,7 +176,7 @@ priv fn newdev_install_driver_a(
     inf_path: u64,
     flags: u32,
     reboot: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     newdev_zero_reboot(reboot)
     let .Some(inf) = read_ansi_z_opt(inf_path, NEWDEV_MAX_STR) else {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -191,7 +191,7 @@ priv fn newdev_device_op(
     need_reboot: u64,
     ok_ret: u64,
     ok_err: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     newdev_zero_reboot(need_reboot)
     if !valid_devinfo_data(dev_set, dev_data) {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -205,7 +205,7 @@ pub fn dispatch_newdev(
     mut st: DevStor2State,
     local_id: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DevStor2Host, win32_rt_base.GuestIo } {
     match local_id {
         // 1: DiInstallDevice(hwnd, set, data, drv, flags, reboot)
         1u64 => newdev_device_op(a.rdx, a.r8, a.arg(5u64), 1u64, ERROR_SUCCESS)

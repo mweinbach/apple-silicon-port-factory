@@ -210,7 +210,7 @@ priv fn adv_do_ocx_reg(
     do_reg: bool,
     flags_opt: Option<str>,
     param_opt: Option<str>,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if hm == 0u64 { return E_FAIL }
     let flags_up = if flags_opt is .Some(fs) { to_ascii_upper(fs) } else { "" }
     let call_install_only = flags_up.contains("N")
@@ -249,7 +249,7 @@ priv fn adv_launch_exe(
     cmd: str,
     dir_opt: Option<str>,
     ph_exe_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     guest_wr_null_out(ph_exe_va)
     let clean_dir: Option<str> = match dir_opt {
         .Some(d) => {
@@ -300,7 +300,7 @@ priv fn adv_run_ocx_sections(
     doc: AdvInfDoc,
     refs: [str],
     do_reg: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     for i in 0u64..refs.len() {
         let .Some(ocx_lines) = adv_inf_section_lines(doc, refs[i]) else { continue }
         for j in 0u64..ocx_lines.len() {
@@ -318,7 +318,8 @@ priv fn adv_run_ocx_sections(
 }
 
 priv fn adv_run_cmd_sections(doc: AdvInfDoc, refs: [str], working_dir: str) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..refs.len() {
         let .Some(cmd_lines) = adv_inf_section_lines(doc, refs[i]) else { continue }
@@ -338,7 +339,7 @@ priv fn adv_execute_inf_section(
     doc: AdvInfDoc,
     section: str,
     working_dir: str,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     let .Some(lines) = adv_inf_section_lines(doc, section) else { return SPAPI_E_SECTION_NOT_FOUND }
     if adv_inf_get_line_text(doc, section, "CheckAdminRights") is .Some(chk) {
         if chk.trim() == "1" && !(OsAdmin2Host.is_nt_admin() ?? false) {
@@ -458,7 +459,7 @@ priv fn adv_install_inf_file(
     install_sec_opt: Option<str>,
     working_dir_opt: Option<str>,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     let sec = match install_sec_opt {
         .Some(s) => if s.is_empty() { "DefaultInstall" } else { s.clone() }
         .None => "DefaultInstall"
@@ -474,7 +475,8 @@ priv fn adv_install_inf_file(
 }
 
 priv fn adv_register_ocx(mut state: OsAdmin2State, cmdline_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(line) = read_ansi_z_opt(cmdline_va, 65536u64) else { return E_FAIL }
     let params = adv_split_params(line, 44u8, true)
@@ -532,7 +534,8 @@ priv fn adv_set_per_user_impl(pu: AdvPerUserSec) -> i32 needs { OsAdmin2Host } {
 }
 
 priv fn adv_set_per_user_sec_values(p_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if p_va == 0u64 {
         return if wide { S_OK } else { E_INVALIDARG }
@@ -575,7 +578,8 @@ priv fn adv_set_per_user_sec_values(p_va: u64, wide: bool) -> i32 needs {
 }
 
 priv fn adv_user_inst_stub_wrapper(parms_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(parms) = read_str_opt(parms_va, 4096u64, wide) else { return E_INVALIDARG }
     if parms.is_empty() { return E_INVALIDARG }
@@ -597,7 +601,8 @@ priv fn adv_user_inst_stub_wrapper(parms_va: u64, wide: bool) -> i32 needs {
 }
 
 priv fn adv_user_uninst_stub_wrapper(parms_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(parms) = read_str_opt(parms_va, 4096u64, wide) else { return E_INVALIDARG }
     if parms.is_empty() { return E_INVALIDARG }
@@ -608,7 +613,8 @@ priv fn adv_user_uninst_stub_wrapper(parms_va: u64, wide: bool) -> i32 needs {
 }
 
 priv fn adv_run_setup_command(mut state: OsAdmin2State, a: Win64Args, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if a.rdx == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
     let cmd = read_str_opt(a.rdx, 65536u64, wide) ?? ""
@@ -623,7 +629,8 @@ priv fn adv_run_setup_command(mut state: OsAdmin2State, a: Win64Args, wide: bool
 }
 
 priv fn adv_do_inf_install(mut state: OsAdmin2State, setup_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if setup_va == 0u64 { return E_INVALIDARG }
     let inf_va = guest_rd_u64(setup_va + 16u64) ?? 0u64
@@ -641,7 +648,7 @@ priv fn adv_execute_cab_impl(
     sec_opt: Option<str>,
     src_path: str,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     if cab_opt is .Some(cn) {
         if inf_opt is .Some(inf) {
             if !cn.is_empty() && !inf.is_empty() && !src_path.is_empty() {
@@ -655,7 +662,8 @@ priv fn adv_execute_cab_impl(
 }
 
 priv fn adv_execute_cab(mut state: OsAdmin2State, cab_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if cab_va == 0u64 { return E_INVALIDARG }
     let cab_opt = read_str_opt(guest_rd_u64(cab_va) ?? 0u64, 4096u64, wide)
@@ -667,7 +675,8 @@ priv fn adv_execute_cab(mut state: OsAdmin2State, cab_va: u64, wide: bool) -> i3
 }
 
 priv fn adv_launch_inf_section(mut state: OsAdmin2State, cmdline_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(line) = read_str_opt(cmdline_va, 65536u64, wide) else { return ADV_FAILURE }
     let params = adv_split_params(line, 44u8, true)
@@ -691,7 +700,8 @@ priv fn adv_launch_inf_section(mut state: OsAdmin2State, cmdline_va: u64, wide: 
 }
 
 priv fn adv_launch_inf_section_ex(mut state: OsAdmin2State, cmdline_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(line) = read_str_opt(cmdline_va, 65536u64, wide) else { return ADV_FAILURE }
     let params = adv_split_params(line, 44u8, true)
@@ -733,7 +743,7 @@ priv fn adv_reg_install(
     sec_va: u64,
     tbl_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, OsAdmin2Host, win32_rt_base.GuestIo } {
     let .Some(raw) = OsAdmin2Host.find_and_read_resource(hm, "REGINST", "REGINST") else { return E_FAIL }
     if raw.is_empty() { return E_FAIL }
     let text = adv_decode_inf_bytes(raw.view_of())
@@ -892,7 +902,8 @@ priv fn adv_reg_save_restore_impl(
 }
 
 priv fn adv_reg_save_restore(a: Win64Args, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     let hk_backup = a.r8
     if hk_backup == 0u64 || a.r9 == 0u64 || a.arg(4u64) == 0u64 { return E_INVALIDARG }
@@ -915,7 +926,8 @@ priv fn adv_reg_restore_all(hk_backup: u64) -> i32 needs { OsAdmin2Host } {
 }
 
 priv fn adv_reg_save_restore_on_inf(a: Win64Args, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     if a.r8 == 0u64 { return E_INVALIDARG }
     let inf = read_str_opt(a.r8, 4096u64, wide) ?? ""
@@ -959,7 +971,8 @@ priv fn adv_reg_save_restore_on_inf(a: Win64Args, wide: bool) -> i32 needs {
 }
 
 priv fn advpack_dispatch(mut state: OsAdmin2State, name: str, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, OsAdmin2Host
+    port_guest_mem.GuestMemSys, OsAdmin2Host,
+    win32_rt_base.GuestIo
 } {
     match name {
         "AddDelBackupEntry" | "AddDelBackupEntryA" => .Some(hresult_to_rax(adv_add_del_backup_entry(a.rcx, a.rdx, a.r8, a.u32(3u64), false)))

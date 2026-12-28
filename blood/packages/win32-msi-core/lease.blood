@@ -390,10 +390,10 @@ pub fn msi_do_action_by_name_unlocked(
 /// Dispatch callback-invoking and re-entrant `win32_msi_core` tokens with
 /// `MsiCoreStateLease` released across external UI, condition evaluation,
 /// custom action, message box, and automation factory host calls.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> MsiCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCoreHost, MsiCoreStateLease } {
+) -> MsiCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCoreHost, MsiCoreStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == 14u32 || id == 15u32 {
             let wide = id == 15u32
@@ -443,4 +443,13 @@ pub fn try_dispatch_unlocked(
         return .Handled(i32_to_u64(res.hr))
     }
     .Fallback
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MsiCoreUnlockedResult needs { port_guest_mem.GuestMemSys, MsiCoreHost, MsiCoreStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }
