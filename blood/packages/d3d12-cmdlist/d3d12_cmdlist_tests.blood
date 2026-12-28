@@ -2172,3 +2172,131 @@ test "resource_barrier reconciles implicit COMMON promotion without failing clos
         ])) is .Err(.OutOfBounds { .. })
     }
 }
+
+test "cs_implicit_uav_barrier defaults off, guards unbarriered dispatch pairs, elides after uav barrier, and resets across encoders" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let pool = port_metal4.pool_push()
+        defer port_metal4.pool_pop(pool)
+        let (dev, psos, rt) = open_test_context()?
+        defer {
+            rt.destroy()
+            psos.destroy()
+            dev.destroy()
+        }
+        assert !rt.cs_implicit_uav_barrier()
+
+        let rs_desc = dxbc_core.RootSignatureDesc {
+            version: .V1_1
+            flags: 0u32
+            parameters: []
+            static_samplers: []
+        }
+        let rs_id = try { psos.create_root_signature(rs_desc)? } catch { e => fail CmdError.from_pipeline(e) }
+        let msl = "#include <metal_stdlib>\nusing namespace metal;\nkernel void cs_noop() {}\n"
+        let cpso = try {
+            psos.create_compute_pso(d3d12_pipeline.ComputePipelineDesc {
+                shader: .Msl { source: msl, entry: "cs_noop" }
+                root_signature: .Some(rs_desc)
+                threadgroup_size: .Some([1u32, 1u32, 1u32])
+                label: "d3d12-test-cs-noop"
+            })?
+        } catch { e => fail CmdError.from_pipeline(e) }
+
+        let alloc = rt.create_command_allocator(dev, .Direct)?
+        let cmd = rt.create_command_list(dev, .Direct, alloc, .None)?
+        rt.set_compute_root_signature(psos, cmd, rs_id)?
+        rt.set_pipeline_state_compute(cmd, cpso)?
+
+        // 1. Default OFF: back-to-back dispatches emit no intra-encoder barrier.
+        rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        let b0 = rt.cmdlist_info(cmd)?.barrier_emit_count
+        rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        assert rt.cmdlist_info(cmd)?.barrier_emit_count == b0
+        assert rt.cmdlist_info(cmd)?.compute_encoder_count == 1u64
+        rt.close_command_list(dev, cmd)?
+
+        // 2. Enabled + replay: back-to-back dispatches emit 1 extra STAGE_DISPATCH -> STAGE_DISPATCH barrier
+        //    and record `.BarrierAfterEnc` in the replay log.
+        rt.set_cs_implicit_uav_barrier(true)
+        assert rt.cs_implicit_uav_barrier()
+        rt.set_cmdlist_replayable(cmd, true)?
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, cmd, alloc, .None)?
+        rt.set_compute_root_signature(psos, cmd, rs_id)?
+        rt.set_pipeline_state_compute(cmd, cpso)?
+        rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        let b1 = rt.cmdlist_info(cmd)?.barrier_emit_count
+        rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        assert rt.cmdlist_info(cmd)?.barrier_emit_count == b1 + 1u64
+        assert rt.cmdlist_info(cmd)?.compute_encoder_count == 1u64
+        let saw_disp_replay = false
+        for op in rt.cmdlists.slots[cmd.index()].value.enc.replay.ops.view_of() {
+            if op is .BarrierAfterEnc { is_compute: true, after, before, .. }
+                && (after & port_metal4.STAGE_DISPATCH) != 0u64
+                && (before & port_metal4.STAGE_DISPATCH) != 0u64
+            {
+                saw_disp_replay = true
+            }
+        }
+        assert saw_disp_replay
+
+        // 3. Explicit UAV barrier between dispatches avoids duplicate implicit barrier.
+        let b2 = rt.cmdlist_info(cmd)?.barrier_emit_count
+        rt.resource_barrier(mut dev, cmd, [.Uav { resource: .None }])?
+        let b_after_uav = rt.cmdlist_info(cmd)?.barrier_emit_count
+        // Global UAV barrier flushes both an intra-encoder compute barrier and a render->compute queue barrier.
+        assert b_after_uav == b2 + 2u64
+        assert !rt.cmdlists.slots[cmd.index()].value.enc.unbarriered_dispatch
+        rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        assert rt.cmdlist_info(cmd)?.barrier_emit_count == b_after_uav
+
+        // 4. Closing/reopening an encoder (via render-target clear pass) resets unbarriered_dispatch.
+        let rt_tex = try {
+            dev.create_committed_resource(
+                d3d12_resources.heap_props_default(),
+                d3d12_resources.HEAP_FLAG_NONE,
+                d3d12_resources.texture_2d_desc(28u32, 4u32, 4u32, 1u16, 1u16, 1u32, d3d12_types.RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+                d3d12_resources.STATE_RENDER_TARGET,
+                .None,
+                "d3d12-test-barrier-rt",
+            )?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rtv_heap = try {
+            dev.create_descriptor_heap(d3d12_types.DescriptorHeapDesc {
+                heap_type: d3d12_resources.DESC_HEAP_TYPE_RTV
+                num_descriptors: 1u32
+                flags: d3d12_resources.DESC_HEAP_FLAG_NONE
+                node_mask: 0u32
+            }, "d3d12-test-barrier-rtv")?
+        } catch { e => fail CmdError.from_resource(e) }
+        let rtv_cpu = try { dev.get_desc_heap(rtv_heap)?.cpu_handle(0u32)? } catch { e => fail CmdError.from_resource(e) }
+        try { dev.create_rtv(.Some(rt_tex), .None, rtv_cpu)? } catch { e => fail CmdError.from_resource(e) }
+        rt.clear_render_target_view(dev, cmd, rtv_cpu, [0.0f32, 0.0f32, 0.0f32, 1.0f32], [])?
+        rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        assert rt.cmdlist_info(cmd)?.compute_encoder_count == 2u64
+        let b_after_reopen = rt.cmdlist_info(cmd)?.barrier_emit_count
+        // First dispatch in the new encoder only marks unbarriered_dispatch without an extra intra-encoder barrier;
+        // the next dispatch in the same encoder emits 1.
+        rt.dispatch(dev, psos, cmd, 1u32, 1u32, 1u32)?
+        assert rt.cmdlist_info(cmd)?.barrier_emit_count == b_after_reopen + 1u64
+        rt.close_command_list(dev, cmd)?
+
+        // 5. create_command_list_closed inherits the flag, toggling back off takes effect on reset,
+        //    and Copy lists remain unaffected.
+        let closed_cmd = rt.create_command_list_closed(dev, .Direct)?
+        assert rt.cmdlists.slots[closed_cmd.index()].value.cs_implicit_uav_barrier
+        rt.set_cs_implicit_uav_barrier(false)
+        assert !rt.cs_implicit_uav_barrier()
+        rt.reset_command_allocator(dev, alloc)?
+        rt.reset_command_list(dev, closed_cmd, alloc, .None)?
+        assert !rt.cmdlists.slots[closed_cmd.index()].value.cs_implicit_uav_barrier
+        rt.close_command_list(dev, closed_cmd)?
+
+        rt.set_cs_implicit_uav_barrier(true)
+        let copy_alloc = rt.create_command_allocator(dev, .Copy)?
+        let copy_cmd = rt.create_command_list(dev, .Copy, copy_alloc, .None)?
+        let b_copy = rt.cmdlist_info(copy_cmd)?.barrier_emit_count
+        assert (try rt.dispatch(dev, psos, copy_cmd, 1u32, 1u32, 1u32)) is .Err(.InvalidCall { .. })
+        assert rt.cmdlist_info(copy_cmd)?.barrier_emit_count == b_copy
+    }
+}

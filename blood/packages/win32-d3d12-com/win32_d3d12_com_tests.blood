@@ -1713,3 +1713,36 @@ test "live gpu com evict enqueue make resident and header freelist recycling" {
         assert total_arena_used(st) == used_after_first
     }
 }
+
+test "set_cs_implicit_uav_barrier propagates pre and post create_device and resets on destroy" {
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let (base, len) = alloc_scratch(8)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200
+
+        // 1. Pre-create propagation + post-create toggle + reset on destroy.
+        let st = D3d12ComState.new()?
+        assert !st.cs_implicit_uav_barrier
+        st.set_cs_implicit_uav_barrier(true)
+        assert st.cs_implicit_uav_barrier
+        let dev = create_test_device(mut st, base, rsp)
+        assert dev != 0u64
+        let init_flag = match st.backend.get_view(0) {
+            .Some(be) => be.cmd.cs_implicit_uav_barrier()
+            .None => false
+        }
+        assert init_flag
+        st.set_cs_implicit_uav_barrier(false)
+        assert !st.cs_implicit_uav_barrier
+        let off_flag = match st.backend.get_view(0) {
+            .Some(be) => be.cmd.cs_implicit_uav_barrier()
+            .None => true
+        }
+        assert !off_flag
+        st.set_cs_implicit_uav_barrier(true)
+        st.destroy()
+        assert !st.cs_implicit_uav_barrier
+        st.set_cs_implicit_uav_barrier(true)
+        assert !st.cs_implicit_uav_barrier
+    }
+}

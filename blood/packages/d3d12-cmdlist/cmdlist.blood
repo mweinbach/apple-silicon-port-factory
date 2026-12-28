@@ -72,6 +72,7 @@ pub struct GraphicsCommandList {
     status: CmdListStatus
     committed: bool
     replay_explicit: Option<bool>
+    cs_implicit_uav_barrier: bool
     allocator: Option<AllocatorId>
     allocator_epoch: u64
     cb: port_metal4.CommandBuffer
@@ -95,6 +96,7 @@ fn GraphicsCommandList.empty() -> GraphicsCommandList {
         status: .Closed
         committed: false
         replay_explicit: .None
+        cs_implicit_uav_barrier: false
         allocator: .None
         allocator_epoch: 0u64
         cb: port_metal4.CommandBuffer.null()
@@ -135,6 +137,7 @@ fn end_active_encoder_raw(mut state: RecordedState, mut enc: EncoderState) needs
             port_metal4.release(re.handle())
             state.active_encoder = .None
             enc.enc_written_stages = 0u64
+            enc.unbarriered_dispatch = false
             enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
             enc.open_rtvs = []
             enc.open_dsv = .None
@@ -165,6 +168,7 @@ fn end_active_encoder_raw(mut state: RecordedState, mut enc: EncoderState) needs
             port_metal4.release(ce.handle())
             state.active_encoder = .None
             enc.enc_written_stages = 0u64
+            enc.unbarriered_dispatch = false
             enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
             enc.cs_arg_table_bound = false
         }
@@ -535,6 +539,7 @@ pub fn CmdRuntime.create_command_list(
         status: .Open
         committed: false
         replay_explicit: .None
+        cs_implicit_uav_barrier: rt.cs_implicit_uav_barrier
         allocator: .Some(alloc_id)
         allocator_epoch: alloc_epoch
         cb
@@ -582,6 +587,7 @@ pub fn CmdRuntime.create_command_list_closed(
         status: .Closed
         committed: false
         replay_explicit: .None
+        cs_implicit_uav_barrier: rt.cs_implicit_uav_barrier
         allocator: .None
         allocator_epoch: 0u64
         cb: port_metal4.CommandBuffer.null()
@@ -663,6 +669,7 @@ pub fn CmdRuntime.reset_command_list(
     st.pipeline_kind = initial_pso.kind()
     cl.status = .Open
     cl.committed = false
+    cl.cs_implicit_uav_barrier = rt.cs_implicit_uav_barrier
     cl.allocator = .Some(alloc_id)
     cl.allocator_epoch = alloc_epoch
     cl.cb = cb
@@ -1109,20 +1116,31 @@ fn ensure_compute_encoder(
     match cl.state.active_encoder {
         .Compute(ce) => {
             if !cl.enc.pending_barrier.is_empty() {
+                let disp_barrier = cl.enc.enc_written_stages != 0u64
+                    && (cl.enc.pending_barrier.after_stages & port_metal4.STAGE_DISPATCH) != 0u64
+                    && (cl.enc.pending_barrier.before_stages & port_metal4.STAGE_DISPATCH) != 0u64
                 cl.enc.barrier_emit_count += flush_pending_barriers_rec(
                     .Compute(ce),
                     mut cl.enc.pending_barrier,
                     cl.enc.enc_written_stages != 0u64,
                     mut cl.enc.replay,
                 )
+                if disp_barrier {
+                    cl.enc.unbarriered_dispatch = false
+                }
             }
             // Metal 4 has NO automatic intra-encoder hazard tracking between
             // dependent compute, blit/copy, and acceleration-structure commands
             // in the same encoder.
+            let need_implicit_uav = cl.cs_implicit_uav_barrier
+                && cl.list_type != .Copy
+                && (consumer_stage & port_metal4.STAGE_DISPATCH) != 0u64
+                && cl.enc.unbarriered_dispatch
             let need_intra = ((consumer_stage & port_metal4.STAGE_BLIT) != 0u64 && cl.enc.enc_written_stages != 0u64)
                 || ((consumer_stage & port_metal4.STAGE_DISPATCH) != 0u64
                     && (cl.enc.enc_written_stages & (port_metal4.STAGE_BLIT | STAGE_AS)) != 0u64)
                 || ((consumer_stage & STAGE_AS) != 0u64 && cl.enc.enc_written_stages != 0u64)
+                || need_implicit_uav
             if need_intra {
                 let after = cl.enc.enc_written_stages & STAGE_MASK_COMPUTE
                 if after != 0u64 {
@@ -1131,6 +1149,11 @@ fn ensure_compute_encoder(
                     )
                     cl.enc.replay.push(.BarrierAfterEnc { is_compute: true, after, before: consumer_stage, vis: port_metal4.VISIBILITY_DEVICE })
                     cl.enc.barrier_emit_count += 1u64
+                    if (after & port_metal4.STAGE_DISPATCH) != 0u64
+                        && (consumer_stage & port_metal4.STAGE_DISPATCH) != 0u64
+                    {
+                        cl.enc.unbarriered_dispatch = false
+                    }
                 }
             }
             return ce
@@ -1145,6 +1168,7 @@ fn ensure_compute_encoder(
     cl.state.active_encoder = .Compute(ce)
     cl.state.dirty |= DIRTY_CS_ALL
     cl.enc.enc_written_stages = 0u64
+    cl.enc.unbarriered_dispatch = false
     cl.enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
     cl.enc.cs_arg_table_bound = false
     cl.enc.compute_encoder_count += 1u64
@@ -1395,6 +1419,7 @@ priv fn ensure_render_encoder(
     cl.enc.mesh_arg_table_bound = false
     cl.enc.mesh_pso_dirty = cl.enc.active_mesh_pso.is_some()
     cl.enc.enc_written_stages = 0u64
+    cl.enc.unbarriered_dispatch = false
     cl.enc.enc_close_vis = port_metal4.VISIBILITY_DEVICE
     cl.enc.render_pass_count += 1u64
     if !cl.enc.pending_barrier.is_empty() {
@@ -4127,6 +4152,7 @@ pub fn CmdRuntime.dispatch(
                 rt.cmdlists.slots[idx].value.enc.replay.omitted = true
             }
             rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+            rt.cmdlists.slots[idx].value.enc.unbarriered_dispatch = true
         }
     }
     finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
@@ -4182,6 +4208,7 @@ pub fn CmdRuntime.dispatch_direct(
                 rt.cmdlists.slots[idx].value.enc.replay.omitted = true
             }
             rt.cmdlists.slots[idx].value.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+            rt.cmdlists.slots[idx].value.enc.unbarriered_dispatch = true
         }
     }
     finish_record_in_place(mut rt.cmdlists.slots[idx].value, was_open, res)?
@@ -4479,6 +4506,7 @@ pub fn CmdRuntime.finish_ext_compute_encoder(
         cl.state.dirty |= DIRTY_CS_ALL
         cl.enc.cs_arg_table_bound = false
         cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH | port_metal4.STAGE_BLIT
+        cl.enc.unbarriered_dispatch = true
     }
     finish_record(mut rt, cmd_id, move cl, was_open, res)?
 }
@@ -5533,6 +5561,7 @@ pub fn CmdRuntime.dispatch_rays_live_with_sbt(
             cl.state.dirty |= DIRTY_CS_ALL
             cl.enc.cs_arg_table_bound = false
             cl.enc.enc_written_stages |= port_metal4.STAGE_DISPATCH
+            cl.enc.unbarriered_dispatch = true
             cl.enc.has_unreplayable_ext = true
         }
     }
@@ -5769,6 +5798,7 @@ pub fn CmdRuntime.clamp_indirect_args_gpu(
             ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
         )
         cl.enc.barrier_emit_count += 1u64
+        cl.enc.unbarriered_dispatch = false
         dst_va
     }
     match out_res {

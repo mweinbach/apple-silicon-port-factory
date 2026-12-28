@@ -497,6 +497,7 @@ priv fn clear_uav_buffer(
                 is_compute: true, after: port_metal4.STAGE_DISPATCH, before: STAGE_MASK_COMPUTE, vis: port_metal4.VISIBILITY_DEVICE,
             })
             cl.enc.barrier_emit_count += 1u64
+            cl.enc.unbarriered_dispatch = false
         }
     }
 }
@@ -698,6 +699,7 @@ priv fn clear_uav_texture(
         is_compute: true, after: port_metal4.STAGE_DISPATCH, before: STAGE_MASK_COMPUTE, vis: port_metal4.VISIBILITY_DEVICE,
     })
     cl.enc.barrier_emit_count += 1u64
+    cl.enc.unbarriered_dispatch = false
 }
 
 priv fn clear_uav_common(
@@ -961,10 +963,16 @@ fn flush_barrier_on_active_encoder(mut cl: GraphicsCommandList) needs { port_met
             }
         }
         .Compute(_) => {
+            let disp_barrier = cl.enc.enc_written_stages != 0u64
+                && (cl.enc.pending_barrier.after_stages & port_metal4.STAGE_DISPATCH) != 0u64
+                && (cl.enc.pending_barrier.before_stages & port_metal4.STAGE_DISPATCH) != 0u64
             cl.enc.barrier_emit_count += flush_pending_barriers_rec(
                 cl.state.active_encoder, mut cl.enc.pending_barrier,
                 cl.enc.enc_written_stages != 0u64, mut cl.enc.replay,
             )
+            if disp_barrier {
+                cl.enc.unbarriered_dispatch = false
+            }
         }
         .None => {}
     }
@@ -1220,6 +1228,7 @@ priv fn run_mipgen_fallback_2d(
             ce.handle(), port_metal4.STAGE_DISPATCH, STAGE_MASK_COMPUTE, port_metal4.VISIBILITY_DEVICE,
         )
         cl.enc.barrier_emit_count += 1u64
+        cl.enc.unbarriered_dispatch = false
     }
     cl.enc.has_unreplayable_ext = true
     cl.state.dirty |= DIRTY_CS_ALL

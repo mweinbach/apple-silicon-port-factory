@@ -1215,6 +1215,10 @@ pub struct CmdRuntime {
     /// lists (`false` by default; enable via `new_with_replay` / `set_record_replay`
     /// or per-list via `set_cmdlist_replayable` before re-executing without `Reset`).
     priv record_replay: bool
+    /// Default opt-in flag inserting an intra-encoder `STAGE_DISPATCH -> STAGE_DISPATCH`
+    /// barrier before consecutive unbarriered compute dispatches on non-`Copy` lists
+    /// (`false` by default; enable via `set_cs_implicit_uav_barrier`).
+    priv cs_implicit_uav_barrier: bool
     priv scratch: ScratchState
     priv queues: SlotTable<CommandQueue>
     /// Queues whose `destroy_command_queue` timed out waiting on an unsatisfied
@@ -1243,6 +1247,7 @@ pub fn CmdRuntime.new_with_replay(record_replay: bool) -> CmdRuntime {
     CmdRuntime {
         destroyed: false
         record_replay
+        cs_implicit_uav_barrier: false
         scratch: ScratchState.empty()
         queues: SlotTable.new()
         pinned_queues: []
@@ -1267,6 +1272,18 @@ pub fn CmdRuntime.record_replay(rt: CmdRuntime) -> bool {
 /// their own setting).
 pub fn CmdRuntime.set_record_replay(mut rt: CmdRuntime, enabled: bool) {
     rt.record_replay = enabled
+}
+
+/// Return whether implicit intra-encoder compute UAV barriers are enabled by
+/// default for newly created or reset command lists.
+pub fn CmdRuntime.cs_implicit_uav_barrier(rt: CmdRuntime) -> bool {
+    rt.cs_implicit_uav_barrier
+}
+
+/// Enable or disable implicit intra-encoder `STAGE_DISPATCH -> STAGE_DISPATCH`
+/// barriers for subsequently created or reset non-`Copy` command lists.
+pub fn CmdRuntime.set_cs_implicit_uav_barrier(mut rt: CmdRuntime, enabled: bool) {
+    rt.cs_implicit_uav_barrier = enabled
 }
 
 pub fn CmdRuntime.is_destroyed(rt: CmdRuntime) -> bool {

@@ -6556,3 +6556,29 @@ test "w25_uga_reentrant_window_long_and_gpu_bridge_upscaler" {
         }
     }
 }
+
+test "w30_fix cs_implicit_uav_barrier knob precedence and snapshot" {
+    let empty: Vec<(str, str)> = []
+    let env = provide { SteamSnapshotEnv(empty) } {
+        RunnerEnv.from_host()
+    }
+    assert env.cs_implicit_uav_barrier.is_none()
+    let snap0 = build_knobs_env_snapshot(env)
+    assert !dcb_has_pair(snap0.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "0")
+    assert !dcb_has_pair(snap0.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
+
+    apply_single_knob_to_env("PORT_CS_IMPLICIT_UAV_BARRIER", "true", mut env)
+    assert env.cs_implicit_uav_barrier == .Some(true)
+    let snap1 = build_knobs_env_snapshot(env)
+    assert dcb_has_pair(snap1.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
+
+    let env_off = provide { SteamSnapshotEnv([("PORT_CS_IMPLICIT_UAV_BARRIER", "0")]) } {
+        RunnerEnv.from_host()
+    }
+    assert env_off.cs_implicit_uav_barrier == .Some(false)
+    apply_single_knob_to_env("PORT_CS_IMPLICIT_UAV_BARRIER", "true", mut env_off)
+    assert env_off.cs_implicit_uav_barrier == .Some(false)
+    let snap2 = build_knobs_env_snapshot(env_off)
+    assert dcb_has_pair(snap2.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "0")
+    assert !dcb_has_pair(snap2.view_of(), "PORT_CS_IMPLICIT_UAV_BARRIER", "1")
+}

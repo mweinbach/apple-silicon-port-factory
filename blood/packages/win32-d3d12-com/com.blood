@@ -741,6 +741,7 @@ pub struct D3d12ComState {
     pub caps_probed: bool
     pub caps_overridden: bool
     pub dxr_enabled: bool = false
+    pub cs_implicit_uav_barrier: bool = false
     pub next_state_object_id: u64
     pub rt_accels: d3d12_extras.RtAccelRegistry
     /// Instance-owned execution-time DXR fault-status slot pool.
@@ -1056,6 +1057,7 @@ pub fn D3d12ComState.new_at(
         caps_probed: false
         caps_overridden: false
         dxr_enabled: false
+        cs_implicit_uav_barrier: false
         next_state_object_id: 1u64
         rt_accels: d3d12_extras.RtAccelRegistry.new()
         rt_faults: d3d12_extras.RtFaultTracker.new()
@@ -1229,6 +1231,19 @@ priv fn maybe_destroy_owned_backend(mut st: D3d12ComState) needs { d3d12_resourc
         st.dstorage_uploader.clear_detached()
         destroy_backend(move be)
     }
+}
+
+/// Enable or disable implicit intra-encoder `STAGE_DISPATCH -> STAGE_DISPATCH`
+/// barriers on the attached `CmdRuntime`, retaining the setting if called
+/// before `D3D12CreateDevice`.
+pub fn D3d12ComState.set_cs_implicit_uav_barrier(mut st: D3d12ComState, enabled: bool) {
+    if st.destroyed {
+        return
+    }
+    st.cs_implicit_uav_barrier = enabled
+    let _ = with_backend_mut(mut st.backend, { mut be =>
+        be.cmd.set_cs_implicit_uav_barrier(enabled)
+    })
 }
 
 /// Enable or disable recording UAV metadata inside `CreateUnorderedAccessView`.
@@ -2229,6 +2244,7 @@ pub fn D3d12ComState.destroy(
     st.destroyed = true
     st.disable_trace()
     st.uav_track_enabled = false
+    st.cs_implicit_uav_barrier = false
     st.uav_records = Map.new()
     st.pending_pso_rs = Map.new()
     st.fence_poll.reset_all()
