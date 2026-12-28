@@ -25,6 +25,14 @@ pub struct Device {
     pub free_bytes: Option<u64>,
 }
 
+fn has_connect_device_capability(v: &Value) -> bool {
+    v["capabilities"].as_array().is_some_and(|caps| {
+        caps.iter().any(|c| {
+            c["featureIdentifier"].as_str() == Some("com.apple.coredevice.feature.connectdevice")
+        })
+    })
+}
+
 fn parse(root: &Value) -> Result<Vec<Device>> {
     let devices = root["result"]["devices"]
         .as_array()
@@ -46,6 +54,26 @@ fn parse(root: &Value) -> Result<Vec<Device>> {
                     .to_string()
             };
             let mode = &s["developerModeStatus"];
+            let fidelity = field(&h["fidelity"], &hw["reality"]);
+            let raw_state = field(&c["state"], &conn["tunnelState"]);
+            let pairing = field(&c["pairingState"], &conn["pairingState"]);
+            let boot_state = field(&s["bootState"], &old["bootState"]);
+            // CoreDevice reports `connection.state = "disconnected"` in JSON while idle
+            // for paired physical devices shown as `available (paired)` in text output,
+            // because it opens the CoreDevice tunnel lazily on install/info/launch.
+            // Promote only when the paired physical device is booted and advertises
+            // `com.apple.coredevice.feature.connectdevice`, preserving `"disconnected"`
+            // on simulators, offline/shutdown devices, and the separate raw `tunnel` field.
+            let state = if raw_state == "disconnected"
+                && fidelity == "physical"
+                && pairing == "paired"
+                && boot_state == "booted"
+                && has_connect_device_capability(v)
+            {
+                "available".to_string()
+            } else {
+                raw_state
+            };
             Device {
                 identifier: field(&v["identifier"], &Value::Null),
                 udid: field(&h["udid"], &hw["udid"]),
@@ -56,11 +84,11 @@ fn parse(root: &Value) -> Result<Vec<Device>> {
                     h.get("osPlatform").unwrap_or(&h["platform"]),
                     &hw["platform"],
                 ),
-                fidelity: field(&h["fidelity"], &hw["reality"]),
-                state: field(&c["state"], &conn["tunnelState"]),
+                fidelity,
+                state,
                 tunnel: field(&conn["tunnelState"], &c["state"]),
                 transport: field(&c["transportType"], &conn["transportType"]),
-                pairing: field(&c["pairingState"], &conn["pairingState"]),
+                pairing,
                 developer_mode: if mode.get("enabled").is_some() {
                     "enabled".into()
                 } else if mode.get("disabled").is_some() {
@@ -294,6 +322,92 @@ mod tests {
         json["result"]["devices"][0]["properties"]["software"]["osVersionNumber"]["stringValue"] =
             Value::from("18.5");
         let d = parse(&json).unwrap();
+        assert!(d[0].validate("26.0", 0).is_err());
+    }
+
+    fn idle_coredevice_json(caps: Value, fidelity: &str, pairing: &str, boot_state: &str) -> Value {
+        serde_json::json!({
+            "result": {
+                "devices": [{
+                    "identifier": "00000000-0000-4000-8000-000000000003",
+                    "capabilities": caps,
+                    "properties": {
+                        "hardware": {
+                            "fidelity": fidelity,
+                            "osPlatform": "iOS",
+                            "marketingName": "Example Phone",
+                            "productType": "iPhone17,1",
+                            "udid": "00000000-000000000000003C"
+                        },
+                        "connection": {
+                            "pairingState": pairing,
+                            "state": "disconnected",
+                            "transportType": "localNetwork"
+                        },
+                        "software": {
+                            "osVersionNumber": { "stringValue": "26.2" }
+                        },
+                        "state": {
+                            "name": "WiFi Phone",
+                            "bootState": boot_state,
+                            "developerModeStatus": { "enabled": { "mode": 1 } }
+                        }
+                    }
+                }]
+            }
+        })
+    }
+
+    fn connect_device_caps() -> Value {
+        serde_json::json!([{
+            "featureIdentifier": "com.apple.coredevice.feature.connectdevice",
+            "name": "Connect to Device"
+        }])
+    }
+
+    #[test]
+    fn coredevice_idle_paired_physical_with_connectdevice_is_available() {
+        let json = idle_coredevice_json(connect_device_caps(), "physical", "paired", "booted");
+        let d = parse(&json).unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].state, "available");
+        assert_eq!(d[0].tunnel, "disconnected");
+        assert!(d[0].validate("26.0", 0).is_ok());
+    }
+
+    #[test]
+    fn coredevice_idle_missing_connectdevice_stays_disconnected() {
+        let json = idle_coredevice_json(serde_json::json!([]), "physical", "paired", "booted");
+        let d = parse(&json).unwrap();
+        assert_eq!(d[0].state, "disconnected");
+        assert_eq!(d[0].tunnel, "disconnected");
+        assert!(d[0].validate("26.0", 0).is_err());
+    }
+
+    #[test]
+    fn coredevice_idle_shutdown_stays_disconnected() {
+        let json = idle_coredevice_json(connect_device_caps(), "physical", "paired", "shutdown");
+        let d = parse(&json).unwrap();
+        assert_eq!(d[0].state, "disconnected");
+        assert_eq!(d[0].tunnel, "disconnected");
+        assert!(d[0].validate("26.0", 0).is_err());
+    }
+
+    #[test]
+    fn coredevice_idle_simulated_stays_disconnected() {
+        let json = idle_coredevice_json(connect_device_caps(), "simulated", "paired", "booted");
+        let d = parse(&json).unwrap();
+        assert_eq!(d[0].state, "disconnected");
+        assert_eq!(d[0].tunnel, "disconnected");
+        assert!(d[0].validate("26.0", 0).is_err());
+    }
+
+    #[test]
+    fn coredevice_idle_unpaired_stays_disconnected() {
+        let json = idle_coredevice_json(connect_device_caps(), "physical", "unpaired", "booted");
+        let d = parse(&json).unwrap();
+        assert_eq!(d[0].state, "disconnected");
+        assert_eq!(d[0].tunnel, "disconnected");
         assert!(d[0].validate("26.0", 0).is_err());
     }
 }

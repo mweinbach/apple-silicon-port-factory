@@ -177,12 +177,89 @@ priv fn record_runner_stub_hit(h: RunnerHandle, label: str, kind: str, detail: s
     }
 }
 
+priv fn live_ctl_pack_point_lparam(x: i32, y: i32) -> u64 {
+    let lx = (x.cast_unsigned() & 0xFFFFu32).to_u64()
+    let ly = (y.cast_unsigned() & 0xFFFFu32).to_u64()
+    lx | (ly << 16u32)
+}
+
+priv fn live_ctl_mouse_wparam(uga: win32_user_gdi_advapi.UserGdiAdvapiState) -> u64 {
+    let wp: u64 = 0u64
+    if win32_user_gdi_advapi.t4_is_key_down(uga, 0x01u8) { wp |= 0x0001u64 } // MK_LBUTTON
+    if win32_user_gdi_advapi.t4_is_key_down(uga, 0x02u8) { wp |= 0x0002u64 } // MK_RBUTTON
+    if win32_user_gdi_advapi.t4_is_key_down(uga, 0x10u8) { wp |= 0x0004u64 } // MK_SHIFT
+    if win32_user_gdi_advapi.t4_is_key_down(uga, 0x11u8) { wp |= 0x0008u64 } // MK_CONTROL
+    if win32_user_gdi_advapi.t4_is_key_down(uga, 0x04u8) { wp |= 0x0010u64 } // MK_MBUTTON
+    wp
+}
+
+priv fn live_ctl_mouse_target(uga: win32_user_gdi_advapi.UserGdiAdvapiState, hwnd: u64) -> u64 {
+    let target = if hwnd != 0u64 { hwnd } else { win32_user_gdi_advapi.t4_get_focus_or_fg_hwnd(uga) }
+    if target != 0u64 && uga.user32.is_live_window(target) { target } else { 0u64 }
+}
+
+priv fn apply_live_ctl_gamepad(
+    h: RunnerHandle,
+    connected: bool,
+    state: port_loader_diag.LiveGamepadState,
+) needs { port_guest_mem.GuestMemSys } {
+    // Mirror slot 0 into `dinput` when already initialized (non-blocking, matches
+    // `poll_live_input_devices` and `input_virtual.m` VID/PID/name).
+    // Note: `win32_input.gamepad_state` requires `win32_input.InputMacosFfi` (not
+    // carried by `RunnerD3d9PresentHook` / `RunnerWglPresentHook` in `gpu_bridge.blood`
+    // and therefore not on `record_runner_present_ex`), and `ExtColdStates.input.xinput`
+    // lives on `ExtHandle` rather than `RunnerHandle` (with `poll_live_input_devices`
+    // only running in `runtime.blood`'s windowed loop). Wiring XInput slot 0 here
+    // requires adding `InputMacosFfi` (or threading `ExtHandle`) in those files.
+    if std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.dinput) }) is .Some(slot) {
+        match move slot {
+            .Ready(st) => {
+                let snap = if connected {
+                    win32_dinput.GamepadSlotSnapshot {
+                        connected: true
+                        vid: 0x045Eu16
+                        pid: 0x028Eu16
+                        name: "Virtual Touch Gamepad"
+                        buttons: state.buttons
+                        left_trigger: state.left_trigger
+                        right_trigger: state.right_trigger
+                        thumb_lx: state.thumb_lx
+                        thumb_ly: state.thumb_ly
+                        thumb_rx: state.thumb_rx
+                        thumb_ry: state.thumb_ry
+                    }
+                } else {
+                    win32_dinput.GamepadSlotSnapshot {
+                        connected: false
+                        vid: 0u16
+                        pid: 0u16
+                        name: ""
+                        buttons: 0u16
+                        left_trigger: 0u8
+                        right_trigger: 0u8
+                        thumb_lx: 0i16
+                        thumb_ly: 0i16
+                        thumb_rx: 0i16
+                        thumb_ry: 0i16
+                    }
+                }
+                let _ = st.sync_gamepad_slot(0u32, snap)
+                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dinput, sg_h) }
+            }
+            .Init => std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dinput) }
+            .Busy => {}
+        }
+    }
+}
+
 priv fn apply_live_ctl_actions(
     h: RunnerHandle,
     hwnd: u64,
     actions: [port_loader_diag.LiveCtlAction],
 ) needs { port_guest_mem.GuestMemSys, std.sys.Fs } {
     if actions.is_empty() { return }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
     for act in actions {
         match act {
             .Key { vk, down, ch, .. } => {
@@ -208,6 +285,90 @@ priv fn apply_live_ctl_actions(
                     put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
                     notify_uga_msg_wake(h)
                 }
+            }
+            .MouseMoveAbs { x, y } => {
+                if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                    win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], x, y)
+                    let target = live_ctl_mouse_target(uga[0], hwnd)
+                    let posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0]) {
+                        let wp = live_ctl_mouse_wparam(uga[0])
+                        let lp = live_ctl_pack_point_lparam(x, y)
+                        win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, 0x0200u32, wp, lp) != 0i32
+                    } else {
+                        false
+                    }
+                    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                    if posted {
+                        notify_uga_msg_wake(h)
+                    }
+                }
+            }
+            .MouseButton { button, down, x, y } => {
+                let (vk, raw_flag, msg): (u8, u16, u32) = match button {
+                    .Left => (
+                        0x01u8,
+                        if down { win32_user_gdi_advapi.RI_MOUSE_LEFT_BUTTON_DOWN } else { win32_user_gdi_advapi.RI_MOUSE_LEFT_BUTTON_UP },
+                        if down { 0x0201u32 } else { 0x0202u32 },
+                    )
+                    .Right => (
+                        0x02u8,
+                        if down { win32_user_gdi_advapi.RI_MOUSE_RIGHT_BUTTON_DOWN } else { win32_user_gdi_advapi.RI_MOUSE_RIGHT_BUTTON_UP },
+                        if down { 0x0204u32 } else { 0x0205u32 },
+                    )
+                    .Middle => (
+                        0x04u8,
+                        if down { win32_user_gdi_advapi.RI_MOUSE_MIDDLE_BUTTON_DOWN } else { win32_user_gdi_advapi.RI_MOUSE_MIDDLE_BUTTON_UP },
+                        if down { 0x0207u32 } else { 0x0208u32 },
+                    )
+                }
+                if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                    win32_user_gdi_advapi.record_key_event(mut uga[0], vk, down)
+                    win32_user_gdi_advapi.t4_set_cursor_pos(mut uga[0], x, y)
+                    let target = live_ctl_mouse_target(uga[0], hwnd)
+                    let raw_posted = win32_user_gdi_advapi.push_raw_mouse_delta(mut uga[0], target, 0i32, 0i32, raw_flag, 0u16) != 0u64
+                    let msg_posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0]) {
+                        let wp = live_ctl_mouse_wparam(uga[0])
+                        let lp = live_ctl_pack_point_lparam(x, y)
+                        win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, msg, wp, lp) != 0i32
+                    } else {
+                        false
+                    }
+                    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                    if raw_posted || msg_posted {
+                        notify_uga_msg_wake(h)
+                    }
+                }
+            }
+            .MouseWheel { delta } => {
+                if delta == 0i32 { continue }
+                let clamped = std.num.clamp(delta, -32768i32, 32767i32)
+                let delta_u16 = (clamped.cast_unsigned() & 0xFFFFu32).to_u16()
+                if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                    let target = live_ctl_mouse_target(uga[0], hwnd)
+                    let raw_posted = win32_user_gdi_advapi.push_raw_mouse_delta(
+                        mut uga[0],
+                        target,
+                        0i32,
+                        0i32,
+                        win32_user_gdi_advapi.RI_MOUSE_WHEEL,
+                        delta_u16,
+                    ) != 0u64
+                    let msg_posted = if target != 0u64 && !win32_user_gdi_advapi.is_raw_mouse_no_legacy(uga[0]) {
+                        let wp = live_ctl_mouse_wparam(uga[0]) | (delta_u16.to_u64() << 16u32)
+                        let (cx, cy) = win32_user_gdi_advapi.t4_get_cursor_pos(uga[0])
+                        let lp = live_ctl_pack_point_lparam(cx, cy)
+                        win32_user_gdi_advapi.post_message_w(mut uga[0].user32, target, 0x020Au32, wp, lp) != 0i32
+                    } else {
+                        false
+                    }
+                    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                    if raw_posted || msg_posted {
+                        notify_uga_msg_wake(h)
+                    }
+                }
+            }
+            .GamepadUpdate { connected, state } => {
+                apply_live_ctl_gamepad(h, connected, state)
             }
             .DumpBreakdown => {
                 with_diag(h) { mut slot =>
@@ -665,9 +826,10 @@ priv fn record_runner_present_ex(
     sync_interval: u32,
 ) -> (Option<(u8, str)>, Option<str>) needs { port_guest_mem.GuestMemSys, std.sys.Fs, std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
-    let (exit_opt, cap_opt, actions): (Option<(u8, str)>, Option<str>, Vec<port_loader_diag.LiveCtlAction>) =
+    let (exit_opt, cap_opt, has_ctl, actions): (Option<(u8, str)>, Option<str>, bool, Vec<port_loader_diag.LiveCtlAction>) =
         with_diag(h) { mut slot =>
-            let .Some(ds) = std.mem.take(mut slot) else { return (.None, .None, []) }
+            let .Some(ds) = std.mem.take(mut slot) else { return (.None, .None, false, []) }
+            let ctl_active = ds.pipeline.control_dir.is_some()
             let ev = port_loader_diag.PresentEvent {
                 api
                 hwnd
@@ -716,9 +878,11 @@ priv fn record_runner_present_ex(
             }
             let cap = move out.capture_path
             slot = .Some(move ds)
-            (ex, move cap, move out.actions)
+            (ex, move cap, ctl_active, move out.actions)
         }
-    apply_live_ctl_actions(h, hwnd, actions.view_of())
+    if has_ctl {
+        apply_live_ctl_actions(h, hwnd, actions.view_of())
+    }
     if exit_opt.is_some() {
         mark_process_exiting(h)
     }

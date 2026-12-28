@@ -1045,20 +1045,39 @@ priv fn wb_v2_heap_lock(
     }
 }
 
+priv const WB_HEAP_HANDLE_BASE: u64 = 0x0040_0000u64
+priv const WB_HEAP_HANDLE_STRIDE: u64 = 0x1000u64
+priv const WB_HEAP_SCAN_MAX: u64 = 2048u64
+priv const WB_HEAP_SCAN_MAX_GAP: u64 = 64u64
+
+// Direct `WAVE_OP_HEAP_VALIDATE` scan matching `win32-shard-ntdll`'s
+// `wh_v3_heap_list()` so `kernel32-f` (`0x25`) does not peer-call
+// `ntdll-b` (`0x1D`) and form a static `0x1704` SCC.
 priv fn wb_v2_heap_all_handles() -> Result<Vec<u64>, u32> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    let .Some(sc) = wb_alloc_scratch(512u64) else { return .Err(WB_ERR_NOT_ENOUGH_MEMORY) }
-    defer wb_free_scratch(sc)
-    if wb_peer_call_u64(WB_GSLOT_KERNEL32_F, "ntdll.dll", "RtlGetProcessHeaps", true, true, [64u64, sc.0]) is .Some(cnt_u) {
-        let cnt = std.num.min(wb_u32_lo(cnt_u).to_u64(), 64u64)
-        let out: Vec<u64> = Vec.with_capacity(cnt)
-        for i in 0u64..cnt { out.push(port_guest_mem.GuestMemSys.rd_u64(sc.0 + i * 8u64)) }
-        return .Ok(move out)
-    }
+    let saved = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved)
     let ph = wb_process_heap()
-    if ph != 0u64 { .Ok([ph]) } else { .Ok([]) }
+    let out: Vec<u64> = []
+    if ph != 0u64 { out.push(ph) }
+    let gap: u64 = 0u64
+    for k in 0u64..WB_HEAP_SCAN_MAX {
+        let cand = WB_HEAP_HANDLE_BASE + k * WB_HEAP_HANDLE_STRIDE
+        if cand == ph {
+            gap = 0u64
+            continue
+        }
+        if wb_v2_heap_valid(cand) {
+            out.push(cand)
+            gap = 0u64
+        } else {
+            gap += 1u64
+            if gap >= WB_HEAP_SCAN_MAX_GAP { break }
+        }
+    }
+    .Ok(move out)
 }
 
 priv fn wb_v2_is_process_in_job(

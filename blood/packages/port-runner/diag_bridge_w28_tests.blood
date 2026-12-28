@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 28 `diag_bridge` `live-ctl` mouse, wheel, and
+/// gamepad action dispatch (`W28-T6a`).
+namespace port_runner
+
+priv fn w28_make_window(
+    h: RunnerHandle,
+    page: u64,
+    owner_tid: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let cls_va = page + 0x10u64
+    let cls_bytes = std.bytes.of_str("DiagW28Cls")
+    for i in 0u64..cls_bytes.len() {
+        port_guest_mem.GuestMemSys.wr_u8(cls_va + i, cls_bytes[i])
+    }
+    port_guest_mem.GuestMemSys.wr_u8(cls_va + cls_bytes.len(), 0u8)
+    let wc_va = page + 0x40u64
+    for i in 0u64..72u64 {
+        port_guest_mem.GuestMemSys.wr_u8(wc_va + i, 0u8)
+    }
+    port_guest_mem.GuestMemSys.wr_u64(wc_va + 8u64, 0x14000_2000u64)
+    port_guest_mem.GuestMemSys.wr_u64(wc_va + 64u64, cls_va)
+    let .Some(uga) = std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) else {
+        return 0u64
+    }
+    let atom = win32_user_gdi_advapi.register_class_a(mut uga[0].user32, wc_va)
+    let hwnd = if atom != 0u16 {
+        win32_user_gdi_advapi.create_window_ex_a_for_tid(
+            mut uga[0].user32,
+            owner_tid,
+            win32_user_gdi_advapi.CreateWindowExArgs {
+                class_name: cls_va
+                style: 0x8000_0000u32
+                width: 1280i32
+                height: 720i32
+            },
+        )
+    } else {
+        0u64
+    }
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    hwnd
+}
+
+priv fn w28_drain_msgs(
+    h: RunnerHandle,
+    owner_tid: u64,
+) -> Vec<win32_user_gdi_advapi.Msg> needs { port_guest_mem.GuestMemSys } {
+    let .Some(uga) = std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) else {
+        return []
+    }
+    let msgs = win32_user_gdi_advapi.t4_snapshot_queue_msgs(uga[0].user32, owner_tid)
+    win32_user_gdi_advapi.t4_drop_queued_msgs(mut uga[0].user32, owner_tid, msgs.view_of())
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    move msgs
+}
+
+@derive(Copy, Eq)
+priv struct W28CursorBtns {
+    x: i32
+    y: i32
+    lb: bool
+    rb: bool
+    mb: bool
+}
+
+priv fn w28_cursor_and_btns(
+    h: RunnerHandle,
+) -> W28CursorBtns needs { port_guest_mem.GuestMemSys } {
+    let .Some(uga) = std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) else {
+        return W28CursorBtns { x: 0i32, y: 0i32, lb: false, rb: false, mb: false }
+    }
+    let (cx, cy) = win32_user_gdi_advapi.t4_get_cursor_pos(uga[0])
+    let lb = win32_user_gdi_advapi.t4_is_key_down(uga[0], 0x01u8)
+    let rb = win32_user_gdi_advapi.t4_is_key_down(uga[0], 0x02u8)
+    let mb = win32_user_gdi_advapi.t4_is_key_down(uga[0], 0x04u8)
+    put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+    W28CursorBtns { x: cx, y: cy, lb, rb, mb }
+}
+
+priv fn w28_disconnect_dinput_slot0(
+    h: RunnerHandle,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    if std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.dinput) }) is .Some(slot) {
+        match move slot {
+            .Ready(st) => {
+                let dc = st.disconnect_joystick(0u32)
+                put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dinput, sg_h) }
+                dc
+            }
+            .Init => {
+                std.sync.Shared.with(h.inner) { ri_h => release_lazy_uninit(ri_h.ext.dinput) }
+                false
+            }
+            .Busy => false
+        }
+    } else {
+        false
+    }
+}
+
+test "diag_bridge_w28_live_ctl_mouse_wheel_and_raw_input" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28-diag-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let ps = host_page_bytes()
+        let page = port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps)).is_ok() }
+        let tid = 1u64
+        let hwnd = w28_make_window(h, page, tid)
+        assert hwnd != 0u64
+
+        // Absolute move updates cursor pos and posts WM_MOUSEMOVE with packed client coords.
+        apply_live_ctl_actions(h, hwnd, [.MouseMoveAbs { x: 320i32, y: 240i32 }])
+        assert w28_cursor_and_btns(h) == W28CursorBtns { x: 320i32, y: 240i32, lb: false, rb: false, mb: false }
+        let m0 = w28_drain_msgs(h, tid)
+        assert m0.len() == 1u64
+        assert m0[0].message == 0x0200u32
+        assert m0[0].wparam == 0u64
+        assert m0[0].lparam == (320u64 | (240u64 << 16u32))
+
+        // Left/right/middle button transitions update key state and MK_* wparam masks.
+        apply_live_ctl_actions(h, hwnd, [
+            .MouseButton { button: .Left, down: true, x: 320i32, y: 240i32 },
+            .MouseButton { button: .Right, down: true, x: 100i32, y: 50i32 },
+            .MouseButton { button: .Left, down: false, x: 100i32, y: 50i32 },
+            .MouseButton { button: .Middle, down: true, x: 100i32, y: 50i32 },
+            .MouseButton { button: .Middle, down: false, x: 100i32, y: 50i32 },
+        ])
+        assert w28_cursor_and_btns(h) == W28CursorBtns { x: 100i32, y: 50i32, lb: false, rb: true, mb: false }
+        let m1 = w28_drain_msgs(h, tid)
+        assert m1.len() == 5u64
+        assert m1[0].message == 0x0201u32 && m1[0].wparam == 0x0001u64
+        assert m1[1].message == 0x0204u32 && m1[1].wparam == 0x0003u64
+        assert m1[1].lparam == (100u64 | (50u64 << 16u32))
+        assert m1[2].message == 0x0202u32 && m1[2].wparam == 0x0002u64
+        assert m1[3].message == 0x0207u32 && m1[3].wparam == 0x0012u64
+        assert m1[4].message == 0x0208u32 && m1[4].wparam == 0x0002u64
+
+        // Zero wheel delta is ignored; negative/positive encode signed i16 high word at cursor pos.
+        apply_live_ctl_actions(h, hwnd, [
+            .MouseWheel { delta: 0i32 },
+            .MouseWheel { delta: -120i32 },
+            .MouseButton { button: .Right, down: false, x: 100i32, y: 50i32 },
+            .MouseWheel { delta: 120i32 },
+        ])
+        let m2 = w28_drain_msgs(h, tid)
+        assert m2.len() == 3u64
+        assert m2[0].message == 0x020Au32
+        assert m2[0].wparam == (0x0002u64 | (0xFF88u64 << 16u32))
+        assert m2[0].lparam == (100u64 | (50u64 << 16u32))
+        assert m2[1].message == 0x0205u32 && m2[1].wparam == 0u64
+        assert m2[2].message == 0x020Au32 && m2[2].wparam == (120u64 << 16u32)
+
+        // Negative coords pack as two's-complement 16-bit halves; invalid hwnd preserves LastError.
+        apply_live_ctl_actions(h, hwnd, [.MouseMoveAbs { x: -10i32, y: -20i32 }])
+        assert w28_cursor_and_btns(h) == W28CursorBtns { x: -10i32, y: -20i32, lb: false, rb: false, mb: false }
+        let m3 = w28_drain_msgs(h, tid)
+        assert m3.len() == 1u64
+        assert m3[0].lparam == (0xFFF6u64 | (0xFFECu64 << 16u32))
+
+        win32_rt_base.tls_set_last_error(0x1234u32)
+        apply_live_ctl_actions(h, 0xDEAD_BEEFu64, [.MouseButton { button: .Left, down: true, x: 1i32, y: 2i32 }])
+        assert win32_rt_base.tls_get_last_error() == 0x1234u32
+        assert w28_drain_msgs(h, tid).is_empty()
+
+        // Raw mouse registration receives WM_INPUT for button and wheel alongside legacy WM_*.
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            win32_user_gdi_advapi.t4_register_raw_mouse(mut uga[0], hwnd)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        apply_live_ctl_actions(h, hwnd, [
+            .MouseButton { button: .Left, down: false, x: 10i32, y: 20i32 },
+            .MouseWheel { delta: 120i32 },
+        ])
+        let m4 = w28_drain_msgs(h, tid)
+        assert m4.len() == 4u64
+        assert m4[0].message == win32_user_gdi_advapi.WM_INPUT
+        assert m4[1].message == 0x0202u32
+        assert m4[2].message == win32_user_gdi_advapi.WM_INPUT
+        assert m4[3].message == 0x020Au32
+
+        // Same-thread re-entrancy while SLOT_UGA is held does not deadlock.
+        if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            apply_live_ctl_actions(h, hwnd, [.MouseMoveAbs { x: 99i32, y: 88i32 }])
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+        }
+        assert w28_cursor_and_btns(h) == W28CursorBtns { x: 10i32, y: 20i32, lb: false, rb: false, mb: false }
+    }
+}
+
+test "diag_bridge_w28_live_ctl_gamepad_and_control_dir_gate" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-w28-pad-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, true, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        let gp = port_loader_diag.LiveGamepadState {
+            buttons: port_loader_diag.PAD_BTN_A | port_loader_diag.PAD_BTN_START
+            left_trigger: 200u8
+            right_trigger: 55u8
+            thumb_lx: 12345i16
+            thumb_ly: -23456i16
+            thumb_rx: 777i16
+            thumb_ry: -888i16
+        }
+
+        // Before dinput initializes, GamepadUpdate is a safe no-op that leaves it uninit.
+        apply_live_ctl_actions(h, 0u64, [.GamepadUpdate { connected: true, state: gp }])
+        let initialized_dinput = if std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.dinput) }) is .Some(.Init) {
+            put_lazy_with(h, win32_dinput.DInputState.new()) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dinput, sg_h) }
+            true
+        } else {
+            false
+        }
+        assert initialized_dinput
+
+        // Without PORT_CONTROL_DIR, ticking past frame 10 must not connect a phantom gamepad.
+        let pcfg = port_loader_diag.PresentPipelineConfig {
+            app_name: "w28-test"
+            max_frames: .None
+            launch_ns: 0u64
+            stall_threshold_ns: 0u64
+            breakdown_range: .None
+            control_dir: .None
+            capture_schedule: .None
+            pid: 1u64
+        }
+        install_diag_state(h, DiagState {
+            pipeline: port_loader_diag.RunnerPresentPipeline.new(move pcfg)
+            frame_breakdown_path: .None
+            report_json_path: .None
+            stub_report: false
+            watchdog_enabled: false
+            pspc_plan: .None
+            pending_exit: .None
+            staged_ctl_polled: false
+            staged_had_cmd: false
+            staged_ctl_cmds: []
+            staged_ctl_errs: []
+        })
+        for _ in 0u32..12u32 {
+            let _ = record_runner_present_ex(h, .D3d12, 0u64, 1280u32, 720u32, 0u32)
+        }
+        assert !w28_disconnect_dinput_slot0(h)
+
+        // GamepadUpdate connects ready dinput slot 0, and disconnect clears it cleanly.
+        apply_live_ctl_actions(h, 0u64, [.GamepadUpdate { connected: true, state: gp }])
+        assert w28_disconnect_dinput_slot0(h)
+        apply_live_ctl_actions(h, 0u64, [
+            .GamepadUpdate { connected: true, state: gp },
+            .GamepadUpdate { connected: false, state: port_loader_diag.LiveGamepadState {} },
+        ])
+        assert !w28_disconnect_dinput_slot0(h)
+
+        // Same-thread re-entrancy while dinput is held does not deadlock.
+        if std.sync.Shared.with(h.inner, { ri_h => take_lazy_once(ri_h.ext.dinput) }) is .Some(.Ready(st)) {
+            apply_live_ctl_actions(h, 0u64, [.GamepadUpdate { connected: true, state: gp }])
+            put_lazy_with(h, move st) { ri_h, sg_h => put_lazy_staged(ri_h.ext.dinput, sg_h) }
+        }
+        assert !w28_disconnect_dinput_slot0(h)
+    }
+}
