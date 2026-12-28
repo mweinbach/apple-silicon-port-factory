@@ -1,24 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-/// CUDA fatbin v1 (`0xBA55ED50`) and ELF cubin container scanner & graphics
-/// middleware DLL version inventory (`cubin-audit`).
+/// CUDA fatbin v1 (`0xBA55ED50`), ELF cubin, and standalone PTX scanner,
+/// PTX-to-MSL 4.0 translator, optional Apple `xcrun metal` compile verifier,
+/// and graphics middleware DLL version inventory (`cubin-audit`).
 ///
-/// Mirrors the container scanning and `VS_FIXEDFILEINFO` inventory of
-/// `crates/port-factory/src/gpu_audit/cubin.rs` and
-/// `crates/d3d12-metal/src/metal/cubin/fatbin.rs`. Reports PTX vs SASS/ELF
-/// entries, SM architectures, compression kinds (`uncompressed`, `lz4`, `zstd`),
-/// and `.version`/`.target` directives for uncompressed and LZ4-compressed PTX
-/// payloads without fabricating PTX-to-MSL or ML framegen translation.
+/// Delegates fatbin scanning, LZ4 decompression, PTX lowering, and NAX
+/// `matmul2d` passes to pure-Blood `cubin_metal` (zero FFI, `caps: []`),
+/// matching `crates/port-factory/src/gpu_audit/cubin.rs` and
+/// `crates/d3d12-metal/src/metal/cubin/mod.rs`. SASS-only ELF cubins and
+/// Zstandard-compressed fatbin payloads are declined honestly.
 namespace port_factory
 
-priv const CUBIN_FATBIN_MAGIC: u32 = 0xBA55_ED50u32
 priv const CUBIN_VS_FIXEDFILEINFO_SIG: u32 = 0xFEEF_04BDu32
-priv const CUBIN_ELF_MACHINE_CUDA: u16 = 190u16 // EM_CUDA (0xBE)
-priv const CUBIN_KIND_PTX: u16 = 1u16
-priv const CUBIN_KIND_ELF: u16 = 2u16
-priv const CUBIN_FLAG_COMPRESSED: u32 = 0x0000_0040u32
-priv const CUBIN_FLAG_COMPRESSED_2: u32 = 0x0000_2000u32
 priv const CUBIN_MAX_AUTO_FILE_BYTES: u64 = 1024u64 * 1024u64 * 1024u64
-priv const CUBIN_MAX_LZ4_OUT_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 priv const CUBIN_MAX_SCAN_DEPTH: u64 = 6u64
 
 @derive(Eq, Show)
@@ -30,14 +23,10 @@ priv struct CubinAuditArgs {
     fail_on: Option<str> = .None
 }
 
-priv fn cubin_valid_nax_mode(raw: str) -> Option<str> {
-    match port_manifest.to_ascii_lower(raw.trim()) {
-        "auto" => .Some("auto")
-        "0" | "off" | "false" | "no" => .Some("off")
-        "1" | "on" | "true" | "yes" => .Some("on")
-        "both" => .Some("both")
-        _ => .None
-    }
+priv enum CubinMetalProbe {
+    Unchecked
+    Ready { bin: str }
+    Unavailable { reason: str }
 }
 
 priv fn cubin_rd_u16(b: [u8], off: u64) -> Option<u16> {
@@ -48,26 +37,42 @@ priv fn cubin_rd_u32(b: [u8], off: u64) -> Option<u32> {
     (try port_bytes.read_u32_le(b, off)).ok()
 }
 
-priv fn cubin_rd_u64(b: [u8], off: u64) -> Option<u64> {
-    (try port_bytes.read_u64_le(b, off)).ok()
-}
-
-priv fn cubin_is_zstd_magic(b: [u8], off: u64, len: u64) -> bool {
-    len >= 4u64
-        && off + 4u64 <= b.len()
-        && b[off] == 0x28u8
-        && b[off + 1u64] == 0xB5u8
-        && b[off + 2u64] == 0x2Fu8
-        && b[off + 3u64] == 0xFDu8
-}
-
 priv fn cubin_is_elf_magic(b: [u8], off: u64, len: u64) -> bool {
-    len >= 20u64
-        && off + 20u64 <= b.len()
+    len >= 4u64
+        && off <= b.len()
+        && b.len() - off >= 4u64
         && b[off] == 0x7Fu8
         && b[off + 1u64] == 'E'
         && b[off + 2u64] == 'L'
         && b[off + 3u64] == 'F'
+}
+
+priv fn cubin_looks_like_ptx_prefix(b: [u8]) -> bool {
+    let lim = if b.len() < 1024u64 { b.len() } else { 1024u64 }
+    let needle: [u8] = b".version"
+    let nl = needle.len()
+    if lim < nl {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos + nl <= lim {
+        let hit = std.bytes.find_byte(b, pos, lim - nl + 1u64, '.')
+        if hit + nl > lim {
+            return false
+        }
+        let ok = for k in 1u64..nl {
+            if b[hit + k] != needle[k] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+        pos = hit + 1u64
+    }
+    false
 }
 
 /// Extract PE `FileVersion` (`a.b.c.d`) from a validated `VS_FIXEDFILEINFO` block.
@@ -125,71 +130,29 @@ priv fn cubin_is_gfx_middleware(lower: str) -> bool {
         || lower == "vulkan-1.dll"
 }
 
-/// Bounds-checked LZ4 raw-block decompression for CUDA fatbin PTX entries.
-priv fn cubin_lz4_decompress(src: [u8], expected_len: u64) -> Result<Vec<u8>, str> {
-    if expected_len > CUBIN_MAX_LZ4_OUT_BYTES {
-        return .Err("fatbin LZ4 uncompressed size $expected_len exceeds ${CUBIN_MAX_LZ4_OUT_BYTES} byte cap")
-    }
-    let out: Vec<u8> = Vec.with_capacity(expected_len)
-    let i: u64 = 0u64
-    let n = src.len()
-    while i < n && out.len() < expected_len {
-        let tok = src[i].to_u64()
-        i += 1u64
-        let lit = tok >> 4
-        if lit == 15u64 {
-            while true {
-                if i >= n { return .Err("fatbin LZ4 truncated literal length") }
-                let x = src[i].to_u64()
-                i += 1u64
-                if lit > CUBIN_MAX_LZ4_OUT_BYTES { return .Err("fatbin LZ4 literal length overflow") }
-                lit += x
-                if x != 255u64 { break }
-            }
-        }
-        if lit > n - i {
-            return .Err("fatbin LZ4 truncated literal payload")
-        }
-        let rem = expected_len - out.len()
-        let take = if lit < rem { lit } else { rem }
-        for k in 0u64..take {
-            out.push(src[i + k])
-        }
-        i += lit
-        if out.len() >= expected_len || i + 2u64 > n {
-            break
-        }
-        let off = src[i].to_u64() | (src[i + 1u64].to_u64() << 8)
-        i += 2u64
-        if off == 0u64 {
-            break
-        }
-        if off > out.len() {
-            return .Err("fatbin LZ4 match offset $off exceeds output length ${out.len()}")
-        }
-        let ml = (tok & 0x0Fu64) + 4u64
-        if (tok & 0x0Fu64) == 15u64 {
-            while i < n {
-                let x = src[i].to_u64()
-                i += 1u64
-                if ml > CUBIN_MAX_LZ4_OUT_BYTES { return .Err("fatbin LZ4 match length overflow") }
-                ml += x
-                if x != 255u64 { break }
-            }
-        }
-        let rem2 = expected_len - out.len()
-        let copy_len = if ml < rem2 { ml } else { rem2 }
-        for _ in 0u64..copy_len {
-            let b = out[out.len() - off]
-            out.push(b)
-        }
-    }
-    .Ok(move out)
+priv fn cubin_hex_digit(v: u64) -> u8 {
+    let n = v & 0x0Fu64
+    if n < 10u64 { (48u64 + n).to_u8() } else { (97u64 + (n - 10u64)).to_u8() }
 }
 
-priv fn cubin_bump_map(mut m: Map<str, u64>, key: str) {
-    let cur = m.get_cloned(key) ?? 0u64
-    m.insert(key.clone(), cur + 1u64)
+priv fn cubin_fmt_hex(v: u64) -> str {
+    if v == 0u64 {
+        return "0x0"
+    }
+    let digits: Vec<u8> = []
+    let cur = v
+    while cur > 0u64 {
+        digits.push(cubin_hex_digit(cur))
+        cur = cur >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + digits.len())
+    out.push_bytes(b"0x")
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    (try out.to_str()).unwrap_or("0x0")
 }
 
 priv fn cubin_format_counts(m: Map<str, u64>) -> Vec<str> {
@@ -206,211 +169,155 @@ priv fn cubin_format_counts(m: Map<str, u64>) -> Vec<str> {
     out
 }
 
-priv fn cubin_extract_ptx_directive(probe: str, directive: str) -> Option<str> {
-    let found: Option<str> = .None
-    port_manifest.for_each_line(probe) { raw_line =>
-        if found.is_none() {
-            let t = raw_line.trim()
-            if port_manifest.strip_prefix_view(t, directive) is .Some(rest) {
-                let val = rest.to_owned().trim()
-                if !val.is_empty() {
-                    let b = std.text.Builder.new()
-                    for i in 0u64..val.len() {
-                        let ch = val.byte(i)
-                        if ch == ' ' || ch == '\t' || ch == ',' || ch == ';' || ch == '/' {
-                            break
-                        }
-                        b.push_byte(ch)
-                    }
-                    let tok = b.finish()
-                    if !tok.is_empty() {
-                        found = .Some(move tok)
-                    }
-                }
+priv fn cubin_format_arch_counts(m: Map<u32, u64>) -> Vec<str> {
+    let keys: Vec<u32> = []
+    for k in m.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    let out: Vec<str> = Vec.with_capacity(keys.len())
+    for k in keys {
+        let c = m.get_cloned(k) ?? 0u64
+        out.push("sm_$k:$c")
+    }
+    out
+}
+
+priv fn cubin_first_non_empty_line(text: str) -> str {
+    let lines = factory_report.split_lines_safe(text)
+    for ln in lines {
+        let t = ln.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    ""
+}
+
+priv fn cubin_err_tail(err: str) -> str {
+    let b: [u8] = err
+    let n = b.len()
+    if n < 2u64 {
+        return err.clone()
+    }
+    let i = n - 1u64
+    while i > 0u64 {
+        if b[i - 1u64] == ':' && b[i] == ' ' {
+            let start = i + 1u64
+            if start < n {
+                return (try std.text.from_utf8_slice(b[start..n])).unwrap_or(err.clone())
             }
+            return ""
         }
+        i -= 1u64
     }
-    found
+    err.clone()
 }
 
-priv fn cubin_bytes_prefix_ascii(b: [u8], max_len: u64) -> str {
-    let lim = if b.len() < max_len { b.len() } else { max_len }
-    let out = std.bytes.Bytes.with_capacity(lim)
-    for i in 0u64..lim {
-        let ch = b[i]
-        if ch == 0u8 { break }
-        if ch >= 0x20u8 && ch < 0x7Fu8 || ch == '\n' || ch == '\r' || ch == '\t' {
-            out.push_byte(ch)
-        }
-    }
-    (try out.to_str()).unwrap_or("")
-}
-
-priv struct CubinFileScan {
-    fatbins: u64
-    entries_total: u64
-    ptx_entries: u64
-    sass_elf_entries: u64
-    other_entries: u64
-    zstd_entries: u64
-    lz4_entries: u64
-    uncompressed_entries: u64
-    standalone_elf: bool
-    standalone_ptx: bool
-    archs: Map<str, u64>
-    ptx_versions: Map<str, u64>
-    compressions: Map<str, u64>
-    errors: Vec<str>
-}
-
-priv fn CubinFileScan.empty() -> CubinFileScan {
-    CubinFileScan {
-        fatbins: 0u64
-        entries_total: 0u64
-        ptx_entries: 0u64
-        sass_elf_entries: 0u64
-        other_entries: 0u64
-        zstd_entries: 0u64
-        lz4_entries: 0u64
-        uncompressed_entries: 0u64
-        standalone_elf: false
-        standalone_ptx: false
-        archs: Map.new()
-        ptx_versions: Map.new()
-        compressions: Map.new()
-        errors: []
+priv fn cubin_bump_fail_bucket(mut buckets: Map<str, (u64, str)>, key: str, sample: str) {
+    match buckets.get_cloned(key) {
+        .Some(cur) => buckets.insert(key.clone(), (cur.0 + 1u64, cur.1))
+        .None => buckets.insert(key.clone(), (1u64, sample.clone()))
     }
 }
 
-priv fn cubin_record_ptx_header(mut scan: CubinFileScan, raw: [u8], arch: u32) {
-    let probe = cubin_bytes_prefix_ascii(raw, 4096u64)
-    if cubin_extract_ptx_directive(probe, ".version") is .Some(ver) {
-        cubin_bump_map(mut scan.ptx_versions, ver)
+priv fn cubin_push_sample(mut samples: Vec<str>, sample: str, max_samples: u64) {
+    if max_samples == 0u64 || samples.len() >= max_samples || sample.is_empty() {
+        return
     }
-    if arch == 0u32 {
-        if cubin_extract_ptx_directive(probe, ".target") is .Some(tgt) {
-            cubin_bump_map(mut scan.archs, tgt)
-        }
+    if !samples.contains(sample) {
+        samples.push(sample.clone())
     }
 }
 
-priv fn cubin_scan_fatbin_at(mut scan: CubinFileScan, bytes: [u8], start: u64) -> Option<u64> {
-    if bytes.len() - start < 16u64 {
-        return .None
-    }
-    let ver = cubin_rd_u16(bytes, start + 4u64) ?? 0u16
-    let hsz = (cubin_rd_u16(bytes, start + 6u64) ?? 0u16).to_u64()
-    let body_sz = cubin_rd_u64(bytes, start + 8u64) ?? 0u64
-    if ver != 1u16 || hsz < 16u64 || body_sz > bytes.len() || hsz > bytes.len() - start || body_sz > bytes.len() - start - hsz {
-        return .None
-    }
-    scan.fatbins += 1u64
-    let cur = start + hsz
-    let end = cur + body_sz
-    while cur + 16u64 <= end {
-        let kind = cubin_rd_u16(bytes, cur) ?? 0u16
-        let ehsz = (cubin_rd_u32(bytes, cur + 4u64) ?? 0u32).to_u64()
-        let psz = cubin_rd_u64(bytes, cur + 8u64) ?? 0u64
-        if ehsz < 16u64 || ehsz > end - cur || psz > end - cur - ehsz {
-            scan.errors.push("truncated fatbin entry at offset $cur (ehsz=$ehsz, psz=$psz)")
-            break
+priv fn cubin_is_zstd_failure(err: str) -> bool {
+    err.contains("Zstd-compressed PTX entry")
+}
+
+priv fn cubin_is_sass_failure(err: str) -> bool {
+    err.contains("standalone ELF cubin (no PTX)") || err.contains("only SASS ELF entries")
+}
+
+priv fn cubin_resolve_auto_nax() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("PORT_CUBIN_NAX") {
+        .Some(raw) => match port_manifest.to_ascii_lower(raw.trim()) {
+            "1" | "true" | "on" | "yes" => true
+            _ => false
         }
-        scan.entries_total += 1u64
-        let arch = if ehsz >= 32u64 { cubin_rd_u32(bytes, cur + 28u64) ?? 0u32 } else { 0u32 }
-        if arch > 0u32 {
-            cubin_bump_map(mut scan.archs, "sm_$arch")
+        .None => false
+    }
+}
+
+priv fn cubin_find_metal_compiler() -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("PORT_METAL_BIN") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            if path_exists_any(trimmed) {
+                return .Ok(move trimmed)
+            }
+            return .Err("PORT_METAL_BIN does not exist: $trimmed")
         }
-        let pay_off = cur + ehsz
-        if kind == CUBIN_KIND_PTX {
-            scan.ptx_entries += 1u64
-            let csz = if ehsz >= 20u64 { (cubin_rd_u32(bytes, cur + 16u64) ?? 0u32).to_u64() } else { psz }
-            let flags = if ehsz >= 24u64 { cubin_rd_u32(bytes, cur + 20u64) ?? 0u32 } else { 0u32 }
-            let decsz = if ehsz >= 64u64 { (cubin_rd_u32(bytes, cur + 56u64) ?? 0u32).to_u64() } else { 0u64 }
-            let compressed = (flags & (CUBIN_FLAG_COMPRESSED | CUBIN_FLAG_COMPRESSED_2)) != 0u32 && decsz > 0u64
-            let slice_len = if csz > 0u64 && csz <= psz { csz } else { psz }
-            if compressed {
-                if cubin_is_zstd_magic(bytes, pay_off, slice_len) {
-                    scan.zstd_entries += 1u64
-                    cubin_bump_map(mut scan.compressions, "zstd")
-                } else {
-                    scan.lz4_entries += 1u64
-                    cubin_bump_map(mut scan.compressions, "lz4")
-                    match cubin_lz4_decompress(bytes[pay_off..(pay_off + slice_len)], decsz) {
-                        .Ok(dec) => cubin_record_ptx_header(mut scan, dec.view_of(), arch)
-                        .Err(msg) => scan.errors.push("offset $cur: $msg")
-                    }
+    }
+    match (try run_tool_status("xcrun", ["-f", "metal"])) {
+        .Ok(out) => {
+            let rc = output_exit_code(out)
+            if rc == 0i32 {
+                let found = cubin_first_non_empty_line(out.stdout)
+                if !found.is_empty() {
+                    return .Ok(move found)
                 }
+                return .Err("xcrun -f metal returned empty output")
+            }
+            let detail = cubin_first_non_empty_line(out.stderr)
+            if detail.is_empty() {
+                .Err("xcrun -f metal exited $rc")
             } else {
-                scan.uncompressed_entries += 1u64
-                cubin_bump_map(mut scan.compressions, "none")
-                cubin_record_ptx_header(mut scan, bytes[pay_off..(pay_off + psz)], arch)
+                .Err("xcrun -f metal exited $rc: $detail")
             }
-        } else if kind == CUBIN_KIND_ELF {
-            scan.sass_elf_entries += 1u64
-            if cubin_is_elf_magic(bytes, pay_off, psz) {
-                let mach = cubin_rd_u16(bytes, pay_off + 18u64) ?? 0u16
-                if mach != CUBIN_ELF_MACHINE_CUDA && mach != 0u16 {
-                    scan.errors.push("offset $cur: ELF entry has unexpected e_machine=$mach (expected 190 EM_CUDA)")
-                }
-            }
-        } else {
-            scan.other_entries += 1u64
         }
-        cur += ehsz + psz
+        .Err(e) => .Err(e.message.clone())
     }
-    .Some(end)
 }
 
-priv fn cubin_scan_bytes(bytes: [u8], is_raw_ext: bool) -> CubinFileScan {
-    let scan = CubinFileScan.empty()
-    if bytes.is_empty() {
-        return scan
+priv fn cubin_compile_msl4(metal_bin: str, msl: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(metal_bin)
+    std.sys.arg(mut cmd, "-x")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "-std=metal4.0")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "/dev/null")
+    let child = match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(c) => c
+        .Err(err) => return .Err("failed to spawn metal compiler: ${factory_doctor.io_kind_str(err.kind)}")
     }
-    if cubin_is_elf_magic(bytes, 0u64, bytes.len()) {
-        let mach = cubin_rd_u16(bytes, 18u64) ?? 0u16
-        if mach == CUBIN_ELF_MACHINE_CUDA || is_raw_ext {
-            scan.standalone_elf = true
-            scan.entries_total += 1u64
-            scan.sass_elf_entries += 1u64
-            if bytes.len() >= 52u64 {
-                let ef_class = bytes[4u64]
-                let flags_off: u64 = if ef_class == 2u8 { 48u64 } else { 36u64 }
-                let e_flags = cubin_rd_u32(bytes, flags_off) ?? 0u32
-                let sm = e_flags & 0xFFu32
-                if sm >= 10u32 {
-                    cubin_bump_map(mut scan.archs, "sm_$sm")
-                }
+    let write_err: Option<str> = match (try child.write_all(std.bytes.of_str(msl))) {
+        .Ok(()) => .None
+        .Err(err) => .Some(factory_doctor.io_kind_str(err.kind))
+    }
+    child.close_stdin()
+    let out = match (try child.close()) {
+        .Ok(o) => o
+        .Err(err) => return .Err("failed to finish metal compiler: ${factory_doctor.io_kind_str(err.kind)}")
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => match write_err {
+            .None => .Ok(())
+            .Some(we) => .Err("failed writing MSL to metal stdin: $we")
+        }
+        .Code { code } => {
+            let detail = cubin_first_non_empty_line(out.stderr)
+            let msg = if detail.is_empty() { cubin_first_non_empty_line(out.stdout) } else { detail }
+            if msg.is_empty() {
+                .Err("metal compile exited $code")
+            } else {
+                .Err("metal compile exited $code: $msg")
             }
-            return scan
         }
+        .Signal { number } => .Err("metal compile killed by signal $number")
+        .Unknown => .Err("metal compile exited with unknown status")
     }
-    let pos: u64 = 0u64
-    let n = bytes.len()
-    while pos + 16u64 <= n {
-        let hit = std.bytes.find_byte(bytes, pos, n - 15u64, 0x50u8)
-        if hit + 16u64 > n {
-            break
-        }
-        if cubin_rd_u32(bytes, hit) == .Some(CUBIN_FATBIN_MAGIC) {
-            if cubin_scan_fatbin_at(mut scan, bytes, hit) is .Some(next_pos) {
-                pos = if next_pos > hit { next_pos } else { hit + 4u64 }
-                continue
-            }
-        }
-        pos = hit + 1u64
-    }
-    if scan.fatbins == 0u64 && is_raw_ext {
-        let probe = cubin_bytes_prefix_ascii(bytes, 1024u64)
-        if probe.contains(".version") {
-            scan.standalone_ptx = true
-            scan.entries_total += 1u64
-            scan.ptx_entries += 1u64
-            scan.uncompressed_entries += 1u64
-            cubin_bump_map(mut scan.compressions, "none")
-            cubin_record_ptx_header(mut scan, bytes, 0u32)
-        }
-    }
-    scan
 }
 
 priv fn cubin_collect_targets(raw_targets: [str]) -> Vec<(str, bool)> needs { std.sys.Fs } fails { CmdError } {
@@ -459,21 +366,72 @@ priv fn cubin_collect_targets(raw_targets: [str]) -> Vec<(str, bool)> needs { st
     out
 }
 
-priv fn cmd_cubin_audit(opts: GlobalOptions, a: CubinAuditArgs) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+priv fn cubin_build_result_obj(
+    display_name: str,
+    mode_tag: str,
+    nax_mode_label: str,
+    use_nax_mma: bool,
+    sass_only: bool,
+    rep: cubin_metal.AuditReport,
+    ptx_entries: u64,
+    zstd_entries: u64,
+    compiled_ok: u64,
+    pass_failures: u64,
+    archs: [str],
+    ptx_vers: [str],
+    comps: [str],
+) -> factory_json.JsonValue {
+    let fo = factory_json.JsonObj.with_capacity(20)
+    fo.str("file", display_name)
+    fo.str("mode", mode_tag)
+    fo.str("nax_mode", nax_mode_label)
+    fo.bool("use_nax_mma", use_nax_mma)
+    fo.bool("translation_supported", true)
+    fo.bool("sass_only", sass_only)
+    fo.u64("fatbins", rep.fatbins)
+    fo.u64("entries", rep.entries_total)
+    fo.u64("ptx_entries", ptx_entries)
+    fo.u64("ptx_modules", rep.ptx_modules)
+    fo.u64("sass_elf_entries", rep.sass_elf_entries)
+    fo.u64("other_entries", rep.other_entries)
+    fo.u64("zstd_entries", zstd_entries)
+    fo.u64("translated_ok", rep.translated_ok)
+    fo.u64("compiled_ok", compiled_ok)
+    fo.u64("nax_mma_entries", rep.nax_mma_entries)
+    fo.u64("failures", pass_failures)
+    fo.str_array("archs", archs)
+    fo.str_array("ptx_versions", ptx_vers)
+    fo.str_array("compressions", comps)
+    fo.build()
+}
+
+priv fn cmd_cubin_audit(opts: GlobalOptions, a: CubinAuditArgs) -> CliOutput needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { CmdError } {
     if a.targets.is_empty() {
         fail usage_error("cubin-audit requires at least one file or directory")
     }
+    let nax_mode = cubin_metal.NaxMode.parse(a.nax) ?? .Auto
+    let auto_use_nax = cubin_resolve_auto_nax()
     let files = cubin_collect_targets(a.targets.view_of())?
     let report = factory_report.HazardAuditReport.empty()
     let middleware: Vec<str> = []
     let per_file_json: Vec<factory_json.JsonValue> = []
+    let fail_buckets: Map<str, (u64, str)> = Map.new()
+    let zstd_samples: Vec<str> = []
+    let metal_probe: CubinMetalProbe = .Unchecked
+    let toolchain_warned = false
     let fatbin_files: u64 = 0u64
     let total_fatbins: u64 = 0u64
     let total_entries: u64 = 0u64
-    let total_ptx: u64 = 0u64
+    let total_ptx_entries: u64 = 0u64
+    let total_ptx_modules: u64 = 0u64
     let total_sass: u64 = 0u64
+    let total_sass_only: u64 = 0u64
     let total_zstd: u64 = 0u64
+    let total_translated: u64 = 0u64
+    let total_compiled: u64 = 0u64
+    let total_nax_mma: u64 = 0u64
     let total_failures: u64 = 0u64
+    let total_entry_failures: u64 = 0u64
 
     for item in files {
         let path = item.0
@@ -496,69 +454,189 @@ priv fn cmd_cubin_audit(opts: GlobalOptions, a: CubinAuditArgs) -> CliOutput nee
         if is_mw {
             middleware.push(display_name.clone())
         }
-        let scan = cubin_scan_bytes(bytes.view_of(), is_raw)
-        if scan.fatbins == 0u64 && !scan.standalone_elf && !scan.standalone_ptx && !is_raw {
+
+        let slices = cubin_metal.extract_fatbins(bytes.view_of())
+        let is_cuda_elf = slices.is_empty()
+            && cubin_is_elf_magic(bytes.view_of(), 0u64, bytes.len())
+            && ((cubin_rd_u16(bytes.view_of(), 18u64) ?? 0u16) == cubin_metal.ELF_MACHINE_CUDA || is_raw)
+        let is_standalone_ptx = slices.is_empty()
+            && !is_cuda_elf
+            && is_raw
+            && cubin_looks_like_ptx_prefix(bytes.view_of())
+        if slices.is_empty() && !is_cuda_elf && !is_standalone_ptx {
+            if !is_raw {
+                continue
+            }
+            fatbin_files += 1u64
+            let parse_err_msg: Option<str> = match (try cubin_metal.parse_fatbin(bytes.view_of())) {
+                .Ok(_) => .None
+                .Err(e) => .Some(e.message())
+            }
+            let fc: u64 = if parse_err_msg.is_some() { 1u64 } else { 0u64 }
+            if parse_err_msg is .Some(msg) {
+                total_failures += 1u64
+                total_entry_failures += 1u64
+                report.decode_errors += 1u64
+                let reason = factory_report.normalize_shader_error(cubin_err_tail(msg))
+                cubin_bump_fail_bucket(mut fail_buckets, "[parse] $reason", "$display_name: $msg")
+            }
+            let empty_passes = cubin_metal.audit_and_translate_passes(
+                bytes.view_of(),
+                cubin_metal.AuditOptions { nax: nax_mode, auto_use_nax, use_fp8_nax: false, retain_kernels: false },
+            )
+            if !empty_passes.is_empty() {
+                let empty_strs: Vec<str> = []
+                per_file_json.push(cubin_build_result_obj(
+                    display_name,
+                    empty_passes[0u64].mode_tag,
+                    a.nax,
+                    empty_passes[0u64].use_nax_mma,
+                    false,
+                    empty_passes[0u64],
+                    0u64,
+                    0u64,
+                    0u64,
+                    fc,
+                    empty_strs.view_of(),
+                    empty_strs.view_of(),
+                    empty_strs.view_of(),
+                ))
+            }
             continue
         }
+
         fatbin_files += 1u64
-        total_fatbins += scan.fatbins
-        total_entries += scan.entries_total
-        total_ptx += scan.ptx_entries
-        total_sass += scan.sass_elf_entries
-        total_zstd += scan.zstd_entries
-        total_failures += scan.errors.len()
+        let passes = cubin_metal.audit_and_translate_passes(
+            bytes.view_of(),
+            cubin_metal.AuditOptions {
+                nax: nax_mode
+                auto_use_nax
+                use_fp8_nax: false
+                retain_kernels: a.compile
+            },
+        )
+        let file_sass_only_counted = false
+        for rep in passes {
+            let mode_tag = rep.mode_tag
+            let rep_uncomp = rep.compressions.get_cloned("uncompressed") ?? 0u64
+            let rep_lz4 = rep.compressions.get_cloned("lz4") ?? 0u64
+            let rep_zstd = rep.compressions.get_cloned("zstd") ?? 0u64
+            let ptx_entries = rep_uncomp + rep_lz4 + rep_zstd
+            let is_sass_only = rep.sass_elf_entries > 0u64 && ptx_entries == 0u64
+            if is_sass_only && !file_sass_only_counted {
+                total_sass_only += 1u64
+                file_sass_only_counted = true
+            }
 
-        let archs = cubin_format_counts(scan.archs)
-        let ptx_vers = cubin_format_counts(scan.ptx_versions)
-        let comps = cubin_format_counts(scan.compressions)
+            let compiled_ok: u64 = 0u64
+            let compile_failures: Vec<str> = []
+            if a.compile && !rep.kernels.is_empty() {
+                if metal_probe is .Unchecked {
+                    metal_probe = match cubin_find_metal_compiler() {
+                        .Ok(bin) => .Ready { bin: move bin }
+                        .Err(reason) => .Unavailable { reason: move reason }
+                    }
+                }
+                match metal_probe {
+                    .Ready { bin } => {
+                        for ak in rep.kernels {
+                            match cubin_compile_msl4(bin, ak.kernel.msl) {
+                                .Ok(()) => compiled_ok += 1u64
+                                .Err(msg) => {
+                                    let off_hex = cubin_fmt_hex(ak.fatbin_offset)
+                                    compile_failures.push("fb[${ak.fatbin_index}]@$off_hex:sm_${ak.arch}:${ak.kernel.entry_name}: $msg")
+                                }
+                            }
+                        }
+                    }
+                    .Unavailable { reason } => {
+                        if !toolchain_warned {
+                            toolchain_warned = true
+                            report.notes.push("compile skipped: Apple Metal compiler unavailable ($reason)")
+                            report.findings.push(factory_report.AuditFinding {
+                                id: "cubin_metal_toolchain_unavailable"
+                                severity: .Warning
+                                category: "cubin"
+                                title: "Apple Metal compiler unavailable"
+                                count: 1u64
+                                mitigated: false
+                                detail: "PTX-to-MSL 4.0 translation ran, but xcrun metal could not be invoked ($reason); compiled_ok=0"
+                                samples: []
+                                hint: .Some("Install Xcode's Metal Toolchain or pass --no-compile for translation-only auditing.")
+                            })
+                        }
+                    }
+                    .Unchecked => {}
+                }
+            }
 
-        let fo = factory_json.JsonObj.with_capacity(14)
-        fo.str("file", display_name)
-        fo.str("nax_mode", a.nax)
-        fo.bool("translation_supported", false)
-        fo.u64("fatbins", scan.fatbins)
-        fo.u64("entries", scan.entries_total)
-        fo.u64("ptx_entries", scan.ptx_entries)
-        fo.u64("sass_elf_entries", scan.sass_elf_entries)
-        fo.u64("other_entries", scan.other_entries)
-        fo.u64("translated_ok", 0u64)
-        fo.u64("compiled_ok", 0u64)
-        fo.u64("failures", scan.errors.len())
-        fo.str_array("archs", archs)
-        fo.str_array("ptx_versions", ptx_vers)
-        fo.str_array("compressions", comps)
-        per_file_json.push(fo.build())
+            let sass_sample = "$display_name [$mode_tag]"
+            for err in rep.failures {
+                if cubin_is_zstd_failure(err) {
+                    cubin_push_sample(mut zstd_samples, "$display_name [$mode_tag]: $err", a.max_samples)
+                } else if cubin_is_sass_failure(err) {
+                    sass_sample = "$display_name [$mode_tag]: $err"
+                } else {
+                    total_entry_failures += 1u64
+                    report.decode_errors += 1u64
+                    let reason = factory_report.normalize_shader_error(cubin_err_tail(err))
+                    cubin_bump_fail_bucket(mut fail_buckets, "[$mode_tag] $reason", "$display_name: $err")
+                }
+            }
+            for cerr in compile_failures {
+                total_entry_failures += 1u64
+                let reason = factory_report.normalize_shader_error(cubin_err_tail(cerr))
+                cubin_bump_fail_bucket(mut fail_buckets, "[$mode_tag] $reason", "$display_name: $cerr")
+            }
 
-        for err in scan.errors {
-            report.decode_errors += 1u64
-            factory_report.record_audit_finding(
-                mut report.findings,
-                factory_report.AuditFindingSpec {
-                    id: "cubin_parse_error"
-                    severity: .Warning
-                    category: "cubin"
-                    title: "Malformed CUDA fatbin or LZ4 entry"
-                    detail: "One or more fatbin/cubin container entries failed header or LZ4 block parsing"
-                    sample: "$display_name: $err"
-                },
-                a.max_samples,
-            )
-        }
-        if scan.fatbins > 0u64 && scan.ptx_entries == 0u64 && scan.errors.is_empty() {
-            factory_report.record_audit_finding(
-                mut report.findings,
-                factory_report.AuditFindingSpec {
-                    id: "cubin_no_ptx_entries"
-                    severity: .Warning
-                    category: "cubin"
-                    title: "Fatbin contains no extractable PTX"
-                    detail: "Fatbin container(s) hold 0 PTX entries (SASS-only ELF or stripped)"
-                    sample: display_name.clone()
-                },
-                a.max_samples,
-            )
-        } else {
-            report.notes.push("$display_name: fatbins=${scan.fatbins} entries=${scan.entries_total} ptx=${scan.ptx_entries} sass_elf=${scan.sass_elf_entries} translated=0/${scan.ptx_entries} (container-only) archs=[${std.text.join(archs, ",")}] ptx_ver=[${std.text.join(ptx_vers, ",")}] comp=[${std.text.join(comps, ",")}] failures=${scan.errors.len()}")
+            let pass_failures = rep.failures.len() + compile_failures.len()
+            total_fatbins += rep.fatbins
+            total_entries += rep.entries_total
+            total_ptx_entries += ptx_entries
+            total_ptx_modules += rep.ptx_modules
+            total_sass += rep.sass_elf_entries
+            total_zstd += rep_zstd
+            total_translated += rep.translated_ok
+            total_compiled += compiled_ok
+            total_nax_mma += rep.nax_mma_entries
+            total_failures += pass_failures
+
+            let archs = cubin_format_arch_counts(rep.archs)
+            let ptx_vers = cubin_format_counts(rep.ptx_versions)
+            let comps = cubin_format_counts(rep.compressions)
+            per_file_json.push(cubin_build_result_obj(
+                display_name,
+                mode_tag,
+                a.nax,
+                rep.use_nax_mma,
+                is_sass_only,
+                rep,
+                ptx_entries,
+                rep_zstd,
+                compiled_ok,
+                pass_failures,
+                archs.view_of(),
+                ptx_vers.view_of(),
+                comps.view_of(),
+            ))
+
+            if is_sass_only || (rep.fatbins > 0u64 && ptx_entries == 0u64 && pass_failures == 0u64) {
+                factory_report.record_audit_finding(
+                    mut report.findings,
+                    factory_report.AuditFindingSpec {
+                        id: "cubin_no_ptx_entries"
+                        severity: .Warning
+                        category: "cubin"
+                        title: "Fatbin/cubin contains no extractable PTX (SASS-only)"
+                        detail: "SASS-only ELF cubin/fatbin entries cannot be translated to Apple Silicon MSL (PTX is required); declined honestly"
+                        sample: move sass_sample
+                    },
+                    a.max_samples,
+                )
+            } else {
+                let comp_str = if a.compile { "$compiled_ok" } else { "-" }
+                report.notes.push("$display_name [$mode_tag]: fatbins=${rep.fatbins} entries=${rep.entries_total} ptx=$ptx_entries sass_elf=${rep.sass_elf_entries} translated=${rep.translated_ok}/${rep.entries_total} compiled=$comp_str/${rep.entries_total} nax_mma=${rep.nax_mma_entries} archs=[${std.text.join(archs, ",")}] ptx_ver=[${std.text.join(ptx_vers, ",")}] comp=[${std.text.join(comps, ",")}] failures=$pass_failures")
+            }
         }
     }
 
@@ -583,17 +661,53 @@ priv fn cmd_cubin_audit(opts: GlobalOptions, a: CubinAuditArgs) -> CliOutput nee
     if total_zstd > 0u64 {
         report.findings.push(factory_report.AuditFinding {
             id: "cubin_zstd_fatbin"
-            severity: .Info
+            severity: .Warning
             category: "cubin"
             title: "Zstandard-compressed CUDA fatbin payloads"
             count: total_zstd
             mitigated: false
-            detail: "Detected CUDA 13+ / PTX 9.x Zstd-compressed fatbin entries (counted only; standalone Blood port-factory does not decompress Zstd PTX payloads)"
-            samples: []
+            detail: "Detected CUDA 13+ / PTX 9.x Zstd-compressed fatbin entries; declined honestly without decompression because pure-Blood cubin_metal is FFI-free and does not link zstd"
+            samples: move zstd_samples
             hint: .None
         })
     }
-    report.notes.push("Note: container/PTX/SASS inspection only; PTX-to-MSL and ML framegen translation are not performed in standalone Blood port-factory (translated_ok=0, compiled_ok=0).")
+    if !fail_buckets.is_empty() {
+        let ranked: Vec<(str, u64, str)> = Vec.with_capacity(fail_buckets.len())
+        for k in fail_buckets.keys_view() {
+            if fail_buckets.get_cloned(k) is .Some(pair) {
+                ranked.push((k.clone(), pair.0, pair.1))
+            }
+        }
+        ranked.sort_by { x, y =>
+            if x.1 > y.1 {
+                .Less
+            } else if x.1 < y.1 {
+                .Greater
+            } else {
+                std.text.cmp(x.0, y.0)
+            }
+        }
+        let samples: Vec<str> = []
+        for i in 0u64..ranked.len() {
+            if a.max_samples > 0u64 && i >= a.max_samples { break }
+            let r = ranked[i]
+            samples.push("x${r.1}: ${r.0} (e.g. ${r.2})")
+        }
+        report.findings.push(factory_report.AuditFinding {
+            id: "cubin_entry_failure"
+            severity: .Error
+            category: "cubin"
+            title: "PTX-to-MSL cubin translation/compile failures"
+            count: total_entry_failures
+            mitigated: false
+            detail: "$total_entry_failures failure(s) across ${ranked.len()} unique reason(s)"
+            samples
+            hint: .Some("If failures only appear with `nax=1`, retry with `PORT_CUBIN_NAX=0`.")
+        })
+    }
+
+    let compiled_summary = if a.compile { "$total_compiled/$total_entries" } else { "skipped" }
+    report.notes.push("${report.scanned_count} file(s) scanned, $fatbin_files with CUDA fatbins/PTX ($total_fatbins total fatbins, $total_entries entries, $total_translated/$total_entries translated, $compiled_summary compiled, $total_failures failures)")
 
     let (errs, warns, infos) = count_finding_severities(report.findings.view_of())
     report.sections.push(factory_report.AuditSection {
@@ -605,17 +719,29 @@ priv fn cmd_cubin_audit(opts: GlobalOptions, a: CubinAuditArgs) -> CliOutput nee
     })
     factory_report.sort_audit_findings(mut report.findings)
 
+    let metal_avail_val: factory_json.JsonValue = match metal_probe {
+        .Ready { .. } => .Bool { value: true }
+        .Unavailable { .. } => .Bool { value: false }
+        .Unchecked => .Null
+    }
     let extra: Vec<factory_json.JsonMember> = [
         member("files_scanned", .UInt { value: report.scanned_count }),
         member("fatbin_files", .UInt { value: fatbin_files }),
         member("fatbins", .UInt { value: total_fatbins }),
         member("entries", .UInt { value: total_entries }),
-        member("ptx_entries", .UInt { value: total_ptx }),
+        member("ptx_entries", .UInt { value: total_ptx_entries }),
+        member("ptx_modules", .UInt { value: total_ptx_modules }),
         member("sass_elf_entries", .UInt { value: total_sass }),
-        member("translated_ok", .UInt { value: 0u64 }),
-        member("compiled_ok", .UInt { value: 0u64 }),
-        member("translation_supported", .Bool { value: false }),
+        member("sass_only", .UInt { value: total_sass_only }),
+        member("zstd_entries", .UInt { value: total_zstd }),
+        member("translated_ok", .UInt { value: total_translated }),
+        member("compiled_ok", .UInt { value: total_compiled }),
+        member("nax_mma_entries", .UInt { value: total_nax_mma }),
+        member("translation_supported", .Bool { value: true }),
         member("compile_requested", .Bool { value: a.compile }),
+        member("compile_enabled", .Bool { value: a.compile }),
+        member("metal_compiler_available", move metal_avail_val),
+        member("nax", .Str { value: a.nax.clone() }),
         member("nax_mode", .Str { value: a.nax.clone() }),
         member("failures", .UInt { value: total_failures }),
         member("results", .Array { items: per_file_json }),
@@ -636,10 +762,10 @@ priv fn parse_cubin_audit(rest: [str], eoo: Option<u64>, hints: ScanHints) -> Co
             if tok == "--no-compile" {
                 compile = false
             } else if take_opt_val(rest, mut i, "--nax", "<auto|0|1|both>", hints)? is .Some(v) {
-                let .Some(norm) = cubin_valid_nax_mode(v) else {
+                let .Some(mode) = cubin_metal.NaxMode.parse(v) else {
                     fail make_parse_err(hints, "cubin-audit: invalid --nax '$v' (expected auto, 0, 1, or both)")
                 }
-                nax = move norm
+                nax = mode.label()
             } else if take_opt_val(rest, mut i, "--max-samples", "<n>", hints)? is .Some(v) {
                 max_samples = parse_u64_flag(v, "--max-samples", hints)?
             } else if take_opt_val(rest, mut i, "--fail-on", "<error|warn|info>", hints)? is .Some(v) {

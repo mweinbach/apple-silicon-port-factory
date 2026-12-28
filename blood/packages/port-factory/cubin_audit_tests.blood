@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests covering `cubin-audit` PTX-to-MSL 4.0 translation via `cubin_metal`,
+/// `--no-compile`, `--nax auto|0|1|both`, `PORT_CUBIN_NAX`, LZ4 extraction,
+/// SASS-only ELF and Zstd honest declines, malformed/unsupported PTX failures,
+/// `--fail-on error|warn|info`, missing-toolchain honesty, and live `xcrun metal`.
+namespace port_factory
+
+priv fn cubin_test_member(kind: u16, arch: u32, flags: u32, csz: u32, decsz: u32, payload: [u8]) -> Vec<u8> {
+    let rem = payload.len() % 8u64
+    let psz = if rem == 0u64 { payload.len() } else { payload.len() + (8u64 - rem) }
+    let b = std.bytes.Bytes.with_capacity(64u64 + psz)
+    b.push_u16_le(kind)
+    b.push_u16_le(0u16)
+    b.push_u32_le(64u32)
+    b.push_u64_le(psz)
+    b.push_u32_le(csz)
+    b.push_u32_le(flags)
+    b.push_u32_le(0u32)
+    b.push_u32_le(arch)
+    for _ in 0u64..24u64 { b.push_byte(0u8) }
+    b.push_u32_le(decsz)
+    b.push_u32_le(0u32)
+    b.push_bytes(payload)
+    while b.len() < 64u64 + psz {
+        b.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cubin_test_fatbin(members: [Vec<u8>]) -> Vec<u8> {
+    let body_len: u64 = 0u64
+    for m in members { body_len += m.len() }
+    let b = std.bytes.Bytes.with_capacity(16u64 + body_len)
+    b.push_u32_le(cubin_metal.FATBIN_MAGIC)
+    b.push_u16_le(1u16)
+    b.push_u16_le(16u16)
+    b.push_u64_le(body_len)
+    for m in members { b.push_bytes(m.view_of()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cubin_test_elf(sm_flag: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_bytes(b"\x7FELF\x02\x01\x01\x00")
+    for _ in 0u64..10u64 { b.push_byte(0u8) }
+    b.push_u16_le(cubin_metal.ELF_MACHINE_CUDA)
+    for _ in 0u64..28u64 { b.push_byte(0u8) }
+    b.push_u32_le(sm_flag)
+    for _ in 0u64..12u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn cubin_test_lz4_literals(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let n = src.len()
+    if n < 15u64 {
+        out.push_byte((n << 4u64).to_u8())
+    } else {
+        out.push_byte(0xF0u8)
+        let rem = n - 15u64
+        while rem >= 255u64 {
+            out.push_byte(255u8)
+            rem -= 255u64
+        }
+        out.push_byte(rem.to_u8())
+    }
+    out.push_bytes(src)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv const CUBIN_TEST_VEC_ADD_PTX: str = """
+.version 8.3
+.target sm_89
+.address_size 64
+.visible .entry vec_add(.param .u64 a, .param .u64 b, .param .u64 c, .param .u32 n) {
+    .reg .pred %p0; .reg .u32 %r<4>; .reg .f32 %f<3>; .reg .u64 %rd<7>;
+    ld.param.u64 %rd0, [a]; ld.param.u64 %rd1, [b]; ld.param.u64 %rd2, [c]; ld.param.u32 %r0, [n];
+    mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r1, %r1, %r2, %r3;
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE;
+    mul.wide.u32 %rd3, %r1, 4;
+    add.u64 %rd4, %rd0, %rd3; add.u64 %rd5, %rd1, %rd3; add.u64 %rd6, %rd2, %rd3;
+    ld.global.f32 %f0, [%rd4]; ld.global.f32 %f1, [%rd5];
+    add.rn.f32 %f2, %f0, %f1;
+    st.global.f32 [%rd6], %f2;
+DONE:
+    ret;
+}
+"""
+
+priv const CUBIN_TEST_MMA_PTX: str = ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry mma_k() .maxntid 64, 1, 1 { .reg .u32 %r<10>; mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%r8,%r9}; ret; }\n"
+
+test "cubin-audit translates standalone PTX with --no-compile and reports missing metal toolchain honestly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
+        write_txt("/c/vec_add.ptx", CUBIN_TEST_VEC_ADD_PTX)?
+        let out = run_args(["cubin-audit", "/c/vec_add.ptx", "--no-compile", "--json"])
+        std.r#test.assert_msg(out.exit_code == 0, "ptx audit failed: ${out.stderr}\n${out.stdout}")
+        let env = factory_json.parse_envelope(out.stdout)?
+        assert env.data.get("files_scanned") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("fatbin_files") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("compiled_ok") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert env.data.get("failures") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert env.data.get("sass_only") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert env.data.get("translation_supported") is .Some(v) && v.as_bool() == .Some(true)
+        assert env.data.get("compile_enabled") is .Some(v) && v.as_bool() == .Some(false)
+        assert env.data.get("metal_compiler_available") is .Some(v) && v is .Null
+        assert out.stdout.contains("\"sm_89:1\"")
+        assert out.stdout.contains("\"8.3:1\"")
+        assert out.stdout.contains("\"uncompressed:1\"")
+        assert !out.stdout.contains("not performed")
+
+        // Plain-text output succeeds cleanly and help no longer claims translated_ok: 0.
+        let txt = run_args(["cubin-audit", "/c/vec_add.ptx", "--no-compile"])
+        assert txt.exit_code == 0 && txt.stdout.contains("translated=1/1") && txt.stdout.contains("compiled=-/1")
+        let help = run_args(["cubin-audit", "--help"])
+        assert help.exit_code == 0 && help.stdout.contains("cubin_metal") && !help.stdout.contains("not performed here")
+
+        // Without --no-compile under Process.Test (no xcrun stub), translation still runs
+        // and the missing Metal compiler is reported honestly as a warning.
+        let nc = run_args(["cubin-audit", "/c/vec_add.ptx", "--json", "--fail-on", "error"])
+        std.r#test.assert_msg(nc.exit_code == 0, "expected exit 0 on --fail-on error: ${nc.stdout}")
+        let nc_env = factory_json.parse_envelope(nc.stdout)?
+        assert nc_env.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert nc_env.data.get("compiled_ok") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert nc_env.data.get("compile_enabled") is .Some(v) && v.as_bool() == .Some(true)
+        assert nc_env.data.get("metal_compiler_available") is .Some(v) && v.as_bool() == .Some(false)
+        assert nc.stdout.contains("cubin_metal_toolchain_unavailable")
+        let nc_warn = run_args(["cubin-audit", "/c/vec_add.ptx", "--fail-on", "warn"])
+        assert nc_warn.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+    }
+}
+
+test "cubin-audit --nax modes (auto/0/1/both) and PORT_CUBIN_NAX control matmul2d emission" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
+        write_txt("/nax/mma.ptx", CUBIN_TEST_MMA_PTX)?
+
+        let r0 = run_args(["cubin-audit", "/nax/mma.ptx", "--no-compile", "--nax", "0", "--json"])
+        assert r0.exit_code == 0
+        let e0 = factory_json.parse_envelope(r0.stdout)?
+        assert e0.data.get("nax") is .Some(v) && v.as_str() == .Some("off")
+        assert e0.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert e0.data.get("nax_mma_entries") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert r0.stdout.contains("\"mode\":\"nax=0\"") && r0.stdout.contains("\"use_nax_mma\":false")
+
+        let r1 = run_args(["cubin-audit", "/nax/mma.ptx", "--no-compile", "--nax", "1", "--json"])
+        assert r1.exit_code == 0
+        let e1 = factory_json.parse_envelope(r1.stdout)?
+        assert e1.data.get("nax") is .Some(v) && v.as_str() == .Some("on")
+        assert e1.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert e1.data.get("nax_mma_entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert r1.stdout.contains("\"mode\":\"nax=1\"") && r1.stdout.contains("\"use_nax_mma\":true")
+
+        let rb = run_args(["cubin-audit", "/nax/mma.ptx", "--no-compile", "--nax", "both", "--json"])
+        assert rb.exit_code == 0
+        let eb = factory_json.parse_envelope(rb.stdout)?
+        assert eb.data.get("entries") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert eb.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert eb.data.get("nax_mma_entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert rb.stdout.contains("\"mode\":\"nax=0\"") && rb.stdout.contains("\"mode\":\"nax=1\"")
+
+        std.sys.Env.Test.set("PORT_CUBIN_NAX", "1")
+        let ra1 = run_args(["cubin-audit", "/nax/mma.ptx", "--no-compile", "--nax", "auto", "--json"])
+        let ea1 = factory_json.parse_envelope(ra1.stdout)?
+        assert ea1.data.get("nax_mma_entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert ra1.stdout.contains("\"mode\":\"auto\"") && ra1.stdout.contains("\"use_nax_mma\":true")
+
+        std.sys.Env.Test.set("PORT_CUBIN_NAX", "0")
+        let ra0 = run_args(["cubin-audit", "/nax/mma.ptx", "--no-compile", "--nax", "auto", "--json"])
+        let ea0 = factory_json.parse_envelope(ra0.stdout)?
+        assert ea0.data.get("nax_mma_entries") is .Some(v) && v.as_u64() == .Some(0u64)
+
+        assert run_args(["cubin-audit", "/nax/mma.ptx", "--nax", "bogus"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+    }
+}
+
+test "cubin-audit declines SASS-only ELF and Zstd fatbins honestly and honors --fail-on" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
+        // Standalone ELF cubin + SASS-only fatbin container.
+        let elf = cubin_test_elf(89u32)
+        write_bin("/sass/raw.cubin", elf.clone())?
+        let emem = cubin_test_member(2u16, 90u32, 0u32, 0u32, 0u32, elf.view_of())
+        let emems: Vec<Vec<u8>> = [move emem]
+        write_bin("/sass/only_elf.fatbin", cubin_test_fatbin(emems.view_of()))?
+
+        let rs = run_args(["cubin-audit", "/sass", "--no-compile", "--json", "--fail-on", "error"])
+        std.r#test.assert_msg(rs.exit_code == 0, "sass-only should be warning, not error: ${rs.stdout}")
+        let es = factory_json.parse_envelope(rs.stdout)?
+        assert es.data.get("fatbin_files") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert es.data.get("sass_only") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert es.data.get("sass_elf_entries") is .Some(v) && v.as_u64() == .Some(2u64)
+        assert es.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert rs.stdout.contains("\"sass_only\":true")
+        assert rs.stdout.contains("cubin_no_ptx_entries")
+        assert !rs.stdout.contains("cubin_entry_failure")
+        assert run_args(["cubin-audit", "/sass", "--no-compile", "--fail-on", "warn"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+
+        // Zstd-compressed PTX fatbin.
+        let zpay: [u8; 8] = [0x28u8, 0xB5u8, 0x2Fu8, 0xFDu8, 0u8, 0u8, 0u8, 0u8]
+        let zmem = cubin_test_member(1u16, 120u32, 0x40u32, 8u32, 64u32, zpay)
+        let zmems: Vec<Vec<u8>> = [move zmem]
+        write_bin("/zstd/z.fatbin", cubin_test_fatbin(zmems.view_of()))?
+        let rz = run_args(["cubin-audit", "/zstd/z.fatbin", "--no-compile", "--json", "--fail-on", "error"])
+        std.r#test.assert_msg(rz.exit_code == 0, "zstd should be warning: ${rz.stdout}")
+        let ez = factory_json.parse_envelope(rz.stdout)?
+        assert ez.data.get("zstd_entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert ez.data.get("ptx_entries") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert ez.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert ez.data.get("failures") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert rz.stdout.contains("cubin_zstd_fatbin")
+        assert rz.stdout.contains("\"mitigated\":false")
+        assert rz.stdout.contains("FFI-free")
+        assert run_args(["cubin-audit", "/zstd/z.fatbin", "--no-compile", "--fail-on", "warn"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+
+        // LZ4-compressed PTX fatbin translates cleanly.
+        let lz_ptx: [u8] = b".version 8.3\n.target sm_86\n.visible .entry klz() { ret; }\n\x00"
+        let lz_comp = cubin_test_lz4_literals(lz_ptx)
+        let lmem = cubin_test_member(1u16, 86u32, 0x40u32, lz_comp.len().to_u32(), lz_ptx.len().to_u32(), lz_comp.view_of())
+        let lmems: Vec<Vec<u8>> = [move lmem]
+        write_bin("/lz4/k.fatbin", cubin_test_fatbin(lmems.view_of()))?
+        let rl = run_args(["cubin-audit", "/lz4/k.fatbin", "--no-compile", "--json", "--fail-on", "info"])
+        std.r#test.assert_msg(rl.exit_code == 0, "lz4 translation failed: ${rl.stdout}")
+        let el = factory_json.parse_envelope(rl.stdout)?
+        assert el.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert el.data.get("failures") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert rl.stdout.contains("\"lz4:1\"")
+
+        // Unsupported PTX opcode fails --fail-on error.
+        write_txt("/bad/unsup.ptx", ".version 8.3\n.target sm_89\n.address_size 64\n.visible .entry e() { .reg .u32 %r0; bar.warp.sync %r0; ret; }\n")?
+        let rb = run_args(["cubin-audit", "/bad/unsup.ptx", "--no-compile", "--json", "--fail-on", "error"])
+        assert rb.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert rb.stdout.contains("cubin_entry_failure")
+        let eb = factory_json.parse_envelope_any_version(rb.stdout)?
+        assert eb.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert eb.data.get("failures") is .Some(v) && v.as_u64() == .Some(1u64)
+
+        // Malformed raw fatbin reports failure instead of silent 0.
+        write_bin("/bad/junk.fatbin", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])?
+        let rj = run_args(["cubin-audit", "/bad/junk.fatbin", "--no-compile", "--json", "--fail-on", "error"])
+        assert rj.exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+        assert rj.stdout.contains("cubin_entry_failure")
+
+        // Middleware-only DLL emits info finding: passes warn, fails info.
+        write_bin("/mw/sl.common.dll", [0x4Du8, 0x5Au8, 0u8, 0u8])?
+        assert run_args(["cubin-audit", "/mw", "--no-compile", "--fail-on", "warn"]).exit_code == 0
+        assert run_args(["cubin-audit", "/mw", "--no-compile", "--fail-on", "info"]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+    }
+}
+
+test "cubin-audit compiles translated PTX via xcrun metal when available" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
+        let probe = cubin_find_metal_compiler()
+        if probe is .Err(_) {
+            return
+        }
+        let td = std.r#test.TempDir.with_prefix("cubin-audit-live-")?
+        let ptx_path = std.path.join(td.path(), "vec_add.ptx")
+        let wres = try write_txt(ptx_path, CUBIN_TEST_VEC_ADD_PTX)
+        let out_opt: Option<CliOutput> = match wres {
+            .Ok(()) => .Some(run_args(["cubin-audit", ptx_path, "--json", "--fail-on", "warn"]))
+            .Err(_) => .None
+        }
+        let _ = try std.r#test.TempDir.close(move td)
+        wres?
+        let .Some(out) = out_opt else { return }
+        std.r#test.assert_msg(out.exit_code == 0, "live metal compile failed: ${out.stderr}\n${out.stdout}")
+        let env = factory_json.parse_envelope(out.stdout)?
+        assert env.data.get("translated_ok") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("compiled_ok") is .Some(v) && v.as_u64() == .Some(1u64)
+        assert env.data.get("failures") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert env.data.get("metal_compiler_available") is .Some(v) && v.as_bool() == .Some(true)
+    }
+}
