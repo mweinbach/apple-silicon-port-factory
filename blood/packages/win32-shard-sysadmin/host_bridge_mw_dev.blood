@@ -1112,5 +1112,121 @@ priv layer WaveDevStor2Host: win32_t3_dev_stor_2.DevStor2Host needs {
     }
     fn vfs_create_new_write(win_path: str, data: [u8]) -> u32 { ws_file_write_all(win_path, data, 1u32) }
 
-    fn winusb_open_device(_device_handle: u64) -> Option<win32_t3_dev_stor_2.WinUsbInterface> { .None }
+    fn winusb_open_device(device_handle: u64) -> Option<win32_t3_dev_stor_2.WinUsbInterface> {
+        if (device_handle & WS_W25_PFX_MASK) != WS_W29_PFX_USB {
+            return .None
+        }
+        let gen_id = device_handle & 0xFFFF_FFFFu64
+        if gen_id == 0u64 {
+            return .None
+        }
+        let a: [u64; 1] = [gen_id]
+        let empty: [u8; 0] = []
+        let .Some((rep, raw)) = ws_op_buf(
+            port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP,
+            WS_WINUSB_SUBOP_INIT,
+            a,
+            empty,
+            256u64,
+            65_536u64,
+        ) else {
+            return .None
+        }
+        let err = rep.ntstatus.cast_unsigned()
+        if err != 0u32 {
+            win32_rt_base.tls_set_last_error(err)
+            let ea: [u64; 1] = [err.to_u64()]
+            let _ = ws_op(port_wave_abi.WAVE_OP_LAST_ERROR_GET_SET, 1u64, ea)
+            return .None
+        }
+        ws_decode_winusb_iface(raw.view_of())
+    }
+}
+
+priv const WS_W25_PFX_MASK: u64 = 0xFFFF_FFFF_0000_0000u64
+priv const WS_W29_PFX_USB: u64 = 0x0026_0004_0000_0000u64
+priv const WS_WINUSB_SUBOP_INIT: u64 = 43u64
+
+priv fn ws_decode_winusb_iface(raw: [u8]) -> Option<win32_t3_dev_stor_2.WinUsbInterface> {
+    if raw.len() < 2u64 {
+        return .None
+    }
+    let device_speed = raw[0]
+    let alt_count = raw[1].to_u64()
+    let pos: u64 = 2u64
+    let alt_settings: Vec<win32_t3_dev_stor_2.WinUsbAltSetting> = Vec.with_capacity(alt_count)
+    for _ in 0u64..alt_count {
+        if raw.len() - pos < 10u64 {
+            return .None
+        }
+        let desc = win32_t3_dev_stor_2.UsbInterfaceDesc {
+            b_length: raw[pos]
+            b_descriptor_type: raw[pos + 1u64]
+            b_interface_number: raw[pos + 2u64]
+            b_alternate_setting: raw[pos + 3u64]
+            b_num_endpoints: raw[pos + 4u64]
+            b_interface_class: raw[pos + 5u64]
+            b_interface_sub_class: raw[pos + 6u64]
+            b_interface_protocol: raw[pos + 7u64]
+            i_interface: raw[pos + 8u64]
+        }
+        let pipe_count = raw[pos + 9u64].to_u64()
+        pos += 10u64
+        if raw.len() - pos < pipe_count * 8u64 {
+            return .None
+        }
+        let pipes: Vec<win32_t3_dev_stor_2.WinUsbPipeInfo> = Vec.with_capacity(pipe_count)
+        for _ in 0u64..pipe_count {
+            let pipe_type = ws_rd_u32_le(raw, pos)
+            let pipe_id = raw[pos + 4u64]
+            let maximum_packet_size = ws_rd_u16_le(raw, pos + 5u64)
+            let interval = raw[pos + 7u64]
+            pos += 8u64
+            pipes.push(win32_t3_dev_stor_2.WinUsbPipeInfo {
+                pipe_type
+                pipe_id
+                maximum_packet_size
+                interval
+            })
+        }
+        alt_settings.push(win32_t3_dev_stor_2.WinUsbAltSetting {
+            desc
+            pipes: move pipes
+        })
+    }
+    if raw.len() - pos < 2u64 {
+        return .None
+    }
+    let desc_count = ws_rd_u16_le(raw, pos).to_u64()
+    pos += 2u64
+    let descriptors: Map<u32, Vec<u8>> = Map.new()
+    for _ in 0u64..desc_count {
+        if raw.len() - pos < 4u64 {
+            return .None
+        }
+        let dtype = raw[pos]
+        let didx = raw[pos + 1u64]
+        let dlen = ws_rd_u16_le(raw, pos + 2u64).to_u64()
+        pos += 4u64
+        if raw.len() - pos < dlen {
+            return .None
+        }
+        let buf = std.bytes.Bytes.with_capacity(dlen)
+        buf.push_bytes(raw[pos..pos + dlen])
+        pos += dlen
+        descriptors.insert((dtype.to_u32() << 8u32) | didx.to_u32(), std.bytes.Bytes.into_vec(move buf))
+    }
+    if pos != raw.len() {
+        return .None
+    }
+    let current_alt_setting = if alt_settings.is_empty() { 0u8 } else { alt_settings[0].desc.b_alternate_setting }
+    .Some(win32_t3_dev_stor_2.WinUsbInterface {
+        device_speed
+        current_alt_setting
+        alt_settings: move alt_settings
+        associated: []
+        pipe_policies: Map.new()
+        power_policies: Map.new()
+        descriptors: move descriptors
+    })
 }

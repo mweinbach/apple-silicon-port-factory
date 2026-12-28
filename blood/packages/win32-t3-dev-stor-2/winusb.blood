@@ -174,15 +174,20 @@ priv fn winusb_initialize(
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
     }
+    let saved = get_last_error()
+    set_last_error(0u32)
     if DevStor2Host.winusb_open_device(dev_handle) is .Some(iface) {
         let .Some(h) = winusb_register_interface(mut st, move iface) else {
             set_last_error(ERROR_NOT_ENOUGH_MEMORY)
             return 0u64
         }
+        set_last_error(saved)
         let _ = guest_wr_u64(iface_out, h)
         return 1u64
     }
-    set_last_error(ERROR_NOT_SUPPORTED)
+    if get_last_error() == 0u32 {
+        set_last_error(ERROR_NOT_SUPPORTED)
+    }
     0u64
 }
 
