@@ -284,7 +284,8 @@ priv fn md_initialize_allocator_and_logger(
 }
 
 priv fn md_create_decoder(mut state: MfCodecs4State, kind: u32, threads: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if !MfCodecs4Host.media_has_decoder(md_codec_av_id(kind)) { return 0u64 }
     if !ensure_vtables(mut state) { return 0u64 }
@@ -300,7 +301,8 @@ priv fn md_create_decoder(mut state: MfCodecs4State, kind: u32, threads: u32) ->
 }
 
 priv fn md_create_vpx_decoder(mut state: MfCodecs4State, params_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let kind = MD_CODEC_VP9
     let threads = 0u32
@@ -313,7 +315,8 @@ priv fn md_create_vpx_decoder(mut state: MfCodecs4State, params_va: u64) -> u64 
 }
 
 priv fn md_create_h264_decoder(mut state: MfCodecs4State, params_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if params_va != 0u64 && readable(params_va + 8u64, 8u64) {
         if guest_rd_u64_raw(params_va + 8u64) == 1u64 {
@@ -324,7 +327,8 @@ priv fn md_create_h264_decoder(mut state: MfCodecs4State, params_va: u64) -> u64
 }
 
 priv fn md_create_demuxer(mut state: MfCodecs4State, kind: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if !MfCodecs4Host.media_has_demuxer() { return 0u64 }
     if !ensure_vtables(mut state) { return 0u64 }
@@ -340,7 +344,8 @@ priv fn md_create_demuxer(mut state: MfCodecs4State, kind: u32) -> u64 needs {
 }
 
 priv fn md_emit_decoder_error(mut state: MfCodecs4State, cb_va: u64, self_va: u64, msg: str) needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let f = read_com_vfunc(cb_va, 3u64)
     if f == 0u64 { return }
@@ -353,7 +358,8 @@ priv fn md_emit_decoder_error(mut state: MfCodecs4State, cb_va: u64, self_va: u6
 }
 
 priv fn md_emit_video_frame(mut state: MfCodecs4State, cb_va: u64, self_va: u64, vf: DecodedVideoFrame) needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let f = read_com_vfunc(cb_va, 1u64)
     if f == 0u64 { return }
@@ -402,7 +408,8 @@ priv fn md_emit_video_frame(mut state: MfCodecs4State, cb_va: u64, self_va: u64,
 }
 
 priv fn md_emit_audio_frame(mut state: MfCodecs4State, cb_va: u64, self_va: u64, af: DecodedAudioFrame) needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let f = read_com_vfunc(cb_va, 2u64)
     if f == 0u64 || af.samples_per_channel <= 0i32 || af.channels == 0u32 { return }
@@ -450,7 +457,8 @@ priv fn md_dec_ensure_open(mut state: MfCodecs4State, idx: u64) -> Result<u64, s
 }
 
 priv fn md_dec_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if slot == 5u64 { return 0u64 } // IsAsync -> false
@@ -568,7 +576,8 @@ priv fn md_dec_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u
 }
 
 priv fn md_dmx_process(mut state: MfCodecs4State, idx: u64, self_va: u64) needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if state.md_dmxs[idx].buf.is_empty() && state.md_dmxs[idx].moov_buf.is_empty() { return }
     let cb = state.md_dmxs[idx].playback_cb
@@ -684,7 +693,8 @@ priv fn md_dmx_process(mut state: MfCodecs4State, idx: u64, self_va: u64) needs 
 }
 
 priv fn md_dmx_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     let .Some(idx) = state.md_dmx_by_va.lookup(this) else {

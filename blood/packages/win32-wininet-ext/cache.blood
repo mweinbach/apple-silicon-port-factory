@@ -511,7 +511,7 @@ priv fn cache_convert_host(url: str, to_ascii: bool) -> Result<str, u32> needs {
     .Ok(move out)
 }
 
-priv fn cache_key(url_va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+priv fn cache_key(url_va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let text = match guest_text(url_va, wide) {
         .Ok(s) => move s
         .Err(e) => return .Err(e)
@@ -542,7 +542,7 @@ priv fn cache_copy_entry(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let source = if wide {
         match cache_convert_host(key, false) {
@@ -627,7 +627,7 @@ priv fn commit_url_cache_entry(
     ext_va: u64,
     original_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if url_va == 0u64
         || (file_va == 0u64 && (kind & STICKY_CACHE_ENTRY) != 0u32)
         || (file_va == 0u64 && header_va == 0u64 && header_size != 0u32)
@@ -720,7 +720,7 @@ priv fn get_url_cache_entry_info_impl(
     reserved: bool,
     flags: u32,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if reserved || (size_va == 0u64 && out_va != 0u64) {
         return .Err(ERROR_INVALID_PARAMETER)
     }
@@ -748,7 +748,7 @@ priv fn get_url_cache_entry_info(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     cache_result(get_url_cache_entry_info_impl(st, url_va, out_va, size_va, false, 0u32, wide))
 }
 
@@ -762,7 +762,7 @@ priv fn get_url_cache_entry_info_ex(
     reserved_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let res = text_va != 0u64 || len_va != 0u64 || reserved_va != 0u64
     cache_result(get_url_cache_entry_info_impl(st, url_va, out_va, size_va, res, flags, wide))
 }
@@ -773,7 +773,7 @@ priv fn set_url_cache_entry_info(
     info_va: u64,
     fields: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || fields == 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
     if (fields & (0xFFFF_FFFFu32 ^ CACHE_UPDATE_MASK)) != 0u32 { return fail_err(ERROR_NOT_SUPPORTED) }
     let key = match cache_key(url_va, wide) {
@@ -850,7 +850,7 @@ priv fn is_url_cache_entry_expired(
     url_va: u64,
     modified_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let key = match cache_key(url_va, wide) {
         .Ok(k) => move k
         .Err(e) => return if wide { fail_err(e) } else { WIN32_TRUE }
@@ -865,7 +865,7 @@ priv fn delete_url_cache_entry(
     mut st: WininetExtState,
     url_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let key = match cache_key(url_va, wide) {
         .Ok(k) => move k
         .Err(e) => return fail_err(e)
@@ -881,7 +881,7 @@ priv fn create_url_cache_entry(
     out_va: u64,
     reserved: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
     let key = match cache_key(url_va, wide) {
         .Ok(k) => move k
@@ -924,7 +924,7 @@ priv fn cache_retrieve(
     reserved: u32,
     wide: bool,
     stream_random: Option<bool>,
-) -> Result<Option<CacheStream>, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<Option<CacheStream>, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 || size_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(cap) = guest_rd_u32(size_va) else { return .Err(ERROR_INVALID_PARAMETER) }
     if out_va == 0u64 && cap != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
@@ -990,7 +990,7 @@ priv fn retrieve_url_cache_entry_file(
     size_va: u64,
     reserved: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     match cache_retrieve(mut st, url_va, out_va, size_va, reserved, wide, .None) {
         .Ok(_) => WIN32_TRUE
         .Err(e) => fail_err(e)
@@ -1002,7 +1002,7 @@ priv fn unlock_url_cache_entry_file(
     url_va: u64,
     reserved: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
     let key = match cache_key(url_va, wide) {
         .Ok(k) => move k
@@ -1019,7 +1019,7 @@ priv fn retrieve_url_cache_entry_stream(
     random: i32,
     reserved: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     match cache_retrieve(mut st, url_va, out_va, size_va, reserved, wide, .Some(random != WIN32_FALSE)) {
         .Ok(.Some(stream)) => {
             let h = cache_alloc_handle(mut st.cache.next_stream_seq, CACHE_STREAM_HANDLE_BASE)
@@ -1041,7 +1041,7 @@ priv fn read_url_cache_entry_stream(
     out_va: u64,
     size_va: u64,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
     let .Some(stream) = st.cache.streams.get_view(handle) else {
         return fail_err(ERROR_INVALID_HANDLE)

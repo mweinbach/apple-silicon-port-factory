@@ -127,7 +127,7 @@ pub fn checked_name_str(s: str, kind: u32) -> Result<Vec<u16>, u32> {
 pub fn checked_name(
     name_va: u64,
     kind: u32,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let limit: u64 = match kind {
         1u32 | 3u32 => 256u64
@@ -146,7 +146,7 @@ pub fn checked_name(
 pub fn checked_alias(
     name_va: u64,
     parm_err_va: u64,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Ok(units) = checked_name(name_va, NAMETYPE_GROUP) else {
         return .Err(parameter_error(parm_err_va, 1u32))
     }
@@ -165,7 +165,7 @@ pub fn checked_alias(
 pub fn checked_alias_str(
     s: str,
     parm_err_va: u64,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = win32_rt_base.utf8_to_utf16_units(s)
     if checked_name_units(units.view_of(), NAMETYPE_GROUP).is_err() {
         return .Err(parameter_error(parm_err_va, 1u32))
@@ -201,7 +201,7 @@ pub fn api_netpw_name_canonicalize(
     bytes: u32,
     kind: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if (flags & ~(NAME_LM2 | 1u32)) != 0u32
         || bytes > 64_000u32
         || name_va == 0u64
@@ -234,7 +234,7 @@ pub fn api_i_net_name_canonicalize(
     bytes: u32,
     kind: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     api_netpw_name_canonicalize(name_va, out_va, bytes, kind, flags)
 }
@@ -243,7 +243,7 @@ pub fn api_netpw_name_validate(
     name_va: u64,
     kind: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32 { return ERROR_INVALID_PARAMETER }
     match checked_name(name_va, kind) {
         .Ok(_) => NERR_SUCCESS
@@ -256,7 +256,7 @@ pub fn api_i_net_name_validate(
     name_va: u64,
     kind: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     match validate_servername(server_va) {
         .Ok(true) => api_netpw_name_validate(name_va, kind, flags)
         .Ok(false) => NERR_INVALID_COMPUTER
@@ -313,7 +313,7 @@ pub fn api_netpw_name_compare(
     name2_va: u64,
     kind: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if (flags & ~(NAME_LM2 | NAME_ALREADY_CANONICAL)) != 0u32 {
         return ERROR_INVALID_PARAMETER.cast_signed()
     }
@@ -336,7 +336,7 @@ pub fn api_i_net_name_compare(
     name2_va: u64,
     kind: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     match validate_servername(server_va) {
         .Ok(true) => api_netpw_name_compare(name1_va, name2_va, kind, flags)
         .Ok(false) => NERR_INVALID_COMPUTER.cast_signed()
@@ -556,7 +556,7 @@ pub fn path_type_units(units: [u16], flags: u32) -> Result<u32, u32> {
 
 priv fn read_path_units(
     path_va: u64,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let units = read_wide_units_z(path_va, MAX_LM_PATH + 1u64)
     if units.len() == 0u64 || units.len() > MAX_LM_PATH {
@@ -657,7 +657,7 @@ pub fn canonicalize_path_units(
 
 pub fn api_netp_is_unc_computer_name_valid(
     computer_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Ok(units) = read_path_units(computer_va) else { return 0u32 }
     match path_type_units(units.view_of(), 0u32) {
         .Ok(k) => if k != ITYPE_UNC_COMPUTER { return 0u32 }
@@ -671,7 +671,7 @@ pub fn api_netpw_path_type(
     name_va: u64,
     path_type_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path_type_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if flags > 1u32 { return ERROR_INVALID_PARAMETER }
     let units = match read_path_units(name_va) {
@@ -692,7 +692,7 @@ pub fn api_i_net_path_type(
     name_va: u64,
     path_type_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     match validate_servername(server_va) {
         .Ok(true) => api_netpw_path_type(name_va, path_type_va, flags)
         .Ok(false) => NERR_INVALID_COMPUTER
@@ -707,7 +707,7 @@ pub fn api_netpw_path_canonicalize(
     prefix_va: u64,
     path_type_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if path_type_va == 0u64 || (out_va == 0u64 && out_bytes != 0u32) || out_bytes > 64_000u32 || flags != 0u32 {
         return ERROR_INVALID_PARAMETER
     }
@@ -735,7 +735,7 @@ pub fn api_i_net_path_canonicalize(
     prefix_va: u64,
     path_type_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     match validate_servername(server_va) {
         .Ok(true) => api_netpw_path_canonicalize(name_va, out_va, out_bytes, prefix_va, path_type_va, flags)
         .Ok(false) => NERR_INVALID_COMPUTER
@@ -748,7 +748,7 @@ pub fn api_netpw_path_compare(
     name2_va: u64,
     _path_type: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let a = match read_path_units(name1_va) {
         .Ok(u) => u
         .Err(e) => return e.cast_signed()
@@ -790,7 +790,7 @@ pub fn api_i_net_path_compare(
     name2_va: u64,
     path_type: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     match validate_servername(server_va) {
         .Ok(true) => api_netpw_path_compare(name1_va, name2_va, path_type, flags)
         .Ok(false) => NERR_INVALID_COMPUTER.cast_signed()
@@ -813,7 +813,7 @@ priv fn parse_list_entries(
     source_va: u64,
     sep_va: u64,
     multiple: bool,
-) -> Result<Vec<Vec<u16>>, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<Vec<Vec<u16>>, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let delims: Vec<u16> = if sep_va == 0u64 {
         Vec.new()
     } else {
@@ -880,7 +880,7 @@ pub fn netpw_list_canonicalize(
     types_va: u64,
     type_cap: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(count_va, 4u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u32(count_va, 0u32)
     if source_va == 0u64 || (flags & ~(NAME_LM2 | 0xFFFu32)) != 0u32 {
@@ -970,7 +970,7 @@ pub fn api_i_net_list_canonicalize(
     types_va: u64,
     type_cap: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     netpw_list_canonicalize(source_va, sep_va, out_va, bytes, count_va, types_va, type_cap, flags)
 }
@@ -985,7 +985,7 @@ priv fn is_remote_write_outputs(
     canon_va: u64,
     canon_len: u32,
     canon_bare: [u16],
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(local_or_remote_va, 4u64) { return ERROR_NOACCESS }
     if canon_va == 0u64 {
         return if guest_write_u32(local_or_remote_va, result_flag) { NERR_SUCCESS } else { ERROR_NOACCESS }
@@ -1020,7 +1020,7 @@ pub fn api_netp_is_remote(
     canon_va: u64,
     canon_len: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_or_remote_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let raw_opt: Option<Vec<u16>> = if computer_name_va == 0u64 {
         .None
@@ -1125,7 +1125,7 @@ pub fn api_net_validate_name(
     account_va: u64,
     password_va: u64,
     name_type: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || name_type < 1i32 || name_type > NET_SETUP_DNS_MACHINE {
         return ERROR_INVALID_PARAMETER
     }

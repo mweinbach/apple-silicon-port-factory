@@ -21,7 +21,8 @@ priv fn create_bs_handler(mut st: MfCodecs1State, is_asf: bool) -> Option<u64> n
 }
 
 priv fn bs_handler_qi(mut st: MfCodecs1State, this_va: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -43,7 +44,8 @@ priv fn bs_handler_release(mut st: MfCodecs1State, this_va: u64) -> u64 needs { 
 }
 
 priv fn dispatch_cancel_cookie_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => {
@@ -77,7 +79,8 @@ priv fn dispatch_cancel_cookie_slot(mut st: MfCodecs1State, slot: u32, a: Win64A
 }
 
 priv fn dispatch_bs_handler_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(bs_handler_qi(mut st, a.rcx, a.rdx, a.r8))
@@ -232,7 +235,8 @@ priv fn dispatch_bs_handler_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args
 }
 
 priv fn dispatch_asf_cf_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => {
@@ -288,7 +292,8 @@ priv fn mfasfsrcsnk_dll_can_unload_now(st: MfCodecs1State) -> i32 {
 }
 
 priv fn mfasfsrcsnk_dll_get_class_object(mut st: MfCodecs1State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -309,7 +314,8 @@ priv fn mfasfsrcsnk_dll_unregister_server() -> i32 { S_OK }
 
 /// Create an ASF `IMFByteStreamHandler*` (also exposed for `win32-mf-core` wiring).
 pub fn mf_create_asf_byte_stream_handler(mut st: MfCodecs1State, pp_handler: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if pp_handler == 0u64 { return E_POINTER }
     let .Some(h) = create_bs_handler(mut st, true) else { return E_OUTOFMEMORY }
@@ -319,7 +325,8 @@ pub fn mf_create_asf_byte_stream_handler(mut st: MfCodecs1State, pp_handler: u64
 
 /// Validate an `IMFASFContentInfo*` profile for ASF sink creation.
 pub fn validate_asf_sink_profile(mut st: MfCodecs1State, info_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if info_va == 0u64 { return E_POINTER }
     match asf_layout_load(mut st, info_va, true) {
@@ -335,7 +342,7 @@ pub fn create_configured_asf_sink(
     info_va: u64,
     streaming: bool,
     pp_sink: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     if pp_sink == 0u64 { return E_POINTER }
     write_null_out(pp_sink)
     if stream_va == 0u64 { return E_POINTER }
@@ -375,20 +382,23 @@ pub fn create_configured_asf_sink(
 }
 
 priv fn mf_create_asf_media_sink(mut st: MfCodecs1State, stream_va: u64, pp_sink: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     create_configured_asf_sink(mut st, stream_va, 0u64, false, pp_sink)
 }
 
 /// Cross-package helper for `win32-mf-core`'s `MFCreateASFStreamingMediaSink`.
 pub fn create_asf_streaming_media_sink(mut st: MfCodecs1State, stream_va: u64, pp_sink: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     create_configured_asf_sink(mut st, stream_va, 0u64, true, pp_sink)
 }
 
 priv fn mf_create_asf_content_info(mut st: MfCodecs1State, pp_ci: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pp_ci == 0u64 { return E_POINTER }
     write_null_out(pp_ci)
@@ -399,7 +409,8 @@ priv fn mf_create_asf_content_info(mut st: MfCodecs1State, pp_ci: u64) -> i32 ne
 }
 
 priv fn mf_create_asf_profile(mut st: MfCodecs1State, pp_prof: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pp_prof == 0u64 { return E_POINTER }
     write_null_out(pp_prof)
@@ -410,7 +421,8 @@ priv fn mf_create_asf_profile(mut st: MfCodecs1State, pp_prof: u64) -> i32 needs
 }
 
 priv fn mf_create_asf_profile_from_pd(mut st: MfCodecs1State, p_pd: u64, pp_prof: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if p_pd == 0u64 || pp_prof == 0u64 { return E_POINTER }
     write_null_out(pp_prof)
@@ -481,7 +493,7 @@ priv fn mf_create_asf_profile_from_pd(mut st: MfCodecs1State, p_pd: u64, pp_prof
     S_OK
 }
 
-priv fn mf_create_asf_splitter(mut st: MfCodecs1State, pp_spl: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mf_create_asf_splitter(mut st: MfCodecs1State, pp_spl: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_spl == 0u64 { return E_POINTER }
     write_null_out(pp_spl)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -496,7 +508,7 @@ priv fn mf_create_asf_splitter(mut st: MfCodecs1State, pp_spl: u64) -> i32 needs
     S_OK
 }
 
-priv fn mf_create_asf_multiplexer(mut st: MfCodecs1State, pp_mux: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mf_create_asf_multiplexer(mut st: MfCodecs1State, pp_mux: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_mux == 0u64 { return E_POINTER }
     write_null_out(pp_mux)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -511,7 +523,7 @@ priv fn mf_create_asf_multiplexer(mut st: MfCodecs1State, pp_mux: u64) -> i32 ne
     S_OK
 }
 
-priv fn mf_create_asf_indexer(mut st: MfCodecs1State, pp_idx: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mf_create_asf_indexer(mut st: MfCodecs1State, pp_idx: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_idx == 0u64 { return E_POINTER }
     write_null_out(pp_idx)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }

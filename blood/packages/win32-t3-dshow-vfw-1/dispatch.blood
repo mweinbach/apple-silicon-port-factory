@@ -260,7 +260,7 @@ priv fn create_class_factory(
     class_id: u32,
     iid: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if iid != IID_IUNKNOWN && iid != IID_ICLASSFACTORY {
         return E_NOINTERFACE
     }
@@ -299,7 +299,7 @@ priv fn dispatch_cf(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_CF, 0u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -360,12 +360,13 @@ priv fn dispatch_cf(
 // Primary export, thunk, and synthetic COM vtable dispatch
 // ---------------------------------------------------------------------------
 
-/// Dispatch primary export slot ID (`0..EXPORT_COUNT`) with active `DshowVfw1Host`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch primary export slot ID (`0..EXPORT_COUNT`) with active `DshowVfw1Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut state: DshowVfw1State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     match id {
         // amstream.dll
@@ -426,6 +427,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch primary export slot ID (`0..EXPORT_COUNT`) with active `DshowVfw1Host`.
+pub fn dispatch_by_id_with_host(
+    mut state: DshowVfw1State,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
 /// Dispatch primary export slot ID under fail-closed `DshowVfw1Host.Unavailable`.
 pub fn dispatch_by_id(
     mut state: DshowVfw1State,
@@ -441,7 +453,7 @@ priv fn dispatch_thunk_id(
     mut state: DshowVfw1State,
     thunk_id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     match thunk_id {
         THUNK_ID_AVICAP_WNDPROC => .Some(avicap_wndproc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
@@ -453,7 +465,7 @@ priv fn dispatch_vtable_slot_hi(
     mut state: DshowVfw1State,
     s: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if s < VT_MONIKER_BASE { return .Some(dispatch_prop_bag(mut state, s - VT_PROP_BAG_BASE, a)) }
     if s < VT_ENUM_MONIKER_BASE { return .Some(dispatch_moniker(mut state, s - VT_MONIKER_BASE, a)) }
     if s < VT_CREATE_DEV_ENUM_BASE { return .Some(dispatch_enum_moniker(mut state, s - VT_ENUM_MONIKER_BASE, a)) }
@@ -481,7 +493,7 @@ priv fn dispatch_vtable_slot(
     mut state: DshowVfw1State,
     vslot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     let s = vslot.to_u64()
     if s < VT_SYS_CLOCK_BASE { return .Some(dispatch_cf(mut state, s - VT_CLASS_FACTORY_BASE, a)) }
@@ -512,17 +524,18 @@ priv fn dispatch_vtable_slot(
     dispatch_vtable_slot_hi(mut state, s, a)
 }
 
-/// Dispatch an export, thunk, or synthetic COM vtable VA relative to `(base, stride)`.
-pub fn dispatch_va_at_with_host(
+/// Dispatch an export, thunk, or synthetic COM vtable VA relative to `(base, stride)`
+/// under `DshowVfw1Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: DshowVfw1State,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+        return dispatch_by_id_with_host_io(mut state, id, a)
     }
     if thunk_id_from_va_at(base, stride, va) is .Some(tid) {
         return dispatch_thunk_id(mut state, tid, a)
@@ -541,6 +554,19 @@ pub fn dispatch_va_at_with_host(
     .None
 }
 
+/// Dispatch an export, thunk, or synthetic COM vtable VA relative to `(base, stride)`.
+pub fn dispatch_va_at_with_host(
+    mut state: DshowVfw1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
+}
+
 /// Dispatch at `(base, stride)` under fail-closed `DshowVfw1Host.Unavailable`.
 pub fn dispatch_va_at(
     mut state: DshowVfw1State,
@@ -554,13 +580,24 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch in the default band with active `DshowVfw1Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: DshowVfw1State,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch in the default band with active `DshowVfw1Host`.
 pub fn dispatch_va_with_host(
     mut state: DshowVfw1State,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch in the default band under fail-closed `DshowVfw1Host.Unavailable`.

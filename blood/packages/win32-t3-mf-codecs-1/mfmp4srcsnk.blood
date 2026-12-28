@@ -32,7 +32,8 @@ priv fn kind_mp4_mode(k: ContainerKind) -> Option<Mp4Mode> {
 }
 
 priv fn raw_aac_framing(mut st: MfCodecs1State, mt: u64) -> Result<AudioFraming, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(bytes) = attr_get_blob(mut st, mt, MF_MT_USER_DATA, 65_535u64) else {
         return .Err(MF_E_INVALIDMEDIATYPE)
@@ -51,7 +52,8 @@ priv fn raw_aac_framing(mut st: MfCodecs1State, mt: u64) -> Result<AudioFraming,
 }
 
 priv fn container_framing(mut st: MfCodecs1State, kind: ContainerKind, mt: u64, major: port_bytes.Guid) -> Result<AudioFraming, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Ok(got_major) = attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
     if got_major != major { return .Err(MF_E_INVALIDMEDIATYPE) }
@@ -104,7 +106,8 @@ priv fn apply_audio_framing(framing: AudioFraming, move bytes: Vec<u8>) -> Resul
 }
 
 priv fn read_sample_bytes_mp4(mut st: MfCodecs1State, sample: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match read_sample_bytes(mut st, sample) {
         .Ok(v) => .Ok(move v)
@@ -113,7 +116,8 @@ priv fn read_sample_bytes_mp4(mut st: MfCodecs1State, sample: u64) -> Result<Vec
 }
 
 priv fn csink_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -145,7 +149,8 @@ priv fn csink_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
 }
 
 priv fn csink_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_SINK, view) else { return 0u64 }
     let .Some(s) = st.mp4_sinks.remove(ce.id) else { return 0u64 }
@@ -197,7 +202,7 @@ priv fn mp4_prepare_pass(
     mux_opt: Option<u32>,
     setup_mode: Option<Mp4Mode>,
     setup_mts: Vec<u64>,
-) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     let res: Result<Option<u32>, i32> = match setup_mode {
         .Some(mode) => match MfCodecs1Host.mp4_sink_open(bs, mode, setup_mts.view_of()) {
             .Handled { hr, value } => if hr < 0i32 { .Err(hr) } else { .Ok(.Some(value)) }
@@ -210,7 +215,8 @@ priv fn mp4_prepare_pass(
 }
 
 priv fn csink_begin_finalize(mut st: MfCodecs1State, ce: ComEntry, cb: u64, state_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = st.mp4_sinks.remove(ce.id) else { return E_INVALIDARG }
     if s.shutdown { st.mp4_sinks.insert(ce.id, move s); return MF_E_SHUTDOWN }
@@ -257,7 +263,8 @@ priv fn csink_begin_finalize(mut st: MfCodecs1State, ce: ComEntry, cb: u64, stat
 }
 
 priv fn dispatch_mp4_sink_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(csink_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
@@ -398,7 +405,8 @@ priv fn dispatch_mp4_sink_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) 
 }
 
 priv fn forward_event_gen(mut st: MfCodecs1State, eq: u64, slot: u32, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     com_add_ref(mut st, eq)
     let hr = match slot {
@@ -413,7 +421,8 @@ priv fn forward_event_gen(mut st: MfCodecs1State, eq: u64, slot: u32, a: Win64Ar
 }
 
 priv fn dispatch_mp4_events_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(csink_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
@@ -430,7 +439,8 @@ priv fn dispatch_mp4_events_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args
 }
 
 priv fn dispatch_mp4_clock_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(csink_qi(mut st, a.rcx, 2u32, a.rdx, a.r8))
@@ -463,7 +473,8 @@ priv fn dispatch_mp4_clock_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args)
 }
 
 priv fn css_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -493,7 +504,8 @@ priv fn css_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
 }
 
 priv fn css_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ce) = lookup_com_view(st, this_va, KIND_MP4_STREAM, view) else { return 0u64 }
     let .Some(ss) = st.mp4_streams.remove(ce.id) else { return 0u64 }
@@ -523,7 +535,8 @@ priv fn css_lookup_eq(st: MfCodecs1State, ss: ContainerStreamSinkObj) -> Result<
 }
 
 priv fn css_process_sample(mut st: MfCodecs1State, ss: ContainerStreamSinkObj, sample: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(pce) = lookup_com_view(st, ss.parent_sink_va, KIND_MP4_SINK, 0u32) else {
         return MF_E_STREAMSINK_REMOVED
@@ -607,7 +620,8 @@ priv fn css_process_sample(mut st: MfCodecs1State, ss: ContainerStreamSinkObj, s
 }
 
 priv fn dispatch_mp4_stream_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(css_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
@@ -694,7 +708,8 @@ priv fn dispatch_mp4_stream_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args
 }
 
 priv fn cth_get_current(mut st: MfCodecs1State, this_va: u64, pp_mt: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pp_mt == 0u64 { return E_POINTER }
     write_null_out(pp_mt)
@@ -713,7 +728,8 @@ priv fn cth_get_current(mut st: MfCodecs1State, this_va: u64, pp_mt: u64) -> i32
 }
 
 priv fn dispatch_mp4_th_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(css_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
@@ -839,7 +855,7 @@ priv fn add_container_stream(
     mt_ptr: u64,
     default_major: port_bytes.Guid,
     stream_id: u32,
-) -> Result<ContainerStream, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> Result<ContainerStream, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     let mt = match copy_media_type(mut st, mt_ptr) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -864,7 +880,8 @@ priv fn add_container_stream(
 }
 
 priv fn release_container_streams(mut st: MfCodecs1State, move streams: Vec<ContainerStream>) needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..streams.len() {
         com_release(mut st, streams[i].media_type_va)
@@ -879,7 +896,7 @@ priv fn create_container_sink(
     p_video_mt: u64,
     p_audio_mt: u64,
     pp_sink: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     if p_bs == 0u64 || pp_sink == 0u64 { return E_POINTER }
     write_null_out(pp_sink)
     if p_video_mt == 0u64 && p_audio_mt == 0u64 { return E_INVALIDARG }
@@ -943,7 +960,7 @@ pub fn create_compressed_audio_sink(
     stream_va: u64,
     audio_type_va: u64,
     pp_sink: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     write_null_out(pp_sink)
     if audio_type_va == 0u64 { return E_POINTER }
     let ck: ContainerKind = match kind { .Ac3 => .AudioAc3, .Adts => .AudioAdts }
@@ -951,7 +968,8 @@ pub fn create_compressed_audio_sink(
 }
 
 priv fn mp4_fac_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -996,7 +1014,8 @@ priv fn mp4_fac_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 
 }
 
 priv fn dispatch_mp4_cf_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(mp4_fac_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
@@ -1026,7 +1045,8 @@ priv fn dispatch_mp4_cf_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) ->
 }
 
 priv fn dispatch_mp4_scf_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(mp4_fac_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
@@ -1056,7 +1076,8 @@ priv fn mfmp4srcsnk_dll_can_unload_now(st: MfCodecs1State) -> i32 {
 }
 
 priv fn mfmp4srcsnk_dll_get_class_object(mut st: MfCodecs1State, rclsid: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -1082,7 +1103,8 @@ priv fn mfmp4srcsnk_dll_register_server() -> i32 { S_OK }
 priv fn mfmp4srcsnk_dll_unregister_server() -> i32 { S_OK }
 
 priv fn mf_create_mp3_media_sink(mut st: MfCodecs1State, p_bs: u64, pp_sink: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pp_sink == 0u64 { return E_POINTER }
     write_null_out(pp_sink)

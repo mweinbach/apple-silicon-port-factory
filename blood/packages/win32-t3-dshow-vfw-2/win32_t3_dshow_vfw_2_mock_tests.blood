@@ -83,13 +83,13 @@ priv const MPIN_BASE: u64 = 0x0000_0000_2200_3000u64
 priv const MDRV_PROC: u64 = 0x0000_0000_2200_4000u64
 priv const MPROG_CB: u64 = 0x0000_0000_2200_4010u64
 
-priv fn m_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = rd_u64_raw(cfg + off) + 1u64
     wr_u64_raw(cfg + off, v)
     v
 }
 
-priv fn m_init_cfg() -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_init_cfg() -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Ok(cfg) = try port_guest_mem.vm_alloc(0u64, M_SLAB_LEN, port_guest_mem.PROT_RW, false) else {
         assert false
         return 0u64
@@ -120,7 +120,7 @@ priv fn m_free_cfg(cfg: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn m_bump_alloc(cfg: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_bump_alloc(cfg: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let want = if size == 0u64 { 16u64 } else { ((size + 15u64) / 16u64) * 16u64 }
     let cur = rd_u64_raw(cfg + M_BUMP)
     if cur + want > cfg + M_BUMP_END { return 0u64 }
@@ -136,7 +136,7 @@ priv fn m_bump_alloc(cfg: u64, size: u64) -> u64 needs { port_guest_mem.GuestMem
     cur
 }
 
-priv fn m_vfs_find(cfg: u64, name: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn m_vfs_find(cfg: u64, name: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let want = std.bytes.of_str(name)
     for s in 0u64..M_VFS_SLOTS {
         let base = cfg + M_VFS_BASE + s * M_VFS_SLOT_SZ
@@ -151,7 +151,7 @@ priv fn m_vfs_find(cfg: u64, name: str) -> Option<u64> needs { port_guest_mem.Gu
     .None
 }
 
-priv fn m_vfs_seed(cfg: u64, name: str, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_vfs_seed(cfg: u64, name: str, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let slot = match m_vfs_find(cfg, name) {
         .Some(s) => s
         .None => {
@@ -175,7 +175,7 @@ priv fn m_vfs_seed(cfg: u64, name: str, data: [u8]) -> u64 needs { port_guest_me
     slot
 }
 
-priv fn m_vfs_read_slot(cfg: u64, slot: u64, off: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys } {
+priv fn m_vfs_read_slot(cfg: u64, slot: u64, off: u64, len: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = cfg + M_VFS_BASE + slot * M_VFS_SLOT_SZ
     let flen = rd_u64_raw(base + 8u64)
     if off >= flen { return [] }
@@ -183,7 +183,7 @@ priv fn m_vfs_read_slot(cfg: u64, slot: u64, off: u64, len: u64) -> Vec<u8> need
     guest_read_vec(base + M_VFS_HDR + off, take)
 }
 
-priv layer MockDshowHost(cfg: u64): DshowVfw2Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockDshowHost(cfg: u64): DshowVfw2Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if len == 0u64 { return true }
         if addr < MIN_USER_ADDR { return false }
@@ -532,7 +532,7 @@ priv fn m_make_wav_pcm(sample_rate: u32, data_len: u32) -> Vec<u8> {
 }
 
 test "mock mciqtz mciwave and msvfw32 bridged flows" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = m_init_cfg()
         defer { m_free_cfg(cfg) }
         let wav = m_make_wav_pcm(8000u32, 16000u32) // 1000 ms
@@ -646,7 +646,7 @@ test "mock mciqtz mciwave and msvfw32 bridged flows" {
 }
 
 test "mock avifil32 riff roundtrip parse getframe edit save clipboard" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let cfg = m_init_cfg()
         defer { m_free_cfg(cfg) }
 

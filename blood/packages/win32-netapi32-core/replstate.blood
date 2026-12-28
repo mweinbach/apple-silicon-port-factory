@@ -57,7 +57,7 @@ priv fn has_dot_dot_segment(s: str) -> bool {
 
 priv fn read_repl_opt_path(
     va: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let .Ok(text) = read_storage_wide(va) else { return .None }
     if win32_rt_base.utf16_code_unit_len(text) > MAX_REPL_PATH
         || has_control_chars(text)
@@ -71,7 +71,7 @@ priv fn read_repl_opt_path(
 priv fn read_repl_opt_text(
     va: u64,
     limit: u64,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let .Ok(text) = read_storage_wide(va) else { return .None }
     if win32_rt_base.utf16_code_unit_len(text) > limit || has_control_chars(text) {
         return .None
@@ -81,7 +81,7 @@ priv fn read_repl_opt_text(
 
 priv fn read_repl_dirname(
     va: u64,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Ok(name) = read_storage_wide(va) else { return .Err(ERROR_INVALID_PARAMETER) }
     let units = win32_rt_base.utf16_code_unit_len(name)
@@ -120,7 +120,7 @@ priv fn import_level_width(level: u32) -> Result<u64, u32> {
 priv fn pack_repl_config(
     mut state: NetApi32CoreState,
     cfg: ReplConfig,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let width: u64 = 64u64
     let .Some(t1) = checked_add(width, wstr_bytes(cfg.exportpath)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
     let .Some(t2) = checked_add(t1, wstr_bytes(cfg.exportlist)) else { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
@@ -152,7 +152,7 @@ priv fn pack_export_rows(
     start: u64,
     level: u32,
     prefmaxlen: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let width = export_level_width(level)?
     let bytes: u64 = 0u64
     let count: u64 = 0u64
@@ -189,7 +189,7 @@ priv fn pack_import_rows(
     start: u64,
     level: u32,
     prefmaxlen: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let width = import_level_width(level)?
     let bytes: u64 = 0u64
     let count: u64 = 0u64
@@ -269,7 +269,7 @@ pub fn api_net_repl_get_info(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     if level != 0u32 { return ERROR_INVALID_LEVEL }
@@ -290,7 +290,7 @@ pub fn api_net_repl_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
     if level != 0u32 && level != REPL_INTERVAL_INFOLEVEL && level != REPL_PULSE_INFOLEVEL
         && level != REPL_GUARDTIME_INFOLEVEL && level != REPL_RANDOM_INFOLEVEL
@@ -377,7 +377,7 @@ pub fn api_net_repl_export_dir_add(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
     if level != 1u32 { return ERROR_INVALID_LEVEL }
     if local_request(server_va) is .Err(e) { return e }
@@ -399,7 +399,7 @@ pub fn api_net_repl_export_dir_del(
     mut state: NetApi32CoreState,
     server_va: u64,
     dirname_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
     let .Some(pos) = find_export_dir(state.repl_export_dirs.view_of(), name) else {
@@ -418,7 +418,7 @@ pub fn api_net_repl_export_dir_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(e) => return e
@@ -456,7 +456,7 @@ pub fn api_net_repl_export_dir_get_info(
     dirname_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     if export_level_width(level).is_err() { return ERROR_INVALID_LEVEL }
@@ -490,7 +490,7 @@ pub fn api_net_repl_export_dir_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
     if level != 1u32 && level != REPL_EXPORT_INTEGRITY_INFOLEVEL && level != REPL_EXPORT_EXTENT_INFOLEVEL {
         return ERROR_INVALID_LEVEL
@@ -531,7 +531,7 @@ pub fn api_net_repl_export_dir_lock(
     mut state: NetApi32CoreState,
     server_va: u64,
     dirname_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
     let .Some(pos) = find_export_dir(state.repl_export_dirs.view_of(), name) else {
@@ -549,7 +549,7 @@ pub fn api_net_repl_export_dir_unlock(
     server_va: u64,
     dirname_va: u64,
     unlockforce: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if unlockforce != REPL_UNLOCK_NOFORCE && unlockforce != REPL_UNLOCK_FORCE {
         return ERROR_INVALID_PARAMETER
     }
@@ -586,7 +586,7 @@ pub fn api_net_repl_import_dir_add(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
     if level != 0u32 { return ERROR_INVALID_LEVEL }
     if local_request(server_va) is .Err(e) { return e }
@@ -604,7 +604,7 @@ pub fn api_net_repl_import_dir_del(
     mut state: NetApi32CoreState,
     server_va: u64,
     dirname_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
     let .Some(pos) = find_import_dir(state.repl_import_dirs.view_of(), name) else {
@@ -623,7 +623,7 @@ pub fn api_net_repl_import_dir_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(e) => return e
@@ -661,7 +661,7 @@ pub fn api_net_repl_import_dir_get_info(
     dirname_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     if import_level_width(level).is_err() { return ERROR_INVALID_LEVEL }
@@ -690,7 +690,7 @@ pub fn api_net_repl_import_dir_lock(
     mut state: NetApi32CoreState,
     server_va: u64,
     dirname_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(name) = read_repl_dirname(dirname_va) else { return ERROR_INVALID_PARAMETER }
     let .Some(pos) = find_import_dir(state.repl_import_dirs.view_of(), name) else {
@@ -708,7 +708,7 @@ pub fn api_net_repl_import_dir_unlock(
     server_va: u64,
     dirname_va: u64,
     unlockforce: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if unlockforce != REPL_UNLOCK_NOFORCE && unlockforce != REPL_UNLOCK_FORCE {
         return ERROR_INVALID_PARAMETER
     }

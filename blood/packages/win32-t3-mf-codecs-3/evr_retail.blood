@@ -23,12 +23,12 @@ priv struct EvrPresenter2Obj {
     inner_presenter_va: u64
 }
 
-priv fn readable_guest(addr: u64, len: u64) -> bool needs { MfCodecs3Host } {
-    addr != 0u64 && MfCodecs3Host.is_accessible(addr, len, false)
+priv fn readable_guest(addr: u64, len: u64) -> bool needs { MfCodecs3Host, win32_rt_base.GuestIo } {
+    addr != 0u64 && MfCodecs3Host.is_accessible(addr, len, false) && win32_rt_base.GuestIo.probe(addr, len, false)
 }
 
-priv fn writable_guest(addr: u64, len: u64) -> bool needs { MfCodecs3Host } {
-    addr != 0u64 && MfCodecs3Host.is_accessible(addr, len, true)
+priv fn writable_guest(addr: u64, len: u64) -> bool needs { MfCodecs3Host, win32_rt_base.GuestIo } {
+    addr != 0u64 && MfCodecs3Host.is_accessible(addr, len, true) && win32_rt_base.GuestIo.probe(addr, len, true)
 }
 
 priv fn valid_com_slot(
@@ -100,7 +100,7 @@ priv fn pres2_nd_add_ref(mut state: MfCodecs3State, id: u32) -> u32 {
 priv fn pres2_nd_release(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.evr_pres2s.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
         free_com_face(mut state, obj.face_unk)
@@ -122,7 +122,7 @@ priv fn pres2_nd_release(
 priv fn pres2_del_add_ref(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let outer = match state.evr_pres2s.get_view(id) {
         .Some(o) => o.outer
         .None => return 0u32
@@ -137,7 +137,7 @@ priv fn pres2_del_add_ref(
 priv fn pres2_del_release(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let outer = match state.evr_pres2s.get_view(id) {
         .Some(o) => o.outer
         .None => return 0u32
@@ -154,7 +154,7 @@ priv fn pres2_nd_qi(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if !writable_guest(ppv, 8u64) { return E_POINTER }
     write_null_out(ppv)
     if !readable_guest(riid_va, 16u64) { return E_POINTER }
@@ -197,7 +197,7 @@ priv fn pres2_del_qi(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if !writable_guest(ppv, 8u64) { return E_POINTER }
     write_null_out(ppv)
     if !readable_guest(riid_va, 16u64) { return E_POINTER }
@@ -220,7 +220,7 @@ priv fn pres2_lookup_or_invalid(
     iface: u32,
     slot: u32,
     a: Win64Args,
-) -> Result<(u32, u64), u64> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> Result<(u32, u64), u64> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, iface) else {
         if slot == 0u32 && writable_guest(a.r8, 8u64) { write_null_out(a.r8) }
         return .Err(if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) })
@@ -235,7 +235,7 @@ priv fn evr_pres2_unk_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let (id, _) = match pres2_lookup_or_invalid(state, IFACE_EVR_PRES2_UNK, slot, a) {
         .Ok(v) => v
         .Err(r) => return r
@@ -252,7 +252,7 @@ priv fn evr_pres2_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if slot == 9u32 && !writable_guest(a.rdx, 8u64) { return hr_to_rax(E_POINTER) }
     let (id, inner_va) = match pres2_lookup_or_invalid(state, IFACE_EVR_PRES2, slot, a) {
         .Ok(v) => v
@@ -276,7 +276,7 @@ priv fn evr_pres2_vdc_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     match slot {
         3u32 | 4u32 => {
             if (a.rdx != 0u64 && !writable_guest(a.rdx, 8u64))
@@ -333,7 +333,7 @@ priv fn evr_pres2_svc_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if slot == 3u32 {
         if !writable_guest(a.r9, 8u64) { return hr_to_rax(E_POINTER) }
         write_null_out(a.r9)
@@ -365,7 +365,7 @@ priv fn evr_pres2_cli_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if slot == 3u32 && !valid_com_slot(state, a.rdx, 3u32) { return hr_to_rax(E_POINTER) }
     let (id, inner_va) = match pres2_lookup_or_invalid(state, IFACE_EVR_PRES2_CLI, slot, a) {
         .Ok(v) => v
@@ -387,7 +387,7 @@ priv fn evr_pres2_devid_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if slot == 3u32 && !writable_guest(a.rdx, 16u64) { return hr_to_rax(E_POINTER) }
     let (id, _) = match pres2_lookup_or_invalid(state, IFACE_EVR_PRES2_DEVID, slot, a) {
         .Ok(v) => v
@@ -409,7 +409,7 @@ priv fn evr_pres2_stats_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let (id, _) = match pres2_lookup_or_invalid(state, IFACE_EVR_PRES2_STATS, slot, a) {
         .Ok(v) => v
         .Err(r) => return r
@@ -434,7 +434,7 @@ priv fn mf_create_video_presenter2(
     riid_device: u64,
     riid: u64,
     pp_video_presenter: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if !writable_guest(pp_video_presenter, 8u64) { return E_POINTER }
     if !readable_guest(riid_device, 16u64) { return E_POINTER }
     let .Some(dev_iid) = guest_rd_guid(riid_device) else { return E_POINTER }

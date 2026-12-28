@@ -339,7 +339,8 @@ priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
 }
 
 priv fn asf_input_read(mut st: MfCodecs1State, sample: u64, adjustment: i64) -> Result<AsfInput, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
     let phr = com_call_hr(mut st, sample, 35u32, [sc])
@@ -438,7 +439,8 @@ priv fn asf_encoder_packetize(
 }
 
 priv fn asf_layout_load(mut st: MfCodecs1State, info_va: u64, writing: bool) -> Result<AsfLayout, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let native_ce = lookup_com(st, info_va, KIND_ASF_CONTENT_INFO)
     let identity: Option<port_bytes.Guid> = match native_ce {
@@ -527,7 +529,8 @@ priv fn asf_layout_load(mut st: MfCodecs1State, info_va: u64, writing: bool) -> 
 }
 
 priv fn asf_make_sample(mut st: MfCodecs1State, bytes: [u8], time: i64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if bytes.len() > std.u32.MAX.to_u64() { return .Err(MF_E_ASF_INVALIDDATA) }
     let s = match unwrap_host_ptr(MfCodecs1Host.mf_create_sample()) {
@@ -549,7 +552,8 @@ priv fn asf_make_sample(mut st: MfCodecs1State, bytes: [u8], time: i64) -> Resul
 }
 
 priv fn asf_frame_sample(mut st: MfCodecs1State, frame: AsfFrame, preroll: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let time = (frame.stamp.pts_ms.to_u64().cast_signed() - preroll.to_u64().cast_signed()) * 10_000i64
     let s = match asf_make_sample(mut st, frame.bytes.view_of(), time) {

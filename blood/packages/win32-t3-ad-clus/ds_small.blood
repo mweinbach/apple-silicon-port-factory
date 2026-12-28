@@ -14,7 +14,7 @@ namespace win32_t3_ad_clus
 // dsrole.dll
 // ---------------------------------------------------------------------------
 
-priv fn is_local_server(server_va: u64) -> bool needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn is_local_server(server_va: u64) -> bool needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if server_va == 0u64 { return true }
     let raw = read_wide_z(server_va, DEFAULT_MAX_STR_LEN)
     let trimmed = str_trim_start_byte(raw, '\\')
@@ -37,7 +37,7 @@ priv fn dsrole_get_primary_domain_info(
     server_va: u64,
     info_level: u32,
     buffer_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if buffer_out == 0u64 { return ERROR_INVALID_PARAMETER }
     write_null_out(buffer_out)
     if info_level < DSROLE_PRIMARY_DOMAIN_INFO_BASIC || info_level > DSROLE_OPERATION_STATE {
@@ -79,7 +79,7 @@ priv fn dsrole_get_primary_domain_info(
 
 priv const OPEN_QUERY_WINDOW_PARAMS_SIZE: u32 = 64u32
 
-priv fn cq_open_query_window(params_va: u64, data_obj_out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn cq_open_query_window(params_va: u64, data_obj_out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(data_obj_out)
     if params_va == 0u64 { return E_INVALIDARG }
     let cb = guest_rd_u32(params_va) ?? 0u32
@@ -91,7 +91,7 @@ priv fn create_common_query(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let .Some(va) = spawn_com_obj(mut st, .CommonQuery, 0u32, [IFACE_COMMONQUERY]) else { return E_OUTOFMEMORY }
     finalize_created(mut st, va, riid_va, out_va)
 }
@@ -101,7 +101,7 @@ priv fn dsquery_dll_get_class_object(
     clsid_va: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if clsid_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }
@@ -200,7 +200,7 @@ priv fn dispspec_set_server(
     server_va: u64,
     user_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(d) = dispspec_data_idx(st, this_va) else { return E_INVALIDARG }
     st.disp_specs[d].server = read_wide_z_opt(server_va, DEFAULT_MAX_STR_LEN)
     st.disp_specs[d].user = read_wide_z_opt(user_va, DEFAULT_MAX_STR_LEN)
@@ -214,7 +214,7 @@ priv fn dispspec_set_language_id(mut st: AdClusState, this_va: u64, lang: u16) -
     S_OK
 }
 
-priv fn write_friendly_hr(buffer: u64, cap: u64, friendly: str) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_friendly_hr(buffer: u64, cap: u64, friendly: str) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let needed = win32_rt_base.utf16_code_unit_len(friendly) + 1u64
     if cap < needed {
         let _ = guest_wr_u16(buffer, 0u16)
@@ -228,7 +228,7 @@ priv fn dispspec_get_friendly_class_name(
     object_va: u64,
     buffer: u64,
     size: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if object_va == 0u64 || buffer == 0u64 || size <= 0i32 { return E_INVALIDARG }
     let cls = read_wide_z(object_va, DEFAULT_MAX_STR_LEN)
     if cls.is_empty() { return E_INVALIDARG }
@@ -239,19 +239,19 @@ priv fn dispspec_get_friendly_attribute_name(
     name_va: u64,
     buffer: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 || buffer == 0u64 || size == 0u32 { return E_INVALIDARG }
     let attr = read_wide_z(name_va, DEFAULT_MAX_STR_LEN)
     if attr.is_empty() { return E_INVALIDARG }
     write_friendly_hr(buffer, size.to_u64(), friendly_attr_name_for(attr))
 }
 
-priv fn dispspec_is_class_container(object_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dispspec_is_class_container(object_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(cls) = read_wide_z_opt(object_va, DEFAULT_MAX_STR_LEN) else { return WIN32_FALSE }
     if is_container_class(cls) { WIN32_TRUE } else { WIN32_FALSE }
 }
 
-priv fn dispspec_get_attribute_ads_type(name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn dispspec_get_attribute_ads_type(name_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(attr) = read_wide_z_opt(name_va, DEFAULT_MAX_STR_LEN) else { return ADSTYPE_INVALID }
     attribute_adstype_for(attr)
 }
@@ -260,7 +260,7 @@ priv fn create_display_specifier(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let id = st.disp_specs.len().to_u32()
     st.disp_specs.push(DisplaySpecData { live: true, server: .None, user: .None, lang_id: 0x0409u16, flags: 0u32 })
     let .Some(va) = spawn_com_obj(mut st, .DisplaySpecifier, id, [IFACE_DISPSPEC]) else {
@@ -275,7 +275,7 @@ priv fn dsuiext_dll_get_class_object(
     clsid_va: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if clsid_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }
@@ -288,7 +288,7 @@ priv fn dsuiext_get_friendly_class_name(
     object_va: u64,
     buffer: u64,
     cch_buffer: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if object_va == 0u64 || buffer == 0u64 || cch_buffer == 0u32 { return E_POINTER }
     let cls = read_wide_z(object_va, DEFAULT_MAX_STR_LEN)
     write_friendly_hr(buffer, cch_buffer.to_u64(), friendly_class_name_for(cls))
@@ -313,7 +313,7 @@ priv fn picker_initialize(
     mut st: AdClusState,
     this_va: u64,
     init_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || init_va == 0u64 { return E_INVALIDARG }
     let .Some(d) = picker_data_idx(st, this_va) else { return E_INVALIDARG }
     let cb = guest_rd_u32(init_va) ?? 0u32
@@ -366,7 +366,7 @@ priv fn picker_invoke_dialog(
     st: AdClusState,
     this_va: u64,
     ppdo_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppdo_out == 0u64 { return E_POINTER }
     write_null_out(ppdo_out)
     let .Some(d) = picker_data_idx(st, this_va) else { return E_INVALIDARG }
@@ -378,7 +378,7 @@ priv fn create_object_picker(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let id = st.pickers.len().to_u32()
     st.pickers.push(ObjectPickerData {
         live: true
@@ -406,7 +406,7 @@ priv fn objsel_dll_get_class_object(
     clsid_va: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }

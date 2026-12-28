@@ -22,7 +22,7 @@ priv fn dispatch_internal_w25(
     mut st: WininetExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if id == 0u64 {
         // (url_va, wide_flag, out_buf_va, out_cap, out_need_va) -> Win32 status (0 = OK).
         // Packed layout in `out_buf_va`:
@@ -73,15 +73,15 @@ priv fn dispatch_internal_w25(
         let _ = guest_wr_u32(out_va + 20u64, cached.body.len().to_u32())
         let off = out_va + 24u64
         if !path_bytes.is_empty() {
-            let _ = (try port_guest_mem.write_from(off, path_bytes.view_of())).is_ok()
+            let _ = guest_write_slice(off, path_bytes.view_of())
             off += path_bytes.len()
         }
         if !cached.header.is_empty() {
-            let _ = (try port_guest_mem.write_from(off, cached.header.view_of())).is_ok()
+            let _ = guest_write_slice(off, cached.header.view_of())
             off += cached.header.len()
         }
         if !cached.body.is_empty() {
-            let _ = (try port_guest_mem.write_from(off, cached.body.view_of())).is_ok()
+            let _ = guest_write_slice(off, cached.body.view_of())
         }
         return .Some(0u64)
     }

@@ -257,7 +257,7 @@ priv fn dispatch_lo(
     mut st: DnsapiExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(dns_acquire_context_handle(mut st, low_u32(a.rcx), a.rdx, a.r8).to_u64())
         1u64 => .Some(dns_acquire_context_handle(mut st, low_u32(a.rcx), a.rdx, a.r8).to_u64())
@@ -347,7 +347,7 @@ priv fn dispatch_hi(
     mut st: DnsapiExtState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     match id {
         68u64 => .Some(local_modify_records_in_set(mut st, a.rcx, a.rdx, low_u32(a.r8), a.r9, a.arg(4u64), a.arg(5u64), DNS_CHARSET_UNICODE).to_u64())
         69u64 => .Some(dns_name_compare_ex_narrow(a.rcx, a.rdx).to_u64())
@@ -428,14 +428,44 @@ priv fn dispatch_hi(
 // Top-level uniform dispatch entry points
 // ---------------------------------------------------------------------------
 
+/// Dispatch dense export ID `0..136` using the active `DnsapiExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: DnsapiExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if id < 68u64 { dispatch_lo(mut st, id, a) } else { dispatch_hi(mut st, id, a) }
+}
+
 /// Dispatch dense export ID `0..136` using the active `DnsapiExtHost`.
 pub fn dispatch_by_id_with_host(
     mut st: DnsapiExtState,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch an export VA relative to `(base_va, stride)` with active `DnsapiExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: DnsapiExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
-    if id < 68u64 { dispatch_lo(mut st, id, a) } else { dispatch_hi(mut st, id, a) }
+    if base_va == DISPATCH_BASE && stride == DISPATCH_STRIDE {
+        if internal_w25_id(va) is .Some(iid) {
+            return dispatch_internal_w25(mut st, iid, a)
+        }
+    }
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
 }
 
 /// Dispatch an export VA relative to `(base_va, stride)` with active `DnsapiExtHost`.
@@ -446,14 +476,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
-    if st.destroyed { return .None }
-    if base_va == DISPATCH_BASE && stride == DISPATCH_STRIDE {
-        if internal_w25_id(va) is .Some(iid) {
-            return dispatch_internal_w25(mut st, iid, a)
-        }
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base_va, stride, va, a)
     }
-    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
 }
 
 /// Dispatch an export VA at `(base_va, stride)` using `DnsapiExtHost.Unavailable`.
@@ -469,13 +494,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` with active `DnsapiExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: DnsapiExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` with active `DnsapiExtHost`.
 pub fn dispatch_va_with_host(
     mut st: DnsapiExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` using `DnsapiExtHost.Unavailable`.

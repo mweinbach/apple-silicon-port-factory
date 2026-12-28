@@ -31,7 +31,7 @@ priv fn t_free_slab(va: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn t_write_stack(va: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_stack(va: u64, vals: [u64]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..vals.len() {
         wr_u64_raw(va + i * 8u64, vals[i])
     }
@@ -65,7 +65,7 @@ priv fn t_call_com(
     slot: u64,
     a1: u64, a2: u64, a3: u64,
     stack_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let vtbl = rd_u64_raw(iface_va)
     let fn_va = rd_u64_raw(vtbl + slot * 8u64)
     let .Some(r) = dispatch_va_with_host(mut state, fn_va, Win64Args.from_regs(iface_va, a1, a2, a3, stack_va)) else {
@@ -87,7 +87,7 @@ priv fn t_bih_rgb(w: i32, h: i32, bpp: u16, comp: u32, img: u32) -> BitmapInfoHe
     }
 }
 
-priv fn t_rd_guid(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_guid(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let g = Guid16 {}
     for i in 0u64..16u64 {
         g.bytes[i] = rd_u8_raw(va + i)
@@ -96,7 +96,7 @@ priv fn t_rd_guid(va: u64) -> Guid16 needs { port_guest_mem.GuestMemSys } {
 }
 
 test "registration contract ordinals data exports and lifecycle" {
-    provide { port_guest_mem.GuestMemSys, DshowVfw2Host.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DshowVfw2Host.Unavailable } {
         assert DISPATCH_BASE == 0xFFFF_4000_9800_0000u64
         assert DISPATCH_STRIDE == 16u64
         assert EXPORT_COUNT == 136u64
@@ -257,7 +257,7 @@ test "registration contract ordinals data exports and lifecycle" {
 }
 
 test "ksuser all eight exports parameter validation and errors" {
-    provide { port_guest_mem.GuestMemSys, DshowVfw2Host.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DshowVfw2Host.Unavailable } {
         let .Ok(state) = try new() else {
             assert false
             return
@@ -301,7 +301,7 @@ test "ksuser all eight exports parameter validation and errors" {
 }
 
 test "msrle32 iyuv32 ir5032 and msvidc32 codec drivers" {
-    provide { port_guest_mem.GuestMemSys, DshowVfw2Host.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DshowVfw2Host.Unavailable } {
         let .Ok(state) = try new() else {
             assert false
             return
@@ -428,7 +428,7 @@ test "msrle32 iyuv32 ir5032 and msvidc32 codec drivers" {
 }
 
 test "ksproxy ax class factory refcounts and ks helpers" {
-    provide { port_guest_mem.GuestMemSys, DshowVfw2Host.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DshowVfw2Host.Unavailable } {
         let .Ok(state) = try new() else {
             assert false
             return
@@ -490,7 +490,7 @@ test "ksproxy ax class factory refcounts and ks helpers" {
 }
 
 test "msvfw32 standalone vcm drawdib stretchdib and mciwnd" {
-    provide { port_guest_mem.GuestMemSys, DshowVfw2Host.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DshowVfw2Host.Unavailable } {
         let .Ok(state) = try new() else {
             assert false
             return
@@ -573,7 +573,7 @@ test "msvfw32 standalone vcm drawdib stretchdib and mciwnd" {
 }
 
 test "qcap mci and avifil32 standalone contracts" {
-    provide { port_guest_mem.GuestMemSys, DshowVfw2Host.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DshowVfw2Host.Unavailable } {
         let .Ok(state) = try new() else {
             assert false
             return

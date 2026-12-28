@@ -40,7 +40,7 @@ priv fn dispatch_dmo_wrapper(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 1u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
         if slot == 1u64 || slot == 2u64 { return 0u64 }
@@ -73,7 +73,7 @@ priv fn asf_file_source_load(
     id: u32,
     psz_file_name: u64,
     pmt: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if psz_file_name == 0u64 { return E_POINTER }
     let win_path = read_wide_z(psz_file_name)
     if !DshowVfw1Host.file_is_regular(win_path) { return VFW_E_NOT_FOUND }
@@ -117,7 +117,7 @@ priv fn asf_file_source_get_cur_file(
     id: u32,
     ppsz: u64,
     pmt: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if ppsz == 0u64 { return E_POINTER }
     write_null_out(ppsz)
     let .Some(f) = state.filters.get_view(id) else { return E_INVALIDARG }
@@ -147,7 +147,7 @@ priv fn instantiate_qasf(
     cid: u32,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let is_dmo = if cid == QA_DMO_WRAPPER {
         true
     } else if cid == QA_WM_ASF_READER {
@@ -193,7 +193,7 @@ priv fn dispatch_dvd_ctrl2(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 1u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
         else if slot == 13u64 || slot == 14u64 || slot == 25u64 { write_null_out(a.r9) }
@@ -304,7 +304,7 @@ priv fn dispatch_dvd_info2(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 2u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
         if slot == 1u64 || slot == 2u64 { return 0u64 }
@@ -371,7 +371,7 @@ priv fn create_dvd_navigator(
     mut state: DshowVfw1State,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER, id, [VT_BASE_FILTER_BASE, VT_DVD_CTRL2_BASE, VT_DVD_INFO2_BASE]) else {
         return E_OUTOFMEMORY
@@ -401,7 +401,7 @@ priv fn create_dvd_navigator(
 priv fn dgb_ensure_graph(
     mut state: DshowVfw1State,
     id: u32,
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if state.dvd_graphs.lookup(id) is .Some(dg) {
         if dg.graph != 0u64 && dg.navigator != 0u64 {
             return .Ok((dg.graph, dg.navigator))
@@ -444,7 +444,7 @@ priv fn dispatch_dvd_graph(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_DVD_GRAPH, 0u32) else {
         if slot == 0u64 || slot == 4u64 { write_null_out(a.r8) }
         else if slot == 3u64 { write_null_out(a.rdx) }
@@ -540,7 +540,7 @@ priv fn instantiate_qdvd(
     cid: u32,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if cid == QD_DVD_GRAPH {
         let id = alloc_id(mut state)
         let .Some(bva) = alloc_com_faces(mut state, KIND_DVD_GRAPH, id, [VT_DVD_GRAPH_BASE]) else {

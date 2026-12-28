@@ -61,7 +61,7 @@ priv fn save_render_unlocked(
     class: Guid16,
     callback: u64,
     pairs: Vec<(u64, u64)>,
-) -> Option<Result<(), i32>> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+) -> Option<Result<(), i32>> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease, win32_rt_base.GuestIo } {
     let .Some(state) = DshowVfw2StateLease.take() else { return .None }
     if state.destroyed { DshowVfw2StateLease.put(move state); return .None }
     let items: Vec<RenderItem> = []
@@ -350,7 +350,7 @@ priv fn save_vector_unlocked(
     streams_va: u64,
     opts_va: u64,
     stride: u64,
-) -> DshowVfw2UnlockedResult needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+) -> DshowVfw2UnlockedResult needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease, win32_rt_base.GuestIo } {
     if count <= 0i32 || streams_va == 0u64 || opts_va == 0u64 || name_va == 0u64 {
         return .Handled(i32_to_rax(AVIERR_BADPARAM))
     }
@@ -381,14 +381,14 @@ priv fn save_vector_unlocked(
     }
 }
 
-priv fn dshow_scratch_alloc_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+priv fn dshow_scratch_alloc_u(bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2StateLease } {
     let .Some(st) = DshowVfw2StateLease.take() else { return 0u64 }
     let p = scratch_alloc(mut st, bytes)
     DshowVfw2StateLease.put(move st)
     p
 }
 
-priv fn dshow_scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+priv fn dshow_scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2StateLease } {
     if va == 0u64 { return }
     if DshowVfw2StateLease.take() is .Some(st) {
         scratch_free(mut st, va)
@@ -398,7 +398,7 @@ priv fn dshow_scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, DshowV
 
 priv fn dshow_com_call_u(
     obj: u64, slot: u64, a1: u64, a2: u64, a3: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease, win32_rt_base.GuestIo } {
     if obj == 0u64 { return E_NOTIMPL }
     let .Some(vtbl) = safe_read_u64(obj) else { return E_NOTIMPL }
     if vtbl == 0u64 { return E_NOTIMPL }
@@ -422,7 +422,8 @@ priv fn dshow_custom_lookup_u(file: u64) -> Option<u64> needs { DshowVfw2StateLe
 }
 
 priv fn custom_file_stream_u(file: u64, out: u64, kind: u32, ordinal: i32) -> DshowVfw2UnlockedResult needs {
-    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
     if out == 0u64 { return .Handled(i32_to_rax(AVIERR_BADPARAM)) }
@@ -445,7 +446,8 @@ priv fn custom_file_stream_u(file: u64, out: u64, kind: u32, ordinal: i32) -> Ds
 }
 
 priv fn custom_file_create_stream_u(file: u64, out: u64, info: u64, wide: bool) -> DshowVfw2UnlockedResult needs {
-    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
     if out == 0u64 || info == 0u64 { return .Handled(i32_to_rax(AVIERR_BADPARAM)) }
@@ -483,7 +485,8 @@ priv fn custom_file_create_stream_u(file: u64, out: u64, info: u64, wide: bool) 
 }
 
 priv fn custom_file_invoke_u(file: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> DshowVfw2UnlockedResult needs {
-    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
     let _ = dshow_com_call_u(h, 1u64, 0u64, 0u64, 0u64)
@@ -493,7 +496,8 @@ priv fn custom_file_invoke_u(file: u64, slot: u64, a1: u64, a2: u64, a3: u64) ->
 }
 
 priv fn custom_file_info_u(file: u64, out: u64, cap: i32, wide: bool) -> DshowVfw2UnlockedResult needs {
-    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
     if wide {
@@ -521,7 +525,8 @@ priv fn custom_file_info_u(file: u64, out: u64, cap: i32, wide: bool) -> DshowVf
 }
 
 priv fn custom_file_persist_u(file: u64, slot: u64, a1: u64, a2: u64) -> DshowVfw2UnlockedResult needs {
-    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(h) = dshow_custom_lookup_u(file) else { return .Fallback }
     let sc = dshow_scratch_alloc_u(24u64)
@@ -541,7 +546,8 @@ priv fn custom_file_persist_u(file: u64, slot: u64, a1: u64, a2: u64) -> DshowVf
 }
 
 priv fn custom_file_release_u(pfile: u64) -> DshowVfw2UnlockedResult needs {
-    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease
+    port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = DshowVfw2StateLease.take() else { return .StateUnavailable }
     if st.destroyed { DshowVfw2StateLease.put(move st); return .Fallback }
@@ -567,11 +573,12 @@ priv fn custom_file_release_u(pfile: u64) -> DshowVfw2UnlockedResult needs {
 }
 
 /// Dispatch `AVISave{,A,W,V,VA,VW}` and custom `IAVIFile` callbacks without
-/// holding `DshowVfw2State` across guest re-entry or VFS file commits.
-pub fn try_dispatch_unlocked(
+/// holding `DshowVfw2State` across guest re-entry or VFS file commits,
+/// routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> DshowVfw2UnlockedResult needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+) -> DshowVfw2UnlockedResult needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease, win32_rt_base.GuestIo } {
     if decode_subband_slot(DISPATCH_BASE, COM_AVI_BASE_OFFSET, DISPATCH_STRIDE, COM_AVI_SLOT_COUNT, va) is .Some(slot) {
         let s = slot.to_u64()
         if s < COM_AVI_PERSIST_OFF {
@@ -638,5 +645,16 @@ pub fn try_dispatch_unlocked(
             save_vector_unlocked(a.rcx, id == 24u32, a.rdx, a.r8, a.i32(3u64), a.arg(4u64), a.arg(5u64), 1u64)
         }
         _ => .Fallback
+    }
+}
+
+/// Dispatch `AVISave{,A,W,V,VA,VW}` and custom `IAVIFile` callbacks under
+/// `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> DshowVfw2UnlockedResult needs { port_guest_mem.GuestMemSys, DshowVfw2Host, DshowVfw2StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

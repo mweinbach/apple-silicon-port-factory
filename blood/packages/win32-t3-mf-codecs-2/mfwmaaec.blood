@@ -135,7 +135,7 @@ priv fn aec_apply_vad(feature_mode: bool, feat_vad: u32, mut pcm: Vec<u8>) {
 
 // --- Inner & outer (aggregating) IUnknown ---
 
-priv fn aec_inner_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn aec_inner_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid(riid) else { return E_POINTER }
@@ -169,7 +169,7 @@ priv fn aec_inner_release(mut st: MfCodecs2State, id: u32) -> u64 needs { port_g
     0u64
 }
 
-priv fn aec_outer_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn aec_outer_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid(riid) else { return E_POINTER }
@@ -181,19 +181,19 @@ priv fn aec_outer_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -
     }
 }
 
-priv fn aec_outer_add_ref(mut st: MfCodecs2State, e: ComEntry) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn aec_outer_add_ref(mut st: MfCodecs2State, e: ComEntry) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let outer = if st.aecs.get_view(e.id) is .Some(o) { o.outer_va } else { return 0u64 }
     if outer == e.base { return aec_inner_add_ref(mut st, e.id) }
     com_add_ref_ret(mut st, outer).to_u64()
 }
 
-priv fn aec_outer_release(mut st: MfCodecs2State, e: ComEntry) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn aec_outer_release(mut st: MfCodecs2State, e: ComEntry) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let outer = if st.aecs.get_view(e.id) is .Some(o) { o.outer_va } else { return 0u64 }
     if outer == e.base { return aec_inner_release(mut st, e.id) }
     com_release_ret(mut st, outer).to_u64()
 }
 
-pub fn dispatch_aec_unk_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_aec_unk_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_AEC) else {
         if slot == 0u32 { write_null_out(a.r8) }
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -209,7 +209,7 @@ pub fn dispatch_aec_unk_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) ->
 
 // --- PCM media type helpers ---
 
-priv fn aec_validate_dmo_pcm(pmt: u64) -> Result<AecAudioFmt, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn aec_validate_dmo_pcm(pmt: u64) -> Result<AecAudioFmt, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pmt == 0u64 { return .Err(E_POINTER) }
     let maj = read_guid(pmt) ?? GUID_ZERO
     let sub = read_guid(pmt + 16u64) ?? GUID_ZERO
@@ -232,7 +232,7 @@ priv fn aec_validate_dmo_pcm(pmt: u64) -> Result<AecAudioFmt, i32> needs { port_
     .Ok(AecAudioFmt { channels: ch, sample_rate: sr, bits_per_sample: bits, block_align: ba, avg_bytes_per_sec: avg })
 }
 
-priv fn aec_write_dmo_pcm(pmt: u64, fmt: AecAudioFmt) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn aec_write_dmo_pcm(pmt: u64, fmt: AecAudioFmt) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if pmt == 0u64 { return E_POINTER }
     let buf = match MfCodecs2Host.co_task_mem_alloc(WAVEFORMATEX_SIZE) {
         .Handled(p) => if p == 0u64 { return E_OUTOFMEMORY } else { p }
@@ -256,7 +256,7 @@ priv fn aec_write_dmo_pcm(pmt: u64, fmt: AecAudioFmt) -> i32 needs { port_guest_
     S_OK
 }
 
-priv fn aec_create_mf_pcm(mut st: MfCodecs2State, fmt: AecAudioFmt) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn aec_create_mf_pcm(mut st: MfCodecs2State, fmt: AecAudioFmt) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let mt = match unwrap_host_ptr(MfCodecs2Host.mf_create_media_type()) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
     let _ = com_attr_set_guid(mut st, mt, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO)
     let _ = com_attr_set_guid(mut st, mt, MF_MT_SUBTYPE, MF_AUDIO_FORMAT_PCM)
@@ -270,7 +270,7 @@ priv fn aec_create_mf_pcm(mut st: MfCodecs2State, fmt: AecAudioFmt) -> Result<u6
     .Ok(mt)
 }
 
-priv fn aec_parse_mf_pcm(mut st: MfCodecs2State, mt: u64) -> Result<AecAudioFmt, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn aec_parse_mf_pcm(mut st: MfCodecs2State, mt: u64) -> Result<AecAudioFmt, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if mt == 0u64 { return .Err(E_POINTER) }
     let .Some(maj) = com_attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
     let .Some(sub) = com_attr_get_guid(mut st, mt, MF_MT_SUBTYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
@@ -292,7 +292,7 @@ priv fn aec_parse_mf_pcm(mut st: MfCodecs2State, mt: u64) -> Result<AecAudioFmt,
 
 // --- IMFTransform (26 slots) ---
 
-pub fn dispatch_aec_mft_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_aec_mft_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if slot == 8u32 { write_null_out(a.rdx); return hr_to_rax(E_NOTIMPL) }
     if slot == 9u32 || slot == 10u32 { write_null_out(a.r8); return hr_to_rax(E_NOTIMPL) }
     if slot == 5u32 || slot == 11u32 || slot == 12u32 || slot == 21u32 || slot == 22u32 { return hr_to_rax(E_NOTIMPL) }
@@ -489,7 +489,7 @@ pub fn dispatch_aec_mft_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) ->
 
 // --- IMediaObject (24 slots) ---
 
-pub fn dispatch_aec_dmo_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_aec_dmo_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if slot == 12u32 || slot == 14u32 || slot == 15u32 || slot == 23u32 { return hr_to_rax(E_NOTIMPL) }
     if slot == 17u32 { return hr_to_rax(S_OK) }
     let .Some(e) = lookup_com(st, a.rcx, KIND_AEC) else {
@@ -694,7 +694,7 @@ priv fn aec_parse_i4(pv: PropVariantRaw) -> Result<u32, i32> {
     .Ok((pv.val1 & 0xFFFF_FFFFu64).to_u32())
 }
 
-pub fn dispatch_aec_props_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_aec_props_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if slot == 7u32 { return hr_to_rax(E_NOTIMPL) }
     let .Some(e) = lookup_com(st, a.rcx, KIND_AEC) else {
         if slot == 0u32 { write_null_out(a.r8) }
@@ -757,7 +757,7 @@ pub fn dispatch_aec_props_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) 
     }
 }
 
-pub fn dispatch_aec_cf_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_aec_cf_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if slot == 3u32 && a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
     let .Some(e) = lookup_com(st, a.rcx, KIND_AEC_CF) else {
         if slot == 3u32 { write_null_out(a.r9) }
@@ -830,7 +830,7 @@ pub fn aec_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_POINTER }

@@ -127,7 +127,7 @@ priv fn copy_slice_to_guest(
     packet: [u8],
     start: u64,
     len: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len == 0u64 { return }
     let tmp = std.bytes.Bytes.with_capacity(len)
     for k in start..(start + len) { tmp.push_byte(packet[k]) }
@@ -142,7 +142,7 @@ priv fn extract_wire_rdata(
     rtype: u16,
     charset: u32,
     rec: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rrend = rdata_start + rdlen
     let pos = rdata_start
     let hdr = rd_hdr(rec)
@@ -327,7 +327,7 @@ priv fn extract_one_wire_record(
     mut pos: u64,
     section: u32,
     charset: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let end = packet.len()
     let .Some((name, p_init)) = parse_wire_name_bounded(packet, end, pos, true) else {
         return .Err(DNS_ERROR_BAD_PACKET)
@@ -375,7 +375,7 @@ pub fn extract_records_from_packet(
     mut st: DnsapiExtState,
     packet: [u8],
     charset: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if packet.len() < DNS_MESSAGE_BUFFER_MIN_SIZE { return .Err(ERR_INVALID_PARAMETER) }
     let flags1 = packet[2]
     let is_response = (flags1 & 0x80u8) != 0u8
@@ -434,7 +434,7 @@ priv fn extract_message_records_impl(
     len: u16,
     charset: u32,
     result_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let blen = len.to_u64()
     if buffer == 0u64 || result_va == 0u64 || blen < DNS_MESSAGE_BUFFER_MIN_SIZE
         || !guest_ok(buffer, blen, false) || !guest_ok(result_va, 8u64, true)
@@ -456,7 +456,7 @@ pub fn dns_extract_records_from_message_utf8(
     buffer: u64,
     len: u16,
     result_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     extract_message_records_impl(mut st, buffer, len, DNS_CHARSET_UTF8, result_va)
 }
 
@@ -465,7 +465,7 @@ pub fn dns_extract_records_from_message_w(
     buffer: u64,
     len: u16,
     result_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     extract_message_records_impl(mut st, buffer, len, DNS_CHARSET_UNICODE, result_va)
 }
 
@@ -504,7 +504,7 @@ priv fn write_wire_question(
     qtype: u16,
     xid: u16,
     recurse: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 || name_va == 0u64 || !guest_ok(size_va, 4u64, false) || !guest_ok(size_va, 4u64, true) {
         return 0u32
     }
@@ -530,7 +530,7 @@ pub fn dns_write_question_to_buffer_utf8(
     qtype: u16,
     xid: u16,
     recurse: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     write_wire_question(buffer, size_va, name_va, false, qtype, xid, recurse)
 }
 
@@ -541,6 +541,6 @@ pub fn dns_write_question_to_buffer_w(
     qtype: u16,
     xid: u16,
     recurse: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     write_wire_question(buffer, size_va, name_va, true, qtype, xid, recurse)
 }

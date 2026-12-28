@@ -54,6 +54,7 @@ priv fn clone_u8_vec(src: [u8]) -> Vec<u8> {
 priv fn ft_read_lsa_ustr(va: u64) -> Result<Vec<u16>, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(length) = guest_rd_u16(va) else { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(max_len) = guest_rd_u16(va + 2u64) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -77,6 +78,7 @@ priv fn ft_read_lsa_ustr(va: u64) -> Result<Vec<u16>, u32> needs {
 priv fn ft_read_sid(va: u64) -> Result<Vec<u8>, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 || !readable(va, 8u64, 1u64) {
         return .Err(ERROR_INVALID_PARAMETER)
@@ -96,6 +98,7 @@ priv fn ft_read_sid(va: u64) -> Result<Vec<u8>, u32> needs {
 priv fn ft_read_info(info_va: u64) -> Result<Vec<FtRecord>, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if !readable(info_va, 16u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(count32) = guest_rd_u32(info_va) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -264,6 +267,7 @@ priv fn ft_merge_records(
 
 priv fn ft_push_wide(mut p: NetBufPacker, units: [u16]) -> Result<LsaUstrRaw, u32> needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     if units.is_empty() { return .Ok(LsaUstrRaw {}) }
     let len_b = units.len() * 2u64
@@ -280,7 +284,7 @@ priv fn ft_push_wide(mut p: NetBufPacker, units: [u16]) -> Result<LsaUstrRaw, u3
     .Ok(LsaUstrRaw { length: len_b.to_u16(), maximum_length: max_b.to_u16(), buffer: raw_va })
 }
 
-priv fn ft_wr_lsa_ustr(va: u64, u: LsaUstrRaw) needs { port_guest_mem.GuestMemSys } {
+priv fn ft_wr_lsa_ustr(va: u64, u: LsaUstrRaw) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u16(va, u.length)
     let _ = guest_wr_u16(va + 2u64, u.maximum_length)
     let _ = guest_wr_u64(va + 8u64, u.buffer)
@@ -289,6 +293,7 @@ priv fn ft_wr_lsa_ustr(va: u64, u: LsaUstrRaw) needs { port_guest_mem.GuestMemSy
 priv fn ft_pack_merged(mut st: NetApi32BState, records: [FtRecord]) -> Result<u64, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     let count = records.len()
     let header_bytes = 16u64
@@ -415,7 +420,7 @@ pub fn op_ds_merge_forest_trust_information_w(
     new_info_va: u64,
     old_info_va: u64,
     merged_info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(merged_info_va, 1u64, 8u64) {
         return ERROR_INVALID_PARAMETER
     }

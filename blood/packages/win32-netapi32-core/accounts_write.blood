@@ -21,7 +21,7 @@ priv struct GroupEdit {
 
 priv fn required_wide_name(
     va: u64,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let .Ok(name) = read_storage_wide(va) else { return .Err(ERROR_INVALID_PARAMETER) }
     if name.is_empty() { return .Err(ERROR_INVALID_PARAMETER) }
     .Ok(name)
@@ -124,7 +124,7 @@ priv fn read_group_name_list(
     level: u32,
     buf_va: u64,
     count: u32,
-) -> Result<Vec<str>, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<Vec<str>, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let stride: u64 = if level == 0u32 { 8u64 } else if level == 1u32 { 16u64 } else { return .Err(ERROR_INVALID_LEVEL) }
     let .Some(size) = checked_mul(count.to_u64(), stride) else { return .Err(ERROR_INVALID_PARAMETER) }
     if size > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_PARAMETER) }
@@ -148,7 +148,7 @@ priv fn change_group_users_one(
     group_va: u64,
     user_va: u64,
     add: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let gname = match required_wide_name(group_va) {
         .Ok(n) => n
@@ -192,7 +192,7 @@ pub fn api_net_group_add_user(
     server_va: u64,
     group_va: u64,
     user_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     change_group_users_one(mut state, server_va, group_va, user_va, true)
 }
 
@@ -201,7 +201,7 @@ pub fn api_net_group_del_user(
     server_va: u64,
     group_va: u64,
     user_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     change_group_users_one(mut state, server_va, group_va, user_va, false)
 }
 
@@ -212,7 +212,7 @@ pub fn api_net_group_set_users(
     level: u32,
     buf_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let gname = match required_wide_name(group_va) {
         .Ok(n) => n
@@ -270,7 +270,7 @@ pub fn api_net_user_set_groups(
     level: u32,
     buf_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let uname = match required_wide_name(user_va) {
         .Ok(n) => n
@@ -323,7 +323,7 @@ priv fn parse_group_info(
     row_va: u64,
     is_add: bool,
     field_va: u64,
-) -> Result<(Option<str>, Option<str>), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<(Option<str>, Option<str>), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if field_va != 0u64 {
         if !mem_writable(field_va, 4u64) { return .Err(ERROR_INVALID_PARAMETER) }
         let _ = guest_write_u32(field_va, 0u32)
@@ -378,7 +378,7 @@ pub fn api_net_group_add(
     level: u32,
     row_va: u64,
     field_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let (name_opt, comment_opt) = match parse_group_info(level, row_va, true, field_va) {
         .Ok(p) => p
@@ -401,7 +401,7 @@ pub fn api_net_group_set_info(
     level: u32,
     row_va: u64,
     field_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let prev = match required_wide_name(current_va) {
         .Ok(n) => n
@@ -435,7 +435,7 @@ pub fn api_net_group_del(
     mut state: NetApi32CoreState,
     server_va: u64,
     name_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let name = match required_wide_name(name_va) {
         .Ok(n) => n
@@ -483,7 +483,7 @@ priv fn resolve_alias_member_rid(
     machine: str,
     users: [HostSamRidName],
     groups: [HostSamGroup],
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if level == 3u32 {
         let full = required_wide_name(ptr_va)?
         let name: str = match split_once_backslash(full) {
@@ -523,7 +523,7 @@ priv fn change_alias_members_slice(
     level: u32,
     ptrs: [u64],
     op: MemberChange,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let name = match required_wide_name(group_va) {
         .Ok(n) => n
@@ -596,7 +596,7 @@ priv fn change_alias_members_guest(
     members_va: u64,
     count: u32,
     op: MemberChange,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     if required_wide_name(group_va) is .Err(e) { return e }
     if level != 0u32 && level != 3u32 { return ERROR_INVALID_LEVEL }
@@ -619,7 +619,7 @@ pub fn api_net_local_group_add_member(
     server_va: u64,
     group_va: u64,
     sid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let one: [u64; 1] = [sid_va]
     change_alias_members_slice(mut state, server_va, group_va, 0u32, one, .Add)
 }
@@ -629,7 +629,7 @@ pub fn api_net_local_group_del_member(
     server_va: u64,
     group_va: u64,
     sid_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let one: [u64; 1] = [sid_va]
     change_alias_members_slice(mut state, server_va, group_va, 0u32, one, .Remove)
 }
@@ -641,7 +641,7 @@ pub fn api_net_local_group_add_members(
     level: u32,
     members_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     change_alias_members_guest(mut state, server_va, group_va, level, members_va, count, .Add)
 }
 
@@ -652,7 +652,7 @@ pub fn api_net_local_group_del_members(
     level: u32,
     members_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     change_alias_members_guest(mut state, server_va, group_va, level, members_va, count, .Remove)
 }
 
@@ -663,7 +663,7 @@ pub fn api_net_local_group_set_members(
     level: u32,
     members_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     change_alias_members_guest(mut state, server_va, group_va, level, members_va, count, .Replace)
 }
 
@@ -676,7 +676,7 @@ priv fn read_opt_user_wide(
     limit: u64,
     parm_err_va: u64,
     field: u32,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Ok("") }
     let .Ok(s) = read_storage_wide(va) else { return .Err(parameter_error(parm_err_va, field)) }
     if win32_rt_base.utf16_code_unit_len(s) > limit {
@@ -702,7 +702,7 @@ priv fn read_user_patch(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> Result<UserPatch, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<UserPatch, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let p = UserPatch { kind: level, s0: "", s1: "", s2: "", s3: "", s4: "", s5: "", s6: "", u0: 0u32, u1: 0u32 }
     if level == 0u32 {
         if !mem_readable(buf_va, 8u64) { return .Err(parameter_error(parm_err_va, 1u32)) }
@@ -762,7 +762,7 @@ pub fn api_net_user_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if user_va == 0u64 || buf_va == 0u64 || (parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64)) {
         return ERROR_INVALID_PARAMETER
     }
@@ -824,7 +824,7 @@ pub fn get_user_modals(
     mut state: NetApi32CoreState,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let m = state.user_modals
     if level == 0u32 {
         let p = match NetBufPacker.alloc(mut state, 20u64, 20u64) {
@@ -857,7 +857,7 @@ pub fn api_net_user_modals_set(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || (parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64)) {
         return ERROR_INVALID_PARAMETER
     }

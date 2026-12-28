@@ -22,7 +22,8 @@ priv fn assert_hr(rax: Option<u64>, want: i32) {
 }
 
 priv fn call_vtbl(mut st: MfCodecs1State, obj: u64, slot: u32, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let .Some(vtbl) = guest_rd_u64(obj) else { assert(false); return 0u64 }
     let .Some(fn_va) = guest_rd_u64(vtbl + slot.to_u64() * 8u64) else { assert(false); return 0u64 }
@@ -37,7 +38,7 @@ priv fn call_vtbl(mut st: MfCodecs1State, obj: u64, slot: u32, a1: u64, a2: u64,
     res
 }
 
-priv fn write_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn write_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = win32_rt_base.utf8_to_utf16_units(s)
     for i in 0u64..u.len() { let _ = guest_wr_u16(addr + i * 2u64, u[i]) }
     let _ = guest_wr_u16(addr + u.len() * 2u64, 0u16)
@@ -124,7 +125,7 @@ test "registration_preserves_concrete_and_upgrades_stub_and_forward" {
 }
 
 test "msdmo_media_type_guid_and_registry" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = MfCodecs1State.new()
         let page = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
         assert(page != 0u64)
@@ -209,7 +210,7 @@ test "msdmo_media_type_guid_and_registry" {
 }
 
 test "wmp_player_xmm_and_ordinals" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = MfCodecs1State.new()
         let page = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
 
@@ -344,7 +345,7 @@ test "asf_packet_roundtrip_and_unavailable_fail_closed" {
     assert_eq_u64(adts[0u64].to_u64(), 0xFFu64)
 
     // Default host (.Unavailable) fails closed on MFT creation & CVIDEOfilter stubs.
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = MfCodecs1State.new()
         let page = (try port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)).ok() ?? 0u64
         let _ = guest_wr_u32(page, 99u32)

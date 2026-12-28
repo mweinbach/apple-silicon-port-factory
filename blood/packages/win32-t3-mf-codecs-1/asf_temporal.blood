@@ -469,7 +469,8 @@ priv fn asf_index_parse(layout: AsfIdxLayout, bytes: [u8]) -> Result<AsfTemporal
 // ---------------------------------------------------------------------------
 
 priv fn idx_load_layout(mut st: MfCodecs1State, info_va: u64) -> Result<AsfIdxLayout, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if info_va == 0u64 { return .Err(E_INVALIDARG) }
     let bytes = if lookup_com(st, info_va, KIND_ASF_CONTENT_INFO) is .Some(ce) {
@@ -508,7 +509,8 @@ priv fn idx_load_layout(mut st: MfCodecs1State, info_va: u64) -> Result<AsfIdxLa
 }
 
 priv fn idx_open_reader_len(mut st: MfCodecs1State, bs: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let caps = match bs_get_caps(mut st, bs) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     if (caps & MFBYTESTREAM_IS_SEEKABLE) == 0u32 { return .Err(MF_E_BYTESTREAM_NOT_SEEKABLE) }
@@ -518,7 +520,7 @@ priv fn idx_open_reader_len(mut st: MfCodecs1State, bs: u64) -> Result<u64, i32>
     .Ok(len)
 }
 
-priv fn read_idx_ident(ptr: u64) -> Option<(port_bytes.Guid, u16)> needs { port_guest_mem.GuestMemSys } {
+priv fn read_idx_ident(ptr: u64) -> Option<(port_bytes.Guid, u16)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .None }
     let .Some(g) = read_guid(ptr) else { return .None }
     let .Some(s) = guest_rd_u16(ptr + 16u64) else { return .None }
@@ -532,7 +534,8 @@ priv fn idx_check_writing(obj: AsfIndexerObj) -> i32 {
 }
 
 priv fn dispatch_asf_indexer_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => {

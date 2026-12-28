@@ -30,7 +30,7 @@ priv fn custom_allocate_unlocked(
     size: u64,
     netinfo: bool,
     output: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = DnsapiExtStateLease.take() else { return 0u64 }
     if st.destroyed {
         DnsapiExtStateLease.put(move st)
@@ -164,7 +164,8 @@ priv fn dispatch_service_notifications_unlocked() needs {
 }
 
 priv fn dns_allocate_record_unlocked(w_buffer_length: u16) -> DnsapiExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let size = max_u64(DNS_RECORD_HEADER_SIZE + w_buffer_length.to_u64(), DNS_RECORD_MIN_SIZE)
     let rec = custom_allocate_unlocked(size, false, 0u64)
@@ -188,7 +189,8 @@ priv fn dns_async_register_host_addrs_unlocked(
     a: Win64Args,
     kind: StrKind,
 ) -> DnsapiExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -207,7 +209,8 @@ priv fn dns_async_register_host_addrs_unlocked(
 }
 
 priv fn dns_dhcp_srv_register_host_name_unlocked(a: Win64Args) -> DnsapiExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let saved = get_last_err()
     let pfn_cb = a.arg(4u64)
@@ -241,7 +244,8 @@ priv fn dns_find_authoritative_zone_unlocked(
     p_server_list: u64,
     pp_query_results: u64,
 ) -> DnsapiExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -273,7 +277,8 @@ priv fn dns_find_authoritative_zone_unlocked(
 }
 
 priv fn dns_free_unlocked(data: u64, free_type: u32, check_owned: bool) -> DnsapiExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if data == 0u64 { return .Handled(0u64) }
     let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
@@ -292,7 +297,8 @@ priv fn dns_free_unlocked(data: u64, free_type: u32, check_owned: bool) -> Dnsap
 }
 
 priv fn dns_notify_resolver_unlocked() -> DnsapiExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = DnsapiExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -320,12 +326,13 @@ priv fn dns_notify_resolver_unlocked() -> DnsapiExtUnlockedResult needs {
     .Handled(0u64)
 }
 
-/// Dispatch callback-invoking `win32_dnsapi_ext` tokens with `DnsapiExtStateLease`.
-pub fn try_dispatch_unlocked(
+/// Dispatch callback-invoking `win32_dnsapi_ext` tokens with `DnsapiExtStateLease`
+/// and `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> DnsapiExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease, win32_rt_base.GuestIo
 } {
     if internal_w25_id(va) is .Some(iid) {
         if iid == 1u64 {
@@ -347,5 +354,17 @@ pub fn try_dispatch_unlocked(
         36u64 => dns_free_unlocked(a.rcx, low_u32(a.rdx), false)
         76u64 => dns_notify_resolver_unlocked()
         _ => .Fallback
+    }
+}
+
+/// Dispatch callback-invoking `win32_dnsapi_ext` tokens under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> DnsapiExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, DnsapiExtHost, DnsapiExtStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

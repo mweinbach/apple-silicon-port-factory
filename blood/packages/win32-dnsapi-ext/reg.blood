@@ -309,7 +309,7 @@ priv fn create_ptr_record(
     rev_name: str,
     target: str,
     ttl: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rec = alloc_record_raw(mut st, 8u64)
     if rec == 0u64 { return 0u64 }
     let po = alloc_str_charset(mut st, rev_name, DNS_CHARSET_UTF8)
@@ -333,7 +333,7 @@ priv fn create_ptr_record(
     rec
 }
 
-priv fn replace_a_rrset(mut st: DnsapiExtState, fqdn: str, ips: [u32], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn replace_a_rrset(mut st: DnsapiExtState, fqdn: str, ips: [u32], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if ips.is_empty() { return local_delete_rrset(mut st, fqdn, DNS_TYPE_A) }
     let head = 0u64
     let tail = 0u64
@@ -350,7 +350,7 @@ priv fn replace_a_rrset(mut st: DnsapiExtState, fqdn: str, ips: [u32], ttl: u32)
     rc
 }
 
-priv fn replace_aaaa_rrset(mut st: DnsapiExtState, fqdn: str, addrs: [[u8; 16]], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn replace_aaaa_rrset(mut st: DnsapiExtState, fqdn: str, addrs: [[u8; 16]], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if addrs.is_empty() { return local_delete_rrset(mut st, fqdn, DNS_TYPE_AAAA) }
     let head = 0u64
     let tail = 0u64
@@ -367,7 +367,7 @@ priv fn replace_aaaa_rrset(mut st: DnsapiExtState, fqdn: str, addrs: [[u8; 16]],
     rc
 }
 
-priv fn replace_ptr_rrset(mut st: DnsapiExtState, rev: str, targets: [str], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn replace_ptr_rrset(mut st: DnsapiExtState, rev: str, targets: [str], ttl: u32) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if targets.is_empty() { return local_delete_rrset(mut st, rev, DNS_TYPE_PTR) }
     let head = 0u64
     let tail = 0u64
@@ -384,7 +384,7 @@ priv fn replace_ptr_rrset(mut st: DnsapiExtState, rev: str, targets: [str], ttl:
     rc
 }
 
-priv fn mod_single_a(mut st: DnsapiExtState, fqdn: str, ip4: u32, ttl: u32, add: bool) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn mod_single_a(mut st: DnsapiExtState, fqdn: str, ip4: u32, ttl: u32, add: bool) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let r = create_a_record(mut st, fqdn, ip4, ttl, DNS_CHARSET_UTF8, 0u32)
     if r == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
     let rc = if add {
@@ -396,7 +396,7 @@ priv fn mod_single_a(mut st: DnsapiExtState, fqdn: str, ip4: u32, ttl: u32, add:
     rc
 }
 
-priv fn mod_single_ptr(mut st: DnsapiExtState, rev: str, target: str, ttl: u32, add: bool) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn mod_single_ptr(mut st: DnsapiExtState, rev: str, target: str, ttl: u32, add: bool) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let r = create_ptr_record(mut st, rev, target, ttl)
     if r == 0u64 { return ERR_NOT_ENOUGH_MEMORY }
     let rc = if add {
@@ -408,7 +408,7 @@ priv fn mod_single_ptr(mut st: DnsapiExtState, rev: str, target: str, ttl: u32, 
     rc
 }
 
-priv fn query_local_ptr_targets(mut st: DnsapiExtState, rev: str) -> Vec<str> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn query_local_ptr_targets(mut st: DnsapiExtState, rev: str) -> Vec<str> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let out: Vec<str> = []
     let .Some(list) = local_query_records(mut st, rev, DNS_TYPE_PTR) else { return out }
     if checked_record_set(list) is .Some(views) {
@@ -428,7 +428,7 @@ priv fn query_local_ptr_targets(mut st: DnsapiExtState, rev: str) -> Vec<str> ne
     out
 }
 
-priv fn cleanup_adapter_records(mut st: DnsapiExtState, reg: AdapterRegistration) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn cleanup_adapter_records(mut st: DnsapiExtState, reg: AdapterRegistration) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     for i in 0u64..reg.fqdns_a.len() { let _ = local_delete_rrset(mut st, reg.fqdns_a[i], DNS_TYPE_A) }
     for i in 0u64..reg.fqdns_aaaa.len() { let _ = local_delete_rrset(mut st, reg.fqdns_aaaa[i], DNS_TYPE_AAAA) }
     for i in 0u64..reg.ptr_records.len() {
@@ -438,7 +438,7 @@ priv fn cleanup_adapter_records(mut st: DnsapiExtState, reg: AdapterRegistration
     }
 }
 
-priv fn signal_register_status(p_status: u64, status: u32) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn signal_register_status(p_status: u64, status: u32) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if p_status == 0u64 || !guest_ok(p_status, REGISTER_HOST_STATUS_SIZE, true) { return }
     let saved = get_last_err()
     let h_event = guest_rd_u64(p_status + 0u64) ?? 0u64
@@ -620,7 +620,7 @@ priv fn dns_async_register_host_addrs_inner(
     dw_flags: u32,
     kind: StrKind,
     run_notify: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if p_reg_status != 0u64 && !guest_ok(p_reg_status, REGISTER_HOST_STATUS_SIZE, true) {
         set_last_err(saved)
@@ -883,7 +883,7 @@ pub fn dns_async_register_host_addrs_impl(
     dw_ttl: u32,
     dw_flags: u32,
     kind: StrKind,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     dns_async_register_host_addrs_inner(
         mut st, lpstr_adapter, lpstr_host, p_host_addrs, dw_host_addr_count,
         pip_dns_servers, dw_dns_server_count, lpstr_domain, p_reg_status, dw_ttl, dw_flags, kind, true,
@@ -919,7 +919,7 @@ priv fn dns_dhcp_srv_register_host_name_inner(
     pip_dns_servers: u64,
     dw_dns_server_count: u32,
     run_cb: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if host_addr == 0u64 || !guest_ok(host_addr, REGISTER_HOST_ENTRY_MIN_READ, false) {
         set_last_err(saved); return ERR_INVALID_PARAMETER
@@ -1006,7 +1006,7 @@ pub fn dns_dhcp_srv_register_host_name_w(
     pv_data: u64,
     pip_dns_servers: u64,
     dw_dns_server_count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     dns_dhcp_srv_register_host_name_inner(
         mut st, host_addr, pwsz_name, dw_ttl, dw_flags, pfn_cb, pv_data, pip_dns_servers, dw_dns_server_count, true,
     )

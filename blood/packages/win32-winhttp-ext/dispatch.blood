@@ -8,12 +8,12 @@
 /// `33` local `winhttp.dll` exports owned by `win32_winhttp_ext` (slot `0x67`).
 namespace win32_winhttp_ext
 
-/// Dispatch local slot `id` (`0..33`) using the active `WinHttpExtHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch local slot `id` (`0..33`) using the active `WinHttpExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: WinHttpExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match id {
         0u32 => .Some(i32_to_rax(internet_time_from_system_time_a(a.rcx, a.u32(1u64), a.r8, a.u32(3u64))))
@@ -72,6 +72,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch local slot `id` (`0..33`) using the active `WinHttpExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut st: WinHttpExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 /// Dispatch local slot `id` (`0..33`) using `WinHttpExtHost.Unavailable`.
 pub fn dispatch_by_id(
     mut st: WinHttpExtState,
@@ -83,6 +94,25 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch a synthetic VA relative to `(base, stride)` using the active `WinHttpExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: WinHttpExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if base == DISPATCH_BASE && stride == DISPATCH_STRIDE {
+        if internal_w25_id(va) is .Some(iid) {
+            return dispatch_internal_w25(mut st, iid, a)
+        }
+    }
+    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` using the active `WinHttpExtHost`.
 pub fn dispatch_va_with_host(
     mut st: WinHttpExtState,
@@ -91,14 +121,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
-    if st.destroyed { return .None }
-    if base == DISPATCH_BASE && stride == DISPATCH_STRIDE {
-        if internal_w25_id(va) is .Some(iid) {
-            return dispatch_internal_w25(mut st, iid, a)
-        }
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, base, stride, va, a)
     }
-    let .Some(id) = export_id_from_va(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using `WinHttpExtHost.Unavailable`.
@@ -114,13 +139,24 @@ pub fn dispatch_va(
     }
 }
 
+/// Dispatch a default-band token using the active `WinHttpExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_token_with_host_io(
+    mut st: WinHttpExtState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
 /// Dispatch a default-band token using the active `WinHttpExtHost`.
 pub fn dispatch_token_with_host(
     mut st: WinHttpExtState,
     token: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
-    dispatch_va_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut st, token, a)
+    }
 }
 
 /// Dispatch a default-band token using `WinHttpExtHost.Unavailable`.

@@ -339,7 +339,8 @@ pub fn rtwq_release_result_lock(mut state: MfCodecs4State) {
 
 /// Shared startup entry (`enable_mf_sockets = true` for `MFStartup`).
 pub fn rtwq_startup_ex(mut state: MfCodecs4State, enable_mf_sockets: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let prev = state.rtwq.startup_count
     if prev == std.u32.MAX { return E_FAIL }
@@ -362,11 +363,11 @@ pub fn rtwq_startup_ex(mut state: MfCodecs4State, enable_mf_sockets: bool) -> i3
     S_OK
 }
 
-priv fn rtwq_startup(mut state: MfCodecs4State) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+priv fn rtwq_startup(mut state: MfCodecs4State) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     rtwq_startup_ex(mut state, false)
 }
 
-priv fn rtwq_shutdown(mut state: MfCodecs4State) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+priv fn rtwq_shutdown(mut state: MfCodecs4State) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     let prev = state.rtwq.startup_count
     if prev == 0u32 { return S_OK }
     let next = prev - 1u32
@@ -452,7 +453,8 @@ priv fn rtwq_get_platform(state: MfCodecs4State) -> i32 {
 }
 
 priv fn rtwq_register_platform_events(mut state: MfCodecs4State, events: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if events == 0u64 { return E_POINTER }
     let _ = com_call_add_ref(mut state, events)
@@ -467,7 +469,8 @@ priv fn rtwq_register_platform_events(mut state: MfCodecs4State, events: u64) ->
 }
 
 priv fn rtwq_unregister_platform_events(mut state: MfCodecs4State, events: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if events == 0u64 { return E_POINTER }
     let found = false
@@ -483,7 +486,8 @@ priv fn rtwq_unregister_platform_events(mut state: MfCodecs4State, events: u64) 
 }
 
 priv fn rtwq_create_async_result(obj: u64, cb: u64, st_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable(out_va, 8u64) { return E_INVALIDARG }
     guest_wr_u64(out_va, 0u64)
@@ -499,7 +503,8 @@ priv fn rtwq_invoke_callback(res_va: u64) -> i32 needs { MfCodecs4Host } {
 }
 
 priv fn rtwq_allocate_work_queue(mut state: MfCodecs4State, qtype: u32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
     guest_wr_u32(out_va, RTWQ_CALLBACK_QUEUE_UNDEFINED)
@@ -515,7 +520,8 @@ priv fn rtwq_allocate_work_queue(mut state: MfCodecs4State, qtype: u32, out_va: 
 }
 
 priv fn rtwq_allocate_serial_work_queue(mut state: MfCodecs4State, target: u32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
     guest_wr_u32(out_va, RTWQ_CALLBACK_QUEUE_UNDEFINED)
@@ -537,7 +543,8 @@ priv fn rtwq_allocate_serial_work_queue(mut state: MfCodecs4State, target: u32, 
 }
 
 priv fn rtwq_lock_shared_work_queue(mut state: MfCodecs4State, cls_va: u64, base_prio: i32, tid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if cls_va == 0u64 || out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
     guest_wr_u32(out_va, RTWQ_CALLBACK_QUEUE_UNDEFINED)
@@ -644,7 +651,8 @@ priv fn rtwq_put_work_item(state: MfCodecs4State, q: u32, prio: i32, res_va: u64
 /// Complete or cancel a pending waiting work item (`key`). Called by
 /// `RtwqCancelWorkItem` or by the host when a waited event signals.
 pub fn rtwq_complete_wait(mut state: MfCodecs4State, key: u64, cancelled: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(we) = state.rtwq.waiting_items.lookup(key) else { return MF_E_NOT_FOUND }
     if we.dispatching { return MF_E_NOT_FOUND }
@@ -663,7 +671,8 @@ pub fn rtwq_complete_wait(mut state: MfCodecs4State, key: u64, cancelled: bool) 
 }
 
 priv fn rtwq_put_waiting_inner(mut state: MfCodecs4State, events: [u64], prio: i32, res_va: u64, key_out: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if res_va == 0u64 { return E_INVALIDARG }
     let .Some(gen) = rtwq_active_generation(state) else { return MF_E_SHUTDOWN }
@@ -704,7 +713,8 @@ priv fn rtwq_put_waiting_inner(mut state: MfCodecs4State, events: [u64], prio: i
 }
 
 priv fn rtwq_put_waiting_work_item(mut state: MfCodecs4State, h_ev: u64, prio: i32, res_va: u64, key_out: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let evs: Vec<u64> = []
     if h_ev != 0u64 { evs.push(h_ev) }
@@ -712,7 +722,8 @@ priv fn rtwq_put_waiting_work_item(mut state: MfCodecs4State, h_ev: u64, prio: i
 }
 
 priv fn rtwq_put_multiple_waiting_work_item(mut state: MfCodecs4State, n: u32, ph: u64, prio: i32, res_va: u64, key_out: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if n > 63u32 || (n > 0u32 && ph == 0u64) { return E_INVALIDARG }
     if n > 0u32 && !readable(ph, n.to_u64() * 8u64) { return E_INVALIDARG }
@@ -725,7 +736,8 @@ priv fn rtwq_put_multiple_waiting_work_item(mut state: MfCodecs4State, n: u32, p
 }
 
 priv fn rtwq_schedule_work_item(state: MfCodecs4State, res_va: u64, timeout: i64, key_out: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if res_va == 0u64 { return E_INVALIDARG }
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
@@ -739,7 +751,8 @@ priv fn rtwq_schedule_work_item(state: MfCodecs4State, res_va: u64, timeout: i64
 }
 
 priv fn rtwq_cancel_work_item(mut state: MfCodecs4State, key: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
     if (key & WAIT_KEY_MASK) == WAIT_KEY_PREFIX {
@@ -749,7 +762,8 @@ priv fn rtwq_cancel_work_item(mut state: MfCodecs4State, key: u64) -> i32 needs 
 }
 
 priv fn rtwq_add_periodic_callback(mut state: MfCodecs4State, cb_va: u64, ctx_va: u64, key_out: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if cb_va == 0u64 { return E_INVALIDARG }
     let .Some(gen) = rtwq_active_generation(state) else { return MF_E_SHUTDOWN }
@@ -779,7 +793,8 @@ priv fn rtwq_add_periodic_callback(mut state: MfCodecs4State, cb_va: u64, ctx_va
 }
 
 priv fn rtwq_remove_periodic_callback(mut state: MfCodecs4State, key: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
     let .Some(pe) = state.rtwq.periodic_items.remove(key) else { return MF_E_NOT_FOUND }
@@ -789,7 +804,8 @@ priv fn rtwq_remove_periodic_callback(mut state: MfCodecs4State, key: u32) -> i3
 }
 
 priv fn rtwq_get_work_queue_mmcss_class(state: MfCodecs4State, q: u32, buf_va: u64, pcch_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if pcch_va == 0u64 || !writable(pcch_va, 4u64) { return E_POINTER }
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
@@ -817,7 +833,8 @@ priv fn rtwq_queue_exists_live(state: MfCodecs4State, q: u32) -> bool needs { Mf
 }
 
 priv fn rtwq_get_work_queue_mmcss_task_id(state: MfCodecs4State, q: u32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
@@ -828,7 +845,8 @@ priv fn rtwq_get_work_queue_mmcss_task_id(state: MfCodecs4State, q: u32, out_va:
 }
 
 priv fn rtwq_get_work_queue_mmcss_priority(state: MfCodecs4State, q: u32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable(out_va, 4u64) { return E_POINTER }
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
@@ -839,7 +857,8 @@ priv fn rtwq_get_work_queue_mmcss_priority(state: MfCodecs4State, q: u32, out_va
 }
 
 priv fn rtwq_begin_mmcss_inner(mut state: MfCodecs4State, q_in: u32, is_reg: bool, move settings: MmcssSettings, cb_va: u64, st_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if cb_va == 0u64 { return E_POINTER }
     let .Some(gen) = rtwq_active_generation(state) else { return MF_E_SHUTDOWN }
@@ -903,7 +922,8 @@ pub fn rtwq_release_mmcss_op(mut state: MfCodecs4State, result_va: u64) {
 }
 
 priv fn rtwq_end_mmcss_inner(mut state: MfCodecs4State, res_va: u64, registering: bool, out_tid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if res_va == 0u64 { return E_POINTER }
     let .Some(op) = state.rtwq.mmcss_ops.remove(res_va) else { return E_INVALIDARG }
@@ -926,7 +946,8 @@ priv fn rtwq_end_mmcss_inner(mut state: MfCodecs4State, res_va: u64, registering
 }
 
 priv fn rtwq_begin_register_mmcss(mut state: MfCodecs4State, q: u32, cls_va: u64, tid: u32, prio: i32, cb_va: u64, st_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if cls_va == 0u64 || cb_va == 0u64 { return E_POINTER }
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
@@ -938,25 +959,29 @@ priv fn rtwq_begin_register_mmcss(mut state: MfCodecs4State, q: u32, cls_va: u64
 }
 
 priv fn rtwq_end_register_mmcss(mut state: MfCodecs4State, res_va: u64, out_tid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     rtwq_end_mmcss_inner(mut state, res_va, true, out_tid)
 }
 
 priv fn rtwq_begin_unregister_mmcss(mut state: MfCodecs4State, q: u32, cb_va: u64, st_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     rtwq_begin_mmcss_inner(mut state, q, false, empty_mmcss(), cb_va, st_va)
 }
 
 priv fn rtwq_end_unregister_mmcss(mut state: MfCodecs4State, res_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     rtwq_end_mmcss_inner(mut state, res_va, false, 0u64)
 }
 
 priv fn rtwq_register_platform_with_mmcss(mut state: MfCodecs4State, cls_va: u64, tid_va: u64, prio: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if cls_va == 0u64 || tid_va == 0u64 || !readable(tid_va, 4u64) || !writable(tid_va, 4u64) { return E_POINTER }
     if !rtwq_is_platform_active(state) { return MF_E_SHUTDOWN }
@@ -990,13 +1015,15 @@ priv fn rtwq_set_long_running(mut state: MfCodecs4State, q: u32, enable: i32) ->
 }
 
 priv fn rtwq_set_deadline(mut state: MfCodecs4State, q: u32, due_hns: i64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     rtwq_set_deadline2(mut state, q, due_hns, 0i64, out_va)
 }
 
 priv fn rtwq_set_deadline2(mut state: MfCodecs4State, q: u32, due_hns: i64, pre_hns: i64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable(out_va, 8u64) { return E_POINTER }
     guest_wr_u64(out_va, 0u64)
@@ -1021,7 +1048,8 @@ priv fn rtwq_cancel_deadline(mut state: MfCodecs4State, h_req: u64) -> i32 {
 }
 
 priv fn rtwq_join_work_queue(mut state: MfCodecs4State, q_in: u32, h_file: u64, cookie_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if cookie_va == 0u64 || !writable(cookie_va, 8u64) { return E_POINTER }
     guest_wr_u64(cookie_va, 0u64)

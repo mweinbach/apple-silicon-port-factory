@@ -188,7 +188,7 @@ priv fn write_bgr_pixel(
     b: u8,
     g: u8,
     r: u8,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x >= width || y >= height { return }
     let row = if top_down { y } else { height - 1u64 - y }
     let rp = dst + row * stride
@@ -216,7 +216,7 @@ priv fn draw_v1_block(
     dst: u64, stride: u64, width: u64, height: u64,
     bx: u64, by: u64, bpp: u16, top_down: bool,
     entry: CodebookEntry,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for py in 0u64..4u64 {
         for px in 0u64..4u64 {
             let qi = (((py >> 1u64) << 1u64) | (px >> 1u64)) * 3u64
@@ -229,7 +229,7 @@ priv fn draw_v4_quad(
     dst: u64, stride: u64, width: u64, height: u64,
     qx: u64, qy: u64, bpp: u16, top_down: bool,
     entry: CodebookEntry,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for sy in 0u64..2u64 {
         for sx in 0u64..2u64 {
             let qi = (sy * 2u64 + sx) * 3u64
@@ -247,7 +247,7 @@ priv fn decode_cinepak_frame(
     height: u64,
     bpp: u16,
     top_down: bool,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src.len() < 10u64 { return ICERR_ERROR }
     let flags = src[0u64]
     let frame_len = (src[1u64].to_u64() << 16u64) | (src[2u64].to_u64() << 8u64) | src[3u64].to_u64()
@@ -385,7 +385,7 @@ priv fn decode_cinepak_frame(
     ICERR_OK
 }
 
-priv fn read_bmi_guest(addr: u64) -> Option<BmiHdr> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+priv fn read_bmi_guest(addr: u64) -> Option<BmiHdr> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if !readable_ptr(addr, 40u64) { return .None }
     .Some(BmiHdr {
         bi_size: guest_rd_u32(addr)
@@ -402,7 +402,7 @@ priv fn read_bmi_guest(addr: u64) -> Option<BmiHdr> needs { port_guest_mem.Guest
     })
 }
 
-priv fn write_bmi_guest(addr: u64, h: BmiHdr) needs { port_guest_mem.GuestMemSys } {
+priv fn write_bmi_guest(addr: u64, h: BmiHdr) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, h.bi_size)
     guest_wr_i32(addr + 4u64, h.bi_width)
     guest_wr_i32(addr + 8u64, h.bi_height)
@@ -423,7 +423,7 @@ priv fn is_valid_cvid_bpp(bpp: u16) -> bool {
 priv fn cvid_decompress_query(
     lpbi_in: u64,
     lpbi_out: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 { return ICERR_BADPARAM }
     let .Some(bi_in) = read_bmi_guest(lpbi_in) else { return ICERR_BADPARAM }
     if bi_in.bi_size < 40u32 || !fourcc_eq_ci(bi_in.bi_compression, VFW_FOURCC_CVID) || bi_in.bi_width <= 0i32 || bi_in.bi_height == 0i32 || bi_in.bi_height == -0x8000_0000i32 {
@@ -441,7 +441,7 @@ priv fn cvid_decompress_query(
 priv fn cvid_decompress_get_format(
     lpbi_in: u64,
     lpbi_out: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 { return ICERR_BADPARAM }
     if cvid_decompress_query(lpbi_in, 0u64) != ICERR_OK { return ICERR_BADFORMAT }
     if lpbi_out == 0u64 { return 40i64 }
@@ -475,7 +475,7 @@ priv fn cvid_decompress_common(
     lp_in: u64,
     lpbi_out: u64,
     lp_out: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if dev_id == 0u64 || dev_id > 0xFFFF_FFFFu64 { return ICERR_BADHANDLE }
     if lpbi_in == 0u64 || lpbi_out == 0u64 { return ICERR_BADPARAM }
     if (dw_flags & (VFW_ICDECOMPRESS_HURRYUP | VFW_ICDECOMPRESS_NULLFRAME)) != 0u32 { return ICERR_OK }
@@ -500,7 +500,7 @@ priv fn cvid_decompress_common(
 priv fn write_icinfo(
     out_va: u64,
     out_size: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return ICINFO_SIZE.cast_signed() }
     if out_size < ICINFO_SIZE || !writable_ptr(out_va, ICINFO_SIZE) { return 0i64 }
     guest_zero(out_va, ICINFO_SIZE)
@@ -523,7 +523,7 @@ priv fn iccvid_driver_proc(
     msg: u32,
     lp1: i64,
     lp2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let p1 = lp1.cast_unsigned()
     let p2 = lp2.cast_unsigned()
     match msg {

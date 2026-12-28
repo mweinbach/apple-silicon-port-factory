@@ -68,6 +68,7 @@ priv fn nb_listen_unlocked(
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
     NetApi32BStateLease,
+    win32_rt_base.GuestIo,
 } {
     if nb_validate_ncb_name(name, false) is .Err(e) {
         return .Handled(nb_wr_status(pncb, e).to_u64())
@@ -135,6 +136,7 @@ priv fn nb_recv_unlocked(
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
     NetApi32BStateLease,
+    win32_rt_base.GuestIo,
 } {
     if buf_va == 0u64 || (max_len > 0u64 && !writable(buf_va, max_len, 1u64)) {
         return .Handled(nb_wr_status(pncb, NRC_BADDR).to_u64())
@@ -205,6 +207,7 @@ priv fn netp_recv_unlocked(
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
     NetApi32BStateLease,
+    win32_rt_base.GuestIo,
 } {
     if !writable(bytes_out_va, 1u64, 2u64) { return .Handled(ERROR_INVALID_PARAMETER.to_u64()) }
     let _ = guest_wr_u16(bytes_out_va, 0u16)
@@ -271,6 +274,7 @@ priv fn netbios_unlocked(pncb: u64) -> NetApi32BUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
     NetApi32BStateLease,
+    win32_rt_base.GuestIo,
 } {
     if pncb == 0u64 || !writable(pncb, NCB_SIZE, 1u64) {
         return .Handled(NRC_INVADDRESS.to_u64())
@@ -298,14 +302,15 @@ priv fn netbios_unlocked(pncb: u64) -> NetApi32BUnlockedResult needs {
 
 /// Dispatch `INTERNAL_NETBIOS_VA` and `NetpNetBios*` exports (`82..=89`) with
 /// contention retries and unlocked cross-thread waits for `NCBLISTEN`,
-/// `NCBRECV`, and `NetpNetBiosReceive`.
-pub fn try_dispatch_unlocked(
+/// `NCBRECV`, and `NetpNetBiosReceive`, routing guest memory through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> NetApi32BUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
     NetApi32BStateLease,
+    win32_rt_base.GuestIo,
 } {
     if va == INTERNAL_NETBIOS_VA {
         return netbios_unlocked(a.rcx)
@@ -318,7 +323,7 @@ pub fn try_dispatch_unlocked(
     }
     if id >= 82u64 && id <= 89u64 {
         let .Some(st) = nb_take_lease() else { return .StateUnavailable }
-        let out = dispatch_by_id_with_host(mut st, id, a)
+        let out = dispatch_by_id_with_host_io(mut st, id, a)
         NetApi32BStateLease.put(move st)
         return match out {
             .Some(v) => .Handled(v)
@@ -326,4 +331,18 @@ pub fn try_dispatch_unlocked(
         }
     }
     .Fallback
+}
+
+/// Dispatch `INTERNAL_NETBIOS_VA` and `NetpNetBios*` exports under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> NetApi32BUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    NetApi32BHost,
+    NetApi32BStateLease,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

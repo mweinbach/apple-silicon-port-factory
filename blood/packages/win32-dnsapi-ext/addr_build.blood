@@ -45,7 +45,7 @@ pub fn dns_get_domain_name(psz_name: u64) -> u64 needs { port_guest_mem.GuestMem
 pub fn alloc_ansi_from_units(
     mut st: DnsapiExtState,
     units: [u16],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = utf16_to_ansi_bytes(units)
     raw.push(0u8)
     let out = heap_alloc_zero(mut st, raw.len())
@@ -56,7 +56,7 @@ pub fn alloc_ansi_from_units(
 
 pub fn dns_get_primary_domain_name_a(
     mut st: DnsapiExtState,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(units) = read_primary_domain_units() else {
         set_last_err(ERR_OUTOFMEMORY)
         return 0u64
@@ -73,7 +73,7 @@ pub fn dns_get_primary_domain_name_a(
 pub fn dns_ipv6_address_to_string(
     psz_string: u64,
     p_ip6_addr: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if psz_string == 0u64 || p_ip6_addr == 0u64 || !guest_ok(p_ip6_addr, 16u64, false) {
         return 0u64
     }
@@ -93,7 +93,7 @@ pub fn dns_ipv6_string_to_address(
     p_ip6_addr: u64,
     psz_string: u64,
     dw_string_length: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if p_ip6_addr == 0u64 || psz_string == 0u64 || !guest_ok(p_ip6_addr, 16u64, true) {
         return 0u32
     }
@@ -219,7 +219,7 @@ priv fn alloc_built_record(
     mut st: DnsapiExtState,
     data_cap: u64,
     data_len: u16,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rec = alloc_record_raw(mut st, data_cap)
     if rec == 0u64 { return .Err(ERR_OUTOFMEMORY) }
     wr_hdr(rec, DnsRecordHeader {
@@ -238,7 +238,7 @@ priv fn build_record_rdata(
     mut st: DnsapiExtState,
     w_type: u16,
     args: [GuestBuildArg],
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = args.len()
     if w_type == DNS_TYPE_A {
         if n != 1u64 { return .Err(ERR_INVALID_DATA) }
@@ -375,7 +375,7 @@ priv fn dns_record_build_impl(
     argc: i32,
     argv: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if psz_owner == 0u64 {
         set_last_err(ERR_INVALID_DATA)
         return 0u64
@@ -462,7 +462,7 @@ pub fn dns_record_build_utf8(
     section: u8,
     argc: i32,
     argv: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     dns_record_build_impl(mut st, p_rr_set, psz_owner, w_type, f_add, section, argc, argv, false)
 }
 
@@ -475,6 +475,6 @@ pub fn dns_record_build_w(
     section: u8,
     argc: i32,
     argv: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     dns_record_build_impl(mut st, p_rr_set, psz_owner, w_type, f_add, section, argc, argv, true)
 }

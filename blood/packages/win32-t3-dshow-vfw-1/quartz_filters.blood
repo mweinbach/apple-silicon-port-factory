@@ -18,7 +18,7 @@ priv fn filter_qi_inner(
     id: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
@@ -61,7 +61,7 @@ priv fn filter_add_ref_inner(mut state: DshowVfw1State, id: u32) -> u32 {
 priv fn filter_release_inner(
     mut state: DshowVfw1State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(f) = state.filters.remove(id) else { return 0u32 }
     if f.refs <= 1u32 {
         let clock = f.clock
@@ -97,7 +97,7 @@ priv fn dispatch_base_filter(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 0u32) else {
         if slot == 0u64 || slot == 11u64 {
             write_null_out(a.r8)
@@ -235,7 +235,7 @@ priv fn dispatch_file_source(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 1u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -336,7 +336,7 @@ priv fn dispatch_misc_flags(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER, 2u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -361,7 +361,7 @@ priv fn create_async_reader(
     mut state: DshowVfw1State,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let af_id = alloc_id(mut state)
     let id = alloc_id(mut state)
     let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER, id, [VT_BASE_FILTER_BASE, VT_FILE_SOURCE_BASE, VT_MISC_FLAGS_BASE]) else {
@@ -417,7 +417,7 @@ priv fn create_standard_filter(
     misc_flags: u32,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER, id, [VT_BASE_FILTER_BASE, VT_FILE_SOURCE_BASE, VT_MISC_FLAGS_BASE]) else {
         return E_OUTOFMEMORY
@@ -448,6 +448,21 @@ priv fn create_standard_filter(
     hr
 }
 
+/// Public helper allowing sibling slice `0x98` to create a standard filter
+/// under `win32_rt_base.GuestIo`.
+pub fn create_standard_filter_public_io(
+    mut state: DshowVfw1State,
+    clsid: port_bytes.Guid,
+    name: str,
+    pin_specs: [(str, u32)],
+    misc_flags: u32,
+    iid: port_bytes.Guid,
+    out_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
+    if state.destroyed { return E_FAIL }
+    create_standard_filter(mut state, clsid, name, pin_specs, misc_flags, iid, out_va)
+}
+
 /// Public helper allowing sibling slice `0x98` to create a standard filter.
 pub fn create_standard_filter_public(
     mut state: DshowVfw1State,
@@ -458,8 +473,9 @@ pub fn create_standard_filter_public(
     iid: port_bytes.Guid,
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
-    if state.destroyed { return E_FAIL }
-    create_standard_filter(mut state, clsid, name, pin_specs, misc_flags, iid, out_va)
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_standard_filter_public_io(mut state, clsid, name, pin_specs, misc_flags, iid, out_va)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -470,7 +486,7 @@ priv fn create_filter_mapper(
     mut state: DshowVfw1State,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER_MAPPER, id, [VT_FILTER_MAPPER2_BASE, VT_FILTER_MAPPER1_BASE]) else {
         return E_OUTOFMEMORY
@@ -486,7 +502,7 @@ priv fn fm_qi_inner(
     id: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
@@ -526,7 +542,7 @@ priv fn dispatch_filter_mapper2(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_MAPPER, 0u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -606,7 +622,7 @@ priv fn dispatch_filter_mapper1(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_MAPPER, 1u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -640,7 +656,7 @@ priv fn create_seeking_passthru(
     mut state: DshowVfw1State,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let .Some(base_va) = alloc_com_faces(mut state, KIND_SEEKING_PASSTHRU, id, [VT_SEEKING_PASSTHRU_BASE]) else {
         return E_OUTOFMEMORY
@@ -655,7 +671,7 @@ priv fn dispatch_seeking_passthru(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_SEEKING_PASSTHRU, 0u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)

@@ -54,7 +54,7 @@ priv fn validate_and_read_owner_name(
 pub fn free_owned_nodes(
     mut st: DnsapiExtState,
     nodes: [u64],
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     for i in 0u64..nodes.len() {
         let p = nodes[i]
         if p != 0u64 {
@@ -64,7 +64,7 @@ pub fn free_owned_nodes(
     }
 }
 
-priv fn records_match(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn records_match(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(va) = checked_record(a) else { return false }
     let .Some(vb) = checked_record(b) else { return false }
     compare_records(va, vb, true)
@@ -77,7 +77,7 @@ priv fn snapshot_record_set(
     mut has_expected: bool,
     mut exp_name: str,
     mut exp_type: u16,
-) -> Result<Vec<u64>, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<Vec<u64>, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if list == 0u64 { return .Ok([]) }
     let .Some(views) = checked_record_set(list) else { return .Err(ERR_INVALID_PARAMETER) }
     let owned: Vec<u64> = []
@@ -120,7 +120,7 @@ priv fn snapshot_record_set(
 priv fn try_parse_replace_delete_sentinel(
     set: u64,
     default_charset: u32,
-) -> Result<Option<(str, u16)>, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<Option<(str, u16)>, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if set == 0u64 || !guest_ok(set, DNS_RECORD_HEADER_SIZE, false) {
         return .Err(ERR_INVALID_PARAMETER)
     }
@@ -153,7 +153,7 @@ pub fn local_query_records(
     mut st: DnsapiExtState,
     name: str,
     qtype: u16,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let norm = normalize_owner_name(name)
     let matched: Vec<u64> = []
     if qtype == DNS_TYPE_ANY {
@@ -193,7 +193,7 @@ pub fn local_delete_rrset(
     mut st: DnsapiExtState,
     name: str,
     rtype: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if !is_writable_update_type(rtype) { return ERR_INVALID_PARAMETER }
     let norm = normalize_owner_name(name)
     let k = local_key_str(norm, rtype)
@@ -214,7 +214,7 @@ pub fn local_modify_records_in_set(
     servers: u64,
     reserved: u64,
     default_charset: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if !valid_update_context(st, context) { return ERR_INVALID_HANDLE }
     if (add == 0u64 && delete == 0u64)
         || (options & DNS_UPDATE_RESERVED) != 0u32
@@ -280,7 +280,7 @@ pub fn local_replace_record_set(
     servers: u64,
     reserved: u64,
     default_charset: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if !valid_update_context(st, context) { return ERR_INVALID_HANDLE }
     if set == 0u64
         || (options & DNS_UPDATE_RESERVED) != 0u32
@@ -331,7 +331,7 @@ pub fn dns_update_test_impl(
     wide: bool,
     f_options: u32,
     aip_servers: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if !valid_update_context(st, h_context) { return ERR_INVALID_HANDLE }
     if psz_name == 0u64 || (f_options & DNS_UPDATE_RESERVED) != 0u32 || !validate_ip4_array(aip_servers) {
         return ERR_INVALID_PARAMETER
@@ -362,7 +362,7 @@ pub fn dns_update_test_impl(
 
 pub fn dns_remove_registrations(
     mut st: DnsapiExtState,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let old = std.mem.replace(mut st.local_sets, Map.new())
     st.local_meta = Map.new()
     let keys = old.keys_view()
@@ -379,13 +379,13 @@ pub fn dns_remove_registrations(
 // Win2000 `DnsAddRecordSet_*`, `DnsModifyRecordSet_*`, and `DnsUpdate`
 // ---------------------------------------------------------------------------
 
-priv fn check_req_str(base: u64, inline_len: u64, off: u64, cs: u32) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn check_req_str(base: u64, inline_len: u64, off: u64, cs: u32) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if off + 8u64 > inline_len { return false }
     let p = rd_data_u64(base, off)
     p != 0u64 && read_str_charset(p, cs).is_some()
 }
 
-priv fn check_opt_str(base: u64, inline_len: u64, off: u64, cs: u32) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn check_opt_str(base: u64, inline_len: u64, off: u64, cs: u32) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if off + 8u64 > inline_len { return false }
     let p = rd_data_u64(base, off)
     p == 0u64 || read_str_charset(p, cs).is_some()
@@ -394,7 +394,7 @@ priv fn check_opt_str(base: u64, inline_len: u64, off: u64, cs: u32) -> bool nee
 priv fn validate_rdata_strings(
     view: RecordView,
     default_charset: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let cs = effective_charset(view.header.flags, default_charset)
     let base = view.base
     let ilen = view.inline_len
@@ -426,7 +426,7 @@ priv fn copy_normalized_utf8_record(
     mut st: DnsapiExtState,
     view: RecordView,
     default_charset: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if !is_writable_update_type(view.header.w_type) || !has_valid_min_rdata_length(view.header) {
         return .Err(ERR_INVALID_PARAMETER)
     }
@@ -441,7 +441,7 @@ priv fn copy_normalized_utf8_record(
     .Ok(copied)
 }
 
-priv fn records_equal_canonical(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn records_equal_canonical(a: u64, b: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(va) = checked_record(a) else { return false }
     let .Some(vb) = checked_record(b) else { return false }
     if va.header.w_type != vb.header.w_type
@@ -461,14 +461,14 @@ priv fn records_equal_canonical(a: u64, b: u64) -> bool needs { port_guest_mem.G
     )
 }
 
-priv fn slice_contains_rec(hay: [u64], needle: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn slice_contains_rec(hay: [u64], needle: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     for i in 0u64..hay.len() {
         if records_equal_canonical(hay[i], needle) { return true }
     }
     false
 }
 
-priv fn sets_equal_rec(a: [u64], b: [u64]) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn sets_equal_rec(a: [u64], b: [u64]) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     for i in 0u64..a.len() {
         if !slice_contains_rec(b, a[i]) { return false }
     }
@@ -482,7 +482,7 @@ priv fn snapshot_uniform_set(
     mut st: DnsapiExtState,
     list: u64,
     default_charset: u32,
-) -> Result<(str, u16, Vec<u64>), u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<(str, u16, Vec<u64>), u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if list == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     let .Some(views) = checked_record_set(list) else { return .Err(ERR_INVALID_PARAMETER) }
     if views.is_empty() || views.len() > MAX_UPDATE_RECORDS { return .Err(ERR_INVALID_PARAMETER) }
@@ -528,7 +528,7 @@ priv fn query_local_owned(
     mut st: DnsapiExtState,
     name: str,
     qtype: u16,
-) -> Vec<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Vec<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let out: Vec<u64> = []
     let .Some(cur_init) = local_query_records(mut st, name, qtype) else { return out }
     let cur = cur_init
@@ -541,20 +541,20 @@ priv fn query_local_owned(
     out
 }
 
-priv fn chain_nodes(nodes: [u64]) needs { port_guest_mem.GuestMemSys } {
+priv fn chain_nodes(nodes: [u64]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..nodes.len() {
         let next = if i + 1u64 < nodes.len() { nodes[i + 1u64] } else { 0u64 }
         let _ = guest_wr_u64(nodes[i], next)
     }
 }
 
-priv fn unchain_nodes(nodes: [u64]) needs { port_guest_mem.GuestMemSys } {
+priv fn unchain_nodes(nodes: [u64]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..nodes.len() {
         let _ = guest_wr_u64(nodes[i], 0u64)
     }
 }
 
-priv fn local_add_nodes(mut st: DnsapiExtState, nodes: [u64]) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn local_add_nodes(mut st: DnsapiExtState, nodes: [u64]) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if nodes.is_empty() { return ERR_SUCCESS }
     chain_nodes(nodes)
     let rc = local_modify_records_in_set(mut st, nodes[0], 0u64, 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
@@ -562,7 +562,7 @@ priv fn local_add_nodes(mut st: DnsapiExtState, nodes: [u64]) -> u32 needs { por
     rc
 }
 
-priv fn local_delete_nodes(mut st: DnsapiExtState, nodes: [u64]) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn local_delete_nodes(mut st: DnsapiExtState, nodes: [u64]) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if nodes.is_empty() { return ERR_SUCCESS }
     chain_nodes(nodes)
     let rc = local_modify_records_in_set(mut st, 0u64, nodes[0], 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
@@ -570,7 +570,7 @@ priv fn local_delete_nodes(mut st: DnsapiExtState, nodes: [u64]) -> u32 needs { 
     rc
 }
 
-priv fn local_replace_nodes(mut st: DnsapiExtState, nodes: [u64]) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn local_replace_nodes(mut st: DnsapiExtState, nodes: [u64]) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if nodes.is_empty() { return ERR_SUCCESS }
     chain_nodes(nodes)
     let rc = local_replace_record_set(mut st, nodes[0], 0u32, 0u64, 0u64, 0u64, DNS_CHARSET_UTF8)
@@ -583,7 +583,7 @@ priv fn local_delete_matching(
     norm_name: str,
     rtype: u16,
     targets: [u64],
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if targets.is_empty() { return ERR_SUCCESS }
     let existing = query_local_owned(mut st, norm_name, rtype)
     let matched: Vec<u64> = []
@@ -605,7 +605,7 @@ priv fn local_add_missing(
     norm_name: str,
     rtype: u16,
     cands: [u64],
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if cands.is_empty() { return ERR_SUCCESS }
     let existing = query_local_owned(mut st, norm_name, rtype)
     let to_add: Vec<u64> = []
@@ -626,7 +626,7 @@ priv fn register_rrset(
     rtype: u16,
     req_nodes: [u64],
     f_options: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let shared = (f_options & DNS_UPDATE_SHARED) != 0u32
     if rtype == DNS_TYPE_CNAME {
         let ex_any = query_local_owned(mut st, norm_name, DNS_TYPE_ANY)
@@ -666,7 +666,7 @@ pub fn dns_add_record_set_impl(
     f_options: u32,
     p_server_list: u64,
     default_charset: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if !valid_update_context(st, h_credentials) { return ERR_INVALID_HANDLE }
     if p_record_set == 0u64 || (f_options & DNS_UPDATE_RESERVED) != 0u32 || !validate_ip4_array(p_server_list) {
         return ERR_INVALID_PARAMETER
@@ -689,7 +689,7 @@ priv fn modify_record_set_both(
     new_type: u16,
     new_nodes: [u64],
     f_options: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if cur_name != new_name { return ERR_INVALID_PARAMETER }
     if cur_type == new_type && sets_equal_rec(cur_nodes, new_nodes) {
         return register_rrset(mut st, new_name, new_type, new_nodes, f_options)
@@ -769,7 +769,7 @@ pub fn dns_modify_record_set_impl(
     f_options: u32,
     p_server_list: u64,
     default_charset: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if !valid_update_context(st, h_credentials) { return ERR_INVALID_HANDLE }
     if (f_options & DNS_UPDATE_RESERVED) != 0u32 || !validate_ip4_array(p_server_list) {
         return ERR_INVALID_PARAMETER
@@ -829,7 +829,7 @@ priv struct ParsedDnsUpdate {
 priv fn parse_dns_update_list(
     mut st: DnsapiExtState,
     p_record: u64,
-) -> Result<ParsedDnsUpdate, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<ParsedDnsUpdate, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if p_record == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     let visited: Set<u64> = Set.new()
     let prereqs: Vec<PrereqOp> = []
@@ -935,7 +935,7 @@ priv fn parse_dns_update_list(
 priv fn evaluate_prereqs(
     mut st: DnsapiExtState,
     parsed: ParsedDnsUpdate,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let groups: Map<str, Vec<u64>> = Map.new()
     let group_meta: Map<str, LocalKeyMeta> = Map.new()
     for i in 0u64..parsed.prereqs.len() {
@@ -990,7 +990,7 @@ priv fn evaluate_prereqs(
 priv fn apply_updates(
     mut st: DnsapiExtState,
     parsed: ParsedDnsUpdate,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let touched: Set<str> = Set.new()
     for i in 0u64..parsed.updates.len() {
         match parsed.updates[i] {
@@ -1055,7 +1055,7 @@ pub fn dns_update(
     p_network_info: u64,
     h_creds: u64,
     pp_msg_recv: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if pp_msg_recv != 0u64 {
         if !guest_ok(pp_msg_recv, 8u64, true) { return ERR_INVALID_PARAMETER }
         let _ = guest_wr_u64(pp_msg_recv, 0u64)

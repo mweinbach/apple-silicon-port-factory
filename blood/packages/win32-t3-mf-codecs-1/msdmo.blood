@@ -95,7 +95,8 @@ priv fn any_types_match(a: [DmoPartialType], b: [DmoPartialType]) -> bool {
 }
 
 priv fn read_partial_types(ptr: u64, count: u32) -> Result<Vec<DmoPartialType>, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if count == 0u32 { return .Ok([]) }
     if ptr == 0u64 { return .Err(E_POINTER) }
@@ -115,7 +116,7 @@ priv fn read_partial_types(ptr: u64, count: u32) -> Result<Vec<DmoPartialType>, 
     .Ok(move out)
 }
 
-priv fn write_partial_type(addr: u64, ty: DmoPartialType) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn write_partial_type(addr: u64, ty: DmoPartialType) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_guid(addr, ty.major) && write_guid(addr + 16u64, ty.subtype)
 }
 
@@ -214,7 +215,8 @@ pub fn parse_dmo_guid(s: str) -> Option<port_bytes.Guid> {
 // ---------------------------------------------------------------------------
 
 priv fn mo_init_media_type(mut st: MfCodecs1State, pmedia: u64, cb_format: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pmedia == 0u64 || checked_add64(pmedia, DMO_MEDIA_TYPE_SIZE).is_none() { return E_POINTER }
     if !guest_zero(pmedia, DMO_MEDIA_TYPE_SIZE) { return E_POINTER }
@@ -230,7 +232,8 @@ priv fn mo_init_media_type(mut st: MfCodecs1State, pmedia: u64, cb_format: u32) 
 }
 
 priv fn mo_free_media_type(mut st: MfCodecs1State, pmedia: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pmedia == 0u64 || checked_add64(pmedia, DMO_MEDIA_TYPE_SIZE).is_none() { return E_POINTER }
     let unk = guest_rd_u64(pmedia + 64u64) ?? 0u64
@@ -244,7 +247,8 @@ priv fn mo_free_media_type(mut st: MfCodecs1State, pmedia: u64) -> i32 needs {
 }
 
 priv fn mo_copy_media_type(mut st: MfCodecs1State, pdst: u64, psrc: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pdst == 0u64 || psrc == 0u64 { return E_POINTER }
     let .Some(major) = read_guid(psrc) else { return E_POINTER }
@@ -292,7 +296,8 @@ priv fn mo_copy_media_type(mut st: MfCodecs1State, pdst: u64, psrc: u64) -> i32 
 }
 
 priv fn mo_create_media_type(mut st: MfCodecs1State, ppmedia: u64, cb_format: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if ppmedia == 0u64 { return E_POINTER }
     write_null_out(ppmedia)
@@ -312,7 +317,8 @@ priv fn mo_create_media_type(mut st: MfCodecs1State, ppmedia: u64, cb_format: u3
 }
 
 priv fn mo_delete_media_type(mut st: MfCodecs1State, pmedia: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pmedia == 0u64 { return E_POINTER }
     let _ = mo_free_media_type(mut st, pmedia)
@@ -321,7 +327,8 @@ priv fn mo_delete_media_type(mut st: MfCodecs1State, pmedia: u64) -> i32 needs {
 }
 
 priv fn mo_duplicate_media_type(mut st: MfCodecs1State, ppdst: u64, psrc: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if ppdst == 0u64 || psrc == 0u64 { return E_POINTER }
     write_null_out(ppdst)
@@ -345,7 +352,7 @@ priv fn mo_duplicate_media_type(mut st: MfCodecs1State, ppdst: u64, psrc: u64) -
 // GUID String Conversions & DMO Registry Exports
 // ---------------------------------------------------------------------------
 
-priv fn dmo_guid_to_str_a(sz_str: u64, rguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dmo_guid_to_str_a(sz_str: u64, rguid: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sz_str == 0u64 || rguid == 0u64 { return E_POINTER }
     let .Some(g) = read_guid(rguid) else { return E_POINTER }
     let buf = format_dmo_guid(g)
@@ -353,7 +360,7 @@ priv fn dmo_guid_to_str_a(sz_str: u64, rguid: u64) -> i32 needs { port_guest_mem
     S_OK
 }
 
-priv fn dmo_guid_to_str_w(sz_str: u64, rguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dmo_guid_to_str_w(sz_str: u64, rguid: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sz_str == 0u64 || rguid == 0u64 { return E_POINTER }
     let .Some(g) = read_guid(rguid) else { return E_POINTER }
     let buf = format_dmo_guid(g)
@@ -364,7 +371,7 @@ priv fn dmo_guid_to_str_w(sz_str: u64, rguid: u64) -> i32 needs { port_guest_mem
     S_OK
 }
 
-priv fn dmo_str_to_guid_a(sz_str: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dmo_str_to_guid_a(sz_str: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sz_str == 0u64 || pguid == 0u64 { return E_POINTER }
     let s = read_cstr_opt(sz_str)
     let .Some(g) = parse_dmo_guid(s) else { return E_INVALIDARG }
@@ -372,7 +379,7 @@ priv fn dmo_str_to_guid_a(sz_str: u64, pguid: u64) -> i32 needs { port_guest_mem
     S_OK
 }
 
-priv fn dmo_str_to_guid_w(sz_str: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dmo_str_to_guid_w(sz_str: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sz_str == 0u64 || pguid == 0u64 { return E_POINTER }
     let s = read_wstr_opt(sz_str)
     let .Some(g) = parse_dmo_guid(s) else { return E_INVALIDARG }
@@ -380,7 +387,7 @@ priv fn dmo_str_to_guid_w(sz_str: u64, pguid: u64) -> i32 needs { port_guest_mem
     S_OK
 }
 
-priv fn dmo_register(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dmo_register(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sz_name = a.arg(0u64)
     let .Some(clsid) = read_guid(a.arg(1u64)) else { return E_POINTER }
     let .Some(category) = read_guid(a.arg(2u64)) else { return E_POINTER }
@@ -434,7 +441,8 @@ priv fn dmo_register(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_g
 }
 
 priv fn dmo_unregister(mut st: MfCodecs1State, clsid_ptr: u64, cat_ptr: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(clsid) = read_guid(clsid_ptr) else { return E_POINTER }
     let .Some(category) = read_guid(cat_ptr) else { return E_POINTER }
@@ -466,7 +474,8 @@ priv fn dmo_unregister(mut st: MfCodecs1State, clsid_ptr: u64, cat_ptr: u64) -> 
 }
 
 priv fn dmo_get_name(mut st: MfCodecs1State, clsid_ptr: u64, sz_name: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(clsid) = read_guid(clsid_ptr) else { return E_FAIL }
     ensure_dmo_registry(mut st)
@@ -492,7 +501,7 @@ priv fn dmo_get_name(mut st: MfCodecs1State, clsid_ptr: u64, sz_name: u64) -> i3
     S_OK
 }
 
-priv fn dmo_get_types(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dmo_get_types(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(clsid) = read_guid(a.arg(0u64)) else { return E_POINTER }
     let in_req = a.u32(1u64).to_u64()
     let p_in_sup = a.arg(2u64)
@@ -541,7 +550,7 @@ priv fn alloc_enum_dmo(mut st: MfCodecs1State, move items: Vec<DmoEnumItem>, ind
     .Some(base)
 }
 
-priv fn dmo_enum(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dmo_enum(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cat_ptr = a.arg(0u64)
     let dw_flags = a.u32(1u64)
     let c_in = a.u32(2u64)
@@ -587,7 +596,8 @@ priv fn dmo_enum(mut st: MfCodecs1State, a: Win64Args) -> i32 needs { port_guest
 // ---------------------------------------------------------------------------
 
 priv fn dispatch_enum_dmo_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     match slot {

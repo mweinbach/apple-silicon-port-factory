@@ -35,7 +35,8 @@ priv fn asf_claim_exit(mut st: MfCodecs1State, sink_id: u32) {
 }
 
 priv fn release_asf_sink_streams(mut st: MfCodecs1State, move streams: Vec<AsfSinkStream>, shutdown_eq: bool) needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..streams.len() {
         if shutdown_eq { let _ = com_call_hr(mut st, streams[i].event_queue_va, 9u32, []) }
@@ -45,7 +46,8 @@ priv fn release_asf_sink_streams(mut st: MfCodecs1State, move streams: Vec<AsfSi
 }
 
 priv fn sink_info_make_stream(mut st: MfCodecs1State, number: u16, mt: u64) -> Result<AsfSinkStream, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if number < 1u16 || number > 127u16 { return .Err(MF_E_INVALIDSTREAMNUMBER) }
     let media_va: u64 = 0u64
@@ -64,7 +66,8 @@ priv fn sink_info_make_stream(mut st: MfCodecs1State, number: u16, mt: u64) -> R
 }
 
 priv fn sink_info_prepared(mut st: MfCodecs1State, profile: u64) -> Result<Vec<AsfSinkStream>, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let entries = match asf_media(mut st, profile, true) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     let out: Vec<AsfSinkStream> = []
@@ -91,7 +94,8 @@ priv struct SinkInfoInit {
 }
 
 priv fn sink_info_create(mut st: MfCodecs1State, info_va: u64) -> Result<SinkInfoInit, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let owned = match create_asf_content_info_raw(mut st) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let streams: Vec<AsfSinkStream> = []
@@ -140,7 +144,8 @@ priv fn sink_info_create(mut st: MfCodecs1State, info_va: u64) -> Result<SinkInf
 }
 
 priv fn sink_info_synchronize(mut st: MfCodecs1State, sink_id: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = st.asf_sinks.get_view(sink_id) else { return E_INVALIDARG }
     if !s.profile_dirty { return S_OK }
@@ -196,7 +201,8 @@ priv fn sink_info_synchronize(mut st: MfCodecs1State, sink_id: u32) -> i32 needs
 }
 
 priv fn sink_info_synced(mut st: MfCodecs1State, sink_id: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(chk) = st.asf_sinks.get_view(sink_id) else { return .Err(E_INVALIDARG) }
     if chk.profile_dirty {
@@ -212,7 +218,8 @@ priv fn sink_info_synced(mut st: MfCodecs1State, sink_id: u32) -> Result<u64, i3
 }
 
 priv fn sink_info_replace_streams(mut st: MfCodecs1State, sink_id: u32, move streams: Vec<AsfSinkStream>) needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let old_streams: Vec<AsfSinkStream> = []
     let old_parsing: u64 = 0u64
@@ -236,7 +243,8 @@ priv fn sink_info_replace_streams(mut st: MfCodecs1State, sink_id: u32, move str
 // ---------------------------------------------------------------------------
 
 priv fn writer_prepare(mut st: MfCodecs1State, sink_id: u32) -> Result<AsfSinkWriter, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let shr = sink_info_synchronize(mut st, sink_id)
     if shr < 0i32 { return .Err(shr) }
@@ -301,7 +309,8 @@ priv fn writer_prepare(mut st: MfCodecs1State, sink_id: u32) -> Result<AsfSinkWr
 }
 
 priv fn writer_write_header(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let data = match asf_header_finish(mut w.header, w.encoder.stats, w.streaming) {
         .Ok(d) => d
@@ -316,7 +325,8 @@ priv fn writer_write_header(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u6
 }
 
 priv fn writer_start(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if w.position.is_some() { return S_OK }
     let start: u64 = if w.streaming {
@@ -331,7 +341,8 @@ priv fn writer_start(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64) -> i
 }
 
 priv fn writer_output_sample(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64, id: u16, move inp: AsfInput) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if w.poison is .Some(hr) { return hr }
     let cand = asf_encoder_clone(w.encoder)
@@ -350,7 +361,8 @@ priv fn writer_output_sample(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u
 }
 
 priv fn writer_output_finish(mut st: MfCodecs1State, mut w: AsfSinkWriter, bs: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if w.poison is .Some(hr) { return hr }
     let shr = writer_start(mut st, mut w, bs)
@@ -375,7 +387,7 @@ priv fn sink_writer_run(
     sink_id: u32,
     ss_opt: Option<AsfStreamSinkObj>,
     sample_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     let chr = asf_claim_enter(mut st, sink_id, false)
     if chr < 0i32 { return chr }
     let is_sample = ss_opt.is_some()
@@ -449,7 +461,8 @@ priv fn sink_writer_run(
 // ---------------------------------------------------------------------------
 
 priv fn asf_sink_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -483,7 +496,8 @@ priv fn asf_sink_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64
 }
 
 priv fn asf_sink_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_SINK, view) else { return 0u64 }
     let .Some(s) = st.asf_sinks.remove(ce.id) else { return 0u64 }
@@ -511,7 +525,8 @@ priv fn asf_sink_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64
 }
 
 priv fn alloc_asf_stream_sink(mut st: MfCodecs1State, parent_ce: ComEntry, stream_id: u32, queue_va: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = alloc_obj_id(mut st) else { return .None }
     let views: [u32; 2] = [VT_ASF_STREAM, VT_ASF_TH]
@@ -530,7 +545,8 @@ priv fn alloc_asf_stream_sink(mut st: MfCodecs1State, parent_ce: ComEntry, strea
 }
 
 priv fn asf_replace_clock(mut st: MfCodecs1State, ce: ComEntry, clock_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = st.asf_sinks.remove(ce.id) else { return E_INVALIDARG }
     if s.shutdown { st.asf_sinks.insert(ce.id, move s); return MF_E_SHUTDOWN }
@@ -586,7 +602,8 @@ priv fn asf_replace_clock(mut st: MfCodecs1State, ce: ComEntry, clock_va: u64) -
 }
 
 priv fn asf_begin_finalize(mut st: MfCodecs1State, ce: ComEntry, cb: u64, state_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if cb == 0u64 { return sink_writer_run(mut st, ce.id, .None, 0u64) }
     let ar = match unwrap_host_ptr(MfCodecs1Host.mf_create_async_result(0u64, cb, state_va)) {
@@ -619,7 +636,8 @@ priv fn asf_begin_finalize(mut st: MfCodecs1State, ce: ComEntry, cb: u64, state_
 }
 
 priv fn asf_end_finalize(mut st: MfCodecs1State, this_va: u64, ar: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if ar == 0u64 { return E_INVALIDARG }
     let .Some(tok) = st.finalized_tokens.lookup(ar) else { return E_INVALIDARG }
@@ -631,7 +649,8 @@ priv fn asf_end_finalize(mut st: MfCodecs1State, this_va: u64, ar: u64) -> i32 n
 }
 
 priv fn asf_sink_get_stream_by_id_inner(mut st: MfCodecs1State, ce: ComEntry, sid: u32, pp_ss: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pp_ss == 0u64 { return E_POINTER }
     write_null_out(pp_ss)
@@ -646,7 +665,8 @@ priv fn asf_sink_get_stream_by_id_inner(mut st: MfCodecs1State, ce: ComEntry, si
 }
 
 priv fn dispatch_asf_sink_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(asf_sink_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
@@ -800,7 +820,8 @@ priv fn dispatch_asf_sink_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) 
 }
 
 priv fn dispatch_asf_sink_events_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(asf_sink_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))
@@ -817,7 +838,8 @@ priv fn dispatch_asf_sink_events_slot(mut st: MfCodecs1State, slot: u32, a: Win6
 }
 
 priv fn asf_broadcast_event(mut st: MfCodecs1State, ce: ComEntry, met: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = st.asf_sinks.get_view(ce.id) else { return E_INVALIDARG }
     if s.shutdown { return MF_E_SHUTDOWN }
@@ -840,7 +862,8 @@ priv fn asf_broadcast_event(mut st: MfCodecs1State, ce: ComEntry, met: u32) -> i
 }
 
 priv fn dispatch_asf_sink_clock_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(asf_sink_qi(mut st, a.rcx, 2u32, a.rdx, a.r8))
@@ -869,7 +892,8 @@ priv fn dispatch_asf_sink_clock_slot(mut st: MfCodecs1State, slot: u32, a: Win64
 }
 
 priv fn dispatch_asf_sink_info_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(asf_sink_qi(mut st, a.rcx, 3u32, a.rdx, a.r8))
@@ -1006,7 +1030,8 @@ priv fn dispatch_asf_sink_info_slot(mut st: MfCodecs1State, slot: u32, a: Win64A
 // ---------------------------------------------------------------------------
 
 priv fn asf_ss_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -1036,7 +1061,8 @@ priv fn asf_ss_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 {
 }
 
 priv fn asf_ss_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ce) = lookup_com_view(st, this_va, KIND_ASF_STREAM, view) else { return 0u64 }
     let .Some(ss) = st.asf_streams.remove(ce.id) else { return 0u64 }
@@ -1075,7 +1101,8 @@ priv fn asf_stream_lookup_eq(st: MfCodecs1State, ss: AsfStreamSinkObj) -> Result
 }
 
 priv fn dispatch_asf_stream_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(asf_ss_qi(mut st, a.rcx, 0u32, a.rdx, a.r8))
@@ -1185,7 +1212,8 @@ priv fn dispatch_asf_stream_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args
 }
 
 priv fn asf_th_get_current(mut st: MfCodecs1State, this_va: u64, pp_mt: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if pp_mt == 0u64 { return E_POINTER }
     write_null_out(pp_mt)
@@ -1201,7 +1229,8 @@ priv fn asf_th_get_current(mut st: MfCodecs1State, this_va: u64, pp_mt: u64) -> 
 }
 
 priv fn dispatch_asf_th_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(asf_ss_qi(mut st, a.rcx, 1u32, a.rdx, a.r8))

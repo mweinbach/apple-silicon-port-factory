@@ -172,7 +172,7 @@ priv fn wave_fmt_to_bytes(dev: MciWaveDev, val: u32) -> u64 {
     }
 }
 
-priv fn wave_write_wide(dst: u64, cap: u32, s: str) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn wave_write_wide(dst: u64, cap: u32, s: str) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || cap == 0u32 { return MCIERR_PARAM_OVERFLOW }
     let _ = write_wide_z(dst, cap.to_u64(), s)
     0i64
@@ -183,7 +183,7 @@ priv fn wave_handle_status(
     dw_dev_id: u64,
     flags: u32,
     p2: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
     if (flags & MCI_STATUS_ITEM) == 0u32 { return MCIERR_MISSING_PARAMETER }
     let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
@@ -247,7 +247,7 @@ priv fn wave_handle_set(
     dw_dev_id: u64,
     flags: u32,
     p2: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
     let .Some(dev) = state.mciwave_devs.remove(dw_dev_id) else { return MCIERR_INVALID_DEVICE_ID }
     if (flags & MCI_SET_TIME_FORMAT) != 0u32 {
@@ -304,7 +304,7 @@ pub fn mciwave_driver_proc(
     w_msg: u32,
     dw_param1: i64,
     dw_param2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let p2 = dw_param2.cast_unsigned()
     match w_msg {
         DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE | DRV_QUERYCONFIGURE | DRV_CONFIGURE => { return DRVCNF_OK }

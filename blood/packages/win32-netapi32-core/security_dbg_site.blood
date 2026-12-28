@@ -27,7 +27,7 @@ priv const MAX_SUBNET_UNITS: u64 = 138u64 // 0x8A including NUL
 
 priv fn read_guest_sid(
     ptr_va: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return .Err(STATUS_INVALID_SID) }
     let .Some(hdr) = guest_read_bytes_checked(ptr_va, 8u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
     if hdr[0] != 1u8 || hdr[1] > 15u8 { return .Err(STATUS_INVALID_SID) }
@@ -38,7 +38,7 @@ priv fn read_guest_sid(
 
 priv fn read_generic_mapping(
     ptr_va: u64,
-) -> Result<[u32; 4], i32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<[u32; 4], i32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if ptr_va == 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(raw) = guest_read_bytes_checked(ptr_va, 16u64) else { return .Err(STATUS_ACCESS_VIOLATION) }
     .Ok([
@@ -55,7 +55,7 @@ pub fn api_netp_get_file_security(
     req_info: u32,
     out_sd_va: u64,
     out_len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if out_sd_va == 0u64 || out_len_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if !mem_writable(out_sd_va, 8u64) || !mem_writable(out_len_va, 4u64) { return ERROR_NOACCESS }
     let _ = guest_write_u64(out_sd_va, 0u64)
@@ -106,7 +106,7 @@ pub fn api_netp_create_security_object(
     group_sid_va: u64,
     generic_map_va: u64,
     out_sd_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if out_sd_va == 0u64 || generic_map_va == 0u64 { return STATUS_INVALID_PARAMETER }
     if !mem_writable(out_sd_va, 8u64) { return STATUS_ACCESS_VIOLATION }
     let mapping = match read_generic_mapping(generic_map_va) {
@@ -182,7 +182,7 @@ pub fn api_netp_access_check(
     sd_va: u64,
     desired_access: u32,
     generic_map_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if sd_va == 0u64 || generic_map_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let mapping = match read_generic_mapping(generic_map_va) {
         .Ok(m) => m
@@ -196,7 +196,7 @@ pub fn api_netp_get_privilege(
     mut state: NetApi32CoreState,
     num_privs: u32,
     privs_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let count = num_privs.to_u64()
     if count == 0u64 || count > MAX_PRIVILEGE_REQUESTS || privs_va == 0u64 {
         return ERROR_INVALID_PARAMETER
@@ -254,7 +254,7 @@ priv fn sanitize_line_text(text: str) -> str {
 
 priv fn read_display_wide_opt(
     va: u64,
-) -> str needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> str needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return "(null)" }
     match read_term_wide_text(va, MAX_DISPLAY_WCHARS) {
         .Ok(s) => sanitize_line_text(s)
@@ -289,7 +289,7 @@ priv fn format_hex_row(addr: u64, bytes: [u8]) -> str {
 pub fn api_netp_hex_dump(
     start_va: u64,
     bytes_to_dump: u32,
-) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     if start_va == 0u64 || bytes_to_dump == 0u32 {
         set_err(saved)
@@ -330,7 +330,7 @@ priv fn unreadable_sv_line(level: u32, info_va: u64) -> str {
 pub fn api_netp_dbg_display_server_info(
     level: u32,
     info_va: u64,
-) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     if info_va == 0u64 {
         NetApi32CoreHost.debug_print_line("server info (level ${level}): (null)")
@@ -459,7 +459,7 @@ pub fn api_netp_dbg_display_server_info(
 
 pub fn api_netp_dbg_print(
     args: Win64Args,
-) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     let fmt_va = args.rcx
     if fmt_va == 0u64 || !mem_readable(fmt_va, 1u64) {
@@ -709,7 +709,7 @@ priv fn validate_ascii_subnet(input: [u8]) -> u32 {
 
 pub fn api_ds_validate_subnet_name_w(
     subnet_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     if subnet_va == 0u64 {
         set_err(saved)
@@ -745,7 +745,7 @@ pub fn api_ds_validate_subnet_name_w(
 
 pub fn api_ds_validate_subnet_name_a(
     subnet_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let saved = get_err()
     if subnet_va == 0u64 {
         set_err(saved)

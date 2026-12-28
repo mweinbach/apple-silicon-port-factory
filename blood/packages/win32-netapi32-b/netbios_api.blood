@@ -17,6 +17,7 @@ priv fn nrc_to_api(nrc: u8) -> u32 {
 priv fn read_oem_netbios_name(va: u64) -> Result<[u8; 16], u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 || !readable(va, 1u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(first) = guest_rd_u8(va) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -55,6 +56,7 @@ priv fn read_oem_netbios_name(va: u64) -> Result<[u8; 16], u32> needs {
 priv fn parse_wide_netbios_target(va: u64) -> Result<NbWideTarget, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let units: [u16; 17] = [0u16; 17]
@@ -105,7 +107,7 @@ pub fn op_netp_netbios_get_adapter_numbers(
     st: NetApi32BState,
     buf_va: u64,
     buf_size: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let sz = buf_size.to_u64()
     if !writable(buf_va, sz, 1u64) { return ERROR_INVALID_PARAMETER }
@@ -121,7 +123,7 @@ pub fn op_netp_netbios_add_name(
     name_va: u64,
     lana: u8,
     num_out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if num_out_va != 0u64 && !writable(num_out_va, 1u64, 1u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -143,7 +145,7 @@ pub fn op_netp_netbios_del_name(
     mut st: NetApi32BState,
     name_va: u64,
     lana: u8,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let name = match read_oem_netbios_name(name_va) {
         .Ok(n) => n
         .Err(code) => return code
@@ -158,7 +160,7 @@ pub fn op_netp_netbios_call(
     name_to_call_va: u64,
     sender_va: u64,
     session_out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(session_out_va, 1u64, 1u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u8(session_out_va, 0u8)
     let remote = match parse_wide_netbios_target(name_to_call_va) {
@@ -190,7 +192,7 @@ pub fn op_netp_netbios_send(
     lsn: u8,
     buf_va: u64,
     buf_size: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(payload) = guest_rd_bytes_checked(buf_va, buf_size.to_u32()) else {
         return ERROR_INVALID_PARAMETER
@@ -207,7 +209,7 @@ pub fn op_netp_netbios_receive(
     buf_size: u16,
     event_handle: u64,
     bytes_out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bytes_out_va, 1u64, 2u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u16(bytes_out_va, 0u16)
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }

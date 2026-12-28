@@ -155,7 +155,7 @@ priv fn create_filter_graph(
     clsid: port_bytes.Guid,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let vtbls: [u64; 10] = [
         VT_FG_GRAPH_BASE
@@ -233,7 +233,7 @@ priv fn fg_qi_inner(
     id: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
@@ -282,7 +282,7 @@ priv fn fg_add_ref_inner(mut state: DshowVfw1State, id: u32) -> u32 {
 priv fn fg_release_inner(
     mut state: DshowVfw1State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(fg) = state.graphs.remove(id) else { return 0u32 }
     if fg.refs <= 1u32 {
         let flts: Vec<u64> = []
@@ -313,7 +313,7 @@ priv fn fg_add_filter_inner(
     id: u32,
     p_filter: u64,
     p_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if p_filter == 0u64 { return E_POINTER }
     let req_name = if p_name == 0u64 {
         format_hex8_lower(low_u32(p_filter))
@@ -370,7 +370,7 @@ priv fn fg_set_state_inner(
     id: u32,
     new_state: i32,
     t_start: i64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let now = current_ref_time_100ns(mut state)
     let .Some(fg) = state.graphs.remove(id) else { return E_INVALIDARG }
     let cur_pos = fg_effective_pos(mut fg, now)
@@ -410,7 +410,7 @@ priv fn fg_set_sync_source_inner(
     mut state: DshowVfw1State,
     id: u32,
     p_clock: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if p_clock != 0u64 { com_add_ref(mut state, p_clock) }
     let .Some(fg) = state.graphs.remove(id) else {
         if p_clock != 0u64 { com_release(mut state, p_clock) }
@@ -442,7 +442,7 @@ priv fn fg_add_source_filter_inner(
     file_name: u64,
     filter_name: u64,
     pp_filter: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if pp_filter == 0u64 || file_name == 0u64 {
         write_null_out(pp_filter)
         return E_POINTER
@@ -489,7 +489,7 @@ priv fn fg_render_file_inner(
     mut state: DshowVfw1State,
     id: u32,
     file_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if file_name == 0u64 { return E_POINTER }
     let sc = heap_alloc_zero(mut state, 8u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -505,7 +505,7 @@ priv fn fg_reconnect_ex_inner(
     mut state: DshowVfw1State,
     ppin: u64,
     pmt: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if ppin == 0u64 { return E_POINTER }
     let sc = heap_alloc_zero(mut state, 8u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
@@ -528,7 +528,7 @@ priv fn dispatch_fg_graph(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 0u32) else {
         if slot == 0u64 || slot == 6u64 { write_null_out(a.r8) }
         else if slot == 5u64 { write_null_out(a.rdx) }
@@ -678,7 +678,7 @@ priv fn dispatch_fg_control(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if slot >= 3u64 && slot <= 6u64 { return hr_ret(dispatch_idisp_slot(slot, a)) }
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 1u32) else {
         if slot == 0u64 || slot == 12u64 { write_null_out(a.r8) }
@@ -738,7 +738,7 @@ priv fn dispatch_fg_seeking(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 2u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
         if slot == 1u64 || slot == 2u64 { return 0u64 }
@@ -925,7 +925,7 @@ priv fn dispatch_fg_position(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if slot >= 3u64 && slot <= 6u64 { return hr_ret(dispatch_idisp_slot(slot, a)) }
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 3u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
@@ -1005,7 +1005,7 @@ priv fn dispatch_fg_media_flt(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 8u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
         else if slot == 9u64 { write_null_out(a.rdx) }
@@ -1049,7 +1049,7 @@ priv fn dispatch_fg_frame_step(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_FILTER_GRAPH, 9u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
         if slot == 1u64 || slot == 2u64 { return 0u64 }

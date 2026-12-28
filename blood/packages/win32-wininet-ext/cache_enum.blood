@@ -18,7 +18,7 @@ priv fn cursor_new(
     pattern_va: u64,
     wide: bool,
     extended: Option<CacheExtended>,
-) -> Result<CacheCursor, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<CacheCursor, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let prefix: Option<str> = .None
     let filter: Option<u32> = if pattern_va == 0u64 {
         .None
@@ -87,7 +87,7 @@ priv fn cursor_advance(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let .Some(next_key) = cursor_next_match(st, cursor) else {
         return .Err(if cursor.extended.is_some() && cursor.last.is_none() {
             ERROR_NO_MORE_FILES
@@ -115,7 +115,7 @@ priv fn find_first_impl(
     size_va: u64,
     wide: bool,
     extended: Option<CacheExtended>,
-) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let cursor = match cursor_new(st, pattern_va, wide, extended) {
         .Ok(c) => move c
         .Err(e) => {
@@ -142,7 +142,7 @@ priv fn find_first_url_cache_entry(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     find_first_impl(mut st, pattern_va, out_va, size_va, wide, .None)
 }
 
@@ -158,7 +158,7 @@ priv fn find_first_url_cache_entry_ex(
     len_va: u64,
     reserved_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if flags != 0u32
         || attrs_va != 0u64
         || len_va != 0u64
@@ -179,7 +179,7 @@ priv fn find_next_impl(
     size_va: u64,
     wide: bool,
     extended: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let .Some(cursor) = st.cache.enums.remove(handle) else {
         return fail_err(ERROR_INVALID_HANDLE)
     }
@@ -198,7 +198,7 @@ priv fn find_next_url_cache_entry(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     find_next_impl(mut st, handle, out_va, size_va, wide, false)
 }
 
@@ -211,7 +211,7 @@ priv fn find_next_url_cache_entry_ex(
     len_va: u64,
     reserved_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if attrs_va != 0u64 || len_va != 0u64 || reserved_va != 0u64 {
         return fail_err(ERROR_INVALID_PARAMETER)
     }
@@ -259,7 +259,7 @@ pub fn take_cache_visit_snapshot(
     r2: u64,
     r3: u64,
     operation: u64,
-) -> Result<CacheVisitSnapshot, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<CacheVisitSnapshot, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if flags != 0u32
         || (mask & (0xFFFF_FFFFu32 ^ CACHE_FILTER_MASK)) != 0u32
         || r1 != 0u64
@@ -322,7 +322,7 @@ pub fn dispatch_cache_visit_snapshot(
     snap: CacheVisitSnapshot,
     operation: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     for (k, entry) in snap.entries {
         let _ = guest_wr_u32(snap.len_va, 0u32)
         match cache_copy_entry(k, entry, 0u64, snap.len_va, false) {
@@ -370,7 +370,7 @@ priv fn perform_operation_over_url_cache_a(
     r3: u64,
     operation: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let snap = match take_cache_visit_snapshot(mut st, pattern_va, flags, mask, group, r1, r2, r3, operation) {
         .Ok(s) => move s
         .Err(e) => return fail_err(e)

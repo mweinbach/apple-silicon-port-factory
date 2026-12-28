@@ -179,7 +179,7 @@ priv fn set_url_cache_entry_group(
     length: u32,
     reserved: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if attrs_va != 0u64
         || length != 0u32
         || reserved != 0u64
@@ -257,7 +257,7 @@ priv fn find_first_url_cache_group(
     length: u32,
     id_va: u64,
     reserved: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32 || condition != 0u64 || length != 0u32 || id_va == 0u64 || reserved != 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -281,7 +281,7 @@ priv fn find_next_url_cache_group(
     handle: u64,
     id_va: u64,
     reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if id_va == 0u64 || reserved != 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let .Some(last) = st.cache.group_enums.lookup(handle) else {
         return fail_err(ERROR_INVALID_HANDLE)
@@ -307,7 +307,7 @@ priv fn get_url_cache_group_attribute(
     size_va: u64,
     reserved: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32
         || fields == 0u32
         || reserved != 0u64
@@ -371,7 +371,7 @@ priv fn set_url_cache_group_attribute(
     info_va: u64,
     reserved: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32
         || fields == 0u32
         || (fields & (0xFFFF_FFFFu32 ^ CACHEGROUP_WRITE_FIELDS)) != 0u32
@@ -520,7 +520,7 @@ priv fn get_url_cache_config_info(
     reserved_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || reserved_va != 0u64 {
         return response_failure(mut st, ERROR_INVALID_PARAMETER)
     }
@@ -591,7 +591,7 @@ priv fn set_url_cache_config_info(
     info_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let expected = if wide { CACHE_CONFIG_SIZE_W } else { CACHE_CONFIG_SIZE_A }
     if info_va == 0u64 || (guest_rd_u32(info_va) ?? 0u32) != expected || flags == 0u32 {
         return response_failure(mut st, ERROR_INVALID_PARAMETER)
@@ -607,7 +607,7 @@ priv fn set_url_cache_config_info(
     WIN32_TRUE
 }
 
-priv fn free_space_target(path_va: u64, wide: bool) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+priv fn free_space_target(path_va: u64, wide: bool) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return .Ok(NORMAL_CACHE_ENTRY) }
     let raw = match guest_text(path_va, wide) {
         .Ok(s) => move s
@@ -670,7 +670,7 @@ priv fn free_url_cache_space(
     percent: u32,
     filter: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if percent < 1u32 || percent > 100u32 || filter != 0u32 {
         return fail_err(ERROR_INVALID_PARAMETER)
     }

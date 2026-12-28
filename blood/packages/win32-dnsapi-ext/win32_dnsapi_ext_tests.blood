@@ -287,7 +287,7 @@ priv layer MockDnsHost(move shared: std.sync.Shared<std.sync.Mutex<MockState>>):
     }
 }
 
-priv fn scratch_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     b.push(0u8)
     let p = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, b.len())).ok() ?? 0u64
@@ -295,7 +295,7 @@ priv fn scratch_cstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port
     p
 }
 
-priv fn scratch_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = win32_rt_base.utf8_to_utf16le_z(s)
     let p = (try h.alloc(win32_rt_base.HEAP_ZERO_MEMORY, b.len())).ok() ?? 0u64
     let _ = guest_wr_bytes(p, b.view_of())
@@ -392,7 +392,7 @@ test "state lifecycle destroy is idempotent and rejects post-destroy dispatch" {
 // ---------------------------------------------------------------------------
 
 test "offline rcode, status string, record type mnemonics, and reverse ipv4" {
-    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DnsapiExtHost.Unavailable } {
         let st = DnsapiExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         assert dns_map_rcode_to_status(0u8) == 0u32
@@ -431,7 +431,7 @@ test "offline rcode, status string, record type mnemonics, and reverse ipv4" {
 }
 
 test "retail utf8 byte state machine, conversions, and downcase label" {
-    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DnsapiExtHost.Unavailable } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let trail = scratch_alloc(mut h, 4u64)
         assert dns_validate_utf8_byte(0x41u8, trail) == ERR_SUCCESS
@@ -466,7 +466,7 @@ test "retail utf8 byte state machine, conversions, and downcase label" {
 // ---------------------------------------------------------------------------
 
 test "ipv6 format/parse, domain name, and DnsRecordBuild_UTF8" {
-    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DnsapiExtHost.Unavailable } {
         let st = DnsapiExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let fqdn = scratch_cstr(mut h, "host.example.test")
@@ -496,7 +496,7 @@ test "ipv6 format/parse, domain name, and DnsRecordBuild_UTF8" {
 }
 
 test "wire question encode, record extract with compression, and record set ops" {
-    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DnsapiExtHost.Unavailable } {
         let st = DnsapiExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let qname = scratch_cstr(mut h, "www.example.test")
@@ -538,7 +538,7 @@ test "wire question encode, record extract with compression, and record set ops"
 }
 
 test "service instance construct, copy, and free preserve odd-aligned fields" {
-    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DnsapiExtHost.Unavailable } {
         let st = DnsapiExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let nm = scratch_wstr(mut h, "svc._http._tcp.local")
@@ -569,7 +569,7 @@ test "service instance construct, copy, and free preserve odd-aligned fields" {
 // ---------------------------------------------------------------------------
 
 test "context handles, local rrset update/queryex/cache, and rfc2136 prereqs" {
-    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DnsapiExtHost.Unavailable } {
         let st = DnsapiExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let ctx_out = scratch_alloc(mut h, 8u64)
@@ -633,7 +633,7 @@ test "context handles, local rrset update/queryex/cache, and rfc2136 prereqs" {
 // ---------------------------------------------------------------------------
 
 test "mock host covers policy, netinfo detach, config, faz, custom heap, and reg115" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         let arena = scratch_alloc(mut h, 4096u64)
         let ms = mock_state_new()
@@ -788,7 +788,7 @@ test "mock host covers policy, netinfo detach, config, faz, custom heap, and reg
 }
 
 test "fail-closed Unavailable host rejects registry/scm writes and unverified callbacks" {
-    provide { port_guest_mem.GuestMemSys, DnsapiExtHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, DnsapiExtHost.Unavailable } {
         let st = DnsapiExtState.new()
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
         assert dns_async_register_init(mut st, 0u64) == ERR_ACCESS_DENIED
@@ -803,6 +803,26 @@ test "fail-closed Unavailable host rejects registry/scm writes and unverified ca
     }
 }
 
+priv layer MockSimGuestIo(move shared: std.sync.Shared<std.sync.Mutex<MockState>>): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    defer release_mock(move shared)
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(real) = mock_sim_map(shared, addr, len) else { return false }
+        win32_rt_base.direct_probe_span(real, len, write)
+    }
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(real) = mock_sim_map(shared, addr, dst.len()) else { return false }
+        win32_rt_base.direct_read_into(real, mut dst)
+    }
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(real) = mock_sim_map(shared, addr, src.len()) else { return false }
+        win32_rt_base.direct_write_from(real, src)
+    }
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        let .Some(real) = mock_sim_map(shared, addr, unit_bytes) else { return .None }
+        win32_rt_base.direct_read_cstr_z(real, unit_bytes, max_units)
+    }
+}
+
 test "dnsapi policy reads wide strings through host read_guest across subpage boundary" {
     provide { port_guest_mem.GuestMemSys } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert false; return }
@@ -810,15 +830,16 @@ test "dnsapi policy reads wide strings through host read_guest across subpage bo
         let sim_base: u64 = 0x0000_0000_2200_0000u64
         let guard = sim_base + 0x1000u64
         // Unterminated L"AB" right before simulated PAGE_NOACCESS page.
-        let _ = guest_wr_u16(back + 0xFFCu64, 65u16)
-        let _ = guest_wr_u16(back + 0xFFEu64, 66u16)
+        port_guest_mem.GuestMemSys.wr_u16(back + 0xFFCu64, 65u16)
+        port_guest_mem.GuestMemSys.wr_u16(back + 0xFFEu64, 66u16)
         let ms = mock_state_new()
         ms.sim_base = sim_base
         ms.sim_rw_len = 0x1000u64
         ms.sim_back = back
         let shared = std.sync.Shared.new_mutex(move ms)
+        let io_ref = shared.share()
         let layer_ref = shared.share()
-        provide { MockDnsHost(move layer_ref) } {
+        provide { MockSimGuestIo(move io_ref), MockDnsHost(move layer_ref) } {
             set_last_err(0u32)
             assert dns_is_dynamic_registration_enabled(guard - 4u64) == 0u32
             assert get_last_err() == ERR_INVALID_PARAMETER

@@ -62,7 +62,7 @@ priv struct MfpPlayerObj {
 priv fn mfp_item_drop_foreign(
     mut state: MfCodecs3State,
     move obj: MfpItemObj,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     release_if_foreign(mut state, obj.object_va)
     for i in 0u64..obj.stream_sinks.len() {
         release_if_foreign(mut state, obj.stream_sinks[i])
@@ -73,7 +73,7 @@ priv fn mfp_item_drop_foreign(
 priv fn mfp_player_drop_foreign(
     mut state: MfCodecs3State,
     move obj: MfpPlayerObj,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     release_if_foreign(mut state, obj.callback_va)
     release_if_foreign(mut state, obj.current_item_va)
     for i in 0u64..obj.effects.len() {
@@ -92,7 +92,7 @@ priv fn mfp_item_is_player_shutdown(state: MfCodecs3State, player_va: u64) -> bo
 priv fn mfp_item_release_id(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.mfp_items.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
         free_com_face(mut state, obj.face_va)
@@ -114,7 +114,7 @@ priv fn mfp_item_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_MFP_ITEM) else {
         if slot == 0u32 { write_null_out(a.r8) }
         else if slot == 3u32 || slot == 4u32 || slot == 5u32 || slot == 21u32 { write_null_out(a.rdx) }
@@ -403,7 +403,7 @@ priv fn mfp_notify_item(
     pstate: u32,
     item_va: u64,
     user_data: u64,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if cb_va == 0u64 { return }
     let ev = heap_alloc_zero(mut state, 48u64)
     if ev == 0u64 { return }
@@ -424,7 +424,7 @@ priv fn mfp_notify_rate(
     pstate: u32,
     item_va: u64,
     rate: f32,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if cb_va == 0u64 { return }
     let ev = heap_alloc_zero(mut state, 48u64)
     if ev == 0u64 { return }
@@ -443,7 +443,7 @@ priv fn mfp_player_qi_id(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
@@ -473,7 +473,7 @@ priv fn mfp_player_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
 priv fn mfp_player_release_id(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.mfp_players.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
         free_com_face(mut state, obj.face_player)
@@ -498,7 +498,7 @@ priv fn mfp_make_item(
     move url: Option<str>,
     object_va: u64,
     user_data: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let fv = alloc_com_face(mut state, IFACE_MFP_ITEM, id)
     if fv == 0u64 { return 0u64 }
@@ -533,7 +533,7 @@ priv fn mfp_transport(
     next_state: Option<u32>,
     reset_pos: bool,
     event_type: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.mfp_players.remove(id) else { return E_INVALIDARG }
     if obj.pstate == MFP_MEDIAPLAYER_STATE_SHUTDOWN {
         state.mfp_players.insert(id, move obj)
@@ -565,7 +565,7 @@ priv fn mfp_create_item_from_url(
     sync: bool,
     user_data: u64,
     pp_item: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if sync && pp_item == 0u64 { return E_POINTER }
     write_null_out(pp_item)
     if pwsz_url == 0u64 { return E_INVALIDARG }
@@ -593,7 +593,7 @@ priv fn mfp_set_media_item(
     id: u32,
     player_va: u64,
     p_item: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if p_item == 0u64 { return E_POINTER }
     let .Some(iid) = lookup_face(state, p_item, IFACE_MFP_ITEM) else { return E_INVALIDARG }
     let owner_ok = match state.mfp_items.get_view(iid) {
@@ -631,7 +631,7 @@ priv fn mfp_player_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_MFP_PLAYER) else {
         if slot == 0u32 { write_null_out(a.r8) }
         else if slot == 14u32 || slot == 15u32 { write_null_out(a.arg(4u64)) }
@@ -981,7 +981,7 @@ priv fn mfp_ps_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_MFP_PS) else {
         if slot == 0u32 { write_null_out(a.r8) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
@@ -1032,7 +1032,7 @@ priv fn mfp_ps_dispatch(
             let fmtid = guest_rd_guid(a.rdx) ?? GUID_ZERO
             let pid = guest_rd_u32(a.rdx + 16u64) ?? 0u32
             let val: [u8; 24] = [0u8; 24]
-            let _ = (try port_guest_mem.read_into(a.r8, mut val)).is_ok()
+            let _ = win32_rt_base.GuestIo.read_into(a.r8, mut val)
             let .Some(obj) = state.mfp_players.remove(id) else { return hr_to_rax(E_INVALIDARG) }
             let updated = for i in 0u64..obj.props.len() {
                 if obj.props[i].fmtid == fmtid && obj.props[i].pid == pid {
@@ -1059,7 +1059,7 @@ priv fn mfp_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if rclsid == 0u64 || riid == 0u64 { return E_INVALIDARG }
@@ -1074,7 +1074,7 @@ priv fn mfp_create_media_player(
     p_callback: u64,
     hwnd: u64,
     pp_media_player: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if pp_media_player == 0u64 { return E_POINTER }
     write_null_out(pp_media_player)
     if pwsz_url == 0u64 && f_start_playback != 0i32 { return E_INVALIDARG }

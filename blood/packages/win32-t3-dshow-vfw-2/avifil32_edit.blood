@@ -37,7 +37,7 @@ priv fn clip_like(s: AviStreamData, start: u32) -> AviClip {
     AviClip { stream: move h, chunks: [], sources: [] }
 }
 
-priv fn clip_drop(mut state: DshowVfw2State, move clip: AviClip) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_drop(mut state: DshowVfw2State, move clip: AviClip) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     avi_release_chunks(mut state.avi, clip.chunks)
     for i in 0u64..clip.sources.len() { let _ = avi_stream_release(mut state, clip.sources[i]) }
 }
@@ -162,7 +162,7 @@ priv fn clip_extend(
     .Ok(())
 }
 
-priv fn clip_publish(mut state: DshowVfw2State, move clip: AviClip) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_publish(mut state: DshowVfw2State, move clip: AviClip) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let streams: Vec<AviStreamData> = [move clip.stream]
     let fid = avi_fs_insert(mut state.avi, AviFileState {
         refs: 1u32
@@ -228,7 +228,7 @@ priv fn edit_replace_wave(mut avi: AviState, mut fs: AviFileState, r_start: u32,
     .Ok(())
 }
 
-priv fn edit_collection_from_vec(mut state: DshowVfw2State, handles: Vec<u64>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn edit_collection_from_vec(mut state: DshowVfw2State, handles: Vec<u64>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let retained: Vec<u64> = []
     let streams: Vec<AviStreamData> = []
     for i in 0u64..handles.len() {
@@ -267,7 +267,7 @@ priv fn edit_collection_from_vec(mut state: DshowVfw2State, handles: Vec<u64>) -
     }))
 }
 
-priv fn edit_from_global(mut state: DshowVfw2State, format: u32, memory: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn edit_from_global(mut state: DshowVfw2State, format: u32, memory: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return AVIERR_BADHANDLE }
     wr_null_out(out)
     if !(format == CF_DIB || format == CF_WAVE || format == CF_RIFF) { return AVIERR_UNSUPPORTED }
@@ -295,7 +295,7 @@ priv fn edit_from_global(mut state: DshowVfw2State, format: u32, memory: u64, ou
     S_OK
 }
 
-priv fn wave_from_memory(mut avi: AviState, data: u64, size: u64) -> Result<(AviStreamData, AviChunk), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn wave_from_memory(mut avi: AviState, data: u64, size: u64) -> Result<(AviStreamData, AviChunk), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if size < 12u64 { return .Err(AVIERR_BADFORMAT) }
     let .Some(hdr) = safe_read_vec(data, 12u64) else { return .Err(AVIERR_BADFORMAT) }
     let len = 8u64 + (slice_u32_le(hdr.view_of(), 4u64) ?? 0u32).to_u64()
@@ -327,7 +327,7 @@ priv fn edit_snapshot(
     handle: u64,
     edit_only: bool,
     selection: Option<(i32, i32)>,
-) -> Result<AviClip, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> Result<AviClip, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if avi_stream_add_ref(mut state, handle) == 0u32 { return .Err(AVIERR_BADHANDLE) }
     if avi_ensure_stream_indexed(mut state.avi, handle, true) is .Some(res) {
         let (fid, sidx) = match res {
@@ -398,7 +398,7 @@ priv fn edit_snapshot(
     }
 }
 
-priv fn edit_create(mut state: DshowVfw2State, out: u64, source: u64, edit_only: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn edit_create(mut state: DshowVfw2State, out: u64, source: u64, edit_only: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return AVIERR_BADPARAM }
     wr_null_out(out)
     let clip = if source == 0u64 && !edit_only {
@@ -431,7 +431,7 @@ priv fn edit_read_name_slice(raw: [u8], off: u64, wide: bool) -> Vec<u8> {
     bytes
 }
 
-priv fn edit_set_info(mut state: DshowVfw2State, handle: u64, info: u64, size: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn edit_set_info(mut state: DshowVfw2State, handle: u64, info: u64, size: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let req: i32 = if wide { 204i32 } else { 140i32 }
     if size >= 0i32 && size < req { return AVIERR_BADSIZE }
     let .Some(snap) = safe_read_vec(info, req.to_u64()) else { return AVIERR_BADPARAM }
@@ -464,7 +464,7 @@ priv fn edit_set_info(mut state: DshowVfw2State, handle: u64, info: u64, size: i
     AVIERR_OK
 }
 
-priv fn edit_set_name(mut state: DshowVfw2State, handle: u64, name: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn edit_set_name(mut state: DshowVfw2State, handle: u64, name: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if handle == 0u64 { return AVIERR_BADHANDLE }
     if name == 0u64 { return AVIERR_BADPARAM }
     let width: u64 = if wide { 2u64 } else { 1u64 }
@@ -474,10 +474,13 @@ priv fn edit_set_name(mut state: DshowVfw2State, handle: u64, name: u64, wide: b
     let done = false
     while off < max_b && !done {
         let .Some(at) = checked_add64(name, off) else { return AVIERR_BADPARAM }
-        let cnt = DshowVfw2Host.string_page_prefix(at, max_b - off)
+        let page_rem = 4096u64 - (at & 4095u64)
+        let ask = min_u64(max_b - off, page_rem)
+        let cnt = min_u64(DshowVfw2Host.string_page_prefix(at, ask), ask)
         if cnt == 0u64 { return AVIERR_BADPARAM }
+        let .Some(chunk) = win32_rt_base.read_bytes_io(at, cnt) else { return AVIERR_BADPARAM }
         let prev = raw.len()
-        for i in 0u64..cnt { raw.push(rd_u8_raw(at + i)) }
+        vec_extend(mut raw, chunk.view_of())
         off += cnt
         if !wide {
             for i in prev..raw.len() { if raw[i] == 0u8 { done = true } }
@@ -511,7 +514,7 @@ priv fn edit_copy_or_cut(
     count_va: u64,
     out_va: u64,
     cut: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if out_va != 0u64 { wr_null_out(out_va) }
     let .Some((fid, _, _)) = avi_native_stream(state.avi, handle) else { return AVIERR_BADHANDLE }
     if start_va == 0u64 || count_va == 0u64 || (!cut && out_va == 0u64) { return AVIERR_BADPARAM }
@@ -592,7 +595,7 @@ priv fn edit_paste(
     source: u64,
     from: i32,
     length: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some((fid, _, _)) = avi_native_stream(state.avi, dest) else { return AVIERR_BADHANDLE }
     if source == 0u64 { return AVIERR_BADHANDLE }
     if start_va == 0u64 || count_va == 0u64 || from < 0i32 || length < -1i32 { return AVIERR_BADPARAM }

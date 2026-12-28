@@ -37,6 +37,7 @@ pub fn netp_netbios_status_to_api_status(nb_status: u32) -> u32 {
 pub fn op_i_net_list_traverse(reserved_va: u64, list_va: u64, flags: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if reserved_va != 0u64 || flags != 0u32 || !writable(list_va, 1u64, 8u64) {
         return 0u64
@@ -65,7 +66,7 @@ pub fn op_netp_copy_string_to_buffer(
     fixed_data_end: u64,
     end_of_var_va: u64,
     var_ptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if fixed_data_end == 0u64
         || !writable(end_of_var_va, 1u64, 8u64)
         || !writable(var_ptr_va, 1u64, 8u64)
@@ -100,7 +101,11 @@ pub fn op_netp_copy_string_to_buffer(
         return 0u32
     }
     if chars > 0u64 {
-        if (try port_guest_mem.move_bytes(dest, src_va, chars * 2u64)).is_err() {
+        let .Some(tmp) = win32_rt_base.read_bytes_io(src_va, chars * 2u64) else {
+            let _ = guest_wr_u64(var_ptr_va, 0u64)
+            return 0u32
+        }
+        if !win32_rt_base.write_bytes_io(dest, tmp.view_of()) {
             let _ = guest_wr_u64(var_ptr_va, 0u64)
             return 0u32
         }
@@ -115,6 +120,7 @@ pub fn op_netp_copy_string_to_buffer(
 pub fn op_netp_logon_put_unicode_string(source_va: u64, max_bytes: u32, cursor_va: u64) needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if !readable(cursor_va, 1u64, 8u64) || !writable(cursor_va, 1u64, 8u64) {
         return
@@ -162,6 +168,7 @@ pub fn op_netp_logon_put_unicode_string(source_va: u64, max_bytes: u32, cursor_v
 pub fn op_netp_pack_string(string_ptr_va: u64, fixed_data_end: u64, end_of_var_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if fixed_data_end == 0u64
         || !writable(string_ptr_va, 1u64, 8u64)
@@ -282,6 +289,7 @@ pub fn op_netp_local_time_zone_offset() -> i32 needs { NetApi32BHost } {
 pub fn op_netp_get_domain_name(mut st: NetApi32BState, out_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -295,7 +303,7 @@ pub fn op_netp_alloc_config_name(
     service_va: u64,
     area_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
     if service_va == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -326,7 +334,7 @@ pub fn op_netp_string_to_netbios_name(
     src_va: u64,
     canon_type: u32,
     suffix: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(out_va, NETBIOS_NAME_LEN, 1u64) || src_va == 0u64 || suffix > 0xFFu32 {
         return ERROR_INVALID_PARAMETER
     }
@@ -356,7 +364,7 @@ pub fn op_netp_smb_check(
     command: u8,
     words: i32,
     fields_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if size < 32u16 { return 2i32 }
     let .Some(frame) = guest_rd_bytes_checked(buf_va, size.to_u32()) else { return 2i32 }
     if frame[0u64] != 0xFFu8 { return 3i32 }
@@ -459,6 +467,7 @@ priv fn sanitize_assert_text(text: str) -> str {
 priv fn read_ansi_bounded(va: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .None }
     let raw: Vec<u8> = []
@@ -486,7 +495,7 @@ pub fn op_netp_assert_failed(
     file_name: u64,
     line_number: u32,
     message: u64,
-) needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let assertion = read_ansi_bounded(failed_assertion) ?? "(null)"
     let file = read_ansi_bounded(file_name) ?? "(null)"

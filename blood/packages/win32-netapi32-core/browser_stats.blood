@@ -155,7 +155,7 @@ priv fn pack_server_entries(
     total_va: u64,
     resume_va: u64,
     start: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if start >= entries.len() {
         let _ = guest_write_u64(buf_va, 0u64)
         let _ = guest_write_u32(entries_va, 0u32)
@@ -223,7 +223,7 @@ pub fn api_i_browser_query_other_domains(
     buf_va: u64,
     entries_va: u64,
     total_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64) || !mem_writable(entries_va, 4u64) || !mem_writable(total_va, 4u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -256,6 +256,28 @@ pub fn api_i_browser_server_enum(
     domain_va: u64,
     resume_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        api_i_browser_server_enum_io(
+            mut state, server_va, transport_va, client_va, level, buf_va,
+            prefmaxlen, entries_va, total_va, server_type, domain_va, resume_va,
+        )
+    }
+}
+
+pub fn api_i_browser_server_enum_io(
+    mut state: NetApi32CoreState,
+    server_va: u64,
+    transport_va: u64,
+    client_va: u64,
+    level: u32,
+    buf_va: u64,
+    prefmaxlen: u32,
+    entries_va: u64,
+    total_va: u64,
+    server_type: u32,
+    domain_va: u64,
+    resume_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(e) => return e
@@ -400,7 +422,7 @@ pub fn api_i_browser_query_statistics(
     mut state: NetApi32CoreState,
     server_va: u64,
     stats_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(stats_va, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(stats_va, 0u64)
     if local_request(server_va) is .Err(e) { return e }
@@ -435,7 +457,7 @@ pub fn api_i_browser_query_statistics(
 pub fn api_i_browser_reset_statistics(
     mut state: NetApi32CoreState,
     server_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     if !NetApi32CoreHost.is_server_operator() { return ERROR_ACCESS_DENIED }
     state.browser_stats = BrowserStatistics.default()
@@ -449,7 +471,7 @@ pub fn api_net_browser_statistics_get(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     if level != 100u32 && level != 101u32 { return ERROR_INVALID_LEVEL }
@@ -489,7 +511,7 @@ pub fn net_server_statistics_get(
     level: u32,
     options: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     if options != 0u32 { return ERROR_INVALID_PARAMETER }

@@ -360,7 +360,7 @@ priv fn frame_dimensions(format: [u8]) -> Result<(u32, u32), i32> {
     .Ok((bm.bi_width.to_u32(), abs_i32_u32(bm.bi_height)))
 }
 
-priv fn frame_from_dib(mut avi: AviState, data: u64, capacity: u64) -> Result<(AviStreamData, AviChunk), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn frame_from_dib(mut avi: AviState, data: u64, capacity: u64) -> Result<(AviStreamData, AviChunk), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if capacity < 40u64 { return .Err(AVIERR_BADFORMAT) }
     let format = match copy_avi_input(data, 40u64) {
         .Ok(v) => move v
@@ -435,7 +435,7 @@ pub struct GetFrameReader {
     pub current: Option<(i32, u32)>
 }
 
-priv fn frame_select(s: AviStreamData, wanted: u64) -> Option<GetFrameReader> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn frame_select(s: AviStreamData, wanted: u64) -> Option<GetFrameReader> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if s.fcc_type != FCC_VIDS || s.format.len() < 40u64
         || ((s.dw_flags & AVISTREAMINFO_FORMATCHANGES) != 0u32 && s.changes.is_empty())
     {
@@ -498,7 +498,7 @@ priv fn frame_select(s: AviStreamData, wanted: u64) -> Option<GetFrameReader> ne
     })
 }
 
-priv fn frame_sample_size(s: AviStreamData) -> Option<u32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn frame_sample_size(s: AviStreamData) -> Option<u32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(sel) = frame_select(s, 0u64) else { return .None }
     if sel.rle.is_none() { .Some(sel.input.bi_size_image) } else { .None }
 }
@@ -541,7 +541,7 @@ priv fn frame_decode_into(
     colors: [u8],
     pos: i32,
     rev: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if raw.len() < r.input.bi_size_image.to_u64() { return .None }
     let hdr = r.prefix.len()
     let .Some(size) = checked_add64(hdr, r.output.bi_size_image.to_u64()) else { return .None }
@@ -578,7 +578,7 @@ priv fn frame_decode_into(
     .Some(r.dib_va)
 }
 
-priv fn frame_open(mut state: DshowVfw2State, stream: u64, wanted: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn frame_open(mut state: DshowVfw2State, stream: u64, wanted: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(.Ok((fid, sidx))) = avi_ensure_stream_indexed(mut state.avi, stream, true) else { return 0u64 }
     let .Some(fs) = state.avi.file_states.remove(fid) else { return 0u64 }
     let sel_opt = frame_select(fs.streams[sidx], wanted)
@@ -596,7 +596,7 @@ priv fn frame_open(mut state: DshowVfw2State, stream: u64, wanted: u64) -> u64 n
     va
 }
 
-priv fn frame_get_inner(mut state: DshowVfw2State, this: u64, position: i32) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn frame_get_inner(mut state: DshowVfw2State, this: u64, position: i32) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if position < 0i32 { return 0u64 }
     let .Some(r) = state.avi.frames.remove(this) else { return 0u64 }
     let stream = r.stream
@@ -666,7 +666,7 @@ priv fn frame_get_inner(mut state: DshowVfw2State, this: u64, position: i32) -> 
     out_va
 }
 
-priv fn dispatch_avi_frame_slot(mut state: DshowVfw2State, local: u32, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn dispatch_avi_frame_slot(mut state: DshowVfw2State, local: u32, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let this = a.rcx
     let r: u64 = match local {
         0u32 => {

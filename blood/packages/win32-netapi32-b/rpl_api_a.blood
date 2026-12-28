@@ -14,6 +14,7 @@ namespace win32_netapi32_b
 pub fn op_net_rpl_open(mut st: NetApi32BState, server_va: u64, handle_out_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(handle_out_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(handle_out_va, 0u64)
@@ -40,7 +41,7 @@ pub fn op_net_rpl_get_info(
     handle: u64,
     level: u32,
     bufptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(bufptr_va, 0u64)
     if rpl_check_handle(st, handle) is .Err(code) { return code }
@@ -60,7 +61,7 @@ pub fn op_net_rpl_set_info(
     level: u32,
     buf_va: u64,
     err_parm_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     if level != 0u32 { return ERROR_INVALID_LEVEL }
@@ -85,7 +86,7 @@ pub fn op_net_rpl_adapter_add(
     level: u32,
     buf_va: u64,
     err_parm_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     if level != 1u32 { return ERROR_INVALID_LEVEL }
@@ -119,6 +120,7 @@ pub fn op_net_rpl_adapter_add(
 pub fn op_net_rpl_adapter_del(mut st: NetApi32BState, handle: u64, name_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     if name_va == 0u64 {
@@ -149,7 +151,7 @@ pub fn op_net_rpl_adapter_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(code) => return code
@@ -181,7 +183,7 @@ pub fn op_net_rpl_vendor_add(
     level: u32,
     buf_va: u64,
     err_parm_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     if level != 1u32 { return ERROR_INVALID_LEVEL }
@@ -211,6 +213,7 @@ pub fn op_net_rpl_vendor_add(
 pub fn op_net_rpl_vendor_del(mut st: NetApi32BState, handle: u64, name_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     let .Some(id) = rpl_read_hex_id(name_va, RPL_VENDOR_NAME_LEN) else {
@@ -237,7 +240,7 @@ pub fn op_net_rpl_vendor_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(code) => return code
@@ -269,7 +272,7 @@ pub fn op_net_rpl_boot_add(
     level: u32,
     buf_va: u64,
     err_parm_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     if level != 2u32 { return ERROR_INVALID_LEVEL }
@@ -320,7 +323,7 @@ pub fn op_net_rpl_boot_del(
     handle: u64,
     boot_va: u64,
     vendor_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     let .Some(bname) = rpl_read_record_name(boot_va, RPL_MAX_BOOT_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
     let .Some(vname) = rpl_read_hex_id(vendor_va, RPL_VENDOR_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
@@ -354,7 +357,7 @@ pub fn op_net_rpl_boot_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(code) => return code
@@ -380,7 +383,7 @@ pub fn op_net_rpl_config_add(
     level: u32,
     buf_va: u64,
     err_parm_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if rpl_check_opt_err_parm(err_parm_va) is .Err(code) { return code }
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     if level != 2u32 { return ERROR_INVALID_LEVEL }
@@ -458,6 +461,7 @@ pub fn op_net_rpl_config_add(
 pub fn op_net_rpl_config_del(mut st: NetApi32BState, handle: u64, name_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if rpl_check_handle(st, handle) is .Err(code) { return code }
     let .Some(name) = rpl_read_record_name(name_va, RPL_MAX_CONFIG_NAME_LEN) else { return ERROR_INVALID_PARAMETER }
@@ -486,7 +490,7 @@ pub fn op_net_rpl_config_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let start = match rpl_validate_enum_outs(bufptr_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(code) => return code

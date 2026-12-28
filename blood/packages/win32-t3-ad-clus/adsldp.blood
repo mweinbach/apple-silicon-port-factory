@@ -258,19 +258,19 @@ pub fn parse_ldap_path(path: str) -> Result<ParsedLdapPath, i32> {
 // CLSID_ADSystemInfo -> IADsADSystemInfo
 // ---------------------------------------------------------------------------
 
-priv fn sysinfo_bstr_err(retval: u64, win32_code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn sysinfo_bstr_err(retval: u64, win32_code: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if retval == 0u64 { return E_INVALIDARG }
     write_null_out(retval)
     hresult_from_win32(win32_code)
 }
 
-priv fn sysinfo_get_is_native_mode(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn sysinfo_get_is_native_mode(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if retval == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u16(retval, 0u16)
     hresult_from_win32(ERROR_CANT_ACCESS_DOMAIN_INFO)
 }
 
-priv fn sysinfo_get_trees(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn sysinfo_get_trees(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if retval == 0u64 { return E_INVALIDARG }
     variant_init(retval)
     hresult_from_win32(ERROR_CANT_ACCESS_DOMAIN_INFO)
@@ -280,7 +280,7 @@ priv fn create_ad_sysinfo(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let .Some(va) = spawn_com_obj(mut st, .AdSysInfo, 0u32, [IFACE_ADSYSINFO]) else { return E_OUTOFMEMORY }
     finalize_created(mut st, va, riid_va, out_va)
 }
@@ -297,13 +297,13 @@ priv fn ldapns_data_idx(st: AdClusState, iface_va: u64) -> Option<u64> {
     if d < st.ldap_nss.len() && st.ldap_nss[d].live { .Some(d) } else { .None }
 }
 
-priv fn write_bstr_out(mut st: AdClusState, s: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn write_bstr_out(mut st: AdClusState, s: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let b = bstr_from_str(mut st, s)
     let _ = guest_wr_u64(out_va, b)
     if b == 0u64 { E_OUTOFMEMORY } else { S_OK }
 }
 
-priv fn ldapns_get_name(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn ldapns_get_name(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
     let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
     let name: str = match st.ldap_nss[d].object {
@@ -313,7 +313,7 @@ priv fn ldapns_get_name(mut st: AdClusState, this_va: u64, retval: u64) -> i32 n
     write_bstr_out(mut st, name, retval)
 }
 
-priv fn ldapns_get_class(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn ldapns_get_class(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
     let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
     let cls: str = match st.ldap_nss[d].schema_class {
@@ -323,12 +323,12 @@ priv fn ldapns_get_class(mut st: AdClusState, this_va: u64, retval: u64) -> i32 
     write_bstr_out(mut st, cls, retval)
 }
 
-priv fn ldapns_get_guid(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ldapns_get_guid(retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(retval)
     E_NOTIMPL
 }
 
-priv fn ldapns_get_adspath(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn ldapns_get_adspath(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
     let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
     let port = st.ldap_nss[d].port
@@ -358,7 +358,7 @@ priv fn ldapns_get_adspath(mut st: AdClusState, this_va: u64, retval: u64) -> i3
     write_bstr_out(mut st, path, retval)
 }
 
-priv fn ldapns_get_parent(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn ldapns_get_parent(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
     let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
     let has_h = st.ldap_nss[d].host.is_some()
@@ -373,7 +373,7 @@ priv fn ldapns_get_parent(mut st: AdClusState, this_va: u64, retval: u64) -> i32
     write_bstr_out(mut st, parent, retval)
 }
 
-priv fn ldapns_get_schema(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn ldapns_get_schema(mut st: AdClusState, this_va: u64, retval: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || retval == 0u64 { return E_INVALIDARG }
     let .Some(d) = ldapns_data_idx(st, this_va) else { return E_INVALIDARG }
     let .Some(sc) = st.ldap_nss[d].schema_class else { return E_ADS_PROPERTY_NOT_SUPPORTED }
@@ -392,7 +392,7 @@ priv fn attr_to_variant(
     values: Vec<str>,
     force_array: bool,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     variant_init(out_va)
     if values.is_empty() {
         variant_write(out_va, VAR_BSTR, 0u64, 0u64)
@@ -450,7 +450,7 @@ priv fn ldapns_get(
     name_va: u64,
     prop_va: u64,
     force_array: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || name_va == 0u64 || prop_va == 0u64 { return E_ADS_BAD_PARAMETER }
     let .Some(d) = ldapns_data_idx(st, this_va) else { return E_ADS_BAD_PARAMETER }
     let key = read_wide_z(name_va, DEFAULT_MAX_STR_LEN)
@@ -471,7 +471,7 @@ priv fn ldapns_get(
     attr_to_variant(mut st, ads_type, vals, force_array, prop_va)
 }
 
-priv fn ldapns_get_info_ex(st: AdClusState, this_va: u64, prop_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ldapns_get_info_ex(st: AdClusState, this_va: u64, prop_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || prop_va == 0u64 { return E_ADS_BAD_PARAMETER }
     let .Some(d) = ldapns_data_idx(st, this_va) else { return E_ADS_BAD_PARAMETER }
     if st.ldap_nss[d].ld == 0u64 { return E_NOTIMPL }
@@ -506,7 +506,7 @@ priv fn openobj_open_ds_object(
     password: u64,
     flags: i32,
     obj: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     open_ldap_object_guid(mut st, path, user, password, flags, iid_idispatch(), obj)
 }
 
@@ -518,7 +518,7 @@ priv fn open_ldap_object_guid(
     _flags: i32,
     iid: port_bytes.Guid,
     obj: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if path == 0u64 || obj == 0u64 { return E_INVALIDARG }
     write_null_out(obj)
     let path_str = read_wide_z(path, DEFAULT_MAX_STR_LEN)
@@ -570,7 +570,7 @@ priv fn search_set_pref(
     iface_va: u64,
     prefs_va: u64,
     count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if count > 0u32 && prefs_va == 0u64 { return E_ADS_BAD_PARAMETER }
     let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
     for i in 0u64..count.to_u64() {
@@ -640,7 +640,7 @@ priv fn search_execute(
     names_va: u64,
     count: u32,
     res_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if res_out == 0u64 { return E_ADS_BAD_PARAMETER }
     write_null_out(res_out)
     if count != 0xFFFF_FFFFu32 && count > 0u32 && names_va == 0u64 {
@@ -718,7 +718,7 @@ priv fn search_get_next_col_name(
     iface_va: u64,
     handle: u64,
     name_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || name_out == 0u64 { return E_ADS_BAD_PARAMETER }
     write_null_out(name_out)
     let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
@@ -756,7 +756,7 @@ priv fn search_get_column(
     handle: u64,
     name_va: u64,
     col_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || name_va == 0u64 || col_out == 0u64 { return E_ADS_BAD_PARAMETER }
     let _ = guest_zero(col_out, 40u64)
     let .Some(ctx) = st.search_ctxs.get_cloned(handle) else { return E_ADS_BAD_PARAMETER }
@@ -852,7 +852,7 @@ priv fn search_get_column(
     S_OK
 }
 
-priv fn search_free_column(mut st: AdClusState, col_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn search_free_column(mut st: AdClusState, col_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if col_va == 0u64 { return E_ADS_BAD_PARAMETER }
     let nm = guest_rd_u64(col_va) ?? 0u64
     let vals = guest_rd_u64(col_va + 16u64) ?? 0u64
@@ -878,7 +878,7 @@ priv fn options_get_option(
     iface_va: u64,
     option: i32,
     var_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 { return E_ADS_BAD_PARAMETER }
     let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
     if st.ldap_nss[d].ld == 0u64 { return E_NOTIMPL }
@@ -907,7 +907,7 @@ priv fn options_set_option(
     iface_va: u64,
     option: i32,
     var_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if var_va == 0u64 { return E_ADS_BAD_PARAMETER }
     let .Some(d) = ldapns_data_idx(st, iface_va) else { return E_INVALIDARG }
     if st.ldap_nss[d].ld == 0u64 { return E_NOTIMPL }
@@ -932,7 +932,7 @@ priv fn new_ldap_namespace_obj(
     move host: Option<str>,
     move object: Option<str>,
     port: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = st.ldap_nss.len().to_u32()
     st.ldap_nss.push(LdapNsData {
         live: true
@@ -967,7 +967,7 @@ priv fn create_ldap_namespace(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let .Some(ns) = new_ldap_namespace_obj(mut st, 0u64, .None, .None, 0u32) else { return E_OUTOFMEMORY }
     finalize_created(mut st, ns, riid_va, out_va)
 }
@@ -981,7 +981,7 @@ priv fn parse_display_name(
     name_va: u64,
     eaten_va: u64,
     mk_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if eaten_va != 0u64 { let _ = guest_wr_u32(eaten_va, 0u32) }
     write_null_out(mk_va)
     if name_va == 0u64 || mk_va == 0u64 { return E_INVALIDARG }
@@ -1001,7 +1001,7 @@ priv fn create_ldap_parse(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let .Some(va) = spawn_com_obj(mut st, .LdapParse, 0u32, [IFACE_PARSE]) else { return E_OUTOFMEMORY }
     finalize_created(mut st, va, riid_va, out_va)
 }
@@ -1011,7 +1011,7 @@ priv fn adsldp_dll_get_class_object(
     clsid_va: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if clsid_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }

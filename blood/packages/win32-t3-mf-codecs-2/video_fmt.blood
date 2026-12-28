@@ -546,7 +546,7 @@ pub fn encode_rgba_to_frame(spec: VideoStreamSpec, rgba: [u8], mut dst: Vec<u8>)
 // DMO / MF video media-type parsing & construction
 // ---------------------------------------------------------------------------
 
-pub fn parse_video_dmo_media_type(pmt: u64) -> Result<VideoStreamSpec, i32> needs { port_guest_mem.GuestMemSys } {
+pub fn parse_video_dmo_media_type(pmt: u64) -> Result<VideoStreamSpec, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pmt == 0u64 { return .Err(E_POINTER) }
     if checked_add64(pmt, DMO_MEDIA_TYPE_SIZE).is_none() { return .Err(E_POINTER) }
     let majortype = read_guid(pmt) ?? GUID_ZERO
@@ -600,7 +600,7 @@ pub fn write_video_dmo_media_type(
     pmt: u64,
     spec: VideoStreamSpec,
     include_format_block: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if pmt == 0u64 { return E_POINTER }
     let cb_fmt: u32 = 0u32
     let pb_fmt: u64 = 0u64
@@ -649,7 +649,7 @@ pub fn write_video_dmo_media_type(
 pub fn parse_video_mf_media_type(
     mut st: MfCodecs2State,
     mt: u64,
-) -> Result<VideoStreamSpec, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> Result<VideoStreamSpec, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if mt == 0u64 { return .Err(E_POINTER) }
     let .Some(major) = com_attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
     if major != MF_MEDIA_TYPE_VIDEO { return .Err(MF_E_INVALIDMEDIATYPE) }
@@ -695,7 +695,7 @@ pub fn create_video_mf_media_type(
     mut st: MfCodecs2State,
     spec_opt: Option<VideoStreamSpec>,
     format: VideoPixelFormat,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let mt = match unwrap_host_ptr(MfCodecs2Host.mf_create_media_type()) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -731,7 +731,7 @@ pub fn create_video_mf_media_type(
 // `IMediaBuffer` and `IMFSample` read/write helpers
 // ---------------------------------------------------------------------------
 
-pub fn read_dmo_buffer(mut st: MfCodecs2State, buf: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn read_dmo_buffer(mut st: MfCodecs2State, buf: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if buf == 0u64 { return .None }
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .None }
     let hr = com_call_hr(mut st, buf, 5u32, [sc, sc + 8u64])
@@ -743,7 +743,7 @@ pub fn read_dmo_buffer(mut st: MfCodecs2State, buf: u64) -> Option<Vec<u8>> need
     guest_read_vec(ptr_data, len.to_u64())
 }
 
-pub fn write_dmo_buffer(mut st: MfCodecs2State, buf: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn write_dmo_buffer(mut st: MfCodecs2State, buf: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if buf == 0u64 { return E_POINTER }
     let .Some(sc) = scratch_alloc(mut st, 24u64) else { return E_OUTOFMEMORY }
     let hr1 = com_call_hr(mut st, buf, 4u32, [sc])
@@ -768,7 +768,7 @@ pub struct ReadSampleData {
     pub duration: Option<i64>
 }
 
-pub fn read_mf_sample(mut st: MfCodecs2State, sample: u64) -> Option<ReadSampleData> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn read_mf_sample(mut st: MfCodecs2State, sample: u64) -> Option<ReadSampleData> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if sample == 0u64 { return .None }
     let .Some(sc) = scratch_alloc(mut st, 24u64) else { return .None }
     let hr = com_call_hr(mut st, sample, 41u32, [sc])
@@ -802,7 +802,7 @@ pub fn write_mf_sample(
     data: [u8],
     timestamp: Option<i64>,
     duration: Option<i64>,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let created = false
     let sample = sample_in
     if sample == 0u64 {

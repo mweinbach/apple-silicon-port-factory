@@ -22,18 +22,18 @@ priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() { guest_wr_u8(va + i, s.byte(i)) }
     guest_wr_u8(va + s.len(), 0u8)
 }
 
-priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = win32_rt_base.utf8_to_utf16_units(s)
     for i in 0u64..u.len() { guest_wr_u16(va + i * 2u64, u[i]) }
     guest_wr_u16(va + u.len() * 2u64, 0u16)
 }
 
-priv fn t_rd_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw: Vec<u8> = []
     for i in 0u64..max_u {
         let u = guest_rd_u16(va + i * 2u64)
@@ -55,7 +55,8 @@ priv fn t_call_by_name(mut state: MfCodecs4State, dll: str, name: str, rcx: u64,
 }
 
 priv fn t_vcall(mut state: MfCodecs4State, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, st: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo,
 } {
     let vtbl = guest_rd_u64_raw(obj)
     let fn_va = guest_rd_u64_raw(vtbl + slot * 8u64)
@@ -109,12 +110,12 @@ priv struct MockCfg {
     ctl: u64
 }
 
-priv fn ctl_inc(ctl: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ctl_inc(ctl: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let v = guest_rd_u32(ctl + off)
     guest_wr_u32(ctl + off, v + 1u32)
 }
 
-priv layer MockHost(cfg: MockCfg) : MfCodecs4Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(cfg: MockCfg) : MfCodecs4Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn valid_callback(fn_va: u64) -> bool { fn_va >= MOCK_FN_BASE && fn_va < MOCK_FN_END }
     fn call_guest8(fn_va: u64, args: [u64]) -> Option<u64> {
@@ -308,7 +309,7 @@ priv layer MockHost(cfg: MockCfg) : MfCodecs4Host needs { port_guest_mem.GuestMe
     fn winedmo_av_close(_h: u64) {}
 }
 
-priv fn t_make_media_buf(obj: u64, vtbl: u64, data: u64, max_len: u32, cur_len: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn t_make_media_buf(obj: u64, vtbl: u64, data: u64, max_len: u32, cur_len: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u64(vtbl, MOCK_FN_QI_NOIF)
     guest_wr_u64(vtbl + 8u64, MOCK_FN_ADDREF)
     guest_wr_u64(vtbl + 16u64, MOCK_FN_RELEASE)
@@ -329,7 +330,7 @@ priv fn t_check_sorted(names: [str]) {
 }
 
 test "export catalog, registration, ordinals, preservation, and destroy lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert ABI_VERSION == 1u32
         assert DLL_COUNT == 9u64
         assert DISPATCH_BASE == 0xFFFF_4000_9600_0000u64
@@ -437,7 +438,7 @@ test "export catalog, registration, ordinals, preservation, and destroy lifecycl
 }
 
 test "drmclien and strmdll fail-closed and state tracking" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(4096u64)
         let state = new()
         assert dispatch_by_name(mut state, DLL_DRMCLIEN, "DllMain", Win64Args.default()) == .Some(1u64)
@@ -472,7 +473,7 @@ test "drmclien and strmdll fail-closed and state tracking" {
 }
 
 test "dxva2 monitors, VCP, saved settings, and COM device manager" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let ctl = t_alloc(4096u64)
         let mem = t_alloc(4096u64)
         let st = t_alloc(4096u64)
@@ -561,7 +562,7 @@ test "dxva2 monitors, VCP, saved settings, and COM device manager" {
 }
 
 test "mediadecoders helpers, IDecoder, and IDemuxer" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert mediadecoders_codec_name(AV_CODEC_ID_VP9) == .Some("vp9")
         assert mediadecoders_codec_name(999i32).is_none()
         let mp4_no_moov: [u8; 16] = [0u8, 0u8, 0u8, 8u8, 102u8, 116u8, 121u8, 112u8, 0u8, 0u8, 0u8, 100u8, 109u8, 100u8, 97u8, 116u8]
@@ -618,7 +619,7 @@ test "mediadecoders helpers, IDecoder, and IDemuxer" {
     }
 }
 
-priv fn t_write_rgb32_dmo(pmt: u64, vih: u64, w: u32, h: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn t_write_rgb32_dmo(pmt: u64, vih: u64, w: u32, h: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero(vih, 88u64)
     guest_wr_u32(vih + 48u64, 40u32)
     guest_wr_u32(vih + 52u64, w)
@@ -634,7 +635,7 @@ priv fn t_write_rgb32_dmo(pmt: u64, vih: u64, w: u32, h: u32) needs { port_guest
 }
 
 test "msvdsp ColorControl, FrameRateConvert, and DllCanUnloadNow" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let ctl = t_alloc(4096u64)
         let mem = t_alloc(4096u64)
         let st = t_alloc(4096u64)
@@ -687,7 +688,8 @@ test "msvdsp ColorControl, FrameRateConvert, and DllCanUnloadNow" {
 }
 
 priv fn t_write_audio_dmo(pmt: u64, wfx: u64, sub: port_bytes.Guid, tag: u16, ch: u16, sr: u32, avg: u32, ba: u16, bits: u16) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     guest_zero(wfx, 18u64)
     guest_wr_u16(wfx, tag)
@@ -705,7 +707,7 @@ priv fn t_write_audio_dmo(pmt: u64, wfx: u64, sub: port_bytes.Guid, tag: u16, ch
 }
 
 test "mp3dmod, wmadmod, and wine WMA aggregation" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mp3_hdr: [u8; 4] = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8] // MPEG1 L3 128kbps 44.1kHz stereo
         let .Some(ph) = parse_mpeg_frame_header(mp3_hdr) else { assert false; return }
         assert ph.sample_rate == 44100u32 && ph.channels == 2u16 && ph.bitrate_kbps == 128u32 && ph.frame_bytes == 417u64 && ph.samples_per_frame == 1152u64
@@ -777,7 +779,7 @@ test "mp3dmod, wmadmod, and wine WMA aggregation" {
 }
 
 test "rtworkq lifecycle, MMCSS, null-wait, deadlines, periodic, and joins" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let ctl = t_alloc(4096u64)
         let mem = t_alloc(4096u64)
         let st = t_alloc(4096u64)
@@ -871,7 +873,7 @@ test "rtworkq lifecycle, MMCSS, null-wait, deadlines, periodic, and joins" {
 }
 
 test "winedmo streaming RIFF/WAVE demuxer and format builders" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert winedmo_ticks(1i64, AvRational { num: 1i32, den: 1000i32 }) == 10000i64
         assert winedmo_ticks(-2i64, AvRational { num: 1i32, den: 1000i32 }) == -20000i64
         assert winedmo_ticks(std.i64.MIN, AvRational { num: 1i32, den: 1i32 }) == std.i64.MIN

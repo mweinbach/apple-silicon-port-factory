@@ -98,7 +98,8 @@ priv fn wma_wine_reset(mut state: MfCodecs4State, idx: u64) needs { MfCodecs4Hos
 }
 
 priv fn wma_qi_inner(mut state: MfCodecs4State, base: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
     guest_wr_u64(ppv, 0u64)
@@ -121,7 +122,8 @@ priv fn wma_add_ref(mut state: MfCodecs4State, base: u64) -> u32 {
 }
 
 priv fn wma_release(mut state: MfCodecs4State, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = state.wma_by_va.lookup(base) else { return 0u32 }
     let prev = state.wma_objs[idx].refs
@@ -141,7 +143,8 @@ priv fn wma_release(mut state: MfCodecs4State, base: u64) -> u32 needs {
 }
 
 priv fn wma_iunk(mut state: MfCodecs4State, base: u64, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let outer = if is_wine {
         if state.wma_by_va.lookup(base) is .Some(idx) { state.wma_objs[idx].outer_va } else { 0u64 }
@@ -157,7 +160,8 @@ priv fn wma_iunk(mut state: MfCodecs4State, base: u64, slot: u64, a: Win64Args, 
 }
 
 priv fn wma_inner_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     let base = if this > 32u64 { this - 32u64 } else { 0u64 }
@@ -183,7 +187,8 @@ priv fn wma_inner_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -
 }
 
 priv fn wma_read_private_data(mut state: MfCodecs4State, mt: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 24u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -294,7 +299,8 @@ priv fn wma_wine_finish_deliver(mut state: MfCodecs4State, idx: u64, bid: u64, h
 }
 
 priv fn wma_wine_dmo_set_type(mut state: MfCodecs4State, idx: u64, id: u32, pmt: u64, fl: u32, is_in: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if id != 0u32 { return DMO_E_INVALIDSTREAMINDEX }
     if fl != 0u32 && fl != DMO_SET_TYPEF_TEST_ONLY && fl != DMO_SET_TYPEF_CLEAR { return E_INVALIDARG }
@@ -341,7 +347,8 @@ priv fn wma_wine_dmo_set_type(mut state: MfCodecs4State, idx: u64, id: u32, pmt:
 }
 
 priv fn wma_dmo_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     if slot < 3u64 { return wma_iunk(mut state, base, slot, a, is_wine) }
@@ -550,7 +557,8 @@ priv fn wma_dmo_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_
 }
 
 priv fn wma_mft_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let base = if a.rcx > 8u64 { a.rcx - 8u64 } else { 0u64 }
     if slot < 3u64 { return wma_iunk(mut state, base, slot, a, is_wine) }
@@ -904,7 +912,8 @@ priv fn wma_mft_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_
 }
 
 priv fn wma_props_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let base = if a.rcx > 16u64 { a.rcx - 16u64 } else { 0u64 }
     if slot < 3u64 { return wma_iunk(mut state, base, slot, a, is_wine) }
@@ -924,7 +933,8 @@ priv fn wma_props_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, i
 }
 
 priv fn wma_bag_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_wine: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let base = if a.rcx > 24u64 { a.rcx - 24u64 } else { 0u64 }
     if slot < 3u64 { return wma_iunk(mut state, base, slot, a, is_wine) }
@@ -948,7 +958,8 @@ priv fn wma_bag_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args, is_
 }
 
 priv fn wma_create_obj(mut state: MfCodecs4State, is_wine: bool, outer_va: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut state) { return .None }
     let base = if is_wine {
@@ -978,7 +989,8 @@ priv fn wma_create_obj(mut state: MfCodecs4State, is_wine: bool, outer_va: u64) 
 /// Private factory matching `winegstreamer_create_wma_decoder` with optional
 /// COM aggregation (`outer_va != 0` returns inner non-delegating `IUnknown*`).
 pub fn wmadmod_create_wine_decoder(mut state: MfCodecs4State, outer_va: u64, riid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 || !writable(out_va, 8u64) { return E_POINTER }
     guest_wr_u64(out_va, 0u64)
@@ -993,7 +1005,8 @@ pub fn wmadmod_create_wine_decoder(mut state: MfCodecs4State, outer_va: u64, rii
 }
 
 priv fn wma_cf_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -1045,7 +1058,8 @@ priv fn wma_cf_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u
 }
 
 priv fn wma_export_dll_get_class_object(mut state: MfCodecs4State, rclsid_va: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
     guest_wr_u64(ppv, 0u64)

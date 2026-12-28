@@ -40,7 +40,7 @@ pub fn create_media_props(
     .Some(base)
 }
 
-pub fn dispatch_wm_mprops_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wm_mprops_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => { // QueryInterface
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -167,7 +167,7 @@ priv fn sc_qi_common(
     expected_view: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(e) = lookup_com(st, this_va, KIND_WM_STREAM_CFG) else { return E_INVALIDARG }
@@ -213,7 +213,7 @@ priv fn sc_release_common(mut st: MfCodecs2State, this_va: u64, expected_view: u
     r
 }
 
-pub fn dispatch_wm_sc_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wm_sc_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(sc_qi_common(mut st, a.rcx, 0u32, a.rdx, a.r8))
         1u32 => sc_add_ref_common(mut st, a.rcx, 0u32).to_u64()
@@ -301,7 +301,7 @@ pub fn dispatch_wm_sc_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u
     }
 }
 
-pub fn dispatch_wm_sc_props_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wm_sc_props_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(sc_qi_common(mut st, a.rcx, 1u32, a.rdx, a.r8))
         1u32 => sc_add_ref_common(mut st, a.rcx, 1u32).to_u64()
@@ -342,7 +342,7 @@ pub struct MutExObj {
     pub streams: Vec<u16>
 }
 
-pub fn dispatch_wm_mutex_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wm_mutex_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -477,7 +477,7 @@ pub fn create_profile(
     .Some(base)
 }
 
-priv fn stream_config_number(mut st: MfCodecs2State, cfg_va: u64) -> u16 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn stream_config_number(mut st: MfCodecs2State, cfg_va: u64) -> u16 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 4u64) else { return 0u16 }
     let _ = com_call_hr(mut st, cfg_va, 4u32, [sc])
     let num = guest_rd_u16(sc) ?? 0u16
@@ -495,7 +495,7 @@ priv fn prof_remove_stream_inner(
     mut st: MfCodecs2State,
     id: u32,
     cfg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if cfg_va == 0u64 { return E_INVALIDARG }
     let .Some(o) = st.wm_profiles.remove(id) else { return E_INVALIDARG }
     let removed = 0u64
@@ -519,7 +519,7 @@ priv fn prof_remove_stream_by_num_inner(
     mut st: MfCodecs2State,
     id: u32,
     stream_num: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(ov) = st.wm_profiles.get_view(id) else { return E_INVALIDARG }
     let cands = clone_u64_vec(ov.streams.view_of())
     for i in 0u64..cands.len() {
@@ -538,7 +538,7 @@ priv fn prof_add_stream_inner(
     mut st: MfCodecs2State,
     id: u32,
     cfg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if cfg_va == 0u64 { return E_INVALIDARG }
     com_add_ref(mut st, cfg_va)
     let .Some(o) = st.wm_profiles.remove(id) else {
@@ -550,7 +550,7 @@ priv fn prof_add_stream_inner(
     S_OK
 }
 
-priv fn prof_release(mut st: MfCodecs2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn prof_release(mut st: MfCodecs2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, this_va, KIND_WM_PROFILE) else { return 0u32 }
     let .Some(o) = st.wm_profiles.remove(e.id) else { return 0u32 }
     if o.refs > 1u32 {
@@ -575,7 +575,7 @@ pub fn dispatch_wm_profile_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -894,7 +894,7 @@ priv fn read_profile_str_slot(
     mut st: MfCodecs2State,
     prof_va: u64,
     slot: u32,
-) -> str needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> str needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 4u64) else { return "" }
     let _ = com_call_hr(mut st, prof_va, slot, [0u64, sc])
     let n = guest_rd_u32(sc) ?? 0u32
@@ -914,7 +914,7 @@ pub fn dispatch_wm_pm_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -1073,7 +1073,7 @@ pub fn dispatch_wm_pm_slot(
     }
 }
 
-priv fn wm_create_profile_manager(mut st: MfCodecs2State, pp_pm: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_create_profile_manager(mut st: MfCodecs2State, pp_pm: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_pm == 0u64 { return E_POINTER }
     write_null_out(pp_pm)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }

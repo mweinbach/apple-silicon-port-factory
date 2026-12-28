@@ -188,6 +188,7 @@ priv fn str_trim_backslash(s: str) -> str {
 priv fn dfs_parse_local_path(raw_va: u64, require_link: bool) -> Result<ParsedDfsPath, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if raw_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(text) = guest_string(raw_va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -249,6 +250,7 @@ priv fn dfs_is_prefix_link(a: str, b: str) -> bool {
 priv fn dfs_read_target_server_share(srv_va: u64, shr_va: u64) -> Result<(str, str), u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if srv_va == 0u64 || shr_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(srv_raw) = guest_string(srv_va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -332,13 +334,13 @@ priv fn dfs_link_packed_bytes(link: DfsLink, level: u32) -> Option<u64> {
     .None
 }
 
-priv fn dfs_wr_priority(va: u64, pr: DfsTargetPriority) needs { port_guest_mem.GuestMemSys } {
+priv fn dfs_wr_priority(va: u64, pr: DfsTargetPriority) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(va, pr.priority_class.cast_unsigned())
     let _ = guest_wr_u16(va + 4u64, pr.priority_rank)
     let _ = guest_wr_u16(va + 6u64, pr.reserved)
 }
 
-priv fn dfs_rd_priority(va: u64) -> DfsTargetPriority needs { port_guest_mem.GuestMemSys } {
+priv fn dfs_rd_priority(va: u64) -> DfsTargetPriority needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     DfsTargetPriority {
         priority_class: (guest_rd_u32(va) ?? 0u32).cast_signed()
         priority_rank: guest_rd_u16(va + 4u64) ?? 0u16
@@ -351,7 +353,7 @@ priv fn dfs_pack_links(
     links: [DfsLink],
     level: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let .Some(width) = dfs_level_width(level) else { return ERROR_INVALID_LEVEL }
     let total_bytes = 0u64
     for i in 0u64..links.len() {
@@ -466,7 +468,7 @@ pub fn op_net_dfs_add(
     shr_va: u64,
     comment_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if (flags & not32(DFS_ADD_VOLUME | DFS_RESTORE_VOLUME)) != 0u32 {
         return ERROR_INVALID_PARAMETER
     }
@@ -548,7 +550,7 @@ pub fn op_net_dfs_remove(
     entry_va: u64,
     srv_va: u64,
     shr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let parsed = match dfs_parse_local_path(entry_va, true) {
         .Ok(p) => move p
         .Err(code) => return code
@@ -621,7 +623,7 @@ pub fn op_net_dfs_get_info(
     shr_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(buf_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(buf_va, 0u64)
     if level != 7u32 && dfs_level_width(level).is_none() {
@@ -687,7 +689,7 @@ pub fn op_net_dfs_set_info(
     shr_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if level < 100u32 || level > 106u32 { return ERROR_INVALID_LEVEL }
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let parsed = match dfs_parse_local_path(entry_va, true) {
@@ -846,7 +848,7 @@ pub fn op_net_dfs_enum(
     buf_va: u64,
     entries_read_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(buf_va, 1u64, 8u64)
         || !writable(entries_read_va, 1u64, 4u64)
         || (resume_va != 0u64 && !writable(resume_va, 1u64, 4u64))
@@ -953,7 +955,7 @@ pub fn op_net_dfs_move(
     old_va: u64,
     new_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if (flags & not32(DFS_MOVE_FLAG_REPLACE_IF_EXISTS)) != 0u32 {
         return ERROR_INVALID_PARAMETER
     }
@@ -1035,6 +1037,7 @@ pub fn op_net_dfs_move(
 pub fn op_net_dfs_rename(mut st: NetApi32BState, path_va: u64, new_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     op_net_dfs_move(mut st, path_va, new_va, 0u32)
 }

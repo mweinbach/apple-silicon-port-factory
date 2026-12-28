@@ -16,7 +16,7 @@ priv fn dispatch_export_id(
     mut st: MfCodecs1State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     if id.to_u64() >= EXPORT_COUNT { return .None }
     let hr: i32 = match id {
         // mfasfsrcsnk.dll (0..12)
@@ -87,7 +87,7 @@ priv fn dispatch_com_vtable(
     iface: u32,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     match iface {
         0u32 => dispatch_enum_dmo_slot(mut st, slot, a)
         1u32 => dispatch_xvp_cf_slot(mut st, slot, a)
@@ -129,13 +129,25 @@ priv fn dispatch_com_vtable(
     }
 }
 
+/// Dispatch primary export dense slot `id` (`0..55`) using the wired `MfCodecs1Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: MfCodecs1State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
+    dispatch_export_id(mut st, id, args)
+}
+
 /// Dispatch primary export dense slot `id` (`0..55`) using the wired `MfCodecs1Host`.
 pub fn dispatch_by_id_with_host(
     mut st: MfCodecs1State,
     id: u32,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
-    dispatch_export_id(mut st, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, args)
+    }
 }
 
 /// Dispatch primary export dense slot `id` (`0..55`) with the fail-closed default host.
@@ -145,18 +157,19 @@ pub fn dispatch_by_id(
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     provide { MfCodecs1Host.Unavailable } {
-        dispatch_export_id(mut st, id, args)
+        dispatch_by_id_with_host(mut st, id, args)
     }
 }
 
-/// Dispatch a VA relative to `(base, stride)` or an internal COM vtable token.
-pub fn dispatch_va_at_with_host(
+/// Dispatch a VA relative to `(base, stride)` or an internal COM vtable token
+/// under `MfCodecs1Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut st: MfCodecs1State,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_export_id(mut st, id, args)
     }
@@ -195,6 +208,19 @@ pub fn dispatch_va_at_with_host(
     .None
 }
 
+/// Dispatch a VA relative to `(base, stride)` or an internal COM vtable token.
+pub fn dispatch_va_at_with_host(
+    mut st: MfCodecs1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, args)
+    }
+}
+
 /// Dispatch a VA relative to `(base, stride)` with the fail-closed default host.
 pub fn dispatch_va_at(
     mut st: MfCodecs1State,
@@ -208,13 +234,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a primary export or COM vtable VA at `(DISPATCH_BASE, DISPATCH_STRIDE)`
+/// under `MfCodecs1Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: MfCodecs1State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+}
+
 /// Dispatch a primary export or COM vtable VA at `(DISPATCH_BASE, DISPATCH_STRIDE)`.
 pub fn dispatch_va_with_host(
     mut st: MfCodecs1State,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, args)
+    }
 }
 
 /// Dispatch a primary export or COM vtable VA with the fail-closed default host.
@@ -256,7 +294,7 @@ pub fn dispatch_by_name_with_host(
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
     let .Some(id) = export_id_by_name(dll, name) else { return .None }
-    dispatch_export_id(mut st, id, args)
+    dispatch_by_id_with_host(mut st, id, args)
 }
 
 /// Dispatch a named export by `(dll, name)` with the fail-closed default host.
@@ -279,7 +317,7 @@ pub fn dispatch_by_ordinal_with_host(
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
     let .Some(id) = export_id_by_ordinal(dll, ord) else { return .None }
-    dispatch_export_id(mut st, id, args)
+    dispatch_by_id_with_host(mut st, id, args)
 }
 
 /// Dispatch a fixed-ordinal export by `(dll, ordinal)` with the fail-closed default host.

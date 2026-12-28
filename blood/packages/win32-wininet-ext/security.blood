@@ -57,7 +57,7 @@ priv fn internet_get_security_info_by_url(
     out_va: u64,
     flags_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 || (out_va == 0u64 && flags_va == 0u64) {
         return fail_err(ERROR_INVALID_PARAMETER)
     }
@@ -117,7 +117,7 @@ priv fn internet_get_cert_by_url_a(
     url_va: u64,
     out_va: u64,
     capacity: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if url_va == 0u64
         || out_va == 0u64
         || capacity == 0u32
@@ -147,7 +147,7 @@ priv fn show_x509_encoded_certificate(
     parent: u64,
     data_va: u64,
     length: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 || length == 0u32 || !is_accessible(data_va, length.to_u64(), false) {
         return ERROR_INVALID_PARAMETER
     }
@@ -161,7 +161,7 @@ priv fn show_x509_encoded_certificate(
 priv fn show_security_info(
     parent: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 || (guest_rd_u32(info_va) ?? 0u32) < 16u32 {
         return ERROR_INVALID_PARAMETER
     }
@@ -177,7 +177,7 @@ priv fn internet_show_security_info_by_url(
     url_va: u64,
     parent: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let .Ok(url) = guest_text(url_va, wide) else { return fail_err(ERROR_INTERNET_ITEM_NOT_FOUND) }
     let certs = match WininetExtHost.peer_certificates(url) {
@@ -197,7 +197,7 @@ priv fn parse_x509_for_listbox(
     length: u32,
     display_va: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 || data_va == 0u64 || length == 0u32 || !is_accessible(data_va, length.to_u64(), false) {
         return ERROR_INVALID_PARAMETER
     }
@@ -229,7 +229,7 @@ priv fn show_client_auth_certs(parent: u64) -> u32 needs { WininetExtHost } {
 priv fn internet_query_fortezza_status(
     status_va: u64,
     reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if status_va == 0u64 || reserved != 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let _ = guest_wr_u32(status_va, 0u32)
     WIN32_TRUE
@@ -260,7 +260,7 @@ priv fn write_security_label(
     data_va: u64,
     length_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let count = text_unit_len(text, wide)
     let capacity = (guest_rd_u32(length_va) ?? 0u32).to_u64()
     let _ = guest_wr_u32(length_va, (count + 1u64).to_u32())
@@ -275,7 +275,7 @@ priv fn internet_alg_id_to_string(
     length_va: u64,
     reserved: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if alg == 0u32 || reserved != 0u32 || length_va == 0u64 {
         return fail_err(ERROR_INVALID_PARAMETER)
     }
@@ -292,7 +292,7 @@ priv fn internet_security_protocol_to_string(
     length_va: u64,
     reserved: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if length_va == 0u64 || reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
     let label = match value {
         0x0001u32 | 0x0002u32 | 0x0003u32 => "PCT 1.0"

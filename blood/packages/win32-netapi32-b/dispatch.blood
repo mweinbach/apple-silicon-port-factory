@@ -203,7 +203,7 @@ priv fn dispatch_0_50(
     mut st: NetApi32BState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     match id {
         0u64 => .Some(op_dav_get_http_from_unc_path(a.rcx, a.rdx, a.r8).to_u64())
         1u64 => .Some(op_dav_get_unc_from_http_path(a.rcx, a.rdx, a.r8).to_u64())
@@ -222,7 +222,7 @@ priv fn dispatch_0_50(
         11u64 => .Some(op_ds_get_site_name_a(a.rcx, a.rdx).to_u64())
         12u64 => .Some(op_ds_get_site_name_w(a.rcx, a.rdx).to_u64())
         13u64 => .Some(op_ds_merge_forest_trust_information_w(mut st, a.rcx, a.rdx, a.r8, a.r9).to_u64())
-        14u64 => .Some(op_i_browser_query_emulated_domains(mut st, a.rcx, a.rdx, a.r8).to_u64())
+        14u64 => .Some(op_i_browser_query_emulated_domains_io(mut st, a.rcx, a.rdx, a.r8).to_u64())
         15u64 => .Some(op_i_browser_reset_netlogon_state(mut st, a.rcx).to_u64())
         16u64 => .Some(op_i_browser_set_netlogon_state(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9)).to_u64())
         17u64 => .Some(op_i_net_dfs_create_exit_point(mut st, a.rcx, a.rdx, a.r8, low_u32(a.r9), low_u32(win64_arg(a, 4u64)), win64_arg(a, 5u64)).to_u64())
@@ -267,7 +267,7 @@ priv fn dispatch_51_100(
     mut st: NetApi32BState,
     id: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     match id {
         51u64 => .Some(op_net_rpl_close(mut st, a.rcx).to_u64())
         52u64 => .Some(op_net_rpl_config_add(mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9).to_u64())
@@ -329,17 +329,42 @@ priv fn dispatch_51_100(
     }
 }
 
-/// Dispatch dense export ID `0..101` using the active `NetApi32BHost`.
+/// Dispatch dense export ID `0..101` using the active `NetApi32BHost` and `win32_rt_base.GuestIo`.
 /// Returns `.None` if `st.destroyed` or `id >= EXPORT_COUNT`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: NetApi32BState,
+    id: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if id <= 50u64 { return dispatch_0_50(mut st, id, a) }
+    if id < EXPORT_COUNT { return dispatch_51_100(mut st, id, a) }
+    .None
+}
+
+/// Dispatch dense export ID `0..101` using the active `NetApi32BHost`.
 pub fn dispatch_by_id_with_host(
     mut st: NetApi32BState,
     id: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch a synthetic VA relative to `(base_va, stride)` using `NetApi32BHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: NetApi32BState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
-    if id <= 50u64 { return dispatch_0_50(mut st, id, a) }
-    if id < EXPORT_COUNT { return dispatch_51_100(mut st, id, a) }
-    .None
+    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut st, id, a)
 }
 
 /// Dispatch a synthetic VA relative to `(base_va, stride)` using `NetApi32BHost`.
@@ -350,9 +375,22 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
-    if st.destroyed { return .None }
-    let .Some(id) = export_id_from_va(base_va, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base_va, stride, va, a)
+    }
+}
+
+/// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `NetApi32BHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: NetApi32BState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
+    if !st.destroyed && va == INTERNAL_NETBIOS_VA {
+        return .Some(netbios(mut st, a.rcx).to_u64())
+    }
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch a synthetic VA in `[DISPATCH_BASE, DISPATCH_END)` using `NetApi32BHost`.
@@ -361,10 +399,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
-    if !st.destroyed && va == INTERNAL_NETBIOS_VA {
-        return .Some(netbios(mut st, a.rcx).to_u64())
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
     }
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
 }
 
 /// Dispatch a synthetic VA relative to `(base_va, stride)` using `NetApi32BHost.Unavailable`.

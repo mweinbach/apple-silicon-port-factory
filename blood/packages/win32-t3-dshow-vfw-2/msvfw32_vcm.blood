@@ -92,7 +92,7 @@ priv fn builtin_fcc(c: BuiltinCodec) -> u32 {
     }
 }
 
-priv fn builtin_write_icinfo(c: BuiltinCodec, dst: u64, cb: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn builtin_write_icinfo(c: BuiltinCodec, dst: u64, cb: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || cb == 0u64 { return SIZEOF_ICINFO.cast_signed() }
     if cb >= SIZEOF_ICINFO {
         return match c {
@@ -348,7 +348,7 @@ priv fn builtin_handle_message(
     msg: u32,
     lparam1: u64,
     lparam2: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match msg {
         DRV_LOAD | DRV_ENABLE | DRV_OPEN | DRV_CLOSE | DRV_DISABLE | DRV_FREE => 1i64
         ICM_GETDEFAULTQUALITY => {
@@ -497,7 +497,7 @@ priv fn dispatch_driver_msg(
     msg: u32,
     lparam1: u64,
     lparam2: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     match dispatch {
         .Builtin(codec) => builtin_handle_message(codec, msg, lparam1, lparam2)
         .Guest(proc_va) => {
@@ -507,7 +507,7 @@ priv fn dispatch_driver_msg(
     }
 }
 
-priv fn zero_default_icinfo(dst: u64, fcc_type: u32, fcc_handler: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn zero_default_icinfo(dst: u64, fcc_type: u32, fcc_handler: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero(dst, SIZEOF_ICINFO)
     wr_u32_raw(dst + 0u64, SIZEOF_ICINFO.to_u32())
     wr_u32_raw(dst + 4u64, fcc_type)
@@ -520,7 +520,7 @@ pub fn ic_info(
     fcc_type: u32,
     fcc_handler: u32,
     lpicinfo: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if lpicinfo == 0u64 { return WIN_FALSE }
     let index_count: u32 = 0u32
     let n_reg = state.reg_drivers.len()
@@ -565,7 +565,7 @@ pub fn ic_install(
     lparam: i64,
     _sz_desc: u64,
     w_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..state.reg_drivers.len() {
         if fourcc_eq_ascii_ci(state.reg_drivers[i].fcc_type, fcc_type)
             && fourcc_eq_ascii_ci(state.reg_drivers[i].fcc_handler, fcc_handler)
@@ -617,7 +617,7 @@ priv fn open_with_dispatch(
     fcc_handler: u32,
     w_mode: u32,
     dispatch: DriverDispatch,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let icopen_va = scratch_alloc(mut state, SIZEOF_ICOPEN)
     if icopen_va == 0u64 { return 0u64 }
     guest_zero(icopen_va, SIZEOF_ICOPEN)
@@ -647,7 +647,7 @@ pub fn ic_open_function(
     fcc_handler: u32,
     w_mode: u32,
     lpfn_handler: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if lpfn_handler == 0u64 { return 0u64 }
     open_with_dispatch(mut state, fcc_type, fcc_handler, w_mode, .Guest(lpfn_handler))
 }
@@ -657,7 +657,7 @@ pub fn ic_open(
     fcc_type: u32,
     fcc_handler: u32,
     w_mode: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if fcc_handler == 0u32 {
         let info_va = scratch_alloc(mut state, SIZEOF_ICINFO)
         if info_va == 0u64 { return 0u64 }
@@ -702,7 +702,7 @@ pub fn ic_open(
 pub fn ic_close(
     mut state: DshowVfw2State,
     hic: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(e) = state.hic_table.remove(hic) else { return ICERR_BADHANDLE }
     let _ = dispatch_driver_msg(e.dispatch, e.driver_id, hic, DRV_CLOSE, 0u64, 0u64)
     let _ = dispatch_driver_msg(e.dispatch, 0u64, hic, DRV_DISABLE, 0u64, 0u64)
@@ -716,7 +716,7 @@ pub fn ic_send_message(
     msg: u32,
     dw1: u64,
     dw2: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(e) = state.hic_table.lookup(hic) else { return ICERR_BADHANDLE }
     dispatch_driver_msg(e.dispatch, e.driver_id, hic, msg, dw1, dw2)
 }
@@ -726,7 +726,7 @@ pub fn ic_get_info(
     hic: u64,
     picinfo: u64,
     cb: u32,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if picinfo == 0u64 { return 0i64 }
     let .Some(e) = state.hic_table.lookup(hic) else { return 0i64 }
     let info_va = scratch_alloc(mut state, SIZEOF_ICINFO)
@@ -749,7 +749,7 @@ priv fn try_open_query(
     query_msg: u32,
     lpbi_in: u64,
     lpbi_out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let hic = ic_open(mut state, fcc_type, fcc_handler, w_mode)
     if hic != 0u64 {
         if ic_send_message(mut state, hic, query_msg, lpbi_in, lpbi_out) == ICERR_OK { return hic }
@@ -765,7 +765,7 @@ pub fn ic_locate(
     lpbi_in: u64,
     lpbi_out: u64,
     w_flags: u16,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let mode = w_flags.to_u32()
     let query_msg = match mode {
         ICMODE_FASTCOMPRESS | ICMODE_COMPRESS => ICM_COMPRESS_QUERY
@@ -814,7 +814,7 @@ pub fn ic_get_display_format(
     bit_depth: i32,
     dx: i32,
     dy: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 || lpbi_out == 0u64 { return 0u64 }
     let bi_in = rd_bih(lpbi_in)
     let owned = hic == 0u64
@@ -868,7 +868,7 @@ pub fn ic_compress(
     dw_quality: u32,
     lpbi_prev: u64,
     lp_prev: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let va = scratch_alloc(mut state, SIZEOF_ICCOMPRESS)
     if va == 0u64 { return low_u32(ICERR_MEMORY.cast_unsigned()) }
     wr_ic_compress(va, IcCompressData {
@@ -888,7 +888,7 @@ pub fn ic_decompress(
     lp_data: u64,
     lpbi: u64,
     lp_bits: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let va = scratch_alloc(mut state, SIZEOF_ICDECOMPRESS)
     if va == 0u64 { return low_u32(ICERR_MEMORY.cast_unsigned()) }
     wr_ic_decompress(va, IcDecompressData {
@@ -917,7 +917,7 @@ pub fn ic_draw_begin(
     dy_src: i32,
     dw_rate: u32,
     dw_scale: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let va = scratch_alloc(mut state, SIZEOF_ICDRAWBEGIN)
     if va == 0u64 { return low_u32(ICERR_MEMORY.cast_unsigned()) }
     guest_zero(va, SIZEOF_ICDRAWBEGIN)
@@ -949,7 +949,7 @@ pub fn ic_draw(
     lp_data: u64,
     cb_data: u32,
     l_time: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let va = scratch_alloc(mut state, SIZEOF_ICDRAW)
     if va == 0u64 { return low_u32(ICERR_MEMORY.cast_unsigned()) }
     guest_zero(va, SIZEOF_ICDRAW)

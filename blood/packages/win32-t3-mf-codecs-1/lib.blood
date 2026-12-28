@@ -87,7 +87,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
         }
     }
 }
@@ -1079,7 +1079,8 @@ priv fn co_free(mut st: MfCodecs1State, ptr: u64) needs { port_guest_mem.GuestMe
 }
 
 priv fn alloc_bstr_str(mut st: MfCodecs1State, text: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let units = win32_rt_base.utf8_to_utf16_units(text)
     match MfCodecs1Host.sys_alloc_string_units(units.view_of()) {

@@ -225,13 +225,13 @@ pub fn build_asf_header_bytes(
 // Win64 DLL Exports (`wmasf.dll`)
 // ---------------------------------------------------------------------------
 
-priv fn asf_guid_from_codec_id(codec_id: u32, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn asf_guid_from_codec_id(codec_id: u32, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pguid == 0u64 { return E_POINTER }
     guest_wr_guid(pguid, mediatype_guid(codec_id))
     S_OK
 }
 
-priv fn asf_guid_to_codec_id(pguid: u64, pcodec_id: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn asf_guid_to_codec_id(pguid: u64, pcodec_id: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pguid == 0u64 || pcodec_id == 0u64 { return E_POINTER }
     let .Some(g) = guest_rd_guid(pguid) else { return E_POINTER }
     if !is_mediatype_base_guid(g) { return E_INVALIDARG }
@@ -239,7 +239,7 @@ priv fn asf_guid_to_codec_id(pguid: u64, pcodec_id: u64) -> i32 needs { port_gue
     S_OK
 }
 
-priv fn asf_get_time_base(ptime_base: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn asf_get_time_base(ptime_base: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptime_base == 0u64 { return E_POINTER }
     guest_wr_u64(ptime_base, 10_000_000u64)
     S_OK
@@ -251,7 +251,7 @@ priv fn asf_get_header_object(
     pguid_object: u64,
     pp_object: u64,
     pcb_object: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_object)
     if pcb_object != 0u64 { guest_wr_u32(pcb_object, 0u32) }
     if p_header == 0u64 || pguid_object == 0u64 { return E_POINTER }
@@ -289,7 +289,7 @@ priv fn asf_get_stream_properties_object(
     stream_number: u16,
     pp_object: u64,
     pcb_object: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_object)
     if pcb_object != 0u64 { guest_wr_u32(pcb_object, 0u32) }
     if p_header == 0u64 { return E_POINTER }
@@ -329,7 +329,7 @@ priv fn asf_get_root_object(
     pguid_object: u64,
     pp_object: u64,
     pcb_object: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_object)
     if pcb_object != 0u64 { guest_wr_u32(pcb_object, 0u32) }
     if p_buf == 0u64 || pguid_object == 0u64 { return E_POINTER }
@@ -359,7 +359,7 @@ priv fn asf_read_header_from_file(
     pwsz_filename: u64,
     p_buf: u64,
     pcb_buf: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if pwsz_filename == 0u64 || pcb_buf == 0u64 { return E_POINTER }
     let win_path = guest_read_wstr(pwsz_filename)
     let .Some(bytes) = MfCodecs3Host.read_win_file(win_path) else {

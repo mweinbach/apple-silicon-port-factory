@@ -271,7 +271,7 @@ priv fn create_h264_encoder(
     mut st: MfCodecs2State,
     iid: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if iid != IID_IUNKNOWN && iid != IID_IMFTRANSFORM { return E_NOINTERFACE }
     let attrs_va = match unwrap_host_ptr(MfCodecs2Host.mf_create_attributes(2u32)) {
         .Ok(p) => p
@@ -294,7 +294,7 @@ priv fn create_h264_encoder(
     S_OK
 }
 
-priv fn h264_mft_release(mut st: MfCodecs2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn h264_mft_release(mut st: MfCodecs2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.h264_mfts.remove(id) else { return 0u32 }
     if o.refs > 1u32 {
         o.refs -= 1u32
@@ -314,7 +314,7 @@ pub fn dispatch_h264_mft_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_H264_MFT) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -622,7 +622,7 @@ pub fn dispatch_h264_cf_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if slot == 3u32 && a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
     let .Some(e) = lookup_com(st, a.rcx, KIND_H264_CF) else {
         if slot == 3u32 { write_null_out(a.r9) }
@@ -675,7 +675,7 @@ pub fn h264_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_POINTER }

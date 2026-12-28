@@ -93,7 +93,7 @@ pub fn pack_account_rows(
     rows: [AccountRow],
     start: u64,
     max_bytes: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let header = layout_header(layout)
     let bytes: u64 = 0u64
     let count: u64 = 0u64
@@ -749,7 +749,7 @@ priv fn finish_account_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let start: u64 = if resume_va == 0u64 { 0u64 } else { guest_read_u64(resume_va) ?? 0u64 }
     let eff_start = if start > rows.len() { rows.len() } else { start }
     let rem = rows.len() - eff_start
@@ -773,7 +773,7 @@ priv fn init_acct_enum(
     buf_va: u64,
     entries_va: u64,
     total_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let _ = guest_write_u64(buf_va, 0u64)
     let _ = guest_write_u32(entries_va, 0u32)
@@ -791,7 +791,7 @@ pub fn api_net_group_get_info(
     group_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if group_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     match validate_servername(server_va) {
@@ -835,7 +835,7 @@ pub fn api_net_group_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
     let layout = match layout_group(level) {
         .Ok(l) => l
@@ -858,7 +858,7 @@ pub fn api_net_group_get_users(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
     let layout = match layout_member(level) {
         .Ok(l) => l
@@ -882,7 +882,7 @@ pub fn api_net_user_get_groups(
     prefmaxlen: u32,
     entries_va: u64,
     total_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
     let layout = match layout_member(level) {
         .Ok(l) => l
@@ -907,7 +907,7 @@ pub fn api_net_user_get_local_groups(
     prefmaxlen: u32,
     entries_va: u64,
     total_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
     if level != 0u32 { return ERROR_INVALID_LEVEL }
     if user_va == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -928,7 +928,7 @@ pub fn api_net_local_group_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
     let layout = match layout_alias(level) {
         .Ok(l) => l
@@ -947,7 +947,7 @@ pub fn api_net_local_group_get_info(
     group_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if group_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     match validate_servername(server_va) {
@@ -992,7 +992,7 @@ pub fn api_net_local_group_get_members(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if init_acct_enum(server_va, buf_va, entries_va, total_va) is .Err(e) { return e }
     let layout: AccountLayout = match level {
         0u32 => .AliasSid
@@ -1015,7 +1015,7 @@ pub fn api_net_get_display_information_index(
     level: u32,
     prefix_va: u64,
     index_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if prefix_va == 0u64 || index_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
         .Ok(true) => {}
@@ -1046,7 +1046,7 @@ pub fn api_net_query_display_information(
     prefmaxlen: u32,
     returned_va: u64,
     sorted_buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if returned_va == 0u64 || sorted_buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u32(returned_va, 0u32)
     let _ = guest_write_u64(sorted_buf_va, 0u64)
@@ -1089,7 +1089,7 @@ priv fn pack_display_page(
     rows: [AccountRow],
     base_start: u64,
     max_bytes: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if base_start > std.u32.MAX.to_u64() { return .Err(ERROR_NOT_ENOUGH_MEMORY) }
     let (ptr, count) = pack_account_rows(mut state, layout, rows, 0u64, max_bytes)?
     if count > 0u64 && base_start > 0u64 {
@@ -1112,7 +1112,7 @@ pub fn api_net_user_modals_get(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     match validate_servername(server_va) {
@@ -1161,7 +1161,7 @@ pub fn api_net_user_add(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
@@ -1222,7 +1222,7 @@ pub fn api_net_user_del(
     mut state: NetApi32CoreState,
     server_va: u64,
     user_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if user_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
         .Ok(true) => {}
@@ -1257,7 +1257,7 @@ pub fn api_net_user_change_password(
     user_va: u64,
     old_pw_va: u64,
     new_pw_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if user_va == 0u64 || old_pw_va == 0u64 || new_pw_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let name = read_wide_z_lossy(user_va, DEFAULT_MAX_STR_LEN)
     let old_pw = read_wide_z_lossy(old_pw_va, DEFAULT_MAX_STR_LEN)
@@ -1282,7 +1282,7 @@ pub fn api_net_local_group_add(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
@@ -1316,7 +1316,7 @@ pub fn api_net_local_group_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
     if group_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
@@ -1368,7 +1368,7 @@ pub fn api_net_local_group_del(
     mut state: NetApi32CoreState,
     server_va: u64,
     group_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if group_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
         .Ok(true) => {}

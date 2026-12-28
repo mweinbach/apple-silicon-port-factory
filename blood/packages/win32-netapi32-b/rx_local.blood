@@ -57,6 +57,7 @@ priv fn clone_access_record(r: AccessRecord) -> AccessRecord {
 priv fn rx_normalize_resource_path(va: u64) -> Result<str, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(raw) = guest_string(va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -165,6 +166,7 @@ priv fn rx_matches_base_path(resource: str, base_opt: Option<str>, recursive: bo
 priv fn rx_validate_trustee(va: u64, kind: u32) -> Result<str, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(text) = guest_string(va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -186,7 +188,7 @@ priv fn rx_parse_access_list(
     buf_va: u64,
     count: u32,
     parm_err_va: u64,
-) -> Result<Vec<AccessEntry>, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Result<Vec<AccessEntry>, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if count > MAXPERMENTRIES {
         if parm_err_va != 0u64 { let _ = guest_wr_u32(parm_err_va, ACCESS_COUNT_PARMNUM) }
         return .Err(NERR_ACF_TOO_MANY_LISTS)
@@ -258,7 +260,7 @@ priv fn rx_pack_access_records(
     records: [AccessRecord],
     level: u32,
     bufptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let header_bytes = 0u64
     let string_bytes = 0u64
     for i in 0u64..records.len() {
@@ -311,7 +313,7 @@ pub fn op_rx_net_access_add(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 {
         if !writable(parm_err_va, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
         let _ = guest_wr_u32(parm_err_va, 0u32)
@@ -345,6 +347,7 @@ pub fn op_rx_net_access_add(
 pub fn op_rx_net_access_del(mut st: NetApi32BState, server_va: u64, res_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if local_request(server_va) is .Err(code) { return code }
     let resource = match rx_normalize_resource_path(res_va) {
@@ -372,7 +375,7 @@ pub fn op_rx_net_access_get_info(
     res_va: u64,
     level: u32,
     bufptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(bufptr_va, 0u64)
     if level != 0u32 && level != 1u32 { return ERROR_INVALID_LEVEL }
@@ -400,7 +403,7 @@ pub fn op_rx_net_access_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let pe = parm_err_va
     if pe != 0u64 {
         if !writable(pe, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
@@ -461,7 +464,7 @@ pub fn op_rx_net_access_enum(
     entriesread_va: u64,
     totalentries_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64)
         || !writable(entriesread_va, 1u64, 4u64)
         || !writable(totalentries_va, 1u64, 4u64)
@@ -552,7 +555,7 @@ pub fn op_rx_net_access_get_user_perms(
     ugname_va: u64,
     res_va: u64,
     perms_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(perms_va, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u32(perms_va, 0u32)
     if local_request(server_va) is .Err(code) { return code }
@@ -648,7 +651,7 @@ pub fn op_rx_net_server_enum(
     server_type: u32,
     domain_va: u64,
     first_name_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64)
         || !writable(entries_read_va, 1u64, 4u64)
         || !writable(total_entries_va, 1u64, 4u64)

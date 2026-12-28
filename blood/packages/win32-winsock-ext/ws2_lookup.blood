@@ -37,7 +37,7 @@ priv struct ProtoPair {
 
 priv fn read_query_set(
     va: u64,
-) -> Result<RawQuerySet, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<RawQuerySet, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let .Some(sz) = guest_rd_u32(va) else { return .Err(WSAEFAULT) }
     if sz.to_u64() != WSAQUERYSET_SIZE { return .Err(WSAEINVAL) }
     if check_readable(va, WSAQUERYSET_SIZE, 1u32) is .Err(e) { return .Err(e) }
@@ -83,7 +83,7 @@ priv fn read_query_set(
 priv fn read_socket_address(
     sa_ptr: u64,
     sa_len: i32,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if sa_len == 0i32 { return .Ok([]) }
     if sa_len < 2i32 || sa_len > 128i32 { return .Err(WSAEINVAL) }
     let .Some(family) = guest_rd_u16(sa_ptr) else { return .Err(WSAEFAULT) }
@@ -98,7 +98,7 @@ priv fn read_socket_address(
 
 priv fn read_query_addresses(
     q: RawQuerySet,
-) -> Result<Vec<ServiceAddr>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<Vec<ServiceAddr>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if check_readable(q.addresses_ptr, CSADDR_INFO_SIZE, q.addr_count) is .Err(e) { return .Err(e) }
     let out: Vec<ServiceAddr> = []
     for i in 0u64..q.addr_count.to_u64() {
@@ -145,7 +145,7 @@ priv fn wsa_set_service_impl(
     operation: i32,
     flags: u32,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
     let action: ServiceAction = match operation {
         0i32 => .Register
@@ -218,7 +218,7 @@ priv fn wsa_set_service_impl(
 priv fn nla_locations_begin(
     q: RawQuerySet,
     wide: bool,
-) -> Result<Option<NlaLocations>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<Option<NlaLocations>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let provider: Option<port_bytes.Guid> = if q.provider_ptr == 0u64 {
         .None
     } else {
@@ -319,7 +319,7 @@ priv fn lookup_restrictions(
     state: WinsockExtState,
     q: RawQuerySet,
     wide: bool,
-) -> Result<Vec<ServiceInstance>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<Vec<ServiceInstance>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if q.ns_id != 0u32 && q.ns_id != NS_TCPIP_LOCAL && q.ns_id != NS_DNS {
         return .Err(WSASERVICE_NOT_FOUND)
     }
@@ -423,7 +423,7 @@ priv fn wsa_lookup_begin_impl(
     flags: u32,
     out_handle_va: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
     if check_writable(out_handle_va, 8u64, 1u64) is .Err(e) { return .Err(e) }
     let q = match read_query_set(va) {
@@ -552,7 +552,7 @@ priv fn wsa_lookup_next_impl(
     len_va: u64,
     out_va: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
     if handle == 0u64 || handle > 0xFFFF_FFFFu64 { return .Err(WSA_INVALID_HANDLE) }
     let key = handle.to_u32()
@@ -633,7 +633,7 @@ priv fn wsa_lookup_next_impl(
 priv fn wsa_lookup_end_impl(
     mut state: WinsockExtState,
     handle: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
     if handle == 0u64 || handle > 0xFFFF_FFFFu64 { return .Err(WSA_INVALID_HANDLE) }
     let key = handle.to_u32()
@@ -646,7 +646,7 @@ priv fn wsa_lookup_end_impl(
 priv fn capture_pending_notify(
     kind: u32,
     completion_va: u64,
-) -> Result<PendingNotify, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<PendingNotify, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if kind == NSP_NOTIFY_HWND { return .Err(WSAEOPNOTSUPP) }
     if kind != NSP_NOTIFY_EVENT && kind != NSP_NOTIFY_PORT && kind != NSP_NOTIFY_APC {
         return .Err(WSAEINVAL)
@@ -680,7 +680,7 @@ priv fn wsa_nsp_ioctl_impl(
     code: u32,
     returned_va: u64,
     completion_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if !WinsockExtHost.is_wsa_initialized() { return .Err(WSANOTINITIALISED) }
     if handle == 0u64 || handle > 0xFFFF_FFFFu64 { return .Err(WSA_INVALID_HANDLE) }
     let key = handle.to_u32()

@@ -57,21 +57,21 @@ priv fn TestArena.zero(mut a: TestArena, n: u64) -> u64 needs { port_guest_mem.G
     p
 }
 
-priv fn TestArena.wstr(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn TestArena.wstr(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(s)
     let p = a.alloc(enc.len(), 2u64)
     assert(guest_write_exact(p, enc.view_of()))
     p
 }
 
-priv fn TestArena.wstr_odd(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn TestArena.wstr_odd(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(s)
     let p = a.alloc_odd(enc.len())
     assert(guest_write_exact(p, enc.view_of()))
     p
 }
 
-priv fn TestArena.cstr(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn TestArena.cstr(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     raw.push(0u8)
     let p = a.alloc(raw.len(), 1u64)
@@ -79,7 +79,7 @@ priv fn TestArena.cstr(mut a: TestArena, s: str) -> u64 needs { port_guest_mem.G
     p
 }
 
-priv fn TestArena.bytes(mut a: TestArena, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn TestArena.bytes(mut a: TestArena, data: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = a.alloc(data.len(), 1u64)
     assert(guest_write_exact(p, data))
     p
@@ -92,7 +92,7 @@ priv fn TestArena.args(
     r8: u64,
     r9: u64,
     stack: [u64],
-) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rsp: u64 = if stack.len() == 0u64 {
         0u64
     } else {
@@ -145,19 +145,19 @@ priv fn call_host(
     rax
 }
 
-priv fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rd_u32(va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_read_u32(va) ?? 0xDEAD_BEEFu32
 }
 
-priv fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn rd_u64(va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_read_u64(va) ?? 0xDEAD_BEEF_DEAD_BEEFu64
 }
 
-priv fn rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn rd_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_wide_z_lossy(va, 512u64)
 }
 
-priv fn rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.Bytes.new()
     for i in 0u64..512u64 {
         let ch = guest_read_u8(va + i) ?? 0u8
@@ -167,7 +167,7 @@ priv fn rd_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     (try b.to_str()).unwrap_or("")
 }
 
-priv fn rd_multi_wstr(va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+priv fn rd_multi_wstr(va: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<str> = Vec.new()
     let cur = va
     loop {
@@ -632,7 +632,7 @@ test "dispatch band, sorted unique table, registry upgrade, destroy, and wupper"
 // ---------------------------------------------------------------------------
 
 test "core misc standalone APIs and fail-closed Unavailable boundaries" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let a = TestArena.new(32_768u64)
         let st = NetApi32CoreState.new()
         let empty: [u64] = []
@@ -755,7 +755,7 @@ test "core misc standalone APIs and fail-closed Unavailable boundaries" {
 // ---------------------------------------------------------------------------
 
 test "shares, files, sessions, names, paths, NetpIsRemote, and subnets" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let a = TestArena.new(65_536u64)
         let st = NetApi32CoreState.new()
         let empty: [u64] = []
@@ -888,7 +888,7 @@ test "shares, files, sessions, names, paths, NetpIsRemote, and subnets" {
 // ---------------------------------------------------------------------------
 
 test "replicator, server/wksta transports, computer names, and message names" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let a = TestArena.new(65_536u64)
         let st = NetApi32CoreState.new()
         let empty: [u64] = []
@@ -1003,7 +1003,7 @@ test "replicator, server/wksta transports, computer names, and message names" {
 // ---------------------------------------------------------------------------
 
 test "MockHost TOD, disks, trusts, config, services, browser, AT, and uses" {
-    provide { port_guest_mem.GuestMemSys, MockHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockHost } {
         let a = TestArena.new(65_536u64)
         let st = NetApi32CoreState.new()
         let empty: [u64] = []
@@ -1158,7 +1158,7 @@ test "MockHost TOD, disks, trusts, config, services, browser, AT, and uses" {
 // ---------------------------------------------------------------------------
 
 test "MockHost accounts, display info, security helpers, and debug output" {
-    provide { port_guest_mem.GuestMemSys, MockHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockHost } {
         let a = TestArena.new(65_536u64)
         let st = NetApi32CoreState.new()
         let empty: [u64] = []

@@ -55,7 +55,7 @@ priv fn next_nonzero_epoch(cur: u32) -> u32 {
     if n == 0u32 { 1u32 } else { n }
 }
 
-priv fn rd_hlog(va: u64) -> HLog needs { port_guest_mem.GuestMemSys } {
+priv fn rd_hlog(va: u64) -> HLog needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     HLog {
         time: guest_rd_u32(va) ?? 0u32
         last_flags: guest_rd_u32(va + 4u64) ?? 0u32
@@ -64,7 +64,7 @@ priv fn rd_hlog(va: u64) -> HLog needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn wr_hlog(va: u64, h: HLog) needs { port_guest_mem.GuestMemSys } {
+priv fn wr_hlog(va: u64, h: HLog) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(va, h.time)
     let _ = guest_wr_u32(va + 4u64, h.last_flags)
     let _ = guest_wr_u32(va + 8u64, h.offset)
@@ -161,6 +161,7 @@ priv fn errlog_packed_size(r: ErrorLogRecord) -> Option<u64> {
 
 priv fn errlog_write_into(r: ErrorLogRecord, base_va: u64, offset: u64) -> Option<u64> needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let .Some(rec_len) = errlog_packed_size(r) else { return .None }
     if rec_len > std.u32.MAX.to_u64() { return .None }
@@ -203,6 +204,7 @@ priv fn errlog_write_into(r: ErrorLogRecord, base_va: u64, offset: u64) -> Optio
 priv fn read_error_log_strings(msgbuf_va: u64, strcount: u32) -> Result<Vec<u16>, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if strcount == 0u32 { return .Ok([]) }
     if strcount > MAX_ERROR_STRINGS || msgbuf_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
@@ -234,7 +236,7 @@ pub fn op_net_error_log_write(
     msgbuf_va: u64,
     strcount: u32,
     reserved2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if reserved1 != 0u64 || reserved2 != 0u64 || comp_va == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -281,7 +283,7 @@ pub fn op_net_error_log_read(
     prefmaxlen: u32,
     bytesread_va: u64,
     totalbytes_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64)
         || !writable(bytesread_va, 1u64, 4u64)
         || !writable(totalbytes_va, 1u64, 4u64)
@@ -371,7 +373,7 @@ pub fn op_net_error_log_clear(
     server_va: u64,
     backup_va: u64,
     reserved: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if reserved != 0u64 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(code) { return code }
     let backup_opt: Option<str> = if backup_va == 0u64 {
@@ -423,6 +425,7 @@ priv fn audit_packed_size(r: AuditRecord) -> Option<u64> {
 
 priv fn audit_write_into(r: AuditRecord, base_va: u64, offset: u64) -> Option<u64> needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let .Some(rec_len) = audit_packed_size(r) else { return .None }
     if rec_len > std.u32.MAX.to_u64() { return .None }
@@ -449,7 +452,7 @@ pub fn op_net_audit_write(
     numbytes: u32,
     service_va: u64,
     reserved: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if service_va != 0u64 || reserved != 0u64 { return ERROR_INVALID_PARAMETER }
     if numbytes > MAX_RECORD_DATA_BYTES || (numbytes > 0u32 && buf_va == 0u64) {
         return ERROR_INVALID_PARAMETER
@@ -485,7 +488,7 @@ pub fn op_net_audit_read(
     prefmaxlen: u32,
     bytesread_va: u64,
     totalavail_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64)
         || !writable(bytesread_va, 1u64, 4u64)
         || !writable(totalavail_va, 1u64, 4u64)
@@ -575,7 +578,7 @@ pub fn op_net_audit_clear(
     server_va: u64,
     backup_va: u64,
     service_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if service_va != 0u64 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(code) { return code }
     let backup_opt: Option<str> = if backup_va == 0u64 {

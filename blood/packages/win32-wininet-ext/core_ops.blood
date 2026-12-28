@@ -82,7 +82,7 @@ priv fn internet_get_connected_state_ex(
     len: u32,
     reserved: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
     let (connected, flags) = match WininetExtHost.get_connected_state() {
         .Connected(f) => (true, f)
@@ -126,7 +126,7 @@ priv fn internet_read_file_ex(
     request: u64,
     buffers: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let allowed = IRF_ASYNC | IRF_SYNC | IRF_NO_WAIT
     if buffers == 0u64
         || (guest_rd_u32(buffers) ?? 0u32) != 56u32
@@ -154,7 +154,7 @@ priv fn internet_set_file_pointer(
     high: u64,
     method: u32,
     context: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if context != 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return std.u32.MAX
@@ -251,7 +251,7 @@ priv fn internet_dial(
     connection: u64,
     reserved: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if connection == 0u64
         || reserved != 0u32
         || (flags & (0xFFFF_FFFFu32 ^ 0xE003u32)) != 0u32
@@ -274,7 +274,7 @@ priv fn internet_go_online(
     url: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if (flags & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 || url == 0u64 {
         return fail_err(ERROR_INVALID_PARAMETER)
     }
@@ -292,7 +292,7 @@ priv fn internet_set_dial_state(
     state: u32,
     reserved: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state != 1u32 || reserved != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
     if name != 0u64 {
         if guest_text(name, wide).is_err() { return fail_err(ERROR_INVALID_PARAMETER) }
@@ -337,7 +337,7 @@ priv fn detect_auto_proxy_url(
     out: u64,
     capacity: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if out == 0u64 || capacity == 0u32 || flags == 0u32 || (flags & (0xFFFF_FFFFu32 ^ 3u32)) != 0u32 {
         return fail_err(ERROR_INVALID_PARAMETER)
     }
@@ -366,7 +366,7 @@ priv fn resume_suspended_download(
 priv fn internet_debug_get_local_time(
     local: u64,
     reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if local == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let .Some(now) = WininetExtHost.get_local_time() else {
         return fail_err(ERROR_NOT_SUPPORTED)
@@ -439,7 +439,7 @@ priv fn is_host_in_proxy_bypass_list(
     scheme: i32,
     host_va: u64,
     length: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if host_va == 0u64 || length == 0u32 || length > INTERNET_MAX_HOST_NAME_LENGTH {
         return fail_err(ERROR_INVALID_PARAMETER)
     }
@@ -550,7 +550,7 @@ priv fn internet_confirm_zone_crossing(
     previous: u64,
     next: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let r1: Result<bool, u32> = match guest_text(previous, wide) {
         .Ok(s) => zone_is_https(s)
         .Err(e) => .Err(e)
@@ -583,7 +583,7 @@ priv fn internet_time_from_system_time(
     dst: u64,
     bytes: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if time_va == 0u64 || dst == 0u64 || format != 0u32 {
         return fail_err(ERROR_INVALID_PARAMETER)
     }
@@ -743,7 +743,7 @@ priv fn internet_time_to_system_time(
     src: u64,
     time_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if src == 0u64 || time_va == 0u64 { return WIN32_FALSE }
     let .Some(text) = guest_text_lossy(src, wide, DEFAULT_MAX_STR_LEN) else { return WIN32_FALSE }
     let st = parse_wininet_date_permissive(text)

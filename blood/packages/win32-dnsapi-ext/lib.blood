@@ -360,71 +360,54 @@ pub fn guest_span_ok(addr: u64, len: u64) -> bool {
     checked_add_u64(addr, len).is_some()
 }
 
-pub fn guest_ok(addr: u64, len: u64, write: bool) -> bool needs { DnsapiExtHost } {
+pub fn guest_ok(addr: u64, len: u64, write: bool) -> bool needs { DnsapiExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !guest_span_ok(addr, len) { return false }
-    DnsapiExtHost.is_accessible(addr, len, write)
+    DnsapiExtHost.is_accessible(addr, len, write) && win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 1u64) { return .None }
-    (try port_guest_mem.rd_u8(addr)).ok()
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 2u64) { return .None }
-    (try port_guest_mem.rd_u16(addr)).ok()
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return .None }
-    (try port_guest_mem.rd_u32(addr)).ok()
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return .None }
-    (try port_guest_mem.rd_u64(addr)).ok()
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 1u64) { return false }
-    (try port_guest_mem.wr_u8(addr, v)).is_ok()
+pub fn guest_wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
 }
 
-pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 2u64) { return false }
-    (try port_guest_mem.wr_u16(addr, v)).is_ok()
+pub fn guest_wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(addr, v)
 }
 
-pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return false }
-    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return false }
-    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return .Some([]) }
-    if !guest_span_ok(addr, len) { return .None }
-    let buf = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() { return .None }
-    .Some(move buf)
+pub fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-pub fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
-    let len = data.len()
-    if len == 0u64 { return true }
-    if !guest_span_ok(addr, len) { return false }
-    (try port_guest_mem.write_from(addr, data)).is_ok()
+pub fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.write_bytes_io(addr, data)
 }
 
-pub fn guest_zero_bytes(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if len == 0u64 { return true }
-    if !guest_span_ok(addr, len) { return false }
-    (try port_guest_mem.zero(addr, len)).is_ok()
+pub fn guest_zero_bytes(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.zero_io(addr, len)
 }
 
 priv fn host_rd_u8(addr: u64) -> Option<u8> needs { DnsapiExtHost } {
@@ -581,7 +564,7 @@ pub fn custom_allocate(
     size: u64,
     netinfo: bool,
     output: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return 0u64 }
     let alloc_cb = st.custom_alloc_cb
     let free_cb = st.custom_free_cb
@@ -765,7 +748,7 @@ priv fn ensure_static_strs(mut st: DnsapiExtState) -> bool needs { port_guest_me
     let .Ok(base) = (try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false)) else {
         return false
     }
-    if !guest_wr_bytes(base, blob.view_of()) {
+    if (try port_guest_mem.write_from(base, blob.view_of())).is_err() {
         let _ = (try port_guest_mem.vm_free(base, page_len)).is_ok()
         return false
     }
@@ -1235,7 +1218,7 @@ pub fn alloc_str_charset(
     mut st: DnsapiExtState,
     s: str,
     charset: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if charset == DNS_CHARSET_UNICODE || charset == DNS_CHARSET_UNKNOWN {
         let bytes = win32_rt_base.utf8_to_utf16le_z(s)
         let p = heap_alloc(mut st, bytes.len(), false)
@@ -1280,7 +1263,7 @@ pub fn dup_str_charset(
     src: u64,
     in_cs: u32,
     out_cs: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if src == 0u64 { return 0u64 }
     let eff_in = if is_valid_explicit_charset(in_cs) { in_cs } else { DNS_CHARSET_UNICODE }
     if !is_valid_explicit_charset(out_cs) { return 0u64 }
@@ -1314,7 +1297,7 @@ pub fn alloc_record_raw(
     heap_alloc_zero(mut st, total)
 }
 
-pub fn rd_hdr(rec: u64) -> DnsRecordHeader needs { port_guest_mem.GuestMemSys } {
+pub fn rd_hdr(rec: u64) -> DnsRecordHeader needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     DnsRecordHeader {
         p_next: guest_rd_u64(rec) ?? 0u64
         p_name: guest_rd_u64(rec + 8u64) ?? 0u64
@@ -1326,7 +1309,7 @@ pub fn rd_hdr(rec: u64) -> DnsRecordHeader needs { port_guest_mem.GuestMemSys } 
     }
 }
 
-pub fn wr_hdr(rec: u64, hdr: DnsRecordHeader) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_hdr(rec: u64, hdr: DnsRecordHeader) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(rec, hdr.p_next)
     let _ = guest_wr_u64(rec + 8u64, hdr.p_name)
     let _ = guest_wr_u16(rec + 16u64, hdr.w_type)
@@ -1336,32 +1319,32 @@ pub fn wr_hdr(rec: u64, hdr: DnsRecordHeader) needs { port_guest_mem.GuestMemSys
     let _ = guest_wr_u32(rec + 28u64, hdr.dw_reserved)
 }
 
-pub fn rd_data_u8(rec: u64, off: u64) -> u8 needs { port_guest_mem.GuestMemSys } {
+pub fn rd_data_u8(rec: u64, off: u64) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u8(rec + DNS_RECORD_HEADER_SIZE + off) ?? 0u8
 }
-pub fn wr_data_u8(rec: u64, off: u64, v: u8) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_data_u8(rec: u64, off: u64, v: u8) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u8(rec + DNS_RECORD_HEADER_SIZE + off, v)
 }
-pub fn rd_data_u16(rec: u64, off: u64) -> u16 needs { port_guest_mem.GuestMemSys } {
+pub fn rd_data_u16(rec: u64, off: u64) -> u16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u16(rec + DNS_RECORD_HEADER_SIZE + off) ?? 0u16
 }
-pub fn wr_data_u16(rec: u64, off: u64, v: u16) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_data_u16(rec: u64, off: u64, v: u16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u16(rec + DNS_RECORD_HEADER_SIZE + off, v)
 }
-pub fn rd_data_u32(rec: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn rd_data_u32(rec: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u32(rec + DNS_RECORD_HEADER_SIZE + off) ?? 0u32
 }
-pub fn wr_data_u32(rec: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_data_u32(rec: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(rec + DNS_RECORD_HEADER_SIZE + off, v)
 }
-pub fn rd_data_u64(rec: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn rd_data_u64(rec: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(rec + DNS_RECORD_HEADER_SIZE + off) ?? 0u64
 }
-pub fn wr_data_u64(rec: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn wr_data_u64(rec: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(rec + DNS_RECORD_HEADER_SIZE + off, v)
 }
 
-pub fn append_record(mut head: u64, mut tail: u64, node: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn append_record(mut head: u64, mut tail: u64, node: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if node == 0u64 { return }
     if head == 0u64 {
         head = node
@@ -1372,7 +1355,7 @@ pub fn append_record(mut head: u64, mut tail: u64, node: u64) needs { port_guest
     }
 }
 
-pub fn validate_ip4_array(servers: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn validate_ip4_array(servers: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if servers == 0u64 { return true }
     if !guest_ok(servers, 4u64, false) { return false }
     let count = (guest_rd_u32(servers) ?? 0u32).to_u64()

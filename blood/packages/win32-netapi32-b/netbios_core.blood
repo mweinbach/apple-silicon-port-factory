@@ -853,13 +853,13 @@ priv fn nb_snapshot_lana_enum(st: NetApi32BState) -> Vec<u8> {
     out
 }
 
-priv fn nb_wr_status(pncb: u64, rc: u8) -> u8 needs { port_guest_mem.GuestMemSys } {
+priv fn nb_wr_status(pncb: u64, rc: u8) -> u8 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u8(pncb + NCB_OFF_RETCODE, rc)
     let _ = guest_wr_u8(pncb + NCB_OFF_CMD_CPLT, rc)
     rc
 }
 
-priv fn nb_rd_name16(va: u64) -> [u8; 16] needs { port_guest_mem.GuestMemSys } {
+priv fn nb_rd_name16(va: u64) -> [u8; 16] needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: [u8; 16] = [0u8; 16]
     let _ = guest_read_exact(va, mut out)
     out
@@ -868,6 +868,7 @@ priv fn nb_rd_name16(va: u64) -> [u8; 16] needs { port_guest_mem.GuestMemSys } {
 priv fn nb_handle_astat(mut st: NetApi32BState, pncb: u64, lana: u8, buf_va: u64, size: u64, callname: [u8; 16]) -> u8 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if buf_va == 0u64 || (size > 0u64 && !writable(buf_va, size, 1u64)) { return NRC_BADDR }
     if size < ADAPTER_STATUS_SIZE { return NRC_BUFLEN }
@@ -925,6 +926,7 @@ priv struct NbSessRow {
 priv fn nb_handle_sstat(mut st: NetApi32BState, pncb: u64, lana: u8, buf_va: u64, size: u64, name: [u8; 16]) -> u8 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if buf_va == 0u64 || (size > 0u64 && !writable(buf_va, size, 1u64)) { return NRC_BADDR }
     if size < SESSION_HEADER_SIZE { return NRC_BUFLEN }
@@ -1000,6 +1002,7 @@ priv fn nb_handle_sstat(mut st: NetApi32BState, pncb: u64, lana: u8, buf_va: u64
 pub fn netbios(mut st: NetApi32BState, pncb: u64) -> u8 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if st.destroyed || pncb == 0u64 || !writable(pncb, NCB_SIZE, 1u64) {
         return NRC_INVADDRESS

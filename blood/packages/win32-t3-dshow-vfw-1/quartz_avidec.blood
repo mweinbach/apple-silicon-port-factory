@@ -120,7 +120,7 @@ priv fn avidec_release(mut state: DshowVfw1State, input_id: u32) needs { DshowVf
 priv fn avidec_open(
     mut state: DshowVfw1State,
     mt: OwnedMediaType,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if mt.majortype != MEDIATYPE_VIDEO || mt.subtype != fourcc_subtype(mt.subtype.data1) {
         return .None
     }
@@ -166,7 +166,7 @@ priv fn avidec_driver_format(
     prefix: [u8; 48],
     src_bitmap: [u8],
     src_header: BmiHdr,
-) -> Option<OwnedMediaType> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Option<OwnedMediaType> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let in_va = heap_alloc_zero(mut state, src_bitmap.len())
     if in_va == 0u64 { return .None }
     guest_write_bytes(in_va, src_bitmap)
@@ -218,7 +218,7 @@ priv fn avidec_driver_format(
 priv fn avidec_formats(
     mut state: DshowVfw1State,
     input_id: u32,
-) -> Vec<OwnedMediaType> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Vec<OwnedMediaType> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(ai) = state.avi_inputs.get_view(input_id) else { return [] }
     let hic = ai.hic
     let prefix = ai.prefix
@@ -268,7 +268,7 @@ priv fn avidec_accepts(
     mut state: DshowVfw1State,
     input_id: u32,
     mt: OwnedMediaType,
-) -> bool needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if mt.majortype != MEDIATYPE_VIDEO || mt.formattype != FORMAT_VIDEO_INFO { return false }
     if mt.format.len() < VCM_VIDEO_PREFIX { return false }
     let bitmap = probe_slice_vec(mt.format.view_of(), VCM_VIDEO_PREFIX, mt.format.len())

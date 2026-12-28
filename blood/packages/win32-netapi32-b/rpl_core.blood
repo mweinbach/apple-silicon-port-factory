@@ -292,11 +292,11 @@ priv fn rpl_adapter_in_use(st: NetApi32BState, adapter_name: str, ignore_idx: Op
     false
 }
 
-priv fn rpl_set_parm_err(va: u64, idx: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn rpl_set_parm_err(va: u64, idx: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va != 0u64 { let _ = guest_wr_u32(va, idx) }
 }
 
-priv fn rpl_check_opt_err_parm(va: u64) -> Result<(), u32> needs { NetApi32BHost } {
+priv fn rpl_check_opt_err_parm(va: u64) -> Result<(), u32> needs { NetApi32BHost, win32_rt_base.GuestIo } {
     if va != 0u64 && !writable(va, 1u64, 4u64) { return .Err(ERROR_INVALID_PARAMETER) }
     .Ok(())
 }
@@ -317,6 +317,7 @@ priv fn rpl_is_bad_name_byte(b: u8) -> bool {
 priv fn rpl_read_hex_id(va: u64, expected_len: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .None }
     let .Some(text) = guest_string(va, true) else { return .None }
@@ -330,6 +331,7 @@ priv fn rpl_read_hex_id(va: u64, expected_len: u64) -> Option<str> needs {
 priv fn rpl_read_record_name(va: u64, max_len: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .None }
     let .Some(text) = guest_string(va, true) else { return .None }
@@ -348,6 +350,7 @@ priv fn rpl_read_record_name(va: u64, max_len: u64) -> Option<str> needs {
 priv fn rpl_read_opt_comment(va: u64) -> Result<Option<str>, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Ok(.None) }
     let .Some(text) = guest_string(va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -360,6 +363,7 @@ priv fn rpl_read_opt_comment(va: u64) -> Result<Option<str>, u32> needs {
 priv fn rpl_read_rel_path(va: u64) -> Option<str> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .None }
     let .Some(text) = guest_string(va, true) else { return .None }
@@ -401,6 +405,7 @@ priv fn rpl_read_rel_path(va: u64) -> Option<str> needs {
 priv fn rpl_read_opt_rel_path(va: u64) -> Result<Option<str>, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Ok(.None) }
     match rpl_read_rel_path(va) {
@@ -470,7 +475,7 @@ priv fn opt_wstr_bytes(o: Option<str>) -> u64 {
     }
 }
 
-priv fn packer_push_opt_wstr(mut p: NetBufPacker, o: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn packer_push_opt_wstr(mut p: NetBufPacker, o: Option<str>) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match o {
         .Some(s) => packer_push_wstr(mut p, s)
         .None => 0u64
@@ -482,7 +487,7 @@ priv fn rpl_validate_enum_outs(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64)
         || !writable(entries_va, 1u64, 4u64)
         || !writable(total_va, 1u64, 4u64)
@@ -506,7 +511,7 @@ priv fn rpl_finish_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(total_va, remaining_len.to_u32())
     if remaining_len == 0u64 {
         if resume_va != 0u64 { let _ = guest_wr_u32(resume_va, 0u32) }
@@ -560,7 +565,7 @@ priv fn rpl_pack_name_comment_flags(
     start: u64,
     level: u32,
     prefmaxlen: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let width = match rpl_adapter_width(level) {
         .Ok(w) => w
         .Err(e) => return .Err(e)
@@ -600,7 +605,7 @@ priv fn rpl_pack_boots(
     start: u64,
     level: u32,
     prefmaxlen: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let width = match rpl_boot_width(level) {
         .Ok(w) => w
         .Err(e) => return .Err(e)
@@ -657,7 +662,7 @@ priv fn rpl_pack_configs(
     start: u64,
     level: u32,
     prefmaxlen: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let width = match rpl_config_width(level) {
         .Ok(w) => w
         .Err(e) => return .Err(e)
@@ -714,7 +719,7 @@ priv fn rpl_pack_profiles(
     start: u64,
     level: u32,
     prefmaxlen: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let width = match rpl_profile_width(level) {
         .Ok(w) => w
         .Err(e) => return .Err(e)
@@ -765,7 +770,7 @@ priv fn rpl_pack_wkstas(
     start: u64,
     level: u32,
     prefmaxlen: u32,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let width = match rpl_wksta_width(level) {
         .Ok(w) => w
         .Err(e) => return .Err(e)

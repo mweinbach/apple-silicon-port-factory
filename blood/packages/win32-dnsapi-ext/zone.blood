@@ -51,7 +51,7 @@ priv fn collect_local_a_ips(
     mut st: DnsapiExtState,
     host_name: str,
     mut out: Vec<u32>,
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(head) = local_query_records(mut st, host_name, DNS_TYPE_A) else { return }
     let cur = head
     let visited = 0u64
@@ -69,7 +69,7 @@ priv fn collect_local_a_ips(
 priv fn collect_local_ns_hosts(
     mut st: DnsapiExtState,
     zone_name: str,
-) -> Vec<str> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Vec<str> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let hosts: Vec<str> = []
     let .Some(head) = local_query_records(mut st, zone_name, DNS_TYPE_NS) else { return hosts }
     let cur = head
@@ -106,7 +106,7 @@ priv struct FazResult {
 priv fn find_local_authoritative_zone(
     mut st: DnsapiExtState,
     name_norm: str,
-) -> Option<FazResult> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Option<FazResult> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let raw_parts = name_norm.split(".")
     let labels: Vec<str> = []
     for i in 0u64..raw_parts.len() {
@@ -166,7 +166,7 @@ priv fn fill_xp_netinfo(
     zone_name: str,
     primary_server: str,
     servers: [u32],
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let search_off = XP_NETINFO_HEADER_SIZE + 8u64 // 0x38
     let adapter_off = search_off + XP_SEARCH_LIST_SIZE // 0x60
     let adapter_size = XP_ADAPTER_HEADER_SIZE + servers.len() * XP_SERVER_INFO_SIZE
@@ -201,7 +201,7 @@ priv fn build_xp_netinfo(
     primary_server: str,
     servers: [u32],
     output: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(total) = xp_netinfo_size(zone_name, primary_server, servers.len()) else { return 0u64 }
     let base = custom_allocate(mut st, total, true, output)
     if base == 0u64 { return 0u64 }
@@ -215,7 +215,7 @@ priv fn prepare_authoritative_zone(
     dw_flags: u32,
     p_server_list: u64,
     pp_query_results: u64,
-) -> Result<FazResult, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<FazResult, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if pp_query_results == 0u64 || !guest_ok(pp_query_results, 8u64, true) {
         return .Err(ERR_INVALID_PARAMETER)
     }
@@ -260,7 +260,7 @@ pub fn dns_find_authoritative_zone(
     dw_flags: u32,
     p_server_list: u64,
     pp_query_results: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let faz = match prepare_authoritative_zone(mut st, psz_name, dw_flags, p_server_list, pp_query_results) {
         .Ok(f) => move f
         .Err(e) => return e
@@ -278,7 +278,7 @@ pub fn dns_notify_resolver(
     mut st: DnsapiExtState,
     _f_cluster_ip: u32,
     _p_reserved: u64,
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if st.notify_depth >= MAX_NOTIFY_DEPTH { return }
     st.notify_depth += 1u32
     let saved = get_last_err()

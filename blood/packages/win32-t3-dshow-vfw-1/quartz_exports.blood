@@ -71,7 +71,7 @@ priv fn instantiate_quartz(
     cid: u32,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let rf = 1u32 // AM_FILTER_MISC_FLAGS_IS_RENDERER
     match cid {
         QC_SYSTEM_CLOCK => create_system_clock(mut state, iid, out_va)
@@ -119,7 +119,7 @@ priv fn instantiate_by_dll_class(
     class_id: u32,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     match dll_kind {
         CFDLL_AMSTREAM => instantiate_amstream(mut state, class_id, iid, out_va)
         CFDLL_DEVENUM => instantiate_devenum(mut state, class_id, iid, out_va)
@@ -138,7 +138,7 @@ priv fn dll_get_class_object_for_dll(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let bad_guid_hr = if dll_kind == CFDLL_L3CODECX { E_POINTER } else { E_INVALIDARG }
@@ -161,7 +161,7 @@ pub fn create_instance(
     iid: port_bytes.Guid,
     outer_va: u64,
     out_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     let dlls: [u32; 7] = [
         CFDLL_QUARTZ, CFDLL_DEVENUM, CFDLL_QEDIT, CFDLL_QASF,
@@ -189,7 +189,7 @@ pub fn quartz_get_proxy_dll_info(
     mut state: DshowVfw1State,
     files_out_va: u64,
     clsid_out_va: u64,
-) needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if state.destroyed || !ensure_static_page(mut state) { return }
     if files_out_va != 0u64 && writable_ptr(files_out_va, 8u64) {
         guest_wr_u64(files_out_va, proxy_files_va(state))
@@ -263,7 +263,7 @@ priv fn quartz_am_get_error_text_w(
     hr: i32,
     buf_va: u64,
     maxlen: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || maxlen == 0u32 { return 0u32 }
     let msg = format_am_error_text(hr)
     let raw = win32_rt_base.utf8_to_utf16le(msg)
@@ -279,7 +279,7 @@ priv fn quartz_am_get_error_text_a(
     hr: i32,
     buf_va: u64,
     maxlen: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || maxlen == 0u32 { return 0u32 }
     let msg = format_am_error_text(hr)
     let bytes = encode_cp1252(msg)
@@ -319,7 +319,7 @@ priv fn create_l3_mp3_filter(
     mut state: DshowVfw1State,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     state.l3_active_objects = sat_add32(state.l3_active_objects, 1u32)
     let id = alloc_id(mut state)
     let .Some(base_va) = alloc_com_faces(mut state, KIND_FILTER, id, [VT_BASE_FILTER_BASE]) else {

@@ -32,7 +32,7 @@ pub fn dns_acquire_context_handle(
     flags: u32,
     cred: u64,
     context_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if context_out == 0u64 || !guest_ok(context_out, 8u64, true) {
         return ERR_INVALID_PARAMETER
     }
@@ -67,7 +67,7 @@ priv fn cache_key_str(service: u8, qtype: u16, name_lower: str) -> str {
     "$s:$t:$name_lower"
 }
 
-priv fn min_ttl(start: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn min_ttl(start: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let best = std.u32.MAX
     let rec = start
     while rec != 0u64 {
@@ -84,7 +84,7 @@ pub fn cache_store(
     name: str,
     qtype: u16,
     result_utf8: u64,
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if result_utf8 == 0u64 { return }
     let copied = dns_record_set_copy_ex(mut st, result_utf8, DNS_CHARSET_UTF8, DNS_CHARSET_UTF8)
     if copied == 0u64 { return }
@@ -111,7 +111,7 @@ pub fn cache_lookup(
     service: u8,
     name: str,
     qtype: u16,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let now = DnsapiExtHost.unix_time_secs()
     let name_lower = ascii_lower(name)
     let key = cache_key_str(service, qtype, name_lower)
@@ -139,7 +139,7 @@ pub fn cache_lookup(
     .Some(copied)
 }
 
-pub fn cache_flush_all(mut st: DnsapiExtState) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn cache_flush_all(mut st: DnsapiExtState) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let old = std.mem.replace(mut st.cache, Map.new())
     let ptrs: Vec<u64> = []
     let keys = old.keys_view()
@@ -154,7 +154,7 @@ pub fn cache_flush_all(mut st: DnsapiExtState) needs { port_guest_mem.GuestMemSy
 pub fn cache_flush_entry(
     mut st: DnsapiExtState,
     name: str,
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let lower = normalize_owner_name(name)
     let to_remove: Vec<str> = []
     let keys = st.cache.keys_view()
@@ -173,14 +173,14 @@ pub fn cache_flush_entry(
     }
 }
 
-pub fn dns_flush_resolver_cache(mut st: DnsapiExtState) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn dns_flush_resolver_cache(mut st: DnsapiExtState) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     cache_flush_all(mut st)
 }
 
 pub fn dns_flush_resolver_cache_entry_narrow(
     mut st: DnsapiExtState,
     entry: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if entry == 0u64 { return 0u32 }
     let .Ok(name) = guest_rd_terminated_text(entry, false, DEFAULT_MAX_STR_LEN) else { return 0u32 }
     cache_flush_entry(mut st, name)
@@ -190,7 +190,7 @@ pub fn dns_flush_resolver_cache_entry_narrow(
 pub fn dns_flush_resolver_cache_entry_w(
     mut st: DnsapiExtState,
     entry: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if entry == 0u64 { return 0u32 }
     let .Ok(name) = guest_rd_terminated_text(entry, true, DEFAULT_MAX_STR_LEN) else { return 0u32 }
     cache_flush_entry(mut st, name)
@@ -205,7 +205,7 @@ priv struct LiveCacheRow {
 pub fn dns_get_cache_data_table(
     mut st: DnsapiExtState,
     entry_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if entry_out == 0u64 || !guest_ok(entry_out, 8u64, true) { return 0u32 }
     let now = DnsapiExtHost.unix_time_secs()
     let live: Vec<LiveCacheRow> = []
@@ -407,7 +407,7 @@ priv fn query_hosts_text(
     mut st: DnsapiExtState,
     name: str,
     qtype: u16,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(text) = DnsapiExtHost.read_hosts_file() else { return .Err(DNS_ERROR_RECORD_DOES_NOT_EXIST) }
     let head = 0u64
     let tail = 0u64
@@ -455,7 +455,7 @@ priv fn query_via_host_addrinfo(
     mut st: DnsapiExtState,
     name: str,
     qtype: u16,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA && qtype != DNS_TYPE_ANY && qtype != DNS_TYPE_CNAME {
         return .Err(DNS_ERROR_RCODE_NOT_IMPLEMENTED)
     }
@@ -486,7 +486,7 @@ priv fn query_via_host_wire(
     mut st: DnsapiExtState,
     name: str,
     qtype: u16,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let answer = DnsapiExtHost.wire_query(name, qtype)?
     if answer.len() < DNS_MESSAGE_HEADER_SIZE { return .Err(DNS_ERROR_RCODE_NAME_ERROR) }
     let rcode = answer[3] & 0x0Fu8
@@ -507,7 +507,7 @@ pub fn dns_query_utf8_str_internal(
     name_str: str,
     qtype: u16,
     options: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if qtype == DNS_TYPE_A {
         if parse_ipv4_str(name_str) is .Some(v4) {
             let rec = create_a_record(mut st, name_str, ipv4_octets_to_nbo(v4), DEFAULT_TTL_LITERAL, DNS_CHARSET_UTF8, 0x20u32)
@@ -591,7 +591,7 @@ pub fn dns_query_ex(
     request_va: u64,
     result_va: u64,
     _cancel_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if request_va == 0u64 || result_va == 0u64
         || !guest_ok(request_va, DNS_QUERY_REQUEST_SIZE, false)
         || !guest_ok(result_va, DNS_QUERY_RESULT_SIZE, true)
@@ -702,7 +702,7 @@ priv fn write_dns_addr_array(
     family_filter: u16,
     buffer: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let entries: Vec<Vec<u8>> = []
     if family_filter == WIN_AF_UNSPEC || family_filter == WIN_AF_INET {
         for i in 0u64..cfg.servers_v4.len() {
@@ -758,7 +758,7 @@ pub fn dns_query_config(
     _reserved: u64,
     buffer: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if len_va == 0u64 || !guest_ok(len_va, 4u64, true) { return ERR_INVALID_PARAMETER }
     if config == DNS_CONFIG_PRIMARY_HOST_NAME_REGISTRATION_ENABLED
         || config == DNS_CONFIG_ADAPTER_HOST_NAME_REGISTRATION_ENABLED

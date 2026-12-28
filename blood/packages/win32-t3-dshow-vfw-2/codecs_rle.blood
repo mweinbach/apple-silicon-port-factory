@@ -59,7 +59,7 @@ priv fn msrle_palette_count(bi: BitmapInfoHeader) -> u64 {
     if bi.bi_clr_used == 0u32 { max_e } else { min_u64(bi.bi_clr_used.to_u64(), max_e) }
 }
 
-priv fn msrle_read_palette(bi_ptr: u64, bi: BitmapInfoHeader) -> Vec<RgbQuad> needs { port_guest_mem.GuestMemSys } {
+priv fn msrle_read_palette(bi_ptr: u64, bi: BitmapInfoHeader) -> Vec<RgbQuad> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let count = msrle_palette_count(bi)
     let out: Vec<RgbQuad> = Vec.with_capacity(count)
     let base = bi_ptr + bi.bi_size.to_u64()
@@ -117,7 +117,7 @@ priv fn msrle_unpack_dib(
     bi: BitmapInfoHeader,
     src: u64,
     pmap: [u8],
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let w = bi.bi_width.to_u64()
     let h = abs_i32_u32(bi.bi_height).to_u64()
     let .Some(stride) = dib_row_bytes(bi.bi_width, bi.bi_bit_count) else { return .None }
@@ -374,7 +374,7 @@ priv fn msrle_decode_rle8(
     src: u64,
     bi_out: BitmapInfoHeader,
     dst: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let w = bi_out.bi_width.to_u64()
     let h = abs_i32_u32(bi_out.bi_height).to_u64()
     let .Some(stride) = dib_row_bytes(bi_out.bi_width, 8u16) else { return ICERR_BADFORMAT }
@@ -433,7 +433,7 @@ priv fn msrle_write_nib(
     px: u64,
     py: u64,
     nib: u8,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if px >= w || py >= h { return }
     let row = if top_down { h - 1u64 - py } else { py }
     let p = dst + row * stride + (px / 2u64)
@@ -451,7 +451,7 @@ priv fn msrle_decode_rle4(
     src: u64,
     bi_out: BitmapInfoHeader,
     dst: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let w = bi_out.bi_width.to_u64()
     let h = abs_i32_u32(bi_out.bi_height).to_u64()
     let .Some(stride) = dib_row_bytes(bi_out.bi_width, 4u16) else { return ICERR_BADFORMAT }
@@ -498,7 +498,7 @@ priv fn msrle_decode_rle4(
     ICERR_OK
 }
 
-priv fn msrle_compress_query(fcc: u32, lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn msrle_compress_query(fcc: u32, lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 && lpbi_out == 0u64 { return ICERR_BADPARAM }
     let has_in = lpbi_in != 0u64
     let bi_in = BitmapInfoHeader {}
@@ -524,7 +524,7 @@ priv fn msrle_compress_query(fcc: u32, lpbi_in: u64, lpbi_out: u64) -> i64 needs
     ICERR_OK
 }
 
-priv fn msrle_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn msrle_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 { return ICERR_BADPARAM }
     let bi_in = rd_bih(lpbi_in)
     if !msrle_is_supported_mrle(bi_in) { return ICERR_BADFORMAT }
@@ -545,7 +545,7 @@ priv fn msrle_compress_begin(
     move codec: MsrleCodec,
     lpbi_in: u64,
     lpbi_out: u64,
-) -> (MsrleCodec, i64) needs { port_guest_mem.GuestMemSys } {
+) -> (MsrleCodec, i64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 || lpbi_out == 0u64 { return (move codec, ICERR_BADPARAM) }
     if msrle_compress_query(codec.fcc_handler, lpbi_in, lpbi_out) != ICERR_OK {
         return (move codec, ICERR_BADFORMAT)
@@ -577,7 +577,7 @@ pub fn msrle_driver_proc(
     msg: u32,
     lp1: i64,
     lp2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u1 = lp1.cast_unsigned()
     let u2 = lp2.cast_unsigned()
     match msg {

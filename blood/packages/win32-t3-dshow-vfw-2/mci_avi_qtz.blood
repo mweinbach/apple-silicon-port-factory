@@ -337,7 +337,7 @@ priv fn mciavi_load_file(mut dev: MciAviDev, win_path: str) -> Result<(), i64> n
     .Ok(())
 }
 
-priv fn mciavi_status(dev: MciAviDev, flags: u32, p_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn mciavi_status(dev: MciAviDev, flags: u32, p_va: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if (flags & MCI_STATUS_ITEM) == 0u32 { return MCIERR_UNRECOGNIZED_COMMAND }
     let item = rd_u32_raw(p_va + 16u64)
     let ret_val: u64 = 0u64
@@ -376,7 +376,7 @@ priv fn mciavi_status(dev: MciAviDev, flags: u32, p_va: u64) -> i64 needs { port
     ret
 }
 
-priv fn mciavi_getdevcaps(dev: MciAviDev, p_va: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn mciavi_getdevcaps(dev: MciAviDev, p_va: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let item = rd_u32_raw(p_va + 12u64)
     let rv: u32 = match item {
         MCI_GETDEVCAPS_CAN_PLAY | MCI_GETDEVCAPS_HAS_VIDEO | MCI_GETDEVCAPS_USES_FILES
@@ -401,7 +401,7 @@ pub fn mciavi_driver_proc(
     w_msg: u32,
     dw_param1: i64,
     dw_param2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let p2 = dw_param2.cast_unsigned()
     match w_msg {
         DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE | DRV_QUERYCONFIGURE => { return 1i64 }
@@ -659,7 +659,7 @@ priv fn clone_mciqtz_dev(d: MciQtzDev) -> MciQtzDev {
     }
 }
 
-priv fn qtz_release_graph(mut state: DshowVfw2State, graph: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn qtz_release_graph(mut state: DshowVfw2State, graph: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if graph == 0u64 { return }
     if ext_com_qi_raw(mut state, graph, iid_imedia_control()) is .Ok(mc) {
         let _ = com_call_slot(mut state, mc, 9u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -668,7 +668,7 @@ priv fn qtz_release_graph(mut state: DshowVfw2State, graph: u64) needs { port_gu
     let _ = com_call_release(mut state, graph)
 }
 
-priv fn qtz_snap_dev(mut state: DshowVfw2State, dev_id: u64) -> Option<MciQtzDev> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn qtz_snap_dev(mut state: DshowVfw2State, dev_id: u64) -> Option<MciQtzDev> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(dev) = state.mciqtz_devs.remove(dev_id) else { return .None }
     let snap = clone_mciqtz_dev(dev)
     state.mciqtz_devs.insert(dev_id, move dev)
@@ -686,7 +686,7 @@ priv fn qtz_set_positions(
     stop: i64,
     sf: u32,
     pass_stop: bool,
-) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let buf = scratch_alloc(mut state, 16u64)
     if buf == 0u64 { return }
     wr_i64_raw(buf + 0u64, cur)
@@ -696,7 +696,7 @@ priv fn qtz_set_positions(
     scratch_free(mut state, buf)
 }
 
-priv fn qtz_read_i64_slot(mut state: DshowVfw2State, ms: u64, slot: u64) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn qtz_read_i64_slot(mut state: DshowVfw2State, ms: u64, slot: u64) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let buf = scratch_alloc(mut state, 8u64)
     if buf == 0u64 { return 0i64 }
     wr_i64_raw(buf, 0i64)
@@ -706,7 +706,7 @@ priv fn qtz_read_i64_slot(mut state: DshowVfw2State, ms: u64, slot: u64) -> i64 
     v
 }
 
-priv fn qtz_status(mut state: DshowVfw2State, dev_id: u64, flags: u32, p2: u64) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn qtz_status(mut state: DshowVfw2State, dev_id: u64, flags: u32, p2: u64) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
     let .Some(dev) = qtz_snap_dev(mut state, dev_id) else { return MCIERR_INVALID_DEVICE_ID }
     let fg = dev.graph
@@ -797,7 +797,7 @@ priv fn qtz_handle_video_msgs(
     w_msg: u32,
     flags: u32,
     p2: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if p2 == 0u64 { return MCIERR_NULL_PARAMETER_BLOCK }
     match w_msg {
         MCI_GETDEVCAPS => {
@@ -935,7 +935,7 @@ pub fn mciqtz_driver_proc(
     w_msg: u32,
     dw_param1: i64,
     dw_param2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let p2 = dw_param2.cast_unsigned()
     match w_msg {
         DRV_LOAD | DRV_FREE | DRV_ENABLE | DRV_DISABLE | DRV_QUERYCONFIGURE => { return 1i64 }

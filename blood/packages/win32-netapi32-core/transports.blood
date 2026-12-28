@@ -67,7 +67,7 @@ priv fn read_server_transport_common(
     has_domain: bool,
     dom_va: u64,
     flags: u32,
-) -> Result<ServerTransportRecord, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<ServerTransportRecord, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if (flags & ~SVTI2_VALID_FLAGS) != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
     if tname_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Ok(transport_name) = read_storage_wide(tname_va) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -113,7 +113,7 @@ priv fn parse_server_transport_input(
     state: NetApi32CoreState,
     level: u32,
     buf_va: u64,
-) -> Result<ServerTransportRecord, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<ServerTransportRecord, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let need: u64 = match level {
         0u32 => 40u64
         1u32 => 48u64
@@ -158,7 +158,7 @@ pub fn api_net_server_transport_add(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if level != 0u32 { return ERROR_INVALID_LEVEL }
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(e) { return e }
@@ -173,7 +173,7 @@ pub fn api_net_server_transport_add_ex(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if level > 3u32 { return ERROR_INVALID_LEVEL }
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(e) { return e }
@@ -188,7 +188,7 @@ pub fn api_net_server_transport_del(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if level > 1u32 { return ERROR_INVALID_LEVEL }
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(e) { return e }
@@ -253,7 +253,7 @@ pub fn api_net_server_transport_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(e) => return e
@@ -334,7 +334,7 @@ pub fn api_net_server_computer_name_add(
     server_va: u64,
     emu_domain_va: u64,
     emu_server_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if emu_server_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(emulated) = read_storage_wide(emu_server_va) else { return ERROR_INVALID_PARAMETER }
@@ -398,7 +398,7 @@ pub fn api_net_server_computer_name_del(
     mut state: NetApi32CoreState,
     server_va: u64,
     emu_server_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if emu_server_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(emulated) = read_storage_wide(emu_server_va) else { return ERROR_INVALID_PARAMETER }
@@ -433,7 +433,7 @@ pub fn api_net_wksta_transport_add(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64) { return ERROR_INVALID_PARAMETER }
     if level != 0u32 { return ERROR_INVALID_LEVEL }
     if buf_va == 0u64 { return parameter_error(parm_err_va, PARM_ERROR_UNKNOWN) }
@@ -481,7 +481,7 @@ pub fn api_net_wksta_transport_del(
     server_va: u64,
     tname_va: u64,
     ucond: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if ucond > 2u32 || tname_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(name) = read_storage_wide(tname_va) else { return ERROR_INVALID_PARAMETER }
@@ -509,7 +509,7 @@ pub fn api_net_wksta_transport_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let start = match validate_enum_outs_u32(buf_va, entries_va, total_va, resume_va) {
         .Ok(s) => s
         .Err(e) => return e

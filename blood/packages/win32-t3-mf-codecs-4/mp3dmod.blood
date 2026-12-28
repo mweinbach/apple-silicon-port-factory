@@ -64,7 +64,8 @@ priv fn mp3_clear_pending(mut state: MfCodecs4State, idx: u64) {
 }
 
 priv fn mp3_qi_inner(mut state: MfCodecs4State, base: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
     guest_wr_u64(ppv, 0u64)
@@ -84,7 +85,7 @@ priv fn mp3_add_ref(mut state: MfCodecs4State, base: u64) -> u32 {
     state.mp3_objs[idx].refs
 }
 
-priv fn mp3_release(mut state: MfCodecs4State, base: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn mp3_release(mut state: MfCodecs4State, base: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(idx) = state.mp3_by_va.lookup(base) else { return 0u32 }
     let prev = state.mp3_objs[idx].refs
     if prev <= 1u32 {
@@ -128,7 +129,8 @@ priv fn mp3_decode_pending(mut state: MfCodecs4State, idx: u64, out_spec: AudioS
 }
 
 priv fn mp3_dmo_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     if slot == 0u64 { return hr_ret(mp3_qi_inner(mut state, base, a.rdx, a.r8)) }
@@ -322,7 +324,8 @@ priv fn mp3_dmo_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> 
 }
 
 priv fn mp3_mft_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let base = if a.rcx > 8u64 { a.rcx - 8u64 } else { 0u64 }
     if slot == 0u64 { return hr_ret(mp3_qi_inner(mut state, base, a.rdx, a.r8)) }
@@ -525,7 +528,8 @@ priv fn mp3_mft_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> 
 }
 
 priv fn mp3_create_instance_inner(mut state: MfCodecs4State, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
     let base = alloc_com_header(mut state, [state.vtables.mp3_dmo, state.vtables.mp3_mft])
@@ -544,7 +548,8 @@ priv fn mp3_create_instance_inner(mut state: MfCodecs4State, riid_va: u64, ppv: 
 }
 
 priv fn mp3_cf_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -587,7 +592,8 @@ priv fn mp3_cf_dispatch(mut state: MfCodecs4State, slot: u64, a: Win64Args) -> u
 }
 
 priv fn mp3_export_create_instance(mut state: MfCodecs4State, outer: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
     guest_wr_u64(ppv, 0u64)
@@ -596,7 +602,8 @@ priv fn mp3_export_create_instance(mut state: MfCodecs4State, outer: u64, riid_v
 }
 
 priv fn mp3_export_dll_get_class_object(mut state: MfCodecs4State, rclsid_va: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 || !writable(ppv, 8u64) { return E_POINTER }
     guest_wr_u64(ppv, 0u64)

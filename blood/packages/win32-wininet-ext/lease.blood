@@ -37,7 +37,8 @@ priv fn perform_operation_over_url_cache_a_unlocked(
     operation: u64,
     data: u64,
 ) -> WininetExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WininetExtHost, WininetExtStateLease
+    port_guest_mem.GuestMemSys, WininetExtHost, WininetExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = WininetExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -58,12 +59,13 @@ priv fn perform_operation_over_url_cache_a_unlocked(
     .Handled(i32_to_rax(rc))
 }
 
-/// Dispatch callback-invoking `win32_wininet_ext` tokens with `WininetExtStateLease`.
-pub fn try_dispatch_unlocked(
+/// Dispatch callback-invoking `win32_wininet_ext` tokens with `WininetExtStateLease`
+/// and `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> WininetExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, WininetExtHost, WininetExtStateLease
+    port_guest_mem.GuestMemSys, WininetExtHost, WininetExtStateLease, win32_rt_base.GuestIo
 } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
@@ -82,4 +84,16 @@ pub fn try_dispatch_unlocked(
         )
     }
     .Fallback
+}
+
+/// Dispatch callback-invoking `win32_wininet_ext` tokens under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> WininetExtUnlockedResult needs {
+    port_guest_mem.GuestMemSys, WininetExtHost, WininetExtStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

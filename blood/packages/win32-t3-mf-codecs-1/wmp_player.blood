@@ -21,7 +21,8 @@ priv fn default_wmp_modes() -> Vec<WmpModeEntry> {
 }
 
 priv fn new_wmp_player(mut st: MfCodecs1State, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
     let views: [u32; 5] = [VT_WMP_PLAYER4, VT_WMP_PLAYER1, VT_WMP_CONTROLS, VT_WMP_SETTINGS, VT_WMP_PERSIST]
@@ -61,7 +62,8 @@ priv fn new_wmp_player(mut st: MfCodecs1State, riid: u64, ppv: u64) -> i32 needs
 }
 
 priv fn wmp_player_qi(mut st: MfCodecs1State, this_va: u64, view: u32, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -104,7 +106,8 @@ priv fn wmp_player_add_ref(mut st: MfCodecs1State, this_va: u64, view: u32) -> u
 }
 
 priv fn wmp_player_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ce) = lookup_com_view(st, this_va, KIND_WMP_PLAYER, view) else { return 0u64 }
     let .Some(p) = st.wmp_players.remove(ce.id) else { return 0u64 }
@@ -124,7 +127,7 @@ priv fn wmp_player_release(mut st: MfCodecs1State, this_va: u64, view: u32) -> u
     }
 }
 
-priv fn wmp_dispatch_stub(slot: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wmp_dispatch_stub(slot: u32, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         3u32 => {
             if a.rdx == 0u64 { return E_POINTER }
@@ -149,7 +152,8 @@ priv fn wmp_dispatch_stub(slot: u32, a: Win64Args) -> i32 needs { port_guest_mem
 }
 
 priv fn wmp_p4_get_current_media(mut st: MfCodecs1State, ce: ComEntry, out: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if out == 0u64 { return E_POINTER }
     write_null_out(out)
@@ -163,7 +167,8 @@ priv fn wmp_p4_get_current_media(mut st: MfCodecs1State, ce: ComEntry, out: u64)
 }
 
 priv fn wmp_p4_put_current_media(mut st: MfCodecs1State, ce: ComEntry, media: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     com_add_ref(mut st, media)
     let .Some(p) = st.wmp_players.remove(ce.id) else {
@@ -178,7 +183,7 @@ priv fn wmp_p4_put_current_media(mut st: MfCodecs1State, ce: ComEntry, media: u6
     S_OK
 }
 
-priv fn wmp_write_bool(out: u64, v: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wmp_write_bool(out: u64, v: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     let _ = guest_wr_u16(out, if v { VARIANT_TRUE } else { VARIANT_FALSE })
     S_OK
@@ -190,7 +195,7 @@ priv fn dispatch_wmp_player4_inner(
     view: u32,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(wmp_player_qi(mut st, this_va, view, a.rdx, a.r8))
         1u32 => wmp_player_add_ref(mut st, this_va, view)
@@ -393,13 +398,15 @@ priv fn dispatch_wmp_player4_inner(
 }
 
 priv fn dispatch_wmp_player4_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     dispatch_wmp_player4_inner(mut st, a.rcx, 0u32, slot, a)
 }
 
 priv fn dispatch_wmp_player1_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let mapped = if slot >= 28u32 && slot <= 35u32 { slot + 3u32 } else { slot }
     if slot > 2u32 && lookup_com_view(st, a.rcx, KIND_WMP_PLAYER, 1u32).is_none() {
@@ -409,7 +416,8 @@ priv fn dispatch_wmp_player1_slot(mut st: MfCodecs1State, slot: u32, a: Win64Arg
 }
 
 priv fn dispatch_wmp_controls_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(wmp_player_qi(mut st, a.rcx, 2u32, a.rdx, a.r8))
@@ -513,7 +521,8 @@ priv fn dispatch_wmp_controls_slot(mut st: MfCodecs1State, slot: u32, a: Win64Ar
 }
 
 priv fn dispatch_wmp_settings_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(wmp_player_qi(mut st, a.rcx, 3u32, a.rdx, a.r8))
@@ -656,7 +665,8 @@ priv fn dispatch_wmp_settings_slot(mut st: MfCodecs1State, slot: u32, a: Win64Ar
 }
 
 priv fn dispatch_wmp_persist_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => hr_to_rax(wmp_player_qi(mut st, a.rcx, 4u32, a.rdx, a.r8))

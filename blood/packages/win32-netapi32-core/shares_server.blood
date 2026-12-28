@@ -27,14 +27,14 @@ priv enum ShareScope {
     Named
 }
 
-priv fn read_share_scope(buf_va: u64) -> ShareScope needs { port_guest_mem.GuestMemSys } {
+priv fn read_share_scope(buf_va: u64) -> ShareScope needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ptr = guest_read_u64(buf_va + 56u64) ?? 0u64
     if ptr == 0u64 { return .Missing }
     let u = read_wide_units_z(ptr, 2u64)
     if u.len() == 1u64 && u[0] == 42u16 { .Unscoped } else { .Named }
 }
 
-priv fn share_has_descriptor(level: u32, buf_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn share_has_descriptor(level: u32, buf_va: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let off: u64 = if level == 502u32 { 64u64 } else if level == 503u32 { 72u64 } else { return false }
     (guest_read_u64(buf_va + off) ?? 0u64) != 0u64
 }
@@ -69,7 +69,7 @@ priv fn pack_share_rows(
     level: u32,
     width: u64,
     prefmaxlen: u32,
-) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     let bytes: u64 = 0u64
     let count: u64 = 0u64
     for i in 0u64..rows.len() {
@@ -160,7 +160,7 @@ priv fn read_share_input(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> Result<ShareRecord, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<ShareRecord, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if level != 2u32 && level != 502u32 && level != 503u32 { return .Err(ERROR_INVALID_LEVEL) }
     if share_has_descriptor(level, buf_va) { return .Err(ERROR_NOT_SUPPORTED) }
     if level == 503u32 && read_share_scope(buf_va) == .Named { return .Err(ERROR_NOT_SUPPORTED) }
@@ -216,7 +216,7 @@ pub fn api_net_share_check(
     server_va: u64,
     device_va: u64,
     share_type_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if device_va == 0u64 || share_type_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
         .Ok(true) => {}
@@ -250,7 +250,7 @@ priv fn enumerate_shares(
     total_va: u64,
     resume_va: u64,
     sticky: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     let _ = guest_write_u32(entries_va, 0u32)
@@ -296,7 +296,7 @@ pub fn api_net_share_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     enumerate_shares(mut state, server_va, level, buf_va, prefmaxlen, entries_va, total_va, resume_va, false)
 }
 
@@ -309,7 +309,7 @@ pub fn api_net_share_enum_sticky(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     enumerate_shares(mut state, server_va, level, buf_va, prefmaxlen, entries_va, total_va, resume_va, true)
 }
 
@@ -318,7 +318,7 @@ pub fn api_net_share_del_sticky(
     server_va: u64,
     name_va: u64,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(name) = read_storage_wide(name_va) else { return ERROR_INVALID_PARAMETER }
@@ -338,7 +338,7 @@ pub fn api_net_share_get_info(
     netname_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     match validate_servername(server_va) {
@@ -371,7 +371,7 @@ pub fn api_net_share_add(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
@@ -395,7 +395,7 @@ pub fn api_net_share_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if parm_err_va != 0u64 { let _ = guest_write_u32(parm_err_va, 0u32) }
     if netname_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
@@ -452,7 +452,7 @@ priv fn delete_share(
     server_va: u64,
     netname_va: u64,
     scoped_buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     match validate_servername(server_va) {
         .Ok(true) => {}
         .Ok(false) => return NERR_INVALID_COMPUTER
@@ -475,7 +475,7 @@ pub fn api_net_share_del(
     server_va: u64,
     netname_va: u64,
     reserved: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return ERROR_INVALID_PARAMETER }
     delete_share(mut state, server_va, netname_va, 0u64)
 }
@@ -485,7 +485,7 @@ pub fn api_net_share_del_ex(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if level != 0u32 && level != 1u32 && level != 2u32 && level != 502u32 && level != 503u32 {
         return ERROR_INVALID_LEVEL
     }
@@ -507,7 +507,7 @@ pub fn has_active_share_uses(state: NetApi32CoreState) -> bool {
 
 priv fn read_smb_qualifier(
     va: u64,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .Ok("") }
     match read_term_wide_text(va, 1024u64) {
         .Ok(s) => .Ok(s)
@@ -521,7 +521,7 @@ priv fn init_smb_page(
     total_va: u64,
     resume_va: u64,
     resume_size: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64)
         || !mem_writable(count_va, 4u64)
         || !mem_writable(total_va, 4u64)
@@ -545,7 +545,7 @@ pub fn api_net_file_enum(
     count_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if init_smb_page(buf_va, count_va, total_va, resume_va, 8u64) is .Err(e) { return e }
     if level != 2u32 && level != 3u32 { return ERROR_INVALID_LEVEL }
     if local_request(server_va) is .Err(e) { return e }
@@ -562,7 +562,7 @@ pub fn api_net_file_get_info(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     if level != 2u32 && level != 3u32 { return ERROR_INVALID_LEVEL }
@@ -573,7 +573,7 @@ pub fn api_net_file_get_info(
 pub fn api_net_file_close(
     state: NetApi32CoreState,
     server_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     if has_active_share_uses(state) { ERROR_NOT_SUPPORTED } else { ERROR_FILE_NOT_FOUND }
 }
@@ -587,7 +587,7 @@ pub fn api_net_connection_enum(
     count_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if init_smb_page(buf_va, count_va, total_va, resume_va, 4u64) is .Err(e) { return e }
     if level > 1u32 { return ERROR_INVALID_LEVEL }
     if local_request(server_va) is .Err(e) { return e }
@@ -604,7 +604,7 @@ priv fn missing_session(
     client_va: u64,
     user_va: u64,
     can_omit: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(e) { return e }
     let .Ok(client) = read_smb_qualifier(client_va) else { return ERROR_INVALID_PARAMETER }
     let .Ok(user) = read_smb_qualifier(user_va) else { return ERROR_INVALID_PARAMETER }
@@ -629,7 +629,7 @@ pub fn api_net_session_get_info(
     user_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(buf_va, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     if level != 0u32 && level != 1u32 && level != 2u32 && level != 10u32 && level != 502u32 {
@@ -643,7 +643,7 @@ pub fn api_net_session_del(
     server_va: u64,
     client_va: u64,
     user_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     missing_session(state, server_va, client_va, user_va, true)
 }
 
@@ -657,7 +657,7 @@ pub fn api_net_session_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va != 0u64 { let _ = guest_write_u64(buf_va, 0u64) }
     if entries_va != 0u64 { let _ = guest_write_u32(entries_va, 0u32) }
     if total_va != 0u64 { let _ = guest_write_u32(total_va, 0u32) }
@@ -699,7 +699,7 @@ pub fn api_net_server_get_info(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     match validate_servername(server_va) {
@@ -763,7 +763,7 @@ pub fn api_net_server_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if level != 101u32 && level != 102u32 && level != 1005u32 && level != 1107u32
         && level != 1010u32 && level != 1016u32 && level != 1017u32 && level != 1018u32
     {
@@ -847,7 +847,7 @@ pub fn api_net_server_disk_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     let _ = guest_write_u32(entries_va, 0u32)
@@ -892,7 +892,7 @@ pub fn api_net_server_enum(
     buf_va: u64,
     entries_va: u64,
     total_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if buf_va != 0u64 { let _ = guest_write_u64(buf_va, 0u64) }
     if entries_va != 0u64 { let _ = guest_write_u32(entries_va, 0u32) }
     if total_va != 0u64 { let _ = guest_write_u32(total_va, 0u32) }
@@ -905,7 +905,7 @@ pub fn api_net_wksta_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if (level != 502u32 && level != 1013u32 && level != 1018u32 && level != 1046u32)
         || buf_va == 0u64
         || (parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64))
@@ -962,7 +962,7 @@ pub fn api_net_wksta_user_set_info(
     level: u32,
     buf_va: u64,
     parm_err_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if reserved_va != 0u64 || buf_va == 0u64
         || (parm_err_va != 0u64 && !mem_writable(parm_err_va, 4u64))
     {
@@ -997,7 +997,7 @@ pub fn api_net_wksta_user_enum(
     entries_va: u64,
     total_va: u64,
     resume_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || entries_va == 0u64 || total_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     let _ = guest_write_u32(entries_va, 0u32)
@@ -1056,7 +1056,7 @@ pub fn api_net_get_join_information(
     server_va: u64,
     name_buf_va: u64,
     buf_type_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if name_buf_va == 0u64 || buf_type_va == 0u64 { return ERROR_INVALID_PARAMETER }
     match validate_servername(server_va) {
         .Ok(true) => {}
@@ -1080,7 +1080,7 @@ pub fn api_net_wksta_get_info(
     server_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     match validate_servername(server_va) {
@@ -1137,7 +1137,7 @@ pub fn api_net_wksta_user_get_info(
     reserved_va: u64,
     level: u32,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if reserved_va != 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_write_u64(buf_va, 0u64)
     let header: u64 = match level {

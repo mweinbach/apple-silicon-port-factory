@@ -89,7 +89,7 @@ priv fn guid_in_slice(g: port_bytes.Guid, list: [port_bytes.Guid]) -> bool {
 priv fn parse_audio_dmo_media_type(
     pmt: u64,
     allowed: [port_bytes.Guid],
-) -> Result<AudioStreamSpec, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> Result<AudioStreamSpec, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     if pmt == 0u64 || !readable(pmt, DMO_MEDIA_TYPE_SIZE) { return .Err(E_POINTER) }
     let major = guest_read_guid_raw(pmt)
     if major != MF_MEDIA_TYPE_AUDIO { return .Err(DMO_E_TYPE_NOT_ACCEPTED) }
@@ -128,7 +128,7 @@ priv fn write_audio_dmo_media_type(
     pmt: u64,
     spec: AudioStreamSpec,
     include_fmt: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     if pmt == 0u64 || !writable(pmt, DMO_MEDIA_TYPE_SIZE) { return E_POINTER }
     let fixed = spec.format_tag == WAVE_FMT_PCM || spec.format_tag == WAVE_FMT_IEEE_FLOAT
     let cb: u32 = 0u32
@@ -164,7 +164,7 @@ priv fn parse_audio_mf_media_type(
     mut state: MfCodecs4State,
     mt: u64,
     allowed: [port_bytes.Guid],
-) -> Result<AudioStreamSpec, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> Result<AudioStreamSpec, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     if mt == 0u64 { return .Err(E_POINTER) }
     let .Some(major) = mf_attr_get_guid(mut state, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
     if major != MF_MEDIA_TYPE_AUDIO { return .Err(MF_E_INVALIDMEDIATYPE) }
@@ -190,7 +190,7 @@ priv fn parse_audio_mf_media_type(
 priv fn create_audio_mf_media_type(
     mut state: MfCodecs4State,
     spec: AudioStreamSpec,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     let mt = match MfCodecs4Host.mf_create_media_type() {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -291,7 +291,8 @@ pub fn parse_mpeg_frame_header(data: [u8]) -> Option<MpegFrameHeader> {
 
 /// Shared `IPropertyStore` `GetAt` / `GetValue` / `SetValue` helpers for `msvdsp` and `wmadmod`.
 priv fn prop_store_get_at(props: Map<PropertyKey, PropVariantRaw>, idx: u32, pkey: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if pkey == 0u64 || !writable(pkey, 20u64) { return E_POINTER }
     let keys = props.keys_view()
@@ -301,7 +302,8 @@ priv fn prop_store_get_at(props: Map<PropertyKey, PropVariantRaw>, idx: u32, pke
 }
 
 priv fn prop_store_get_value(props: Map<PropertyKey, PropVariantRaw>, pkey: u64, pval: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if pkey == 0u64 || pval == 0u64 || !readable(pkey, 20u64) || !writable(pval, 24u64) { return E_POINTER }
     let k = read_prop_key(pkey)
@@ -311,7 +313,8 @@ priv fn prop_store_get_value(props: Map<PropertyKey, PropVariantRaw>, pkey: u64,
 }
 
 priv fn prop_store_set_value(mut props: Map<PropertyKey, PropVariantRaw>, pkey: u64, pval: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if pkey == 0u64 || pval == 0u64 || !readable(pkey, 20u64) || !readable(pval, 24u64) { return E_POINTER }
     props.insert(read_prop_key(pkey), read_prop_variant(pval))

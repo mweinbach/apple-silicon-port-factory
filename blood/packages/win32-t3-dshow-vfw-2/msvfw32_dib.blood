@@ -50,7 +50,7 @@ pub fn ic_seq_compress_frame_start(
     mut state: DshowVfw2State,
     pc: u64,
     lpbi_in: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if pc == 0u64 || lpbi_in == 0u64 { return WIN_FALSE }
     let hic = rd_u64_raw(pc + 8u64)
     if hic == 0u64 { return WIN_FALSE }
@@ -130,7 +130,7 @@ pub fn ic_seq_compress_frame(
     lp_bits: u64,
     pf_key: u64,
     pl_size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if pc == 0u64 || lp_bits == 0u64 { return 0u64 }
     let hic = rd_u64_raw(pc + 8u64)
     let lpbi_out = rd_u64_raw(pc + 32u64)
@@ -175,7 +175,7 @@ pub fn ic_seq_compress_frame(
     lp_bits_out
 }
 
-priv fn free_compvars_buffers(pc: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn free_compvars_buffers(pc: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let offs: [u64; 5] = [40u64, 48u64, 80u64, 24u64, 32u64]
     for i in 0u64..5u64 {
         let p = rd_u64_raw(pc + offs[i])
@@ -186,7 +186,7 @@ priv fn free_compvars_buffers(pc: u64) needs { port_guest_mem.GuestMemSys, Dshow
     }
 }
 
-pub fn ic_seq_compress_frame_end(mut state: DshowVfw2State, pc: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+pub fn ic_seq_compress_frame_end(mut state: DshowVfw2State, pc: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if pc == 0u64 { return }
     let hic = rd_u64_raw(pc + 8u64)
     if hic != 0u64 { let _ = ic_send_message(mut state, hic, ICM_COMPRESS_END, 0u64, 0u64) }
@@ -194,7 +194,7 @@ pub fn ic_seq_compress_frame_end(mut state: DshowVfw2State, pc: u64) needs { por
     wr_i32_raw(pc + 88u64, 0i32)
 }
 
-pub fn ic_compressor_free(mut state: DshowVfw2State, pc: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+pub fn ic_compressor_free(mut state: DshowVfw2State, pc: u64) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if pc == 0u64 { return }
     let hic = rd_u64_raw(pc + 8u64)
     if hic != 0u64 {
@@ -215,7 +215,7 @@ pub fn ic_image_compress(
     lpbi_out: u64,
     l_quality: i32,
     pl_size: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 || lp_bits == 0u64 { return 0u64 }
     let owned = hic == 0u64
     let use_hic = if owned {
@@ -282,7 +282,7 @@ pub fn ic_image_decompress(
     lpbi_in: u64,
     lp_bits: u64,
     lpbi_out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if ui_flags != 0u32 || lpbi_in == 0u64 || lp_bits == 0u64 { return 0u64 }
     let owned = hic == 0u64
     let use_hic = if owned {
@@ -372,7 +372,7 @@ pub fn draw_dib_open(mut state: DshowVfw2State) -> u64 {
     h
 }
 
-pub fn draw_dib_end(mut state: DshowVfw2State, hdd: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+pub fn draw_dib_end(mut state: DshowVfw2State, hdd: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(st) = state.hdd_table.remove(hdd) else { return WIN_FALSE }
     let h_mem_dc = st.h_mem_dc
     let h_old_dib = st.h_old_dib
@@ -401,7 +401,7 @@ pub fn draw_dib_end(mut state: DshowVfw2State, hdd: u64) -> i32 needs { port_gue
     WIN_TRUE
 }
 
-pub fn draw_dib_close(mut state: DshowVfw2State, hdd: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+pub fn draw_dib_close(mut state: DshowVfw2State, hdd: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if !state.hdd_table.contains(hdd) { return WIN_FALSE }
     let _ = draw_dib_end(mut state, hdd)
     let _ = state.hdd_table.remove(hdd)
@@ -418,7 +418,7 @@ pub fn draw_dib_begin(
     dx_src: i32,
     dy_src: i32,
     _w_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if lpbi == 0u64 || !state.hdd_table.contains(hdd) { return WIN_FALSE }
     let _ = draw_dib_end(mut state, hdd)
     let bi_in = rd_bih(lpbi)
@@ -505,7 +505,7 @@ pub fn draw_dib_draw(
     dx_src: i32,
     dy_src: i32,
     w_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let t0 = DshowVfw2Host.monotonic_ms()
     let .Some(st0) = state.hdd_table.get_view(hdd) else { return WIN_FALSE }
     let needs_begin = if !st0.begun {
@@ -582,7 +582,7 @@ pub fn draw_dib_get_buffer(
     lpbi: u64,
     dw_size: u32,
     _dw_flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(st) = state.hdd_table.get_view(hdd) else { return 0u64 }
     if !st.begun || st.lpv_bits == 0u64 { return 0u64 }
     if lpbi != 0u64 && dw_size >= 40u32 { wr_bih(lpbi, st.bi_out) }
@@ -626,7 +626,7 @@ pub fn draw_dib_realize(_state: DshowVfw2State, _hdd: u64, _hdc: u64, _f_bg: i32
 
 pub fn draw_dib_profile_display(_lpbi: u64) -> u32 { PD_PROFILE_FLAGS }
 
-pub fn draw_dib_time(mut state: DshowVfw2State, hdd: u64, lpddtime: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn draw_dib_time(mut state: DshowVfw2State, hdd: u64, lpddtime: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpddtime == 0u64 { return WIN_FALSE }
     let .Some(st) = state.hdd_table.remove(hdd) else { return WIN_FALSE }
     wr_i32_raw(lpddtime + 0u64, st.timing.time_count)
@@ -654,7 +654,7 @@ pub fn stretch_dib(
     src_y: i32,
     src_xe: i32,
     src_ye: i32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bi_dst == 0u64 || lpv_dst == 0u64 || bi_src == 0u64 || lpv_src == 0u64
         || dst_xe <= 0i32 || dst_ye <= 0i32 || src_xe <= 0i32 || src_ye <= 0i32
     {
@@ -702,7 +702,7 @@ pub fn mciwnd_proc(
     msg: u32,
     wparam: u64,
     lparam: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let lp = lparam.cast_unsigned()
     match msg {
         MCIWNDM_GETMODEA => {
@@ -760,7 +760,7 @@ pub fn mciwnd_create_w(
     h_instance: u64,
     dw_style_in: u32,
     sz_file: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let _ = mciwnd_register_class(state)
     let dw_style = dw_style_in
     if (dw_style & (WS_POPUP | WS_CHILD)) == 0u32 {
@@ -792,7 +792,7 @@ pub fn mciwnd_create_a(
     h_instance: u64,
     dw_style: u32,
     sz_file: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if sz_file == 0u64 {
         return mciwnd_create_w(mut state, hwnd_parent, h_instance, dw_style, 0u64)
     }

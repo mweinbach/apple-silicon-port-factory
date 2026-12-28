@@ -55,7 +55,7 @@ priv fn writer_qi_common(
     expected_view: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(e) = writer_lookup(st, this_va, expected_view) else { return E_INVALIDARG }
@@ -99,7 +99,7 @@ priv fn writer_release_common(
     mut st: MfCodecs2State,
     this_va: u64,
     expected_view: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = writer_lookup(st, this_va, expected_view) else { return 0u32 }
     let .Some(o) = st.wm_writers.remove(e.id) else { return 0u32 }
     if o.refs > 1u32 {
@@ -118,7 +118,7 @@ priv fn writer_release_common(
     0u32
 }
 
-priv fn query_nss_length(mut st: MfCodecs2State, sample_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn query_nss_length(mut st: MfCodecs2State, sample_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 4u64) else { return 0u32 }
     let _ = com_call_hr(mut st, sample_va, 3u32, [sc])
     let len = guest_rd_u32(sc) ?? 0u32
@@ -131,7 +131,7 @@ priv fn w_get_input_props_inner(
     this_va: u64,
     input_num: u32,
     pp_in: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_in == 0u64 { return E_POINTER }
     write_null_out(pp_in)
     let .Some(e) = writer_lookup(st, this_va, 0u32) else { return E_INVALIDARG }
@@ -149,7 +149,7 @@ priv fn w_write_sample_inner(
     input_num: u32,
     sample_time: u64,
     p_sample: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if p_sample == 0u64 { return E_INVALIDARG }
     let len = query_nss_length(mut st, p_sample)
     let .Some(o) = st.wm_writers.remove(id) else { return E_INVALIDARG }
@@ -178,7 +178,7 @@ pub fn dispatch_wm_writer_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(writer_qi_common(mut st, a.rcx, 0u32, a.rdx, a.r8))
         1u32 => writer_add_ref_common(mut st, a.rcx, 0u32).to_u64()
@@ -302,7 +302,7 @@ pub fn dispatch_wm_writer_adv_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(writer_qi_common(mut st, a.rcx, 1u32, a.rdx, a.r8))
         1u32 => writer_add_ref_common(mut st, a.rcx, 1u32).to_u64()
@@ -431,7 +431,7 @@ priv fn wm_create_writer(
     mut st: MfCodecs2State,
     _p_unk_reserved: u64,
     pp_writer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_writer == 0u64 { return E_POINTER }
     write_null_out(pp_writer)
     let .Some(sid) = hdr_store_new(mut st) else { return E_OUTOFMEMORY }
@@ -469,7 +469,7 @@ pub fn dispatch_wm_file_sink_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -619,7 +619,7 @@ pub fn dispatch_wm_file_sink_slot(
     }
 }
 
-priv fn wm_create_file_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_create_file_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_sink == 0u64 { return E_POINTER }
     write_null_out(pp_sink)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -645,7 +645,7 @@ pub struct NetSinkObj {
     pub port: u32
 }
 
-pub fn dispatch_wm_net_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wm_net_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -750,7 +750,7 @@ pub fn dispatch_wm_net_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args
     }
 }
 
-priv fn wm_create_network_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_create_network_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_sink == 0u64 { return E_POINTER }
     write_null_out(pp_sink)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -770,7 +770,7 @@ pub struct PushSinkObj {
     pub connected_url: str
 }
 
-pub fn dispatch_wm_push_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wm_push_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -842,7 +842,7 @@ pub fn dispatch_wm_push_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Arg
     }
 }
 
-priv fn wm_create_push_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_create_push_sink(mut st: MfCodecs2State, pp_sink: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_sink == 0u64 { return E_POINTER }
     write_null_out(pp_sink)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }

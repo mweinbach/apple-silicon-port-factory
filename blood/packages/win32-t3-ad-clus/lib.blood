@@ -414,9 +414,9 @@ priv fn ensure_vtbl_page(mut st: AdClusState) -> bool needs { port_guest_mem.Gue
     let .Ok(va) = try port_guest_mem.vm_alloc(0u64, page_len, port_guest_mem.PROT_RW, false) else {
         return false
     }
-    let _ = guest_zero(va, page_len)
+    let _ = (try port_guest_mem.zero(va, page_len)).is_ok()
     for i in 0u64..entries.len() {
-        if !guest_wr_u64(va + i * 8u64, vtok_va(st, entries[i])) {
+        if (try port_guest_mem.wr_u64(va + i * 8u64, vtok_va(st, entries[i]))).is_err() {
             free_vm_region(va, page_len)
             return false
         }
@@ -438,7 +438,7 @@ priv fn ensure_vtbl_page(mut st: AdClusState) -> bool needs { port_guest_mem.Gue
 priv fn alloc_com_slot(mut st: AdClusState) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
     if !st.com_free_vas.is_empty() {
         if (try st.com_free_vas.pop()) is .Ok(va) {
-            let _ = guest_zero(va, COM_SLOT_BYTES)
+            let _ = (try port_guest_mem.zero(va, COM_SLOT_BYTES)).is_ok()
             return .Some(va)
         }
     }
@@ -446,7 +446,7 @@ priv fn alloc_com_slot(mut st: AdClusState) -> Option<u64> needs { port_guest_me
     let .Ok(page) = try port_guest_mem.vm_alloc(0u64, ps, port_guest_mem.PROT_RW, false) else {
         return .None
     }
-    let _ = guest_zero(page, ps)
+    let _ = (try port_guest_mem.zero(page, ps)).is_ok()
     st.com_pages.push((page, ps))
     let count = ps / COM_SLOT_BYTES
     let i = count
@@ -462,7 +462,7 @@ priv fn spawn_com_obj(
     kind: ObjKind,
     data_id: u32,
     ifaces: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtbl_page(mut st) { return .None }
     let .Some(base_va) = alloc_com_slot(mut st) else { return .None }
     let obj_id = st.objs.len().to_u32()
@@ -577,7 +577,7 @@ priv fn com_query_interface(
     iface_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let .Some(r) = lookup_obj(st, iface_va) else {
         write_null_out(ppv_va)
         return E_INVALIDARG
@@ -652,7 +652,7 @@ priv fn finalize_created(
     base_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let hr = com_query_interface(mut st, base_va, riid_va, ppv_va)
     let _ = com_release(mut st, base_va)
     hr
@@ -663,7 +663,7 @@ priv fn finalize_created_guid(
     base_va: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let g_va = st_heap_alloc(mut st, 16u64, false)
     if g_va == 0u64 {
         let _ = com_release(mut st, base_va)
@@ -682,7 +682,7 @@ priv fn cf_create_instance(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let .Some(r) = lookup_obj(st, this_va) else { return E_INVALIDARG }
     let kind = st.objs[r.obj_id.to_u64()].kind
     if kind == .CfObjSel {
@@ -721,22 +721,23 @@ priv fn cf_lock_server(mut st: AdClusState, this_va: u64, lock: i32) -> i32 {
     S_OK
 }
 
-priv fn disp_get_type_info_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn disp_get_type_info_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if count_va != 0u64 { let _ = guest_wr_u32(count_va, 0u32) }
     E_NOTIMPL
 }
 
-priv fn disp_get_type_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn disp_get_type_info(info_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(info_va)
     E_NOTIMPL
 }
 
-/// Dispatch an internal COM vtable token (`0..VTABLE_SLOT_COUNT`) with active `AdClusHost`.
-pub fn dispatch_vtable_slot_with_host(
+/// Dispatch an internal COM vtable token (`0..VTABLE_SLOT_COUNT`) with active `AdClusHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_vtable_slot_with_host_io(
     mut st: AdClusState,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match slot {
         0u32 => hr_some(com_query_interface(mut st, a.rcx, a.rdx, a.r8))
@@ -818,5 +819,16 @@ pub fn dispatch_vtable_slot_with_host(
         79u32 => hr_some(picker_initialize(mut st, a.rcx, a.rdx))
         80u32 => hr_some(picker_invoke_dialog(st, a.rcx, a.r8))
         _ => .None
+    }
+}
+
+/// Dispatch an internal COM vtable token (`0..VTABLE_SLOT_COUNT`) with active `AdClusHost`.
+pub fn dispatch_vtable_slot_with_host(
+    mut st: AdClusState,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, AdClusHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_vtable_slot_with_host_io(mut st, slot, a)
     }
 }

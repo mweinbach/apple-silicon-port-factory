@@ -40,7 +40,7 @@ priv fn rs_inner_release(
 priv fn rs_outer_add_ref(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let outer = match state.resamplers.get_view(id) {
         .Some(o) => o.outer
         .None => return 0u32
@@ -51,7 +51,7 @@ priv fn rs_outer_add_ref(
 priv fn rs_outer_release(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let outer = match state.resamplers.get_view(id) {
         .Some(o) => o.outer
         .None => return 0u32
@@ -64,7 +64,7 @@ priv fn rs_inner_qi(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
@@ -104,7 +104,7 @@ priv fn rs_outer_qi(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let outer = match state.resamplers.get_view(id) {
         .Some(o) => o.outer
         .None => { write_null_out(ppv); return E_INVALIDARG }
@@ -121,7 +121,7 @@ priv fn rs_write_dmo_mt(
     subtype: port_bytes.Guid,
     sample_size: u32,
     wfx_bytes: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let mem = alloc_co_task_bytes(wfx_bytes)
     if mem == 0u64 { return E_OUTOFMEMORY }
     guest_zero(dst_va, DMO_MT_SIZE)
@@ -155,7 +155,7 @@ priv fn rs_build_avail_wfx(type_index: u32) -> (port_bytes.Guid, u32, Vec<u8>) {
     (subtype, align.to_u32(), std.bytes.Bytes.into_vec(move b))
 }
 
-priv fn rs_parse_dmo_mt(pmt: u64) -> Result<AudioFormat, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn rs_parse_dmo_mt(pmt: u64) -> Result<AudioFormat, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let major = guest_rd_guid(pmt + DMO_MT_OFF_MAJOR) ?? GUID_ZERO
     let sub = guest_rd_guid(pmt + DMO_MT_OFF_SUBTYPE) ?? GUID_ZERO
     let ftype = guest_rd_guid(pmt + DMO_MT_OFF_FORMATTYPE) ?? GUID_ZERO
@@ -179,7 +179,7 @@ priv fn rs_set_type_common(
     stream_idx: u32,
     pmt: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if stream_idx != 0u32 { return DMO_E_INVALIDSTREAMINDEX }
     if pmt == 0u64 || (flags & DMO_SET_TYPEF_CLEAR) != 0u32 {
         let .Some(obj) = state.resamplers.remove(id) else { return E_POINTER }
@@ -213,7 +213,7 @@ priv fn rs_dmo_process_output(
     count: u32,
     buffers_va: u64,
     status_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if buffers_va == 0u64 { return E_POINTER }
     if count != 1u32 { return E_INVALIDARG }
     if status_va != 0u64 { guest_wr_u32(status_va, 0u32) }
@@ -266,7 +266,7 @@ priv fn rs_dmo_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_DMO) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
@@ -400,7 +400,7 @@ priv fn rs_mf_type_from_wfx(
     mut state: MfCodecs3State,
     wfx: [u8],
     pp_type: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let (hr, mf_mt) = MfCodecs3Host.mf_create_media_type()
     if hr < 0i32 || mf_mt == 0u64 { return if hr < 0i32 { hr } else { E_OUTOFMEMORY } }
     if wfx.len() >= 16u64 {
@@ -454,7 +454,7 @@ priv fn rs_mft_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_MFT) else {
         if slot == 0u32 || slot == 9u32 || slot == 10u32 || slot == 17u32 || slot == 18u32 { write_null_out(a.r8) }
         else if slot == 8u32 { write_null_out(a.rdx) }
@@ -640,7 +640,7 @@ priv fn rs_unk_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_UNK) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
@@ -657,7 +657,7 @@ priv fn rs_bag_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_BAG) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
@@ -690,7 +690,7 @@ priv fn rs_store_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_STORE) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
@@ -719,7 +719,7 @@ priv fn rs_props_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_PROPS) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_POINTER) }
@@ -770,7 +770,7 @@ priv fn rs_cf_qi(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
@@ -799,7 +799,7 @@ priv fn rs_cf_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_RS_CF) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         else if slot == 3u32 { write_null_out(a.r9); return hr_to_rax(E_INVALIDARG) }
@@ -884,7 +884,7 @@ priv fn rs_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = guest_rd_guid(rclsid) else { return E_POINTER }

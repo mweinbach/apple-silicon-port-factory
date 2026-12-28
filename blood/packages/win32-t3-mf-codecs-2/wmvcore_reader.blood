@@ -69,7 +69,7 @@ pub fn fire_status_callback(
     status: u32,
     hr: i32,
     ctx_va: u64,
-) needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if cb_va == 0u64 { return }
     let .Some(zero_va) = scratch_alloc(mut st, 4u64) else { return }
     let _ = com_call_hr(mut st, cb_va, 3u32, [
@@ -125,7 +125,7 @@ priv fn ar_qi_common(
     expected_view: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(e) = ar_lookup(st, this_va, expected_view) else { return E_INVALIDARG }
@@ -176,7 +176,7 @@ priv fn ar_release_common(
     mut st: MfCodecs2State,
     this_va: u64,
     expected_view: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = ar_lookup(st, this_va, expected_view) else { return 0u32 }
     let .Some(o) = st.wm_readers.remove(e.id) else { return 0u32 }
     if o.refs > 1u32 {
@@ -198,7 +198,7 @@ priv fn ar_get_output_props_inner(
     this_va: u64,
     out_num: u32,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_out == 0u64 { return E_POINTER }
     write_null_out(pp_out)
     let .Some(e) = ar_lookup(st, this_va, 0u32) else { return E_INVALIDARG }
@@ -214,7 +214,7 @@ pub fn dispatch_wm_ar_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(ar_qi_common(mut st, a.rcx, 0u32, a.rdx, a.r8))
         1u32 => ar_add_ref_common(mut st, a.rcx, 0u32).to_u64()
@@ -356,7 +356,7 @@ pub fn dispatch_wm_ar_slot(
     }
 }
 
-priv fn ar_adv_write_bool(pf: u64, v: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ar_adv_write_bool(pf: u64, v: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pf == 0u64 { return E_POINTER }
     let _ = guest_wr_i32(pf, if v { WIN32_TRUE } else { WIN32_FALSE })
     S_OK
@@ -367,7 +367,7 @@ priv fn ar_adv_set_streams_sel(
     count: u16,
     nums_va: u64,
     sels_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if count > 0u16 && (nums_va == 0u64 || sels_va == 0u64) { return E_INVALIDARG }
     for i in 0u64..count.to_u64() {
         let sn = guest_rd_u16(nums_va + i * 2u64) ?? 0u16
@@ -383,7 +383,7 @@ pub fn dispatch_wm_ar_adv_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(ar_qi_common(mut st, a.rcx, 1u32, a.rdx, a.r8))
         1u32 => ar_add_ref_common(mut st, a.rcx, 1u32).to_u64()
@@ -607,7 +607,7 @@ priv fn wm_create_async_reader(
     _p_unk_cert: u64,
     _dw_rights: u32,
     pp_reader: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_reader == 0u64 { return E_POINTER }
     write_null_out(pp_reader)
     let .Some(sid) = hdr_store_new(mut st) else { return E_OUTOFMEMORY }
@@ -650,7 +650,7 @@ priv fn sr_qi_nondelegating(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid(riid_va) else { return E_POINTER }
@@ -695,7 +695,7 @@ priv fn sr_add_ref_inner(mut st: MfCodecs2State, id: u32) -> u32 {
     r
 }
 
-priv fn sr_release_inner(mut st: MfCodecs2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn sr_release_inner(mut st: MfCodecs2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.wm_sync_readers.remove(id) else { return 0u32 }
     if o.refs > 1u32 {
         o.refs -= 1u32
@@ -718,7 +718,7 @@ priv fn sr_get_output_props_inner(
     this_va: u64,
     out_num: u32,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_out == 0u64 { return E_POINTER }
     write_null_out(pp_out)
     let .Some(e) = lookup_com(st, this_va, KIND_WM_SYNC_READER) else { return E_INVALIDARG }
@@ -735,7 +735,7 @@ pub fn dispatch_wm_sr_inner_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else {
         if slot == 0u32 { write_null_out(a.r8); return hr_to_rax(E_INVALIDARG) }
         return 0u64
@@ -774,7 +774,7 @@ pub fn dispatch_wm_sr_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => {
             let .Some(e) = lookup_com(st, a.rcx, KIND_WM_SYNC_READER) else {
@@ -1023,7 +1023,7 @@ priv fn create_sync_reader_internal(
     mut st: MfCodecs2State,
     outer_va: u64,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_out == 0u64 { return E_POINTER }
     write_null_out(pp_out)
     let .Some(sid) = hdr_store_new(mut st) else { return E_OUTOFMEMORY }
@@ -1053,7 +1053,7 @@ priv fn wm_create_sync_reader(
     _p_unk_cert: u64,
     _dw_rights: u32,
     pp_sync_reader: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_sync_reader_internal(mut st, 0u64, pp_sync_reader)
 }
 
@@ -1064,6 +1064,6 @@ pub fn create_wine_sync_reader(
     mut st: MfCodecs2State,
     controller: u64,
     pp_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     create_sync_reader_internal(mut st, controller, pp_out)
 }

@@ -113,7 +113,7 @@ priv fn create_audio_data(
     mut state: DshowVfw1State,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let .Some(bva) = alloc_com_faces(mut state, KIND_AUDIO_DATA, id, [VT_AUDIO_DATA_BASE]) else {
         return E_OUTOFMEMORY
@@ -135,7 +135,7 @@ priv fn dispatch_audio_data(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_AUDIO_DATA, 0u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
         if slot == 1u64 || slot == 2u64 { return 0u64 }
@@ -241,7 +241,7 @@ priv fn dispatch_stream_sample(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_STREAM_SAMPLE, 0u32) else {
         if slot == 0u64 { write_null_out(a.r8) }
         else if slot == 3u64 { write_null_out(a.rdx) }
@@ -353,7 +353,7 @@ priv fn create_media_stream(
     is_video: bool,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let typed_vt = if is_video { VT_DD_MEDIA_STREAM_BASE } else { VT_AU_MEDIA_STREAM_BASE }
     let .Some(bva) = alloc_com_faces(mut state, KIND_MEDIA_STREAM, id, [VT_AM_MEDIA_STREAM_BASE, typed_vt]) else {
@@ -382,7 +382,7 @@ priv fn mstrm_qi_inner(
     id: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
@@ -413,7 +413,7 @@ priv fn mstrm_add_ref_inner(mut state: DshowVfw1State, id: u32) -> u32 {
 priv fn mstrm_release_inner(
     mut state: DshowVfw1State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(ms) = state.media_streams.lookup(id) else { return 0u32 }
     if ms.refs <= 1u32 {
         let _ = state.media_streams.remove(id)
@@ -433,7 +433,7 @@ priv fn mstrm_common_slot(
     id: u32,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(ms) = state.media_streams.lookup(id) else { return hr_ret(E_INVALIDARG) }
     match slot {
         0u64 => hr_ret(mstrm_qi_inner(mut state, id, a.rdx, a.r8))
@@ -474,7 +474,7 @@ priv fn dispatch_am_media_stream(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if slot == 5u64 || slot == 8u64 || slot == 10u64 { return hr_ret(S_OK) }
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_STREAM, 0u32) else {
         if slot == 0u64 || slot == 6u64 { write_null_out(a.r8) }
@@ -516,7 +516,7 @@ priv fn dispatch_dd_media_stream(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if slot == 5u64 || slot == 8u64 { return hr_ret(S_OK) }
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_STREAM, 1u32) else {
         if slot == 0u64 || slot == 6u64 { write_null_out(a.r8) }
@@ -583,7 +583,7 @@ priv fn dispatch_au_media_stream(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if slot == 5u64 || slot == 8u64 { return hr_ret(S_OK) }
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MEDIA_STREAM, 1u32) else {
         if slot == 0u64 || slot == 6u64 { write_null_out(a.r8) }
@@ -638,7 +638,7 @@ priv fn create_media_stream_filter(
     mut state: DshowVfw1State,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let .Some(bva) = alloc_com_faces(mut state, KIND_MEDIA_STREAM_FLT, id, [VT_MEDIA_STREAM_FLT_BASE]) else {
         return E_OUTOFMEMORY
@@ -661,7 +661,7 @@ priv fn dispatch_media_stream_filter(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if slot == 18u64 || slot == 19u64 || slot == 21u64 || slot == 22u64 || slot == 23u64 {
         return hr_ret(S_OK)
     }
@@ -851,7 +851,7 @@ priv fn mms_initialize_inner(
     stream_type: u32,
     dw_flags: u32,
     p_graph: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let graph = if p_graph != 0u64 {
         com_add_ref(mut state, p_graph)
         p_graph
@@ -897,7 +897,7 @@ priv fn dispatch_mm_stream(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_MM_STREAM, 0u32) else {
         if slot == 0u64 || slot == 4u64 || slot == 5u64 { write_null_out(a.r8) }
         else if slot == 13u64 || slot == 14u64 { write_null_out(a.rdx) }
@@ -1159,7 +1159,7 @@ priv fn instantiate_amstream(
     cid: u32,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     match cid {
         AMS_MM_STREAM => {
             let id = alloc_id(mut state)

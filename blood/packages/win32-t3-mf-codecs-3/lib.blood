@@ -182,6 +182,14 @@ pub fn MfCodecs3State.live_face_count(state: MfCodecs3State) -> u64 {
 pub fn MfCodecs3State.destroy_with_host(
     mut state: MfCodecs3State,
 ) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        mf_codecs_3_destroy_with_host_io(mut state)
+    }
+}
+
+priv fn mf_codecs_3_destroy_with_host_io(
+    mut state: MfCodecs3State,
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     let iv_ids = clone_u32_keys(state.wgs_iv50s.keys_view())
     for i in 0u64..iv_ids.len() {
@@ -315,7 +323,7 @@ priv fn alloc_com_face(
     mut state: MfCodecs3State,
     iface: u32,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let face_va = heap_alloc_zero(mut state, 8u64)
     if face_va == 0u64 { return 0u64 }
     guest_wr_u64(face_va, vtbl_va(state, iface))
@@ -338,7 +346,7 @@ priv fn lookup_face(state: MfCodecs3State, this_va: u64, iface: u32) -> Option<u
     .Some(f.id)
 }
 
-priv fn release_if_foreign(mut state: MfCodecs3State, va: u64) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+priv fn release_if_foreign(mut state: MfCodecs3State, va: u64) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if va != 0u64 && !state.objects.contains(va) {
         let _ = com_release(mut state, va)
     }

@@ -216,11 +216,10 @@ pub fn configured_provider_path(
 }
 
 /// Called by the host on final `WSACleanup`: clears the post routine and cancels
-/// outstanding `WSALookupService` cursors without posting completion callbacks
-/// (writing `STATUS_CANCELLED` to pending `OVERLAPPED` blocks, matching Rust).
-pub fn on_wsa_cleanup(
+/// outstanding `WSALookupService` cursors under `win32_rt_base.GuestIo`.
+pub fn on_wsa_cleanup_io(
     mut state: WinsockExtState,
-) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if state.destroyed {
         return
     }
@@ -228,13 +227,34 @@ pub fn on_wsa_cleanup(
     cleanup_all_cursors(mut state)
 }
 
+/// Called by the host on final `WSACleanup`: clears the post routine and cancels
+/// outstanding `WSALookupService` cursors without posting completion callbacks
+/// (writing `STATUS_CANCELLED` to pending `OVERLAPPED` blocks, matching Rust).
+pub fn on_wsa_cleanup(
+    mut state: WinsockExtState,
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        on_wsa_cleanup_io(mut state)
+    }
+}
+
+/// Called by the host NSI observer when active network locations change, under `win32_rt_base.GuestIo`.
+pub fn notify_network_locations_changed_io(
+    mut state: WinsockExtState,
+    adapters: [NetworkLocationAdapter],
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
+    if state.destroyed {
+        return
+    }
+    deliver_lookup_changes(mut state, .Some(adapters))
+}
+
 /// Called by the host NSI observer when active network locations change.
 pub fn notify_network_locations_changed(
     mut state: WinsockExtState,
     adapters: [NetworkLocationAdapter],
 ) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
-    if state.destroyed {
-        return
+    provide { win32_rt_base.GuestIo.Direct } {
+        notify_network_locations_changed_io(mut state, adapters)
     }
-    deliver_lookup_changes(mut state, .Some(adapters))
 }

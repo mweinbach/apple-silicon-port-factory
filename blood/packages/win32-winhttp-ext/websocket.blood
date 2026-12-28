@@ -325,7 +325,7 @@ pub fn winhttp_websocket_complete_upgrade(
     mut st: WinHttpExtState,
     request: u64,
     context: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if request == 0u64 {
         set_last_error(ERROR_INVALID_HANDLE)
         return 0u64
@@ -394,7 +394,7 @@ pub fn winhttp_websocket_send(
     kind: u32,
     data_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if (size != 0u32 && data_va == 0u64) || kind > 3u32 {
         return ERROR_INVALID_PARAMETER
     }
@@ -421,7 +421,7 @@ pub fn winhttp_websocket_receive(
     size: u32,
     count_va: u64,
     kind_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 || size == 0u32 || count_va == 0u64 || kind_va == 0u64
         || !is_valid_guest_span(data_va, size.to_u64())
         || !is_valid_guest_span(count_va, 4u64)
@@ -454,7 +454,7 @@ priv fn ws_close_impl(
     reason_va: u64,
     size: u32,
     wait: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if size > 123u32 || (size != 0u32 && reason_va == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -490,7 +490,7 @@ pub fn winhttp_websocket_shutdown(
     status: u16,
     reason_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     ws_close_impl(mut st, socket, status, reason_va, size, false)
 }
 
@@ -501,7 +501,7 @@ pub fn winhttp_websocket_close(
     status: u16,
     reason_va: u64,
     size: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     ws_close_impl(mut st, socket, status, reason_va, size, true)
 }
 
@@ -513,7 +513,7 @@ pub fn winhttp_websocket_query_close_status(
     reason_va: u64,
     size: u32,
     consumed_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if status_va == 0u64 || consumed_va == 0u64 || (size != 0u32 && reason_va == 0u64)
         || !is_valid_guest_span(status_va, 2u64)
         || !is_valid_guest_span(consumed_va, 4u64)
@@ -568,7 +568,7 @@ pub fn is_ext_handle(st: WinHttpExtState, handle: u64) -> bool {
 pub fn close_ext_handle(
     mut st: WinHttpExtState,
     handle: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if st.resolvers.remove(handle) is .Some(r) {
         fire_handle_event(
@@ -647,7 +647,7 @@ pub fn query_ext_option(
     option: u32,
     buf_va: u64,
     len_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     let meta: Option<(u32, u64, u64, u64)> = if st.resolvers.remove(handle) is .Some(r) {
         let m = (WINHTTP_HANDLE_TYPE_PROXY_RESOLVER, r.parent, r.context, r.callback_addr)
@@ -710,7 +710,7 @@ pub fn set_ext_option(
     option: u32,
     buf_va: u64,
     buf_len: u32,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if !is_ext_handle(st, handle) { return .None }
     if option != WINHTTP_OPTION_CONTEXT_VALUE {

@@ -12,7 +12,7 @@ priv fn dispatch_primary(
     mut state: MfCodecs4State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     let idx = id.to_u64()
     if idx < DXVA2_BASE_ID { return .Some(dispatch_drmclien(mut state, idx.to_u32(), a)) }
     if idx < MEDIADECODERS_BASE_ID { return .Some(dispatch_dxva2(mut state, (idx - DXVA2_BASE_ID).to_u32(), a)) }
@@ -30,7 +30,7 @@ priv fn dispatch_drmclien(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => a.rcx // ??0CDRMLiteCrypto@@QAE@XZ
         1u32 => 0u64 // ??1CDRMLiteCrypto@@QAE@XZ
@@ -71,7 +71,7 @@ priv fn dispatch_dxva2(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => i32_to_rax(dxva2_capabilities_request_and_reply(state, a.rcx, a.rdx, low_u32(a.r8)))
         1u32 => hr_ret(dxva2_hd_create_device(a.arg(4u64)))
@@ -106,7 +106,7 @@ priv fn dispatch_mediadecoders(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     if local < 10u32 {
         let _ = ensure_vtables(mut state)
         return a.rcx // ??0* copy/default ctors
@@ -136,7 +136,7 @@ priv fn dispatch_mp3dmod(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => hr_ret(mp3_export_create_instance(mut state, a.rcx, a.rdx, a.r8))
         1u32 => hr_ret(S_FALSE) // DllCanUnloadNow
@@ -151,7 +151,7 @@ priv fn dispatch_msvdsp(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => hr_ret(dsp_export_dll_can_unload_now(state))
         1u32 => hr_ret(dsp_export_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8))
@@ -165,7 +165,7 @@ priv fn dispatch_rtworkq(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => hr_ret(rtwq_add_periodic_callback(mut state, a.rcx, a.rdx, a.r8))
         1u32 => hr_ret(rtwq_allocate_serial_work_queue(mut state, low_u32(a.rcx), a.rdx))
@@ -213,7 +213,7 @@ priv fn dispatch_strmdll(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => hr_ret(strm_create_asf_format_set(a.rcx))
         1u32 => hr_ret(strm_ns_security_library_init(mut state))
@@ -228,7 +228,7 @@ priv fn dispatch_winedmo(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => i32_to_rax(winedmo_check(a.rcx))
         1u32 => i32_to_rax(winedmo_create(mut state, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), a.arg(6u64)))
@@ -246,7 +246,7 @@ priv fn dispatch_wmadmod(
     mut state: MfCodecs4State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => hr_ret(S_FALSE)
         1u32 => hr_ret(wma_export_dll_get_class_object(mut state, a.rcx, a.rdx, a.r8))
@@ -260,7 +260,7 @@ priv fn dispatch_com_vtable(
     mut state: MfCodecs4State,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     if state.destroyed || slot >= COM_VTABLE_COUNT { return .None }
     if slot < VT_MD_DEC { return .Some(0u64) } // BASE_VTBL dtor_noop
     if slot < VT_MD_DMX { return .Some(md_dec_dispatch(mut state, slot - VT_MD_DEC, a)) }
@@ -289,14 +289,14 @@ priv fn dispatch_com_vtable(
 }
 
 /// Dispatch a synthetic VA at `(base, stride)` (or internal COM/C++ vtable band)
-/// with caller-provided `MfCodecs4Host`.
-pub fn dispatch_va_at_with_host(
+/// with caller-provided `MfCodecs4Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: MfCodecs4State,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_primary(mut state, id, args)
@@ -313,6 +313,19 @@ pub fn dispatch_va_at_with_host(
     .None
 }
 
+/// Dispatch a synthetic VA at `(base, stride)` with caller-provided `MfCodecs4Host`.
+pub fn dispatch_va_at_with_host(
+    mut state: MfCodecs4State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
+}
+
 /// Dispatch at `(base, stride)` under fail-closed `MfCodecs4Host.Unavailable`.
 pub fn dispatch_va_at(
     mut state: MfCodecs4State,
@@ -326,13 +339,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band synthetic VA with caller-provided `MfCodecs4Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: MfCodecs4State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, state.dispatch_base, state.dispatch_stride, va, args)
+}
+
 /// Dispatch a default-band synthetic VA with caller-provided `MfCodecs4Host`.
 pub fn dispatch_va_with_host(
     mut state: MfCodecs4State,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
-    dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under fail-closed `MfCodecs4Host.Unavailable`.
@@ -364,14 +389,26 @@ pub fn dispatch_token(
     dispatch_va(mut state, token, args)
 }
 
+/// Dispatch primary export `id` (`0..148`) with caller-provided `MfCodecs4Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: MfCodecs4State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
 /// Dispatch primary export `id` (`0..148`) with caller-provided `MfCodecs4Host`.
 pub fn dispatch_by_id_with_host(
     mut state: MfCodecs4State,
     id: u32,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
-    if state.destroyed { return .None }
-    dispatch_primary(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
 }
 
 /// Dispatch primary export `id` (`0..148`) under `MfCodecs4Host.Unavailable`.
@@ -394,7 +431,7 @@ pub fn dispatch_by_name_with_host(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
     if state.destroyed { return .None }
     let .Some(id) = export_id_by_name(dll, name) else { return .None }
-    dispatch_primary(mut state, id, args)
+    dispatch_by_id_with_host(mut state, id, args)
 }
 
 /// Dispatch named export `(dll, name)` under `MfCodecs4Host.Unavailable`.

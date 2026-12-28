@@ -71,6 +71,7 @@ priv fn dfs_strict_descendant_rel(
 priv fn dfs_read_req_wstr(va: u64, max_len: u64) -> Result<str, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(text) = guest_string(va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -81,6 +82,7 @@ priv fn dfs_read_req_wstr(va: u64, max_len: u64) -> Result<str, u32> needs {
 priv fn dfs_read_req_guid(va: u64) -> Result<port_bytes.Guid, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(g) = guest_rd_guid(va) else { return .Err(ERROR_INVALID_PARAMETER) }
     if dfs_guid_is_zero(g) { return .Err(ERROR_INVALID_PARAMETER) }
@@ -90,6 +92,7 @@ priv fn dfs_read_req_guid(va: u64) -> Result<port_bytes.Guid, u32> needs {
 priv fn dfs_parse_prefix(raw_va: u64, allow_root: bool, require_link: bool) -> Result<ParsedPrefix, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     let text = match dfs_read_req_wstr(raw_va, MAX_DFS_PATH_LEN) {
         .Ok(t) => move t
@@ -140,6 +143,7 @@ priv fn dfs_parse_prefix(raw_va: u64, allow_root: bool, require_link: bool) -> R
 priv fn dfs_read_share_comp(raw_va: u64) -> Result<str, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     let text = match dfs_read_req_wstr(raw_va, MAX_DFS_PATH_LEN) {
         .Ok(t) => move t
@@ -155,7 +159,7 @@ priv fn dfs_read_share_comp(raw_va: u64) -> Result<str, u32> needs {
 priv fn dfs_read_relation_info(
     raw_va: u64,
     parent: ParsedPrefix,
-) -> Result<Vec<DfsSubordinate>, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> Result<Vec<DfsSubordinate>, u32> needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if raw_va == 0u64 { return .Ok([]) }
     if !readable(raw_va, 16u64, 1u64) { return .Err(ERROR_INVALID_PARAMETER) }
     let count32 = guest_rd_u32(raw_va) ?? 0u32
@@ -337,6 +341,7 @@ priv fn dfs_find_partition_pair(
 pub fn op_i_net_dfs_get_version(server_va: u64, version_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(version_va, 1u64, 4u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u32(version_va, 0u32)
@@ -355,7 +360,7 @@ pub fn op_i_net_dfs_create_local_partition(
     short_va: u64,
     rel_va: u64,
     force: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     let share = match dfs_read_share_comp(share_va) {
         .Ok(s) => move s
@@ -428,7 +433,7 @@ pub fn op_i_net_dfs_delete_local_partition(
     server_va: u64,
     uid_va: u64,
     prefix_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     let target_uid = match dfs_read_req_guid(uid_va) {
         .Ok(g) => g
@@ -462,7 +467,7 @@ pub fn op_i_net_dfs_set_local_volume_state(
     uid_va: u64,
     prefix_va: u64,
     state: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     let target_uid = match dfs_read_req_guid(uid_va) {
         .Ok(g) => g
@@ -509,7 +514,7 @@ pub fn op_i_net_dfs_create_exit_point(
     entry_type: u32,
     short_len: u32,
     short_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     let target_uid = match dfs_read_req_guid(uid_va) {
         .Ok(g) => g
@@ -619,7 +624,7 @@ pub fn op_i_net_dfs_delete_exit_point(
     uid_va: u64,
     prefix_va: u64,
     entry_type: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     let target_uid = match dfs_read_req_guid(uid_va) {
         .Ok(g) => g
@@ -670,7 +675,7 @@ pub fn op_i_net_dfs_modify_prefix(
     server_va: u64,
     uid_va: u64,
     prefix_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     let target_uid = match dfs_read_req_guid(uid_va) {
         .Ok(g) => g
@@ -828,7 +833,7 @@ pub fn op_i_net_dfs_fix_local_volume(
     prefix_va: u64,
     rel_va: u64,
     disp: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     if dfs_read_req_wstr(vol_va, MAX_DFS_PATH_LEN).is_err() { return ERROR_INVALID_PARAMETER }
     if (entry_type & not32(PKT_ENTRY_TYPE_VALID)) != 0u32 { return ERROR_INVALID_PARAMETER }
@@ -923,7 +928,7 @@ pub fn op_net_dfs_manager_get_config_info(
     entry_va: u64,
     guid_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
     if local_request(server_va) is .Err(code) { return code }

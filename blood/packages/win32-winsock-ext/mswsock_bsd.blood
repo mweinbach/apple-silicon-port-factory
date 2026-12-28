@@ -75,7 +75,7 @@ priv fn mswsock_dn_expand(
     comp_va: u64,
     exp_va: u64,
     length: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if msg_va == 0u64 || eom_va == 0u64 || comp_va == 0u64 || exp_va == 0u64 || length <= 0i32 {
         return -1i32
     }
@@ -148,7 +148,7 @@ priv fn parse_bsd_network_number(text: str) -> Option<u32> {
 /// `mswsock.dll!inet_network` — packs 1..4 octets into host-order `u32`.
 priv fn mswsock_inet_network(
     cp_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let text = match guest_read_string(cp_va, false) {
         .Ok(s) => s
         .Err(_) => return 0xFFFF_FFFFu32
@@ -213,34 +213,34 @@ priv fn find_network_record(database: str, target: str) -> Option<NetworkRecord>
 priv fn write_netent_payload(
     base: u64,
     rec: NetworkRecord,
-) needs { port_guest_mem.GuestMemSys } fails { port_guest_mem.MemError } {
+) -> bool needs { win32_rt_base.GuestIo } {
     let alias_ptrs_off = WIN_NETENT_SIZE
     let alias_ptrs_bytes = (rec.aliases.len() + 1u64) * 8u64
     let cur = alias_ptrs_off + alias_ptrs_bytes
     let name_va = base + cur
-    port_guest_mem.write_from(name_va, rec.name)?
-    port_guest_mem.wr_u8(name_va + rec.name.len(), 0u8)?
+    if !win32_rt_base.write_bytes_io(name_va, rec.name) { return false }
+    if !win32_rt_base.wr_u8_io(name_va + rec.name.len(), 0u8) { return false }
     cur += rec.name.len() + 1u64
     for i in 0u64..rec.aliases.len() {
         let a = rec.aliases[i]
         let a_va = base + cur
-        port_guest_mem.write_from(a_va, a)?
-        port_guest_mem.wr_u8(a_va + a.len(), 0u8)?
-        port_guest_mem.wr_u64(base + alias_ptrs_off + i * 8u64, a_va)?
+        if !win32_rt_base.write_bytes_io(a_va, a) { return false }
+        if !win32_rt_base.wr_u8_io(a_va + a.len(), 0u8) { return false }
+        if !win32_rt_base.wr_u64_io(base + alias_ptrs_off + i * 8u64, a_va) { return false }
         cur += a.len() + 1u64
     }
-    port_guest_mem.wr_u64(base + alias_ptrs_off + rec.aliases.len() * 8u64, 0u64)?
-    port_guest_mem.wr_u64(base + 0u64, name_va)?
-    port_guest_mem.wr_u64(base + 8u64, base + alias_ptrs_off)?
-    port_guest_mem.wr_u16(base + 16u64, AF_INET)?
-    port_guest_mem.wr_u16(base + 18u64, 0u16)?
-    port_guest_mem.wr_u32(base + 20u64, rec.number)?
+    if !win32_rt_base.wr_u64_io(base + alias_ptrs_off + rec.aliases.len() * 8u64, 0u64) { return false }
+    if !win32_rt_base.wr_u64_io(base + 0u64, name_va) { return false }
+    if !win32_rt_base.wr_u64_io(base + 8u64, base + alias_ptrs_off) { return false }
+    if !win32_rt_base.wr_u16_io(base + 16u64, AF_INET) { return false }
+    if !win32_rt_base.wr_u16_io(base + 18u64, 0u16) { return false }
+    win32_rt_base.wr_u32_io(base + 20u64, rec.number)
 }
 
 priv fn publish_netent(
     mut state: WinsockExtState,
     rec: NetworkRecord,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let alias_ptrs_off = WIN_NETENT_SIZE // 24 (8-byte aligned)
     let alias_ptrs_bytes = (rec.aliases.len() + 1u64) * 8u64
     let str_off = alias_ptrs_off + alias_ptrs_bytes
@@ -269,7 +269,7 @@ priv fn publish_netent(
         state.netent_by_thread.insert(tid, NetentSlot { va: mapped, cap: req })
         base = mapped
     }
-    if (try write_netent_payload(base, rec)).is_err() {
+    if !write_netent_payload(base, rec) {
         wsa_set_last_error(WSAEFAULT)
         return 0u64
     }
@@ -281,7 +281,7 @@ priv fn publish_netent(
 priv fn mswsock_getnetbyname(
     mut state: WinsockExtState,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 {
         wsa_set_last_error(WSAEFAULT)
         return 0u64
@@ -310,7 +310,7 @@ priv fn mswsock_getnetbyname(
 /// `mswsock.dll!s_perror`.
 priv fn mswsock_s_perror(
     s_va: u64,
-) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let err = wsa_get_last_error()
     let prefix: str = if s_va == 0u64 {
         ""
@@ -340,7 +340,7 @@ priv fn mswsock_sethostname(
 /// `mswsock.dll!rresvport`.
 priv fn mswsock_rresvport(
     port_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if port_va == 0u64 || check_writable(port_va, 4u64, 1u64).is_err() {
         wsa_set_last_error(WSAEFAULT)
         return INVALID_SOCKET

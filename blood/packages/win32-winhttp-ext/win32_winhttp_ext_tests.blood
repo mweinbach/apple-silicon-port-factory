@@ -67,18 +67,18 @@ priv fn t_args2(a0: u64, a1: u64) -> Win64Args { Win64Args.from_regs(a0, a1, 0u6
 priv fn t_args3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, 0u64, 0u64) }
 priv fn t_args4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
 
-priv fn t_args5(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn t_args5(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(stack, a4)
     Win64Args.from_regs(a0, a1, a2, a3, stack)
 }
 
-priv fn t_args6(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn t_args6(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(stack, a4)
     let _ = guest_wr_u64(stack + 8u64, a5)
     Win64Args.from_regs(a0, a1, a2, a3, stack)
 }
 
-priv fn t_args7(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn t_args7(stack: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(stack, a4)
     let _ = guest_wr_u64(stack + 8u64, a5)
     let _ = guest_wr_u64(stack + 16u64, a6)
@@ -95,26 +95,26 @@ priv fn t_call(
     dispatch_by_id_with_host(mut st, id, a) ?? std.u64.MAX
 }
 
-priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_ansi_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     if !raw.is_empty() { let _ = guest_write_slice(va, raw.view_of()) }
     let _ = guest_wr_u8(va + raw.len(), 0u8)
 }
 
-priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wide_z(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let _ = guest_write_slice(va, raw.view_of())
 }
 
-priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_wide_z(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_wide_z_bounded(va, 512u64)
 }
 
-priv fn t_rd_ansi_z(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_ansi_z(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_ansi_z_bounded(va, 512u64)
 }
 
-priv fn t_fill(va: u64, len: u64, byte_val: u8) needs { port_guest_mem.GuestMemSys } {
+priv fn t_fill(va: u64, len: u64, byte_val: u8) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..len {
         let _ = guest_wr_u8(va + i, byte_val)
     }
@@ -201,7 +201,7 @@ priv fn clone_iface(i: HostInterface) -> HostInterface {
 
 priv layer MockWinHttpHost(
     move ms: std.sync.Shared<std.sync.Mutex<MockHostState>>,
-): WinHttpExtHost needs { port_guest_mem.GuestMemSys } {
+): WinHttpExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn global_alloc(_flags: u32, _bytes: u64) -> HostPtrResult { .Unavailable }
     fn global_free(_hmem: u64) -> HostPtrResult { .Unavailable }
@@ -429,7 +429,7 @@ priv fn make_lan_iface(up: bool, running: bool, ppp: bool, speed: u64) -> HostIn
 priv fn drain_pending_job(
     mut st: WinHttpExtState,
     mock: std.sync.Shared<std.sync.Mutex<MockHostState>>,
-) -> bool needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     let job_opt: Option<PendingJob> = std.sync.Shared.with_mutex(mock) { mut s =>
         if s.pending_jobs.is_empty() {
             Option.None
@@ -569,7 +569,7 @@ test "catalog registration forwards overlap and idempotent destroy" {
     assert stats2.fn_added == 0u64 && stats2.fwd_added == 0u64 && stats2.skipped_existing == 58u64
 
     // Idempotent destroy & post-destroy dispatch returns None.
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try new() else { assert false; return }
         assert !st.is_destroyed()
         assert dispatch_by_name(mut st, "IsNetworkAlive", t_args0()) == .Some(0u64)
@@ -620,7 +620,7 @@ test "dates formatting parsing and strict cookie date" {
         assert parse_wininet_date(invalid_texts[i]).is_none()
     }
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let mock = std.sync.Shared.new_mutex(MockHostState {
@@ -694,7 +694,7 @@ test "sensapi reachability and network alive" {
     assert parse_ipv6("1::2::3").is_none()
     assert parse_ipv6(":::").is_none()
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let init_ifaces: Vec<HostInterface> = [make_loopback_iface(false, 8000u64)]
@@ -771,7 +771,7 @@ test "sensapi reachability and network alive" {
 }
 
 test "proxy configuration extended settings revisions and wpad" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let mock = std.sync.Shared.new_mutex(MockHostState {})
@@ -965,7 +965,7 @@ test "proxy resolver routing async lifecycle and result ownership" {
     assert select_proxy_route("host", false, .Some("one.invalid two.invalid"), "") == .Err(ERROR_NOT_SUPPORTED)
     assert select_proxy_route("host", false, .Some("user@proxy.invalid"), "").is_err()
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let mock = std.sync.Shared.new_mutex(MockHostState {
@@ -1128,7 +1128,7 @@ test "websocket framing handshake send receive close and auth" {
     let h65536 = ws_encode_frame_header(0x82u8, 65536u64, key)
     assert h65536.len() == 14u64 && h65536[1u64] == 0xFFu8 && h65536[7u64] == 1u8
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let mock = std.sync.Shared.new_mutex(MockHostState {
@@ -1287,7 +1287,7 @@ test "websocket framing handshake send receive close and auth" {
 }
 
 test "ext handle options rng unavailable and synchronous proxy helper" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc()
         defer t_free(buf)
         let mock = std.sync.Shared.new_mutex(MockHostState {

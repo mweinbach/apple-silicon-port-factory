@@ -23,6 +23,7 @@ priv struct BrowserDomain {
 priv fn ds_site_impl(computer_va: u64, output_va: u64, wide: bool) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(output_va, 1u64, 8u64) {
         return ERROR_INVALID_PARAMETER
@@ -42,6 +43,7 @@ priv fn ds_site_impl(computer_va: u64, output_va: u64, wide: bool) -> u32 needs 
 pub fn op_ds_get_site_name_a(computer: u64, output: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     ds_site_impl(computer, output, false)
 }
@@ -50,6 +52,7 @@ pub fn op_ds_get_site_name_a(computer: u64, output: u64) -> u32 needs {
 pub fn op_ds_get_site_name_w(computer: u64, output: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     ds_site_impl(computer, output, true)
 }
@@ -125,7 +128,7 @@ priv fn ds_open_impl(
     flags: u32,
     output_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(output_va, 1u64, 8u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -173,7 +176,7 @@ pub fn op_ds_get_dc_open_a(
     forest: u64,
     flags: u32,
     output: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     ds_open_impl(mut st, domain, options, site, guid, forest, flags, output, false)
 }
 
@@ -187,7 +190,7 @@ pub fn op_ds_get_dc_open_w(
     forest: u64,
     flags: u32,
     output: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     ds_open_impl(mut st, domain, options, site, guid, forest, flags, output, true)
 }
 
@@ -198,7 +201,7 @@ pub fn op_ds_get_dc_next(
     count_va: u64,
     addresses_va: u64,
     host_va: u64,
-) -> u32 needs { NetApi32BHost } {
+) -> u32 needs { NetApi32BHost, win32_rt_base.GuestIo } {
     if (count_va == 0u64) != (addresses_va == 0u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -230,7 +233,7 @@ pub fn op_i_browser_set_netlogon_state(
     domain_va: u64,
     emulated_va: u64,
     role: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     let .Some(name) = guest_string(domain_va, true) else { return ERROR_INVALID_PARAMETER }
     let .Some(emulated) = guest_string(emulated_va, true) else { return ERROR_INVALID_PARAMETER }
@@ -255,6 +258,7 @@ pub fn op_i_browser_set_netlogon_state(
 pub fn op_i_browser_reset_netlogon_state(mut st: NetApi32BState, server_va: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if local_request(server_va) is .Err(code) { return code }
     st.emulated_domains = []
@@ -268,6 +272,18 @@ pub fn op_i_browser_query_emulated_domains(
     output_va: u64,
     count_va: u64,
 ) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        op_i_browser_query_emulated_domains_io(mut st, server_va, output_va, count_va)
+    }
+}
+
+/// `I_BrowserQueryEmulatedDomains(ServerName, EmulatedDomains, EntriesRead)` under `win32_rt_base.GuestIo`.
+pub fn op_i_browser_query_emulated_domains_io(
+    mut st: NetApi32BState,
+    server_va: u64,
+    output_va: u64,
+    count_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(output_va, 1u64, 8u64) || !writable(count_va, 1u64, 4u64) {
         return ERROR_INVALID_PARAMETER
     }

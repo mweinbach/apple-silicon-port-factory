@@ -276,7 +276,7 @@ priv fn sync_nla_watch(mut state: WinsockExtState) needs { WinsockExtHost } {
 priv fn publish_pending_ov(
     pending: PendingNotify,
     status: u64,
-) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if check_writable(pending.overlapped, OVERLAPPED_SIZE, 1u64).is_ok() {
         let _ = guest_wr_u64(pending.overlapped + OVERLAPPED_OFF_INTERNAL_HIGH, 0u64)
         let _ = guest_wr_rel_u64(pending.overlapped + OVERLAPPED_OFF_INTERNAL, status)
@@ -305,7 +305,7 @@ priv fn cursor_is_stale(cursor: LookupCursor, revision: u64) -> bool {
 
 priv fn catalog_changed(
     mut state: WinsockExtState,
-) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     state.catalog_revision += 1u64
     deliver_lookup_changes(mut state, .None)
 }
@@ -313,7 +313,7 @@ priv fn catalog_changed(
 priv fn deliver_lookup_changes(
     mut state: WinsockExtState,
     adapters_opt: Option<[NetworkLocationAdapter]>,
-) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let keys: Vec<u32> = Vec.with_capacity(state.cursors.len())
     for k in state.cursors.keys_view() {
         keys.push(k)
@@ -352,7 +352,7 @@ priv fn deliver_lookup_changes(
 priv fn cancel_cursor_waiters(
     mut cursor: LookupCursor,
     notify: bool,
-) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if std.mem.take(mut cursor.locations) is .Some(loc) {
         loc.watching = false
         cursor.locations = .Some(move loc)
@@ -370,7 +370,7 @@ priv fn cancel_cursor_waiters(
 
 priv fn cleanup_all_cursors(
     mut state: WinsockExtState,
-) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let keys: Vec<u32> = Vec.with_capacity(state.cursors.len())
     for k in state.cursors.keys_view() {
         keys.push(k)

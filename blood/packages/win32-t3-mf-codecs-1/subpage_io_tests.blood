@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Subpage `win32_rt_base.GuestIo` routing tests for `win32_t3_mf_codecs_1`.
+namespace win32_t3_mf_codecs_1
+
+priv const SP_LEN_MFC1: u64 = 16384u64
+priv const SP_DENY_LO_MFC1: u64 = 4096u64
+priv const SP_DENY_HI_MFC1: u64 = 8192u64
+
+priv fn sp_xlate_mfc1(guest_base: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Ok(end) = (try port_bytes.checked_add_u64(addr, len)) else { return .None }
+    let g_end = guest_base + SP_LEN_MFC1
+    if addr >= g_end || end <= guest_base { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    if off < SP_DENY_HI_MFC1 && off_end > SP_DENY_LO_MFC1 { return .None }
+    .Some(backing + off)
+}
+
+priv layer MockSubpageIoMFC1(
+    guest_base: u64,
+    backing: u64,
+    stats_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_xlate_mfc1(guest_base, backing, addr, len) else { return false }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        if addr >= guest_base && addr < guest_base + SP_LEN_MFC1 {
+            port_guest_mem.GuestMemSys.wr_u64(stats_va, port_guest_mem.GuestMemSys.rd_u64(stats_va) + 1u64)
+        }
+        let .Some(tva) = sp_xlate_mfc1(guest_base, backing, addr, dst.len()) else { return false }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        if addr >= guest_base && addr < guest_base + SP_LEN_MFC1 {
+            port_guest_mem.GuestMemSys.wr_u64(stats_va + 8u64, port_guest_mem.GuestMemSys.rd_u64(stats_va + 8u64) + 1u64)
+        }
+        let .Some(tva) = sp_xlate_mfc1(guest_base, backing, addr, src.len()) else { return false }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < 0x10000u64 || max_units == 0u64 {
+            return .None
+        }
+        let g_end = guest_base + SP_LEN_MFC1
+        if addr < guest_base || addr >= g_end {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        port_guest_mem.GuestMemSys.wr_u64(stats_va, port_guest_mem.GuestMemSys.rd_u64(stats_va) + 1u64)
+        let out: Vec<u8> = []
+        let cur = addr
+        for _ in 0u64..max_units {
+            let .Some(tva) = sp_xlate_mfc1(guest_base, backing, cur, unit_bytes) else { return .None }
+            if unit_bytes == 1u64 {
+                let b = port_guest_mem.GuestMemSys.rd_u8(tva)
+                if b == 0u8 { return .Some(move out) }
+                out.push(b)
+            } else {
+                let b0 = port_guest_mem.GuestMemSys.rd_u8(tva)
+                let b1 = port_guest_mem.GuestMemSys.rd_u8(tva + 1u64)
+                if b0 == 0u8 && b1 == 0u8 { return .Some(move out) }
+                out.push(b0)
+                out.push(b1)
+            }
+            cur += unit_bytes
+        }
+        .None
+    }
+}
+
+test "win32_t3_mf_codecs_1 dispatch_va_with_host_io routes through GuestIo on PROT_NONE subpage" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_LEN_MFC1)
+        let guest_base = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let stats = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        port_guest_mem.GuestMemSys.zero(backing, span)
+        port_guest_mem.GuestMemSys.fill(backing + SP_DENY_LO_MFC1, 0xCCu8, SP_DENY_HI_MFC1 - SP_DENY_LO_MFC1)
+        port_guest_mem.GuestMemSys.zero(stats, 4096u64)
+        defer {
+            let _ = (try port_guest_mem.vm_free(stats, 4096u64)).is_ok()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guest_base, span)).is_ok()
+        }
+        let st = MfCodecs1State.new()
+        defer st.destroy()
+        let id = export_id_by_name("msdmo.dll", "DMOGuidToStrA") ?? 9999u32
+        let va = DISPATCH_BASE + id.to_u64() * DISPATCH_STRIDE
+        provide { MockSubpageIoMFC1(guest_base, backing, stats), MfCodecs1Host.Unavailable } {
+            assert dispatch_va_with_host_io(
+                mut st, va, Win64Args.from_host_call(guest_base + 128u64, guest_base + 64u64, 0u64, 0u64, 0u64),
+            ) == .Some(S_OK.cast_unsigned().to_u64())
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 128u64) == 48u8
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 128u64 + 36u64) == 0u8
+            // GUID straddling or inside denied subpage 1 fails cleanly.
+            assert dispatch_va_with_host_io(
+                mut st, va, Win64Args.from_host_call(guest_base + 256u64, guest_base + 4088u64, 0u64, 0u64, 0u64),
+            ) == .Some(E_POINTER.cast_unsigned().to_u64())
+            assert dispatch_va_with_host_io(
+                mut st, va, Win64Args.from_host_call(guest_base + 256u64, guest_base + 4096u64, 0u64, 0u64, 0u64),
+            ) == .Some(E_POINTER.cast_unsigned().to_u64())
+            // Output buffer in denied subpage 1 fails without writing.
+            assert dispatch_va_with_host_io(
+                mut st, va, Win64Args.from_host_call(guest_base + 4096u64, guest_base + 64u64, 0u64, 0u64, 0u64),
+            ) == .Some(E_POINTER.cast_unsigned().to_u64())
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 4096u64) == 0xCCu8
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(stats) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(stats + 8u64) > 0u64
+    }
+}

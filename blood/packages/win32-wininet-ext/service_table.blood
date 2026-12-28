@@ -433,7 +433,7 @@ pub fn service_connect(
     flags: u32,
     context: u64,
     opts: ServiceConnectOpts,
-) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if service != INTERNET_SERVICE_FTP && service != INTERNET_SERVICE_GOPHER {
         let _ = service_fail(mut st, ERROR_INVALID_PARAMETER)
         return 0u64
@@ -511,7 +511,7 @@ pub fn service_read(
     out_va: u64,
     len: u32,
     count_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let .Some(sh) = st.services.handles.remove(id) else { return .None }
     let err_code = 0u32
     let updated = match sh.obj {
@@ -557,7 +557,7 @@ priv fn service_write_inner(
     id: u64,
     data_va: u64,
     len: u32,
-) -> Option<Result<u32, u32>> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Option<Result<u32, u32>> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let .Some(sh) = st.services.handles.remove(id) else { return .None }
     let res: Result<u32, u32> = .Ok(0u32)
     let abort_ftp = 0u64
@@ -637,7 +637,7 @@ pub fn service_write(
     data_va: u64,
     len: u32,
     count_va: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if !st.services.handles.contains(id) { return .None }
     if count_va == 0u64 { return .Some(service_fail(mut st, ERROR_INVALID_PARAMETER)) }
     let .Some(res) = service_write_inner(mut st, id, data_va, len) else { return .None }
@@ -658,7 +658,7 @@ pub fn service_available(
     out_va: u64,
     flags: u32,
     context: u64,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let .Some(sh) = st.services.handles.get_view(id) else { return .None }
     let res: Result<u32, u32> = match sh.obj {
         .File { proto: _, body } => {
@@ -722,7 +722,7 @@ priv fn service_set_callback(mut st: WininetExtState, id: u64, callback: u64, wi
     .Some(prev)
 }
 
-priv fn service_item_copy(item: ServiceItem, out_va: u64, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+priv fn service_item_copy(item: ServiceItem, out_va: u64, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match item {
         .Ftp(e) => ftp_entry_copy(e, out_va, wide)
         .Gopher(e) => gopher_entry_copy(e, out_va, wide)
@@ -737,7 +737,7 @@ priv fn service_listing_open(
     move items: Vec<ServiceItem>,
     out_va: u64,
     wide: bool,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if items.is_empty() { return .Err(ERROR_NO_MORE_FILES) }
     if out_va != 0u64 {
         match service_item_copy(items[0], out_va, wide) {
@@ -753,7 +753,7 @@ priv fn internet_find_next_file(
     id: u64,
     out_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let .Some(sh) = st.services.handles.remove(id) else {
         return service_fail(mut st, missing_service_handle_err(id))
     }

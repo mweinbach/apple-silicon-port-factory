@@ -27,7 +27,7 @@ priv fn handler_activate(clsid: Guid16, iid: Guid16) -> Result<u64, i32> needs {
     if p == 0u64 { .Err(E_NOINTERFACE) } else { .Ok(p) }
 }
 
-priv fn handler_wrap_stream(mut state: DshowVfw2State, obj: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_wrap_stream(mut state: DshowVfw2State, obj: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if state.avi.streams.contains(obj) { return obj }
     avi_register_stream(mut state, .Handler(obj))
 }
@@ -45,7 +45,7 @@ priv fn handler_call(
     obj: u64,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     low_i32(com_call_slot(mut state, obj, slot, a1, a2, a3, a4, a5, a6, a7) ?? i32_to_rax(E_NOTIMPL))
 }
 
@@ -54,7 +54,7 @@ priv fn handler_invoke(
     handle: u64,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = handler_get(state.avi, handle) else { return AVIERR_BADHANDLE }
     let _ = com_call_add_ref(mut state, h)
     let r = handler_call(mut state, h, slot, a1, a2, a3, a4, a5, a6, a7)
@@ -62,7 +62,7 @@ priv fn handler_invoke(
     r
 }
 
-priv fn handler_create(mut state: DshowVfw2State, out: u64, first: i64, second: i64, clsid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_create(mut state: DshowVfw2State, out: u64, first: i64, second: i64, clsid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return AVIERR_BADPARAM }
     wr_null_out(out)
     if clsid_va == 0u64 { return AVIERR_UNSUPPORTED }
@@ -80,7 +80,7 @@ priv fn handler_create(mut state: DshowVfw2State, out: u64, first: i64, second: 
     hr
 }
 
-priv fn handler_find(mut state: DshowVfw2State, handle: u64, pos: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_find(mut state: DshowVfw2State, handle: u64, pos: i32, flags: u32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = handler_get(state.avi, handle) else { return -1i32 }
     let _ = com_call_add_ref(mut state, h)
     let r = match com_call_slot(mut state, h, 5u64, i32_sext_u64(pos), flags.to_u64(), 0u64, 0u64, 0u64, 0u64, 0u64) {
@@ -91,7 +91,7 @@ priv fn handler_find(mut state: DshowVfw2State, handle: u64, pos: i32, flags: u3
     r
 }
 
-priv fn handler_check_streaming(mut state: DshowVfw2State, handle: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_check_streaming(mut state: DshowVfw2State, handle: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = handler_get(state.avi, handle) else { return .Ok(()) }
     let _ = com_call_add_ref(mut state, h)
     let res = ext_com_qi_raw(mut state, h, iid_iavi_streaming())
@@ -105,7 +105,7 @@ priv fn handler_check_streaming(mut state: DshowVfw2State, handle: u64) -> Resul
     }
 }
 
-priv fn handler_streaming(mut state: DshowVfw2State, handle: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_streaming(mut state: DshowVfw2State, handle: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = handler_get(state.avi, handle) else { return AVIERR_BADHANDLE }
     let _ = com_call_add_ref(mut state, h)
     let res = ext_com_qi_raw(mut state, h, iid_iavi_streaming())
@@ -120,7 +120,7 @@ priv fn handler_streaming(mut state: DshowVfw2State, handle: u64, slot: u64, a1:
     }
 }
 
-priv fn handler_read_raw_header(mut state: DshowVfw2State, obj: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_read_raw_header(mut state: DshowVfw2State, obj: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let buf = scratch_alloc(mut state, 204u64)
     if buf == 0u64 { return .Err(AVIERR_MEMORY) }
     let hr = handler_call(mut state, obj, 4u64, buf, 204u64, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -156,7 +156,7 @@ priv fn handler_decode_header(raw: [u8]) -> AviStreamData {
     s
 }
 
-priv fn handler_info(mut state: DshowVfw2State, handle: u64, out: u64, cap: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_info(mut state: DshowVfw2State, handle: u64, out: u64, cap: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = handler_get(state.avi, handle) else { return AVIERR_BADHANDLE }
     let _ = com_call_add_ref(mut state, h)
     let r = if wide {
@@ -181,7 +181,7 @@ priv fn handler_info(mut state: DshowVfw2State, handle: u64, out: u64, cap: i32,
     r
 }
 
-priv fn handler_read_stream_header(mut state: DshowVfw2State, handle: u64) -> Option<AviStreamData> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_read_stream_header(mut state: DshowVfw2State, handle: u64) -> Option<AviStreamData> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if avi_native_stream(state.avi, handle) is .Some((fid, sidx, _)) {
         if state.avi.file_states.get_view(fid) is .Some(fs) {
             if sidx < fs.streams.len() { return .Some(clone_stream_data(fs.streams[sidx])) }
@@ -202,7 +202,7 @@ priv fn handler_snapshot(
     mut state: DshowVfw2State,
     handle: u64,
     selection: Option<(i32, i32)>,
-) -> Result<(AviStreamData, Vec<AviChunk>), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> Result<(AviStreamData, Vec<AviChunk>), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = handler_get(state.avi, handle) else { return .Err(AVIERR_BADHANDLE) }
     let _ = com_call_add_ref(mut state, h)
     let hraw = match handler_read_raw_header(mut state, h) {
@@ -350,7 +350,7 @@ priv fn handler_snapshot(
     }
 }
 
-priv fn handler_frame_reader(mut state: DshowVfw2State, handle: u64, wanted: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn handler_frame_reader(mut state: DshowVfw2State, handle: u64, wanted: u64) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = handler_get(state.avi, handle) else { return 0u64 }
     let _ = com_call_add_ref(mut state, h)
     let q = ext_com_qi_raw(mut state, h, iid_iget_frame())
@@ -388,7 +388,7 @@ priv fn custom_file_get(avi: AviState, file: u64) -> Option<u64> {
     }
 }
 
-priv fn custom_file_load_class(mut state: DshowVfw2State, name: str, mode: u32, class: Guid16) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn custom_file_load_class(mut state: DshowVfw2State, name: str, mode: u32, class: Guid16) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let file = match handler_activate(class, iid_iavi_file()) {
         .Ok(v) => v
         .Err(hr) => { return .Err(hr) }
@@ -411,7 +411,7 @@ priv fn custom_file_load_class(mut state: DshowVfw2State, name: str, mode: u32, 
     } else { .Ok(file) }
 }
 
-priv fn custom_file_open(mut state: DshowVfw2State, name: str, mode: u32, class: Guid16) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn custom_file_open(mut state: DshowVfw2State, name: str, mode: u32, class: Guid16) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let file = match custom_file_load_class(mut state, name, mode, class) {
         .Ok(v) => v
         .Err(hr) => { return .Err(hr) }
@@ -419,7 +419,7 @@ priv fn custom_file_open(mut state: DshowVfw2State, name: str, mode: u32, class:
     .Ok(avi_register_file(mut state, .Handler(file)))
 }
 
-priv fn custom_file_invoke(mut state: DshowVfw2State, file: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn custom_file_invoke(mut state: DshowVfw2State, file: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = custom_file_get(state.avi, file) else { return AVIERR_BADHANDLE }
     let _ = com_call_add_ref(mut state, h)
     let r = handler_call(mut state, h, slot, a1, a2, a3, 0u64, 0u64, 0u64, 0u64)
@@ -427,7 +427,7 @@ priv fn custom_file_invoke(mut state: DshowVfw2State, file: u64, slot: u64, a1: 
     r
 }
 
-priv fn custom_file_persist(mut state: DshowVfw2State, file: u64, slot: u64, a1: u64, a2: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn custom_file_persist(mut state: DshowVfw2State, file: u64, slot: u64, a1: u64, a2: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = custom_file_get(state.avi, file) else { return AVIERR_BADHANDLE }
     let _ = com_call_add_ref(mut state, h)
     let q = ext_com_qi_raw(mut state, h, iid_ipersist_file())
@@ -442,7 +442,7 @@ priv fn custom_file_persist(mut state: DshowVfw2State, file: u64, slot: u64, a1:
     }
 }
 
-priv fn custom_file_info(mut state: DshowVfw2State, file: u64, out: u64, cap: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn custom_file_info(mut state: DshowVfw2State, file: u64, out: u64, cap: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = custom_file_get(state.avi, file) else { return AVIERR_BADHANDLE }
     let _ = com_call_add_ref(mut state, h)
     let r = if wide {
@@ -473,7 +473,7 @@ priv fn custom_file_info(mut state: DshowVfw2State, file: u64, out: u64, cap: i3
     r
 }
 
-priv fn custom_file_stream(mut state: DshowVfw2State, file: u64, out: u64, kind: u32, ordinal: i32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn custom_file_stream(mut state: DshowVfw2State, file: u64, out: u64, kind: u32, ordinal: i32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = custom_file_get(state.avi, file) else { return AVIERR_BADHANDLE }
     if out == 0u64 { return AVIERR_BADPARAM }
     wr_null_out(out)
@@ -490,7 +490,7 @@ priv fn custom_file_stream(mut state: DshowVfw2State, file: u64, out: u64, kind:
     hr
 }
 
-priv fn custom_file_create_stream(mut state: DshowVfw2State, file: u64, out: u64, info: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn custom_file_create_stream(mut state: DshowVfw2State, file: u64, out: u64, info: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(h) = custom_file_get(state.avi, file) else { return AVIERR_BADHANDLE }
     let conv_va: u64 = 0u64
     let input = if wide {
@@ -539,7 +539,7 @@ priv fn custom_file_save(
     streams: Vec<AviStreamData>,
     chunks: Vec<AviChunk>,
     layout: AviLayout,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let largest: u64 = 0u64
     for i in 0u64..streams.len() {
         let .Some(end) = checked_add32(streams[i].dw_start, streams[i].dw_length) else { return .Err(AVIERR_BADSIZE) }
@@ -691,7 +691,7 @@ priv fn persist_supported(avi: AviState, this: u64, iid: Guid16) -> bool {
     }
 }
 
-priv fn avi_query_file(mut state: DshowVfw2State, this: u64, riid: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn avi_query_file(mut state: DshowVfw2State, this: u64, riid: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     wr_null_out(out)
     let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
@@ -705,7 +705,7 @@ priv fn avi_query_file(mut state: DshowVfw2State, this: u64, riid: u64, out: u64
     S_OK
 }
 
-priv fn avi_query_stream(mut state: DshowVfw2State, this: u64, riid: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn avi_query_stream(mut state: DshowVfw2State, this: u64, riid: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if out == 0u64 { return E_POINTER }
     wr_null_out(out)
     let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
@@ -730,7 +730,7 @@ priv fn avi_query_stream(mut state: DshowVfw2State, this: u64, riid: u64, out: u
     S_OK
 }
 
-priv fn avi_delete_samples(mut state: DshowVfw2State, this: u64, at: i32, len: i32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn avi_delete_samples(mut state: DshowVfw2State, this: u64, at: i32, len: i32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if at < 0i32 || len < 0i32 { return AVIERR_BADPARAM }
     let .Some((fid, sidx, _)) = avi_native_stream(state.avi, this) else {
         return handler_invoke(mut state, this, 10u64, i32_sext_u64(at), i32_sext_u64(len), 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -774,7 +774,7 @@ priv fn avi_delete_samples(mut state: DshowVfw2State, this: u64, at: i32, len: i
     r
 }
 
-priv fn avi_delete_stream(mut state: DshowVfw2State, this: u64, kind: u32, ordinal: i32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn avi_delete_stream(mut state: DshowVfw2State, this: u64, kind: u32, ordinal: i32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if ordinal < 0i32 { return AVIERR_BADPARAM }
     let .Some(fid) = avi_file_for(state.avi, this) else {
         return custom_file_invoke(mut state, this, 9u64, kind.to_u64(), i32_sext_u64(ordinal), 0u64)
@@ -847,7 +847,7 @@ priv fn avi_delete_stream(mut state: DshowVfw2State, this: u64, kind: u32, ordin
     AVIERR_OK
 }
 
-priv fn persist_save(mut state: DshowVfw2State, base: u64, name_va: u64, remember: i32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn persist_save(mut state: DshowVfw2State, base: u64, name_va: u64, remember: i32) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(fid) = avi_file_for(state.avi, base) else {
         return custom_file_persist(mut state, base, 6u64, name_va, i32_sext_u64(remember))
     }
@@ -936,7 +936,7 @@ priv fn persist_save(mut state: DshowVfw2State, base: u64, name_va: u64, remembe
     S_OK
 }
 
-pub fn dispatch_avi_com_slot(mut state: DshowVfw2State, slot: u32, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+pub fn dispatch_avi_com_slot(mut state: DshowVfw2State, slot: u32, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let s = slot.to_u64()
     if s < COM_AVI_PERSIST_OFF {
         let r: u64 = match slot {

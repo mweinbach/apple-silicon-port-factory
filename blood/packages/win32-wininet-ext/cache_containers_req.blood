@@ -182,7 +182,7 @@ priv fn create_url_cache_container(
     buf_va: u64,
     size_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if options != 0u32 || buf_va != 0u64 || size_va != 0u64 {
         return fail_err(ERROR_INVALID_PARAMETER)
     }
@@ -256,7 +256,7 @@ priv fn delete_url_cache_container(
     name_va: u64,
     options: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let name = match guest_text(name_va, wide) {
         .Ok(s) => move s
         .Err(e) => return fail_err(e)
@@ -311,7 +311,7 @@ priv fn cont_cursor_next(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if cur.next >= cur.entries.len() { return .Err(ERROR_NO_MORE_ITEMS) }
     let item = cache_container_dup(cur.entries[cur.next])
@@ -341,7 +341,7 @@ priv fn find_first_url_cache_container(
     size_va: u64,
     options: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if modified_va == 0u64 || size_va == 0u64 || (options & (0xFFFF_FFFFu32 ^ 1u32)) != 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -372,7 +372,7 @@ priv fn find_next_url_cache_container(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(cur) = st.cache.cont_enums.remove(handle) else {
         return fail_err(ERROR_INVALID_HANDLE)
     }
@@ -389,7 +389,7 @@ priv fn get_url_cache_header_data(
     st: WininetExtState,
     index: u32,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if index >= 32u32 || value_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let _ = guest_wr_u32(value_va, st.cache.containers.data[index.to_u64()])
     WIN32_TRUE
@@ -413,7 +413,7 @@ priv fn increment_url_cache_header_data(
     mut st: WininetExtState,
     index: u32,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if index >= 32u32 || value_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let idx = index.to_u64()
     if idx == HDR_IDX_TARGET || idx == HDR_IDX_MESSAGE || idx == HDR_IDX_FILTER {
@@ -548,7 +548,7 @@ priv fn load_url_cache_content(mut st: WininetExtState) -> i32 needs { port_gues
     cache_result(cache_load_inner(mut st))
 }
 
-priv fn run_once_url_cache(mut st: WininetExtState, cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+priv fn run_once_url_cache(mut st: WininetExtState, cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if cmd_va != 0u64 && (guest_rd_u8(cmd_va) ?? 0u8) != 0u8 {
         return ERROR_NOT_SUPPORTED
     }
@@ -561,7 +561,7 @@ priv fn run_once_url_cache(mut st: WininetExtState, cmd_va: u64) -> u32 needs { 
 priv fn update_url_cache_content_path(
     mut st: WininetExtState,
     path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let path = match guest_text(path_va, false) {
         .Ok(s) => move s
         .Err(e) => return fail_err(e)
@@ -573,7 +573,7 @@ priv fn update_url_cache_content_path(
     cache_result(cache_load_inner(mut st))
 }
 
-priv fn delete_ie3_cache(cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+priv fn delete_ie3_cache(cmd_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if cmd_va != 0u64 && (guest_rd_u8(cmd_va) ?? 0u8) != 0u8 {
         return ERROR_NOT_SUPPORTED
     }
@@ -886,7 +886,7 @@ priv fn internet_lock_request_file(
     mut st: WininetExtState,
     request: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     if !is_accessible(out_va, 8u64, true) { return fail_err(ERROR_NOACCESS) }
     let lease_res: Result<u64, u32> = match WininetExtHost.request_cache_lease_id(request) {
@@ -1192,7 +1192,7 @@ priv fn force_nexus_lookup_inner(
     nr_va: u64,
     realm_va: u64,
     nc_va: u64,
-) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let cached = match cached_response_open(mut st, NEXUS_URL) {
         .Ok(c) => move c
         .Err(e) => return .Err(e)
@@ -1319,7 +1319,7 @@ priv fn force_nexus_lookup_ex_w(
     nr_va: u64,
     realm_va: u64,
     nc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_error()
     let res = force_nexus_lookup_inner(mut st, reg_va, nr_va, realm_va, nc_va)
     set_last_error(saved)

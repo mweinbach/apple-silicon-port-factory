@@ -27,7 +27,7 @@ pub fn create_a_record(
     ttl: u32,
     charset: u32,
     reserved_flag: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rec = alloc_record_raw(mut st, 4u64)
     if rec == 0u64 { return 0u64 }
     let pname = alloc_str_charset(mut st, name, charset)
@@ -55,7 +55,7 @@ pub fn create_aaaa_record(
     ttl: u32,
     charset: u32,
     reserved_flag: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rec = alloc_record_raw(mut st, 16u64)
     if rec == 0u64 { return 0u64 }
     let pname = alloc_str_charset(mut st, name, charset)
@@ -85,7 +85,7 @@ pub fn create_cname_record(
     ttl: u32,
     charset: u32,
     reserved_flag: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let rec = alloc_record_raw(mut st, 8u64)
     if rec == 0u64 { return 0u64 }
     let pname = alloc_str_charset(mut st, name, charset)
@@ -116,7 +116,7 @@ pub fn create_cname_record(
 pub fn checked_record_bounded(
     base: u64,
     capacity: u64,
-) -> Option<RecordView> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Option<RecordView> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if capacity < DNS_RECORD_HEADER_SIZE { return .None }
     let available = capacity - DNS_RECORD_HEADER_SIZE
     if base == 0u64 || !guest_ok(base, DNS_RECORD_HEADER_SIZE, false) { return .None }
@@ -164,13 +164,13 @@ pub fn checked_record_bounded(
     .Some(RecordView { base, header, inline_len })
 }
 
-pub fn checked_record(base: u64) -> Option<RecordView> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn checked_record(base: u64) -> Option<RecordView> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     checked_record_bounded(base, std.u64.MAX)
 }
 
 pub fn checked_record_set(
     start: u64,
-) -> Option<Vec<RecordView>> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Option<Vec<RecordView>> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let known: Set<u64> = Set.new()
     let records: Vec<RecordView> = []
     let base = start
@@ -188,21 +188,33 @@ pub fn checked_record_set(
 // Record comparison (`DnsRecordCompare`, `compare_records`)
 // ---------------------------------------------------------------------------
 
-priv fn eq_guest_bytes(a: u64, b: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn eq_guest_bytes(a: u64, b: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
-    match (try port_guest_mem.cmp(a, b, len)) {
-        .Ok(v) => v == 0i32
-        .Err(_) => false
+    if a == 0u64 || b == 0u64 { return false }
+    let ba: [u8; 4096] = [0u8; 4096]
+    let bb: [u8; 4096] = [0u8; 4096]
+    let off: u64 = 0u64
+    while off < len {
+        let step = std.num.min(len - off, 4096u64)
+        let .Some(pa) = checked_add_u64(a, off) else { return false }
+        let .Some(pb) = checked_add_u64(b, off) else { return false }
+        if !win32_rt_base.GuestIo.read_into(pa, mut ba[0u64..step]) { return false }
+        if !win32_rt_base.GuestIo.read_into(pb, mut bb[0u64..step]) { return false }
+        for i in 0u64..step {
+            if ba[i] != bb[i] { return false }
+        }
+        off += step
     }
+    true
 }
 
-priv fn eq_inline_bytes(r1: u64, r2: u64, data_len: u64, offset: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn eq_inline_bytes(r1: u64, r2: u64, data_len: u64, offset: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(end) = checked_add_u64(offset, len) else { return false }
     if end > data_len { return false }
     eq_guest_bytes(r1 + DNS_RECORD_HEADER_SIZE + offset, r2 + DNS_RECORD_HEADER_SIZE + offset, len)
 }
 
-priv fn eq_opt_ptr_bytes(p1: u64, p2: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+priv fn eq_opt_ptr_bytes(p1: u64, p2: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if p1 == 0u64 || p2 == 0u64 || !guest_ok(p1, len, false) || !guest_ok(p2, len, false) {
         return false
@@ -214,7 +226,7 @@ pub fn compare_records(
     first: RecordView,
     second: RecordView,
     as_set: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let r1 = first.base
     let r2 = second.base
     let h1 = first.header
@@ -240,7 +252,7 @@ pub fn compare_record_rdata(
     cs2: u32,
     wt: u16,
     data_len: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if wt == DNS_TYPE_A {
         return data_len >= 4u64 && rd_data_u32(r1, 0u64) == rd_data_u32(r2, 0u64)
     }
@@ -393,7 +405,7 @@ pub fn compare_record_rdata(
 pub fn dns_record_compare(
     r1: u64,
     r2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(first) = checked_record(r1) else { return 0u32 }
     let .Some(second) = checked_record(r2) else { return 0u32 }
     bool_to_u32(compare_records(first, second, false))
@@ -408,14 +420,18 @@ pub fn copy_record(
     view: RecordView,
     char_set_in: u32,
     char_set_out: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let src = view.base
     let src_hdr = view.header
     let data_bytes = view.inline_len
     let copy_len = DNS_RECORD_HEADER_SIZE + data_bytes
     let dst = alloc_record_raw(mut st, data_bytes)
     if dst == 0u64 { return 0u64 }
-    let _ = (try port_guest_mem.copy(dst, src, copy_len)).is_ok()
+    if copy_len > 0u64 {
+        if win32_rt_base.read_bytes_io(src, copy_len) is .Some(raw) {
+            let _ = win32_rt_base.write_bytes_io(dst, raw.view_of())
+        }
+    }
 
     let src_cs = flags_charset(src_hdr.flags)
     let in_cs = if is_valid_explicit_charset(src_cs) { src_cs } else { char_set_in }
@@ -505,7 +521,7 @@ pub fn dns_record_copy_ex(
     src: u64,
     char_set_in: u32,
     char_set_out: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(view) = checked_record(src) else { return 0u64 }
     copy_record(mut st, view, char_set_in, char_set_out)
 }
@@ -515,7 +531,7 @@ pub fn dns_record_set_copy_ex(
     src_set: u64,
     char_set_in: u32,
     char_set_out: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let head = 0u64
     let tail = 0u64
     let .Some(records) = checked_record_set(src_set) else { return 0u64 }
@@ -537,7 +553,7 @@ pub fn dns_record_set_copy_ex(
 pub fn dns_allocate_record(
     mut st: DnsapiExtState,
     w_buffer_length: u16,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let size = max_u64(DNS_RECORD_HEADER_SIZE + w_buffer_length.to_u64(), DNS_RECORD_MIN_SIZE)
     let rec = custom_allocate(mut st, size, false, 0u64)
     if rec == 0u64 {
@@ -563,7 +579,7 @@ priv fn dns_record_list_free_split(
     list: u64,
     free_type: u32,
     defer_custom: bool,
-) -> Vec<CustomBlock> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Vec<CustomBlock> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let deferred: Vec<CustomBlock> = []
     if list == 0u64 { return move deferred }
     if free_type == DNS_FREE_RECORD_LIST {
@@ -650,7 +666,7 @@ pub fn dns_record_list_free_internal(
     mut st: DnsapiExtState,
     list: u64,
     free_type: u32,
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let _ = dns_record_list_free_split(mut st, list, free_type, false)
 }
 
@@ -658,7 +674,7 @@ pub fn dns_free(
     mut st: DnsapiExtState,
     data: u64,
     free_type: u32,
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     dns_record_list_free_internal(mut st, data, free_type)
 }
 
@@ -669,7 +685,7 @@ pub fn dns_free(
 priv fn views_contain(
     other: [RecordView],
     needle: RecordView,
-) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     for i in 0u64..other.len() {
         if compare_records(needle, other[i], true) { return true }
     }
@@ -682,7 +698,7 @@ pub fn dns_record_set_compare(
     set2: u64,
     diff1: u64,
     diff2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if (diff1 != 0u64 && !guest_ok(diff1, 8u64, true)) || (diff2 != 0u64 && !guest_ok(diff2, 8u64, true)) {
         return 0u32
     }
@@ -733,7 +749,7 @@ pub fn dns_record_set_compare(
     bool_to_u32(equal)
 }
 
-pub fn dns_record_set_detach(set: u64) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn dns_record_set_detach(set: u64) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let .Some(records) = checked_record_set(set) else { return 0u64 }
     let n = records.len()
     if n < 2u64 { return 0u64 }
@@ -752,7 +768,7 @@ priv fn service_copy_addr(
     mut st: DnsapiExtState,
     src: u64,
     bytes: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if src == 0u64 { return .Ok(0u64) }
     if !guest_ok(src, bytes, false) { return .Err(ERR_INVALID_PARAMETER) }
     let .Some(raw) = guest_rd_bytes(src, bytes) else { return .Err(ERR_INVALID_PARAMETER) }
@@ -765,7 +781,7 @@ priv fn service_copy_addr(
 priv fn service_copy_name(
     mut st: DnsapiExtState,
     src: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if src == 0u64 { return .Ok(0u64) }
     let units = match guest_rd_wstr_units(src, DEFAULT_MAX_STR_LEN) {
         .Ok(u) => u
@@ -797,7 +813,7 @@ pub fn dns_service_construct_instance(
     count: u32,
     keys: u64,
     values: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if count != 0u32 && (keys == 0u64 || values == 0u64) {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u64
@@ -880,7 +896,7 @@ pub fn dns_service_construct_instance(
 pub fn dns_service_copy_instance(
     mut st: DnsapiExtState,
     original: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if original == 0u64 || !guest_ok(original, DNS_SERVICE_INSTANCE_SIZE, false) {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u64
@@ -908,7 +924,7 @@ pub fn dns_service_copy_instance(
 pub fn dns_service_free_instance(
     mut st: DnsapiExtState,
     instance: u64,
-) needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if instance == 0u64 || !guest_ok(instance, DNS_SERVICE_INSTANCE_SIZE, false) { return }
     let name = guest_rd_u64(instance + 0u64) ?? 0u64
     let host = guest_rd_u64(instance + 8u64) ?? 0u64

@@ -16,7 +16,7 @@ priv const MONTHS: [str; 12] = [
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ]
 
-priv fn read_system_time(addr: u64) -> Option<SystemTime> needs { port_guest_mem.GuestMemSys } {
+priv fn read_system_time(addr: u64) -> Option<SystemTime> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, SYSTEMTIME_SIZE) { return .None }
     .Some(SystemTime {
         year: guest_rd_u16(addr + 0u64) ?? 0u16
@@ -30,7 +30,7 @@ priv fn read_system_time(addr: u64) -> Option<SystemTime> needs { port_guest_mem
     })
 }
 
-priv fn write_system_time(addr: u64, st: SystemTime) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn write_system_time(addr: u64, st: SystemTime) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, SYSTEMTIME_SIZE) { return false }
     let _ = guest_wr_u16(addr + 0u64, st.year)
     let _ = guest_wr_u16(addr + 2u64, st.month)
@@ -71,7 +71,7 @@ priv fn format_http_time(
     bytes: u32,
     wide: bool,
     winhttp: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if time_va == 0u64 || dst_va == 0u64 || fmt != 0u32 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -293,7 +293,7 @@ priv fn parse_http_time(
     time_va: u64,
     wide: bool,
     winhttp: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if src_va == 0u64 || time_va == 0u64 {
         if winhttp {
             set_last_error(ERROR_INVALID_PARAMETER)
@@ -321,7 +321,7 @@ priv fn parse_http_time(
 pub fn winhttp_time_from_system_time(
     time_va: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     format_http_time(time_va, 0u32, dst_va, 62u32, true, true)
 }
 
@@ -329,7 +329,7 @@ pub fn winhttp_time_from_system_time(
 pub fn winhttp_time_to_system_time(
     src_va: u64,
     time_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     parse_http_time(src_va, time_va, true, true)
 }
 
@@ -339,7 +339,7 @@ pub fn internet_time_from_system_time_a(
     fmt: u32,
     dst_va: u64,
     bytes: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     format_http_time(time_va, fmt, dst_va, bytes, false, false)
 }
 
@@ -349,7 +349,7 @@ pub fn internet_time_from_system_time_w(
     fmt: u32,
     dst_va: u64,
     bytes: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     format_http_time(time_va, fmt, dst_va, bytes, true, false)
 }
 
@@ -358,7 +358,7 @@ pub fn internet_time_to_system_time_a(
     src_va: u64,
     time_va: u64,
     _reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     parse_http_time(src_va, time_va, false, false)
 }
 
@@ -367,6 +367,6 @@ pub fn internet_time_to_system_time_w(
     src_va: u64,
     time_va: u64,
     _reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     parse_http_time(src_va, time_va, true, false)
 }

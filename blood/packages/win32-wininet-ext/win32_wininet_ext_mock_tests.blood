@@ -30,22 +30,22 @@ priv fn t_free(va: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = (try port_guest_mem.vm_free(va, TBUF_LEN)).is_ok()
 }
 
-priv fn t_fill(va: u64, len: u64, byte: u8) needs { port_guest_mem.GuestMemSys } {
+priv fn t_fill(va: u64, len: u64, byte: u8) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..len { let _ = guest_wr_u8(va + i, byte) }
 }
 
-priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     if !raw.is_empty() { let _ = guest_write_slice(va, raw.view_of()) }
     let _ = guest_wr_u8(va + raw.len(), 0u8)
 }
 
-priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let _ = guest_write_slice(va, raw.view_of())
 }
 
-priv fn t_rd_a(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_a(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = Vec.new()
     for i in 0u64..2048u64 {
         let b = guest_rd_u8(va + i) ?? 0u8
@@ -55,7 +55,7 @@ priv fn t_rd_a(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
     (try std.text.from_utf8(out)).ok() ?? ""
 }
 
-priv fn t_rd_w(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_w(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u8> = Vec.new()
     for i in 0u64..2048u64 {
         let u = guest_rd_u16(va + i * 2u64) ?? 0u16
@@ -71,7 +71,7 @@ priv fn t_a2(x0: u64, x1: u64) -> Win64Args { Win64Args.from_regs(x0, x1, 0u64, 
 priv fn t_a3(x0: u64, x1: u64, x2: u64) -> Win64Args { Win64Args.from_regs(x0, x1, x2, 0u64, 0u64) }
 priv fn t_a4(x0: u64, x1: u64, x2: u64, x3: u64) -> Win64Args { Win64Args.from_regs(x0, x1, x2, x3, 0u64) }
 
-priv fn t_stack(va: u64, xs: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_stack(va: u64, xs: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..xs.len() { let _ = guest_wr_u64(va + i * 8u64, xs[i]) }
     va
 }
@@ -213,7 +213,7 @@ priv fn mock_append_str(mut v: Vec<u8>, s: str) {
 
 priv layer MockWininetHost(
     move ms: std.sync.Shared<std.sync.Mutex<MockWininetState>>,
-): WininetExtHost needs { port_guest_mem.GuestMemSys } {
+): WininetExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         if !is_valid_guest_span(addr, len) { return false }
         std.sync.Shared.with_mutex(ms) { s => s.inaccessible_va == 0u64 || addr != s.inaccessible_va }

@@ -74,14 +74,14 @@ pub fn WaveFormat.patch(f: WaveFormat, data: u32) -> Result<Vec<u8>, i32> {
     .Ok(move header)
 }
 
-priv fn wave_read_u32_attr(mut st: MfCodecs2State, mt: u64, slot: u32, key: port_bytes.Guid) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn wave_read_u32_attr(mut st: MfCodecs2State, mt: u64, slot: u32, key: port_bytes.Guid) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match com_attr_get_u32_hr(mut st, mt, slot, key) {
         .Ok(v) => .Ok(.Some(v))
         .Err(hr) => if hr == MF_E_ATTRIBUTENOTFOUND { .Ok(.None) } else { .Err(MF_E_INVALIDMEDIATYPE) }
     }
 }
 
-priv fn wave_required_u32(mut st: MfCodecs2State, mt: u64, key: port_bytes.Guid) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn wave_required_u32(mut st: MfCodecs2State, mt: u64, key: port_bytes.Guid) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match wave_read_u32_attr(mut st, mt, 7u32, key) {
         .Ok(.Some(v)) => if v == 0u32 { .Err(MF_E_INVALIDMEDIATYPE) } else { .Ok(v) }
         .Ok(.None) => .Err(MF_E_INVALIDMEDIATYPE)
@@ -92,7 +92,7 @@ priv fn wave_required_u32(mut st: MfCodecs2State, mt: u64, key: port_bytes.Guid)
 priv fn wave_prepare_format(
     mut st: MfCodecs2State,
     source: u64,
-) -> Result<(u64, WaveFormat), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> Result<(u64, WaveFormat), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let mt = match copy_mf_media_type(mut st, source) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -252,7 +252,7 @@ pub struct SrcSnkHandlerObj {
 // `sink_io` helpers (`IMFByteStream` & `IMFSample` synchronous I/O)
 // ---------------------------------------------------------------------------
 
-priv fn bs_read_all(mut st: MfCodecs2State, bs: u64, offset_in: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn bs_read_all(mut st: MfCodecs2State, bs: u64, offset_in: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     let shr = com_call_hr(mut st, bs, 7u32, [offset_in])
     if shr < 0 { return .Err(shr) }
@@ -276,7 +276,7 @@ priv fn bs_read_all(mut st: MfCodecs2State, bs: u64, offset_in: u64, len: u64) -
     .Ok(move out)
 }
 
-priv fn bs_write_all(mut st: MfCodecs2State, bs: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn bs_write_all(mut st: MfCodecs2State, bs: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if data.len() == 0u64 { return S_OK }
     let .Some(sc) = scratch_alloc(mut st, 8u64 + data.len()) else { return E_OUTOFMEMORY }
     let buf_va = sc + 8u64
@@ -296,7 +296,7 @@ priv fn bs_write_all(mut st: MfCodecs2State, bs: u64, data: [u8]) -> i32 needs {
     S_OK
 }
 
-priv fn bs_get_pos(mut st: MfCodecs2State, bs: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn bs_get_pos(mut st: MfCodecs2State, bs: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(sc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_hr(mut st, bs, 6u32, [sc])
     let pos = guest_rd_u64(sc) ?? 0u64
@@ -304,11 +304,11 @@ priv fn bs_get_pos(mut st: MfCodecs2State, bs: u64) -> Result<u64, i32> needs { 
     if hr < 0 { .Err(hr) } else { .Ok(pos) }
 }
 
-priv fn bs_set_pos(mut st: MfCodecs2State, bs: u64, pos: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn bs_set_pos(mut st: MfCodecs2State, bs: u64, pos: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     com_call_hr(mut st, bs, 7u32, [pos])
 }
 
-priv fn read_sample_bytes_strict(mut st: MfCodecs2State, sample: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn read_sample_bytes_strict(mut st: MfCodecs2State, sample: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if sample == 0u64 { return .Err(E_POINTER) }
     let .Some(sc) = scratch_alloc(mut st, 24u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_hr(mut st, sample, 41u32, [sc])
@@ -353,7 +353,7 @@ priv fn wave_run_op(
     id: u32,
     op: WaveOpKind,
     sample_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.wave_sinks.remove(id) else { return .Err(E_INVALIDARG) }
     if (o.flags & SINK_SHUT_DOWN) != 0u32 {
         st.wave_sinks.insert(id, move o)
@@ -439,7 +439,7 @@ priv fn wave_write_body(
     op: WaveOpKind,
     blen: u32,
     move sample_opt: Option<Vec<u8>>,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(new_data) = checked_add32(w.data, blen) else { return .Err(MF_E_OUT_OF_RANGE) }
     let size = match fmt.riff_size(new_data) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let pos = match bs_get_pos(mut st, bs) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -491,7 +491,7 @@ priv fn create_owned_async_result(
     status_hr: i32,
     is_handler: bool,
     obj_type: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_obj_id(mut st) else { return .None }
     let .Some(base) = alloc_com_header_sized(mut st, KIND_ASYNC_RESULT, id, [VT_OWNED_ASYNC_RESULT], 64u64) else { return .None }
     for off in 1u64..8u64 { let _ = guest_wr_u64(base + off * 8u64, 0u64) }
@@ -512,7 +512,7 @@ pub fn dispatch_owned_async_result_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_ASYNC_RESULT) else {
         if slot == 1u32 || slot == 2u32 || slot == 7u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -587,7 +587,7 @@ pub fn dispatch_owned_async_result_slot(
 // WAVE Media Sink (5 views: sink=0, events=8, clock=16, th=24, stream=32)
 // ---------------------------------------------------------------------------
 
-priv fn wave_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64, is_stream: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wave_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64, is_stream: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid(riid) else { return E_POINTER }
@@ -616,7 +616,7 @@ priv fn wave_add_ref(mut st: MfCodecs2State, id: u32) -> u64 {
     r.to_u64()
 }
 
-priv fn wave_release(mut st: MfCodecs2State, id: u32) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn wave_release(mut st: MfCodecs2State, id: u32) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.wave_sinks.remove(id) else { return 0u64 }
     if o.refs > 1u32 {
         o.refs -= 1u32
@@ -637,7 +637,7 @@ priv fn wave_is_shutdown(st: MfCodecs2State, id: u32) -> bool {
     if st.wave_sinks.get_view(id) is .Some(o) { (o.flags & SINK_SHUT_DOWN) != 0u32 } else { true }
 }
 
-priv fn wave_queue_stream_event(mut st: MfCodecs2State, id: u32, met: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn wave_queue_stream_event(mut st: MfCodecs2State, id: u32, met: u32) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.wave_sinks.remove(id) else { return E_INVALIDARG }
     if (o.flags & SINK_SHUT_DOWN) != 0u32 {
         st.wave_sinks.insert(id, move o)
@@ -662,7 +662,7 @@ priv fn wave_queue_stream_event(mut st: MfCodecs2State, id: u32, met: u32) -> i3
     out
 }
 
-priv fn wave_set_presentation_clock(mut st: MfCodecs2State, e: ComEntry, clock: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn wave_set_presentation_clock(mut st: MfCodecs2State, e: ComEntry, clock: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.wave_sinks.remove(e.id) else { return E_INVALIDARG }
     if (o.flags & SINK_SHUT_DOWN) != 0u32 { st.wave_sinks.insert(e.id, move o); return MF_E_SHUTDOWN }
     if o.clock_changing { st.wave_sinks.insert(e.id, move o); return MF_E_INVALIDREQUEST }
@@ -707,7 +707,7 @@ priv fn wave_set_presentation_clock(mut st: MfCodecs2State, e: ComEntry, clock: 
     }
 }
 
-pub fn dispatch_wave_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_wave_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if slot == 4u32 { write_null_out(a.r9) }
     let .Some(e) = lookup_com(st, a.rcx, KIND_WAVE_SINK) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
@@ -819,7 +819,7 @@ pub fn dispatch_wave_sink_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) 
     }
 }
 
-pub fn dispatch_wave_events_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_wave_events_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_WAVE_SINK) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -837,7 +837,7 @@ pub fn dispatch_wave_events_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args
     }
 }
 
-pub fn dispatch_wave_clock_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_wave_clock_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_WAVE_SINK) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -858,7 +858,7 @@ pub fn dispatch_wave_clock_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args)
     }
 }
 
-priv fn wave_th_is_supported(mut st: MfCodecs2State, id: u32, media: u64, closest: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn wave_th_is_supported(mut st: MfCodecs2State, id: u32, media: u64, closest: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     write_null_out(closest)
     let .Some(ov) = st.wave_sinks.get_view(id) else { return E_INVALIDARG }
     if (ov.flags & SINK_SHUT_DOWN) != 0u32 { return MF_E_STREAMSINK_REMOVED }
@@ -871,7 +871,7 @@ priv fn wave_th_is_supported(mut st: MfCodecs2State, id: u32, media: u64, closes
     if WaveFormat.eq_fmt(expected, cand_fmt) { S_OK } else { MF_E_INVALIDMEDIATYPE }
 }
 
-priv fn wave_th_get_current(mut st: MfCodecs2State, id: u32, pp_mt: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn wave_th_get_current(mut st: MfCodecs2State, id: u32, pp_mt: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if pp_mt == 0u64 { return E_POINTER }
     write_null_out(pp_mt)
     let .Some(ov) = st.wave_sinks.get_view(id) else { return E_INVALIDARG }
@@ -883,7 +883,7 @@ priv fn wave_th_get_current(mut st: MfCodecs2State, id: u32, pp_mt: u64) -> i32 
     }
 }
 
-pub fn dispatch_wave_th_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_wave_th_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_WAVE_SINK) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -917,7 +917,7 @@ pub fn dispatch_wave_th_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) ->
     }
 }
 
-pub fn dispatch_wave_stream_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_wave_stream_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_WAVE_SINK) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -999,7 +999,7 @@ priv fn convert_avi_track(
     mut st: MfCodecs2State,
     id: u32,
     move track: HostAviTrack,
-) -> Result<HostIndexedStream, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> Result<HostIndexedStream, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let fcc_auds = make_fourcc(97u8, 117u8, 100u8, 115u8)
     let fcc_vids = make_fourcc(118u8, 105u8, 100u8, 115u8)
     let mt = match unwrap_host_ptr(MfCodecs2Host.mf_create_media_type()) {
@@ -1056,7 +1056,7 @@ priv fn convert_avi_track(
 }
 
 /// Public helper mirroring `mfsrcsnk::open_avi_stream` for host wiring.
-pub fn open_avi_stream(mut st: MfCodecs2State, stream: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn open_avi_stream(mut st: MfCodecs2State, stream: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if stream == 0u64 { return .Err(E_POINTER) }
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return .Err(E_OUTOFMEMORY) }
     let chr = com_call_hr(mut st, stream, 3u32, [sc])
@@ -1107,7 +1107,7 @@ pub fn open_avi_stream(mut st: MfCodecs2State, stream: u64) -> Result<u64, i32> 
     res
 }
 
-pub fn dispatch_srcsnk_handler_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_srcsnk_handler_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SRCSNK_HANDLER) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -1205,7 +1205,7 @@ pub fn dispatch_srcsnk_handler_slot(mut st: MfCodecs2State, slot: u32, a: Win64A
     }
 }
 
-priv fn create_srcsnk_plugin(mut st: MfCodecs2State, kind: HandlerKind, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn create_srcsnk_plugin(mut st: MfCodecs2State, kind: HandlerKind, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid(riid) else { return E_POINTER }
@@ -1228,7 +1228,7 @@ priv fn create_srcsnk_plugin(mut st: MfCodecs2State, kind: HandlerKind, riid: u6
 // `SrcSnkFactory` (`IClassFactory` + `IMFSinkClassFactory`) & DLL exports
 // ---------------------------------------------------------------------------
 
-priv fn ssf_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ssf_qi(mut st: MfCodecs2State, e: ComEntry, riid: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid(riid) else { return E_POINTER }
@@ -1258,7 +1258,7 @@ priv fn ssf_release(mut st: MfCodecs2State, id: u32) -> u64 needs { port_guest_m
     else { free_com_header(mut st, f.base, 2u32); 0u64 }
 }
 
-pub fn dispatch_srcsnk_cf_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_srcsnk_cf_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if slot == 4u32 {
         if a.i32(1u64) != 0i32 { st.srcsnk_server_locks += 1u64 }
         else if st.srcsnk_server_locks > 0u64 { st.srcsnk_server_locks -= 1u64 }
@@ -1289,7 +1289,7 @@ pub fn dispatch_srcsnk_cf_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) 
     }
 }
 
-pub fn dispatch_srcsnk_scf_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+pub fn dispatch_srcsnk_scf_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_SRCSNK_FACTORY) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -1312,7 +1312,7 @@ pub fn srcsnk_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }
@@ -1354,7 +1354,7 @@ pub fn mf_create_wave_media_sink(
     p_bs: u64,
     p_audio_mt: u64,
     pp_sink: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     write_null_out(pp_sink)
     if p_bs == 0u64 || p_audio_mt == 0u64 || pp_sink == 0u64 { return E_POINTER }
     let .Some(sc) = scratch_alloc(mut st, 8u64) else { return E_OUTOFMEMORY }

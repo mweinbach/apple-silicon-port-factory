@@ -19,21 +19,21 @@ priv const MK_MEDIASRC: u64 = 8u64
 priv const MK_DXGIDM: u64 = 9u64
 priv const MK_DMOBUF: u64 = 11u64
 
-priv fn mk_rd(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_rd(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(cfg + off) ?? 0u64
 }
 
-priv fn mk_wr(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn mk_wr(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u64(cfg + off, v)
 }
 
-priv fn mk_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_inc(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = mk_rd(cfg, off) + 1u64
     mk_wr(cfg, off, n)
     n
 }
 
-priv fn mk_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = mk_rd(cfg, 0x00u64)
     let sz = if bytes == 0u64 { 8u64 } else { ((bytes + 7u64) / 8u64) * 8u64 }
     let limit = cfg + 0x10000u64
@@ -43,13 +43,13 @@ priv fn mk_alloc(cfg: u64, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys
     cur
 }
 
-priv fn mk_init(cfg: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn mk_init(cfg: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero(cfg, 0x1000u64)
     mk_wr(cfg, 0x00u64, cfg + 0x1000u64)
     mk_wr(cfg, 0x20u64, 1u64)
 }
 
-priv fn mk_new_obj(cfg: u64, kind: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_new_obj(cfg: u64, kind: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = mk_alloc(cfg, size)
     if p != 0u64 {
         guest_wr_u64(p, kind)
@@ -58,11 +58,11 @@ priv fn mk_new_obj(cfg: u64, kind: u64, size: u64) -> u64 needs { port_guest_mem
     p
 }
 
-priv fn mk_new_attrs(cfg: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_new_attrs(cfg: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     mk_new_obj(cfg, MK_ATTRS, 1024u64)
 }
 
-priv fn mk_new_buf(cfg: u64, kind: u64, max_len: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_new_buf(cfg: u64, kind: u64, max_len: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = mk_new_obj(cfg, kind, 64u64)
     if p == 0u64 { return 0u64 }
     let data = mk_alloc(cfg, max_u32(max_len, 1u32).to_u64())
@@ -72,7 +72,7 @@ priv fn mk_new_buf(cfg: u64, kind: u64, max_len: u32) -> u64 needs { port_guest_
     p
 }
 
-priv fn mk_new_sample(cfg: u64, buf_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_new_sample(cfg: u64, buf_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = mk_new_obj(cfg, MK_SAMPLE, 64u64)
     if p != 0u64 {
         guest_wr_u64(p + 16u64, buf_va)
@@ -81,7 +81,7 @@ priv fn mk_new_sample(cfg: u64, buf_va: u64) -> u64 needs { port_guest_mem.Guest
     p
 }
 
-priv fn mk_attr_find(obj: u64, key: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn mk_attr_find(obj: u64, key: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cnt = guest_rd_u64(obj + 16u64) ?? 0u64
     for i in 0u64..cnt {
         let off = obj + 64u64 + i * 32u64
@@ -90,7 +90,7 @@ priv fn mk_attr_find(obj: u64, key: port_bytes.Guid) -> Option<u64> needs { port
     .None
 }
 
-priv fn mk_attr_slot(obj: u64, key: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn mk_attr_slot(obj: u64, key: port_bytes.Guid) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if mk_attr_find(obj, key) is .Some(v) { return .Some(v) }
     let cnt = guest_rd_u64(obj + 16u64) ?? 0u64
     if cnt >= 28u64 { return .None }
@@ -101,7 +101,7 @@ priv fn mk_attr_slot(obj: u64, key: port_bytes.Guid) -> Option<u64> needs { port
     .Some(off + 16u64)
 }
 
-priv fn mk_call_attrs(cfg: u64, obj: u64, slot: u32, a0: u64, a1: u64, a2: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn mk_call_attrs(cfg: u64, obj: u64, slot: u32, a0: u64, a1: u64, a2: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         7u32 => {
             let .Some(k) = guest_rd_guid(a0) else { return .Some(hr_to_rax(E_POINTER)) }
@@ -178,7 +178,7 @@ priv fn mk_call_attrs(cfg: u64, obj: u64, slot: u32, a0: u64, a1: u64, a2: u64) 
     }
 }
 
-priv layer MockHost(cfg: u64): MfCodecs3Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockHost(cfg: u64): MfCodecs3Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
         let bad = mk_rd(cfg, 0x28u64)
         addr != 0u64 && (bad == 0u64 || addr != bad) && checked_add64(addr, len).is_some()
@@ -473,12 +473,12 @@ priv layer MockHost(cfg: u64): MfCodecs3Host needs { port_guest_mem.GuestMemSys 
     fn iv50_decoder_close(_h: u64) { let _ = mk_inc(cfg, 0x80u64) }
 }
 
-priv fn t_slot_fn(obj: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_slot_fn(obj: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vt = guest_rd_u64(obj) ?? 0u64
     guest_rd_u64(vt + slot * 8u64) ?? 0u64
 }
 
-priv fn t_call(mut st: MfCodecs3State, obj: u64, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+priv fn t_call(mut st: MfCodecs3State, obj: u64, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(r) = dispatch_va_with_host(mut st, t_slot_fn(obj, slot), a) else {
         assert false
         return DispatchResult.default()
@@ -492,21 +492,21 @@ priv fn t_exp(mut st: MfCodecs3State, dll: str, name: str, a: Win64Args) -> Disp
     r
 }
 
-priv fn t_stack(base: u64, s0: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_stack(base: u64, s0: u64, s1: u64, s2: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u64(base + 0x20u64, s0)
     guest_wr_u64(base + 0x28u64, s1)
     guest_wr_u64(base + 0x30u64, s2)
     base
 }
 
-priv fn t_wstr(cfg: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(cfg: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = win32_rt_base.utf8_to_utf16le_z(text)
     let p = mk_alloc(cfg, b.len())
     guest_write_bytes(p, b.view_of())
     p
 }
 
-priv fn t_wfx_mt(cfg: u64, tag: u16, ch: u16, sr: u32, bits: u16) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wfx_mt(cfg: u64, tag: u16, ch: u16, sr: u32, bits: u16) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let align: u16 = (bits / 8u16) * ch
     let avg: u32 = sr * align.to_u32()
     let b = std.bytes.Bytes.with_capacity(18u64)
@@ -578,7 +578,7 @@ test "registry band contract and concrete preservation" {
 }
 
 test "wmasf header roundtrip timestamps and file read" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
         mk_init(cfg)
         let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
@@ -637,7 +637,7 @@ test "wmasf header roundtrip timestamps and file read" {
 }
 
 test "evr formats fp16 overlap sample lease presenter mixer and presenter2" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
         mk_init(cfg)
         let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
@@ -748,7 +748,7 @@ test "evr formats fp16 overlap sample lease presenter mixer and presenter2" {
 }
 
 test "mfmediaengine and mfplay lifecycle and xmm dispatch" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
         mk_init(cfg)
         let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
@@ -817,7 +817,7 @@ test "mfmediaengine and mfplay lifecycle and xmm dispatch" {
 }
 
 test "resampledmo wmvdecod and winegstreamer pipelines" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
         mk_init(cfg)
         let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }
@@ -907,7 +907,7 @@ test "resampledmo wmvdecod and winegstreamer pipelines" {
 }
 
 test "edge cases fail-closed host mixer passthrough dmo remix and iv50 stream change" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(cfg) = (try port_guest_mem.vm_alloc(0u64, 0x10000u64, port_guest_mem.PROT_RW, false)) else { assert false; return }
         mk_init(cfg)
         let .Ok(st) = (try MfCodecs3State.new()) else { assert false; return }

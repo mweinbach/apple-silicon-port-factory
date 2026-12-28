@@ -202,7 +202,7 @@ pub fn query_config_dword(
     adapter: u64,
     buffer: u64,
     len_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if len_va == 0u64 || !guest_ok(len_va, 4u64, true) { return ERR_INVALID_PARAMETER }
     let has_adapter = false
     let adapter_sub = ""
@@ -257,7 +257,7 @@ priv fn read_hostname_units() -> Option<Vec<u16>> needs { DnsapiExtHost } {
     if fb.is_empty() { .None } else { .Some(str_to_utf16(fb)) }
 }
 
-priv fn alloc_utf8_str_z(mut st: DnsapiExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_utf8_str_z(mut st: DnsapiExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(text)
     raw.push(0u8)
     let out = heap_alloc_zero(mut st, raw.len())
@@ -266,7 +266,7 @@ priv fn alloc_utf8_str_z(mut st: DnsapiExtState, text: str) -> u64 needs { port_
     out
 }
 
-priv fn alloc_wide_units_z(mut st: DnsapiExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_wide_units_z(mut st: DnsapiExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(np1) = checked_add_u64(units.len(), 1u64) else { return 0u64 }
     let .Some(blen) = checked_mul_u64(np1, 2u64) else { return 0u64 }
     let out = heap_alloc_zero(mut st, blen)
@@ -278,7 +278,7 @@ priv fn alloc_wide_units_z(mut st: DnsapiExtState, units: [u16]) -> u64 needs { 
     out
 }
 
-priv fn alloc_ip4_array(mut st: DnsapiExtState, ips: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_ip4_array(mut st: DnsapiExtState, ips: [u32]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(ib) = checked_mul_u64(ips.len(), 4u64) else { return 0u64 }
     let .Some(blen) = checked_add_u64(ib, 4u64) else { return 0u64 }
     let out = heap_alloc_zero(mut st, blen)
@@ -288,7 +288,7 @@ priv fn alloc_ip4_array(mut st: DnsapiExtState, ips: [u32]) -> u64 needs { port_
     out
 }
 
-pub fn dns_get_host_name_utf8(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn dns_get_host_name_utf8(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let .Some(u) = read_hostname_units() else { set_last_err(saved); return 0u64 }
     let out = alloc_utf8_str_z(mut st, utf16_to_str_lossy(u.view_of()))
@@ -296,7 +296,7 @@ pub fn dns_get_host_name_utf8(mut st: DnsapiExtState) -> u64 needs { port_guest_
     out
 }
 
-pub fn dns_get_host_name_a(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn dns_get_host_name_a(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let .Some(u) = read_hostname_units() else { set_last_err(saved); return 0u64 }
     let out = alloc_ansi_from_units(mut st, u.view_of())
@@ -304,7 +304,7 @@ pub fn dns_get_host_name_a(mut st: DnsapiExtState) -> u64 needs { port_guest_mem
     out
 }
 
-pub fn dns_get_host_name_w(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn dns_get_host_name_w(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let .Some(u) = read_hostname_units() else { set_last_err(saved); return 0u64 }
     let out = alloc_wide_units_z(mut st, u.view_of())
@@ -312,7 +312,7 @@ pub fn dns_get_host_name_w(mut st: DnsapiExtState) -> u64 needs { port_guest_mem
     out
 }
 
-pub fn dns_get_primary_domain_name_utf8(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn dns_get_primary_domain_name_utf8(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let .Some(u) = read_primary_domain_units() else { set_last_err(ERR_OUTOFMEMORY); return 0u64 }
     let out = alloc_utf8_str_z(mut st, utf16_to_str_lossy(u.view_of()))
@@ -320,7 +320,7 @@ pub fn dns_get_primary_domain_name_utf8(mut st: DnsapiExtState) -> u64 needs { p
     out
 }
 
-pub fn dns_get_primary_domain_name_w(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+pub fn dns_get_primary_domain_name_w(mut st: DnsapiExtState) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let .Some(u) = read_primary_domain_units() else { set_last_err(ERR_OUTOFMEMORY); return 0u64 }
     let out = alloc_wide_units_z(mut st, u.view_of())
@@ -389,7 +389,7 @@ priv fn flatten_adapter_pairs(max_entries: u64) -> Vec<IpMaskPair> needs { Dnsap
 pub fn dns_get_ip_address_info_list(
     mut st: DnsapiExtState,
     pp_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if pp_out == 0u64 || !guest_ok(pp_out, 8u64, true) {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u32
@@ -419,7 +419,7 @@ pub fn dns_get_ip_address_info_list(
 pub fn dns_get_ip_address_list(
     mut st: DnsapiExtState,
     pp_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if pp_out == 0u64 || !guest_ok(pp_out, 8u64, true) {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u32
@@ -518,7 +518,7 @@ priv fn collect_local_adapters_with_dns() -> Vec<LocalAdapterDns> needs { Dnsapi
 pub fn dns_get_dns_server_list(
     mut st: DnsapiExtState,
     pp_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if pp_out == 0u64 || !guest_ok(pp_out, 8u64, true) {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u32
@@ -608,7 +608,7 @@ priv fn build_search_entries(adapters: [LocalAdapterDns], primary_domain: Option
     names
 }
 
-priv fn pack_cstr_at(mut cursor: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn pack_cstr_at(mut cursor: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let start = cursor
     let raw = std.bytes.of_str(text)
     raw.push(0u8)
@@ -617,7 +617,7 @@ priv fn pack_cstr_at(mut cursor: u64, text: str) -> u64 needs { port_guest_mem.G
     start
 }
 
-priv fn pack_ips_at(mut cursor: u64, ips: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn pack_ips_at(mut cursor: u64, ips: [u32]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ips.is_empty() { return 0u64 }
     let start = cursor
     let _ = guest_wr_u32(start, low_u32(ips.len()))
@@ -629,7 +629,7 @@ priv fn pack_ips_at(mut cursor: u64, ips: [u32]) -> u64 needs { port_guest_mem.G
 priv fn alloc_search_info(
     mut st: DnsapiExtState,
     adapters: [LocalAdapterDns],
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let pd: Option<str> = match read_primary_domain_units() {
         .Some(u) => .Some(utf16_to_str_lossy(u.view_of()))
         .None => .None
@@ -659,7 +659,7 @@ priv fn alloc_search_info(
 priv fn alloc_adapter_info(
     mut st: DnsapiExtState,
     cfg: LocalAdapterDns,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let hdr_sz = 0x28u64 + cfg.servers.len() * 8u64
     let nlen = if cfg.name.is_empty() { 0u64 } else { cfg.name.len() + 1u64 }
     let dlen = match cfg.domain { .Some(d) => d.len() + 1u64, .None => 0u64 }
@@ -697,7 +697,7 @@ pub fn release_info_block(
     mut st: DnsapiExtState,
     ptr: u64,
     kind: u8,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return }
     let matches_kind = match st.info_blocks.get_view(ptr) {
         .Some(b) => b.kind == kind
@@ -725,7 +725,7 @@ pub fn release_info_block(
 
 pub fn dns_get_network_information(
     mut st: DnsapiExtState,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let adapters = collect_local_adapters_with_dns()
     if adapters.is_empty() {
@@ -777,7 +777,7 @@ pub fn dns_get_network_information(
 
 pub fn dns_get_search_information(
     mut st: DnsapiExtState,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     let adapters = collect_local_adapters_with_dns()
     if adapters.is_empty() {
@@ -803,7 +803,7 @@ priv const DNS_WINS_FLAG_INVALID: u32 = std.u32.MAX
 pub fn dns_wins_record_flag_for_string(
     pch_name: u64,
     cch_name_length: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if pch_name == 0u64 { return DNS_WINS_FLAG_INVALID }
     if cch_name_length == 0u32 {
         let .Ok(raw) = guest_rd_cstr_bytes(pch_name, 64u64) else { return DNS_WINS_FLAG_INVALID }
@@ -821,7 +821,7 @@ pub fn dns_wins_record_flag_for_string(
 pub fn dns_wins_record_flag_string(
     dw_flag: u32,
     pch_flag: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let out = std.bytes.Bytes.new()
     if (dw_flag & DNS_WINS_FLAG_SCOPE) == DNS_WINS_FLAG_SCOPE { out.push_str("SCOPE ") }
     if (dw_flag & DNS_WINS_FLAG_LOCAL) == DNS_WINS_FLAG_LOCAL { out.push_str("LOCAL ") }
@@ -845,7 +845,7 @@ pub fn dns_relational_compare_utf8(
     psz_name2: u64,
     _dw_reserved: u32,
     p_cmp_status: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if p_cmp_status == 0u64 || !guest_ok(p_cmp_status, 4u64, true) || psz_name1 == 0u64 || psz_name2 == 0u64 {
         return ERR_INVALID_DATA
     }
@@ -869,7 +869,7 @@ pub fn dns_relational_compare_w(
     psz_name2: u64,
     _dw_reserved: u32,
     p_cmp_status: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if p_cmp_status != 0u64 && !guest_ok(p_cmp_status, 4u64, true) { return ERR_INVALID_PARAMETER }
     let cmp = DNS_NAME_COMPARE_INVALID
     if psz_name1 != 0u64 && psz_name2 != 0u64 {
@@ -899,7 +899,7 @@ priv fn check_name_collision_str(
     mut st: DnsapiExtState,
     name: str,
     f_options: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let saved = get_last_err()
     if name.is_empty() || name.len() > 3u64 * DNS_MAX_NAME_LENGTH {
         set_last_err(saved)
@@ -969,7 +969,7 @@ pub fn dns_check_name_collision_utf8(
     mut st: DnsapiExtState,
     psz_name: u64,
     f_options: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if psz_name == 0u64 { return ERR_INVALID_PARAMETER }
     let bytes = match guest_rd_cstr_bytes(psz_name, DEFAULT_MAX_STR_LEN) {
         .Ok(b) => b
@@ -983,7 +983,7 @@ pub fn dns_check_name_collision_a(
     mut st: DnsapiExtState,
     psz_name: u64,
     f_options: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if psz_name == 0u64 { return ERR_INVALID_PARAMETER }
     let bytes = match guest_rd_cstr_bytes(psz_name, DEFAULT_MAX_STR_LEN) {
         .Ok(b) => b
@@ -996,7 +996,7 @@ pub fn dns_check_name_collision_w(
     mut st: DnsapiExtState,
     psz_name: u64,
     f_options: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if psz_name == 0u64 { return ERR_INVALID_PARAMETER }
     let units = match guest_rd_wstr_units(psz_name, DEFAULT_MAX_STR_LEN) {
         .Ok(u) => u

@@ -312,7 +312,7 @@ priv fn dispatch_band_0(
     mut state: NetApi32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(api_ds_enumerate_domain_trusts(a.r8, a.r9).to_u64())
         1u32 => .Some(api_ds_enumerate_domain_trusts(a.r8, a.r9).to_u64())
@@ -329,7 +329,7 @@ priv fn dispatch_band_0(
         9u32 => .Some(api_i_browser_query_other_domains(mut state, a.rcx, a.rdx, a.r8, a.r9).to_u64())
         10u32 => .Some(api_i_browser_query_statistics(mut state, a.rcx, a.rdx).to_u64())
         11u32 => .Some(api_i_browser_reset_statistics(mut state, a.rcx).to_u64())
-        12u32 => .Some(api_i_browser_server_enum(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64), a.arg(9u64), a.arg(10u64)).to_u64())
+        12u32 => .Some(api_i_browser_server_enum_io(mut state, a.rcx, a.rdx, a.r8, low_u32(a.r9), a.arg(4u64), a.u32(5u64), a.arg(6u64), a.arg(7u64), a.u32(8u64), a.arg(9u64), a.arg(10u64)).to_u64())
         13u32 => .Some(api_i_net_list_canonicalize(a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), a.arg(5u64), a.arg(6u64), a.u32(7u64), a.u32(8u64)).to_u64())
         14u32 => .Some(api_i_net_name_canonicalize(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32(4u64), a.u32(5u64)).to_u64())
         15u32 => .Some(i32_sext_rax(api_i_net_name_compare(a.rcx, a.rdx, a.r8, low_u32(a.r9), a.u32(4u64))))
@@ -410,7 +410,7 @@ priv fn dispatch_band_1(
     mut state: NetApi32CoreState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     match id {
         82u32 => .Some(api_net_server_disk_enum(mut state, a.rcx, low_u32(a.rdx), a.r8, a.arg(4u64), a.arg(5u64), a.arg(6u64)).to_u64())
         83u32 => .Some(api_net_server_enum(a.r8, a.arg(4u64), a.arg(5u64)).to_u64())
@@ -510,12 +510,13 @@ priv fn dispatch_band_1(
     }
 }
 
-/// Dispatch zero-based export slot `id` (`0..164`) using the ambient `NetApi32CoreHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch zero-based export slot `id` (`0..164`) using the ambient `NetApi32CoreHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut state: NetApi32CoreState,
     id: u32,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if id < 82u32 {
         dispatch_band_0(mut state, id, args)
@@ -526,12 +527,24 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
-/// Dispatch a default-band synthetic VA using the ambient `NetApi32CoreHost`.
-pub fn dispatch_va_with_host(
+/// Dispatch zero-based export slot `id` (`0..164`) using the ambient `NetApi32CoreHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: NetApi32CoreState,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
+}
+
+/// Dispatch a default-band synthetic VA using the ambient `NetApi32CoreHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
     mut state: NetApi32CoreState,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
     if !state.destroyed && unshadow_slot_from_va(va) is .Some(slot) {
         let r: u32 = match slot {
             0u32 => api_net_get_join_information(mut state, args.rcx, args.rdx, args.r8)
@@ -551,7 +564,35 @@ pub fn dispatch_va_with_host(
         return .Some(r.to_u64())
     }
     let .Some(id) = export_id_from_va(va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, args)
+    dispatch_by_id_with_host_io(mut state, id, args)
+}
+
+/// Dispatch a default-band synthetic VA using the ambient `NetApi32CoreHost`.
+pub fn dispatch_va_with_host(
+    mut state: NetApi32CoreState,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
+}
+
+/// Dispatch a custom-band synthetic VA `(base, stride)` using the ambient `NetApi32CoreHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: NetApi32CoreState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost, win32_rt_base.GuestIo } {
+    if stride == 0u64 || va < base { return .None }
+    let off = va - base
+    if (off % stride) != 0u64 { return .None }
+    let idx = off / stride
+    if idx >= EXPORT_COUNT { return .None }
+    dispatch_by_id_with_host_io(mut state, low_u32(idx), args)
 }
 
 /// Dispatch a custom-band synthetic VA `(base, stride)` using the ambient `NetApi32CoreHost`.
@@ -562,12 +603,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, NetApi32CoreHost } {
-    if stride == 0u64 || va < base { return .None }
-    let off = va - base
-    if (off % stride) != 0u64 { return .None }
-    let idx = off / stride
-    if idx >= EXPORT_COUNT { return .None }
-    dispatch_by_id_with_host(mut state, low_u32(idx), args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under the fail-closed `NetApi32CoreHost.Unavailable` layer.

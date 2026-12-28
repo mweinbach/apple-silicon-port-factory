@@ -16,7 +16,7 @@ priv fn mf_init_video_format_rgb(
     width: u32,
     height: u32,
     d3d_format: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if format_va == 0u64 { return E_INVALIDARG }
     let surface = if d3d_format == 0u32 { D3DFMT_X8R8G8B8 } else { d3d_format }
     let transfer = match surface {
@@ -46,7 +46,7 @@ priv fn mf_init_video_format_rgb(
     S_OK
 }
 
-priv fn mf_convert_color_info_to_dxva(dxva_va: u64, format_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mf_convert_color_info_to_dxva(dxva_va: u64, format_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dxva_va == 0u64 || format_va == 0u64 { return E_POINTER }
     let interlace = guest_rd_u32(format_va + VF_OFF_INTERLACE) ?? 0u32
     let sample = if interlace == 7u32 { 3u32 } else { interlace & 0xFFu32 }
@@ -67,7 +67,7 @@ priv fn mf_convert_color_info_to_dxva(dxva_va: u64, format_va: u64) -> i32 needs
     S_OK
 }
 
-priv fn mf_convert_color_info_from_dxva(format_va: u64, dxva: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mf_convert_color_info_from_dxva(format_va: u64, dxva: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if format_va == 0u64 { return E_POINTER }
     guest_wr_u32(format_va + VF_OFF_CHROMA, (dxva >> 8u32) & 0xFu32)
     guest_wr_u32(format_va + VF_OFF_NOMINAL_RANGE, (dxva >> 12u32) & 0x7u32)
@@ -78,7 +78,7 @@ priv fn mf_convert_color_info_from_dxva(format_va: u64, dxva: u32) -> i32 needs 
     S_OK
 }
 
-priv fn mf_get_uncompressed_video_format(format_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn mf_get_uncompressed_video_format(format_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if format_va == 0u64 { return 0u32 }
     let .Some(subtype) = guest_rd_guid(format_va + VF_OFF_SUBTYPE) else { return 0u32 }
     if is_uncompressed_video_format(subtype) { subtype.data1 } else { 0u32 }
@@ -138,7 +138,7 @@ pub fn f32_bits_to_f16(bits: u32) -> u16 {
     sign | (low_u16(retained.to_u64()) + inc)
 }
 
-priv fn mf_convert_from_fp16_array(dst: u64, src: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mf_convert_from_fp16_array(dst: u64, src: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || src == 0u64 { return E_POINTER }
     let n = count.to_u64()
     if checked_add64(dst, 4u64 * n).is_none() || checked_add64(src, 2u64 * n).is_none() {
@@ -158,7 +158,7 @@ priv fn mf_convert_from_fp16_array(dst: u64, src: u64, count: u32) -> i32 needs 
     S_OK
 }
 
-priv fn mf_convert_to_fp16_array(dst: u64, src: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mf_convert_to_fp16_array(dst: u64, src: u64, count: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 || src == 0u64 { return E_POINTER }
     let n = count.to_u64()
     if checked_add64(dst, 2u64 * n).is_none() || checked_add64(src, 4u64 * n).is_none() {

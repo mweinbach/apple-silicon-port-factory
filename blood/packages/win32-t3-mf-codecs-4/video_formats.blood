@@ -557,7 +557,7 @@ priv fn encode_rgba_to_frame(spec: VideoStreamSpec, rgba: [u8]) -> Option<Vec<u8
     .Some(move dst)
 }
 
-priv fn read_rect_i32(addr: u64) -> [i32; 4] needs { port_guest_mem.GuestMemSys } {
+priv fn read_rect_i32(addr: u64) -> [i32; 4] needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     [
         guest_rd_u32(addr).cast_signed(),
         guest_rd_u32(addr + 4u64).cast_signed(),
@@ -567,7 +567,8 @@ priv fn read_rect_i32(addr: u64) -> [i32; 4] needs { port_guest_mem.GuestMemSys 
 }
 
 priv fn parse_video_dmo_media_type(pmt: u64) -> Result<VideoStreamSpec, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if pmt == 0u64 || !readable(pmt, DMO_MEDIA_TYPE_SIZE) { return .Err(E_POINTER) }
     let major = guest_read_guid_raw(pmt)
@@ -614,7 +615,7 @@ priv fn write_video_dmo_media_type(
     pmt: u64,
     spec: VideoStreamSpec,
     include_fmt: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     if pmt == 0u64 || !writable(pmt, DMO_MEDIA_TYPE_SIZE) { return E_POINTER }
     let fsz = vspec_frame_bytes(spec)
     let cb: u32 = 0u32
@@ -655,7 +656,8 @@ priv fn write_video_dmo_media_type(
 }
 
 priv fn parse_video_mf_media_type(mut state: MfCodecs4State, mt: u64) -> Result<VideoStreamSpec, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs4Host
+    port_guest_mem.GuestMemSys, MfCodecs4Host,
+    win32_rt_base.GuestIo
 } {
     if mt == 0u64 { return .Err(E_POINTER) }
     let .Some(major) = mf_attr_get_guid(mut state, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
@@ -700,7 +702,7 @@ priv fn create_video_mf_media_type(
     mut state: MfCodecs4State,
     spec_opt: Option<VideoStreamSpec>,
     format: VideoPixelFormat,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, MfCodecs4Host, win32_rt_base.GuestIo } {
     let mt = match MfCodecs4Host.mf_create_media_type() {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)

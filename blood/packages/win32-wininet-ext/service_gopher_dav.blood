@@ -34,7 +34,7 @@ priv const INTERNET_BUFFERS_SIZE: u64 = 56u64
 // Offline Gopher locator creation & parsing (wininet/gopher.rs)
 // ---------------------------------------------------------------------------
 
-priv fn gopher_read_ascii_opt(addr: u64, wide: bool, max_len: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+priv fn gopher_read_ascii_opt(addr: u64, wide: bool, max_len: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok("") }
     let value = if wide {
         let raw: Vec<u8> = Vec.new()
@@ -126,7 +126,7 @@ priv fn gopher_create_locator(
     out_va: u64,
     len_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if host_va == 0u64 || len_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let host = match gopher_read_ascii_opt(host_va, wide, GOPHER_MAX_HOST) {
         .Ok(s) => move s
@@ -193,7 +193,7 @@ priv fn gopher_get_locator_type(
     locator_va: u64,
     kind_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if locator_va == 0u64 || kind_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let value = match gopher_read_ascii_opt(locator_va, wide, GOPHER_MAX_LOCATOR) {
         .Ok(s) => move s
@@ -240,7 +240,7 @@ priv fn gopher_entry_selector(e: GopherEntry, peer: ServiceEndpoint) -> Result<s
     .Ok(move sel)
 }
 
-priv fn gopher_entry_copy(e: GopherEntry, out_va: u64, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+priv fn gopher_entry_copy(e: GopherEntry, out_va: u64, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((display, _)) = str_split_once_byte(str_slice_owned(e.record, 1u64, e.record.len()), 9u8) else {
         return .Err(ERROR_GOPHER_INVALID_LOCATOR)
     }
@@ -274,7 +274,7 @@ priv fn gopher_session_peer(st: WininetExtState, id: u64, flags: u32) -> Result<
     .Ok(move peer)
 }
 
-priv fn gopher_field(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+priv fn gopher_field(addr: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let val = match guest_text(addr, wide) {
         .Ok(s) => move s
         .Err(e) => return .Err(e)
@@ -371,7 +371,7 @@ priv fn gopher_find_first_file(
     flags: u32,
     context: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let peer = match gopher_session_peer(st, id, flags) {
         .Ok(p) => move p
         .Err(e) => {
@@ -462,7 +462,7 @@ priv fn gopher_open_file(
     flags: u32,
     context: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let peer = match gopher_session_peer(st, h, flags) {
         .Ok(p) => move p
         .Err(e) => {
@@ -681,7 +681,7 @@ priv fn gopher_enumerate_attrs(
     cap: u64,
     wide: bool,
     callback: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let width = if wide { 2u64 } else { 1u64 }
     let last = 0u64
     for (bname, braw) in blocks {
@@ -742,7 +742,7 @@ priv fn gopher_get_attribute(
     count_va: u64,
     enumerator: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let peer = match gopher_session_peer(st, h, 0u32) {
         .Ok(p) => move p
         .Err(e) => return service_fail(mut st, e)
@@ -1003,7 +1003,7 @@ priv fn check_dav(
     found_va: u64,
     reserved_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if found_va == 0u64 || reserved_va != 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let url = match guest_text(url_va, wide) {
         .Ok(s) => move s
@@ -1040,7 +1040,7 @@ priv struct InternetBuffers {
     offset_high: u32 = 0u32
 }
 
-priv fn read_internet_buffers(addr: u64) -> Option<InternetBuffers> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+priv fn read_internet_buffers(addr: u64) -> Option<InternetBuffers> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || !is_accessible(addr, INTERNET_BUFFERS_SIZE, false) { return .None }
     .Some(InternetBuffers {
         size: guest_rd_u32(addr) ?? 0u32
@@ -1056,14 +1056,14 @@ priv fn read_internet_buffers(addr: u64) -> Option<InternetBuffers> needs { port
     })
 }
 
-priv fn upload_readable(addr: u64, len: u64) -> bool needs { WininetExtHost } {
+priv fn upload_readable(addr: u64, len: u64) -> bool needs { WininetExtHost, win32_rt_base.GuestIo } {
     len == 0u64 || (addr != 0u64 && is_accessible(addr, len, false))
 }
 
 priv fn upload_header_text(
     b: InternetBuffers,
     wide: bool,
-) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if b.headers == 0u64 {
         return if b.header_len == 0u32 { .Ok(.None) } else { .Err(ERROR_INVALID_PARAMETER) }
     }
@@ -1128,7 +1128,7 @@ priv fn internet_write_file_ex(
     request: u64,
     input_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let .Some(b) = read_internet_buffers(input_va) else { return fail_err(ERROR_INVALID_PARAMETER) }
     if b.size.to_u64() != INTERNET_BUFFERS_SIZE
         || (flags & (0xFFFF_FFFFu32 ^ 0x0Du32)) != 0u32
@@ -1172,7 +1172,7 @@ priv fn http_send_request_ex(
     flags: u32,
     context: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if output_va != 0u64 || flags != 0u32 { return fail_err(ERROR_INVALID_PARAMETER) }
     if input_va == 0u64 {
         return match WininetExtHost.stage_request(request, false, "", 0u64, 0u32, 0u32, context) {

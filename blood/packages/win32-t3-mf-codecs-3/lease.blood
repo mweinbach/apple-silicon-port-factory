@@ -48,7 +48,7 @@ priv fn com_call_raw_unlocked(
     a3: u64,
     a4: u64,
     a5: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return .None }
     let .Some(st) = MfCodecs3StateLease.take() else { return .None }
     if st.destroyed {
@@ -83,21 +83,24 @@ priv fn com_call_raw_unlocked(
 }
 
 priv fn com_add_ref_unlocked(obj_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return 0u32 }
     low_u32(com_call_raw_unlocked(obj_va, 1u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
 }
 
 priv fn com_release_unlocked(obj_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return 0u32 }
     low_u32(com_call_raw_unlocked(obj_va, 2u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) ?? 0u64)
 }
 
 priv fn com_qi_guid_unlocked(obj_va: u64, iid: port_bytes.Guid) -> (i32, u64) needs {
-    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return (E_INVALIDARG, 0u64) }
     let buf = scratch_alloc_u(24u64)
@@ -113,7 +116,8 @@ priv fn com_qi_guid_unlocked(obj_va: u64, iid: port_bytes.Guid) -> (i32, u64) ne
 }
 
 priv fn pres2_nd_release_unlocked(id: u32) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCodecs3StateLease.take() else { return .None }
     let .Some(obj) = st.evr_pres2s.remove(id) else {
@@ -141,7 +145,8 @@ priv fn pres2_nd_release_unlocked(id: u32) -> Option<u32> needs {
 }
 
 priv fn pres2_del_add_ref_unlocked(id: u32) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCodecs3StateLease.take() else { return .None }
     let outer = match st.evr_pres2s.get_view(id) {
@@ -162,7 +167,8 @@ priv fn pres2_del_add_ref_unlocked(id: u32) -> Option<u32> needs {
 }
 
 priv fn pres2_del_release_unlocked(id: u32) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCodecs3StateLease.take() else { return .None }
     let outer = match st.evr_pres2s.get_view(id) {
@@ -182,7 +188,8 @@ priv fn pres2_del_release_unlocked(id: u32) -> Option<u32> needs {
 }
 
 priv fn pres2_nd_qi_unlocked(id: u32, riid_va: u64, ppv: u64) -> Option<i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(ppv, 8u64) { return .Some(E_POINTER) }
     write_null_out(ppv)
@@ -228,7 +235,8 @@ priv fn pres2_nd_qi_unlocked(id: u32, riid_va: u64, ppv: u64) -> Option<i32> nee
 }
 
 priv fn pres2_del_qi_unlocked(id: u32, riid_va: u64, ppv: u64) -> Option<i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease
+    port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease,
+    win32_rt_base.GuestIo
 } {
     if !writable_guest(ppv, 8u64) { return .Some(E_POINTER) }
     write_null_out(ppv)
@@ -258,7 +266,7 @@ priv fn lookup_pres2_unlocked(
     iface: u32,
     slot: u32,
     a: Win64Args,
-) -> Option<Result<u32, u64>> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease } {
+) -> Option<Result<u32, u64>> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfCodecs3StateLease.take() else { return .None }
     let res: Result<u32, u64> = match pres2_lookup_or_invalid(st, iface, slot, a) {
         .Ok((id, _)) => .Ok(id)
@@ -269,11 +277,12 @@ priv fn lookup_pres2_unlocked(
 }
 
 /// Dispatch `EvrVideoPresenter2` delegating/releasing COM methods without
-/// holding `MfCodecs3State` across outer-unknown or inner-presenter callbacks.
-pub fn try_dispatch_unlocked(
+/// holding `MfCodecs3State` across outer-unknown or inner-presenter callbacks,
+/// routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> MfCodecs3UnlockedResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease } {
+) -> MfCodecs3UnlockedResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease, win32_rt_base.GuestIo } {
     let .Some(t) = decode_vtable_va(va) else { return .Fallback }
     let iface = t.iface
     let slot = t.slot
@@ -352,5 +361,16 @@ pub fn try_dispatch_unlocked(
             .Some(r) => .Handled(ret_u64(r.to_u64()))
             .None => .StateUnavailable
         }
+    }
+}
+
+/// Dispatch `EvrVideoPresenter2` delegating/releasing COM methods under
+/// `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfCodecs3UnlockedResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host, MfCodecs3StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

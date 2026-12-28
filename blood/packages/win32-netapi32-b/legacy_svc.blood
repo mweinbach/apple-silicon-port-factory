@@ -143,6 +143,7 @@ priv fn deliver_mailslot(slot_path: str, move packet: Vec<u8>) -> u32 needs {
 pub fn op_net_alert_raise(event_va: u64, buf_va: u64, buf_size: u32) -> u32 needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if event_va == 0u64 || buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(event_name) = guest_string(event_va, true) else { return ERROR_INVALID_PARAMETER }
@@ -173,7 +174,7 @@ pub fn op_net_alert_raise_ex(
     var_va: u64,
     var_size: u32,
     svc_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if event_va == 0u64 || svc_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(event_name) = guest_string(event_va, true) else { return ERROR_INVALID_PARAMETER }
     let ev_units = wstr_len(event_name)
@@ -204,6 +205,7 @@ pub fn op_net_alert_raise_ex(
 priv fn validate_msg_alias(raw_va: u64) -> Result<str, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if raw_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(text) = guest_string(raw_va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -228,7 +230,7 @@ pub fn op_net_message_buffer_send(
     from_va: u64,
     buf_va: u64,
     buflen: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     let to_alias = match validate_msg_alias(msg_va) {
         .Ok(n) => move n
@@ -275,6 +277,7 @@ priv fn canonical_lm_service(raw: str) -> str {
 priv fn parse_service_name(svc_va: u64) -> Result<str, u32> needs {
     port_guest_mem.GuestMemSys,
     NetApi32BHost,
+    win32_rt_base.GuestIo,
 } {
     if svc_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(name) = guest_string(svc_va, true) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -332,7 +335,7 @@ priv fn pack_service_info2(
     display_name: str,
     ssp: HostServiceStatus,
     bufptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     let (lm_status, lm_code, specific_err) = map_ssp_to_lm(ssp)
     let .Some(t1) = checked_add64(SERVICE_INFO_2_SIZE, wstr_bytes(name)) else { return ERROR_NOT_ENOUGH_MEMORY }
     let .Some(t2) = checked_add64(t1, wstr_bytes("")) else { return ERROR_NOT_ENOUGH_MEMORY }
@@ -381,7 +384,7 @@ pub fn op_net_service_control(
     opcode: u32,
     _arg: u32,
     bufptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(bufptr_va, 0u64)
     if local_request(server_va) is .Err(code) { return code }
@@ -475,7 +478,7 @@ pub fn op_net_service_install(
     argc: u32,
     argv_va: u64,
     bufptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if !writable(bufptr_va, 1u64, 8u64) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(bufptr_va, 0u64)
     if local_request(server_va) is .Err(code) { return code }
@@ -573,7 +576,7 @@ priv fn set_service_bits_impl(
     interest: u32,
     service_bits: u32,
     _update_immediately: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     if local_request(server_va) is .Err(code) { return code }
     if (service_bits & interest & SV_TYPE_QUERY_ONLY_MASK) != 0u32 {
         return ERROR_INVALID_DATA
@@ -669,7 +672,7 @@ pub fn op_i_net_server_set_service_bits(
     transport_va: u64,
     service_bits: u32,
     update_imm: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     set_service_bits_impl(mut st, server_va, 0u64, transport_va, std.u32.MAX, service_bits, update_imm)
 }
 
@@ -682,6 +685,6 @@ pub fn op_i_net_server_set_service_bits_ex(
     interest: u32,
     service_bits: u32,
     update_imm: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, NetApi32BHost, win32_rt_base.GuestIo } {
     set_service_bits_impl(mut st, server_va, emulated_va, transport_va, interest, service_bits, update_imm)
 }

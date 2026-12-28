@@ -44,7 +44,8 @@ priv fn scratch_free_u(va: u64) needs { port_guest_mem.GuestMemSys, MfCodecs2Sta
 }
 
 priv fn scratch_guid_u(g: port_bytes.Guid) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(va) = scratch_alloc_u(GUID_SIZE) else { return .None }
     if !write_guid(va, g) { scratch_free_u(va); return .None }
@@ -55,7 +56,7 @@ priv fn com_call_raw_unlocked(
     obj: u64,
     slot: u32,
     args: [u64],
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease, win32_rt_base.GuestIo } {
     let .Ok(fn_va) = validated_com_method(obj, slot) else { return .None }
     let full = Vec.with_capacity<u64>(args.len() + 1u64)
     full.push(obj)
@@ -75,7 +76,7 @@ priv fn com_call_raw_unlocked(
             stack_va = sva
         }
         let wa = Win64Args.from_regs(a0, a1, a2, a3, stack_va)
-        let out: Option<u64> = match try_dispatch_unlocked(fn_va, wa) {
+        let out: Option<u64> = match try_dispatch_unlocked_io(fn_va, wa) {
             .Handled(v) => .Some(v)
             .StateUnavailable => .None
             .Fallback => {
@@ -92,14 +93,16 @@ priv fn com_call_raw_unlocked(
 }
 
 priv fn com_call_hr_unlocked(obj: u64, slot: u32, args: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(rax) = com_call_raw_unlocked(obj, slot, args) else { return E_NOTIMPL }
     (rax & 0xFFFF_FFFFu64).to_u32().cast_signed()
 }
 
 priv fn com_add_ref_unlocked(obj: u64) needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return }
     let empty: [u64; 0] = []
@@ -107,7 +110,8 @@ priv fn com_add_ref_unlocked(obj: u64) needs {
 }
 
 priv fn com_release_unlocked(obj: u64) needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return }
     let empty: [u64; 0] = []
@@ -115,7 +119,8 @@ priv fn com_release_unlocked(obj: u64) needs {
 }
 
 priv fn bs_get_pos_unlocked(bs: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(sc) = scratch_alloc_u(8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_hr_unlocked(bs, 6u32, [sc])
@@ -125,13 +130,15 @@ priv fn bs_get_pos_unlocked(bs: u64) -> Result<u64, i32> needs {
 }
 
 priv fn bs_set_pos_unlocked(bs: u64, pos: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     com_call_hr_unlocked(bs, 7u32, [pos])
 }
 
 priv fn bs_write_all_unlocked(bs: u64, data: [u8]) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     if data.len() == 0u64 { return S_OK }
     let .Some(sc) = scratch_alloc_u(8u64 + data.len()) else { return E_OUTOFMEMORY }
@@ -153,7 +160,8 @@ priv fn bs_write_all_unlocked(bs: u64, data: [u8]) -> i32 needs {
 }
 
 priv fn read_sample_bytes_strict_unlocked(sample: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     if sample == 0u64 { return .Err(E_POINTER) }
     let .Some(sc) = scratch_alloc_u(24u64) else { return .Err(E_OUTOFMEMORY) }
@@ -199,7 +207,7 @@ priv fn wave_write_body_unlocked(
     op: WaveOpKind,
     blen: u32,
     move sample_opt: Option<Vec<u8>>,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease, win32_rt_base.GuestIo } {
     let .Some(new_data) = checked_add32(w.data, blen) else { return .Err(MF_E_OUT_OF_RANGE) }
     let size = match fmt.riff_size(new_data) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let pos = match bs_get_pos_unlocked(bs) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -256,7 +264,7 @@ priv fn wave_run_op_unlocked(
     id: u32,
     op: WaveOpKind,
     sample_va: u64,
-) -> Option<Result<(), i32>> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+) -> Option<Result<(), i32>> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfCodecs2StateLease.take() else { return .None }
     let .Some(o) = st.wave_sinks.remove(id) else {
         MfCodecs2StateLease.put(move st)
@@ -325,7 +333,8 @@ priv fn wave_run_op_unlocked(
 }
 
 priv fn wave_queue_stream_event_unlocked(id: u32, met: u32) -> Option<i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCodecs2StateLease.take() else { return .None }
     let .Some(o) = st.wave_sinks.remove(id) else {
@@ -359,7 +368,8 @@ priv fn wave_queue_stream_event_unlocked(id: u32, met: u32) -> Option<i32> needs
 }
 
 priv fn wave_set_presentation_clock_unlocked(e: ComEntry, clock: u64) -> Option<i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCodecs2StateLease.take() else { return .None }
     let .Some(o) = st.wave_sinks.remove(e.id) else {
@@ -424,7 +434,8 @@ priv fn wave_set_presentation_clock_unlocked(e: ComEntry, clock: u64) -> Option<
 }
 
 priv fn wave_release_unlocked(id: u32) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCodecs2StateLease.take() else { return .None }
     let .Some(o) = st.wave_sinks.remove(id) else {
@@ -461,7 +472,7 @@ priv fn create_owned_async_result_unlocked(
     status_hr: i32,
     is_handler: bool,
     obj_type: u32,
-) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+) -> Option<Option<u64>> needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease, win32_rt_base.GuestIo } {
     let .Some(st) = MfCodecs2StateLease.take() else { return .None }
     let .Some(id) = alloc_obj_id(mut st) else {
         MfCodecs2StateLease.put(move st)
@@ -486,7 +497,8 @@ priv fn create_owned_async_result_unlocked(
 }
 
 priv fn async_result_release_unlocked(id: u32) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease
+    port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = MfCodecs2StateLease.take() else { return .None }
     let .Some(r) = st.async_results.remove(id) else {
@@ -519,11 +531,12 @@ priv fn lookup_kind_u(ptr: u64, kind: u32) -> Option<Result<Option<ComEntry>, ()
 }
 
 /// Dispatch WAVE media sink and owned `IMFAsyncResult` COM methods without
-/// holding `MfCodecs2State` across clock, byte-stream, sample, or queue calls.
-pub fn try_dispatch_unlocked(
+/// holding `MfCodecs2State` across clock, byte-stream, sample, or queue calls,
+/// routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> MfCodecs2UnlockedResult needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+) -> MfCodecs2UnlockedResult needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease, win32_rt_base.GuestIo } {
     let .Some(target) = decode_vtable_va(va) else { return .Fallback }
     let iface = target.iface
     let slot = target.slot
@@ -730,5 +743,16 @@ pub fn try_dispatch_unlocked(
         .None => .StateUnavailable
         .Some(.Ok(())) => .Handled(hr_to_rax(S_OK))
         .Some(.Err(hr)) => .Handled(hr_to_rax(hr))
+    }
+}
+
+/// Dispatch WAVE media sink and owned `IMFAsyncResult` COM methods under
+/// `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> MfCodecs2UnlockedResult needs { port_guest_mem.GuestMemSys, MfCodecs2Host, MfCodecs2StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

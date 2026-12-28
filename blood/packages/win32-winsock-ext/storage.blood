@@ -214,16 +214,16 @@ priv fn valid_span_raw(addr: u64, len: u64) -> bool {
     checked_add64(addr, len - 1u64).is_some()
 }
 
-priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { WinsockExtHost } {
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !valid_span_raw(addr, len) { return false }
-    if WinsockExtHost.probe_memory(addr, len, write) is .Some(ok) {
-        return ok
+    if WinsockExtHost.probe_memory(addr, len, write) is .Some(false) {
+        return false
     }
-    true
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-priv fn check_readable(addr: u64, elem_size: u64, count: u32) -> Result<(), u32> needs { WinsockExtHost } {
+priv fn check_readable(addr: u64, elem_size: u64, count: u32) -> Result<(), u32> needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return .Ok(()) }
     let .Some(len) = checked_mul64(count.to_u64(), elem_size) else { return .Err(WSAEINVAL) }
     if addr == 0u64 || len > 0xFFFF_FFFFu64 || !can_access(addr, len, false) {
@@ -232,7 +232,7 @@ priv fn check_readable(addr: u64, elem_size: u64, count: u32) -> Result<(), u32>
     .Ok(())
 }
 
-priv fn check_writable(addr: u64, elem_size: u64, count: u64) -> Result<(), u32> needs { WinsockExtHost } {
+priv fn check_writable(addr: u64, elem_size: u64, count: u64) -> Result<(), u32> needs { WinsockExtHost, win32_rt_base.GuestIo } {
     let .Some(len) = checked_mul64(count, elem_size) else { return .Err(WSAEINVAL) }
     if addr == 0u64 || !can_access(addr, len, true) {
         return .Err(WSAEFAULT)
@@ -240,67 +240,66 @@ priv fn check_writable(addr: u64, elem_size: u64, count: u64) -> Result<(), u32>
     .Ok(())
 }
 
-priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_rd_u8(addr: u64) -> Option<u8> needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 1u64, false) { return .None }
-    (try port_guest_mem.rd_u8(addr)).ok()
+    win32_rt_base.rd_u8_io(addr)
 }
 
-priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 2u64, false) { return .None }
-    (try port_guest_mem.rd_u16(addr)).ok()
+    win32_rt_base.rd_u16_io(addr)
 }
 
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 4u64, false) { return .None }
-    (try port_guest_mem.rd_u32(addr)).ok()
+    win32_rt_base.rd_u32_io(addr)
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 8u64, false) { return .None }
-    (try port_guest_mem.rd_u64(addr)).ok()
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_rd_guid(addr: u64) -> Result<port_bytes.Guid, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_rd_guid(addr: u64) -> Result<port_bytes.Guid, u32> needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if check_readable(addr, GUID_SIZE, 1u32) is .Err(e) { return .Err(e) }
     let buf: [u8; 16] = [0u8; 16]
-    if (try port_guest_mem.read_into(addr, mut buf)).is_err() {
+    if !win32_rt_base.GuestIo.read_into(addr, mut buf) {
         return .Err(WSAEFAULT)
     }
     .Ok(port_bytes.Guid.from_le_bytes(buf))
 }
 
-priv fn guest_rd_bytes(addr: u64, len: u32) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_rd_bytes(addr: u64, len: u32) -> Result<Vec<u8>, u32> needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if len == 0u32 { return .Ok([]) }
     if check_readable(addr, 1u64, len) is .Err(e) { return .Err(e) }
-    let out = make_zero_vec(len.to_u64())
-    if (try port_guest_mem.read_into(addr, mut out.items.slice_mut(0u64, len.to_u64()))).is_err() {
+    let .Some(out) = win32_rt_base.read_bytes_io(addr, len.to_u64()) else {
         return .Err(WSAEFAULT)
     }
     .Ok(move out)
 }
 
-priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_wr_u32(addr: u64, val: u32) -> bool needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 4u64, true) { return false }
-    (try port_guest_mem.wr_u32(addr, val)).is_ok()
+    win32_rt_base.wr_u32_io(addr, val)
 }
 
-priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 8u64, true) { return false }
-    (try port_guest_mem.wr_u64(addr, val)).is_ok()
+    win32_rt_base.wr_u64_io(addr, val)
 }
 
-priv fn guest_wr_rel_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_wr_rel_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 8u64, true) { return false }
     (try port_guest_mem.wr_rel_u64(addr, val)).is_ok()
 }
 
-priv fn guest_wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_wr_bytes(addr: u64, src: [u8]) -> bool needs { WinsockExtHost, win32_rt_base.GuestIo } {
     if src.is_empty() { return true }
     if !can_access(addr, src.len(), true) { return false }
-    (try port_guest_mem.write_from(addr, src)).is_ok()
+    win32_rt_base.write_bytes_io(addr, src)
 }
 
-priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+priv fn guest_wr_guid(addr: u64, g: port_bytes.Guid) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let raw = g.to_le_bytes()
     guest_wr_bytes(addr, raw)
 }
@@ -330,7 +329,7 @@ priv fn guest_read_string_max(
     addr: u64,
     wide: bool,
     max_elems: u64,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok("") }
     if !wide {
         let raw = std.bytes.Bytes.new()
@@ -364,14 +363,14 @@ priv fn guest_read_string_max(
 priv fn guest_read_string(
     addr: u64,
     wide: bool,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     guest_read_string_max(addr, wide, DEFAULT_MAX_STR_LEN)
 }
 
 /// Read a bounded zero-terminated `INT*` protocol list from guest memory.
 priv fn guest_read_protocol_list(
     addr: u64,
-) -> Result<Option<Vec<i32>>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<Option<Vec<i32>>, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok(.None) }
     let max_items = DEFAULT_MAX_STR_LEN / 4u64
     let out: Vec<i32> = []
@@ -392,7 +391,7 @@ priv fn guest_read_protocol_list(
 priv fn guest_write_ansi_z(
     addr: u64,
     text: str,
-) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let raw = std.bytes.Bytes.with_capacity(text.len() + 1u64)
     raw.push_str(text)
     raw.push_byte(0u8)
@@ -402,7 +401,7 @@ priv fn guest_write_ansi_z(
 priv fn guest_write_wide_z(
     addr: u64,
     text: str,
-) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     guest_wr_bytes(addr, raw.view_of())
 }
@@ -492,7 +491,7 @@ priv fn packed_publish(
     out_va: u64,
     length_va: u64,
     short_err: u32,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let .Some(cap_u32) = guest_rd_u32(length_va) else { return .Err(WSAEFAULT) }
     if check_writable(length_va, 4u64, 1u64) is .Err(e) { return .Err(e) }
     let needed = p.data.len()

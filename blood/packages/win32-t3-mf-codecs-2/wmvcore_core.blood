@@ -29,7 +29,7 @@ pub fn wm_kv_get(
     ptype_va: u64,
     val_va: u64,
     plen_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 || ptype_va == 0u64 || plen_va == 0u64 { return E_POINTER }
     let key = read_wide(name_va)
     for i in 0u64..list.len() {
@@ -59,7 +59,7 @@ pub fn wm_kv_set(
     attr_type: u32,
     val_va: u64,
     len: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 || (len > 0u16 && val_va == 0u64) { return E_INVALIDARG }
     let key = read_wide(name_va)
     let data: Vec<u8> = if len > 0u16 {
@@ -131,7 +131,7 @@ pub fn create_nss_buffer(mut st: MfCodecs2State, max_len: u32) -> Option<u64> ne
     .Some(base)
 }
 
-priv fn nss_qi(mut st: MfCodecs2State, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn nss_qi(mut st: MfCodecs2State, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(e) = lookup_com(st, this_va, KIND_WM_NSS_BUF) else { return E_INVALIDARG }
@@ -170,7 +170,7 @@ priv fn nss_release(mut st: MfCodecs2State, this_va: u64) -> u32 needs { port_gu
     r
 }
 
-pub fn dispatch_wm_nss_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wm_nss_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(nss_qi(mut st, a.rcx, a.rdx, a.r8))
         1u32 => nss_add_ref(mut st, a.rcx).to_u64()
@@ -438,7 +438,7 @@ priv fn hi_find_nth_attr(s: HeaderInfoStore, stream_num: u16, wildcard: bool, ta
     .None
 }
 
-priv fn hi_qi(mut st: MfCodecs2State, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hi_qi(mut st: MfCodecs2State, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(e) = lookup_com(st, this_va, KIND_WM_HDR_INFO) else { return E_INVALIDARG }
@@ -478,7 +478,7 @@ priv fn hi_release(mut st: MfCodecs2State, this_va: u64) -> u32 needs { port_gue
     r
 }
 
-priv fn hi_get_attr_count(st: MfCodecs2State, this_va: u64, stream_num: u16, p_count: u64, wildcard: bool) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hi_get_attr_count(st: MfCodecs2State, this_va: u64, stream_num: u16, p_count: u64, wildcard: bool) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_count == 0u64 { return E_POINTER }
     let .Some(sid) = hi_store_id(st, this_va) else { return E_INVALIDARG }
     let .Some(s) = st.wm_hdr_stores.get_view(sid) else { return E_INVALIDARG }
@@ -496,7 +496,7 @@ priv fn hi_get_attr_count(st: MfCodecs2State, this_va: u64, stream_num: u16, p_c
     S_OK
 }
 
-priv fn hi_get_attr_by_index(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hi_get_attr_by_index(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
     let p_stream = a.r8
     let name_va = a.r9
@@ -525,7 +525,7 @@ priv fn hi_get_attr_by_index(st: MfCodecs2State, a: Win64Args) -> i32 needs { po
     S_OK
 }
 
-priv fn hi_get_attr_by_name(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hi_get_attr_by_name(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
     let p_stream = a.rdx
     let name_va = a.r8
@@ -557,7 +557,7 @@ priv fn hi_get_attr_by_name(st: MfCodecs2State, a: Win64Args) -> i32 needs { por
     ASF_E_NOTFOUND
 }
 
-priv fn hi_get_codec_info(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hi_get_codec_info(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
     let index = a.u32(1u64).to_u64()
     let p_name_len = a.r8
@@ -589,7 +589,7 @@ priv fn hi_get_codec_info(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_
     S_OK
 }
 
-priv fn hi_get_attr_indices(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hi_get_attr_indices(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
     let stream_num = a.u16(1u64)
     let name_va = a.r8
@@ -626,7 +626,7 @@ priv fn hi_get_attr_indices(st: MfCodecs2State, a: Win64Args) -> i32 needs { por
     S_OK
 }
 
-priv fn hi_get_attr_by_index_ex(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn hi_get_attr_by_index_ex(st: MfCodecs2State, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sid) = hi_store_id(st, a.rcx) else { return E_INVALIDARG }
     let stream_num = a.u16(1u64)
     let index = a.u16(2u64).to_u64()
@@ -656,7 +656,7 @@ priv fn hi_get_attr_by_index_ex(st: MfCodecs2State, a: Win64Args) -> i32 needs {
     S_OK
 }
 
-pub fn dispatch_wm_hi_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn dispatch_wm_hi_slot(mut st: MfCodecs2State, slot: u32, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u32 => hr_to_rax(hi_qi(mut st, a.rcx, a.rdx, a.r8))
         1u32 => hi_add_ref(mut st, a.rcx).to_u64()
@@ -870,7 +870,7 @@ pub fn dispatch_wm_editor_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => { // QueryInterface
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -969,7 +969,7 @@ pub fn dispatch_wm_indexer_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => { // QueryInterface
             if a.r8 == 0u64 { return hr_to_rax(E_POINTER) }
@@ -1044,7 +1044,7 @@ priv const KNOWN_WM_SCHEMES: [str; 11] = [
     "http", "https", "mms", "mmsu", "mmst", "rtsp", "rtspu", "rtspt", "file", "httpd", "mmsd",
 ]
 
-priv fn wm_check_url_extension(pwsz_url: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_check_url_extension(pwsz_url: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pwsz_url == 0u64 { return E_INVALIDARG }
     let url = read_wide(pwsz_url)
     let end = url.len()
@@ -1071,7 +1071,7 @@ priv fn wm_check_url_extension(pwsz_url: u64) -> i32 needs { port_guest_mem.Gues
     NS_E_INVALID_NAME
 }
 
-priv fn wm_check_url_scheme(pwsz_scheme: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_check_url_scheme(pwsz_scheme: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pwsz_scheme == 0u64 { return E_INVALIDARG }
     let raw = read_wide(pwsz_scheme)
     let end = raw.len()
@@ -1088,14 +1088,14 @@ priv fn wm_check_url_scheme(pwsz_scheme: u64) -> i32 needs { port_guest_mem.Gues
     NS_E_INVALID_NAME
 }
 
-priv fn wm_create_backup_restorer(p_callback: u64, pp_backup: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_create_backup_restorer(p_callback: u64, pp_backup: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_backup == 0u64 { return E_POINTER }
     write_null_out(pp_backup)
     if p_callback == 0u64 { return E_INVALIDARG }
     E_NOTIMPL
 }
 
-priv fn wm_create_editor(mut st: MfCodecs2State, pp_editor: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_create_editor(mut st: MfCodecs2State, pp_editor: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_editor == 0u64 { return E_POINTER }
     write_null_out(pp_editor)
     let .Some(sid) = hdr_store_new(mut st) else { return E_OUTOFMEMORY }
@@ -1109,7 +1109,7 @@ priv fn wm_create_editor(mut st: MfCodecs2State, pp_editor: u64) -> i32 needs { 
     S_OK
 }
 
-priv fn wm_create_indexer(mut st: MfCodecs2State, pp_indexer: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_create_indexer(mut st: MfCodecs2State, pp_indexer: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_indexer == 0u64 { return E_POINTER }
     write_null_out(pp_indexer)
     let .Some(id) = alloc_obj_id(mut st) else { return E_OUTOFMEMORY }
@@ -1123,7 +1123,7 @@ priv fn wm_is_available_offline(
     pwsz_url: u64,
     _pwsz_language: u64,
     pf_is_available: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if pwsz_url == 0u64 || pf_is_available == 0u64 { return E_INVALIDARG }
     let url = read_wide(pwsz_url)
     let available = if ascii_starts_with_ci(url, "http://")
@@ -1152,7 +1152,7 @@ priv fn wm_is_available_offline(
 priv fn wm_is_content_protected(
     pwsz_file_name: u64,
     pf_is_protected: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if pwsz_file_name == 0u64 || pf_is_protected == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_i32(pf_is_protected, WIN32_FALSE)
     let win_path = read_wide(pwsz_file_name)
@@ -1169,7 +1169,7 @@ priv fn wm_is_content_protected(
     }
 }
 
-priv fn wm_validate_data(pb_data: u64, pdw_data_size: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn wm_validate_data(pb_data: u64, pdw_data_size: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdw_data_size == 0u64 { return E_INVALIDARG }
     if pb_data == 0u64 {
         let _ = guest_wr_u32(pdw_data_size, ASF_MIN_HEADER_SIZE.to_u32())

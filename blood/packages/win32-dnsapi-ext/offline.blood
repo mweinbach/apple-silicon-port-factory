@@ -226,7 +226,7 @@ pub fn dns_record_string_for_writable_type(
 pub fn dns_record_type_for_name(
     psz_name: u64,
     cch_name_length: i32,
-) -> u16 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u16 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if psz_name == 0u64 || cch_name_length < 0i32 { return DNS_TYPE_ZERO }
     let raw = if cch_name_length == 0i32 {
         let .Ok(b) = guest_rd_cstr_bytes(psz_name, MAX_TYPE_NAME_LEN) else { return DNS_TYPE_ZERO }
@@ -273,7 +273,7 @@ pub fn dns_record_type_for_name(
 pub fn dns_write_reverse_name_string_for_ip_address(
     p_buffer: u64,
     ip4_addr: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let text = format_ipv4_reverse_dot(ip4_addr)
     let raw = std.bytes.of_str(text)
     let rlen = raw.len()
@@ -289,7 +289,7 @@ pub fn dns_write_reverse_name_string_for_ip_address(
 pub fn dns_create_reverse_name_string_for_ip_address(
     mut st: DnsapiExtState,
     ip4_addr: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let text = format_ipv4_reverse_dot(ip4_addr)
     let p = alloc_str_charset(mut st, text, DNS_CHARSET_ANSI)
     if p == 0u64 { set_last_err(ERR_NOT_ENOUGH_MEMORY) }
@@ -395,7 +395,7 @@ priv fn read_charset_input(
     src: u64,
     cch: u32,
     charset_in: u32,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if src == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
     if charset_in == DNS_CHARSET_UNICODE {
         if cch == 0u32 {
@@ -452,7 +452,7 @@ priv fn convert_charset_bytes(
     cch: u32,
     charset_in: u32,
     charset_out: u32,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let text = read_charset_input(src, cch, charset_in)?
     encode_charset_output(text, charset_out)
 }
@@ -462,7 +462,7 @@ pub fn dns_get_buffer_length_for_string_copy(
     cch_string: u32,
     charset_in: u32,
     charset_out: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     match convert_charset_bytes(pch_string, cch_string, charset_in, charset_out) {
         .Ok(bytes) => low_u32(bytes.len())
         .Err(code) => { set_last_err(code); 0u32 }
@@ -475,7 +475,7 @@ pub fn dns_copy_string_ex(
     cch_string: u32,
     charset_in: u32,
     charset_out: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let bytes = match convert_charset_bytes(pch_string, cch_string, charset_in, charset_out) {
         .Ok(b) => b
         .Err(code) => { set_last_err(code); return 0u32 }
@@ -494,7 +494,7 @@ pub fn dns_string_copy_allocate_ex(
     cch_string: u32,
     charset_in: u32,
     charset_out: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let bytes = match convert_charset_bytes(p_string, cch_string, charset_in, charset_out) {
         .Ok(b) => b
         .Err(code) => { set_last_err(code); return 0u64 }
@@ -512,7 +512,7 @@ pub fn dns_create_string_copy(
     mut st: DnsapiExtState,
     pch_string: u64,
     cch_string: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     dns_string_copy_allocate_ex(mut st, pch_string, cch_string, DNS_CHARSET_ANSI, DNS_CHARSET_ANSI)
 }
 
@@ -523,7 +523,7 @@ pub fn dns_name_copy(
     cch_string: u32,
     charset_in: u32,
     charset_out: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     if pdw_buf_length == 0u64 || !guest_ok(pdw_buf_length, 4u64, true) {
         set_last_err(ERR_INVALID_PARAMETER)
         return 0u32
@@ -552,7 +552,7 @@ pub fn dns_create_standard_dns_name_copy(
     pch_name: u64,
     cch_name: u32,
     _dw_flag: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DnsapiExtHost, win32_rt_base.GuestIo } {
     let text = match read_charset_input(pch_name, cch_name, DNS_CHARSET_UTF8) {
         .Ok(s) => s
         .Err(code) => { set_last_err(code); return 0u64 }

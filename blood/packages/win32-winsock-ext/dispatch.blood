@@ -9,13 +9,13 @@
 /// Zero exports consume or return XMM registers.
 namespace win32_winsock_ext
 
-/// Dispatch dense slot `id` (`0..69`) with active `WinsockExtHost`.
+/// Dispatch dense slot `id` (`0..69`) with active `WinsockExtHost` and `win32_rt_base.GuestIo`.
 /// Returns `.None` when `state` is destroyed or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: WinsockExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= EXPORT_COUNT {
         return .None
     }
@@ -145,6 +145,17 @@ pub fn dispatch_by_id_with_host(
     .Some(rax)
 }
 
+/// Dispatch dense slot `id` (`0..69`) with active `WinsockExtHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: WinsockExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
 /// Dispatch dense slot `id` (`0..69`) under fail-closed `WinsockExtHost.Unavailable`.
 pub fn dispatch_by_id(
     mut state: WinsockExtState,
@@ -156,6 +167,20 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch a synthetic VA relative to `(base, stride)` with active `WinsockExtHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: WinsockExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
 /// Dispatch a synthetic VA relative to `(base, stride)` with active `WinsockExtHost`.
 pub fn dispatch_va_at_with_host(
     mut state: WinsockExtState,
@@ -164,9 +189,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
-    if state.destroyed { return .None }
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` under `WinsockExtHost.Unavailable`.
@@ -182,13 +207,24 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band synthetic VA with active `WinsockExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: WinsockExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch a default-band synthetic VA with active `WinsockExtHost`.
 pub fn dispatch_va_with_host(
     mut state: WinsockExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under `WinsockExtHost.Unavailable`.

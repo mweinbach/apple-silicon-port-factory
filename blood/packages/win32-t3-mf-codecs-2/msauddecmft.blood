@@ -50,7 +50,7 @@ priv fn create_aac_decoder_mft(
     mut st: MfCodecs2State,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid(riid) else { return E_POINTER }
@@ -76,7 +76,7 @@ priv fn create_aac_decoder_mft(
     S_OK
 }
 
-priv fn aac_mft_release(mut st: MfCodecs2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+priv fn aac_mft_release(mut st: MfCodecs2State, id: u32) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.aac_mfts.remove(id) else { return 0u32 }
     if o.refs > 1u32 {
         o.refs -= 1u32
@@ -98,7 +98,7 @@ pub fn dispatch_aac_mft_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     let .Some(e) = lookup_com(st, a.rcx, KIND_AAC_MFT) else {
         if slot == 1u32 || slot == 2u32 { return 0u64 }
         return hr_to_rax(E_INVALIDARG)
@@ -384,7 +384,7 @@ pub fn dispatch_aac_cf_slot(
     mut st: MfCodecs2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs2Host, win32_rt_base.GuestIo } {
     if slot == 3u32 {
         if a.r9 == 0u64 { return hr_to_rax(E_POINTER) }
         write_null_out(a.r9)
@@ -431,7 +431,7 @@ pub fn aac_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }

@@ -39,7 +39,7 @@ priv struct EvrVideoSampleObj {
 priv fn evr_sample_drop_foreign(
     mut state: MfCodecs3State,
     move obj: EvrVideoSampleObj,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if obj.allocator is .Some(al) {
         release_if_foreign(mut state, al.callback)
         if !al.state_is_self { release_if_foreign(mut state, al.state_va) }
@@ -55,7 +55,7 @@ priv fn evr_sample_qi_id(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
@@ -87,7 +87,7 @@ priv fn evr_sample_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
 priv fn evr_sample_destroy_obj(
     mut state: MfCodecs3State,
     move obj: EvrVideoSampleObj,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     free_com_face(mut state, obj.face_sample)
     free_com_face(mut state, obj.face_desired)
     free_com_face(mut state, obj.face_tracked)
@@ -104,7 +104,7 @@ priv fn evr_sample_destroy_obj(
 priv fn evr_sample_release_id(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.evr_samples.remove(id) else { return 0u32 }
     if obj.refs > 1u32 {
         obj.refs -= 1u32
@@ -165,7 +165,7 @@ priv fn evr_sample_release_id(
 priv fn evr_sample_snapshot_buffers(
     mut state: MfCodecs3State,
     id: u32,
-) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.evr_samples.remove(id) else { return .None }
     let snap: Vec<u64> = Vec.with_capacity(obj.buffers.len())
     for i in 0u64..obj.buffers.len() {
@@ -181,7 +181,7 @@ priv fn evr_sample_snapshot_buffers(
 priv fn evr_sample_release_snapshot(
     mut state: MfCodecs3State,
     snap: [u64],
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     for i in 0u64..snap.len() {
         let _ = com_release(mut state, snap[i])
     }
@@ -191,7 +191,7 @@ priv fn evr_sample_read_locked(
     mut state: MfCodecs3State,
     buf_va: u64,
     limit: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let (lhr, ptr, cap, cur) = buf_lock_raw(mut state, buf_va)
     if lhr < 0i32 { return .Err(lhr) }
     let res: Result<Vec<u8>, i32> = if cur > cap {
@@ -214,7 +214,7 @@ priv fn evr_sample_write_buf(
     mut state: MfCodecs3State,
     dest_va: u64,
     src: [u8],
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let (lhr, ptr, cap, cur) = buf_lock_raw(mut state, dest_va)
     if lhr < 0i32 { return lhr }
     let hr = if cur > cap {
@@ -239,7 +239,7 @@ priv fn evr_sample_collect_bytes(
     mut state: MfCodecs3State,
     snap: [u64],
     limit: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let out: Vec<u8> = []
     for i in 0u64..snap.len() {
         let rem = sat_sub64(limit, out.len())
@@ -258,7 +258,7 @@ priv fn evr_sample_convert_contiguous(
     mut state: MfCodecs3State,
     id: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     let .Some(snap) = evr_sample_snapshot_buffers(mut state, id) else { return E_INVALIDARG }
     if snap.is_empty() { return E_UNEXPECTED }
@@ -321,7 +321,7 @@ priv fn evr_sample_copy_to_buffer(
     mut state: MfCodecs3State,
     id: u32,
     dest_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if dest_va == 0u64 { return E_POINTER }
     let .Some(snap) = evr_sample_snapshot_buffers(mut state, id) else { return E_INVALIDARG }
     let hr = if snap.is_empty() {
@@ -368,7 +368,7 @@ priv fn evr_sample_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_VSAMPLE) else {
         if slot == 0u32 || slot == 40u32 { write_null_out(a.r8) }
         else if slot == 41u32 { write_null_out(a.rdx) }
@@ -510,7 +510,7 @@ priv fn evr_desired_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_DESIRED) else {
         if slot == 0u32 { write_null_out(a.r8) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
@@ -563,7 +563,7 @@ priv fn evr_tracked_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_TRACKED) else {
         if slot == 0u32 { write_null_out(a.r8) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
@@ -609,7 +609,7 @@ priv fn evr_tracked_dispatch(
 pub fn evr_new_video_sample(
     mut state: MfCodecs3State,
     expose_desired: bool,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if state.destroyed { return (E_UNEXPECTED, 0u64) }
     let (ahr, attrs_va) = MfCodecs3Host.mf_create_attributes(8u32)
     if ahr < 0i32 || attrs_va == 0u64 {
@@ -665,7 +665,7 @@ priv fn mf_create_video_sample_from_surface(
     mut state: MfCodecs3State,
     p_unk_surface: u64,
     pp_sample: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if pp_sample == 0u64 { return E_POINTER }
     write_null_out(pp_sample)
     let surf_buf = 0u64

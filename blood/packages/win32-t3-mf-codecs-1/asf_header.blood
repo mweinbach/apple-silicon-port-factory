@@ -315,13 +315,15 @@ priv fn header_input_validate(bytes: [u8]) -> Result<AsfHeaderInfo, i32> {
 }
 
 priv fn release_u16_u64_pairs(mut st: MfCodecs1State, move pairs: Vec<(u16, u64)>) needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..pairs.len() { com_release(mut st, pairs[i].1) }
 }
 
 priv fn asf_media(mut st: MfCodecs1State, profile: u64, writing: bool) -> Result<Vec<(u16, u64)>, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(sc) = scratch_alloc(mut st, 24u64) else { return .Err(E_OUTOFMEMORY) }
     let chr = com_call_hr(mut st, profile, 33u32, [sc])
@@ -401,7 +403,8 @@ priv fn asf_video_spec(number: u16, vih: [u8]) -> Result<AsfStreamSpec, i32> {
 }
 
 priv fn asf_spec(mut st: MfCodecs1State, number: u16, mt: u64) -> Result<AsfStreamSpec, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Ok(major) = attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else {
         return .Err(MF_E_ASF_UNSUPPORTED_STREAM_TYPE)
@@ -468,7 +471,7 @@ priv fn asf_header_from_profile(
     id: port_bytes.Guid,
     packet_size: u32,
     stats: AsfStats,
-) -> Result<AsfBuiltHeader, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> Result<AsfBuiltHeader, i32> needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     let entries = match asf_media(mut st, profile, true) {
         .Ok(v) => move v
         .Err(hr) => return .Err(hr)
@@ -501,7 +504,7 @@ priv fn asf_header_input_parse(
     ce: ComEntry,
     buffer: u64,
     offset: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     if offset >= ASF_MAX_SECTION_SIZE { return E_INVALIDARG }
     let .Some(ci) = st.asf_content_infos.remove(ce.id) else { return E_INVALIDARG }
     if ci.parsing { st.asf_content_infos.insert(ce.id, move ci); return MF_E_NOTACCEPTING }

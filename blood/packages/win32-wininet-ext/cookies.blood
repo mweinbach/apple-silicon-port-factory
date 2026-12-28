@@ -125,7 +125,7 @@ priv fn is_domain_legal_cookie_domain(
     domain_va: u64,
     full_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if domain_va == 0u64 || full_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let ds = match guest_text(domain_va, wide) {
         .Ok(v) => v
@@ -164,7 +164,7 @@ priv fn internet_set_per_site_cookie_decision(
     host_va: u64,
     value: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if value == COOKIE_STATE_PROMPT { return fail_err(ERROR_NOT_SUPPORTED) }
     if value != COOKIE_STATE_ACCEPT
         && value != COOKIE_STATE_LEASH
@@ -198,7 +198,7 @@ priv fn internet_get_per_site_cookie_decision(
     host_va: u64,
     decision_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if decision_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let raw = match guest_text(host_va, wide) {
         .Ok(v) => v
@@ -224,7 +224,7 @@ priv fn internet_enum_per_site_cookie_decision(
     decision_va: u64,
     index: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if size_va == 0u64 || decision_va == 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     let keys: Vec<str> = Vec.with_capacity(st.cookies.decisions.len())
     for k in st.cookies.decisions.keys_view() { keys.push(k.clone()) }
@@ -279,7 +279,7 @@ priv fn is_known_non_http_scheme(url: str) -> bool {
 priv fn parse_cookie_site(
     url_va: u64,
     wide: bool,
-) -> Result<CookieSite, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<CookieSite, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let raw = match guest_text(url_va, wide) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
@@ -432,7 +432,7 @@ priv fn internet_set_cookie_inner(
     reserved: u64,
     wide: bool,
     legacy: bool,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if url_va == 0u64 || data_va == 0u64 || (reserved != 0u64 && (flags & INTERNET_COOKIE_EVALUATE_P3P) == 0u32) {
         return .Err(ERROR_INVALID_PARAMETER)
     }
@@ -499,7 +499,7 @@ priv fn internet_set_cookie_ex_core(
     reserved: u64,
     wide: bool,
     legacy: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     match internet_set_cookie_inner(mut st, url_va, name_va, data_va, flags, reserved, wide, legacy) {
         .Ok(s) => s
         .Err(code) => {
@@ -521,7 +521,7 @@ priv fn internet_set_cookie_ex(
     flags: u32,
     reserved: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     internet_set_cookie_ex_core(mut st, url_va, name_va, data_va, flags, reserved, wide, false)
 }
 
@@ -531,7 +531,7 @@ priv fn internet_set_cookie_legacy(
     name_va: u64,
     data_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let s = internet_set_cookie_ex_core(mut st, url_va, name_va, data_va, 0u32, 0u64, wide, true)
     bool_to_win32(s == COOKIE_STATE_ACCEPT || s == COOKIE_STATE_LEASH || s == COOKIE_STATE_DOWNGRADE)
 }
@@ -554,7 +554,7 @@ priv fn get_cookies_str(
     mut st: WininetExtState,
     site: CookieSite,
     flags: u32,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let restricted = (flags & INTERNET_FLAG_RESTRICTED_ZONE) != 0u32
     let normal_pol = resolve_zone_policy(mut st, site.url, site.host, restricted)
     let untrusted_pol = if restricted || normal_pol.zone == URLZONE_UNTRUSTED {
@@ -622,7 +622,7 @@ priv fn internet_get_cookie_ex(
     flags: u32,
     reserved: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     if size_va == 0u64 || reserved != 0u64 { return fail_err(ERROR_INVALID_PARAMETER) }
     if (flags & (0xFFFF_FFFFu32 ^ COOKIE_READ_FLAGS)) != 0u32 { return fail_err(ERROR_NOT_SUPPORTED) }
     let value = match parse_cookie_site(url_va, wide) {
@@ -788,7 +788,7 @@ priv fn import_cookie_file(
     mut st: WininetExtState,
     filename_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let path = match guest_text(filename_va, wide) {
         .Ok(v) => v
         .Err(e) => return fail_err(e)
@@ -825,7 +825,7 @@ priv fn export_cookie_file(
     filename_va: u64,
     append: i32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WininetExtHost, win32_rt_base.GuestIo } {
     let path = match guest_text(filename_va, wide) {
         .Ok(v) => v
         .Err(e) => return fail_err(e)

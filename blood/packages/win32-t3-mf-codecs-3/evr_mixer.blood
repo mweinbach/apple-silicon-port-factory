@@ -27,7 +27,7 @@ priv struct EvrMixerObj {
 priv fn evr_mix_drop_foreign(
     mut state: MfCodecs3State,
     obj: EvrMixerObj,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     release_if_foreign(mut state, obj.queued_sample)
     release_if_foreign(mut state, obj.output_type)
     release_if_foreign(mut state, obj.input_type)
@@ -39,7 +39,7 @@ priv fn evr_mix_qi_id(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
@@ -75,7 +75,7 @@ priv fn evr_mix_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
 priv fn evr_mix_release_id(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.evr_mixers.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
         free_com_face(mut state, obj.face_mft)
@@ -98,7 +98,7 @@ priv fn evr_mix_release_id(
 priv fn mixer_media_type_key(
     mut state: MfCodecs3State,
     mt_va: u64,
-) -> (port_bytes.Guid, Option<port_bytes.Guid>, Option<u64>, Option<u32>) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> (port_bytes.Guid, Option<port_bytes.Guid>, Option<u64>, Option<u32>) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let major = mt_get_major_type(mut state, mt_va)
     let sub = attr_get_guid(mut state, mt_va, MF_MT_SUBTYPE)
     let fsize = attr_get_u64(mut state, mt_va, MF_MT_FRAME_SIZE)
@@ -110,7 +110,7 @@ priv fn mixer_output_type_compatible(
     mut state: MfCodecs3State,
     in_mt: u64,
     out_mt: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if in_mt == 0u64 || out_mt == 0u64 { return false }
     let (in_major, in_sub, in_size, in_stride) = mixer_media_type_key(mut state, in_mt)
     let (out_major, out_sub, out_size, out_stride) = mixer_media_type_key(mut state, out_mt)
@@ -139,7 +139,7 @@ priv fn evr_mix_set_input_type(
     stream_id: u32,
     p_type: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
     if !state.evr_mixers.contains(id) { return E_INVALIDARG }
     if p_type == 0u64 {
@@ -208,7 +208,7 @@ priv fn evr_mix_set_output_type(
     stream_id: u32,
     p_type: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if stream_id != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
     let .Some(in_mt) = (match state.evr_mixers.get_view(id) {
         .Some(v) => .Some(v.input_type)
@@ -268,7 +268,7 @@ priv fn evr_mix_get_cloned_mt(
     mut state: MfCodecs3State,
     mt_va: u64,
     pp_type: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let _ = com_add_ref(mut state, mt_va)
     let res = match clone_media_type(mut state, mt_va) {
         .Ok(c) => { guest_wr_u64(pp_type, c); S_OK }
@@ -282,7 +282,7 @@ priv fn evr_mix_mft_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_MFT) else {
         if slot == 0u32 || slot == 9u32 || slot == 10u32 || slot == 17u32 || slot == 18u32 {
             write_null_out(a.r8)
@@ -471,7 +471,7 @@ priv fn evr_mix_ctrl_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_CTRL) else {
         if slot == 0u32 { write_null_out(a.r8) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
@@ -535,7 +535,7 @@ priv fn evr_mix_svc_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_SVC) else {
         if slot == 0u32 { write_null_out(a.r8) }
         if slot == 3u32 { write_null_out(a.r9) }
@@ -563,7 +563,7 @@ priv fn evr_mix_cli_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_CLI) else {
         if slot == 0u32 { write_null_out(a.r8) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
@@ -582,7 +582,7 @@ priv fn evr_mix_devid_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_EVR_MIX_DEVID) else {
         if slot == 0u32 { write_null_out(a.r8) }
         return if slot == 1u32 || slot == 2u32 { 0u64 } else { hr_to_rax(E_INVALIDARG) }
@@ -606,7 +606,7 @@ priv fn mf_create_video_mixer(
     riid_device: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if guest_rd_guid(riid).is_none() { return E_POINTER }

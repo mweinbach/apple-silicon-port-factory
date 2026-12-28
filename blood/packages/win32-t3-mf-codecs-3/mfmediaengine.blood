@@ -60,7 +60,7 @@ priv struct MediaEngineObj {
 priv fn me_drop_foreign(
     mut state: MfCodecs3State,
     move obj: MediaEngineObj,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     release_if_foreign(mut state, obj.callback_va)
     release_if_foreign(mut state, obj.attributes_va)
     release_if_foreign(mut state, obj.extension_va)
@@ -78,7 +78,7 @@ priv fn me_notify_one(
     mut state: MfCodecs3State,
     cb_va: u64,
     event: u32,
-) needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if cb_va != 0u64 {
         let _ = com_call_hr(mut state, cb_va, 3u32, event.to_u64(), 0u64, 0u64)
     }
@@ -89,7 +89,7 @@ priv fn me_qi_id(
     id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = guest_rd_guid(riid_va) else { return E_POINTER }
@@ -121,7 +121,7 @@ priv fn me_add_ref_id(mut state: MfCodecs3State, id: u32) -> u32 {
 priv fn me_release_id(
     mut state: MfCodecs3State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.me_engines.remove(id) else { return 0u32 }
     if obj.refs <= 1u32 {
         free_com_face(mut state, obj.face_engine)
@@ -148,7 +148,7 @@ priv fn me_apply_source(
     id: u32,
     move url: Option<str>,
     bs_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.me_engines.remove(id) else {
         let _ = com_release(mut state, bs_va)
         return E_INVALIDARG
@@ -218,7 +218,7 @@ priv fn me_set_current_time(
     mut state: MfCodecs3State,
     id: u32,
     time: f64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if std.f64.is_nan(time) { return E_INVALIDARG }
     let .Some(obj) = state.me_engines.remove(id) else { return E_INVALIDARG }
     if obj.shutdown { state.me_engines.insert(id, move obj); return MF_E_SHUTDOWN }
@@ -245,7 +245,7 @@ priv fn me_get_buffered(
     mut state: MfCodecs3State,
     id: u32,
     pp_range: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_range == 0u64 { return E_POINTER }
     write_null_out(pp_range)
     let .Some(v) = state.me_engines.get_view(id) else { return E_INVALIDARG }
@@ -263,7 +263,7 @@ priv fn me_engine_dispatch_core(
     id: u32,
     slot: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     match slot {
         0u32 => ret_hr(me_qi_id(mut state, id, a.rdx, a.r8))
         1u32 => ret_u32(me_add_ref_id(mut state, id))
@@ -584,7 +584,7 @@ priv fn me_engine_dispatch_ex(
     id: u32,
     slot: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     match slot {
         45u32 => {
             if a.rdx == 0u64 { return ret_hr(E_INVALIDARG) }
@@ -829,7 +829,7 @@ priv fn me_engine_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_ME_ENGINE) else {
         if slot == 0u32 { write_null_out(a.r8); return ret_hr(E_INVALIDARG) }
         if slot == 3u32 || slot == 7u32 || slot == 11u32 || slot == 25u32 || slot == 26u32 || slot == 72u32 { write_null_out(a.rdx); return ret_hr(E_INVALIDARG) }
@@ -851,7 +851,7 @@ priv fn me_gs_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_ME_GS) else {
         if slot == 0u32 { write_null_out(a.r8) }
         else if slot == 3u32 { write_null_out(a.r9) }
@@ -870,7 +870,7 @@ priv fn me_ep_dispatch(
     mut state: MfCodecs3State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face(state, a.rcx, IFACE_ME_EP) else {
         if slot == 0u32 { write_null_out(a.r8) }
         else if slot == 4u32 { write_null_out(a.rdx) }
@@ -908,7 +908,7 @@ priv fn me_create_engine(
     flags: u32,
     p_attr: u64,
     pp_engine: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs3Host, win32_rt_base.GuestIo } {
     if pp_engine == 0u64 { return E_POINTER }
     write_null_out(pp_engine)
     if p_attr == 0u64 { return E_POINTER }

@@ -11,13 +11,13 @@ namespace win32_t3_ad_clus
 
 priv const CLUSTERVERSIONINFO_SIZE: u32 = 284u32
 
-priv fn clus_get_node_cluster_state(state_out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn clus_get_node_cluster_state(state_out: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state_out == 0u64 { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u32(state_out, CLUSTER_STATE_NOT_INSTALLED)
     ERROR_SUCCESS
 }
 
-priv fn clus_open_cluster(mut st: AdClusState, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn clus_open_cluster(mut st: AdClusState, name_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let name = read_wide_z_opt(name_va, DEFAULT_MAX_STR_LEN) ?? ""
     let h = st.next_cluster_handle
     st.next_cluster_handle += 1u64
@@ -33,7 +33,7 @@ priv fn clus_close_cluster(mut st: AdClusState, h: u64) -> i32 needs { port_gues
     WIN32_TRUE
 }
 
-priv fn write_fixed_wide_guest(addr: u64, cap_units: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn write_fixed_wide_guest(addr: u64, cap_units: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(addr, cap_units * 2u64)
     if cap_units > 1u64 {
         write_wide_z_trunc(addr, cap_units, s)
@@ -46,7 +46,7 @@ priv fn clus_get_cluster_information(
     name_buf: u64,
     cch_name_va: u64,
     info_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h == 0u64 || !st.clusters.contains(h) { return ERROR_INVALID_HANDLE }
     if cch_name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let cap = guest_rd_u32(cch_name_va) ?? 0u32

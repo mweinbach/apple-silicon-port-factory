@@ -199,7 +199,7 @@ priv fn clone_mt_vec(src: [OwnedMediaType]) -> Vec<OwnedMediaType> {
 priv fn release_va_list(
     mut state: DshowVfw1State,
     move ptrs: Vec<u64>,
-) needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     for i in 0u64..ptrs.len() {
         if ptrs[i] != 0u64 {
             com_release(mut state, ptrs[i])
@@ -210,7 +210,7 @@ priv fn release_va_list(
 priv fn async_file_release(
     mut state: DshowVfw1State,
     af_id: u32,
-) needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if af_id == 0u32 { return }
     let .Some(af) = state.async_files.remove(af_id) else { return }
     if af.refs <= 1u32 {
@@ -286,7 +286,7 @@ priv fn dispatch_enum_mt(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_MT, 0u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -425,7 +425,7 @@ priv fn dispatch_enum_filters(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_FILTERS, 0u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -573,7 +573,7 @@ priv fn dispatch_enum_pins(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_ENUM_PINS, 0u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -750,7 +750,7 @@ priv fn pin_qi_inner(
     id: u32,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid_opt(riid) else { return E_POINTER }
@@ -782,7 +782,7 @@ priv fn pin_add_ref_inner(mut state: DshowVfw1State, id: u32) -> u32 {
 priv fn pin_release_inner(
     mut state: DshowVfw1State,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(p) = state.pins.remove(id) else { return 0u32 }
     if p.refs <= 1u32 {
         let peer = p.connected_to
@@ -812,7 +812,7 @@ priv fn connect_media_type(
     this_va: u64,
     recv_pin: u64,
     mt: OwnedMediaType,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let wire_va = heap_alloc_zero(mut state, AM_MEDIA_TYPE_SIZE)
     if wire_va == 0u64 { return E_OUTOFMEMORY }
     let whr = write_media_type(mut state, wire_va, mt)
@@ -847,7 +847,7 @@ priv fn pin_connect_impl(
     this_va: u64,
     recv_pin: u64,
     pmt: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if recv_pin == 0u64 { return E_POINTER }
     let .Some(p) = state.pins.remove(id) else { return E_INVALIDARG }
     if p.connected_to != 0u64 {
@@ -921,7 +921,7 @@ priv fn dispatch_pin(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_PIN, 0u32) else {
         if slot == 0u64 {
             write_null_out(a.r8)
@@ -1110,7 +1110,7 @@ priv fn async_read_into_guest(
     pos: i64,
     len: i32,
     dst: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if pos < 0i64 || len < 0i32 { return .Err(E_INVALIDARG) }
     if len == 0i32 { return .Ok(0u64) }
     let ulen = len.to_u64()
@@ -1140,7 +1140,7 @@ priv fn async_sync_read_aligned_impl(
     mut state: DshowVfw1State,
     pin_id: u32,
     sample_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     if sample_va == 0u64 { return E_POINTER }
     let win_path = match async_get_path(state, pin_id) {
         .Ok(s) => s
@@ -1174,7 +1174,7 @@ priv fn dispatch_async_reader(
     mut state: DshowVfw1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DshowVfw1Host, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, a.rcx, KIND_PIN, 1u32) else {
         if slot == 0u64 || slot == 5u64 {
             write_null_out(a.r8)

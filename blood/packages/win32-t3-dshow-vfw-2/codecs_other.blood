@@ -13,7 +13,7 @@ namespace win32_t3_dshow_vfw_2
 // ir50_32.dll (Intel Indeo 5 — honest ICERR_UNSUPPORTED for compressed decode)
 // ---------------------------------------------------------------------------
 
-priv fn ir50_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn ir50_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 { return ICERR_BADPARAM }
     let bi_in = rd_bih(lpbi_in)
     if bi_in.bi_size.to_u64() < SIZEOF_BIH
@@ -47,7 +47,7 @@ pub fn ir50_driver_proc(
     msg: u32,
     lp1: i64,
     lp2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u1 = lp1.cast_unsigned()
     let u2 = lp2.cast_unsigned()
     match msg {
@@ -195,7 +195,7 @@ priv fn iyuv_to_output(
     src: u64,
     bi_out: BitmapInfoHeader,
     dst: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let y_plane = src
     let u_plane = src + w * h
     let v_plane = u_plane + (w / 2u64) * (h / 2u64)
@@ -272,7 +272,7 @@ priv fn iyuv_read_rgb_px(
     top_down: bool,
     x: u64,
     y: u64,
-) -> (u8, u8, u8) needs { port_guest_mem.GuestMemSys } {
+) -> (u8, u8, u8) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let srow = if top_down { y } else { h - 1u64 - y }
     let rva = src + srow * sstride
     if bpp == 15u16 {
@@ -308,7 +308,7 @@ priv fn iyuv_from_input(
     bi_in: BitmapInfoHeader,
     src: u64,
     dst: u64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if is_iyuv_fcc(bi_in.bi_compression) {
         guest_copy(dst, src, (w * h * 3u64) / 2u64)
         return ICERR_OK
@@ -375,7 +375,7 @@ priv fn iyuv_from_input(
     ICERR_OK
 }
 
-priv fn iyuv_compress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn iyuv_compress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 { return ICERR_BADPARAM }
     let bi_in = rd_bih(lpbi_in)
     if !is_valid_rgb_or_packed_bi(bi_in) || (bi_in.bi_width & 1i32) != 0i32 || (abs_i32_u32(bi_in.bi_height) & 1u32) != 0u32 {
@@ -393,7 +393,7 @@ priv fn iyuv_compress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_gue
     ICERR_OK
 }
 
-priv fn iyuv_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn iyuv_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 { return ICERR_BADPARAM }
     let bi_in = rd_bih(lpbi_in)
     if !is_valid_iyuv_bi(bi_in) { return ICERR_BADFORMAT }
@@ -416,7 +416,7 @@ pub fn iyuv_driver_proc(
     msg: u32,
     lp1: i64,
     lp2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u1 = lp1.cast_unsigned()
     let u2 = lp2.cast_unsigned()
     match msg {
@@ -582,14 +582,14 @@ priv fn rgb555_to_bgr24(c: u16) -> (u8, u8, u8) {
     ((b5 << 3u8) | (b5 >> 2u8), (g5 << 3u8) | (g5 >> 2u8), (r5 << 3u8) | (r5 >> 2u8))
 }
 
-priv fn cram_write_8(dst: u64, w: u64, h: u64, stride: u64, top_down: bool, x: u64, y: u64, val: u8) needs { port_guest_mem.GuestMemSys } {
+priv fn cram_write_8(dst: u64, w: u64, h: u64, stride: u64, top_down: bool, x: u64, y: u64, val: u8) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x < w && y < h {
         let row = if top_down { h - 1u64 - y } else { y }
         wr_u8_raw(dst + row * stride + x, val)
     }
 }
 
-priv fn cram_write_16(dst: u64, w: u64, h: u64, stride: u64, out_bpp: u16, top_down: bool, x: u64, y: u64, color: u16) needs { port_guest_mem.GuestMemSys } {
+priv fn cram_write_16(dst: u64, w: u64, h: u64, stride: u64, out_bpp: u16, top_down: bool, x: u64, y: u64, color: u16) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if x >= w || y >= h { return }
     let row = if top_down { h - 1u64 - y } else { y }
     let rva = dst + row * stride
@@ -609,7 +609,7 @@ priv fn cram_write_16(dst: u64, w: u64, h: u64, stride: u64, out_bpp: u16, top_d
     }
 }
 
-priv fn decode_cram_8bit(w: u64, h: u64, src: u64, src_len: u64, dst: u64, stride: u64, top_down: bool) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn decode_cram_8bit(w: u64, h: u64, src: u64, src_len: u64, dst: u64, stride: u64, top_down: bool) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bw = w / 4u64
     let bh = h / 4u64
     let total = bw * bh
@@ -671,7 +671,7 @@ priv fn decode_cram_8bit(w: u64, h: u64, src: u64, src_len: u64, dst: u64, strid
     ICERR_OK
 }
 
-priv fn decode_cram_16bit(w: u64, h: u64, src: u64, src_len: u64, dst: u64, stride: u64, out_bpp: u16, top_down: bool) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn decode_cram_16bit(w: u64, h: u64, src: u64, src_len: u64, dst: u64, stride: u64, out_bpp: u16, top_down: bool) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bw = w / 4u64
     let bh = h / 4u64
     let total = bw * bh
@@ -735,7 +735,7 @@ priv fn decode_cram_16bit(w: u64, h: u64, src: u64, src_len: u64, dst: u64, stri
     ICERR_OK
 }
 
-priv fn msvidc_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys } {
+priv fn msvidc_decompress_query(lpbi_in: u64, lpbi_out: u64) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lpbi_in == 0u64 { return ICERR_BADPARAM }
     let bi_in = rd_bih(lpbi_in)
     if bi_in.bi_size.to_u64() < SIZEOF_BIH
@@ -773,7 +773,7 @@ pub fn msvidc_driver_proc(
     msg: u32,
     lp1: i64,
     lp2: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys } {
+) -> i64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u1 = lp1.cast_unsigned()
     let u2 = lp2.cast_unsigned()
     match msg {

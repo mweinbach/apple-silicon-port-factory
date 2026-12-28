@@ -39,7 +39,7 @@ pub fn ksproxy_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     wr_null_out(ppv)
     let .Some(clsid) = read_guid_opt(rclsid) else { return E_POINTER }
@@ -67,7 +67,7 @@ priv fn ks_proxy_qi(
     base: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     wr_null_out(ppv)
     if base == 0u64 { return E_POINTER }
@@ -105,7 +105,7 @@ priv fn ks_proxy_add_ref(mut state: DshowVfw2State, base: u64) -> u32 {
 priv fn ks_proxy_release(
     mut state: DshowVfw2State,
     base: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(obj) = state.ks_proxies.remove(base) else { return 0u32 }
     if obj.refs <= 1u32 {
         let sync = obj.sync_source
@@ -127,7 +127,7 @@ priv fn ks_cf_dispatch(
     mut state: DshowVfw2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => {
@@ -216,7 +216,7 @@ priv fn ks_filter_dispatch(
     mut state: DshowVfw2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u32 => .Some(i32_to_rax(ks_proxy_qi(mut state, this, a.rdx, a.r8)))
@@ -345,7 +345,7 @@ priv fn dispatch_ks_com_slot(
     mut state: DshowVfw2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if slot < 5u32 { return ks_cf_dispatch(mut state, slot, a) }
     if slot < 20u32 { return ks_filter_dispatch(mut state, slot - 5u32, a) }
     if slot < 24u32 {
@@ -390,7 +390,7 @@ pub fn ks_open_default_device(
     category: u64,
     _access: u32,
     device_handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if device_handle == 0u64 { return E_POINTER }
     wr_u64_raw(device_handle, INVALID_HANDLE_VALUE)
     if category == 0u64 { return E_POINTER }
@@ -405,7 +405,7 @@ pub fn ks_synchronous_device_control(
     out_buf: u64,
     out_len: u32,
     bytes_returned: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if bytes_returned != 0u64 { wr_u32_raw(bytes_returned, 0u32) }
     if is_invalid_handle(handle) { return E_HANDLE }
     if (in_len > 0u32 && in_buf == 0u64) || (out_len > 0u32 && out_buf == 0u64) {
@@ -417,7 +417,7 @@ pub fn ks_synchronous_device_control(
 pub fn ks_resolve_required_attributes(
     data_range: u64,
     attributes: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if data_range == 0u64 { return E_POINTER }
     let flags = rd_u32_raw(data_range + 4u64)
     let has_req = (flags & KSDATARANGE_REQUIRED_ATTRIBUTES) != 0u32
@@ -448,7 +448,7 @@ pub fn ks_get_multiple_pin_factory_items(
     _pin_id: u32,
     _prop_id: u32,
     items: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if items == 0u64 { return E_POINTER }
     wr_null_out(items)
     if is_invalid_handle(filter_handle) { return E_HANDLE }
@@ -459,7 +459,7 @@ pub fn ks_get_media_type_count(
     filter_handle: u64,
     _pin_id: u32,
     out_count: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_count == 0u64 { return E_POINTER }
     wr_u32_raw(out_count, 0u32)
     if is_invalid_handle(filter_handle) { return E_HANDLE }

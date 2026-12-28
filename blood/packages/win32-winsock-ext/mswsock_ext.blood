@@ -67,7 +67,7 @@ priv fn enum_protocols_1_1(
     out_va: u64,
     length_va: u64,
     wide: bool,
-) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> Result<i32, u32> needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     let filter = match guest_read_protocol_list(protocols_va) {
         .Ok(f) => f
         .Err(e) => return .Err(e)
@@ -116,7 +116,7 @@ priv fn mswsock_enum_protocols_a(
     protocols_va: u64,
     out_va: u64,
     length_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     finish_i32(enum_protocols_1_1(state, protocols_va, out_va, length_va, false))
 }
 
@@ -125,7 +125,7 @@ priv fn mswsock_enum_protocols_w(
     protocols_va: u64,
     out_va: u64,
     length_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     finish_i32(enum_protocols_1_1(state, protocols_va, out_va, length_va, true))
 }
 
@@ -158,7 +158,7 @@ priv fn mswsock_accept_ex(
 priv fn accept_ex_sockaddr_size(
     ptr_va: u64,
     slot_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if slot_len < 2u32 { return 0i32 }
     let .Some(fam) = guest_rd_u16(ptr_va) else { return 0i32 }
     let want: u32 = match fam {
@@ -180,7 +180,7 @@ priv fn mswsock_get_accept_ex_sockaddrs(
     local_sa_len_va: u64,
     remote_sa_va: u64,
     remote_sa_len_va: u64,
-) needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if out_buf_va == 0u64 {
         if local_sa_va != 0u64 { let _ = guest_wr_u64(local_sa_va, 0u64) }
         if local_sa_len_va != 0u64 { let _ = guest_wr_u32(local_sa_len_va, 0u32) }
@@ -243,7 +243,7 @@ priv fn mswsock_wsa_recv_ex(
     buf_va: u64,
     len: i32,
     flags_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WinsockExtHost, win32_rt_base.GuestIo } {
     if len < 0i32 {
         return fail_wsa(WSAEINVAL)
     }

@@ -26,7 +26,7 @@ priv fn realloc_ads_mem(
     p_old: u64,
     cb_old: u32,
     cb_new: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if cb_new == 0u32 {
         if p_old != 0u64 { mem_free(mut st, p_old) }
         return 0u64
@@ -43,7 +43,7 @@ priv fn realloc_ads_mem(
     new_mem
 }
 
-priv fn alloc_ads_str(mut st: AdClusState, p_str: u64) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn alloc_ads_str(mut st: AdClusState, p_str: u64) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if p_str == 0u64 { return 0u64 }
     let units = read_wide_units_z(p_str, DEFAULT_MAX_STR_LEN)
     let bytes = (units.len() + 1u64) * 2u64
@@ -56,7 +56,7 @@ priv fn alloc_ads_str(mut st: AdClusState, p_str: u64) -> u64 needs { port_guest
     dst
 }
 
-priv fn alloc_ads_from_str(mut st: AdClusState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn alloc_ads_from_str(mut st: AdClusState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     alloc_wide_on_heap(mut st, s)
 }
 
@@ -68,7 +68,7 @@ priv fn realloc_ads_str(
     mut st: AdClusState,
     pp_str: u64,
     p_str: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if pp_str == 0u64 { return WIN32_FALSE }
     let replacement = if p_str == 0u64 {
         0u64
@@ -88,7 +88,7 @@ priv fn ads_set_last_error(
     dw_err: u32,
     psz_error: u64,
     psz_provider: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let err_s = read_wide_z_opt(psz_error, DEFAULT_MAX_STR_LEN) ?? ""
     let prov_s = read_wide_z_opt(psz_provider, DEFAULT_MAX_STR_LEN) ?? ""
     let tid = port_guest_mem.thr_self_id()
@@ -106,7 +106,7 @@ priv fn ads_get_last_error(
     dw_error_buf_len: u32,
     lp_name_buf: u64,
     dw_name_buf_len: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if lp_error == 0u64 { return E_ADS_BAD_PARAMETER }
     let tid = port_guest_mem.thr_self_id()
     let code: u32 = 0u32
@@ -148,7 +148,7 @@ priv fn ads_encode_binary_data(
     pb_src: u64,
     dw_src_len: u32,
     ppsz_dest: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if ppsz_dest == 0u64 || (dw_src_len > 0u32 && pb_src == 0u64) {
         return E_ADS_BAD_PARAMETER
     }
@@ -175,7 +175,7 @@ priv fn ads_decode_binary_data(
     psz_src: u64,
     ppb_dest: u64,
     pdw_dest_len: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if psz_src == 0u64 || ppb_dest == 0u64 || pdw_dest_len == 0u64 {
         return E_ADS_BAD_PARAMETER
     }
@@ -214,7 +214,7 @@ priv fn ads_build_var_array_str(
     str_array: u64,
     count: u32,
     var_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 || (count > 0u32 && str_array == 0u64) {
         return E_ADS_BAD_PARAMETER
     }
@@ -249,7 +249,7 @@ priv fn ads_build_var_array_int(
     values: u64,
     count: u32,
     var_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 || (count > 0u32 && values == 0u64) {
         return E_ADS_BAD_PARAMETER
     }
@@ -272,7 +272,7 @@ priv fn ads_build_enumerator(
     mut st: AdClusState,
     container: u64,
     out_enum: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if container == 0u64 || out_enum == 0u64 { return E_ADS_BAD_PARAMETER }
     write_null_out(out_enum)
     let punk_slot = st_heap_alloc(mut st, 8u64, true)
@@ -292,7 +292,7 @@ priv fn ads_build_enumerator(
     hr_qi
 }
 
-priv fn ads_free_enumerator(mut st: AdClusState, enum_variant: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn ads_free_enumerator(mut st: AdClusState, enum_variant: u64) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if enum_variant == 0u64 { return E_ADS_BAD_PARAMETER }
     com_call_release(mut st, enum_variant)
     S_OK
@@ -304,7 +304,7 @@ priv fn ads_enumerate_next(
     c_elements: u32,
     pvar: u64,
     pc_fetched: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if enum_variant == 0u64 || pvar == 0u64 || pc_fetched == 0u64 {
         return E_ADS_BAD_PARAMETER
     }
@@ -320,7 +320,7 @@ priv fn ads_get_object(
     path: u64,
     riid: u64,
     obj: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let hr = ads_open_object(mut st, path, 0u64, 0u64, ADS_SECURE_AUTHENTICATION, riid, obj)
     if hr != S_OK && hr != E_ADS_BAD_PATHNAME {
         return ads_open_object(mut st, path, 0u64, 0u64, 0u32, riid, obj)
@@ -336,7 +336,7 @@ priv fn ads_open_object(
     reserved: u32,
     riid: u64,
     obj: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if path == 0u64 || riid == 0u64 || obj == 0u64 { return E_INVALIDARG }
     write_null_out(obj)
     let .Some(iid) = read_guid_guest(riid) else { return E_INVALIDARG }
@@ -402,7 +402,7 @@ priv fn ads_free_ads_values(
     mut st: AdClusState,
     p_values: u64,
     dw_num_values: u32,
-) needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if p_values == 0u64 { return }
     for i in 0u64..dw_num_values.to_u64() {
         let base = p_values + i * 24u64
@@ -431,7 +431,7 @@ priv fn prop_variant_to_ads_type(
     dw_num_variant: u32,
     pp_ads_values: u64,
     pdw_num_values: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if p_variant == 0u64 || pp_ads_values == 0u64 || pdw_num_values == 0u64 {
         return E_ADS_BAD_PARAMETER
     }
@@ -511,7 +511,7 @@ priv fn ads_type_to_prop_variant(
     p_ads_values: u64,
     dw_num_values: u32,
     p_variant: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if p_ads_values == 0u64 || p_variant == 0u64 || dw_num_values == 0u32 {
         return E_ADS_BAD_PARAMETER
     }
@@ -544,12 +544,12 @@ priv fn ads_type_to_prop_variant(
     }
 }
 
-priv fn convert_sec_desc_to_variant(out_var: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn convert_sec_desc_to_variant(out_var: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_var != 0u64 { variant_init(out_var) }
     E_NOTIMPL
 }
 
-priv fn convert_sec_desc_to_secdes(out_sd: u64, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn convert_sec_desc_to_secdes(out_sd: u64, out_len: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out_sd)
     if out_len != 0u64 { let _ = guest_wr_u32(out_len, 0u32) }
     E_NOTIMPL
@@ -591,7 +591,7 @@ priv fn path_set(
     this_va: u64,
     adspath_va: u64,
     set_type: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || adspath_va == 0u64 { return E_INVALIDARG }
     let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
     let s = read_wide_z(adspath_va, DEFAULT_MAX_STR_LEN)
@@ -644,7 +644,7 @@ priv fn path_retrieve(
     this_va: u64,
     format_type: i32,
     adspath_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || adspath_out == 0u64 { return E_INVALIDARG }
     let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
     let provider = st.pathnames[d].provider.clone()
@@ -699,7 +699,7 @@ priv fn path_get_num_elements(
     st: AdClusState,
     this_va: u64,
     count_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || count_out == 0u64 { return E_INVALIDARG }
     let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
     let n: i32 = match st.pathnames[d].dn {
@@ -715,7 +715,7 @@ priv fn path_get_element(
     this_va: u64,
     index: i32,
     elem_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || elem_out == 0u64 { return E_INVALIDARG }
     write_null_out(elem_out)
     let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
@@ -734,7 +734,7 @@ priv fn path_add_leaf_element(
     mut st: AdClusState,
     this_va: u64,
     elem_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || elem_va == 0u64 { return E_INVALIDARG }
     let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
     let elem = read_wide_z(elem_va, DEFAULT_MAX_STR_LEN)
@@ -759,7 +759,7 @@ priv fn path_copy_path(
     mut st: AdClusState,
     this_va: u64,
     out_path: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || out_path == 0u64 { return E_INVALIDARG }
     write_null_out(out_path)
     let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
@@ -783,7 +783,7 @@ priv fn path_get_escaped_element(
     this_va: u64,
     elem_va: u64,
     out_str: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || elem_va == 0u64 || out_str == 0u64 { return E_INVALIDARG }
     let s = read_wide_z(elem_va, DEFAULT_MAX_STR_LEN)
     let raw: [u8] = s
@@ -805,7 +805,7 @@ priv fn path_get_escaped_mode(
     st: AdClusState,
     this_va: u64,
     mode_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || mode_out == 0u64 { return E_INVALIDARG }
     let .Some(d) = pathname_data_idx(st, this_va) else { return E_INVALIDARG }
     let _ = guest_wr_i32(mode_out, st.pathnames[d].escaped_mode)
@@ -829,7 +829,7 @@ priv fn create_pathname(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let id = st.pathnames.len().to_u32()
     st.pathnames.push(PathnameData {
         live: true
@@ -862,7 +862,7 @@ priv fn dnb_get_binary_value(
     mut st: AdClusState,
     this_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
     let .Some(d) = dnb_data_idx(st, this_va) else { return E_INVALIDARG }
     variant_init(value_va)
@@ -909,7 +909,7 @@ priv fn dnb_put_binary_value(
     mut st: AdClusState,
     this_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
     let .Some(d) = dnb_data_idx(st, this_va) else { return E_INVALIDARG }
     let vt = guest_rd_u16(value_va) ?? 0u16
@@ -965,7 +965,7 @@ priv fn write_opt_bstr_out(
     mut st: AdClusState,
     opt: Option<str>,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     match opt {
         .Some(s) => {
             let b = bstr_from_str(mut st, s)
@@ -983,7 +983,7 @@ priv fn dnb_get_dn_string(
     mut st: AdClusState,
     this_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
     let .Some(d) = dnb_data_idx(st, this_va) else { return E_INVALIDARG }
     let dn: Option<str> = match st.dn_bins[d].dn { .Some(v) => .Some(v.clone()), .None => .None }
@@ -994,7 +994,7 @@ priv fn dnb_put_dn_string(
     mut st: AdClusState,
     this_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(d) = dnb_data_idx(st, this_va) else { return E_INVALIDARG }
     st.dn_bins[d].dn = read_wide_z_opt(value_va, DEFAULT_MAX_STR_LEN)
     S_OK
@@ -1004,7 +1004,7 @@ priv fn create_dn_with_binary(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let id = st.dn_bins.len().to_u32()
     st.dn_bins.push(DnWithBinaryData { live: true, dn: .None, bin: .Empty })
     let .Some(va) = spawn_com_obj(mut st, .DnWithBinary, id, [IFACE_DNB]) else {
@@ -1030,7 +1030,7 @@ priv fn dns_get_string_value(
     mut st: AdClusState,
     this_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
     let .Some(d) = dns_data_idx(st, this_va) else { return E_INVALIDARG }
     let val: Option<str> = match st.dn_strs[d].str_val { .Some(v) => .Some(v.clone()), .None => .None }
@@ -1041,7 +1041,7 @@ priv fn dns_put_string_value(
     mut st: AdClusState,
     this_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(d) = dns_data_idx(st, this_va) else { return E_INVALIDARG }
     st.dn_strs[d].str_val = read_wide_z_opt(value_va, DEFAULT_MAX_STR_LEN)
     S_OK
@@ -1051,7 +1051,7 @@ priv fn dns_get_dn_string(
     mut st: AdClusState,
     this_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || value_va == 0u64 { return E_INVALIDARG }
     let .Some(d) = dns_data_idx(st, this_va) else { return E_INVALIDARG }
     let val: Option<str> = match st.dn_strs[d].dn { .Some(v) => .Some(v.clone()), .None => .None }
@@ -1062,7 +1062,7 @@ priv fn dns_put_dn_string(
     mut st: AdClusState,
     this_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(d) = dns_data_idx(st, this_va) else { return E_INVALIDARG }
     st.dn_strs[d].dn = read_wide_z_opt(value_va, DEFAULT_MAX_STR_LEN)
     S_OK
@@ -1072,7 +1072,7 @@ priv fn create_dn_with_string(
     mut st: AdClusState,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let id = st.dn_strs.len().to_u32()
     st.dn_strs.push(DnWithStringData { live: true, dn: .None, str_val: .None })
     let .Some(va) = spawn_com_obj(mut st, .DnWithString, id, [IFACE_DNS]) else {
@@ -1087,7 +1087,7 @@ priv fn activeds_dll_get_class_object(
     clsid_va: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     if clsid_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     write_null_out(out_va)
     let .Some(c) = read_guid_guest(clsid_va) else { return E_INVALIDARG }

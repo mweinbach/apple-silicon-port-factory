@@ -16,7 +16,8 @@ priv fn try_alloc_inner_attrs(n: u32) -> Result<u64, i32> needs { MfCodecs1Host 
 }
 
 priv fn receive_com_slot0(mut st: MfCodecs1State, obj: u64, slot: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(sc) = scratch_alloc(mut st, 8u64) else { return .Err(E_OUTOFMEMORY) }
     let hr = com_call_hr(mut st, obj, slot, [sc])
@@ -30,7 +31,8 @@ priv fn receive_com_slot0(mut st: MfCodecs1State, obj: u64, slot: u32) -> Result
 }
 
 priv fn release_vec_u64(mut st: MfCodecs1State, move items: Vec<u64>) needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..items.len() { com_release(mut st, items[i]) }
 }
@@ -40,7 +42,8 @@ priv fn release_vec_u64(mut st: MfCodecs1State, move items: Vec<u64>) needs {
 // ---------------------------------------------------------------------------
 
 priv fn alloc_asf_stream_config(mut st: MfCodecs1State, mt: u64, stream_num: u16) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Ok(stype) = attr_get_guid(mut st, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
     let cloned_mt = match copy_media_type(mut st, mt) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -67,7 +70,8 @@ priv fn alloc_asf_stream_config(mut st: MfCodecs1State, mt: u64, stream_num: u16
 }
 
 priv fn dispatch_asf_stream_cfg_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => {
@@ -298,7 +302,8 @@ priv fn alloc_asf_mutex(mut st: MfCodecs1State, kind: port_bytes.Guid, move memb
 }
 
 priv fn dispatch_asf_mutex_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => {
@@ -450,7 +455,8 @@ priv fn dispatch_asf_mutex_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args)
 // ---------------------------------------------------------------------------
 
 priv fn alloc_asf_profile(mut st: MfCodecs1State) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let attrs = match try_alloc_inner_attrs(8u32) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let .Some(id) = alloc_obj_id(mut st) else { com_release(mut st, attrs); return .Err(E_OUTOFMEMORY) }
@@ -466,7 +472,8 @@ priv fn alloc_asf_profile(mut st: MfCodecs1State) -> Result<u64, i32> needs {
 }
 
 priv fn dispatch_asf_profile_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => {
@@ -826,7 +833,8 @@ priv fn create_asf_content_info_raw(mut st: MfCodecs1State) -> Result<u64, i32> 
 }
 
 priv fn build_profile_from_asf_info(mut st: MfCodecs1State, info: AsfHeaderInfo) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let prof = match alloc_asf_profile(mut st) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let mask = StreamMask { lo: 0u64, hi: 0u64 }
@@ -866,7 +874,7 @@ pub fn presentation_descriptor_from_profile(
     mut st: MfCodecs1State,
     profile: u64,
     pp_pd: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, MfCodecs1Host, win32_rt_base.GuestIo } {
     if profile == 0u64 || pp_pd == 0u64 { return E_POINTER }
     write_null_out(pp_pd)
     let .Some(sc) = scratch_alloc(mut st, 16u64) else { return E_OUTOFMEMORY }
@@ -920,7 +928,8 @@ pub fn presentation_descriptor_from_profile(
 }
 
 priv fn serialize_content_info_header(mut st: MfCodecs1State, ce: ComEntry) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ci) = st.asf_content_infos.get_view(ce.id) else { return .Err(E_INVALIDARG) }
     if ci.header_info.is_some() && ci.raw_header.len() > 0u64 {
@@ -949,7 +958,8 @@ priv fn serialize_content_info_header(mut st: MfCodecs1State, ce: ComEntry) -> R
 }
 
 priv fn ci_set_profile_inner(mut st: MfCodecs1State, ci_va: u64, profile_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     if profile_va == 0u64 { return E_POINTER }
     let .Some(ce) = lookup_com(st, ci_va, KIND_ASF_CONTENT_INFO) else { return E_INVALIDARG }
@@ -982,7 +992,8 @@ priv fn ci_set_profile_inner(mut st: MfCodecs1State, ci_va: u64, profile_va: u64
 }
 
 priv fn dispatch_asf_content_info_slot(mut st: MfCodecs1State, slot: u32, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, MfCodecs1Host
+    port_guest_mem.GuestMemSys, MfCodecs1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u32 => {

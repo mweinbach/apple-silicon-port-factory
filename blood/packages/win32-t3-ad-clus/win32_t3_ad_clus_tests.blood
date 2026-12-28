@@ -23,27 +23,27 @@ priv const M_REG_BASE: u64 = 0x100u64
 priv const M_REG_STRIDE: u64 = 128u64
 priv const M_REG_SLOTS: u64 = 12u64
 
-priv fn m_r32(cfg: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn m_r32(cfg: u64, off: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u32(cfg + off) ?? 0u32
 }
 
-priv fn m_w32(cfg: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn m_w32(cfg: u64, off: u64, v: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(cfg + off, v)
 }
 
-priv fn m_r64(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn m_r64(cfg: u64, off: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_rd_u64(cfg + off) ?? 0u64
 }
 
-priv fn m_w64(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn m_w64(cfg: u64, off: u64, v: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(cfg + off, v)
 }
 
-priv fn m_inc(cfg: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn m_inc(cfg: u64, off: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     m_w32(cfg, off, m_r32(cfg, off) + 1u32)
 }
 
-priv layer MockAdClusHost(cfg: u64): AdClusHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockAdClusHost(cfg: u64): AdClusHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .Some(.None) }
     fn is_unregistered_host_text(_a: u64) -> Option<bool> { .Some(false) }
     fn call_guest8(
@@ -220,7 +220,7 @@ priv struct Scratch {
     bump: u64
 }
 
-priv fn scratch_new(pages: u64) -> Scratch needs { port_guest_mem.GuestMemSys } {
+priv fn scratch_new(pages: u64) -> Scratch needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ps = host_page_size()
     let len = ps * pages
     let .Ok(base) = try port_guest_mem.vm_alloc(0u64, len, port_guest_mem.PROT_RW, false) else {
@@ -243,14 +243,14 @@ priv fn s_alloc(mut sc: Scratch, n: u64) -> u64 {
     p
 }
 
-priv fn s_wstr(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn s_wstr(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let p = s_alloc(mut sc, raw.len())
     let _ = guest_write_bytes(p, raw.view_of())
     p
 }
 
-priv fn s_astr(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn s_astr(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw: [u8] = s
     let p = s_alloc(mut sc, raw.len() + 1u64)
     let _ = guest_write_bytes(p, raw)
@@ -258,13 +258,13 @@ priv fn s_astr(mut sc: Scratch, s: str) -> u64 needs { port_guest_mem.GuestMemSy
     p
 }
 
-priv fn s_guid(mut sc: Scratch, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn s_guid(mut sc: Scratch, g: port_bytes.Guid) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = s_alloc(mut sc, 16u64)
     let _ = guest_write_bytes(p, g.to_le_bytes())
     p
 }
 
-priv fn s_args(mut sc: Scratch, rcx: u64, rdx: u64, r8: u64, r9: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys } {
+priv fn s_args(mut sc: Scratch, rcx: u64, rdx: u64, r8: u64, r9: u64, extra: [u64]) -> Win64Args needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if extra.len() == 0u64 {
         return Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64)
     }
@@ -283,7 +283,7 @@ priv fn call_exp(mut st: AdClusState, dll: str, name: str, a: Win64Args) -> u64 
     v
 }
 
-priv fn call_vt(mut st: AdClusState, obj: u64, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost } {
+priv fn call_vt(mut st: AdClusState, obj: u64, slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, AdClusHost, win32_rt_base.GuestIo } {
     let vtbl = guest_rd_u64(obj) ?? 0u64
     assert vtbl != 0u64
     let fn_va = guest_rd_u64(vtbl + slot * 8u64) ?? 0u64
@@ -392,7 +392,7 @@ test "contract constants, 523 exports, 37 ordinals, registry preserve/upgrade, d
 }
 
 test "activeds memory, binary codec, last error, var arrays, propvariant, COM, and enumerator" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sc = scratch_new(4u64)
         let cfg = s_alloc(mut sc, 2048u64)
         let fake_cont_vtbl = s_alloc(mut sc, 80u64)
@@ -573,7 +573,7 @@ test "adsldp, adsldpc, clusapi, dsrole, dsquery, dsuiext, and objsel" {
     assert parse_ldap_path("LDAP://").is_err()
     assert parse_ldap_path("LDAP://host/").is_err()
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sc = scratch_new(4u64)
         let cfg = s_alloc(mut sc, 2048u64)
         let alice_bytes = s_astr(mut sc, "Alice")
@@ -726,7 +726,7 @@ test "adsldp, adsldpc, clusapi, dsrole, dsquery, dsuiext, and objsel" {
 }
 
 test "ntdsapi SPN, IPv4/IPv6, DsCrackSpn3W, DsGetSpn, DsCrackNames, RDN, and resutils" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sc = scratch_new(4u64)
         let cfg = s_alloc(mut sc, 2048u64)
         let st = AdClusState.new()

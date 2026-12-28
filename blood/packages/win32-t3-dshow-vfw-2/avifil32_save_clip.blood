@@ -16,7 +16,7 @@ priv const OPT_INTERLEAVE: u32 = 1u32
 priv const OPT_DATA_RATE: u32 = 2u32
 priv const OPT_KEYFRAMES: u32 = 4u32
 
-priv fn save_parse_options(address: u64, s: AviStreamData) -> Result<(Option<u32>, SaveEncoding), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn save_parse_options(address: u64, s: AviStreamData) -> Result<(Option<u32>, SaveEncoding), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if address == 0u64 { return .Ok((.None, .Raw)) }
     let .Some(raw) = safe_read_vec(address, SIZEOF_AVICOMPRESSOPTIONS) else { return .Err(AVIERR_BADPARAM) }
     let rv = raw.view_of()
@@ -91,17 +91,17 @@ priv fn u64_vec_contains(v: Vec<u64>, x: u64) -> bool {
     false
 }
 
-priv fn save_free_options(count: i32, array: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn save_free_options(count: i32, array: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if count < 0i32 || array == 0u64 { return AVIERR_BADPARAM }
     let bytes = count.to_u64() * 8u64
-    if !DshowVfw2Host.is_accessible(array, bytes, false) { return AVIERR_BADPARAM }
+    if !DshowVfw2Host.is_accessible(array, bytes, false) || !win32_rt_base.GuestIo.probe(array, bytes, false) { return AVIERR_BADPARAM }
     let .Some(list_end) = checked_add64(array, bytes) else { return AVIERR_BADPARAM }
     let records: Vec<OptRec> = []
     for i in 0u64..count.to_u64() {
         let .Some(addr) = safe_read_u64(wrap_add_u64(array, i * 8u64)) else { return AVIERR_BADPARAM }
         if addr == 0u64 { continue }
         let .Some(end) = checked_add64(addr, SIZEOF_AVICOMPRESSOPTIONS) else { return AVIERR_BADPARAM }
-        if (addr < list_end && array < end) || !DshowVfw2Host.is_accessible(addr, SIZEOF_AVICOMPRESSOPTIONS, true) {
+        if (addr < list_end && array < end) || !DshowVfw2Host.is_accessible(addr, SIZEOF_AVICOMPRESSOPTIONS, true) || !win32_rt_base.GuestIo.probe(addr, SIZEOF_AVICOMPRESSOPTIONS, true) {
             return AVIERR_BADPARAM
         }
         let .Some(raw) = safe_read_vec(addr, SIZEOF_AVICOMPRESSOPTIONS) else { return AVIERR_BADPARAM }
@@ -296,7 +296,7 @@ priv struct RenderItem {
     pub encoding: SaveEncoding
 }
 
-priv fn drop_render_items(mut state: DshowVfw2State, move items: Vec<RenderItem>) needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn drop_render_items(mut state: DshowVfw2State, move items: Vec<RenderItem>) needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     for i in 0u64..items.len() {
         let it = (try items.replace(i, RenderItem { clip: clip_blank(), encoding: .Raw })).ok()
         if it is .Some(item) { clip_drop(mut state, move item.clip) }
@@ -309,7 +309,7 @@ priv fn save_render(
     class: Guid16,
     callback: u64,
     pairs: Vec<(u64, u64)>,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let items: Vec<RenderItem> = []
     let every: Option<u32> = .None
     for i in 0u64..pairs.len() {
@@ -614,7 +614,7 @@ priv fn save_vector(
     streams_va: u64,
     opts_va: u64,
     stride: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if count <= 0i32 || streams_va == 0u64 || opts_va == 0u64 || name_va == 0u64 { return AVIERR_BADPARAM }
     if count >= MAX_AVISTREAMS { return AVIERR_INTERNAL }
     let name = match read_guest_path(name_va, wide) {
@@ -642,7 +642,7 @@ priv fn save_vector(
 // Clipboard (`AVIClearClipboard`, `AVIGetFromClipboard`, `AVIPutFileOnClipboard`)
 // ---------------------------------------------------------------------------
 
-priv fn clip_alloc_global(kind: u32, bytes: [u8]) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_alloc_global(kind: u32, bytes: [u8]) -> Result<(u32, u64), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let mem = DshowVfw2Host.global_alloc(0x42u32, bytes.len())
     if mem == 0u64 { return .Err(AVIERR_MEMORY) }
     let dst = DshowVfw2Host.global_lock(mem)
@@ -665,7 +665,7 @@ priv fn clip_free_formats(list: Vec<(u32, u64)>) needs { DshowVfw2Host } {
     }
 }
 
-priv fn clip_file_copy(mut state: DshowVfw2State, file: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_file_copy(mut state: DshowVfw2State, file: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let .Some(fid) = avi_file_for(state.avi, file) else {
         return .Err(if custom_file_get(state.avi, file).is_some() { AVIERR_UNSUPPORTED } else { AVIERR_BADHANDLE })
     }
@@ -739,7 +739,7 @@ priv fn clip_detached(mut avi: AviState, bytes: [u8]) -> Result<u64, i32> {
     }))
 }
 
-priv fn clip_video_formats(mut state: DshowVfw2State, stream: u64, mut list: Vec<(u32, u64)>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_video_formats(mut state: DshowVfw2State, stream: u64, mut list: Vec<(u32, u64)>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let reader = avi_stream_get_frame_open(mut state, stream, 0u64)
     if reader == 0u64 { return .Err(AVIERR_UNSUPPORTED) }
     let start = avi_stream_start(mut state, stream)
@@ -789,7 +789,7 @@ priv fn clip_video_formats(mut state: DshowVfw2State, stream: u64, mut list: Vec
     res
 }
 
-priv fn clip_put(mut state: DshowVfw2State, file: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_put(mut state: DshowVfw2State, file: u64) -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let bytes = match clip_file_copy(mut state, file) {
         .Ok(b) => move b
         .Err(hr) => { return hr }
@@ -882,7 +882,7 @@ priv fn clip_put(mut state: DshowVfw2State, file: u64) -> i32 needs { port_guest
     hr
 }
 
-priv fn clip_read_riff(copy: bool) -> Result<Option<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_read_riff(copy: bool) -> Result<Option<Vec<u8>>, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     let mem = DshowVfw2Host.get_clipboard_data(CF_RIFF)
     let gsz = if mem != 0u64 { DshowVfw2Host.global_size(mem) } else { 0u64 }
     if mem == 0u64 || gsz < 12u64 { return .Ok(.None) }
@@ -910,7 +910,7 @@ priv fn clip_read_riff(copy: bool) -> Result<Option<Vec<u8>>, i32> needs { port_
     res
 }
 
-priv fn clip_clear() -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_clear() -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if !DshowVfw2Host.open_clipboard(0u64) { return CLIPBRD_E_CANT_OPEN }
     let r = clip_read_riff(false)
     let hr = match r {
@@ -922,7 +922,7 @@ priv fn clip_clear() -> i32 needs { port_guest_mem.GuestMemSys, DshowVfw2Host } 
     hr
 }
 
-priv fn clip_get(mut state: DshowVfw2State) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host } {
+priv fn clip_get(mut state: DshowVfw2State) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DshowVfw2Host, win32_rt_base.GuestIo } {
     if !DshowVfw2Host.open_clipboard(0u64) { return .Err(CLIPBRD_E_CANT_OPEN) }
     match clip_read_riff(true) {
         .Err(hr) => {

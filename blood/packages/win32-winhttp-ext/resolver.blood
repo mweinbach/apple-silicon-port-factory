@@ -190,7 +190,7 @@ pub fn winhttp_create_proxy_resolver(
     mut st: WinHttpExtState,
     session: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_valid_guest_span(out_va, 8u64) {
         return ERROR_INVALID_PARAMETER
     }
@@ -236,7 +236,7 @@ pub fn complete_proxy_resolver(
     handle: u64,
     context: u64,
     outcome: Result<ProxyRoute, u32>,
-) needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     let .Some(r) = st.resolvers.remove(handle) else { return }
     let was_pending = r.phase is .Pending
@@ -285,7 +285,7 @@ pub fn run_proxy_resolver(
     context: u64,
     host: str,
     secure: bool,
-) needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return }
     let outcome: Result<ProxyRoute, u32> = match proxy_static_configuration() {
         .Ok((server, bypass)) => select_proxy_route(host, secure, server, bypass)
@@ -301,7 +301,7 @@ pub fn winhttp_get_proxy_for_url_ex(
     target_va: u64,
     options_va: u64,
     context: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     winhttp_get_proxy_for_url_ex2(mut st, handle, target_va, options_va, 0u32, 0u64, context)
 }
 
@@ -314,7 +314,7 @@ pub fn winhttp_get_proxy_for_url_ex2(
     selection_len: u32,
     selection_va: u64,
     context: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 { return ERROR_INVALID_HANDLE }
     if !st.resolvers.contains(handle) {
         if st.sockets.contains(handle) { return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE }
@@ -399,7 +399,7 @@ pub fn winhttp_get_proxy_result(
     mut st: WinHttpExtState,
     handle: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_valid_guest_span(out_va, PROXY_RESULT_SIZE) {
         return ERROR_INVALID_PARAMETER
     }
@@ -454,7 +454,7 @@ pub fn winhttp_get_proxy_result(
 pub fn winhttp_free_proxy_result(
     mut st: WinHttpExtState,
     out_va: u64,
-) needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_valid_guest_span(out_va, PROXY_RESULT_SIZE) { return }
     let entries_va = guest_rd_u64(out_va + PROXY_RESULT_OFF_ENTRIES) ?? 0u64
     let _ = guest_wr_u32(out_va + PROXY_RESULT_OFF_COUNT, 0u32)
@@ -467,7 +467,7 @@ pub fn winhttp_free_proxy_result(
     }
 }
 
-priv fn clear_proxy_result_ex_tail(out_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn clear_proxy_result_ex_tail(out_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(out_va + PROXY_RESULT_EX_OFF_DETECTION, 0u64)
     let _ = guest_wr_u32(out_va + PROXY_RESULT_EX_OFF_AFFINITY, 0u32)
     let _ = guest_wr_u32(out_va + PROXY_RESULT_EX_OFF_TAIL, 0u32)
@@ -478,7 +478,7 @@ pub fn winhttp_get_proxy_result_ex(
     mut st: WinHttpExtState,
     handle: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_valid_guest_span(out_va, PROXY_RESULT_EX_SIZE) {
         return ERROR_INVALID_PARAMETER
     }
@@ -493,7 +493,7 @@ pub fn winhttp_get_proxy_result_ex(
 pub fn winhttp_free_proxy_result_ex(
     mut st: WinHttpExtState,
     out_va: u64,
-) needs { port_guest_mem.GuestMemSys, WinHttpExtHost } {
+) needs { port_guest_mem.GuestMemSys, WinHttpExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_valid_guest_span(out_va, PROXY_RESULT_EX_SIZE) { return }
     winhttp_free_proxy_result(mut st, out_va)
     clear_proxy_result_ex_tail(out_va)
