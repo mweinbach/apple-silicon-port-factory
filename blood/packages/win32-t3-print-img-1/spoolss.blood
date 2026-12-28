@@ -35,14 +35,14 @@ priv fn op_realloc_spl_mem(
     old_va: u64,
     old_size: u32,
     new_size: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let mem = host_heap_alloc(mut state, new_size.to_u64(), true)
     if mem == 0u64 { return 0u64 }
     if old_va != 0u64 {
         let copy_len = if old_size < new_size { old_size.to_u64() } else { new_size.to_u64() }
         if copy_len > 0u64 {
             for i in 0u64..copy_len {
-                port_guest_mem.GuestMemSys.wr_u8(mem + i, port_guest_mem.GuestMemSys.rd_u8(old_va + i))
+                let _ = win32_rt_base.wr_u8_io(mem + i, win32_rt_base.rd_u8_io(old_va + i) ?? 0u8)
             }
         }
         host_heap_free(mut state, old_va)
@@ -51,7 +51,8 @@ priv fn op_realloc_spl_mem(
 }
 
 priv fn alloc_spl_str_from(mut state: PrintImgState, s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let raw = str_to_utf16le_z(s)
     let mem = host_heap_alloc(mut state, raw.len(), false)
@@ -61,17 +62,19 @@ priv fn alloc_spl_str_from(mut state: PrintImgState, s: str) -> u64 needs {
 }
 
 priv fn op_alloc_spl_str(mut state: PrintImgState, pwstr_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = read_wide_z_opt(pwstr_va, 65536u64) else { return 0u64 }
     alloc_spl_str_from(mut state, s)
 }
 
 priv fn op_realloc_spl_str(mut state: PrintImgState, pp_str: u64, new_str: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if pp_str == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
-    let old_va = port_guest_mem.GuestMemSys.rd_u64(pp_str)
+    let old_va = win32_rt_base.rd_u64_io(pp_str) ?? 0u64
     let dup = if new_str == 0u64 {
         0u64
     } else {
@@ -89,7 +92,7 @@ priv fn op_pack_strings(
     p_dest: u64,
     dest_offsets: u64,
     p_end_in: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if p_source == 0u64 || p_dest == 0u64 || dest_offsets == 0u64 || p_end_in == 0u64 {
         return p_end_in
     }
@@ -133,13 +136,14 @@ priv fn op_spooler_init(mut state: PrintImgState) -> i32 needs {
 }
 
 priv fn op_spl_initialize_winspool_drv(table_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if table_va == 0u64 || !valid_range(table_va, CB_WINSPOOL_TBL_SLOTS * 8u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
     for i in 0u64..CB_WINSPOOL_TBL_SLOTS {
-        port_guest_mem.GuestMemSys.wr_u64(table_va + i * 8u64, callback_token(CB_WINSPOOL_TBL_BASE + i))
+        let _ = win32_rt_base.wr_u64_io(table_va + i * 8u64, callback_token(CB_WINSPOOL_TBL_BASE + i))
     }
     TRUE_VAL
 }
@@ -166,7 +170,8 @@ priv fn op_local_computer_name() -> str needs { PrintImgHost } {
 }
 
 priv fn op_build_other_names(mut state: PrintImgState, pp_names: u64, p_count: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if pp_names == 0u64 || p_count == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let names: [str; 4] = ["", op_local_computer_name(), "127.0.0.1", "::1"]
@@ -178,7 +183,7 @@ priv fn op_build_other_names(mut state: PrintImgState, pp_names: u64, p_count: u
     }
     for i in 0u64..4u64 {
         let s = alloc_spl_str_from(mut state, names[i])
-        port_guest_mem.GuestMemSys.wr_u64(arr + i * 8u64, s)
+        let _ = win32_rt_base.wr_u64_io(arr + i * 8u64, s)
     }
     let _ = guest_wr_u64(pp_names, arr)
     let _ = guest_wr_u32(p_count, 4u32)
@@ -186,18 +191,20 @@ priv fn op_build_other_names(mut state: PrintImgState, pp_names: u64, p_count: u
 }
 
 priv fn op_free_other_names(mut state: PrintImgState, names_va: u64, count: u32) needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if names_va == 0u64 { return }
     for i in 0u64..count.to_u64() {
-        let s = port_guest_mem.GuestMemSys.rd_u64(names_va + i * 8u64)
+        let s = win32_rt_base.rd_u64_io(names_va + i * 8u64) ?? 0u64
         if s != 0u64 { host_heap_free(mut state, s) }
     }
     host_heap_free(mut state, names_va)
 }
 
 priv fn op_get_network_id(p_buf: u64, cch_buf: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let host = op_local_computer_name()
     let needed = (win32_rt_base.utf16_code_unit_len(host) + 1u64).to_u32()
@@ -207,7 +214,8 @@ priv fn op_get_network_id(p_buf: u64, cch_buf: u32) -> u32 needs {
 }
 
 priv fn op_format_printer_reg_key(source_va: u64, dest_va: u64, cch_dest: u32, to_key: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = read_wide_z_opt(source_va, 4096u64) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
@@ -231,7 +239,8 @@ priv fn op_format_printer_reg_key(source_va: u64, dest_va: u64, cch_dest: u32, t
 // ---------------------------------------------------------------------------
 
 priv fn op_router_alloc_printer_notify_info(mut state: PrintImgState, count: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let extra_elems: u64 = if count > 1u32 { (count - 1u32).to_u64() } else { 0u64 }
     let .Some(extra) = checked_mul64(extra_elems, PRINTER_NOTIFY_INFO_DATA_SIZE) else {
@@ -248,16 +257,17 @@ priv fn op_router_alloc_printer_notify_info(mut state: PrintImgState, count: u32
     }
     let p = host_heap_alloc(mut state, total, true)
     if p != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(p, 2u32) // Version = 2
+        let _ = win32_rt_base.wr_u32_io(p, 2u32) // Version = 2
     }
     p
 }
 
 priv fn op_append_printer_notify_info_data(dest: u64, src: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if dest == 0u64 || src == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
-    let count = port_guest_mem.GuestMemSys.rd_u32(dest + 8u64)
+    let count = win32_rt_base.rd_u32_io(dest + 8u64) ?? 0u32
     let .Some(next_count) = checked_add32(count, 1u32) else {
         return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
     }
@@ -268,14 +278,15 @@ priv fn op_append_printer_notify_info_data(dest: u64, src: u64) -> i32 needs {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
     for i in 0u64..PRINTER_NOTIFY_INFO_DATA_SIZE {
-        port_guest_mem.GuestMemSys.wr_u8(slot_va + i, port_guest_mem.GuestMemSys.rd_u8(src + i))
+        let _ = win32_rt_base.wr_u8_io(slot_va + i, win32_rt_base.rd_u8_io(src + i) ?? 0u8)
     }
-    port_guest_mem.GuestMemSys.wr_u32(dest + 8u64, next_count)
+    let _ = win32_rt_base.wr_u32_io(dest + 8u64, next_count)
     TRUE_VAL
 }
 
 priv fn op_spooler_find_first_pcn(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let v: Vec<u64> = [a.rcx, a.u32(1u64).to_u64(), a.u32(2u64).to_u64(), a.arg(4u64)]
     let h = match PrintImgHost.winspool_call(.FindFirstPrinterChangeNotification, v.view_of()) {
@@ -315,7 +326,8 @@ priv fn op_router_find_first_pcn(printer: u64, flags: u32, options: u32, notify_
 }
 
 priv fn op_router_refresh_pcn(mut state: PrintImgState, pp_info: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if pp_info != 0u64 {
         let p = op_router_alloc_printer_notify_info(mut state, 0u32)
@@ -334,22 +346,22 @@ priv fn op_call_router_find_first_pcn(a: Win64Args) -> u32 needs {
     }
 }
 
-priv fn op_reply_open_printer(ph_notify: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_reply_open_printer(ph_notify: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(ph_notify)
     fail_bool(ERROR_NOT_SUPPORTED)
 }
 
-priv fn op_reply_pcn(pdw_result: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_reply_pcn(pdw_result: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdw_result != 0u64 { let _ = guest_wr_u32(pdw_result, 0u32) }
     TRUE_VAL
 }
 
-priv fn op_get_job_attributes(attr_info: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_get_job_attributes(attr_info: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if attr_info != 0u64 { let _ = guest_zero(attr_info, 20u64) }
     TRUE_VAL
 }
 
-priv fn op_spl_get_spool_file_info(ph_file: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_spl_get_spool_file_info(ph_file: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ph_file != 0u64 { let _ = guest_wr_u64(ph_file, INVALID_HANDLE_VAL) }
     fail_bool(ERROR_NOT_SUPPORTED)
 }
@@ -359,7 +371,7 @@ priv fn op_spl_register_for_device_events() -> u64 needs { port_guest_mem.GuestM
     0u64
 }
 
-priv fn op_b_get_devmode_per_user(pp_dm: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_b_get_devmode_per_user(pp_dm: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_dm)
     FALSE_VAL
 }

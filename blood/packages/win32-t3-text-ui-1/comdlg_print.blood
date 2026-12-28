@@ -51,16 +51,16 @@ priv fn comdlg_set_err_u(code: u32) needs { Win32T3TextUi1Host, Win32T3TextUi1St
     Win32T3TextUi1Host.set_commdlg_extended_error(code)
 }
 
-priv fn prn_check_struct(va: u64, expected: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+priv fn prn_check_struct(va: u64, expected: u32) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if !is_accessible(va, 4u64, false) { return .Err(CDERR_INITIALIZATION) }
-    let sz = port_guest_mem.GuestMemSys.rd_u32(va)
+    let sz = win32_rt_base.rd_u32_io(va) ?? 0u32
     if sz != expected { return .Err(CDERR_STRUCTSIZE) }
     let n = expected.to_u64()
     if !is_accessible(va, n, false) || !is_accessible(va, n, true) { return .Err(CDERR_INITIALIZATION) }
     .Ok(())
 }
 
-priv fn prn_alloc_global(data: [u8]) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+priv fn prn_alloc_global(data: [u8]) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let h = Win32T3TextUi1Host.global_alloc_moveable(data.len())
     if h == 0u64 { return .Err(CDERR_MEMALLOCFAILURE) }
     let dst = Win32T3TextUi1Host.global_lock(h)
@@ -218,7 +218,7 @@ priv fn prn_publish(
     hdr_va: u64,
     wide: bool,
     want_ic: bool,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let dn_bytes = match prn_build_devnames(info, wide) {
         .Ok(b) => move b
         .Err(e) => return .Err(e)
@@ -249,15 +249,15 @@ priv fn prn_publish(
             return .Err(PDERR_CREATEICFAILURE)
         }
     }
-    port_guest_mem.GuestMemSys.wr_u64(hdr_va + 16u64, h_mode)
-    port_guest_mem.GuestMemSys.wr_u64(hdr_va + 24u64, h_names)
+    let _ = win32_rt_base.wr_u64_io(hdr_va + 16u64, h_mode)
+    let _ = win32_rt_base.wr_u64_io(hdr_va + 24u64, h_names)
     .Ok(ic)
 }
 
-priv fn prn_defaults(hdr_va: u64, dc_va: u64, flags: u32, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+priv fn prn_defaults(hdr_va: u64, dc_va: u64, flags: u32, wide: bool) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if (flags & PRN_PD_RETURNDEFAULT) == 0u32 { return .Err(CDERR_DIALOGFAILURE) }
-    let h_mode = port_guest_mem.GuestMemSys.rd_u64(hdr_va + 16u64)
-    let h_names = port_guest_mem.GuestMemSys.rd_u64(hdr_va + 24u64)
+    let h_mode = win32_rt_base.rd_u64_io(hdr_va + 16u64) ?? 0u64
+    let h_names = win32_rt_base.rd_u64_io(hdr_va + 24u64) ?? 0u64
     if h_mode != 0u64 || h_names != 0u64 { return .Err(PDERR_RETDEFFAILURE) }
     let info = match prn_fetch_printer() {
         .Ok(p) => move p
@@ -269,18 +269,18 @@ priv fn prn_defaults(hdr_va: u64, dc_va: u64, flags: u32, wide: bool) -> Result<
         .Ok(v) => v
         .Err(e) => return .Err(e)
     }
-    if want_ic { port_guest_mem.GuestMemSys.wr_u64(dc_va, ic) }
+    if want_ic { let _ = win32_rt_base.wr_u64_io(dc_va, ic) }
     .Ok(())
 }
 
-priv fn comdlg_print_dlg_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+priv fn comdlg_print_dlg_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     if prn_check_struct(va, PRN_SIZE_PRINT) is .Err(e) {
         comdlg_set_err_u(e)
         return .Handled(0u64)
     }
-    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
-    let phook = port_guest_mem.GuestMemSys.rd_u64(va + 72u64)
-    let shook = port_guest_mem.GuestMemSys.rd_u64(va + 80u64)
+    let flags = win32_rt_base.rd_u32_io(va + 40u64) ?? 0u32
+    let phook = win32_rt_base.rd_u64_io(va + 72u64) ?? 0u64
+    let shook = win32_rt_base.rd_u64_io(va + 80u64) ?? 0u64
     if (flags & PRN_PD_RETURNDEFAULT) == 0u32
         && (((flags & PRN_PD_ENABLEPRINTHOOK) != 0u32 && phook == 0u64)
             || ((flags & PRN_PD_ENABLESETUPHOOK) != 0u32 && shook == 0u64))
@@ -300,19 +300,19 @@ priv fn comdlg_print_dlg_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs {
     }
 }
 
-priv fn comdlg_print_dlg_ex_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+priv fn comdlg_print_dlg_ex_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     if prn_check_struct(va, PRN_SIZE_PRINTEX) is .Err(_) {
         return .Handled(i32_to_rax(E_INVALIDARG))
     }
-    let owner = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
-    let h_mode = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
-    let h_names = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
-    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 40u64)
-    let max_ranges = port_guest_mem.GuestMemSys.rd_u32(va + 56u64)
-    let ranges = port_guest_mem.GuestMemSys.rd_u64(va + 64u64)
-    let page_count = port_guest_mem.GuestMemSys.rd_u32(va + 112u64)
-    let pages = port_guest_mem.GuestMemSys.rd_u64(va + 120u64)
-    let start = port_guest_mem.GuestMemSys.rd_u32(va + 128u64)
+    let owner = win32_rt_base.rd_u64_io(va + 8u64) ?? 0u64
+    let h_mode = win32_rt_base.rd_u64_io(va + 16u64) ?? 0u64
+    let h_names = win32_rt_base.rd_u64_io(va + 24u64) ?? 0u64
+    let flags = win32_rt_base.rd_u32_io(va + 40u64) ?? 0u32
+    let max_ranges = win32_rt_base.rd_u32_io(va + 56u64) ?? 0u32
+    let ranges = win32_rt_base.rd_u64_io(va + 64u64) ?? 0u64
+    let page_count = win32_rt_base.rd_u32_io(va + 112u64) ?? 0u32
+    let pages = win32_rt_base.rd_u64_io(va + 120u64) ?? 0u64
+    let start = win32_rt_base.rd_u32_io(va + 128u64) ?? 0u32
     if owner != Win32T3TextUi1Host.user32_get_desktop_window() && !Win32T3TextUi1Host.user32_is_window(owner) {
         return .Handled(i32_to_rax(PRN_E_HANDLE))
     }
@@ -338,16 +338,16 @@ priv fn comdlg_print_dlg_ex_u(va: u64, wide: bool) -> TextUi1UnlockedResult need
     }
 }
 
-priv fn comdlg_page_setup_dlg_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+priv fn comdlg_page_setup_dlg_u(va: u64, wide: bool) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     if prn_check_struct(va, PRN_SIZE_PAGESETUP) is .Err(e) {
         comdlg_set_err_u(e)
         return .Handled(0u64)
     }
-    let h_mode = port_guest_mem.GuestMemSys.rd_u64(va + 16u64)
-    let h_names = port_guest_mem.GuestMemSys.rd_u64(va + 24u64)
-    let flags = port_guest_mem.GuestMemSys.rd_u32(va + 32u64)
-    let setup_hook = port_guest_mem.GuestMemSys.rd_u64(va + 96u64)
-    let paint_hook = port_guest_mem.GuestMemSys.rd_u64(va + 104u64)
+    let h_mode = win32_rt_base.rd_u64_io(va + 16u64) ?? 0u64
+    let h_names = win32_rt_base.rd_u64_io(va + 24u64) ?? 0u64
+    let flags = win32_rt_base.rd_u32_io(va + 32u64) ?? 0u32
+    let setup_hook = win32_rt_base.rd_u64_io(va + 96u64) ?? 0u64
+    let paint_hook = win32_rt_base.rd_u64_io(va + 104u64) ?? 0u64
     if ((flags & PRN_PSD_ENABLEPAGEPAINTHOOK) != 0u32 && paint_hook == 0u64)
         || ((flags & PRN_PSD_ENABLEPAGESETUPHOOK) != 0u32 && setup_hook == 0u64)
     {
@@ -387,9 +387,9 @@ priv fn comdlg_page_setup_dlg_u(va: u64, wide: bool) -> TextUi1UnlockedResult ne
         comdlg_set_err_u(e)
         return .Handled(0u64)
     }
-    port_guest_mem.GuestMemSys.wr_u32(va + 32u64, flags)
-    port_guest_mem.GuestMemSys.wr_u32(va + 36u64, paper.0.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(va + 40u64, paper.1.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(va + 32u64, flags)
+    let _ = win32_rt_base.wr_u32_io(va + 36u64, paper.0.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(va + 40u64, paper.1.cast_unsigned())
     comdlg_set_err_u(0u32)
     .Handled(1u64)
 }

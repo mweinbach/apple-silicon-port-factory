@@ -699,7 +699,7 @@ priv struct BrushData {
     kind: BrushKind
 }
 
-priv fn bitmap_info(st: D2d1ExtState, va: u64) -> Option<(u32, u32, u64)> needs { port_guest_mem.GuestMemSys } {
+priv fn bitmap_info(st: D2d1ExtState, va: u64) -> Option<(u32, u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let h = com_resolve_kind(st, va, .Bitmap1)?
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload { .Bitmap1(b) => .Some((b.surface_id, b.options, b.color_context_va)), _ => .None }
@@ -707,7 +707,7 @@ priv fn bitmap_info(st: D2d1ExtState, va: u64) -> Option<(u32, u32, u64)> needs 
     }
 }
 
-priv fn grad_stops_id_by_va(st: D2d1ExtState, va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn grad_stops_id_by_va(st: D2d1ExtState, va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let h = com_resolve_kind(st, va, .GradStops)?
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload { .GradStops(g) => .Some(g.data_id), _ => .None }
@@ -715,7 +715,7 @@ priv fn grad_stops_id_by_va(st: D2d1ExtState, va: u64) -> Option<u32> needs { po
     }
 }
 
-priv fn brush_factory_va(st: D2d1ExtState, va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn brush_factory_va(st: D2d1ExtState, va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let h = st.resolve_handle(va)?
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload { .Brush(b) => .Some(b.factory_va), _ => .None }
@@ -723,7 +723,7 @@ priv fn brush_factory_va(st: D2d1ExtState, va: u64) -> Option<u64> needs { port_
     }
 }
 
-priv fn brush_snapshot(st: D2d1ExtState, va: u64) -> Option<BrushEval> needs { port_guest_mem.GuestMemSys } {
+priv fn brush_snapshot(st: D2d1ExtState, va: u64) -> Option<BrushEval> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let h = st.resolve_handle(va)?
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
@@ -781,7 +781,7 @@ priv fn alloc_bitmap_com(
     surface_id: u32,
     options: u32,
     color_context_va: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let va = com_alloc(mut st, .Bitmap1(BitmapData { factory_va, surface_id, options, color_context_va }))?
     retain_surface(mut st, surface_id)
     if factory_va != 0u64 { let _ = com_add_ref(mut st, factory_va) }
@@ -823,7 +823,7 @@ priv fn bmp_copy_from_surface(
     src_sid: u32,
     dest_pt_va: u64,
     src_rect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(src_clone) = clone_surface_by_id(st, src_sid) else { return win32_abi_core.E_INVALIDARG }
     let dp = if dest_pt_va != 0u64 { guest_rd_pt2u(dest_pt_va) ?? D2dPoint2U.default() } else { D2dPoint2U.default() }
     let sr: Option<D2dRectU> = if src_rect_va != 0u64 { guest_rd_rect_u(src_rect_va) } else { .None }
@@ -840,7 +840,7 @@ priv fn bmp_copy_from_memory(
     dst_rect_va: u64,
     src_va: u64,
     pitch: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(slot_in) = st.surfaces.remove(dst_sid) else { return win32_abi_core.E_INVALIDARG }
     let slot = move slot_in
@@ -878,7 +878,7 @@ priv fn bmp_copy_from_memory(
     win32_abi_core.S_OK
 }
 
-priv fn bmp_map(mut st: D2d1ExtState, sid: u32, options: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn bmp_map(mut st: D2d1ExtState, sid: u32, options: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(slot_in) = st.surfaces.remove(sid) else { return win32_abi_core.E_INVALIDARG }
     let slot = move slot_in
@@ -910,7 +910,7 @@ priv fn bmp_map(mut st: D2d1ExtState, sid: u32, options: u32, out_va: u64) -> i3
     win32_abi_core.S_OK
 }
 
-priv fn bmp_unmap(mut st: D2d1ExtState, sid: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn bmp_unmap(mut st: D2d1ExtState, sid: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(slot_in) = st.surfaces.remove(sid) else { return win32_abi_core.E_INVALIDARG }
     let slot = move slot_in
     let mapped_va = slot.surface.mapped_va
@@ -933,7 +933,7 @@ priv fn dispatch_bitmap(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .Bitmap1) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     let (fac, sid, opts, cc_va) = match st.slots[h.index.to_u64()].entry {
@@ -1015,7 +1015,7 @@ priv fn dispatch_grad_stops(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .GradStops) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     let (fac, gid) = match st.slots[h.index.to_u64()].entry {
@@ -1052,7 +1052,7 @@ priv fn dispatch_grad_stops(
 // Brushes dispatch (Solid 10, Linear 13, Radial 17, Bitmap1 18, Image 18)
 // ---------------------------------------------------------------------------
 
-priv fn brush_set_bitmap(mut st: D2d1ExtState, h: ComHandle, bmp_va: u64) needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+priv fn brush_set_bitmap(mut st: D2d1ExtState, h: ComHandle, bmp_va: u64) needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let new_sid = 0u32
     if bmp_va != 0u64 {
         let .Some(info) = bitmap_info(st, bmp_va) else { return }
@@ -1086,7 +1086,7 @@ priv fn dispatch_brush(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = st.resolve_handle(a.rcx) else { return bad_this_result(slot, a) }
     let .Some(k) = st.object_kind(a.rcx) else { return bad_this_result(slot, a) }
     if !k.is_brush() { return bad_this_result(slot, a) }

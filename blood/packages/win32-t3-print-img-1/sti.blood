@@ -31,7 +31,7 @@ priv fn sti_inner_unk_qi(
     iface: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if iface < 8u64 { return E_INVALIDARG }
@@ -82,7 +82,8 @@ priv fn sti_inner_unk_release(mut state: PrintImgState, iface: u64) -> u32 needs
 }
 
 priv fn dispatch_sti_unk(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => i32_to_rax(sti_inner_unk_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -101,7 +102,7 @@ priv fn sti_qi(
     iface: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if iface == 0u64 { return E_INVALIDARG }
@@ -139,7 +140,8 @@ priv fn sti_release(mut state: PrintImgState, iface: u64) -> u32 needs {
 }
 
 priv fn sti_register_launch_application(pwsz_app: u64, pwsz_cmd: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if pwsz_app == 0u64 || pwsz_cmd == 0u64 { return E_INVALIDARG }
     let app = read_wide_z_opt(pwsz_app, 4096u64) ?? ""
@@ -157,7 +159,8 @@ priv fn sti_register_launch_application(pwsz_app: u64, pwsz_cmd: u64) -> i32 nee
 }
 
 priv fn sti_unregister_launch_application(pwsz_app: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if pwsz_app == 0u64 { return E_INVALIDARG }
     let app = read_wide_z_opt(pwsz_app, 4096u64) ?? ""
@@ -173,7 +176,8 @@ priv fn sti_unregister_launch_application(pwsz_app: u64) -> i32 needs {
 }
 
 priv fn dispatch_sti_main(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => i32_to_rax(sti_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -214,7 +218,8 @@ priv fn dispatch_sti_main(mut state: PrintImgState, slot: u64, a: Win64Args) -> 
 // ---------------------------------------------------------------------------
 
 priv fn sti_cf_qi(mut state: PrintImgState, this_va: u64, riid: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -257,7 +262,7 @@ priv fn sti_cf_create_instance(
     p_unk_outer: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = read_guid(riid) else { return E_POINTER }
@@ -276,7 +281,8 @@ priv fn sti_cf_create_instance(
 }
 
 priv fn dispatch_sti_cf(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => i32_to_rax(sti_cf_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -305,7 +311,7 @@ priv fn op_sti_create_instance_w(
     _dw_ver: u32,
     pp_sti: u64,
     p_unk_outer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_sti == 0u64 { return E_POINTER }
     write_null_out(pp_sti)
     if !ensure_tables(mut state) { return E_OUTOFMEMORY }
@@ -324,7 +330,7 @@ priv fn op_sti_create_instance_a(
     _dw_ver: u32,
     pp_sti: u64,
     _p_unk_outer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_sti != 0u64 { write_null_out(pp_sti) }
     STG_E_UNIMPLEMENTEDFUNCTION
 }
@@ -334,7 +340,7 @@ priv fn op_sti_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = read_guid(rclsid) else { return E_INVALIDARG }

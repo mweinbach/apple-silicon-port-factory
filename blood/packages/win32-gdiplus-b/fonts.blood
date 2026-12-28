@@ -510,7 +510,7 @@ pub fn family_display_name(st: GdiplusBState, fid: u64, language: u16) -> Option
     .Some(truncate_family_name(f.name.clone()))
 }
 
-pub fn gdip_new_installed_font_collection(mut st: GdiplusBState, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_new_installed_font_collection(mut st: GdiplusBState, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
     let id = ensure_installed_collection(mut st) catch { GpErr { code } => return code }
@@ -518,7 +518,7 @@ pub fn gdip_new_installed_font_collection(mut st: GdiplusBState, out: u64) -> u3
     GP_OK
 }
 
-pub fn gdip_new_private_font_collection(mut st: GdiplusBState, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_new_private_font_collection(mut st: GdiplusBState, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
     let .Some(id) = alloc_collection_id(mut st) else { return GP_OUT_OF_MEMORY }
@@ -527,10 +527,10 @@ pub fn gdip_new_private_font_collection(mut st: GdiplusBState, out: u64) -> u32 
     GP_OK
 }
 
-pub fn gdip_delete_private_font_collection(mut st: GdiplusBState, coll_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_delete_private_font_collection(mut st: GdiplusBState, coll_ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(coll_ptr, 8u64, false) { return GP_INVALID_PARAMETER }
-    let h = port_guest_mem.GuestMemSys.rd_u64(coll_ptr)
+    let h = win32_rt_base.rd_u64_io(coll_ptr) ?? 0u64
     let .Some(cid) = decode_collection_handle(h) else { return GP_INVALID_PARAMETER }
     if st.installed_collection is .Some(inst) {
         if inst == cid { return GP_INVALID_PARAMETER }
@@ -547,7 +547,7 @@ pub fn gdip_delete_private_font_collection(mut st: GdiplusBState, coll_ptr: u64)
     GP_OK
 }
 
-pub fn gdip_get_font_collection_family_count(st: GdiplusBState, coll_h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_font_collection_family_count(st: GdiplusBState, coll_h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
     let .Some(cid) = decode_collection_handle(coll_h) else { return GP_INVALID_PARAMETER }
@@ -563,7 +563,7 @@ pub fn gdip_get_font_collection_family_list(
     wanted: i32,
     families_va: u64,
     found_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(found_va, 4u64, true) || families_va == 0u64 || wanted < 0i32 {
         return GP_INVALID_PARAMETER
@@ -575,12 +575,12 @@ pub fn gdip_get_font_collection_family_list(
     if !guest_buf_elems(families_va, w, 8u64, true) { return GP_INVALID_PARAMETER }
     let n = if w < coll.ids.len() { w } else { coll.ids.len() }
     for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u64(families_va + i * 8u64, coll.ids[i])
+        let _ = win32_rt_base.wr_u64_io(families_va + i * 8u64, coll.ids[i])
     }
     if n < w {
         let _ = zero_guest(families_va + n * 8u64, (w - n) * 8u64)
     }
-    port_guest_mem.GuestMemSys.wr_u32(found_va, n.to_u32())
+    let _ = win32_rt_base.wr_u32_io(found_va, n.to_u32())
     GP_OK
 }
 
@@ -615,7 +615,7 @@ pub fn gdip_private_add_memory_font(
     coll_h: u64,
     memory: u64,
     length: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !check_private_collection(st, coll_h) { return GP_INVALID_PARAMETER }
     if memory == 0u64 || length <= 0i32 { return GP_INVALID_PARAMETER }
@@ -630,7 +630,7 @@ pub fn gdip_private_add_font_file(
     mut st: GdiplusBState,
     coll_h: u64,
     filename: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !check_private_collection(st, coll_h) { return GP_INVALID_PARAMETER }
     let units = rd_wstr_z(filename, 32_768u64) catch { GpErr { .. } => return GP_INVALID_PARAMETER }
@@ -736,7 +736,7 @@ priv fn create_font_from_logfont_inner(
     fh
 }
 
-pub fn gdip_create_font_from_dc(mut st: GdiplusBState, hdc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_create_font_from_dc(mut st: GdiplusBState, hdc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
     let .Some(lf) = GdiplusBHost.gdi_get_current_font_logfont(hdc) else { return GP_GENERIC_ERROR }
@@ -765,7 +765,7 @@ pub fn create_font_from_logfont_w_slice(mut st: GdiplusBState, hdc: u64, lf: [u8
     create_font_from_logfont_inner(mut st, attrs, units)?
 }
 
-pub fn gdip_create_font_from_logfont_w(mut st: GdiplusBState, hdc: u64, input: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_create_font_from_logfont_w(mut st: GdiplusBState, hdc: u64, input: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 8u64, true) || !guest_buf_ok(input, 92u64, false) { return GP_INVALID_PARAMETER }
     let .Some(lf) = rd_bytes(input, 92u64) else { return GP_INVALID_PARAMETER }
@@ -774,7 +774,7 @@ pub fn gdip_create_font_from_logfont_w(mut st: GdiplusBState, hdc: u64, input: u
     GP_OK
 }
 
-pub fn gdip_create_font_from_logfont_a(mut st: GdiplusBState, hdc: u64, input: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_create_font_from_logfont_a(mut st: GdiplusBState, hdc: u64, input: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 8u64, true) || !guest_buf_ok(input, 60u64, false) || !GdiplusBHost.gdi_is_valid_dc(hdc) {
         return GP_INVALID_PARAMETER
@@ -849,7 +849,7 @@ priv fn build_logfont_w(st: GdiplusBState, font_h: u64, graphics: u64) -> Vec<u8
     move out
 }
 
-pub fn gdip_get_logfont_w(st: GdiplusBState, font: u64, graphics: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_logfont_w(st: GdiplusBState, font: u64, graphics: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 92u64, true) { return GP_INVALID_PARAMETER }
     let lf = build_logfont_w(st, font, graphics) catch { GpErr { code } => return code }
@@ -857,7 +857,7 @@ pub fn gdip_get_logfont_w(st: GdiplusBState, font: u64, graphics: u64, out: u64)
     GP_OK
 }
 
-pub fn gdip_get_logfont_a(st: GdiplusBState, font: u64, graphics: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_logfont_a(st: GdiplusBState, font: u64, graphics: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 60u64, true) { return GP_INVALID_PARAMETER }
     let wide = build_logfont_w(st, font, graphics) catch { GpErr { code } => return code }
@@ -925,12 +925,12 @@ pub fn resolve_layout_family(st: GdiplusBState, fam_h: u64, style: i32, em_size:
 // Cross-package font-family & font creation hooks (for `win32-gdiplus` bridge)
 // ---------------------------------------------------------------------------
 
-pub fn create_font_family_from_name_ext(
+pub fn create_font_family_from_name_ext_io(
     mut st: GdiplusBState,
     name_va: u64,
     coll_h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return GP_INVALID_PARAMETER }
     let _ = wr_u64(out_va, 0u64)
@@ -950,11 +950,22 @@ pub fn create_font_family_from_name_ext(
     GP_OK
 }
 
-pub fn get_generic_font_family_ext(
+pub fn create_font_family_from_name_ext(
+    mut st: GdiplusBState,
+    name_va: u64,
+    coll_h: u64,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_font_family_from_name_ext_io(mut st, name_va, coll_h, out_va)
+    }
+}
+
+pub fn get_generic_font_family_ext_io(
     mut st: GdiplusBState,
     kind: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return GP_INVALID_PARAMETER }
     let _ = wr_u64(out_va, 0u64)
@@ -981,11 +992,21 @@ pub fn get_generic_font_family_ext(
     GP_OK
 }
 
-pub fn clone_font_family_ext(
+pub fn get_generic_font_family_ext(
+    mut st: GdiplusBState,
+    kind: u32,
+    out_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_generic_font_family_ext_io(mut st, kind, out_va)
+    }
+}
+
+pub fn clone_font_family_ext_io(
     mut st: GdiplusBState,
     fam_h: u64,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     if !st.families.contains(fam_h) { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -995,6 +1016,16 @@ pub fn clone_font_family_ext(
     }
     let _ = wr_u64(out_va, fam_h)
     .Some(GP_OK)
+}
+
+pub fn clone_font_family_ext(
+    mut st: GdiplusBState,
+    fam_h: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        clone_font_family_ext_io(mut st, fam_h, out_va)
+    }
 }
 
 pub fn delete_font_family_ext(
@@ -1011,12 +1042,12 @@ pub fn delete_font_family_ext(
     .Some(GP_OK)
 }
 
-pub fn get_family_name_ext(
+pub fn get_family_name_ext_io(
     st: GdiplusBState,
     fam_h: u64,
     out_va: u64,
     lang: u16,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     let .Some(name) = family_display_name(st, fam_h, lang) else { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, FACE_SIZE * 2u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -1027,12 +1058,23 @@ pub fn get_family_name_ext(
     .Some(GP_OK)
 }
 
-pub fn is_style_available_ext(
+pub fn get_family_name_ext(
+    st: GdiplusBState,
+    fam_h: u64,
+    out_va: u64,
+    lang: u16,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_family_name_ext_io(st, fam_h, out_va, lang)
+    }
+}
+
+pub fn is_style_available_ext_io(
     st: GdiplusBState,
     fam_h: u64,
     style: i32,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     let .Some(fam) = st.families.lookup(fam_h) else { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, 4u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -1043,13 +1085,24 @@ pub fn is_style_available_ext(
     .Some(GP_OK)
 }
 
-pub fn get_family_metric_ext(
+pub fn is_style_available_ext(
+    st: GdiplusBState,
+    fam_h: u64,
+    style: i32,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        is_style_available_ext_io(st, fam_h, style, out_va)
+    }
+}
+
+pub fn get_family_metric_ext_io(
     st: GdiplusBState,
     fam_h: u64,
     style: i32,
     which: u32,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     let .Some(fam) = st.families.lookup(fam_h) else { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, 2u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -1066,14 +1119,26 @@ pub fn get_family_metric_ext(
     .Some(GP_OK)
 }
 
-pub fn create_font_from_family_ext(
+pub fn get_family_metric_ext(
+    st: GdiplusBState,
+    fam_h: u64,
+    style: i32,
+    which: u32,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_family_metric_ext_io(st, fam_h, style, which, out_va)
+    }
+}
+
+pub fn create_font_from_family_ext_io(
     mut st: GdiplusBState,
     fam_h: u64,
     size: f32,
     style: i32,
     unit: u32,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     let .Some(fam) = st.families.lookup(fam_h) else { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -1104,11 +1169,24 @@ pub fn create_font_from_family_ext(
     .Some(GP_OK)
 }
 
-pub fn clone_font_ext(
+pub fn create_font_from_family_ext(
+    mut st: GdiplusBState,
+    fam_h: u64,
+    size: f32,
+    style: i32,
+    unit: u32,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_font_from_family_ext_io(mut st, fam_h, size, style, unit, out_va)
+    }
+}
+
+pub fn clone_font_ext_io(
     mut st: GdiplusBState,
     font_h: u64,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     let .Some(font) = st.fonts.lookup(font_h) else { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -1133,12 +1211,22 @@ pub fn clone_font_ext(
     .Some(GP_OK)
 }
 
-pub fn get_font_height_given_dpi_ext(
+pub fn clone_font_ext(
+    mut st: GdiplusBState,
+    font_h: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        clone_font_ext_io(mut st, font_h, out_va)
+    }
+}
+
+pub fn get_font_height_given_dpi_ext_io(
     st: GdiplusBState,
     font_h: u64,
     dpi: f32,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     let .Some(font) = st.fonts.lookup(font_h) else { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, 4u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -1154,12 +1242,23 @@ pub fn get_font_height_given_dpi_ext(
     .Some(GP_OK)
 }
 
-pub fn get_font_height_ext(
+pub fn get_font_height_given_dpi_ext(
+    st: GdiplusBState,
+    font_h: u64,
+    dpi: f32,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_font_height_given_dpi_ext_io(st, font_h, dpi, out_va)
+    }
+}
+
+pub fn get_font_height_ext_io(
     st: GdiplusBState,
     font_h: u64,
     graphics: u64,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     let .Some(font) = st.fonts.lookup(font_h) else { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, 4u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -1172,11 +1271,22 @@ pub fn get_font_height_ext(
     .Some(GP_OK)
 }
 
-pub fn get_family_from_font_ext(
+pub fn get_font_height_ext(
+    st: GdiplusBState,
+    font_h: u64,
+    graphics: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_font_height_ext_io(st, font_h, graphics, out_va)
+    }
+}
+
+pub fn get_family_from_font_ext_io(
     mut st: GdiplusBState,
     font_h: u64,
     out_va: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Some(GP_GDIPLUS_NOT_INITIALIZED) }
     let .Some(font) = st.fonts.lookup(font_h) else { return .None }
     if out_va == 0u64 || !guest_buf_ok(out_va, 8u64, true) { return .Some(GP_INVALID_PARAMETER) }
@@ -1187,4 +1297,14 @@ pub fn get_family_from_font_ext(
     }
     let _ = wr_u64(out_va, font.family)
     .Some(GP_OK)
+}
+
+pub fn get_family_from_font_ext(
+    mut st: GdiplusBState,
+    font_h: u64,
+    out_va: u64,
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        get_family_from_font_ext_io(mut st, font_h, out_va)
+    }
 }

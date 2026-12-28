@@ -128,7 +128,7 @@ pub fn playback_end_session(mut st: GdiplusBState, metafile: u64) needs { Gdiplu
     }
 }
 
-pub fn playback_play(mut st: GdiplusBState, metafile: u64, ty: u32, flags: u32, payload: [u8]) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn playback_play_io(mut st: GdiplusBState, metafile: u64, ty: u32, flags: u32, payload: [u8]) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if payload.len() > MAX_RECORD_BYTES { return GP_OUT_OF_MEMORY }
     if st.active_play.contains(metafile) { return GP_OBJECT_BUSY }
     let .Some(sess) = st.sessions.remove(metafile) else { return GP_INVALID_PARAMETER }
@@ -144,6 +144,12 @@ pub fn playback_play(mut st: GdiplusBState, metafile: u64, ty: u32, flags: u32, 
     rc
 }
 
+pub fn playback_play(mut st: GdiplusBState, metafile: u64, ty: u32, flags: u32, payload: [u8]) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        playback_play_io(mut st, metafile, ty, flags, payload)
+    }
+}
+
 pub fn gdip_play_metafile_record(
     mut st: GdiplusBState,
     metafile: u64,
@@ -151,7 +157,7 @@ pub fn gdip_play_metafile_record(
     flags: u32,
     data_size: u32,
     data: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if metafile == 0u64 { return GP_INVALID_PARAMETER }
     if st.active_play.contains(metafile) { return GP_OBJECT_BUSY }
@@ -160,9 +166,9 @@ pub fn gdip_play_metafile_record(
     if len > MAX_RECORD_BYTES { return GP_OUT_OF_MEMORY }
     if len == 0u64 {
         let empty: Vec<u8> = []
-        return playback_play(mut st, metafile, ty, flags, empty)
+        return playback_play_io(mut st, metafile, ty, flags, empty)
     }
     if !guest_buf_ok(data, len, false) { return GP_INVALID_PARAMETER }
     let .Some(payload) = rd_bytes(data, len) else { return GP_INVALID_PARAMETER }
-    playback_play(mut st, metafile, ty, flags, payload)
+    playback_play_io(mut st, metafile, ty, flags, payload)
 }

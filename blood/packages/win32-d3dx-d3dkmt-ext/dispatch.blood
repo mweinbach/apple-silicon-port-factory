@@ -13,7 +13,7 @@ priv fn dispatch_sdk26_effect(
     mut state: D3dxD3dkmtExtState,
     offset: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
     let (kind, is_ex) = match offset {
         0u32 => (EffectInputKind.Memory, false)    // D3DXCreateEffect
         1u32 => (EffectInputKind.Memory, true)     // D3DXCreateEffectEx
@@ -32,11 +32,11 @@ priv fn dispatch_sdk26_effect(
 
 /// Dispatch dense slot `id` (`0..EXPORT_COUNT`) with active `D3dxD3dkmtExtHost`.
 /// Returns `.None` when `state` is destroyed or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut state: D3dxD3dkmtExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= EXPORT_COUNT {
         return .None
     }
@@ -60,6 +60,16 @@ pub fn dispatch_by_id_with_host(
     dispatch_sdk26_effect(mut state, id - SLOT_D3DX9_26_EFFECT_BASE, a)
 }
 
+pub fn dispatch_by_id_with_host(
+    mut state: D3dxD3dkmtExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
 /// Dispatch dense slot `id` (`0..EXPORT_COUNT`) under fail-closed
 /// `D3dxD3dkmtExtHost.Unavailable`.
 pub fn dispatch_by_id(
@@ -73,6 +83,18 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` with active `D3dxD3dkmtExtHost`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: D3dxD3dkmtExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
+    dispatch_by_id_with_host_io(mut state, id, a)
+}
+
 pub fn dispatch_va_at_with_host(
     mut state: D3dxD3dkmtExtState,
     base: u64,
@@ -80,9 +102,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
-    if state.destroyed { return .None }
-    let .Some(id) = export_id_from_va_at(base, stride, va) else { return .None }
-    dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` under fail-closed
@@ -100,12 +122,22 @@ pub fn dispatch_va_at(
 }
 
 /// Dispatch a default-band synthetic VA with active `D3dxD3dkmtExtHost`.
+pub fn dispatch_va_with_host_io(
+    mut state: D3dxD3dkmtExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut state: D3dxD3dkmtExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under fail-closed

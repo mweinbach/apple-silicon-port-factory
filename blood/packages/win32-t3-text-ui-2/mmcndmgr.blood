@@ -14,7 +14,7 @@ priv struct MmcSimpleObj {
     face_va: u64 = 0u64
 }
 
-priv fn mmc_create_version_info(mut st: TextUi2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn mmc_create_version_info(mut st: TextUi2State) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let face = com_alloc_face(mut st, CK_MMC_VER, id, 0u8)?
     st.mmc_vers.insert(id, MmcSimpleObj { refs: 1u32, face_va: face })
@@ -22,7 +22,7 @@ priv fn mmc_create_version_info(mut st: TextUi2State) -> Option<u64> needs { por
     .Some(face)
 }
 
-priv fn mmc_ver_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mmc_ver_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -42,7 +42,7 @@ priv fn mmc_ver_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn mmc_ver_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn mmc_ver_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, this_va, CK_MMC_VER) else { return 0u32 }
     let .Some(obj) = st.mmc_vers.remove(fe.obj_id) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -55,7 +55,7 @@ priv fn mmc_ver_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_
     nr
 }
 
-priv fn mmc_dispatch_ver(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+priv fn mmc_dispatch_ver(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(mmc_ver_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(mmc_ver_add_ref(mut st, a.rcx))
@@ -69,7 +69,7 @@ priv fn mmc_dispatch_ver(mut st: TextUi2State, slot: u64, a: Win64Args) -> Dispa
     }
 }
 
-priv fn mmc_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mmc_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -89,7 +89,7 @@ priv fn mmc_cf_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn mmc_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn mmc_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, this_va, CK_MMC_CF) else { return 0u32 }
     let .Some(obj) = st.mmc_cfs.remove(fe.obj_id) else { return 0u32 }
     if obj.refs <= 1u32 {
@@ -102,7 +102,7 @@ priv fn mmc_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_g
     nr
 }
 
-priv fn mmc_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+priv fn mmc_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(mmc_cf_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(mmc_cf_add_ref(mut st, a.rcx))
@@ -131,7 +131,7 @@ priv fn mmc_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> Dispat
     }
 }
 
-priv fn mmc_create_executive_platform(pp_unk: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn mmc_create_executive_platform(pp_unk: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pp_unk == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(pp_unk, 0u64)
     win32_abi_core.E_NOTIMPL
@@ -150,7 +150,7 @@ priv fn mmc_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return win32_abi_core.E_INVALIDARG }

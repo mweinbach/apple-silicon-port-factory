@@ -139,11 +139,11 @@ pub fn register_exports(mut reg: win32_abi_core.DllRegistry) -> u64 {
 }
 
 /// Dispatch export slot `id` (`0..26`) under the active `GdiplusCoreHost`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut s: GdipCoreState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if s.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     let r = match id {
         0u32 => res_gp(gdip_comment(mut s, a.rcx, low_u32(a.rdx), a.r8))
@@ -177,16 +177,36 @@ pub fn dispatch_by_id_with_host(
     .Some(r)
 }
 
+pub fn dispatch_by_id_with_host(
+    mut s: GdipCoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut s, id, a)
+    }
+}
+
 /// Dispatch a synthetic slot `0x30` VA under the active `GdiplusCoreHost`.
 /// Returns `.None` if `va` is outside this package or `s` has been destroyed.
+pub fn dispatch_va_with_host_io(
+    mut s: GdipCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
+    if s.destroyed { return .None }
+    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .None }
+    dispatch_by_id_with_host_io(mut s, id, a)
+}
+
 pub fn dispatch_va_with_host(
     mut s: GdipCoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
-    if s.destroyed { return .None }
-    let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else { return .None }
-    dispatch_by_id_with_host(mut s, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut s, va, a)
+    }
 }
 
 /// Dispatch a synthetic slot `0x30` VA under the fail-closed `GdiplusCoreHost.Unavailable` layer.

@@ -236,7 +236,7 @@ priv fn proxy_call(
     slot: u64,
     argc: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     let a1 = if argc >= 1u32 { a.rdx } else { 0u64 }
     let a2 = if argc >= 2u32 { a.r8 } else { 0u64 }
     let a3 = if argc >= 3u32 { a.r9 } else { 0u64 }
@@ -251,7 +251,7 @@ priv fn dispatch_export_lo(
     mut s: WicExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(hr_to_rax(S_FALSE)) // DllCanUnloadNow
         1u32 => .Some(hr_to_rax(S_OK)) // DllRegisterServer
@@ -299,7 +299,7 @@ priv fn dispatch_export_mid(
     mut s: WicExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     match id {
         38u32 => .Some(hr_to_rax(com_call_slot_f64_f64(mut s, a.rcx, 5u64, a.xmm1, a.xmm2, E_INVALIDARG))) // IWICBitmapFrameEncode_SetResolution_Proxy
         39u32 => .Some(proxy_call(mut s, 4u64, 2u32, a)) // IWICBitmapFrameEncode_SetSize_Proxy
@@ -347,7 +347,7 @@ priv fn dispatch_export_hi(
     mut s: WicExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     match id {
         76u32 => .Some(proxy_call(mut s, 8u64, 3u32, a)) // IWICImagingFactory_CreateEncoder_Proxy
         77u32 => .Some(proxy_call(mut s, 24u64, 2u32, a)) // IWICImagingFactory_CreateFastMetadataEncoderFromDecoder_Proxy
@@ -390,24 +390,34 @@ priv fn dispatch_export_hi(
 
 /// Dispatch export slot `id` (`0..EXPORT_COUNT`) using `WicExtHost`.
 /// Returns `.None` if `s` is destroyed or `id >= EXPORT_COUNT`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut s: WicExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if s.destroyed { return .None }
     if id < 38u32 { return dispatch_export_lo(mut s, id, a) }
     if id < 76u32 { return dispatch_export_mid(mut s, id, a) }
     dispatch_export_hi(mut s, id, a)
 }
 
+pub fn dispatch_by_id_with_host(
+    mut s: WicExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut s, id, a)
+    }
+}
+
 /// Dispatch an internal COM vtable thunk `tid` (`0..VTHUNK_COUNT`) using `WicExtHost`.
 /// Returns `.None` if `s` is destroyed or `tid >= VTHUNK_COUNT`.
-pub fn dispatch_vthunk_with_host(
+pub fn dispatch_vthunk_with_host_io(
     mut s: WicExtState,
     tid: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if s.destroyed || tid.to_u64() >= VTHUNK_COUNT { return .None }
     if s.call_depth >= MAX_COM_CALL_DEPTH { return .Some(hr_to_rax(E_FAIL)) }
     s.call_depth += 1u32
@@ -429,8 +439,34 @@ pub fn dispatch_vthunk_with_host(
     .Some(res)
 }
 
+pub fn dispatch_vthunk_with_host(
+    mut s: WicExtState,
+    tid: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_vthunk_with_host_io(mut s, tid, a)
+    }
+}
+
 /// Dispatch a synthetic export VA relative to `(base, stride)` (or a default-band
 /// internal COM vtable thunk VA) using `WicExtHost`.
+pub fn dispatch_va_at_with_host_io(
+    mut s: WicExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut s, id, a)
+    }
+    if vthunk_id_from_va(va) is .Some(tid) {
+        return dispatch_vthunk_with_host_io(mut s, tid, a)
+    }
+    .None
+}
+
 pub fn dispatch_va_at_with_host(
     mut s: WicExtState,
     base: u64,
@@ -438,23 +474,29 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
-    if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut s, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut s, base, stride, va, a)
     }
-    if vthunk_id_from_va(va) is .Some(tid) {
-        return dispatch_vthunk_with_host(mut s, tid, a)
-    }
-    .None
 }
 
 /// Dispatch a default-band synthetic export VA or internal COM vtable thunk VA
 /// using `WicExtHost`.
+pub fn dispatch_va_with_host_io(
+    mut s: WicExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut s, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut s: WicExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, WicExtHost } {
-    dispatch_va_at_with_host(mut s, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut s, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` using fail-closed

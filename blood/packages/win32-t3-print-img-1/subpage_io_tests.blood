@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused test verifying `win32_t3_print_img_1` routes guest probes, reads,
+/// and writes through `win32_rt_base.GuestIo` on a 16 KiB `PROT_NONE` mapping
+/// whose subpage 0 (`[0..0x1000)`) is RW-aliased and subpages 1..3
+/// (`[0x1000..0x4000)`) are denied.
+namespace win32_t3_print_img_1
+
+priv const SP_PI1_HOST_LEN: u64 = 16384u64
+priv const SP_PI1_ALLOW_END: u64 = 4096u64
+
+priv fn sp_pi1_xlate(guard: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    if len > std.u64.MAX - addr { return .None }
+    let end = addr + len
+    let g_end = guard + SP_PI1_HOST_LEN
+    if end <= guard || addr >= g_end { return .Some(addr) }
+    if addr < guard || end > guard + SP_PI1_ALLOW_END { return .None }
+    .Some(backing + (addr - guard))
+}
+
+priv fn sp_pi1_bump(count_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(count_va + off)
+    port_guest_mem.GuestMemSys.wr_u64(count_va + off, cur + 1u64)
+}
+
+priv layer SubpageIoPrintImg1(
+    guard: u64,
+    backing: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_pi1_xlate(guard, backing, addr, len) else { return false }
+        if tva != addr { sp_pi1_bump(count_va, 0u64) }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = sp_pi1_xlate(guard, backing, addr, dst.len()) else { return false }
+        if tva != addr { sp_pi1_bump(count_va, 8u64) }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = sp_pi1_xlate(guard, backing, addr, src.len()) else { return false }
+        if tva != addr { sp_pi1_bump(count_va, 16u64) }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if addr < guard || addr >= guard + SP_PI1_HOST_LEN {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let .Some(tva) = sp_pi1_xlate(guard, backing, addr, unit_bytes) else { return .None }
+        let rem = (guard + SP_PI1_ALLOW_END - addr) / unit_bytes
+        sp_pi1_bump(count_va, 8u64)
+        win32_rt_base.direct_read_cstr_z(tva, unit_bytes, std.num.min(max_units, rem))
+    }
+}
+
+test "t3_print_img_1 dispatch_va_with_host_io routes through mock GuestIo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_PI1_HOST_LEN)
+        let guard = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = PrintImgState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guard, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.zero(backing, SP_PI1_HOST_LEN)
+        let count_va = backing + 0x3F00u64
+
+        // `GetColorDirectoryA` (id 110): reads cap at `guard`, writes dir string at `guard + 64`.
+        port_guest_mem.GuestMemSys.wr_u32(backing + 0u64, 128u32)
+        // `OpenColorProfileA` (id 135): probes and reads `PROFILE` struct (p_data = 0 -> fails cleanly).
+        port_guest_mem.GuestMemSys.wr_u32(backing + 256u64, PROFILE_MEMBUFFER)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 4096u64, 0xDEAD_BEEF_CAFE_BABEu64)
+
+        let dir_va = DISPATCH_BASE + 110u64 * DISPATCH_STRIDE
+        let open_va = DISPATCH_BASE + 135u64 * DISPATCH_STRIDE
+
+        provide { SubpageIoPrintImg1(guard, backing, count_va), MockPrintHost } {
+            let ok = dispatch_va_with_host_io(mut st, dir_va, Win64Args.from_regs(0u64, guard + 64u64, guard, 0u64, 0u64))
+            assert ok == .Some(i32_to_rax(TRUE_VAL))
+            assert port_guest_mem.GuestMemSys.rd_u32(backing + 0u64) > 0u32
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 64u64) == 0x43u8
+
+            // Allowed `OpenColorProfileA` exercises `valid_range` -> `GuestIo.probe`.
+            let _ = dispatch_va_with_host_io(mut st, open_va, Win64Args.from_regs(guard + 256u64, 0u64, 0u64, 0u64, 0u64))
+
+            // Denied subpage 1 fails closed without trapping or mutating sentinel.
+            let bad_open = dispatch_va_with_host_io(mut st, open_va, Win64Args.from_regs(guard + 4096u64, 0u64, 0u64, 0u64, 0u64))
+            assert bad_open == .Some(0u64)
+
+            port_guest_mem.GuestMemSys.wr_u32(backing + 0u64, 128u32)
+            let _ = dispatch_va_with_host_io(mut st, dir_va, Win64Args.from_regs(0u64, guard + 4096u64, guard, 0u64, 0u64))
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 4096u64) == 0xDEAD_BEEF_CAFE_BABEu64
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 0u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 16u64) > 0u64
+    }
+}

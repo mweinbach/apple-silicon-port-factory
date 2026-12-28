@@ -19,7 +19,7 @@ priv fn region_replace(mut st: GdiplusCState, h: u64, move r: Region) -> u32 nee
     GP_OK
 }
 
-priv fn region_create(mut st: GdiplusCState, move r: Region, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+priv fn region_create(mut st: GdiplusCState, move r: Region, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let h = alloc_handle(mut st, OBJ_KIND_REGION)
@@ -152,7 +152,7 @@ pub fn graphics_set_clip_override(mut st: GdiplusCState, g_h: u64, move rects_op
 // Region flat-API exports
 // ---------------------------------------------------------------------------
 
-pub fn gdip_get_region_data_size(st: GdiplusCState, h: u64, needed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_region_data_size(st: GdiplusCState, h: u64, needed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !guest_buf_ok(needed_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
     let n = match region_data_length(r) { .Ok(v) => v, .Err(e) => return e }
@@ -160,7 +160,7 @@ pub fn gdip_get_region_data_size(st: GdiplusCState, h: u64, needed_va: u64) -> u
     GP_OK
 }
 
-pub fn gdip_get_region_data(st: GdiplusCState, h: u64, buf_va: u64, size: u32, needed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_region_data(st: GdiplusCState, h: u64, buf_va: u64, size: u32, needed_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || size == 0u32 || (needed_va != 0u64 && !guest_buf_ok(needed_va, 1u64, 4u64, true)) {
         return GP_INVALID_PARAMETER
     }
@@ -178,7 +178,7 @@ pub fn gdip_get_region_data(st: GdiplusCState, h: u64, buf_va: u64, size: u32, n
     GP_OK
 }
 
-pub fn gdip_create_region_rgn_data(mut st: GdiplusCState, bytes_va: u64, size: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_region_rgn_data(mut st: GdiplusCState, bytes_va: u64, size: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if size < 20i32 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     let n = size.to_u64()
     if n > MAX_REGION_DATA { return GP_OUT_OF_MEMORY }
@@ -196,33 +196,33 @@ pub fn gdip_create_region_rgn_data(mut st: GdiplusCState, bytes_va: u64, size: i
     }
 }
 
-pub fn gdip_create_region(mut st: GdiplusCState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_region(mut st: GdiplusCState, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     region_create(mut st, .Infinite, out_va)
 }
 
-pub fn gdip_create_region_rect(mut st: GdiplusCState, r_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_region_rect(mut st: GdiplusCState, r_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let .Some(rc) = guest_rd_rect_f(r_va) else { return GP_INVALID_PARAMETER }
     region_create(mut st, .Rect(rc), out_va)
 }
 
-pub fn gdip_create_region_rect_i(mut st: GdiplusCState, r_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_region_rect_i(mut st: GdiplusCState, r_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let .Some(rc) = guest_rd_rect_i(r_va) else { return GP_INVALID_PARAMETER }
     region_create(mut st, .Rect(rectf_from_i(rc)), out_va)
 }
 
-pub fn gdip_create_region_path(mut st: GdiplusCState, p_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_region_path(mut st: GdiplusCState, p_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     match region_path_snap(st, p_h) {
         .Ok(r) => region_create(mut st, move r, out_va)
         .Err(e) => e
     }
 }
 
-pub fn gdip_create_region_hrgn(mut st: GdiplusCState, hrgn: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_region_hrgn(mut st: GdiplusCState, hrgn: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let .Some(rects) = GdiplusCHost.gdi_snapshot_region(hrgn) else { return GP_INVALID_PARAMETER }
     region_create(mut st, region_from_scans(RegionData.from_rects_unchecked(move rects)), out_va)
 }
 
-pub fn gdip_clone_region(mut st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_clone_region(mut st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     match region_snapshot(st, h) {
         .Ok(r) => region_create(mut st, move r, out_va)
         .Err(e) => e
@@ -261,12 +261,12 @@ pub fn gdip_combine_region_path(mut st: GdiplusCState, h: u64, p_h: u64, mode: u
     }
 }
 
-pub fn gdip_combine_region_rect(mut st: GdiplusCState, h: u64, r_va: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_combine_region_rect(mut st: GdiplusCState, h: u64, r_va: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let .Some(rc) = guest_rd_rect_f(r_va) else { return GP_INVALID_PARAMETER }
     region_merge(mut st, h, .Rect(rc), mode)
 }
 
-pub fn gdip_combine_region_rect_i(mut st: GdiplusCState, h: u64, r_va: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_combine_region_rect_i(mut st: GdiplusCState, h: u64, r_va: u64, mode: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let .Some(rc) = guest_rd_rect_i(r_va) else { return GP_INVALID_PARAMETER }
     region_merge(mut st, h, .Rect(rectf_from_i(rc)), mode)
 }
@@ -293,7 +293,7 @@ pub fn gdip_translate_region_i(mut st: GdiplusCState, h: u64, x: i32, y: i32) ->
     gdip_translate_region(mut st, h, x.to_f32(), y.to_f32())
 }
 
-pub fn gdip_get_region_bounds(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_region_bounds(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if GdiplusCHost.graphics_get_info(g_h).is_none() { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
@@ -301,7 +301,7 @@ pub fn gdip_get_region_bounds(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) 
     GP_OK
 }
 
-pub fn gdip_get_region_bounds_i(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_region_bounds_i(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if GdiplusCHost.graphics_get_info(g_h).is_none() { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
@@ -309,7 +309,7 @@ pub fn gdip_get_region_bounds_i(st: GdiplusCState, h: u64, g_h: u64, out_va: u64
     GP_OK
 }
 
-pub fn gdip_get_region_hrgn(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_region_hrgn(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
     let m = match region_device_matrix(st, g_h) { .Ok(v) => v, .Err(e) => return e }
@@ -325,7 +325,7 @@ pub fn gdip_get_region_hrgn(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) ->
     GP_OK
 }
 
-pub fn gdip_is_empty_region(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_empty_region(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if GdiplusCHost.graphics_get_info(g_h).is_none() { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
@@ -335,7 +335,7 @@ pub fn gdip_is_empty_region(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) ->
     GP_OK
 }
 
-pub fn gdip_is_infinite_region(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_infinite_region(st: GdiplusCState, h: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if GdiplusCHost.graphics_get_info(g_h).is_none() { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
@@ -344,7 +344,7 @@ pub fn gdip_is_infinite_region(st: GdiplusCState, h: u64, g_h: u64, out_va: u64)
     GP_OK
 }
 
-pub fn gdip_is_equal_region(st: GdiplusCState, h: u64, other: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_equal_region(st: GdiplusCState, h: u64, other: u64, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || g_h == 0u64 { return GP_INVALID_PARAMETER }
     let m = match region_device_matrix(st, g_h) { .Ok(v) => v, .Err(e) => return e }
     let ra = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
@@ -356,7 +356,7 @@ pub fn gdip_is_equal_region(st: GdiplusCState, h: u64, other: u64, g_h: u64, out
     GP_OK
 }
 
-pub fn gdip_get_region_scans_count(st: GdiplusCState, h: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_region_scans_count(st: GdiplusCState, h: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
     let m = match region_matrix(m_h) { .Ok(v) => v, .Err(e) => return e }
@@ -365,7 +365,7 @@ pub fn gdip_get_region_scans_count(st: GdiplusCState, h: u64, count_va: u64, m_h
     GP_OK
 }
 
-priv fn get_region_scans_impl(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+priv fn get_region_scans_impl(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
     let m = match region_matrix(m_h) { .Ok(v) => v, .Err(e) => return e }
@@ -383,15 +383,15 @@ priv fn get_region_scans_impl(st: GdiplusCState, h: u64, dst_va: u64, count_va: 
     GP_OK
 }
 
-pub fn gdip_get_region_scans(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_region_scans(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     get_region_scans_impl(st, h, dst_va, count_va, m_h, false)
 }
 
-pub fn gdip_get_region_scans_i(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_region_scans_i(st: GdiplusCState, h: u64, dst_va: u64, count_va: u64, m_h: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     get_region_scans_impl(st, h, dst_va, count_va, m_h, true)
 }
 
-pub fn gdip_is_visible_region_point(st: GdiplusCState, h: u64, x: f32, y: f32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_region_point(st: GdiplusCState, h: u64, x: f32, y: f32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let m = match region_device_matrix(st, g_h) { .Ok(v) => v, .Err(e) => return e }
     let pt = mat_transform_pt(m, x, y)
@@ -408,11 +408,11 @@ pub fn gdip_is_visible_region_point(st: GdiplusCState, h: u64, x: f32, y: f32, g
     GP_OK
 }
 
-pub fn gdip_is_visible_region_point_i(st: GdiplusCState, h: u64, x: i32, y: i32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_region_point_i(st: GdiplusCState, h: u64, x: i32, y: i32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     gdip_is_visible_region_point(st, h, x.to_f32(), y.to_f32(), g_h, out_va)
 }
 
-pub fn gdip_is_visible_region_rect(st: GdiplusCState, h: u64, x: f32, y: f32, w: f32, height: f32, _g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_region_rect(st: GdiplusCState, h: u64, x: f32, y: f32, w: f32, height: f32, _g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let r = match region_snapshot(st, h) { .Ok(v) => move v, .Err(e) => return e }
     let rc = GdiRect {
@@ -431,7 +431,7 @@ pub fn gdip_is_visible_region_rect(st: GdiplusCState, h: u64, x: f32, y: f32, w:
     GP_OK
 }
 
-pub fn gdip_is_visible_region_rect_i(st: GdiplusCState, h: u64, x: i32, y: i32, w: i32, height: i32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_region_rect_i(st: GdiplusCState, h: u64, x: i32, y: i32, w: i32, height: i32, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     gdip_is_visible_region_rect(st, h, x.to_f32(), y.to_f32(), w.to_f32(), height.to_f32(), g_h, out_va)
 }
 
@@ -532,7 +532,7 @@ pub fn gdip_get_clip(mut st: GdiplusCState, g_h: u64, dst_h: u64) -> u32 needs {
     }
 }
 
-pub fn gdip_get_visible_clip_bounds(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_visible_clip_bounds(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let r = match logical_clip(st, g_h, g, true) { .Ok(v) => move v, .Err(e) => return e }
@@ -540,7 +540,7 @@ pub fn gdip_get_visible_clip_bounds(st: GdiplusCState, g_h: u64, out_va: u64) ->
     GP_OK
 }
 
-pub fn gdip_get_visible_clip_bounds_i(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_visible_clip_bounds_i(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let r = match logical_clip(st, g_h, g, true) { .Ok(v) => move v, .Err(e) => return e }
@@ -548,7 +548,7 @@ pub fn gdip_get_visible_clip_bounds_i(st: GdiplusCState, g_h: u64, out_va: u64) 
     GP_OK
 }
 
-pub fn gdip_is_visible_clip_empty(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_clip_empty(st: GdiplusCState, g_h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let vc = match graphics_visible_clip(st, g_h, g) { .Ok(v) => move v, .Err(e) => return e }
@@ -556,7 +556,7 @@ pub fn gdip_is_visible_clip_empty(st: GdiplusCState, g_h: u64, out_va: u64) -> u
     GP_OK
 }
 
-pub fn gdip_is_visible_point(st: GdiplusCState, g_h: u64, x: f32, y: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_point(st: GdiplusCState, g_h: u64, x: f32, y: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let pt = mat_transform_pt(graphics_device_transform(g), x, y)
@@ -565,11 +565,11 @@ pub fn gdip_is_visible_point(st: GdiplusCState, g_h: u64, x: f32, y: f32, out_va
     GP_OK
 }
 
-pub fn gdip_is_visible_point_i(st: GdiplusCState, g_h: u64, x: i32, y: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_point_i(st: GdiplusCState, g_h: u64, x: i32, y: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     gdip_is_visible_point(st, g_h, x.to_f32(), y.to_f32(), out_va)
 }
 
-pub fn gdip_is_visible_rect(st: GdiplusCState, g_h: u64, x: f32, y: f32, w: f32, h: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_rect(st: GdiplusCState, g_h: u64, x: f32, y: f32, w: f32, h: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let g = match with_graphics_info(st, g_h) { .Ok(v) => v, .Err(e) => return e }
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let rc = match region_scans(.Rect(GpRectF { x, y, width: w, height: h }), graphics_device_transform(g)) {
@@ -582,7 +582,7 @@ pub fn gdip_is_visible_rect(st: GdiplusCState, g_h: u64, x: f32, y: f32, w: f32,
     GP_OK
 }
 
-pub fn gdip_is_visible_rect_i(st: GdiplusCState, g_h: u64, x: i32, y: i32, w: i32, h: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_is_visible_rect_i(st: GdiplusCState, g_h: u64, x: i32, y: i32, w: i32, h: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     gdip_is_visible_rect(st, g_h, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), out_va)
 }
 

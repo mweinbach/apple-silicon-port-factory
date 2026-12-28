@@ -23,7 +23,7 @@ priv fn new_frame_decode(
     mut s: WicExtState,
     container: port_bytes.Guid,
     move frame: DecodedFrame,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_dual(
         mut s,
         VB_FRAME_DECODE,
@@ -42,7 +42,7 @@ priv fn frame_dec_qi(
     primary_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if primary_va == 0u64 { return E_INVALIDARG }
@@ -77,7 +77,7 @@ priv fn frame_dec_release(mut s: WicExtState, primary_va: u64) -> u32 needs { po
     0u32
 }
 
-priv fn frame_dec_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn frame_dec_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || pw == 0u64 || ph == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(r) = s.frame_decodes.get_view(id) else { return E_INVALIDARG }
@@ -86,7 +86,7 @@ priv fn frame_dec_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i3
     S_OK
 }
 
-priv fn frame_dec_get_pixel_format(s: WicExtState, this_va: u64, pfmt: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn frame_dec_get_pixel_format(s: WicExtState, this_va: u64, pfmt: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || pfmt == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(r) = s.frame_decodes.get_view(id) else { return E_INVALIDARG }
@@ -94,7 +94,7 @@ priv fn frame_dec_get_pixel_format(s: WicExtState, this_va: u64, pfmt: u64) -> i
     S_OK
 }
 
-priv fn frame_dec_get_resolution(s: WicExtState, this_va: u64, pdx: u64, pdy: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn frame_dec_get_resolution(s: WicExtState, this_va: u64, pdx: u64, pdy: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || pdx == 0u64 || pdy == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(r) = s.frame_decodes.get_view(id) else { return E_INVALIDARG }
@@ -103,7 +103,7 @@ priv fn frame_dec_get_resolution(s: WicExtState, this_va: u64, pdx: u64, pdy: u6
     S_OK
 }
 
-priv fn frame_dec_copy_palette(mut s: WicExtState, this_va: u64, p_pal: u64) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+priv fn frame_dec_copy_palette(mut s: WicExtState, this_va: u64, p_pal: u64) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_pal == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let pal: Vec<u32> = Vec.new()
@@ -123,7 +123,7 @@ priv fn frame_dec_copy_pixels(
     cb_stride: u32,
     cb_buf_size: u32,
     pb_buffer: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(r) = s.frame_decodes.get_view(id) else { return E_INVALIDARG }
@@ -144,7 +144,7 @@ priv fn frame_dec_get_metadata_reader(
     mut s: WicExtState,
     this_va: u64,
     pp_reader: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_reader)
     if this_va == 0u64 || pp_reader == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -163,7 +163,7 @@ priv fn frame_dec_get_color_contexts(
     c_count: u32,
     pp_contexts: u64,
     pc_actual: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || pc_actual == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let prof_opt: Option<Vec<u8>> = if s.frame_decodes.get_view(id) is .Some(r) {
@@ -193,7 +193,7 @@ priv fn frame_dec_get_thumbnail(
     mut s: WicExtState,
     this_va: u64,
     pp_thumb: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_thumb)
     if this_va == 0u64 || pp_thumb == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -215,7 +215,7 @@ priv fn dds_frame_get_size_in_blocks(
     sec_va: u64,
     pw: u64,
     ph: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sec_va == 0u64 || pw == 0u64 || ph == 0u64 { return E_INVALIDARG }
     let .Some(pva) = resolve_secondary(sec_va) else { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(pva) else { return E_INVALIDARG }
@@ -230,7 +230,7 @@ priv fn dds_frame_get_format_info(
     s: WicExtState,
     sec_va: u64,
     pinfo: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sec_va == 0u64 || pinfo == 0u64 { return E_INVALIDARG }
     let .Some(pva) = resolve_secondary(sec_va) else { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(pva) else { return E_INVALIDARG }
@@ -251,7 +251,7 @@ priv fn dds_frame_copy_blocks(
     stride: u32,
     buf_size: u32,
     buf: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sec_va == 0u64 || buf == 0u64 { return E_INVALIDARG }
     let .Some(pva) = resolve_secondary(sec_va) else { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(pva) else { return E_INVALIDARG }
@@ -284,7 +284,7 @@ priv struct DecoderRec {
 priv fn new_wic_decoder(
     mut s: WicExtState,
     expected_container: Option<port_bytes.Guid>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((id, va)) = alloc_com_dual(
         mut s,
         VB_DECODER,
@@ -303,7 +303,7 @@ priv fn dec_qi(
     primary_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if primary_va == 0u64 { return E_INVALIDARG }
@@ -349,7 +349,7 @@ priv fn dec_query_capability(
     this_va: u64,
     p_stream: u64,
     pdw_cap: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_stream == 0u64 || pdw_cap == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u32(pdw_cap, 0u32)
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -372,7 +372,7 @@ priv fn dec_initialize(
     mut s: WicExtState,
     this_va: u64,
     p_stream: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_stream == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let expected = if s.decoders.get_view(id) is .Some(r) {
@@ -398,7 +398,7 @@ priv fn dec_initialize(
     S_OK
 }
 
-priv fn dec_get_container_format(s: WicExtState, this_va: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dec_get_container_format(s: WicExtState, this_va: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || pguid == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(r) = s.decoders.get_view(id) else { return E_INVALIDARG }
@@ -417,7 +417,7 @@ priv fn dec_get_decoder_info(
     mut s: WicExtState,
     this_va: u64,
     pp_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_info)
     if this_va == 0u64 || pp_info == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -439,7 +439,7 @@ priv fn dec_copy_palette(
     mut s: WicExtState,
     this_va: u64,
     p_pal: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_pal == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let colors: Vec<u32> = Vec.new()
@@ -460,7 +460,7 @@ priv fn dec_get_metadata_reader(
     mut s: WicExtState,
     this_va: u64,
     pp_reader: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_reader)
     if this_va == 0u64 || pp_reader == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -477,13 +477,13 @@ priv fn dec_get_metadata_reader(
     S_OK
 }
 
-priv fn dec_get_color_contexts(pc_actual: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dec_get_color_contexts(pc_actual: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pc_actual == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u32(pc_actual, 0u32)
     S_OK
 }
 
-priv fn dec_get_frame_count(s: WicExtState, this_va: u64, p_count: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dec_get_frame_count(s: WicExtState, this_va: u64, p_count: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_count == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(r) = s.decoders.get_view(id) else { return E_INVALIDARG }
@@ -497,7 +497,7 @@ priv fn dec_get_frame(
     this_va: u64,
     index: u32,
     pp_frame: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_frame)
     if this_va == 0u64 || pp_frame == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -518,7 +518,7 @@ priv fn dds_dec_get_parameters(
     s: WicExtState,
     sec_va: u64,
     params_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if sec_va == 0u64 || params_va == 0u64 { return E_INVALIDARG }
     let .Some(pva) = resolve_secondary(sec_va) else { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(pva) else { return E_INVALIDARG }
@@ -543,7 +543,7 @@ priv fn dds_dec_get_frame(
     mip_level: u32,
     slice_index: u32,
     pp_frame: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_frame)
     if sec_va == 0u64 || pp_frame == 0u64 { return E_INVALIDARG }
     let .Some(pva) = resolve_secondary(sec_va) else { return E_INVALIDARG }

@@ -145,7 +145,7 @@ priv fn wia_qi(
     riid_va: u64,
     ppv_va: u64,
     want_iid: port_bytes.Guid,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     if wia_find_idx(state.wia, ptr).is_none() { return E_POINTER }
@@ -158,7 +158,7 @@ priv fn wia_qi(
     E_NOINTERFACE
 }
 
-priv fn wia_zero_u32_out(addr: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn wia_zero_u32_out(addr: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr != 0u64 {
         let _ = guest_wr_u32(addr, 0u32)
     }
@@ -168,7 +168,7 @@ priv fn wia_dispatch_cf(
     mut state: PrintImg2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hresult_to_rax(wia_qi(mut state, a.rcx, a.rdx, a.r8, IID_ICLASSFACTORY))
         1u64 => wia_add_ref(mut state, a.rcx).to_u64()
@@ -207,7 +207,7 @@ priv fn wia_dispatch_enum(
     mut state: PrintImg2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hresult_to_rax(wia_qi(mut state, a.rcx, a.rdx, a.r8, IID_IENUM_WIA_DEV_INFO))
         1u64 => wia_add_ref(mut state, a.rcx).to_u64()
@@ -239,7 +239,8 @@ priv fn wia_dispatch_enum(
 }
 
 priv fn wia_enum_device_info(mut state: PrintImg2State, pp_enum: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if pp_enum == 0u64 { return E_POINTER }
     let e = wia_spawn(mut state, .EnumDevInfo)
@@ -249,7 +250,8 @@ priv fn wia_enum_device_info(mut state: PrintImg2State, pp_enum: u64) -> i32 nee
 }
 
 priv fn wia_create_device_common(dev_id: u64, pp_root: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if pp_root != 0u64 { guest_wr_null_out(pp_root) }
     if pp_root == 0u64 { return E_POINTER }
@@ -258,7 +260,8 @@ priv fn wia_create_device_common(dev_id: u64, pp_root: u64) -> i32 needs {
 }
 
 priv fn wia_select_device_dlg_common(pbstr_id: u64, pp_root: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if pbstr_id == 0u64 && pp_root == 0u64 { return E_POINTER }
     guest_wr_null_out(pbstr_id)
@@ -270,7 +273,7 @@ priv fn wia_dispatch_mgr(
     mut state: PrintImg2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hresult_to_rax(wia_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIA_DEV_MGR))
         1u64 => wia_add_ref(mut state, a.rcx).to_u64()
@@ -299,7 +302,7 @@ priv fn wia_dispatch_mgr2(
     mut state: PrintImg2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hresult_to_rax(wia_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIA_DEV_MGR2))
         1u64 => wia_add_ref(mut state, a.rcx).to_u64()
@@ -332,7 +335,7 @@ priv fn dispatch_wiaservc_com(
     mut state: PrintImg2State,
     s: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s < VT_WIA_ENUM_BASE {
         return wia_dispatch_cf(mut state, s - VT_WIA_CF_BASE, a)
     }
@@ -350,7 +353,7 @@ priv fn wia_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     let .Some(clsid) = guest_read_guid(rclsid_va) else { return E_INVALIDARG }
@@ -373,7 +376,7 @@ priv fn dispatch_wiaservc_export(
     mut state: PrintImg2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if id >= 59u32 { return .None }
     match id {
         0u32 => {

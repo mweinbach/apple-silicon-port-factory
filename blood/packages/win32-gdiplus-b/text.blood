@@ -106,7 +106,7 @@ priv fn take_format_ext(mut st: GdiplusBState, h: u64) -> Option<StringFormatExt
     }
 }
 
-pub fn gdip_get_string_format_hotkey_prefix(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_string_format_hotkey_prefix(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
     let f = lookup_format(st, h) catch { GpErr { code } => return code }
@@ -114,7 +114,7 @@ pub fn gdip_get_string_format_hotkey_prefix(st: GdiplusBState, h: u64, out: u64)
     GP_OK
 }
 
-pub fn gdip_get_string_format_trimming(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_string_format_trimming(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
     let f = lookup_format(st, h) catch { GpErr { code } => return code }
@@ -151,7 +151,7 @@ pub fn gdip_set_string_format_digit_substitution(mut st: GdiplusBState, h: u64, 
     GP_OK
 }
 
-pub fn gdip_get_string_format_digit_substitution(st: GdiplusBState, h: u64, lang_va: u64, subst_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_string_format_digit_substitution(st: GdiplusBState, h: u64, lang_va: u64, subst_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let f = lookup_format(st, h) catch { GpErr { code } => return code }
     if lang_va != 0u64 && !guest_buf_ok(lang_va, 2u64, true) { return GP_INVALID_PARAMETER }
@@ -161,7 +161,7 @@ pub fn gdip_get_string_format_digit_substitution(st: GdiplusBState, h: u64, lang
     GP_OK
 }
 
-pub fn gdip_get_string_format_measurable_character_range_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_string_format_measurable_character_range_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
     let f = lookup_format(st, h) catch { GpErr { code } => return code }
@@ -182,7 +182,7 @@ pub fn gdip_set_string_format_measurable_character_ranges(
     h: u64,
     count: i32,
     ranges_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !st.formats.contains(h) && GdiplusBHost.format_get_base(h).is_none() { return GP_INVALID_PARAMETER }
     if count < 0i32 || ranges_va == 0u64 { return GP_INVALID_PARAMETER }
@@ -193,14 +193,14 @@ pub fn gdip_set_string_format_measurable_character_ranges(
     for i in 0u64..n {
         let p = ranges_va + i * 8u64
         out.push(CharRange {
-            first: port_guest_mem.GuestMemSys.rd_u32(p).cast_signed()
-            length: port_guest_mem.GuestMemSys.rd_u32(p + 4u64).cast_signed()
+            first: (win32_rt_base.rd_u32_io(p) ?? 0u32).cast_signed()
+            length: (win32_rt_base.rd_u32_io(p + 4u64) ?? 0u32).cast_signed()
         })
     }
     set_string_format_ranges_internal(mut st, h, move out)
 }
 
-pub fn gdip_get_string_format_tab_stop_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_string_format_tab_stop_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
     let f = lookup_format(st, h) catch { GpErr { code } => return code }
@@ -228,7 +228,7 @@ pub fn gdip_set_string_format_tab_stops(
     first: f32,
     count: i32,
     stops_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !st.formats.contains(h) && GdiplusBHost.format_get_base(h).is_none() { return GP_INVALID_PARAMETER }
     if stops_va == 0u64 { return GP_INVALID_PARAMETER }
@@ -239,7 +239,7 @@ pub fn gdip_set_string_format_tab_stops(
     if !guest_buf_elems(stops_va, n, 4u64, false) { return GP_INVALID_PARAMETER }
     let tabs: Vec<f32> = Vec.with_capacity(n)
     for i in 0u64..n {
-        tabs.push(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(stops_va + i * 4u64)))
+        tabs.push(std.f32.from_bits(win32_rt_base.rd_u32_io(stops_va + i * 4u64) ?? 0u32))
     }
     set_string_format_tabs_internal(mut st, h, first, move tabs)
 }
@@ -250,7 +250,7 @@ pub fn gdip_get_string_format_tab_stops(
     count: i32,
     first_va: u64,
     stops_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let f = lookup_format(st, h) catch { GpErr { code } => return code }
     if !guest_buf_ok(first_va, 4u64, true) { return GP_INVALID_PARAMETER }
@@ -260,7 +260,7 @@ pub fn gdip_get_string_format_tab_stops(
         return GP_INVALID_PARAMETER
     }
     for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u32(stops_va + i * 4u64, std.f32.to_bits(f.ext.tabs[i]))
+        let _ = win32_rt_base.wr_u32_io(stops_va + i * 4u64, std.f32.to_bits(f.ext.tabs[i]))
     }
     let _ = wr_f32(first_va, f.ext.first_tab)
     GP_OK
@@ -816,7 +816,7 @@ pub fn gdip_measure_character_ranges(
     format_h: u64,
     region_count: i32,
     regions_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     let g = fetch_graphics_unlocked(graphics) catch { GpErr { code } => return code }
     let fmt = lookup_format(st, format_h) catch { GpErr { code } => return code }
     let rect = rd_rectf(rect_va) catch { GpErr { code } => return code }
@@ -830,7 +830,7 @@ pub fn gdip_measure_character_ranges(
     if !guest_buf_elems(regions_va, nr, 8u64, false) { return GP_INVALID_PARAMETER }
     let dest: Vec<u64> = Vec.with_capacity(nr)
     for i in 0u64..nr {
-        let rh = port_guest_mem.GuestMemSys.rd_u64(regions_va + i * 8u64)
+        let rh = win32_rt_base.rd_u64_io(regions_va + i * 8u64) ?? 0u64
         if !GdiplusBHost.region_is_valid(rh) { return GP_INVALID_PARAMETER }
         dest.push(rh)
     }
@@ -1051,7 +1051,7 @@ pub fn draw_driver_string_internal(
     )
 }
 
-priv fn rd_driver_anchors(positions_va: u64, count: u64) -> Vec<GpPointF> needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+priv fn rd_driver_anchors(positions_va: u64, count: u64) -> Vec<GpPointF> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if count == 0u64 { return [] }
     if count > MAX_OWNED_BYTES / 8u64 { fail gp_fail(GP_OUT_OF_MEMORY) }
     if positions_va == 0u64 || !guest_buf_elems(positions_va, count, 8u64, false) {
@@ -1061,8 +1061,8 @@ priv fn rd_driver_anchors(positions_va: u64, count: u64) -> Vec<GpPointF> needs 
     for i in 0u64..count {
         let p = positions_va + i * 8u64
         out.push(GpPointF {
-            x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(p))
-            y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(p + 4u64))
+            x: std.f32.from_bits(win32_rt_base.rd_u32_io(p) ?? 0u32)
+            y: std.f32.from_bits(win32_rt_base.rd_u32_io(p + 4u64) ?? 0u32)
         })
     }
     move out
@@ -1078,7 +1078,7 @@ pub fn gdip_measure_driver_string(
     flags: i32,
     matrix_h: u64,
     bounds_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(bounds_va, 16u64, true) || positions_va == 0u64 { return GP_INVALID_PARAMETER }
     let matrix = if matrix_h == 0u64 {
@@ -1107,7 +1107,7 @@ pub fn gdip_draw_driver_string(
     positions_va: u64,
     flags: i32,
     matrix_h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if positions_va == 0u64 { return GP_INVALID_PARAMETER }
     let matrix = if matrix_h == 0u64 {
@@ -1133,7 +1133,7 @@ pub fn gdip_add_path_string(
     rect_va: u64,
     format_h: u64,
     is_int: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     match try GdiplusBHost.path_point_count(path) {
         .Err(GpErr { code }) => return code
@@ -1186,7 +1186,7 @@ pub fn gdip_add_path_string(
     GdiplusBHost.path_append(path, contours)
 }
 
-pub fn measure_string_ext(
+pub fn measure_string_ext_io(
     st: GdiplusBState,
     graphics: u64,
     string_va: u64,
@@ -1197,7 +1197,7 @@ pub fn measure_string_ext(
     bounds_va: u64,
     fitted_va: u64,
     lines_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let g = fetch_graphics_unlocked(graphics) catch { GpErr { code } => return code }
     if !guest_buf_ok(bounds_va, 16u64, true) { return GP_INVALID_PARAMETER }
@@ -1221,7 +1221,24 @@ pub fn measure_string_ext(
     GP_OK
 }
 
-pub fn layout_draw_string_outlines_ext(
+pub fn measure_string_ext(
+    st: GdiplusBState,
+    graphics: u64,
+    string_va: u64,
+    length: i32,
+    font_h: u64,
+    rect_va: u64,
+    format_h: u64,
+    bounds_va: u64,
+    fitted_va: u64,
+    lines_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        measure_string_ext_io(st, graphics, string_va, length, font_h, rect_va, format_h, bounds_va, fitted_va, lines_va)
+    }
+}
+
+pub fn layout_draw_string_outlines_ext_io(
     st: GdiplusBState,
     graphics: u64,
     string_va: u64,
@@ -1230,7 +1247,7 @@ pub fn layout_draw_string_outlines_ext(
     rect_va: u64,
     format_h: u64,
     brush_h: u64,
-) -> Result<(PathData, Option<GpRectF>), u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> Result<(PathData, Option<GpRectF>), u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Err(GP_GDIPLUS_NOT_INITIALIZED) }
     let g = fetch_graphics_unlocked(graphics) catch { GpErr { code } => return .Err(code) }
     if brush_h == 0u64 || !GdiplusBHost.brush_is_live(brush_h) { return .Err(GP_INVALID_PARAMETER) }
@@ -1283,4 +1300,19 @@ pub fn layout_draw_string_outlines_ext(
     release_layout(lines, ts)
     if rc != GP_OK { return .Err(rc) }
     .Ok((move contours, if clip_on { .Some(rect) } else { .None }))
+}
+
+pub fn layout_draw_string_outlines_ext(
+    st: GdiplusBState,
+    graphics: u64,
+    string_va: u64,
+    length: i32,
+    font_h: u64,
+    rect_va: u64,
+    format_h: u64,
+    brush_h: u64,
+) -> Result<(PathData, Option<GpRectF>), u32> needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        layout_draw_string_outlines_ext_io(st, graphics, string_va, length, font_h, rect_va, format_h, brush_h)
+    }
 }

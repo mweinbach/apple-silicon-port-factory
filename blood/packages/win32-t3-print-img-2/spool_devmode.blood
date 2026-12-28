@@ -353,7 +353,7 @@ priv fn buf_u32_le(b: [u8], off: u64) -> u32 {
     std.bytes.load_u32_le(b, off)
 }
 
-priv fn read_devmode_w_unaligned(addr: u64) -> Option<DevModeW> needs { port_guest_mem.GuestMemSys } {
+priv fn read_devmode_w_unaligned(addr: u64) -> Option<DevModeW> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     let .Some(dm_size) = guest_rd_u16(addr + 68u64) else { return .None }
     let copy_len = if dm_size.to_u64() < DEVMODEW_SIZE { dm_size.to_u64() } else { DEVMODEW_SIZE }
@@ -409,7 +409,7 @@ priv fn read_ansi32_from_buf(b: [u8], off: u64) -> str {
 }
 
 /// Read an unaligned `DEVMODEA` and return `(converted_DevModeW, original_dmSize, dmDriverExtra)`.
-priv fn read_devmode_a_as_w(addr: u64) -> Option<(DevModeW, u16, u16)> needs { port_guest_mem.GuestMemSys } {
+priv fn read_devmode_a_as_w(addr: u64) -> Option<(DevModeW, u16, u16)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .None }
     let .Some(orig_size) = guest_rd_u16(addr + 36u64) else { return .None }
     let copy_len = if orig_size.to_u64() < DEVMODEA_SIZE { orig_size.to_u64() } else { DEVMODEA_SIZE }
@@ -454,7 +454,7 @@ priv fn read_devmode_a_as_w(addr: u64) -> Option<(DevModeW, u16, u16)> needs { p
     .Some((dm, orig_size, extra))
 }
 
-priv fn read_devmode_opt(addr: u64, wide: bool) -> Option<DevModeW> needs { port_guest_mem.GuestMemSys } {
+priv fn read_devmode_opt(addr: u64, wide: bool) -> Option<DevModeW> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if wide {
         read_devmode_w_unaligned(addr)
     } else {
@@ -549,7 +549,7 @@ priv fn encode_devmode_a(dm: DevModeW) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn write_devmode_unaligned(dst: u64, dm: DevModeW, wide: bool) needs { port_guest_mem.GuestMemSys } {
+priv fn write_devmode_unaligned(dst: u64, dm: DevModeW, wide: bool) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dst == 0u64 { return }
     let bytes = if wide { encode_devmode_w(dm) } else { encode_devmode_a(dm) }
     let _ = guest_write_bytes(dst, bytes.view_of())
@@ -587,7 +587,8 @@ priv const FIELD_MIN_SIZES_A: [(u32, u64); 30] = [
 ]
 
 priv fn is_valid_devmode_common(dm_va: u64, size: u64, wide: bool) -> bool needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let fields_end = if wide { 76u64 } else { 44u64 }
     let sz_off = if wide { 68u64 } else { 36u64 }
@@ -608,10 +609,10 @@ priv fn is_valid_devmode_common(dm_va: u64, size: u64, wide: bool) -> bool needs
     true
 }
 
-priv fn is_valid_devmode_w(dm_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn is_valid_devmode_w(dm_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     is_valid_devmode_common(dm_va, size, true)
 }
 
-priv fn is_valid_devmode_a(dm_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn is_valid_devmode_a(dm_va: u64, size: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     is_valid_devmode_common(dm_va, size, false)
 }

@@ -239,7 +239,7 @@ priv fn ef_esi_dispatch(
     mut st: Win32T3TextUi1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -344,7 +344,7 @@ priv fn ef_sia_dispatch(
     mut st: Win32T3TextUi1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     match slot {
         0u64 => {
@@ -411,15 +411,15 @@ priv fn ef_shell_items_equal(
     mut st: Win32T3TextUi1State,
     a: u64,
     b: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if a == b { return true }
     if a == 0u64 || b == 0u64 { return false }
     let order_va = heap_alloc_zero(mut st, 4u64)
     if order_va == 0u64 { return false }
-    port_guest_mem.GuestMemSys.wr_u32(order_va, (-1i32).cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(order_va, (-1i32).cast_unsigned())
     let args: [u64; 3] = [b, 0u64, order_va]
     let hr_opt = Win32T3TextUi1Host.com_call_slot(a, 7u32, args)
-    let order = port_guest_mem.GuestMemSys.rd_u32(order_va).cast_signed()
+    let order = (win32_rt_base.rd_u32_io(order_va) ?? 0u32).cast_signed()
     heap_free(mut st, order_va)
     match hr_opt {
         .Some(raw) => low_u32(raw).cast_signed() == S_OK && order == 0i32
@@ -431,7 +431,7 @@ priv fn ef_nstc_find_root(
     mut st: Win32T3TextUi1State,
     this_va: u64,
     psi: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if psi == 0u64 { return .None }
     let snap: Vec<u64> = Vec.new()
     if st.ef_nstc.get_view(this_va) is .Some(obj) {
@@ -495,7 +495,7 @@ priv fn ef_nstc_qi(
     this_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if this_va == 0u64 || !st.ef_nstc.contains(this_va) { return E_INVALIDARG }
@@ -551,7 +551,7 @@ priv fn ef_nstc_dispatch_a(
     slot: u64,
     this_va: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     match slot {
         3u64 => {
             let rect = if a.r8 == 0u64 { Rect {} } else { guest_rd_rect(a.r8) ?? Rect {} }
@@ -745,7 +745,7 @@ priv fn ef_nstc_dispatch_b(
     slot: u64,
     this_va: u64,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     match slot {
         13u64 => {
             if a.rdx == 0u64 { return E_POINTER }
@@ -903,7 +903,7 @@ priv fn ef_create_nstc(
     outer: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -965,7 +965,7 @@ priv fn ef_tbl_qi(
     this_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if this_va == 0u64 || !st.ef_taskbars.contains(this_va) { return E_INVALIDARG }
@@ -994,7 +994,7 @@ priv fn ef_tbl_dispatch(
     mut st: Win32T3TextUi1State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this_va = a.rcx
     if slot == 0u64 { return i32_to_rax(ef_tbl_qi(mut st, this_va, a.rdx, a.r8)) }
     if slot == 1u64 { return ef_tbl_add_ref(mut st, this_va).to_u64() }
@@ -1067,7 +1067,7 @@ priv fn ef_create_taskbar_list(
     outer: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -1117,7 +1117,7 @@ priv fn ef_cf_qi(
     this_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if this_va == 0u64 || !st.ef_factories.contains(this_va) { return E_INVALIDARG }
@@ -1139,7 +1139,7 @@ priv fn ef_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_INVALIDARG }
@@ -1161,7 +1161,7 @@ priv fn ef_dll_get_class_object(
     hr
 }
 
-priv fn ef_dll_get_version(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ef_dll_get_version(pdvi: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdvi == 0u64 { return E_INVALIDARG }
     let .Some(cb) = guest_rd_u32(pdvi) else { return E_INVALIDARG }
     if cb < 20u32 { return E_INVALIDARG }
@@ -1177,7 +1177,7 @@ priv fn dispatch_ef_internal(
     mut st: Win32T3TextUi1State,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if slot >= INTERNAL_SLOT_EF_CF_BASE && slot < INTERNAL_SLOT_EF_NSTC2_BASE {
         match slot - INTERNAL_SLOT_EF_CF_BASE {
             0u64 => return .Some(i32_to_rax(ef_cf_qi(mut st, a.rcx, a.rdx, a.r8)))

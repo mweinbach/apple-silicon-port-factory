@@ -661,7 +661,8 @@ priv fn build_preview_crd(
 }
 
 priv fn op_internal_get_ps2_preview_crd(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let out_prof_va = a.rcx
     let tgt_prof_va = a.rdx
@@ -685,7 +686,7 @@ priv fn op_internal_get_ps2_preview_crd(a: Win64Args) -> i32 needs {
     }
     let .Some(out_tags) = icc_tags_parse(out_bytes.view_of()) else { return fail_bool(ERROR_INVALID_PROFILE) }
     let .Some(tgt_tags) = icc_tags_parse(tgt_bytes.view_of()) else { return fail_bool(ERROR_INVALID_PROFILE) }
-    let use_binary = port_guest_mem.GuestMemSys.rd_u32(binary_va) != 0u32
+    let use_binary = (win32_rt_base.rd_u32_io(binary_va) ?? 0u32) != 0u32
     let crd = match build_preview_crd(out_tags, out_bytes.view_of(), tgt_tags, tgt_bytes.view_of(), intent.to_u64(), use_binary) {
         .Ok(b) => move b
         .Err(err) => return fail_bool(err)
@@ -693,7 +694,7 @@ priv fn op_internal_get_ps2_preview_crd(a: Win64Args) -> i32 needs {
     if crd.len() > std.u32.MAX.to_u64() { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
     let required = crd.len().to_u32()
     if buf_va != 0u64 {
-        let cap = port_guest_mem.GuestMemSys.rd_u32(size_va)
+        let cap = win32_rt_base.rd_u32_io(size_va) ?? 0u32
         if cap < required {
             let _ = guest_wr_u32(size_va, required)
             return fail_bool(ERROR_INSUFFICIENT_BUFFER)

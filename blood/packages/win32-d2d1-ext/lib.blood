@@ -138,136 +138,124 @@ priv fn guest_span_ok(addr: u64, len: u64) -> bool {
     checked_add_u64(addr, len).is_some()
 }
 
-priv fn guest_buffer_ok(addr: u64, len: u64, write: bool) -> bool needs { D2d1ExtHost } {
+priv fn guest_buffer_ok(addr: u64, len: u64, write: bool) -> bool needs { D2d1ExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !guest_span_ok(addr, len) { return false }
-    D2d1ExtHost.is_accessible(addr, len, write)
+    D2d1ExtHost.is_accessible(addr, len, write) && win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 2u64) { return .None }
-    (try port_guest_mem.rd_u16(addr)).ok()
+priv fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return .None }
-    (try port_guest_mem.rd_u32(addr)).ok()
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return .None }
-    (try port_guest_mem.rd_u64(addr)).ok()
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return .None }
-    (try port_guest_mem.rd_f32(addr)).ok()
+priv fn guest_rd_f32(addr: u64) -> Option<f32> needs { win32_rt_base.GuestIo } {
+    if win32_rt_base.rd_u32_io(addr) is .Some(bits) { .Some(std.f32.from_bits(bits)) } else { .None }
 }
 
-priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return false }
-    (try port_guest_mem.wr_u32(addr, v)).is_ok()
+priv fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, v.cast_unsigned())
 }
 
-priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 8u64) { return false }
-    (try port_guest_mem.wr_u64(addr, v)).is_ok()
+priv fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-priv fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !guest_span_ok(addr, 4u64) { return false }
-    (try port_guest_mem.wr_f32(addr, v)).is_ok()
+priv fn guest_wr_f32(addr: u64, v: f32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, std.f32.to_bits(v))
 }
 
-priv fn guest_zero_out_ptr(addr: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn guest_zero_out_ptr(addr: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr != 0u64 {
         let _ = guest_wr_u64(addr, 0u64)
     }
 }
 
-priv fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return .Some(Vec.new()) }
     if !guest_span_ok(addr, len) { return .None }
-    let buf = Vec.zeroed_u8(len)
-    if (try port_guest_mem.read_into(addr, mut buf.view_of_mut())).is_err() {
-        return .None
-    }
-    .Some(move buf)
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-priv fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_bytes(addr: u64, data: [u8]) -> bool needs { win32_rt_base.GuestIo } {
     let len = data.len()
     if len == 0u64 { return true }
     if !guest_span_ok(addr, len) { return false }
-    (try port_guest_mem.write_from(addr, data)).is_ok()
+    win32_rt_base.write_bytes_io(addr, data)
 }
 
-priv fn guest_zero_bytes(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_zero_bytes(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !guest_span_ok(addr, len) { return false }
-    (try port_guest_mem.zero(addr, len)).is_ok()
+    win32_rt_base.zero_io(addr, len)
 }
 
-priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_guid(addr: u64) -> Option<port_bytes.Guid> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = guest_rd_bytes(addr, 16u64)?
     (try port_bytes.Guid.from_le_slice(raw.view_of())).ok()
 }
 
-priv fn guest_rd_wstr(addr: u64, max_units: u64) -> Option<str> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    (try win32_rt_base.read_wstr_u16_lossy(addr, max_units)).ok()
+priv fn guest_rd_wstr(addr: u64, max_units: u64) -> Option<str> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.read_wstr_io(addr, max_units)
 }
 
-priv fn guest_rd_pt2f(addr: u64) -> Option<D2dPoint2F> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_pt2f(addr: u64) -> Option<D2dPoint2F> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return .None }
     .Some(D2dPoint2F { x: guest_rd_f32(addr)?, y: guest_rd_f32(addr + 4u64)? })
 }
 
-priv fn guest_wr_pt2f(addr: u64, p: D2dPoint2F) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_pt2f(addr: u64, p: D2dPoint2F) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return false }
     guest_wr_f32(addr, p.x) && guest_wr_f32(addr + 4u64, p.y)
 }
 
-priv fn guest_rd_pt2u(addr: u64) -> Option<D2dPoint2U> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_pt2u(addr: u64) -> Option<D2dPoint2U> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return .None }
     .Some(D2dPoint2U { x: guest_rd_u32(addr)?, y: guest_rd_u32(addr + 4u64)? })
 }
 
-priv fn guest_rd_size_f(addr: u64) -> Option<D2dSizeF> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_size_f(addr: u64) -> Option<D2dSizeF> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return .None }
     .Some(D2dSizeF { width: guest_rd_f32(addr)?, height: guest_rd_f32(addr + 4u64)? })
 }
 
-priv fn guest_wr_size_f(addr: u64, s: D2dSizeF) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_size_f(addr: u64, s: D2dSizeF) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return false }
     guest_wr_f32(addr, s.width) && guest_wr_f32(addr + 4u64, s.height)
 }
 
-priv fn guest_rd_size_u(addr: u64) -> Option<D2dSizeU> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_size_u(addr: u64) -> Option<D2dSizeU> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return .None }
     .Some(D2dSizeU { width: guest_rd_u32(addr)?, height: guest_rd_u32(addr + 4u64)? })
 }
 
-priv fn guest_wr_size_u(addr: u64, s: D2dSizeU) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_size_u(addr: u64, s: D2dSizeU) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return false }
     guest_wr_u32(addr, s.width) && guest_wr_u32(addr + 4u64, s.height)
 }
 
-priv fn guest_rd_pf(addr: u64) -> Option<D2dPixelFormat> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_pf(addr: u64) -> Option<D2dPixelFormat> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return .None }
     .Some(D2dPixelFormat { format: guest_rd_u32(addr)?, alpha_mode: guest_rd_u32(addr + 4u64)? })
 }
 
-priv fn guest_wr_pf(addr: u64, pf: D2dPixelFormat) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_pf(addr: u64, pf: D2dPixelFormat) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 8u64) { return false }
     guest_wr_u32(addr, pf.format) && guest_wr_u32(addr + 4u64, pf.alpha_mode)
 }
 
-priv fn guest_rd_color(addr: u64) -> Option<D2dColorF> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_color(addr: u64) -> Option<D2dColorF> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return .None }
     .Some(D2dColorF {
         r: guest_rd_f32(addr)?
@@ -277,7 +265,7 @@ priv fn guest_rd_color(addr: u64) -> Option<D2dColorF> needs { port_guest_mem.Gu
     })
 }
 
-priv fn guest_wr_color(addr: u64, c: D2dColorF) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_color(addr: u64, c: D2dColorF) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return false }
     guest_wr_f32(addr, c.r)
         && guest_wr_f32(addr + 4u64, c.g)
@@ -285,7 +273,7 @@ priv fn guest_wr_color(addr: u64, c: D2dColorF) -> bool needs { port_guest_mem.G
         && guest_wr_f32(addr + 12u64, c.a)
 }
 
-priv fn guest_rd_rect_f(addr: u64) -> Option<D2dRectF> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_rect_f(addr: u64) -> Option<D2dRectF> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return .None }
     .Some(D2dRectF {
         left: guest_rd_f32(addr)?
@@ -295,7 +283,7 @@ priv fn guest_rd_rect_f(addr: u64) -> Option<D2dRectF> needs { port_guest_mem.Gu
     })
 }
 
-priv fn guest_wr_rect_f(addr: u64, r: D2dRectF) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_rect_f(addr: u64, r: D2dRectF) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return false }
     guest_wr_f32(addr, r.left)
         && guest_wr_f32(addr + 4u64, r.top)
@@ -303,7 +291,7 @@ priv fn guest_wr_rect_f(addr: u64, r: D2dRectF) -> bool needs { port_guest_mem.G
         && guest_wr_f32(addr + 12u64, r.bottom)
 }
 
-priv fn guest_rd_rect_u(addr: u64) -> Option<D2dRectU> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_rect_u(addr: u64) -> Option<D2dRectU> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return .None }
     .Some(D2dRectU {
         left: guest_rd_u32(addr)?
@@ -313,7 +301,7 @@ priv fn guest_rd_rect_u(addr: u64) -> Option<D2dRectU> needs { port_guest_mem.Gu
     })
 }
 
-priv fn guest_rd_matrix(addr: u64) -> Option<D2dMatrix3x2> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_matrix(addr: u64) -> Option<D2dMatrix3x2> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return .None }
     .Some(D2dMatrix3x2 {
         m11: guest_rd_f32(addr)?
@@ -325,7 +313,7 @@ priv fn guest_rd_matrix(addr: u64) -> Option<D2dMatrix3x2> needs { port_guest_me
     })
 }
 
-priv fn guest_wr_matrix(addr: u64, m: D2dMatrix3x2) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_matrix(addr: u64, m: D2dMatrix3x2) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return false }
     guest_wr_f32(addr, m.m11)
         && guest_wr_f32(addr + 4u64, m.m12)
@@ -335,7 +323,7 @@ priv fn guest_wr_matrix(addr: u64, m: D2dMatrix3x2) -> bool needs { port_guest_m
         && guest_wr_f32(addr + 20u64, m.dy)
 }
 
-priv fn guest_rd_rrect(addr: u64) -> Option<D2dRoundedRect> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_rrect(addr: u64) -> Option<D2dRoundedRect> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return .None }
     .Some(D2dRoundedRect {
         rect: guest_rd_rect_f(addr)?
@@ -344,13 +332,13 @@ priv fn guest_rd_rrect(addr: u64) -> Option<D2dRoundedRect> needs { port_guest_m
     })
 }
 
-priv fn guest_wr_rrect(addr: u64, rr: D2dRoundedRect) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_rrect(addr: u64, rr: D2dRoundedRect) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_rect_f(addr, rr.rect)
         && guest_wr_f32(addr + 16u64, rr.radius_x)
         && guest_wr_f32(addr + 20u64, rr.radius_y)
 }
 
-priv fn guest_rd_ellipse(addr: u64) -> Option<D2dEllipse> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_ellipse(addr: u64) -> Option<D2dEllipse> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return .None }
     .Some(D2dEllipse {
         point: guest_rd_pt2f(addr)?
@@ -359,13 +347,13 @@ priv fn guest_rd_ellipse(addr: u64) -> Option<D2dEllipse> needs { port_guest_mem
     })
 }
 
-priv fn guest_wr_ellipse(addr: u64, el: D2dEllipse) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_ellipse(addr: u64, el: D2dEllipse) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_pt2f(addr, el.point)
         && guest_wr_f32(addr + 8u64, el.radius_x)
         && guest_wr_f32(addr + 12u64, el.radius_y)
 }
 
-priv fn guest_rd_bezier(addr: u64) -> Option<D2dBezierSegment> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_bezier(addr: u64) -> Option<D2dBezierSegment> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return .None }
     .Some(D2dBezierSegment {
         point1: guest_rd_pt2f(addr)?
@@ -374,22 +362,22 @@ priv fn guest_rd_bezier(addr: u64) -> Option<D2dBezierSegment> needs { port_gues
     })
 }
 
-priv fn guest_wr_bezier(addr: u64, b: D2dBezierSegment) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_bezier(addr: u64, b: D2dBezierSegment) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_pt2f(addr, b.point1)
         && guest_wr_pt2f(addr + 8u64, b.point2)
         && guest_wr_pt2f(addr + 16u64, b.point3)
 }
 
-priv fn guest_rd_quad(addr: u64) -> Option<D2dQuadBezierSegment> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_quad(addr: u64) -> Option<D2dQuadBezierSegment> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return .None }
     .Some(D2dQuadBezierSegment { point1: guest_rd_pt2f(addr)?, point2: guest_rd_pt2f(addr + 8u64)? })
 }
 
-priv fn guest_wr_quad(addr: u64, q: D2dQuadBezierSegment) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_quad(addr: u64, q: D2dQuadBezierSegment) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_pt2f(addr, q.point1) && guest_wr_pt2f(addr + 8u64, q.point2)
 }
 
-priv fn guest_rd_arc(addr: u64) -> Option<D2dArcSegment> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_arc(addr: u64) -> Option<D2dArcSegment> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 28u64) { return .None }
     .Some(D2dArcSegment {
         point: guest_rd_pt2f(addr)?
@@ -400,7 +388,7 @@ priv fn guest_rd_arc(addr: u64) -> Option<D2dArcSegment> needs { port_guest_mem.
     })
 }
 
-priv fn guest_wr_arc(addr: u64, a: D2dArcSegment) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_arc(addr: u64, a: D2dArcSegment) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_pt2f(addr, a.point)
         && guest_wr_size_f(addr + 8u64, a.size)
         && guest_wr_f32(addr + 16u64, a.rotation_angle)
@@ -408,7 +396,7 @@ priv fn guest_wr_arc(addr: u64, a: D2dArcSegment) -> bool needs { port_guest_mem
         && guest_wr_u32(addr + 24u64, a.arc_size)
 }
 
-priv fn guest_rd_brush_props(addr: u64) -> D2dBrushProperties needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_brush_props(addr: u64) -> D2dBrushProperties needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 || !guest_span_ok(addr, 28u64) { return D2dBrushProperties.default() }
     D2dBrushProperties {
         opacity: guest_rd_f32(addr) ?? 1.0f32
@@ -416,7 +404,7 @@ priv fn guest_rd_brush_props(addr: u64) -> D2dBrushProperties needs { port_guest
     }
 }
 
-priv fn guest_rd_bmp_brush_props(addr: u64) -> D2dBitmapBrushProperties needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_bmp_brush_props(addr: u64) -> D2dBitmapBrushProperties needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 || !guest_span_ok(addr, 12u64) { return D2dBitmapBrushProperties.default() }
     D2dBitmapBrushProperties {
         extend_mode_x: guest_rd_u32(addr) ?? 0u32
@@ -425,7 +413,7 @@ priv fn guest_rd_bmp_brush_props(addr: u64) -> D2dBitmapBrushProperties needs { 
     }
 }
 
-priv fn guest_rd_img_brush_props(addr: u64) -> Option<D2dImageBrushProperties> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_img_brush_props(addr: u64) -> Option<D2dImageBrushProperties> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 28u64) { return .None }
     .Some(D2dImageBrushProperties {
         source_rectangle: guest_rd_rect_f(addr)?
@@ -435,7 +423,7 @@ priv fn guest_rd_img_brush_props(addr: u64) -> Option<D2dImageBrushProperties> n
     })
 }
 
-priv fn guest_rd_lg_props(addr: u64) -> Option<D2dLinearGradientBrushProperties> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_lg_props(addr: u64) -> Option<D2dLinearGradientBrushProperties> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return .None }
     .Some(D2dLinearGradientBrushProperties {
         start_point: guest_rd_pt2f(addr)?
@@ -443,7 +431,7 @@ priv fn guest_rd_lg_props(addr: u64) -> Option<D2dLinearGradientBrushProperties>
     })
 }
 
-priv fn guest_rd_rg_props(addr: u64) -> Option<D2dRadialGradientBrushProperties> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_rg_props(addr: u64) -> Option<D2dRadialGradientBrushProperties> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return .None }
     .Some(D2dRadialGradientBrushProperties {
         center: guest_rd_pt2f(addr)?
@@ -453,16 +441,16 @@ priv fn guest_rd_rg_props(addr: u64) -> Option<D2dRadialGradientBrushProperties>
     })
 }
 
-priv fn guest_rd_grad_stop(addr: u64) -> Option<D2dGradientStop> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_grad_stop(addr: u64) -> Option<D2dGradientStop> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 20u64) { return .None }
     .Some(D2dGradientStop { position: guest_rd_f32(addr)?, color: guest_rd_color(addr + 4u64)? })
 }
 
-priv fn guest_wr_grad_stop(addr: u64, s: D2dGradientStop) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_grad_stop(addr: u64, s: D2dGradientStop) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_f32(addr, s.position) && guest_wr_color(addr + 4u64, s.color)
 }
 
-priv fn guest_rd_stroke_props(addr: u64) -> Option<D2dStrokeStyleProperties> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_stroke_props(addr: u64) -> Option<D2dStrokeStyleProperties> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 28u64) { return .None }
     .Some(D2dStrokeStyleProperties {
         start_cap: guest_rd_u32(addr)?
@@ -475,7 +463,7 @@ priv fn guest_rd_stroke_props(addr: u64) -> Option<D2dStrokeStyleProperties> nee
     })
 }
 
-priv fn guest_rd_stroke_props1(addr: u64) -> Option<D2dStrokeStyleProperties1> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_stroke_props1(addr: u64) -> Option<D2dStrokeStyleProperties1> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 32u64) { return .None }
     .Some(D2dStrokeStyleProperties1 {
         base: guest_rd_stroke_props(addr)?
@@ -483,7 +471,7 @@ priv fn guest_rd_stroke_props1(addr: u64) -> Option<D2dStrokeStyleProperties1> n
     })
 }
 
-priv fn guest_rd_bmp_props(addr: u64) -> D2dBitmapProperties needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_bmp_props(addr: u64) -> D2dBitmapProperties needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 || !guest_span_ok(addr, 16u64) { return D2dBitmapProperties.default() }
     D2dBitmapProperties {
         pixel_format: guest_rd_pf(addr) ?? D2dPixelFormat.default()
@@ -492,7 +480,7 @@ priv fn guest_rd_bmp_props(addr: u64) -> D2dBitmapProperties needs { port_guest_
     }
 }
 
-priv fn guest_rd_bmp_props1(addr: u64) -> Option<D2dBitmapProperties1> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_bmp_props1(addr: u64) -> Option<D2dBitmapProperties1> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 32u64) { return .None }
     .Some(D2dBitmapProperties1 {
         pixel_format: guest_rd_pf(addr)?
@@ -503,7 +491,7 @@ priv fn guest_rd_bmp_props1(addr: u64) -> Option<D2dBitmapProperties1> needs { p
     })
 }
 
-priv fn guest_rd_rt_props(addr: u64) -> D2dRenderTargetProperties needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_rt_props(addr: u64) -> D2dRenderTargetProperties needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if addr == 0u64 || !guest_span_ok(addr, 28u64) { return D2dRenderTargetProperties.default() }
     D2dRenderTargetProperties {
         rt_type: guest_rd_u32(addr) ?? 0u32
@@ -515,7 +503,7 @@ priv fn guest_rd_rt_props(addr: u64) -> D2dRenderTargetProperties needs { port_g
     }
 }
 
-priv fn guest_rd_hwnd_rt_props(addr: u64) -> Option<D2dHwndRenderTargetProperties> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_hwnd_rt_props(addr: u64) -> Option<D2dHwndRenderTargetProperties> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return .None }
     .Some(D2dHwndRenderTargetProperties {
         hwnd: guest_rd_u64(addr)?
@@ -524,7 +512,7 @@ priv fn guest_rd_hwnd_rt_props(addr: u64) -> Option<D2dHwndRenderTargetPropertie
     })
 }
 
-priv fn guest_rd_dsd(addr: u64) -> Option<D2dDrawingStateDescription> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_dsd(addr: u64) -> Option<D2dDrawingStateDescription> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 48u64) { return .None }
     .Some(D2dDrawingStateDescription {
         antialias_mode: guest_rd_u32(addr)?
@@ -535,7 +523,7 @@ priv fn guest_rd_dsd(addr: u64) -> Option<D2dDrawingStateDescription> needs { po
     })
 }
 
-priv fn guest_wr_dsd(addr: u64, d: D2dDrawingStateDescription) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_dsd(addr: u64, d: D2dDrawingStateDescription) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 48u64) { return false }
     guest_wr_u32(addr, d.antialias_mode)
         && guest_wr_u32(addr + 4u64, d.text_antialias_mode)
@@ -544,7 +532,7 @@ priv fn guest_wr_dsd(addr: u64, d: D2dDrawingStateDescription) -> bool needs { p
         && guest_wr_matrix(addr + 24u64, d.transform)
 }
 
-priv fn guest_rd_triangle(addr: u64) -> Option<D2dTriangle> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_triangle(addr: u64) -> Option<D2dTriangle> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return .None }
     .Some(D2dTriangle {
         point1: guest_rd_pt2f(addr)?
@@ -553,13 +541,13 @@ priv fn guest_rd_triangle(addr: u64) -> Option<D2dTriangle> needs { port_guest_m
     })
 }
 
-priv fn guest_wr_triangle(addr: u64, t: D2dTriangle) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn guest_wr_triangle(addr: u64, t: D2dTriangle) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_pt2f(addr, t.point1)
         && guest_wr_pt2f(addr + 8u64, t.point2)
         && guest_wr_pt2f(addr + 16u64, t.point3)
 }
 
-priv fn guest_rd_layer_params(addr: u64) -> Option<D2dLayerParameters> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_layer_params(addr: u64) -> Option<D2dLayerParameters> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 72u64) { return .None }
     .Some(D2dLayerParameters {
         content_bounds: guest_rd_rect_f(addr)?
@@ -572,7 +560,7 @@ priv fn guest_rd_layer_params(addr: u64) -> Option<D2dLayerParameters> needs { p
     })
 }
 
-priv fn guest_rd_glyph_run(addr: u64) -> Option<DWriteGlyphRunRaw> needs { port_guest_mem.GuestMemSys } {
+priv fn guest_rd_glyph_run(addr: u64) -> Option<DWriteGlyphRunRaw> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 48u64) { return .None }
     .Some(DWriteGlyphRunRaw {
         font_face_va: guest_rd_u64(addr)?
@@ -1032,7 +1020,7 @@ priv fn com_alloc_header(mut st: D2d1ExtState) -> Option<u64> needs { port_guest
     .Some(base)
 }
 
-priv fn com_alloc(mut st: D2d1ExtState, move payload: ComPayload) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn com_alloc(mut st: D2d1ExtState, move payload: ComPayload) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_vtables(mut st) { return .None }
     let vtbl_va = st.vtable_va(payload.kind())
     if vtbl_va == 0u64 { return .None }
@@ -1069,7 +1057,7 @@ priv fn com_alloc(mut st: D2d1ExtState, move payload: ComPayload) -> Option<u64>
 
 /// Resolve a guest COM pointer `this_va` to its validated generational handle.
 /// Never reads memory for addresses absent from `va_to_slot`.
-pub fn D2d1ExtState.resolve_handle(st: D2d1ExtState, this_va: u64) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys } {
+pub fn D2d1ExtState.resolve_handle(st: D2d1ExtState, this_va: u64) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.destroyed || this_va == 0u64 { return .None }
     let idx = st.va_to_slot.get_cloned(this_va)?
     let i = idx.to_u64()
@@ -1089,7 +1077,7 @@ pub fn D2d1ExtState.resolve_handle(st: D2d1ExtState, this_va: u64) -> Option<Com
 }
 
 /// Return the `ComKind` of a live COM object pointer, if valid.
-pub fn D2d1ExtState.object_kind(st: D2d1ExtState, this_va: u64) -> Option<ComKind> needs { port_guest_mem.GuestMemSys } {
+pub fn D2d1ExtState.object_kind(st: D2d1ExtState, this_va: u64) -> Option<ComKind> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let h = st.resolve_handle(this_va)?
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => .Some(e.payload.kind())
@@ -1097,7 +1085,7 @@ pub fn D2d1ExtState.object_kind(st: D2d1ExtState, this_va: u64) -> Option<ComKin
     }
 }
 
-priv fn com_resolve_kind(st: D2d1ExtState, this_va: u64, kind: ComKind) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys } {
+priv fn com_resolve_kind(st: D2d1ExtState, this_va: u64, kind: ComKind) -> Option<ComHandle> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let h = st.resolve_handle(this_va)?
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => if e.payload.kind() == kind { .Some(h) } else { .None }
@@ -1123,7 +1111,7 @@ priv fn com_put(mut st: D2d1ExtState, h: ComHandle, move entry: ComEntry) {
 // IUnknown & cross-object COM invocation helpers
 // ---------------------------------------------------------------------------
 
-priv fn com_retire_slot(mut st: D2d1ExtState, h: ComHandle) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys } {
+priv fn com_retire_slot(mut st: D2d1ExtState, h: ComHandle) -> Option<ComEntry> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let i = h.index.to_u64()
     let entry = std.mem.replace(mut st.slots[i].entry, .None)?
     let _ = st.va_to_slot.remove(entry.guest_va)
@@ -1229,7 +1217,7 @@ priv fn com_finalize(
 }
 
 /// `IUnknown::AddRef` for an owned COM object (`0` if invalid/stale).
-pub fn com_add_ref(mut st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn com_add_ref(mut st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(h) = st.resolve_handle(this_va) else { return 0u32 }
     let .Some(entry) = com_take(mut st, h) else { return 0u32 }
     let next = if entry.ref_count < std.u32.MAX.to_u64() {
@@ -1244,7 +1232,7 @@ pub fn com_add_ref(mut st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest
 
 /// `IUnknown::Release` for an owned COM object; iteratively releases retained
 /// owned children and forwards any external COM releases via `D2d1ExtHost`.
-pub fn com_release(mut st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+pub fn com_release(mut st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = st.resolve_handle(this_va) else { return 0u32 }
     let .Some(entry) = com_take(mut st, h) else { return 0u32 }
     if entry.ref_count > 1u64 {
@@ -1299,7 +1287,7 @@ pub fn com_query_interface(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     if !guest_wr_u64(ppv_va, 0u64) { return win32_abi_core.E_POINTER }
     let .Some(riid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_INVALIDARG }
@@ -1327,7 +1315,7 @@ priv fn call_fn8(
     a5: u64,
     a6: u64,
     a7: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if fn_va == 0u64 || st.destroyed { return .None }
     if vtable_slot_from_va_at(st.dispatch_base, st.dispatch_stride, fn_va) is .Some(vslot) {
         if st.call_depth >= MAX_CALL_DEPTH { return .None }
@@ -1362,7 +1350,7 @@ priv fn call_com_slot4(
     a2: u64,
     a3: u64,
     a4: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return .None }
     let vtbl_va = guest_rd_u64(obj_va)?
     let off = checked_mul_u64(slot, 8u64)?
@@ -1375,11 +1363,11 @@ priv fn call_com_slot0(
     mut st: D2d1ExtState,
     obj_va: u64,
     slot: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     call_com_slot4(mut st, obj_va, slot, 0u64, 0u64, 0u64, 0u64)
 }
 
-priv fn retain_any_com(mut st: D2d1ExtState, va: u64) -> u64 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+priv fn retain_any_com(mut st: D2d1ExtState, va: u64) -> u64 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return 0u64 }
     if st.resolve_handle(va).is_some() {
         let _ = com_add_ref(mut st, va)
@@ -1389,7 +1377,7 @@ priv fn retain_any_com(mut st: D2d1ExtState, va: u64) -> u64 needs { port_guest_
     va
 }
 
-priv fn release_any_com(mut st: D2d1ExtState, va: u64) needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+priv fn release_any_com(mut st: D2d1ExtState, va: u64) needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return }
     if st.resolve_handle(va).is_some() {
         let _ = com_release(mut st, va)

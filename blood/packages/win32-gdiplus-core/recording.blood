@@ -436,7 +436,7 @@ priv enum RecSink {
 priv fn retain_rec_sink(
     mut s: GdipCoreState,
     sink: RecSink,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     match sink {
         .File(va) => {
             if va == 0u64 { return .None }
@@ -456,7 +456,7 @@ priv fn retain_rec_sink(
     }
 }
 
-priv fn read_rec_description(ptr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+priv fn read_rec_description(ptr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     if ptr == 0u64 { return Vec.new() }
     if !guest_buf_ok(ptr, 1u64, 2u64, false) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
     if (guest_rd_u16(ptr) ?? 0u16) == 0u16 { return Vec.new() }
@@ -487,7 +487,7 @@ priv fn recording_begin(
     unit: u32,
     desc_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if hdc == 0u64 || kind < 3u32 || kind > 5u32 || !guest_buf_ok(out_va, 1u64, 8u64, true) {
         return STATUS_INVALID_PARAMETER
@@ -532,7 +532,7 @@ priv fn recording_begin(
         let initial = GpRectF { x: 0.0f32, y: 0.0f32, width: 1.0f32, height: 1.0f32 }
         let mf = GdiplusCoreHost.metafile_begin_recording(rid, kind, initial, dev.dpi_x, dev.dpi_y, dev.log_x, dev.log_y, dev.flags)
         if mf.status != STATUS_OK {
-            recording_abandon(mut s, rid)
+            recording_abandon_io(mut s, rid)
             fail StatusErr { status: mf.status }
         }
         let .Some(r2) = s.recorders.remove(rid) else { fail StatusErr { status: STATUS_WRONG_STATE } }
@@ -550,38 +550,44 @@ priv fn recording_begin(
     }
 }
 
-pub fn gdip_record_metafile(mut s: GdipCoreState, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn gdip_record_metafile(mut s: GdipCoreState, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     recording_begin(mut s, .File(0u64), hdc, kind, frame, false, unit, desc, out)
 }
 
-pub fn gdip_record_metafile_i(mut s: GdipCoreState, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn gdip_record_metafile_i(mut s: GdipCoreState, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     recording_begin(mut s, .File(0u64), hdc, kind, frame, true, unit, desc, out)
 }
 
-pub fn gdip_record_metafile_filename(mut s: GdipCoreState, filename: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn gdip_record_metafile_filename(mut s: GdipCoreState, filename: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     recording_begin(mut s, .File(filename), hdc, kind, frame, false, unit, desc, out)
 }
 
-pub fn gdip_record_metafile_filename_i(mut s: GdipCoreState, filename: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn gdip_record_metafile_filename_i(mut s: GdipCoreState, filename: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     recording_begin(mut s, .File(filename), hdc, kind, frame, true, unit, desc, out)
 }
 
-pub fn gdip_record_metafile_stream(mut s: GdipCoreState, stream: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn gdip_record_metafile_stream(mut s: GdipCoreState, stream: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     recording_begin(mut s, .Stream(stream), hdc, kind, frame, false, unit, desc, out)
 }
 
-pub fn gdip_record_metafile_stream_i(mut s: GdipCoreState, stream: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn gdip_record_metafile_stream_i(mut s: GdipCoreState, stream: u64, hdc: u64, kind: u32, frame: u64, unit: u32, desc: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     recording_begin(mut s, .Stream(stream), hdc, kind, frame, true, unit, desc, out)
 }
 
 /// Abandon and remove recorder `rid`, releasing any retained output `IStream`.
-pub fn recording_abandon(mut s: GdipCoreState, rid: u32) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn recording_abandon_io(mut s: GdipCoreState, rid: u32) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if s.recorders.remove(rid) is .Some(r) {
         if r.stream is .Some(st) { com_release(st) }
     }
 }
 
-pub fn recording_clear_all(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn recording_abandon(mut s: GdipCoreState, rid: u32) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        recording_abandon_io(mut s, rid)
+    }
+}
+
+pub fn recording_clear_all(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     let keys = s.recorders.keys_view()
     let ids: Vec<u32> = Vec.with_capacity(keys.len())
     for i in 0u64..keys.len() { ids.push(keys[i]) }
@@ -646,7 +652,7 @@ pub fn recording_snapshot(mut s: GdipCoreState, rid: u32) -> Vec<u8> needs { Gdi
 
 /// Finalize a `Drawing` recorder (called from `GdipDeleteGraphics`), generating
 /// down-level GDI output if needed, writing to its stream, and releasing the stream.
-pub fn recording_finish(mut s: GdipCoreState, rid: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn recording_finish_io(mut s: GdipCoreState, rid: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     let .Some(r) = s.recorders.remove(rid) else { return STATUS_INVALID_PARAMETER }
     if r.phase != .Drawing {
         s.recorders.insert(rid, move r)
@@ -674,6 +680,12 @@ pub fn recording_finish(mut s: GdipCoreState, rid: u32) -> u32 needs { port_gues
     match res {
         .Ok(_) => STATUS_OK
         .Err(e) => e.status
+    }
+}
+
+pub fn recording_finish(mut s: GdipCoreState, rid: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        recording_finish_io(mut s, rid)
     }
 }
 
@@ -714,7 +726,7 @@ pub fn gdip_comment(
     graphics: u64,
     size: u32,
     bytes_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     let .Some(gs) = GdiplusCoreHost.graphics_get_state(graphics) else { return STATUS_INVALID_PARAMETER }
     let len = size.to_u64()

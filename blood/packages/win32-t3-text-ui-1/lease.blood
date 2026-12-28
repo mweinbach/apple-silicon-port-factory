@@ -37,7 +37,7 @@ priv fn comdlg_dw_lb_subclass_u(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     if msg == WM_KILLFOCUS {
         let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
         let h_ok = if parent == 0u64 {
@@ -70,7 +70,7 @@ priv fn comdlg_dw_ok_subclass_u(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     let was_ok = false
     if msg == WM_KILLFOCUS {
         let .Some(st) = Win32T3TextUi1StateLease.take() else { return .StateUnavailable }
@@ -106,10 +106,10 @@ priv fn comdlg_dw_ok_subclass_u(
 
 /// Dispatch `WantArrows`, `dwLBSubclass`, and `dwOKSubclass` without holding
 /// `SLOT_T3_TEXT_UI_1` across guest window-procedure callbacks.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         if id == EXPORT_ID_FIND_TEXT_A { return comdlg_find_show_u(a.rcx, false, false) }
         if id == EXPORT_ID_FIND_TEXT_W { return comdlg_find_show_u(a.rcx, true, false) }
@@ -133,4 +133,13 @@ pub fn try_dispatch_unlocked(
         return comdlg_dispatch_internal_w26_u(wslot, a)
     }
     .Fallback
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

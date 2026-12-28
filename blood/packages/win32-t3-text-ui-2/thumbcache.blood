@@ -57,14 +57,14 @@ priv fn tc_key16_eq(a: [u8; 16], b: [u8; 16]) -> bool {
     true
 }
 
-priv fn tc_rd16(addr: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys } {
+priv fn tc_rd16(addr: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return .None }
     let out: [u8; 16] = [0u8; 16]
     for i in 0u64..16u64 { out[i] = guest_rd_u8(addr + i)? }
     .Some(out)
 }
 
-priv fn tc_wr16(addr: u64, v: [u8; 16]) needs { port_guest_mem.GuestMemSys } {
+priv fn tc_wr16(addr: u64, v: [u8; 16]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 16u64) { return }
     for i in 0u64..16u64 { let _ = guest_wr_u8(addr + i, v[i]) }
 }
@@ -91,7 +91,7 @@ priv fn compute_thumbnail_id(key: str, size: u32) -> [u8; 16] {
     out
 }
 
-priv fn tc_create_32bpp_dib(width: i32, height: i32, seed: [u8; 16]) -> u64 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn tc_create_32bpp_dib(width: i32, height: i32, seed: [u8; 16]) -> u64 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let w = clamp_i32(width, 1i32, 512i32)
     let h = clamp_i32(height, 1i32, 512i32)
     let .Some((hbm, bits_va)) = TextUi2Host.gdi_create_dib_section_32(w, h) else { return 0u64 }
@@ -107,7 +107,7 @@ priv fn tc_create_32bpp_dib(width: i32, height: i32, seed: [u8; 16]) -> u64 need
 
 // --- ISharedBitmap (8 slots) ---
 
-priv fn tc_create_bmp(mut st: TextUi2State, hbm: u64, alpha: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn tc_create_bmp(mut st: TextUi2State, hbm: u64, alpha: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let f = com_alloc_face(mut st, CK_TC_BMP, id, 0u8)?
     st.tc_bmps.insert(id, TcBmpObj { refs: 1u32, face_va: f, hbm, alpha })
@@ -115,7 +115,7 @@ priv fn tc_create_bmp(mut st: TextUi2State, hbm: u64, alpha: u32) -> Option<u64>
     .Some(f)
 }
 
-priv fn tc_bmp_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn tc_bmp_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -135,7 +135,7 @@ priv fn tc_bmp_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn tc_bmp_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn tc_bmp_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, this_va, CK_TC_BMP) else { return 0u32 }
     let .Some(o) = st.tc_bmps.remove(fe.obj_id) else { return 0u32 }
     if o.refs <= 1u32 {
@@ -149,7 +149,7 @@ priv fn tc_bmp_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_g
     nr
 }
 
-priv fn tc_dispatch_bmp(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn tc_dispatch_bmp(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(tc_bmp_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(tc_bmp_add_ref(mut st, a.rcx))
@@ -220,7 +220,7 @@ priv fn tc_lookup_cache_id(st: TextUi2State, face_va: u64) -> Option<u32> {
     }
 }
 
-priv fn tc_cache_qi(mut st: TextUi2State, obj_id: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn tc_cache_qi(mut st: TextUi2State, obj_id: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -249,7 +249,7 @@ priv fn tc_cache_add_ref(mut st: TextUi2State, obj_id: u32) -> u32 {
     nr
 }
 
-priv fn tc_cache_release(mut st: TextUi2State, obj_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn tc_cache_release(mut st: TextUi2State, obj_id: u32) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(o) = st.tc_caches.remove(obj_id) else { return 0u32 }
     if o.refs <= 1u32 {
         com_retire_face(mut st, o.face_cache)
@@ -267,7 +267,7 @@ priv fn tc_cache_release(mut st: TextUi2State, obj_id: u32) -> u32 needs { port_
     nr
 }
 
-priv fn tc_shell_item_key(mut st: TextUi2State, psi: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn tc_shell_item_key(mut st: TextUi2State, psi: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if psi == 0u64 { return .None }
     let sc = heap_alloc(mut st, 8u64)?
     let sigdns: [u32; 2] = [SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY]
@@ -307,7 +307,7 @@ priv fn tc_get_thumbnail(
     ppv_thumb: u64,
     p_out_flags: u64,
     p_thumb_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(ppv_thumb)
     if p_out_flags != 0u64 { let _ = guest_wr_u32(p_out_flags, WTS_DEFAULT) }
     if psi == 0u64 || cxy == 0u32 { return win32_abi_core.E_INVALIDARG }
@@ -358,7 +358,7 @@ priv fn tc_get_thumbnail(
     win32_abi_core.S_OK
 }
 
-priv fn tc_dispatch_cache(mut st: TextUi2State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn tc_dispatch_cache(mut st: TextUi2State, kind: u32, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(oid) = tc_lookup_cache_id(st, a.rcx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
     if slot == 0u64 { return ret_hr(tc_cache_qi(mut st, oid, a.rdx, a.r8)) }
     if slot == 1u64 { return ret_u32(tc_cache_add_ref(mut st, oid)) }
@@ -397,7 +397,7 @@ priv fn tc_dispatch_cache(mut st: TextUi2State, kind: u32, slot: u64, a: Win64Ar
 
 // --- IClassFactory & DLL Exports ---
 
-priv fn tc_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn tc_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -417,7 +417,7 @@ priv fn tc_cf_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn tc_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn tc_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, this_va, CK_TC_CF) else { return 0u32 }
     let .Some(o) = st.tc_cfs.remove(fe.obj_id) else { return 0u32 }
     if o.refs <= 1u32 {
@@ -429,7 +429,7 @@ priv fn tc_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_gu
     nr
 }
 
-priv fn tc_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn tc_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(tc_cf_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(tc_cf_add_ref(mut st, a.rcx))
@@ -484,7 +484,7 @@ priv fn tc_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return win32_abi_core.E_INVALIDARG }

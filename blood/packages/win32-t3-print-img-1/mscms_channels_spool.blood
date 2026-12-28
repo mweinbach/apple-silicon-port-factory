@@ -91,7 +91,7 @@ priv fn wcs_chan_apply(
     dst_ch: u32,
     dst_bytes: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let .Some(tr) = state.mscms.transforms.get_view(transform) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if !tr.wcs { return fail_bool(ERROR_INVALID_TRANSFORM) }
     let n = count.to_u64()
@@ -151,7 +151,8 @@ priv fn is_valid_relative_dir(rel: str) -> bool {
 }
 
 priv fn op_generate_copy_file_paths(a: Win64Args) -> u32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let printer_va = a.rcx
     let dir_va = a.rdx
@@ -165,7 +166,7 @@ priv fn op_generate_copy_file_paths(a: Win64Args) -> u32 needs {
     if level != 1u32 { return ERROR_INVALID_LEVEL }
     if (flags != SPOOL_CLIENT && flags != SPOOL_SERVER)
         || !valid_range(client_va, SPLCLIENT_INFO_1_SIZE, false)
-        || port_guest_mem.GuestMemSys.rd_u32(client_va).to_u64() < SPLCLIENT_INFO_1_SIZE
+        || (win32_rt_base.rd_u32_io(client_va) ?? 0u32).to_u64() < SPLCLIENT_INFO_1_SIZE
         || !valid_range(src_sz_va, 4u64, true)
         || !valid_range(dst_sz_va, 4u64, true)
     {
@@ -181,8 +182,8 @@ priv fn op_generate_copy_file_paths(a: Win64Args) -> u32 needs {
         .Ok(false) => return ERROR_INVALID_PRINTER_NAME
         .Err(code) => return code
     }
-    let src_cap = port_guest_mem.GuestMemSys.rd_u32(src_sz_va).to_u64()
-    let dst_cap = port_guest_mem.GuestMemSys.rd_u32(dst_sz_va).to_u64()
+    let src_cap = (win32_rt_base.rd_u32_io(src_sz_va) ?? 0u32).to_u64()
+    let dst_cap = (win32_rt_base.rd_u32_io(dst_sz_va) ?? 0u32).to_u64()
     let cap_lim = if src_cap < 32768u64 { src_cap } else { 32768u64 }
     if read_nonempty_wide_checked(src_va, cap_lim).is_none() { return ERROR_INVALID_PARAMETER }
     let chosen = if flags == SPOOL_CLIENT { DEFAULT_COLOR_DIR_WIN } else { rel }
@@ -194,7 +195,7 @@ priv fn op_generate_copy_file_paths(a: Win64Args) -> u32 needs {
     let byte_len = out_units.len() * 2u64
     if !valid_range(dst_va, byte_len, true) { return ERROR_INVALID_PARAMETER }
     for i in 0u64..out_units.len() {
-        port_guest_mem.GuestMemSys.wr_u16(dst_va + i * 2u64, out_units[i])
+        let _ = win32_rt_base.wr_u16_io(dst_va + i * 2u64, out_units[i])
     }
     0u32
 }
@@ -243,7 +244,7 @@ priv fn op_spooler_copy_file_event(
     printer_va: u64,
     key_va: u64,
     code: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let .Some(queue) = read_wide_text_checked(printer_va, 1024u64) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }

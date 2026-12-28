@@ -134,21 +134,21 @@ priv fn pt_lookup_provider(state: PrintImgState, provider: u64) -> Option<(str, 
     .Some((entry.printer_name.clone(), entry.hprn))
 }
 
-priv fn pt_devmode_to_ticket(dm_va: u64, mut t: PtTicket) needs { port_guest_mem.GuestMemSys } {
+priv fn pt_devmode_to_ticket(dm_va: u64, mut t: PtTicket) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dm_va == 0u64 { return }
-    let fields = port_guest_mem.GuestMemSys.rd_u32(dm_va + 72u64)
-    let orient = port_guest_mem.GuestMemSys.rd_u16(dm_va + 76u64).to_i16()
-    let paper = port_guest_mem.GuestMemSys.rd_u16(dm_va + 78u64).to_i16()
-    let plen = port_guest_mem.GuestMemSys.rd_u16(dm_va + 80u64).to_i16()
-    let pwid = port_guest_mem.GuestMemSys.rd_u16(dm_va + 82u64).to_i16()
-    let scale = port_guest_mem.GuestMemSys.rd_u16(dm_va + 84u64).to_i16()
-    let copies = port_guest_mem.GuestMemSys.rd_u16(dm_va + 86u64).to_i16()
-    let defsrc = port_guest_mem.GuestMemSys.rd_u16(dm_va + 88u64).to_i16()
-    let qual = port_guest_mem.GuestMemSys.rd_u16(dm_va + 90u64).to_i16()
-    let color = port_guest_mem.GuestMemSys.rd_u16(dm_va + 92u64).to_i16()
-    let yres = port_guest_mem.GuestMemSys.rd_u16(dm_va + 96u64).to_i16()
-    let collate = port_guest_mem.GuestMemSys.rd_u16(dm_va + 100u64).to_i16()
-    let logpx = port_guest_mem.GuestMemSys.rd_u16(dm_va + 166u64)
+    let fields = win32_rt_base.rd_u32_io(dm_va + 72u64) ?? 0u32
+    let orient = (win32_rt_base.rd_u16_io(dm_va + 76u64) ?? 0u16).to_i16()
+    let paper = (win32_rt_base.rd_u16_io(dm_va + 78u64) ?? 0u16).to_i16()
+    let plen = (win32_rt_base.rd_u16_io(dm_va + 80u64) ?? 0u16).to_i16()
+    let pwid = (win32_rt_base.rd_u16_io(dm_va + 82u64) ?? 0u16).to_i16()
+    let scale = (win32_rt_base.rd_u16_io(dm_va + 84u64) ?? 0u16).to_i16()
+    let copies = (win32_rt_base.rd_u16_io(dm_va + 86u64) ?? 0u16).to_i16()
+    let defsrc = (win32_rt_base.rd_u16_io(dm_va + 88u64) ?? 0u16).to_i16()
+    let qual = (win32_rt_base.rd_u16_io(dm_va + 90u64) ?? 0u16).to_i16()
+    let color = (win32_rt_base.rd_u16_io(dm_va + 92u64) ?? 0u16).to_i16()
+    let yres = (win32_rt_base.rd_u16_io(dm_va + 96u64) ?? 0u16).to_i16()
+    let collate = (win32_rt_base.rd_u16_io(dm_va + 100u64) ?? 0u16).to_i16()
+    let logpx = win32_rt_base.rd_u16_io(dm_va + 166u64) ?? 0u16
 
     if (fields & DM_ORIENTATION) != 0u32 { t.orientation = orient }
     if (fields & DM_PAPERSIZE) != 0u32 { t.paper = paper }
@@ -171,43 +171,45 @@ priv fn pt_devmode_to_ticket(dm_va: u64, mut t: PtTicket) needs { port_guest_mem
 }
 
 priv fn pt_write_devmode_from_ticket(dst: u64, t: PtTicket, printer_name: str) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let _ = guest_zero(dst, DEVMODEW_SIZE)
     let _ = write_wide_z(dst + 0u64, 32u64, printer_name)
-    port_guest_mem.GuestMemSys.wr_u16(dst + 64u64, DM_SPECVERSION)
-    port_guest_mem.GuestMemSys.wr_u16(dst + 66u64, 0x0600u16)
-    port_guest_mem.GuestMemSys.wr_u16(dst + 68u64, 220u16)
-    port_guest_mem.GuestMemSys.wr_u16(dst + 70u64, 0u16)
+    let _ = win32_rt_base.wr_u16_io(dst + 64u64, DM_SPECVERSION)
+    let _ = win32_rt_base.wr_u16_io(dst + 66u64, 0x0600u16)
+    let _ = win32_rt_base.wr_u16_io(dst + 68u64, 220u16)
+    let _ = win32_rt_base.wr_u16_io(dst + 70u64, 0u16)
     let fields = DM_ORIENTATION | DM_PAPERSIZE | DM_PAPERLENGTH | DM_PAPERWIDTH
         | DM_SCALE | DM_COPIES | DM_DEFAULTSOURCE | DM_COLOR
         | DM_PRINTQUALITY | DM_YRESOLUTION | DM_COLLATE
-    port_guest_mem.GuestMemSys.wr_u32(dst + 72u64, fields)
-    port_guest_mem.GuestMemSys.wr_u16(dst + 76u64, t.orientation.to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 78u64, t.paper.to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 80u64, (t.height_um / 100i32).cast_unsigned().to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 82u64, (t.width_um / 100i32).cast_unsigned().to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 84u64, t.scaling.to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 86u64, t.copies.to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 88u64, t.input_bin.to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 90u64, t.res_x.cast_unsigned().to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 92u64, t.color.to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 94u64, 1u16) // DMDUP_SIMPLEX
-    port_guest_mem.GuestMemSys.wr_u16(dst + 96u64, t.res_y.cast_unsigned().to_u16())
-    port_guest_mem.GuestMemSys.wr_u16(dst + 98u64, 2u16) // DMTT_DOWNLOAD
-    port_guest_mem.GuestMemSys.wr_u16(dst + 100u64, t.collate.to_u16())
+    let _ = win32_rt_base.wr_u32_io(dst + 72u64, fields)
+    let _ = win32_rt_base.wr_u16_io(dst + 76u64, t.orientation.to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 78u64, t.paper.to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 80u64, (t.height_um / 100i32).cast_unsigned().to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 82u64, (t.width_um / 100i32).cast_unsigned().to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 84u64, t.scaling.to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 86u64, t.copies.to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 88u64, t.input_bin.to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 90u64, t.res_x.cast_unsigned().to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 92u64, t.color.to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 94u64, 1u16) // DMDUP_SIMPLEX
+    let _ = win32_rt_base.wr_u16_io(dst + 96u64, t.res_y.cast_unsigned().to_u16())
+    let _ = win32_rt_base.wr_u16_io(dst + 98u64, 2u16) // DMTT_DOWNLOAD
+    let _ = win32_rt_base.wr_u16_io(dst + 100u64, t.collate.to_u16())
     let _ = write_wide_z(dst + 102u64, 32u64, "Letter")
-    port_guest_mem.GuestMemSys.wr_u16(dst + 166u64, 600u16)
+    let _ = win32_rt_base.wr_u16_io(dst + 166u64, 600u16)
 }
 
 priv fn pt_init_ticket_from_printer(mut state: PrintImgState, hprn: u64) -> Result<PtTicket, i32> needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let need_slot = priv_alloc_zero(mut state, 4u64)
     if need_slot == 0u64 { return .Err(E_OUTOFMEMORY) }
     let a1: Vec<u64> = [hprn, 2u64, 0u64, 0u64, need_slot]
     let _ = ws_bool(.GetPrinterW, a1.view_of())
-    let needed = port_guest_mem.GuestMemSys.rd_u32(need_slot)
+    let needed = win32_rt_base.rd_u32_io(need_slot) ?? 0u32
     let err_code = get_last_error()
     if err_code != ERROR_INSUFFICIENT_BUFFER || needed == 0u32 {
         priv_free(mut state, need_slot)
@@ -227,7 +229,7 @@ priv fn pt_init_ticket_from_printer(mut state: PrintImgState, hprn: u64) -> Resu
     }
     let t = pt_ticket_default()
     if needed >= 64u32 {
-        let p_dm = port_guest_mem.GuestMemSys.rd_u64(buf + 56u64) // PRINTER_INFO_2W.pDevMode
+        let p_dm = win32_rt_base.rd_u64_io(buf + 56u64) ?? 0u64 // PRINTER_INFO_2W.pDevMode
         if p_dm != 0u64 && valid_range(p_dm, DEVMODEW_SIZE, false) {
             pt_devmode_to_ticket(p_dm, mut t)
         }
@@ -633,7 +635,7 @@ priv fn pt_serialize_capabilities_xml(
     mut state: PrintImgState,
     printer_name: str,
     orientation: i16,
-) -> str needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> str needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let w_dev = alloc_scratch_wide_z(mut state, printer_name)
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<psf:PrintCapabilities xmlns:psf=\"$PSF_NS\" xmlns:psk=\"$PSK_NS\" xmlns:xsi=\"$XSI_NS\" xmlns:xsd=\"$XSD_NS\" version=\"1\">"
     xml.push("<psf:Feature name=\"psk:PageMediaSize\"><psf:Property name=\"psk:SelectionType\"><psf:Value xsi:type=\"xsd:QName\">psk:PickOne</psf:Value></psf:Property><psf:Property name=\"psk:DisplayName\"><psf:Value xsi:type=\"xsd:string\">PageSize</psf:Value></psf:Property>")
@@ -653,12 +655,12 @@ priv fn pt_serialize_capabilities_xml(
                 let _ = ws_i32(.DeviceCapabilitiesW, sa.view_of())
                 let _ = ws_i32(.DeviceCapabilitiesW, na.view_of())
                 for i in 0u64..cnt {
-                    let pid = port_guest_mem.GuestMemSys.rd_u16(papers_va + i * 2u64).to_i16()
+                    let pid = (win32_rt_base.rd_u16_io(papers_va + i * 2u64) ?? 0u16).to_i16()
                     if pt_paper_to_media(pid) is .Some(media) {
                         let raw_disp = read_wide_z_opt(names_va + i * 128u64, 64u64) ?? ""
                         let disp = xml_escape(raw_disp)
-                        let w_um = port_guest_mem.GuestMemSys.rd_u32(sizes_va + i * 8u64).cast_signed() * 100i32
-                        let h_um = port_guest_mem.GuestMemSys.rd_u32(sizes_va + i * 8u64 + 4u64).cast_signed() * 100i32
+                        let w_um = (win32_rt_base.rd_u32_io(sizes_va + i * 8u64) ?? 0u32).cast_signed() * 100i32
+                        let h_um = (win32_rt_base.rd_u32_io(sizes_va + i * 8u64 + 4u64) ?? 0u32).cast_signed() * 100i32
                         xml.push("<psf:Option name=\"$media\"><psf:Property name=\"psk:DisplayName\"><psf:Value xsi:type=\"xsd:string\">$disp</psf:Value></psf:Property><psf:ScoredProperty name=\"psk:MediaSizeWidth\"><psf:Value xsi:type=\"xsd:integer\">$w_um</psf:Value></psf:ScoredProperty><psf:ScoredProperty name=\"psk:MediaSizeHeight\"><psf:Value xsi:type=\"xsd:integer\">$h_um</psf:Value></psf:ScoredProperty></psf:Option>")
                     }
                 }
@@ -682,7 +684,8 @@ priv fn pt_serialize_capabilities_xml(
 // ---------------------------------------------------------------------------
 
 priv fn pt_istream_read_all(mut state: PrintImgState, stream_va: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let chunk_va = priv_alloc_zero(mut state, 4096u64)
     let cb_va = priv_alloc_zero(mut state, 4u64)
@@ -694,7 +697,7 @@ priv fn pt_istream_read_all(mut state: PrintImgState, stream_va: u64) -> Result<
     let out: Vec<u8> = []
     let fail_hr: Option<i32> = .None
     while true {
-        port_guest_mem.GuestMemSys.wr_u32(cb_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(cb_va, 0u32)
         let args: Vec<u64> = [chunk_va, 4096u64, cb_va]
         let hr = match PrintImgHost.com_call_slot(stream_va, 3u64, args.view_of()) {
             .Some(r) => low_u32(r).cast_signed()
@@ -704,11 +707,11 @@ priv fn pt_istream_read_all(mut state: PrintImgState, stream_va: u64) -> Result<
             fail_hr = .Some(hr)
             break
         }
-        let cb_read = port_guest_mem.GuestMemSys.rd_u32(cb_va).to_u64()
+        let cb_read = (win32_rt_base.rd_u32_io(cb_va) ?? 0u32).to_u64()
         if cb_read == 0u64 { break }
         let take = if cb_read < 4096u64 { cb_read } else { 4096u64 }
         for i in 0u64..take {
-            out.push(port_guest_mem.GuestMemSys.rd_u8(chunk_va + i))
+            out.push(win32_rt_base.rd_u8_io(chunk_va + i) ?? 0u8)
         }
         if take < 4096u64 && hr == S_FALSE { break }
         if out.len() > 16u64 * 1024u64 * 1024u64 {
@@ -723,7 +726,8 @@ priv fn pt_istream_read_all(mut state: PrintImgState, stream_va: u64) -> Result<
 }
 
 priv fn pt_istream_write_all(mut state: PrintImgState, stream_va: u64, data: [u8]) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let buf_va = priv_alloc(mut state, data.len())
     let w_va = priv_alloc_zero(mut state, 4u64)
@@ -744,7 +748,8 @@ priv fn pt_istream_write_all(mut state: PrintImgState, stream_va: u64, data: [u8
 }
 
 priv fn pt_alloc_cotask_str(mut state: PrintImgState, xml: str, out_buf: u64, out_len: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let bytes = std.bytes.of_str(xml)
     let req = if bytes.len() == 0u64 { 1u64 } else { bytes.len() }
@@ -771,7 +776,7 @@ priv fn op_pt_query_schema_version_support(
     mut state: PrintImgState,
     printer_va: u64,
     version_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if printer_va == 0u64 || version_va == 0u64 { return E_INVALIDARG }
     let .Some(name) = read_nonempty_wide_opt(printer_va, 1024u64) else { return E_INVALIDARG }
     let w = alloc_scratch_wide_z(mut state, name)
@@ -783,7 +788,7 @@ priv fn op_pt_query_schema_version_support(
     }
     let oa: Vec<u64> = [w, ph, 0u64]
     let ok = ws_bool(.OpenPrinterW, oa.view_of())
-    let hprn = port_guest_mem.GuestMemSys.rd_u64(ph)
+    let hprn = win32_rt_base.rd_u64_io(ph) ?? 0u64
     priv_free(mut state, w)
     priv_free(mut state, ph)
     if ok == FALSE_VAL { return hresult_from_win32(get_last_error()) }
@@ -800,7 +805,7 @@ priv fn op_pt_open_provider_ex(
     _pref_version: u32,
     provider_va: u64,
     used_version_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if max_version == 0u32 || provider_va == 0u64 || used_version_va == 0u64 { return E_INVALIDARG }
     let .Some(name) = read_nonempty_wide_opt(printer_va, 1024u64) else { return E_INVALIDARG }
     let w = alloc_scratch_wide_z(mut state, name)
@@ -812,7 +817,7 @@ priv fn op_pt_open_provider_ex(
     }
     let oa: Vec<u64> = [w, ph, 0u64]
     let ok = ws_bool(.OpenPrinterW, oa.view_of())
-    let hprn = port_guest_mem.GuestMemSys.rd_u64(ph)
+    let hprn = win32_rt_base.rd_u64_io(ph) ?? 0u64
     priv_free(mut state, w)
     priv_free(mut state, ph)
     if ok == FALSE_VAL { return hresult_from_win32(get_last_error()) }
@@ -836,7 +841,7 @@ priv fn op_pt_open_provider(
     printer_va: u64,
     version: u32,
     provider_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if version == 0u32 { return E_INVALIDARG }
     if version != 1u32 { return E_VERSION_NOT_SUPPORTED }
     let used_va = priv_alloc_zero(mut state, 4u64)
@@ -865,7 +870,7 @@ priv fn pt_dm_to_xml(
     size: u32,
     dm_va: u64,
     scope: u32,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let .Some((_, hprn)) = pt_lookup_provider(state, provider) else { return .Err(E_INVALIDARG) }
     if dm_va == 0u64 { return .Err(E_INVALIDARG) }
     let va_args: Vec<u64> = [dm_va, size.to_u64()]
@@ -887,7 +892,7 @@ priv fn op_pt_convert_devmode_to_print_ticket(
     dm_va: u64,
     scope: u32,
     stream_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if pt_lookup_provider(state, provider).is_none() || dm_va == 0u64 || stream_va == 0u64 {
         return E_INVALIDARG
     }
@@ -907,7 +912,7 @@ priv fn pt_xml_bytes_to_dm(
     scope: u32,
     size_va: u64,
     dm_out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let ticket = match pt_init_ticket_from_printer(mut state, hprn) {
         .Ok(t) => t
         .Err(hr) => return hr
@@ -922,7 +927,8 @@ priv fn pt_xml_bytes_to_dm(
 }
 
 priv fn op_pt_convert_print_ticket_to_devmode(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let provider = a.rcx
     let stream_va = a.rdx
@@ -941,7 +947,8 @@ priv fn op_pt_convert_print_ticket_to_devmode(mut state: PrintImgState, a: Win64
 }
 
 priv fn op_pt_merge_and_validate_print_ticket(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let provider = a.rcx
     let base_va = a.rdx
@@ -975,7 +982,8 @@ priv fn op_pt_merge_and_validate_print_ticket(mut state: PrintImgState, a: Win64
 }
 
 priv fn op_pt_get_print_capabilities(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let provider = a.rcx
     let ticket_va = a.rdx
@@ -1005,7 +1013,8 @@ priv fn op_pt_get_print_capabilities(mut state: PrintImgState, a: Win64Args) -> 
 // ---------------------------------------------------------------------------
 
 priv fn op_pt_convert_dm_to_pt_thunk(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let provider = a.rcx
     let dm = a.rdx
@@ -1022,7 +1031,8 @@ priv fn op_pt_convert_dm_to_pt_thunk(mut state: PrintImgState, a: Win64Args) -> 
 }
 
 priv fn op_pt_convert_pt_to_dm_thunk(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let provider = a.rcx
     let ticket_va = a.rdx
@@ -1042,7 +1052,8 @@ priv fn op_pt_convert_pt_to_dm_thunk(mut state: PrintImgState, a: Win64Args) -> 
 }
 
 priv fn op_pt_get_caps_thunk(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let provider = a.rcx
     let ticket_va = a.rdx
@@ -1072,7 +1083,8 @@ priv fn op_pt_get_caps_thunk(mut state: PrintImgState, a: Win64Args) -> i32 need
 }
 
 priv fn op_pt_merge_thunk(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let provider = a.rcx
     let base_va = a.rdx
@@ -1116,7 +1128,7 @@ priv fn op_pt_get_device_default_ticket_thunk(
     provider: u64,
     out_va: u64,
     out_len_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let .Some((_, hprn)) = pt_lookup_provider(state, provider) else { return E_INVALIDARG }
     if out_va == 0u64 || out_len_va == 0u64 { return E_INVALIDARG }
     let ticket = match pt_init_ticket_from_printer(mut state, hprn) {
@@ -1127,7 +1139,7 @@ priv fn op_pt_get_device_default_ticket_thunk(
     pt_alloc_cotask_str(mut state, xml, out_va, out_len_va)
 }
 
-priv fn op_pt_get_device_namespaces_thunk(out_ns_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_pt_get_device_namespaces_thunk(out_ns_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out_ns_va)
     E_NOTIMPL
 }

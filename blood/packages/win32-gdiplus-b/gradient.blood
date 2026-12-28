@@ -446,7 +446,7 @@ pub fn delete_path_gradient(mut st: GdiplusBState, handle: u64) -> bool {
     true
 }
 
-priv fn insert_gradient(mut st: GdiplusBState, move g: GradientObj, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+priv fn insert_gradient(mut st: GdiplusBState, move g: GradientObj, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     let .Some(id) = alloc_gradient_id(mut st) else { return GP_OUT_OF_MEMORY }
     st.gradients.insert(id, move g)
     match GdiplusBHost.brush_register_gradient(id) {
@@ -492,7 +492,7 @@ priv fn create_from_points(
     wrap: u32,
     out: u64,
     is_int: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
     if points == 0u64 || count < 2i32 { return GP_OUT_OF_MEMORY }
@@ -504,13 +504,13 @@ priv fn create_from_points(
         let addr = points + i * 8u64
         let pt = if is_int {
             GpPointF {
-                x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed().to_f32()
-                y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed().to_f32()
+                x: (win32_rt_base.rd_u32_io(addr) ?? 0u32).cast_signed().to_f32()
+                y: (win32_rt_base.rd_u32_io(addr + 4u64) ?? 0u32).cast_signed().to_f32()
             }
         } else {
             GpPointF {
-                x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
-                y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 4u64))
+                x: std.f32.from_bits(win32_rt_base.rd_u32_io(addr) ?? 0u32)
+                y: std.f32.from_bits(win32_rt_base.rd_u32_io(addr + 4u64) ?? 0u32)
             }
         }
         path.entries.push(PathVertex { point: pt, kind: if i == 0u64 { 0u8 } else { 1u8 } })
@@ -519,15 +519,15 @@ priv fn create_from_points(
     insert_gradient(mut st, move g, out)
 }
 
-pub fn gdip_create_path_gradient(mut st: GdiplusBState, points: u64, count: i32, wrap: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_create_path_gradient(mut st: GdiplusBState, points: u64, count: i32, wrap: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     create_from_points(mut st, points, count, wrap, out, false)
 }
 
-pub fn gdip_create_path_gradient_i(mut st: GdiplusBState, points: u64, count: i32, wrap: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_create_path_gradient_i(mut st: GdiplusBState, points: u64, count: i32, wrap: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     create_from_points(mut st, points, count, wrap, out, true)
 }
 
-pub fn gdip_create_path_gradient_from_path(mut st: GdiplusBState, src: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_create_path_gradient_from_path(mut st: GdiplusBState, src: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 8u64, true) { return GP_INVALID_PARAMETER }
     if src == 0u64 { return GP_OUT_OF_MEMORY }
@@ -536,7 +536,7 @@ pub fn gdip_create_path_gradient_from_path(mut st: GdiplusBState, src: u64, out:
     insert_gradient(mut st, move g, out)
 }
 
-pub fn gdip_get_path_gradient_point_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_point_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -545,7 +545,7 @@ pub fn gdip_get_path_gradient_point_count(st: GdiplusBState, h: u64, out: u64) -
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_rect(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_rect(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -554,7 +554,7 @@ pub fn gdip_get_path_gradient_rect(st: GdiplusBState, h: u64, out: u64) -> u32 n
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_rect_i(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_rect_i(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -563,7 +563,7 @@ pub fn gdip_get_path_gradient_rect_i(st: GdiplusBState, h: u64, out: u64) -> u32
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_center_point(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_center_point(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -571,7 +571,7 @@ pub fn gdip_get_path_gradient_center_point(st: GdiplusBState, h: u64, out: u64) 
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_center_point_i(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_center_point_i(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -588,7 +588,7 @@ pub fn set_path_gradient_center_internal(mut st: GdiplusBState, h: u64, p: GpPoi
     GP_OK
 }
 
-pub fn gdip_set_path_gradient_center_point(mut st: GdiplusBState, h: u64, pt: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_set_path_gradient_center_point(mut st: GdiplusBState, h: u64, pt: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !st.gradient_by_handle.contains(h) { return GP_INVALID_PARAMETER }
     let p = if is_int {
@@ -599,7 +599,7 @@ pub fn gdip_set_path_gradient_center_point(mut st: GdiplusBState, h: u64, pt: u6
     set_path_gradient_center_internal(mut st, h, p)
 }
 
-pub fn gdip_get_path_gradient_center_color(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_center_color(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -616,7 +616,7 @@ pub fn gdip_set_path_gradient_center_color(mut st: GdiplusBState, h: u64, color:
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_surround_color_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_surround_color_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     gdip_get_path_gradient_point_count(st, h, out)
 }
 
@@ -625,19 +625,19 @@ pub fn gdip_get_path_gradient_surround_colors_with_count(
     h: u64,
     colors: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.lookup(id) else { return GP_INVALID_PARAMETER }
     if !guest_buf_ok(count_va, 4u64, true) { return GP_INVALID_PARAMETER }
-    let cap = port_guest_mem.GuestMemSys.rd_u32(count_va).cast_signed()
+    let cap = (win32_rt_base.rd_u32_io(count_va) ?? 0u32).cast_signed()
     if cap < g.point_count || !guest_buf_elems(colors, g.point_count.to_u64(), 4u64, true) {
         return GP_INVALID_PARAMETER
     }
     for i in 0u64..g.point_count.to_u64() {
-        port_guest_mem.GuestMemSys.wr_u32(colors + i * 4u64, grad_outer_color(g, i))
+        let _ = win32_rt_base.wr_u32_io(colors + i * 4u64, grad_outer_color(g, i))
     }
-    port_guest_mem.GuestMemSys.wr_u32(count_va, g.surround.len().to_u32())
+    let _ = win32_rt_base.wr_u32_io(count_va, g.surround.len().to_u32())
     GP_OK
 }
 
@@ -669,24 +669,24 @@ pub fn gdip_set_path_gradient_surround_colors_with_count(
     h: u64,
     colors: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(gv) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
     let max_n = gv.point_count
     if !guest_buf_ok(count_va, 4u64, false) { return GP_INVALID_PARAMETER }
-    let n = port_guest_mem.GuestMemSys.rd_u32(count_va).cast_signed()
+    let n = (win32_rt_base.rd_u32_io(count_va) ?? 0u32).cast_signed()
     if n < 1i32 || n > max_n || !guest_buf_elems(colors, n.to_u64(), 4u64, false) {
         return GP_INVALID_PARAMETER
     }
     let vals: Vec<u32> = Vec.with_capacity(n.to_u64())
     for i in 0u64..n.to_u64() {
-        vals.push(port_guest_mem.GuestMemSys.rd_u32(colors + i * 4u64))
+        vals.push(win32_rt_base.rd_u32_io(colors + i * 4u64) ?? 0u32)
     }
     set_path_gradient_surround_internal(mut st, h, move vals)
 }
 
-pub fn gdip_get_path_gradient_wrap_mode(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_wrap_mode(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -703,7 +703,7 @@ pub fn gdip_set_path_gradient_wrap_mode(mut st: GdiplusBState, h: u64, wrap: u32
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_gamma_correction(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_gamma_correction(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -720,7 +720,7 @@ pub fn gdip_set_path_gradient_gamma_correction(mut st: GdiplusBState, h: u64, ga
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_focus_scales(st: GdiplusBState, h: u64, x_va: u64, y_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_focus_scales(st: GdiplusBState, h: u64, x_va: u64, y_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -742,7 +742,7 @@ pub fn gdip_set_path_gradient_focus_scales(mut st: GdiplusBState, h: u64, x: f32
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_blend_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_blend_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -751,14 +751,14 @@ pub fn gdip_get_path_gradient_blend_count(st: GdiplusBState, h: u64, out: u64) -
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_blend(st: GdiplusBState, h: u64, factors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_blend(st: GdiplusBState, h: u64, factors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
     blend_get_factors(g.blend.clone(), factors, positions, count, true)
 }
 
-pub fn gdip_set_path_gradient_blend(mut st: GdiplusBState, h: u64, factors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_set_path_gradient_blend(mut st: GdiplusBState, h: u64, factors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
     let rc = blend_set_factors(mut g.blend, factors, positions, count)
@@ -766,7 +766,7 @@ pub fn gdip_set_path_gradient_blend(mut st: GdiplusBState, h: u64, factors: u64,
     rc
 }
 
-pub fn gdip_get_path_gradient_preset_blend_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_preset_blend_count(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
     let .Some(g) = st.gradients.get_view(id) else { return GP_INVALID_PARAMETER }
@@ -775,7 +775,7 @@ pub fn gdip_get_path_gradient_preset_blend_count(st: GdiplusBState, h: u64, out:
     GP_OK
 }
 
-pub fn gdip_get_path_gradient_preset_blend(st: GdiplusBState, h: u64, colors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_path_gradient_preset_blend(st: GdiplusBState, h: u64, colors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if count < 0i32 { return GP_OUT_OF_MEMORY }
     let .Some(id) = st.gradient_by_handle.lookup(h) else { return GP_INVALID_PARAMETER }
@@ -783,7 +783,7 @@ pub fn gdip_get_path_gradient_preset_blend(st: GdiplusBState, h: u64, colors: u6
     blend_get_preset(g.blend.clone(), colors, positions, count, true)
 }
 
-pub fn gdip_set_path_gradient_preset_blend(mut st: GdiplusBState, h: u64, colors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_set_path_gradient_preset_blend(mut st: GdiplusBState, h: u64, colors: u64, positions: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some((id, g)) = take_gradient(mut st, h) else { return GP_INVALID_PARAMETER }
     let rc = blend_set_preset(mut g.blend, colors, positions, count)

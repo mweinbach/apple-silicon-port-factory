@@ -124,7 +124,7 @@ priv fn build_builtin_4bpp_dib(
 
 priv fn load_comdlg_bitmap_dib(
     res_id: u16,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let hmod = Win32T3TextUi1Host.module_get_handle("comdlg32.dll")
     if hmod != 0u64 {
         let hres = Win32T3TextUi1Host.module_find_resource_w(hmod, res_id.to_u64(), RT_BITMAP)
@@ -169,7 +169,7 @@ priv fn comdlg_load_alter_bitmap(
     id: i32,
     rgb_replace: u32,
     rgb_instead: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let .Some(dib) = load_comdlg_bitmap_dib(low_u16(id.cast_unsigned().to_u64())) else {
         return 0u64
     }
@@ -211,7 +211,7 @@ priv fn comdlg_load_alter_bitmap(
 priv fn read_u16_checked(
     base: u64,
     offset: u64,
-) -> Option<u16> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<u16> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if base == 0u64 { return .None }
     let .Some(addr) = checked_add64(base, offset) else { return .None }
     if !is_accessible(addr, 2u64, false) { return .None }
@@ -221,7 +221,7 @@ priv fn read_u16_checked(
 priv fn read_u32_checked(
     base: u64,
     offset: u64,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if base == 0u64 { return .None }
     let .Some(addr) = checked_add64(base, offset) else { return .None }
     if !is_accessible(addr, 4u64, false) { return .None }
@@ -287,7 +287,7 @@ priv fn comdlg_want_arrows(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if msg == WM_GETDLGCODE {
         return DLGC_WANTARROWS_AND_CHARS
     }
@@ -338,7 +338,7 @@ priv fn comdlg_dw_lb_subclass(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if msg == WM_KILLFOCUS {
         let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)
         let h_ok = if parent == 0u64 {
@@ -366,7 +366,7 @@ priv fn comdlg_dw_ok_subclass(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if msg == WM_KILLFOCUS && st.comdlg_kill_focus_ok {
         st.comdlg_kill_focus_ok = false
         let parent = Win32T3TextUi1Host.user32_get_parent(hwnd)

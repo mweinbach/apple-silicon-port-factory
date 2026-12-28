@@ -13,7 +13,7 @@ namespace win32_d2d1_ext
 // Stroke style helpers & ID2D1StrokeStyle1 (slots 3..14)
 // ---------------------------------------------------------------------------
 
-priv fn clone_stroke_style(st: D2d1ExtState, va: u64) -> Option<StrokeStyleInnerData> needs { port_guest_mem.GuestMemSys } {
+priv fn clone_stroke_style(st: D2d1ExtState, va: u64) -> Option<StrokeStyleInnerData> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let h = com_resolve_kind(st, va, .StrokeStyle1)?
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
@@ -32,7 +32,7 @@ priv fn resolve_stroke_dashes(
     dash_style: u32,
     dashes_va: u64,
     dashes_count: u32,
-) -> Result<Vec<f32>, i32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<Vec<f32>, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dash_style == D2D1_DASH_STYLE_CUSTOM {
         if dashes_va == 0u64 || dashes_count == 0u32 {
             return .Err(win32_abi_core.E_INVALIDARG)
@@ -59,7 +59,7 @@ priv fn resolve_stroke_dashes(
     }
 }
 
-priv fn ss_get_factory(mut st: D2d1ExtState, this_va: u64, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ss_get_factory(mut st: D2d1ExtState, this_va: u64, out_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return }
     let .Some(h) = com_resolve_kind(st, this_va, .StrokeStyle1) else { return }
     let fac_va = match st.slots[h.index.to_u64()].entry {
@@ -70,7 +70,7 @@ priv fn ss_get_factory(mut st: D2d1ExtState, this_va: u64, out_va: u64) needs { 
     let _ = guest_wr_u64(out_va, fac_va)
 }
 
-priv fn ss_get_dashes(st: D2d1ExtState, this_va: u64, out_va: u64, count: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn ss_get_dashes(st: D2d1ExtState, this_va: u64, out_va: u64, count: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return }
     let .Some(h) = com_resolve_kind(st, this_va, .StrokeStyle1) else { return }
     match st.slots[h.index.to_u64()].entry {
@@ -96,7 +96,7 @@ priv fn dispatch_stroke_style(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .StrokeStyle1) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     if slot == 3u64 { ss_get_factory(mut st, a.rcx, a.rdx); return ret_u64(0u64) }
@@ -129,7 +129,7 @@ priv fn dispatch_geom_sink(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .GeomSink) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     let .Some(entry) = com_take(mut st, h) else { return ret_u64(0u64) }
@@ -264,7 +264,7 @@ priv fn flush_sink_lines(
     sink_va: u64,
     fn_lines: u64,
     mut lines: Vec<D2dPoint2F>,
-) needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let n = lines.len()
     if n == 0u64 { return }
     if fn_lines != 0u64 {
@@ -286,7 +286,7 @@ priv fn flush_sink_beziers(
     sink_va: u64,
     fn_beziers: u64,
     mut beziers: Vec<D2dBezierSegment>,
-) needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let n = beziers.len()
     if n == 0u64 { return }
     if fn_beziers != 0u64 {
@@ -308,7 +308,7 @@ priv fn stream_subpaths_to_sink_with_mode(
     subpaths: [SubPath],
     fill_mode: u32,
     sink_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if sink_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(vtbl) = guest_rd_u64(sink_va) else { return win32_abi_core.E_INVALIDARG }
     if vtbl == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -342,7 +342,7 @@ priv fn stream_subpaths_to_sink_with_mode(
 // ID2D1Geometry base slots (3..17) & subclasses (17..21)
 // ---------------------------------------------------------------------------
 
-priv fn geom_factory_va(st: D2d1ExtState, va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn geom_factory_va(st: D2d1ExtState, va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let h = st.resolve_handle(va)?
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload { .Geometry(g) => .Some(g.factory_va), _ => .None }
@@ -350,7 +350,7 @@ priv fn geom_factory_va(st: D2d1ExtState, va: u64) -> Option<u64> needs { port_g
     }
 }
 
-priv fn geom_get_bounds(st: D2d1ExtState, this_va: u64, world_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn geom_get_bounds(st: D2d1ExtState, this_va: u64, world_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
     let .Some(pair) = geom_to_cubic_figures_by_va(st, this_va, m, 0u32) else { return win32_abi_core.E_INVALIDARG }
@@ -366,7 +366,7 @@ priv fn geom_get_widened_bounds(
     world_va: u64,
     tol: f32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
     let .Some(fg) = geom_flatten_by_va(st, this_va, .None, max_f32(tol, 0.1f32), 0u32) else {
@@ -387,7 +387,7 @@ priv fn geom_stroke_contains_pt(
     world_va: u64,
     tol: f32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let p = D2dPoint2F.from_u64(pt_raw)
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
@@ -408,7 +408,7 @@ priv fn geom_fill_contains_pt(
     world_va: u64,
     tol: f32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let p = D2dPoint2F.from_u64(pt_raw)
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
@@ -427,7 +427,7 @@ priv fn geom_compare(
     other_xform_va: u64,
     tol: f32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if other_va == 0u64 || out_va == 0u64 { return win32_abi_core.E_POINTER }
     let om: Option<D2dMatrix3x2> = if other_xform_va != 0u64 { guest_rd_matrix(other_xform_va) } else { .None }
     let ft = max_f32(tol, 0.25f32)
@@ -465,7 +465,7 @@ priv fn geom_simplify(
     world_va: u64,
     tol: f32,
     sink_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if sink_va == 0u64 { return win32_abi_core.E_POINTER }
     if opt > D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES { return win32_abi_core.E_INVALIDARG }
     let .Some(vtbl) = guest_rd_u64(sink_va) else { return win32_abi_core.E_INVALIDARG }
@@ -528,7 +528,7 @@ priv fn geom_tessellate(
     world_va: u64,
     tol: f32,
     sink_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if sink_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(vtbl) = guest_rd_u64(sink_va) else { return win32_abi_core.E_INVALIDARG }
     if vtbl == 0u64 { return win32_abi_core.E_INVALIDARG }
@@ -560,7 +560,7 @@ priv fn geom_combine(
     other_xform_va: u64,
     tol: f32,
     sink_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if other_va == 0u64 || sink_va == 0u64 { return win32_abi_core.E_POINTER }
     if mode > D2D1_COMBINE_MODE_EXCLUDE { return win32_abi_core.E_INVALIDARG }
     let om: Option<D2dMatrix3x2> = if other_xform_va != 0u64 { guest_rd_matrix(other_xform_va) } else { .None }
@@ -578,7 +578,7 @@ priv fn geom_outline(
     world_va: u64,
     tol: f32,
     sink_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if sink_va == 0u64 { return win32_abi_core.E_POINTER }
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
     let .Some(fg) = geom_flatten_by_va(st, this_va, m, max_f32(tol, 0.25f32), 0u32) else {
@@ -590,7 +590,7 @@ priv fn geom_outline(
     stream_subpaths_to_sink_with_mode(mut st, polys.view_of(), D2D1_FILL_MODE_ALTERNATE, sink_va)
 }
 
-priv fn geom_compute_area(st: D2d1ExtState, this_va: u64, world_va: u64, tol: f32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn geom_compute_area(st: D2d1ExtState, this_va: u64, world_va: u64, tol: f32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
     let .Some(fg) = geom_flatten_by_va(st, this_va, m, max_f32(tol, 0.1f32), 0u32) else {
@@ -611,7 +611,7 @@ priv fn geom_compute_area(st: D2d1ExtState, this_va: u64, world_va: u64, tol: f3
     win32_abi_core.S_OK
 }
 
-priv fn geom_compute_length(st: D2d1ExtState, this_va: u64, world_va: u64, tol: f32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn geom_compute_length(st: D2d1ExtState, this_va: u64, world_va: u64, tol: f32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
     let .Some(fg) = geom_flatten_by_va(st, this_va, m, max_f32(tol, 0.1f32), 0u32) else {
@@ -641,7 +641,7 @@ priv fn geom_compute_pt_at_len(
     tol: f32,
     out_pt_va: u64,
     out_tan_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
     let .Some(fg) = geom_flatten_by_va(st, this_va, m, max_f32(tol, 0.1f32), 0u32) else {
         return win32_abi_core.E_INVALIDARG
@@ -684,7 +684,7 @@ priv fn geom_widen(
     world_va: u64,
     tol: f32,
     sink_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if sink_va == 0u64 { return win32_abi_core.E_POINTER }
     let m: Option<D2dMatrix3x2> = if world_va != 0u64 { guest_rd_matrix(world_va) } else { .None }
     let .Some(fg) = geom_flatten_by_va(st, this_va, .None, max_f32(tol, 0.1f32), 0u32) else {
@@ -695,7 +695,7 @@ priv fn geom_widen(
     stream_subpaths_to_sink_with_mode(mut st, final_p.view_of(), D2D1_FILL_MODE_ALTERNATE, sink_va)
 }
 
-priv fn path_geom_open(mut st: D2d1ExtState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn path_geom_open(mut st: D2d1ExtState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(h) = com_resolve_kind(st, this_va, .PathGeom1) else { return win32_abi_core.E_INVALIDARG }
     let pid = match st.slots[h.index.to_u64()].entry {
@@ -717,7 +717,7 @@ priv fn path_geom_open(mut st: D2d1ExtState, this_va: u64, out_va: u64) -> i32 n
     win32_abi_core.S_OK
 }
 
-priv fn path_geom_stream(mut st: D2d1ExtState, this_va: u64, sink_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+priv fn path_geom_stream(mut st: D2d1ExtState, this_va: u64, sink_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if sink_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(h) = com_resolve_kind(st, this_va, .PathGeom1) else { return win32_abi_core.E_INVALIDARG }
     let pid = match st.slots[h.index.to_u64()].entry {
@@ -779,7 +779,7 @@ priv fn dispatch_geometry(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = st.resolve_handle(a.rcx) else { return bad_this_result(slot, a) }
     let .Some(k) = st.object_kind(a.rcx) else { return bad_this_result(slot, a) }
     if !k.is_geometry() { return bad_this_result(slot, a) }
@@ -957,7 +957,7 @@ priv fn dispatch_layer(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .Layer) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     match slot {
@@ -988,7 +988,7 @@ priv fn dispatch_drawing_state_block(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .DrawingStateBlock) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     match slot {
@@ -1060,7 +1060,7 @@ priv fn dispatch_tess_sink(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .TessSink) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     let .Some(entry_in) = com_take(mut st, h) else { return ret_u64(0u64) }
@@ -1103,7 +1103,7 @@ priv fn dispatch_mesh(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .Mesh) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     match slot {

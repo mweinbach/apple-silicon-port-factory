@@ -39,7 +39,7 @@ pub fn MetafileHeader.clone_data(h: MetafileHeader) -> MetafileHeader {
     }
 }
 
-pub fn metafile_header_write_guest(dst_va: u64, h: MetafileHeader) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn metafile_header_write_guest(dst_va: u64, h: MetafileHeader) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf = Vec.zeroed_u8(140u64)
     vec_put_u32_le(mut buf, 0u64, h.kind)
     vec_put_u32_le(mut buf, 4u64, h.size)
@@ -470,7 +470,7 @@ priv fn metafile_ensure_enhanced(mut st: GdiplusCState, h: u64) -> Result<Vec<u8
     }
 }
 
-priv fn native_wmf_load(hmf: u64, placeable_va: u64) -> Result<MetafileObj, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+priv fn native_wmf_load(hmf: u64, placeable_va: u64) -> Result<MetafileObj, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if hmf == 0u64 { return .Err(GP_INVALID_PARAMETER) }
     let .Some(data) = GdiplusCHost.gdi_metafile_bits(hmf) else { return .Err(GP_GENERIC_ERROR) }
     let decoded = if placeable_va == 0u64 {
@@ -501,7 +501,7 @@ priv fn load_metafile_out(
     out_va: u64,
     is_wmf_file: bool,
     explicit_placeable: Option<[u8; 22]>,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -526,7 +526,7 @@ priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
 // 14 Metafile flat-API exports
 // ---------------------------------------------------------------------------
 
-pub fn gdip_create_metafile_from_stream(mut st: GdiplusCState, stream_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_metafile_from_stream(mut st: GdiplusCState, stream_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if stream_va == 0u64 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -536,7 +536,7 @@ pub fn gdip_create_metafile_from_stream(mut st: GdiplusCState, stream_va: u64, o
     }
 }
 
-pub fn gdip_create_metafile_from_file(mut st: GdiplusCState, filename_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_metafile_from_file(mut st: GdiplusCState, filename_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if filename_va == 0u64 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -547,7 +547,7 @@ pub fn gdip_create_metafile_from_file(mut st: GdiplusCState, filename_va: u64, o
     }
 }
 
-pub fn gdip_create_metafile_from_emf(mut st: GdiplusCState, hemf: u64, delete: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_metafile_from_emf(mut st: GdiplusCState, hemf: u64, delete: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     let mf = match native_emf_load(hemf) { .Ok(m) => move m, .Err(e) => return e }
@@ -558,7 +558,7 @@ pub fn gdip_create_metafile_from_emf(mut st: GdiplusCState, hemf: u64, delete: i
     GP_OK
 }
 
-pub fn gdip_create_metafile_from_wmf(mut st: GdiplusCState, hmf: u64, delete: i32, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_metafile_from_wmf(mut st: GdiplusCState, hmf: u64, delete: i32, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if hmf == 0u64 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -569,7 +569,7 @@ pub fn gdip_create_metafile_from_wmf(mut st: GdiplusCState, hmf: u64, delete: i3
     GP_OK
 }
 
-pub fn gdip_create_metafile_from_wmf_file(mut st: GdiplusCState, filename_va: u64, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_metafile_from_wmf_file(mut st: GdiplusCState, filename_va: u64, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if filename_va == 0u64 || !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -593,7 +593,7 @@ pub fn gdip_create_metafile_from_wmf_file(mut st: GdiplusCState, filename_va: u6
     load_metafile_out(mut st, move bytes, out_va, true, hdr_opt)
 }
 
-pub fn gdip_get_metafile_header_from_emf(hemf: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_metafile_header_from_emf(hemf: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
     let mf = match native_emf_load(hemf) { .Ok(m) => move m, .Err(e) => return e }
@@ -601,7 +601,7 @@ pub fn gdip_get_metafile_header_from_emf(hemf: u64, out_va: u64) -> u32 needs { 
     GP_OK
 }
 
-pub fn gdip_get_metafile_header_from_wmf(hmf: u64, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_metafile_header_from_wmf(hmf: u64, placeable_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
     let mf = match native_wmf_load(hmf, placeable_va) { .Ok(m) => move m, .Err(e) => return e }
@@ -609,7 +609,7 @@ pub fn gdip_get_metafile_header_from_wmf(hmf: u64, placeable_va: u64, out_va: u6
     GP_OK
 }
 
-pub fn gdip_get_metafile_header_from_metafile(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_metafile_header_from_metafile(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
     let .Some(mf) = st.metafiles.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -618,7 +618,7 @@ pub fn gdip_get_metafile_header_from_metafile(st: GdiplusCState, h: u64, out_va:
     GP_OK
 }
 
-pub fn gdip_get_metafile_header_from_stream(stream_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_metafile_header_from_stream(stream_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if stream_va == 0u64 || !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
     let data = match GdiplusCHost.stream_read_all(stream_va) { .Ok(b) => move b, .Err(e) => return e }
@@ -629,7 +629,7 @@ pub fn gdip_get_metafile_header_from_stream(stream_va: u64, out_va: u64) -> u32 
     GP_OK
 }
 
-pub fn gdip_get_metafile_header_from_file(filename_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_metafile_header_from_file(filename_va: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if filename_va == 0u64 || !guest_buf_ok(out_va, 140u64, 1u64, true) { return GP_INVALID_PARAMETER }
     let .Some(fname) = guest_rd_wstr_z(filename_va) else { return GP_INVALID_PARAMETER }
@@ -641,7 +641,7 @@ pub fn gdip_get_metafile_header_from_file(filename_va: u64, out_va: u64) -> u32 
     GP_OK
 }
 
-pub fn gdip_get_hemf_from_metafile(mut st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_hemf_from_metafile(mut st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     let .Some(mv) = st.metafiles.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -674,7 +674,7 @@ pub fn gdip_get_hemf_from_metafile(mut st: GdiplusCState, h: u64, out_va: u64) -
 }
 
 /// Returns byte count (`u32`), `0` on failure or EMF+ Only (`kind == 4`).
-pub fn gdip_emf_to_wmf_bits(hemf: u64, size: u32, dst_va: u64, mode: i32, flags: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_emf_to_wmf_bits(hemf: u64, size: u32, dst_va: u64, mode: i32, flags: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() || hemf == 0u64 { return 0u32 }
     let .Some(bytes) = GdiplusCHost.gdi_enh_metafile_bits(hemf) else { return 0u32 }
     let (hdr, _) = match emf_parse(bytes.view_of()) { .Ok(v) => v, .Err(_) => return 0u32 }
@@ -690,7 +690,7 @@ pub fn gdip_emf_to_wmf_bits(hemf: u64, size: u32, dst_va: u64, mode: i32, flags:
     res.count
 }
 
-pub fn gdip_get_metafile_down_level_rasterization_limit(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_metafile_down_level_rasterization_limit(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
     let .Some(mf) = st.metafiles.get_view(h) else { return GP_INVALID_PARAMETER }

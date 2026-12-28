@@ -176,9 +176,9 @@ priv fn ensure_cache(
     mut st: Win32T3TextUi1State,
     hdc: u64,
     psc: u64,
-) -> (u64, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> (u64, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if !guest_buffer(psc, 1u64, 8u64, false) { return (0u64, E_INVALIDARG) }
-    let existing = port_guest_mem.GuestMemSys.rd_u64(psc)
+    let existing = win32_rt_base.rd_u64_io(psc) ?? 0u64
     if existing != 0u64 {
         if st.usp_caches.contains(existing) {
             return (existing, S_OK)
@@ -194,7 +194,7 @@ priv fn ensure_cache(
     let cache = build_cache_from_hdc(hdc)
     let .Some(h) = alloc_usp_cache_handle(mut st) else { return (0u64, E_OUTOFMEMORY) }
     st.usp_caches.insert(h, move cache)
-    port_guest_mem.GuestMemSys.wr_u64(psc, h)
+    let _ = win32_rt_base.wr_u64_io(psc, h)
     (h, S_OK)
 }
 
@@ -293,7 +293,7 @@ priv fn validate_logical_run(
 priv fn usp_alloc_cache(
     size: i32,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if out == 0u64 || size < 0i32 { return E_INVALIDARG }
     let p = Win32T3TextUi1Host.process_heap_alloc_zero(size.to_u64())
     let _ = guest_wr_u64(out, p)
@@ -312,7 +312,7 @@ priv fn script_cache_get_height(
     hdc: u64,
     psc: u64,
     tm_height: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if tm_height == 0u64 { return E_INVALIDARG }
     let (h, hr) = ensure_cache(mut st, hdc, psc)
     if hr != S_OK { return hr }
@@ -325,13 +325,13 @@ priv fn script_apply_digit_substitution(
     psds: u64,
     psc: u64,
     pss: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psc == 0u64 || pss == 0u64 { return E_INVALIDARG }
     let (langs, sub) = if psds == 0u64 {
         (0x0009u32 | (0x0009u32 << 16u32), SCRIPT_DIGITSUBSTITUTE_NONE)
     } else {
         if !is_valid_guest_span(psds, 12u64) { return E_INVALIDARG }
-        (port_guest_mem.GuestMemSys.rd_u32(psds), port_guest_mem.GuestMemSys.rd_u32(psds + 4u64))
+        (win32_rt_base.rd_u32_io(psds) ?? 0u32, win32_rt_base.rd_u32_io(psds + 4u64) ?? 0u32)
     }
     let sc: u32 = 0u32
     let ss: u16 = 0u16
@@ -363,7 +363,7 @@ priv fn script_layout(
     pb_level: u64,
     pi_vis_to_log: u64,
     pi_log_to_vis: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if c_runs < 0i32 || pb_level == 0u64 || (pi_vis_to_log == 0u64 && pi_log_to_vis == 0u64) {
         return E_INVALIDARG
     }
@@ -372,7 +372,7 @@ priv fn script_layout(
     let levels: Vec<u8> = Vec.with_capacity(n)
     let max_lvl: u8 = 0u8
     for i in 0u64..n {
-        let l = port_guest_mem.GuestMemSys.rd_u8(pb_level + i)
+        let l = win32_rt_base.rd_u8_io(pb_level + i) ?? 0u8
         if l > max_lvl { max_lvl = l }
         levels.push(l)
     }
@@ -424,7 +424,7 @@ priv fn script_get_glyph_abc_width(
     psc: u64,
     w_glyph: u16,
     p_abc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if !guest_buffer(p_abc, 1u64, 12u64, true) { return E_INVALIDARG }
     let (h, hr) = ensure_cache(mut st, hdc, psc)
     if hr != S_OK { return hr }
@@ -449,9 +449,9 @@ priv fn script_get_glyph_abc_width(
             v
         }
     }
-    port_guest_mem.GuestMemSys.wr_u32(p_abc, abc.abc_a.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(p_abc + 4u64, abc.abc_b)
-    port_guest_mem.GuestMemSys.wr_u32(p_abc + 8u64, abc.abc_c.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(p_abc, abc.abc_a.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(p_abc + 4u64, abc.abc_b)
+    let _ = win32_rt_base.wr_u32_io(p_abc + 8u64, abc.abc_c.cast_unsigned())
     S_OK
 }
 
@@ -465,7 +465,7 @@ priv fn script_apply_logical_width(
     psa: u64,
     p_abc: u64,
     pi_justify: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if c_chars < 0i32
         || c_glyphs < 0i32
         || pw_log_clust == 0u64
@@ -490,11 +490,11 @@ priv fn script_apply_logical_width(
     {
         return E_INVALIDARG
     }
-    let sa_word0 = port_guest_mem.GuestMemSys.rd_u16(psa)
+    let sa_word0 = win32_rt_base.rd_u16_io(psa) ?? 0u16
     let .Some(log) = guest_read_wide_units(pw_log_clust, chars) else { return E_INVALIDARG }
     let adv_in: Vec<i32> = Vec.with_capacity(glyphs)
     for i in 0u64..glyphs {
-        adv_in.push(port_guest_mem.GuestMemSys.rd_u32(pi_advance + i * 4u64).cast_signed())
+        adv_in.push((win32_rt_base.rd_u32_io(pi_advance + i * 4u64) ?? 0u32).cast_signed())
     }
     let .Some(run) = validate_logical_run(sa_word0, chars, glyphs, log.view_of(), move adv_in) else {
         return E_INVALIDARG
@@ -504,7 +504,7 @@ priv fn script_apply_logical_width(
         let sp = run.spans[si]
         let target: i64 = 0i64
         for ci in sp.char_start..(sp.char_start + sp.char_count) {
-            target += port_guest_mem.GuestMemSys.rd_u32(pi_dx + ci * 4u64).cast_signed().to_i64()
+            target += (win32_rt_base.rd_u32_io(pi_dx + ci * 4u64) ?? 0u32).cast_signed().to_i64()
         }
         let original: i64 = 0i64
         for gi in sp.g_lo..sp.g_hi {
@@ -514,7 +514,7 @@ priv fn script_apply_logical_width(
         let found = false
         if psva != 0u64 {
             for gi in sp.g_lo..sp.g_hi {
-                if va_f_cluster_start(port_guest_mem.GuestMemSys.rd_u16(psva + gi * 2u64)) {
+                if va_f_cluster_start(win32_rt_base.rd_u16_io(psva + gi * 2u64) ?? 0u16) {
                     base = gi
                     found = true
                     break
@@ -537,18 +537,18 @@ priv fn script_apply_logical_width(
         }
     }
     if p_abc != 0u64 {
-        let abc_a = port_guest_mem.GuestMemSys.rd_u32(p_abc).cast_signed()
-        let abc_c = port_guest_mem.GuestMemSys.rd_u32(p_abc + 8u64).cast_signed()
+        let abc_a = (win32_rt_base.rd_u32_io(p_abc) ?? 0u32).cast_signed()
+        let abc_c = (win32_rt_base.rd_u32_io(p_abc + 8u64) ?? 0u32).cast_signed()
         let total: i64 = 0i64
         for i in 0u64..advances.len() { total += advances[i].to_i64() }
         let b = max_i64(total - abc_a.to_i64() - abc_c.to_i64(), 0i64)
         let .Some(black_box) = i64_to_u32_checked(b) else { return E_INVALIDARG }
         let .Some(trailing) = i64_to_i32_checked(total - abc_a.to_i64() - b) else { return E_INVALIDARG }
-        port_guest_mem.GuestMemSys.wr_u32(p_abc + 4u64, black_box)
-        port_guest_mem.GuestMemSys.wr_u32(p_abc + 8u64, trailing.cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(p_abc + 4u64, black_box)
+        let _ = win32_rt_base.wr_u32_io(p_abc + 8u64, trailing.cast_unsigned())
     }
     for i in 0u64..advances.len() {
-        port_guest_mem.GuestMemSys.wr_u32(pi_justify + i * 4u64, advances[i].cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(pi_justify + i * 4u64, advances[i].cast_unsigned())
     }
     S_OK
 }
@@ -597,7 +597,7 @@ priv fn script_justify(
     i_dx: i32,
     i_min_kashida: i32,
     pi_justify: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if psva == 0u64 || pi_advance == 0u64 || pi_justify == 0u64 || c_glyphs < 0i32 || i_min_kashida < 0i32 {
         return E_INVALIDARG
     }
@@ -615,9 +615,9 @@ priv fn script_justify(
     let best: u16 = 0u16
     let min_k = max_i32(i_min_kashida, 1i32)
     for i in 0u64..n {
-        let w = port_guest_mem.GuestMemSys.rd_u32(pi_advance + i * 4u64).cast_signed()
+        let w = (win32_rt_base.rd_u32_io(pi_advance + i * 4u64) ?? 0u32).cast_signed()
         widths.push(w)
-        let va = port_guest_mem.GuestMemSys.rd_u16(psva + i * 2u64)
+        let va = win32_rt_base.rd_u16_io(psva + i * 2u64) ?? 0u16
         if va_f_zero_width(va) || va_f_diacritic(va) { continue }
         let cls = va_justification(va)
         if cls == SCRIPT_JUSTIFY_BLANK || cls == SCRIPT_JUSTIFY_ARABIC_BLANK {
@@ -649,12 +649,12 @@ priv fn script_justify(
     }
     if rem != 0i64 {
         if n > 0u64 {
-            port_guest_mem.GuestMemSys.move_bytes(pi_justify, pi_advance, n * 4u64)
+            guest_move_bytes(pi_justify, pi_advance, n * 4u64)
         }
         return S_FALSE
     }
     for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u32(pi_justify + i * 4u64, widths[i].cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(pi_justify + i * 4u64, widths[i].cast_unsigned())
     }
     S_OK
 }
@@ -673,7 +673,7 @@ priv fn script_text_out(
     pi_advance: u64,
     pi_justify: u64,
     p_goffset: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if hdc == 0u64
         || pw_glyphs == 0u64
         || pi_advance == 0u64
@@ -697,7 +697,7 @@ priv fn script_text_out(
         .Some(c) => (c.indexed, c.sfp)
         .None => return E_INVALIDARG
     }
-    let sa_word0 = port_guest_mem.GuestMemSys.rd_u16(psa)
+    let sa_word0 = win32_rt_base.rd_u16_io(psa) ?? 0u16
     let reverse = sa_f_rtl(sa_word0) && sa_f_logical_order(sa_word0)
     let options = (fu_options & 6u32) | 0x1000u32 | 0x2000u32
     if cache_indexed && !sa_f_no_glyph_index(sa_word0) {
@@ -713,23 +713,23 @@ priv fn script_text_out(
     let y = y_in
     for i in 0u64..n {
         let src = if reverse { n - 1u64 - i } else { i }
-        let glyph = port_guest_mem.GuestMemSys.rd_u16(pw_glyphs + src * 2u64)
+        let glyph = win32_rt_base.rd_u16_io(pw_glyphs + src * 2u64) ?? 0u16
         ordered.push(glyph)
-        let advance = port_guest_mem.GuestMemSys.rd_u32(pi_advance + src * 4u64).cast_signed()
+        let advance = (win32_rt_base.rd_u32_io(pi_advance + src * 4u64) ?? 0u32).cast_signed()
         let width = if pi_justify == 0u64 {
             advance
         } else {
-            port_guest_mem.GuestMemSys.rd_u32(pi_justify + src * 4u64).cast_signed()
+            (win32_rt_base.rd_u32_io(pi_justify + src * 4u64) ?? 0u32).cast_signed()
         }
         let du = if p_goffset == 0u64 {
             0i32
         } else {
-            port_guest_mem.GuestMemSys.rd_u32(p_goffset + src * 8u64).cast_signed()
+            (win32_rt_base.rd_u32_io(p_goffset + src * 8u64) ?? 0u32).cast_signed()
         }
         let dv = if p_goffset == 0u64 {
             0i32
         } else {
-            port_guest_mem.GuestMemSys.rd_u32(p_goffset + src * 8u64 + 4u64).cast_signed()
+            (win32_rt_base.rd_u32_io(p_goffset + src * 8u64 + 4u64) ?? 0u32).cast_signed()
         }
         if reverse { du = sat_neg_i32(du) }
         let extra = sat_sub_i32(width, advance)
@@ -794,7 +794,7 @@ priv fn script_string_p_log_attr(ssa: u64) -> u64 needs { Win32T3TextUi1Host } {
 priv fn run_logical_widths(
     run: UspAnalyzedRun,
     pi_dx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if run.log_clust.len() != run.char_len || run.advances.len() != run.glyph_count {
         return E_INVALIDARG
     }
@@ -852,7 +852,7 @@ priv fn run_logical_widths(
 priv fn script_string_get_logical_widths(
     ssa: u64,
     pi_dx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if pi_dx == 0u64 { return E_INVALIDARG }
     let .Some(info) = Win32T3TextUi1Host.usp_ssa_info(ssa) else { return E_INVALIDARG }
     if info.out_chars < 0i32 || !guest_buffer(pi_dx, info.out_chars.to_u64(), 4u64, true) {
@@ -870,7 +870,7 @@ priv fn script_string_get_logical_widths(
 priv fn script_string_get_order(
     ssa: u64,
     pu_order: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if pu_order == 0u64 { return E_INVALIDARG }
     let .Some(info) = Win32T3TextUi1Host.usp_ssa_info(ssa) else { return E_INVALIDARG }
     if (info.flags & SSA_GLYPHS) == 0u32
@@ -886,7 +886,7 @@ priv fn script_string_get_order(
         let run = info.runs[log_idx.to_u64()]
         for k in 0u64..run.log_clust.len() {
             let ch = run.char_pos.to_u64() + k
-            port_guest_mem.GuestMemSys.wr_u32(pu_order + ch * 4u64, vis_pos + run.log_clust[k].to_u32())
+            let _ = win32_rt_base.wr_u32_io(pu_order + ch * 4u64, vis_pos + run.log_clust[k].to_u32())
         }
         vis_pos += run.glyph_count.to_u32()
     }
@@ -895,10 +895,10 @@ priv fn script_string_get_order(
 
 priv fn checked_analysis_script(
     psa: u64,
-) -> (Option<u16>, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> (Option<u16>, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if psa == 0u64 { return (.None, S_OK) }
     if !guest_buffer(psa, 1u64, 4u64, false) { return (.None, E_INVALIDARG) }
-    let sid = sa_script(port_guest_mem.GuestMemSys.rd_u16(psa))
+    let sid = sa_script(win32_rt_base.rd_u16_io(psa) ?? 0u16)
     if sid.to_u64() >= SCRIPT_TABLE_LEN { return (.None, E_INVALIDARG) }
     (.Some(sid), S_OK)
 }
@@ -912,7 +912,7 @@ priv fn font_tag_query(
     out_va: u64,
     count_va: u64,
     query: OtQuery,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if capacity <= 0i32
         || !guest_buffer(out_va, 1u64, 4u64, true)
         || !guest_buffer(count_va, 1u64, 4u64, true)
@@ -925,7 +925,7 @@ priv fn font_tag_query(
     if hr_c != S_OK { return hr_c }
     let hr_l = cache_ensure_layout(mut st, h, hdc)
     if hr_l != S_OK {
-        port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(count_va, 0u32)
         return hr_l
     }
     let (values, hr_q): (Vec<u32>, i32) = match st.usp_caches.get_view(h) {
@@ -936,19 +936,19 @@ priv fn font_tag_query(
         .None => (Vec.new(), E_INVALIDARG)
     }
     if hr_q != S_OK {
-        port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(count_va, 0u32)
         return hr_q
     }
     let n = min_u64(values.len(), capacity.to_u64())
     if !guest_buffer(out_va, n, 4u64, true) { return E_INVALIDARG }
     for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u32(out_va + i * 4u64, values[i])
+        let _ = win32_rt_base.wr_u32_io(out_va + i * 4u64, values[i])
     }
     if n < values.len() {
-        port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(count_va, 0u32)
         E_OUTOFMEMORY
     } else {
-        port_guest_mem.GuestMemSys.wr_u32(count_va, n.to_u32())
+        let _ = win32_rt_base.wr_u32_io(count_va, n.to_u32())
         S_OK
     }
 }
@@ -965,7 +965,7 @@ priv fn script_get_font_alternate_glyphs(
     capacity: i32,
     out_va: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if capacity <= 0i32
         || !guest_buffer(out_va, 1u64, 2u64, true)
         || !guest_buffer(count_va, 1u64, 4u64, true)
@@ -978,7 +978,7 @@ priv fn script_get_font_alternate_glyphs(
     if hr_c != S_OK { return hr_c }
     let hr_l = cache_ensure_layout(mut st, h, hdc)
     if hr_l != S_OK {
-        port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(count_va, 0u32)
         return hr_l
     }
     let (values, hr_q): (Vec<u16>, i32) = match st.usp_caches.get_view(h) {
@@ -992,19 +992,19 @@ priv fn script_get_font_alternate_glyphs(
         .None => (Vec.new(), E_INVALIDARG)
     }
     if hr_q != S_OK {
-        port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(count_va, 0u32)
         return hr_q
     }
     let n = min_u64(values.len(), capacity.to_u64())
     if !guest_buffer(out_va, n, 2u64, true) { return E_INVALIDARG }
     for i in 0u64..n {
-        port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, values[i])
+        let _ = win32_rt_base.wr_u16_io(out_va + i * 2u64, values[i])
     }
     if n < values.len() {
-        port_guest_mem.GuestMemSys.wr_u32(count_va, 0u32)
+        let _ = win32_rt_base.wr_u32_io(count_va, 0u32)
         E_OUTOFMEMORY
     } else {
-        port_guest_mem.GuestMemSys.wr_u32(count_va, n.to_u32())
+        let _ = win32_rt_base.wr_u32_io(count_va, n.to_u32())
         S_OK
     }
 }
@@ -1020,7 +1020,7 @@ priv fn script_substitute_single_glyph(
     l_param: i32,
     glyph: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if l_param < 0i32 || !guest_buffer(out_va, 1u64, 2u64, true) { return E_INVALIDARG }
     let (sa_opt, hr_sa) = checked_analysis_script(psa)
     if hr_sa != S_OK { return hr_sa }
@@ -1039,7 +1039,7 @@ priv fn script_substitute_single_glyph(
         .None => (0u16, E_INVALIDARG)
     }
     if hr_q != S_OK { return hr_q }
-    port_guest_mem.GuestMemSys.wr_u16(out_va, sel)
+    let _ = win32_rt_base.wr_u16_io(out_va, sel)
     S_OK
 }
 
@@ -1057,7 +1057,7 @@ priv fn script_position_single_glyph(
     goff_packed: u64,
     out_adv_va: u64,
     out_goff_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if !(l_param == 0i32 || l_param == 1i32)
         || !guest_buffer(out_adv_va, 1u64, 4u64, true)
         || !guest_buffer(out_goff_va, 1u64, 8u64, true)
@@ -1087,9 +1087,9 @@ priv fn script_position_single_glyph(
     if hr_q != S_OK { return hr_q }
     let du_in = low_u32(goff_packed).cast_signed()
     let dv_in = low_u32(goff_packed >> 32u64).cast_signed()
-    port_guest_mem.GuestMemSys.wr_u32(out_adv_va, sat_add_i32(i_advance, adj[2u64]).cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(out_goff_va, sat_add_i32(du_in, adj[0u64]).cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(out_goff_va + 4u64, sat_add_i32(dv_in, adj[1u64]).cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(out_adv_va, sat_add_i32(i_advance, adj[2u64]).cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(out_goff_va, sat_add_i32(du_in, adj[0u64]).cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(out_goff_va + 4u64, sat_add_i32(dv_in, adj[1u64]).cast_unsigned())
     S_OK
 }
 
@@ -1097,7 +1097,7 @@ priv fn dispatch_usp10(
     mut st: Win32T3TextUi1State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     match id {
         226u32 => .Some(i32_to_rax(WIN32_TRUE)) // LpkPresent
         227u32 => .Some(i32_to_rax(script_apply_digit_substitution(a.rcx, a.rdx, a.r8)))

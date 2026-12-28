@@ -591,7 +591,7 @@ priv fn ensure_image_props(
     .Ok((PropertiesObj.clone_data(pv), info.raw_format))
 }
 
-priv fn prop_write_guest(p: PropertyEntry, hdr_va: u64, data_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn prop_write_guest(p: PropertyEntry, hdr_va: u64, data_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(hdr_va, p.id)
     let _ = guest_wr_u32(hdr_va + 4u64, p.data.len().to_u32())
     let _ = guest_wr_u16(hdr_va + 8u64, p.kind)
@@ -614,7 +614,7 @@ priv fn mf_query(invalid: bool) -> u32 {
 // 11 Property & ImageItemData flat-API exports
 // ---------------------------------------------------------------------------
 
-pub fn gdip_get_property_count(mut st: GdiplusCState, image_h: u64, count_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_property_count(mut st: GdiplusCState, image_h: u64, count_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let val: u32 = match ensure_image_props(mut st, image_h, GP_OK) {
         .Ok((props, _)) => props.items.len().to_u32()
         .Err(e) => {
@@ -627,7 +627,7 @@ pub fn gdip_get_property_count(mut st: GdiplusCState, image_h: u64, count_va: u6
     GP_OK
 }
 
-pub fn gdip_get_property_id_list(mut st: GdiplusCState, image_h: u64, count: u32, ids_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_property_id_list(mut st: GdiplusCState, image_h: u64, count: u32, ids_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let (props, _) = match ensure_image_props(mut st, image_h, mf_query(ids_va == 0u64)) {
         .Ok(v) => v
         .Err(e) => return e
@@ -642,7 +642,7 @@ pub fn gdip_get_property_id_list(mut st: GdiplusCState, image_h: u64, count: u32
     GP_OK
 }
 
-pub fn gdip_get_property_item_size(mut st: GdiplusCState, image_h: u64, id: u32, size_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_property_item_size(mut st: GdiplusCState, image_h: u64, id: u32, size_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let (props, _) = match ensure_image_props(mut st, image_h, mf_query(size_va == 0u64)) {
         .Ok(v) => v
         .Err(e) => return e
@@ -653,7 +653,7 @@ pub fn gdip_get_property_item_size(mut st: GdiplusCState, image_h: u64, id: u32,
     GP_OK
 }
 
-pub fn gdip_get_property_item(mut st: GdiplusCState, image_h: u64, id: u32, size: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_property_item(mut st: GdiplusCState, image_h: u64, id: u32, size: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let (props, _) = match ensure_image_props(mut st, image_h, mf_query(out_va == 0u64)) {
         .Ok(v) => v
         .Err(e) => return e
@@ -666,7 +666,7 @@ pub fn gdip_get_property_item(mut st: GdiplusCState, image_h: u64, id: u32, size
     GP_OK
 }
 
-pub fn gdip_get_property_size(mut st: GdiplusCState, image_h: u64, size_va: u64, count_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_property_size(mut st: GdiplusCState, image_h: u64, size_va: u64, count_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let (props, _) = match ensure_image_props(mut st, image_h, mf_query(size_va == 0u64 || count_va == 0u64)) {
         .Ok(v) => v
         .Err(e) => return e
@@ -679,7 +679,7 @@ pub fn gdip_get_property_size(mut st: GdiplusCState, image_h: u64, size_va: u64,
     GP_OK
 }
 
-pub fn gdip_get_all_property_items(mut st: GdiplusCState, image_h: u64, size: u32, count: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_all_property_items(mut st: GdiplusCState, image_h: u64, size: u32, count: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let (props, _) = match ensure_image_props(mut st, image_h, mf_query(out_va == 0u64)) {
         .Ok(v) => v
         .Err(e) => return e
@@ -700,7 +700,7 @@ pub fn gdip_get_all_property_items(mut st: GdiplusCState, image_h: u64, size: u3
     GP_OK
 }
 
-pub fn gdip_set_property_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_set_property_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let mf_rc = if item_va == 0u64 { GP_INVALID_PARAMETER } else { GP_PROPERTY_NOT_SUPPORTED }
     let (props, fmt) = match ensure_image_props(mut st, image_h, mf_rc) {
         .Ok(v) => v
@@ -754,7 +754,7 @@ pub fn gdip_remove_property_item(mut st: GdiplusCState, image_h: u64, id: u32) -
 }
 
 // `op`: 0 = First, 1 = Next, 2 = Read
-priv fn source_item_impl(mut st: GdiplusCState, image_h: u64, item_va: u64, op: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+priv fn source_item_impl(mut st: GdiplusCState, image_h: u64, item_va: u64, op: u32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let mf_rc = if item_va == 0u64 { GP_INVALID_PARAMETER } else { GP_PROPERTY_NOT_SUPPORTED }
     let (props, fmt) = match ensure_image_props(mut st, image_h, mf_rc) {
         .Ok(v) => v
@@ -837,14 +837,14 @@ priv fn source_item_impl(mut st: GdiplusCState, image_h: u64, item_va: u64, op: 
     GP_OK
 }
 
-pub fn gdip_find_first_image_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_find_first_image_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     source_item_impl(mut st, image_h, item_va, 0u32)
 }
 
-pub fn gdip_find_next_image_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_find_next_image_item(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     source_item_impl(mut st, image_h, item_va, 1u32)
 }
 
-pub fn gdip_get_image_item_data(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_image_item_data(mut st: GdiplusCState, image_h: u64, item_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     source_item_impl(mut st, image_h, item_va, 2u32)
 }

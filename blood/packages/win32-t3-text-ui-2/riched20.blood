@@ -149,14 +149,14 @@ priv fn re_find_line(starts: [u64], ch_idx: u64) -> u64 {
     0u64
 }
 
-priv fn re_read_wide_z(addr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn re_read_wide_z(addr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let out: Vec<u16> = Vec.new()
     if addr <= 0xFFFFu64 { return move out }
     let i: u64 = 0u64
     while i < RE_MAX_SCAN {
         let .Some(va) = checked_add_u64(addr, i * 2u64) else { break }
         if !guest_readable(va, 2u64) { break }
-        let u = port_guest_mem.GuestMemSys.rd_u16(va)
+        let .Some(u) = win32_rt_base.rd_u16_io(va) else { break }
         if u == 0u16 { break }
         out.push(u)
         i += 1u64
@@ -164,14 +164,14 @@ priv fn re_read_wide_z(addr: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys
     move out
 }
 
-priv fn re_read_ansi_z(addr: u64) -> str needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn re_read_ansi_z(addr: u64) -> str needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if addr <= 0xFFFFu64 { return "" }
     let buf: Vec<u8> = Vec.new()
     let i: u64 = 0u64
     while i < RE_MAX_SCAN {
         let .Some(va) = checked_add_u64(addr, i) else { break }
         if !guest_readable(va, 1u64) { break }
-        let b = port_guest_mem.GuestMemSys.rd_u8(va)
+        let .Some(b) = win32_rt_base.rd_u8_io(va) else { break }
         if b == 0u8 { break }
         buf.push(b)
         i += 1u64
@@ -217,26 +217,30 @@ priv fn re_units_to_str(units: [u16]) -> str {
     (try port_bytes.decode_utf16_le(std.bytes.Bytes.into_vec(move clean).view_of())).ok() ?? ""
 }
 
-priv fn re_write_ansi_z(dst: u64, cap: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn re_write_ansi_z(dst: u64, cap: u64, text: str) -> u64 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if dst <= 0xFFFFu64 || cap == 0u64 { return 0u64 }
     let n = std.num.min(text.len(), std.num.min(cap - 1u64, RE_MAX_COPY))
     while n > 0u64 && !text.is_char_boundary(n) { n -= 1u64 }
     if !guest_writable(dst, n + 1u64) { return 0u64 }
-    for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u8(dst + i, text.byte(i)) }
-    port_guest_mem.GuestMemSys.wr_u8(dst + n, 0u8)
+    let out = std.bytes.Bytes.with_capacity(n + 1u64)
+    for i in 0u64..n { out.push_byte(text.byte(i)) }
+    out.push_byte(0u8)
+    if !win32_rt_base.write_bytes_io(dst, out.view_of()) { return 0u64 }
     n
 }
 
-priv fn re_write_wide_z(dst: u64, cap: u64, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn re_write_wide_z(dst: u64, cap: u64, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if dst <= 0xFFFFu64 || cap == 0u64 { return 0u64 }
     let n = std.num.min(units.len(), std.num.min(cap - 1u64, RE_MAX_COPY))
     if !guest_writable(dst, (n + 1u64) * 2u64) { return 0u64 }
-    for i in 0u64..n { port_guest_mem.GuestMemSys.wr_u16(dst + i * 2u64, units[i]) }
-    port_guest_mem.GuestMemSys.wr_u16(dst + n * 2u64, 0u16)
+    let out = std.bytes.Bytes.with_capacity((n + 1u64) * 2u64)
+    for i in 0u64..n { out.push_u16_le(units[i]) }
+    out.push_u16_le(0u16)
+    if !win32_rt_base.write_bytes_io(dst, out.view_of()) { return 0u64 }
     n
 }
 
-priv fn re_read_input_units(lp: i64, unicode: bool) -> Vec<u16> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn re_read_input_units(lp: i64, unicode: bool) -> Vec<u16> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if lp == 0i64 { return Vec.new() }
     let addr = lp.cast_unsigned()
     if unicode {
@@ -252,7 +256,7 @@ priv fn re_doc_handle_message(
     wp: u64,
     lp: i64,
     unicode: bool,
-) -> Option<i64> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match msg {
         RE_WM_SETTEXT => {
             re_doc_set_text(mut doc, re_read_input_units(lp, unicode))
@@ -479,7 +483,7 @@ priv fn riched_apply_msg(
     wp: u64,
     lp: i64,
     unicode: bool,
-) -> Option<i64> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> Option<i64> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if msg == RE_WM_NCDESTROY {
         let _ = st.riched_docs.remove(hwnd)
         return .None
@@ -499,7 +503,7 @@ priv fn riched_apply_msg(
 priv fn riched_dispatch_internal_u(
     slot: u64,
     a: Win64Args,
-) -> TextUi2UnlockedResult needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+) -> TextUi2UnlockedResult needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         return .Handled(ret_i64(riched_register_all()))
     }
@@ -540,7 +544,7 @@ priv fn riched_dispatch_internal_locked(
     mut st: TextUi2State,
     slot: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if slot == 0u64 { return .Some(ret_i64(riched_register_all())) }
     if slot > 3u64 { return .None }
     let unicode = slot == 3u64

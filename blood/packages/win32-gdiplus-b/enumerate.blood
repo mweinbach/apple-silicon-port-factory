@@ -55,7 +55,7 @@ priv fn dest_to_device(dest: EnumDest, src: GpRectF, xf: [f32; 6]) -> [GpPointF;
     [a, b, c]
 }
 
-priv fn invoke_enum_callback(callback: u64, context: u64, rec: HostMetaRecord) -> bool needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+priv fn invoke_enum_callback(callback: u64, context: u64, rec: HostMetaRecord) -> bool needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !GdiplusBHost.is_valid_callback(callback) { fail gp_fail(GP_INVALID_PARAMETER) }
     let len = rec.data.len()
     if len > 0xFFFF_FFFFu64 { fail gp_fail(GP_OUT_OF_MEMORY) }
@@ -84,7 +84,7 @@ priv fn traverse_metafile(
     callback: u64,
     context: u64,
     mut poll: AbortPoll,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(g) = GdiplusBHost.graphics_get(graphics) else { return GP_INVALID_PARAMETER }
     let info = GdiplusBHost.metafile_acquire(handle) catch { GpErr { code } => return code }
@@ -140,7 +140,7 @@ priv fn traverse_metafile(
                             .Ok(()) => ()
                         }
                     }
-                    let prc = playback_play(mut st, handle, rec.rec_type, rec.flags, rec.data)
+                    let prc = playback_play_io(mut st, handle, rec.rec_type, rec.flags, rec.data)
                     if prc != GP_OK { status = prc; break }
                 }
             }
@@ -160,7 +160,7 @@ pub fn enumerate_draw_checked(
     unit: u32,
     attrs: u64,
     mut poll: AbortPoll,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     traverse_metafile(
         mut st, graphics, metafile,
         .Points(points[0u64], points[1u64], points[2u64]),
@@ -169,7 +169,7 @@ pub fn enumerate_draw_checked(
     )
 }
 
-priv fn rd_enum_points(va: u64, count: i32, is_int: bool) -> EnumDest needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+priv fn rd_enum_points(va: u64, count: i32, is_int: bool) -> EnumDest needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if count != 3i32 || !guest_buf_elems(va, 3u64, 8u64, false) { fail gp_fail(GP_INVALID_PARAMETER) }
     if is_int {
         .Points(point_to_f(rd_point(va)?), point_to_f(rd_point(va + 8u64)?), point_to_f(rd_point(va + 16u64)?))
@@ -187,47 +187,47 @@ priv fn run_enum(
     callback: u64,
     data: u64,
     attrs: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !GdiplusBHost.is_valid_callback(callback) { return GP_INVALID_PARAMETER }
     let poll = abort_poll_default()
     traverse_metafile(mut st, graphics, metafile, dest, src, attrs, true, callback, data, mut poll)
 }
 
-pub fn gdip_enum_dest_point(mut st: GdiplusBState, g: u64, m: u64, d: u64, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_enum_dest_point(mut st: GdiplusBState, g: u64, m: u64, d: u64, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let p = if is_int { point_to_f(rd_point(d) catch { GpErr { code } => return code }) } else { rd_pointf(d) catch { GpErr { code } => return code } }
     run_enum(mut st, g, m, .Origin(p), .Whole, cb, ctx, a)
 }
 
-pub fn gdip_enum_dest_points(mut st: GdiplusBState, g: u64, m: u64, d: u64, cnt: i32, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_enum_dest_points(mut st: GdiplusBState, g: u64, m: u64, d: u64, cnt: i32, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let dest = rd_enum_points(d, cnt, is_int) catch { GpErr { code } => return code }
     run_enum(mut st, g, m, dest, .Whole, cb, ctx, a)
 }
 
-pub fn gdip_enum_dest_rect(mut st: GdiplusBState, g: u64, m: u64, d: u64, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_enum_dest_rect(mut st: GdiplusBState, g: u64, m: u64, d: u64, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let r = if is_int { rect_to_f(rd_rect(d) catch { GpErr { code } => return code }) } else { rd_rectf(d) catch { GpErr { code } => return code } }
     let cs = rect_corners(r)
     run_enum(mut st, g, m, .Points(cs[0u64], cs[1u64], cs[2u64]), .Whole, cb, ctx, a)
 }
 
-pub fn gdip_enum_src_dest_point(mut st: GdiplusBState, g: u64, m: u64, d: u64, s: u64, u: u32, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_enum_src_dest_point(mut st: GdiplusBState, g: u64, m: u64, d: u64, s: u64, u: u32, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let p = if is_int { point_to_f(rd_point(d) catch { GpErr { code } => return code }) } else { rd_pointf(d) catch { GpErr { code } => return code } }
     let sr = if is_int { rect_to_f(rd_rect(s) catch { GpErr { code } => return code }) } else { rd_rectf(s) catch { GpErr { code } => return code } }
     run_enum(mut st, g, m, .Origin(p), .Rect(sr, u), cb, ctx, a)
 }
 
-pub fn gdip_enum_src_dest_points(mut st: GdiplusBState, g: u64, m: u64, d: u64, cnt: i32, s: u64, u: u32, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_enum_src_dest_points(mut st: GdiplusBState, g: u64, m: u64, d: u64, cnt: i32, s: u64, u: u32, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let dest = rd_enum_points(d, cnt, is_int) catch { GpErr { code } => return code }
     let sr = if is_int { rect_to_f(rd_rect(s) catch { GpErr { code } => return code }) } else { rd_rectf(s) catch { GpErr { code } => return code } }
     run_enum(mut st, g, m, dest, .Rect(sr, u), cb, ctx, a)
 }
 
-pub fn gdip_enum_src_dest_rect(mut st: GdiplusBState, g: u64, m: u64, d: u64, s: u64, u: u32, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_enum_src_dest_rect(mut st: GdiplusBState, g: u64, m: u64, d: u64, s: u64, u: u32, cb: u64, ctx: u64, a: u64, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let r = if is_int { rect_to_f(rd_rect(d) catch { GpErr { code } => return code }) } else { rd_rectf(d) catch { GpErr { code } => return code } }
     let sr = if is_int { rect_to_f(rd_rect(s) catch { GpErr { code } => return code }) } else { rd_rectf(s) catch { GpErr { code } => return code } }

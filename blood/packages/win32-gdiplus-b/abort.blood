@@ -27,11 +27,11 @@ pub fn busy_abort_image(st: GdiplusBState, h: u64) -> bool {
     st.running_images.contains(h)
 }
 
-priv fn read_abort_method(object: u64) -> u64 needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+priv fn read_abort_method(object: u64) -> u64 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(object, 8u64, false) { fail gp_fail(GP_INVALID_PARAMETER) }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(object)
+    let vtbl = win32_rt_base.rd_u64_io(object) ?? 0u64
     if !guest_buf_ok(vtbl, 8u64, false) { fail gp_fail(GP_INVALID_PARAMETER) }
-    let target = port_guest_mem.GuestMemSys.rd_u64(vtbl)
+    let target = win32_rt_base.rd_u64_io(vtbl) ?? 0u64
     if !GdiplusBHost.is_valid_callback(target) { fail gp_fail(GP_INVALID_PARAMETER) }
     target
 }
@@ -41,7 +41,7 @@ priv fn set_abort(
     is_graphics: bool,
     target: u64,
     object: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let live = if is_graphics {
         GdiplusBHost.graphics_is_live(target)
@@ -74,7 +74,7 @@ pub fn gdip_image_set_abort(
     mut st: GdiplusBState,
     image: u64,
     object: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     set_abort(mut st, false, image, object)
 }
 
@@ -82,7 +82,7 @@ pub fn gdip_graphics_set_abort(
     mut st: GdiplusBState,
     graphics: u64,
     object: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     set_abort(mut st, true, graphics, object)
 }
 
@@ -166,7 +166,7 @@ priv fn abort_check_inner(
     obj_i: u64,
     function: u64,
     context: u64,
-) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+) needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     abort_targets_live(graphics, image)?
     if obj_g != 0u64 {
         let m = read_abort_method(obj_g)?
@@ -205,7 +205,7 @@ priv fn abort_check_inner(
 pub fn abort_poll_check(
     mut st: GdiplusBState,
     poll: AbortPoll,
-) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+) needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !poll.enabled { return }
     if poll.graphics != 0u64 && st.running_graphics.contains(poll.graphics) {
         fail gp_fail(GP_OBJECT_BUSY)

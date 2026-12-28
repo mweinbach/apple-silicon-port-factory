@@ -45,7 +45,7 @@ priv fn tui2_heap_free_u(ptr: u64) needs { port_guest_mem.GuestMemSys, TextUi2St
     }
 }
 
-priv fn tui2_com_slot_ok_u(obj: u64, slot: u64) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_com_slot_ok_u(obj: u64, slot: u64) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     let .Some(st) = TextUi2StateLease.take() else { return false }
     if com_lookup_face(st, obj) is .Some(fe) {
         let ok = slot < VT_LENS[fe.kind.to_u64()]
@@ -56,7 +56,7 @@ priv fn tui2_com_slot_ok_u(obj: u64, slot: u64) -> bool needs { port_guest_mem.G
     ext_com_slot(obj, slot).is_some()
 }
 
-priv fn tui2_validate_unknown_u(obj: u64) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_validate_unknown_u(obj: u64) -> bool needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     tui2_com_slot_ok_u(obj, 0u64) && tui2_com_slot_ok_u(obj, 1u64) && tui2_com_slot_ok_u(obj, 2u64)
 }
 
@@ -64,7 +64,7 @@ priv fn tui2_any_com_call_u(
     obj: u64,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64, a7: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     let .Some(st) = TextUi2StateLease.take() else { return .None }
     if com_lookup_face(st, obj) is .Some(fe) {
         if slot >= VT_LENS[fe.kind.to_u64()] {
@@ -97,12 +97,12 @@ priv fn tui2_any_com_call_u(
     TextUi2Host.call_guest8(fn_va, obj, a1, a2, a3, a4, a5, a6, a7)
 }
 
-priv fn tui2_any_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_any_com_release_u(obj: u64) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if obj <= 0xFFFFu64 { return }
     let _ = tui2_any_com_call_u(obj, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
 }
 
-priv fn tui2_prov_drop_u(pid: u32) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_prov_drop_u(pid: u32) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if pid == 0u32 { return }
     let rel_iface = 0u64
     if TextUi2StateLease.take() is .Some(st) {
@@ -133,7 +133,7 @@ priv fn tui2_prov_drop_u(pid: u32) needs { port_guest_mem.GuestMemSys, TextUi2Ho
     }
 }
 
-priv fn tui2_pat_drop_u(oid: u32) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_pat_drop_u(oid: u32) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if oid == 0u32 { return }
     let tpid = 0u32
     let rpid = 0u32
@@ -154,7 +154,7 @@ priv fn tui2_pat_drop_u(oid: u32) needs { port_guest_mem.GuestMemSys, TextUi2Hos
     if rpid != 0u32 { tui2_prov_drop_u(rpid) }
 }
 
-priv fn tui2_node_release_u(hnode: u64) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_node_release_u(hnode: u64) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if hnode == 0u64 { return }
     let pid = 0u32
     if TextUi2StateLease.take() is .Some(st) {
@@ -166,7 +166,7 @@ priv fn tui2_node_release_u(hnode: u64) needs { port_guest_mem.GuestMemSys, Text
     if pid != 0u32 { tui2_prov_drop_u(pid) }
 }
 
-priv fn tui2_qi_validated_u(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_qi_validated_u(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if !tui2_com_slot_ok_u(obj, 0u64) { return .Err(win32_abi_core.E_INVALIDARG) }
     let .Some(sc) = tui2_heap_alloc_u(24u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
     let _ = guest_wr_guid(sc, iid)
@@ -186,7 +186,7 @@ priv fn tui2_qi_validated_u(obj: u64, iid: port_bytes.Guid) -> Result<u64, i32> 
     .Ok(res)
 }
 
-priv fn tui2_call_doubles_u(obj: u64, slot: u64, first: f64, second: f64, fourth: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_call_doubles_u(obj: u64, slot: u64, first: f64, second: f64, fourth: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if !tui2_com_slot_ok_u(obj, slot) { return win32_abi_core.E_INVALIDARG }
     let xb = std.f64.to_bits(first)
     let yb = std.f64.to_bits(second)
@@ -211,7 +211,7 @@ priv fn tui2_call_doubles_u(obj: u64, slot: u64, first: f64, second: f64, fourth
     }
 }
 
-priv fn tui2_clear_temp_variant_u(v: VariantRaw) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_clear_temp_variant_u(v: VariantRaw) needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if v.vt == VT_EMPTY { return }
     if tui2_heap_alloc_u(24u64) is .Some(sc) {
         let _ = guest_wr_variant(sc, v)
@@ -220,7 +220,7 @@ priv fn tui2_clear_temp_variant_u(v: VariantRaw) needs { port_guest_mem.GuestMem
     }
 }
 
-priv fn tui2_sa_put_u(sa: u64, col: i32, v: VariantRaw) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_sa_put_u(sa: u64, col: i32, v: VariantRaw) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     let .Some(sc) = tui2_heap_alloc_u(24u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
     let _ = guest_wr_variant(sc, v)
     let idxs: [i32; 2] = [0i32, col]
@@ -229,7 +229,7 @@ priv fn tui2_sa_put_u(sa: u64, col: i32, v: VariantRaw) -> Result<(), i32> needs
     if hr < 0i32 { .Err(hr) } else { .Ok(()) }
 }
 
-priv fn tui2_read_node_prop_u(hnode: u64, prop_id: i32) -> Result<VariantRaw, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_read_node_prop_u(hnode: u64, prop_id: i32) -> Result<VariantRaw, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     let .Some(st) = TextUi2StateLease.take() else { return .Err(win32_abi_core.E_FAIL) }
     let ns = uia_reserved_not_supported(mut st)
     let snap = uia_snapshot_node(mut st, hnode)
@@ -274,7 +274,7 @@ priv fn tui2_eval_cond_u(
     pool: Vec<UiaCondNode>,
     idx: u64,
     hnode: u64,
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     let kind = pool[idx].kind
     if kind == COND_CONST { return .Ok(pool[idx].flag_val) }
     if kind == COND_NOT {
@@ -326,7 +326,7 @@ priv fn tui2_eval_cond_u(
     matched
 }
 
-priv fn tui2_acquire_pattern_u(node: UiaNodeRec, kind: i32) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_acquire_pattern_u(node: UiaNodeRec, kind: i32) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     let .Some(iid) = uia_pattern_iid(kind) else { return .Err(win32_abi_core.E_INVALIDARG) }
     let .Some(st0) = TextUi2StateLease.take() else { return .Err(win32_abi_core.E_FAIL) }
     let unavail = uia_node_unavailable(st0, node)
@@ -372,7 +372,7 @@ priv fn tui2_acquire_pattern_u(node: UiaNodeRec, kind: i32) -> Result<Option<u32
     .Ok(.Some(oid))
 }
 
-priv fn tui2_fill_cache_u(spec: UiaCacheSpec, node: UiaNodeRec, hnode: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_fill_cache_u(spec: UiaCacheSpec, node: UiaNodeRec, hnode: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     let matched = tui2_eval_cond_u(spec.cond_nodes, spec.cond_root, hnode)?
     if !matched {
         let is_const_false = spec.cond_nodes[spec.cond_root].kind == COND_CONST && !spec.cond_nodes[spec.cond_root].flag_val
@@ -445,7 +445,7 @@ priv fn tui2_fill_cache_u(spec: UiaCacheSpec, node: UiaNodeRec, hnode: u64) -> R
     .Ok((sa, tree))
 }
 
-priv fn tui2_window_node_u(hwnd: u64, has_pt: bool, px: f64, py: f64) -> Result<UiaNodeRec, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+priv fn tui2_window_node_u(hwnd: u64, has_pt: bool, px: f64, py: f64) -> Result<UiaNodeRec, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE) }
     if !TextUi2Host.user_is_window(hwnd) { return .Err(win32_abi_core.E_INVALIDARG) }
     let .Some(st0) = TextUi2StateLease.take() else { return .Err(win32_abi_core.E_FAIL) }
@@ -517,7 +517,7 @@ priv fn uia_run_cache_req_u(
     hnode: u64,
     px: f64,
     py: f64,
-) -> TextUi2UnlockedResult needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+) -> TextUi2UnlockedResult needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if !uia_zero_output(out_data, 8u64) || !uia_zero_output(out_tree, 8u64) {
         return .Handled(ret_hr(win32_abi_core.E_INVALIDARG))
     }
@@ -575,10 +575,10 @@ priv fn uia_run_cache_req_u(
 
 /// Dispatch `UiaGetUpdatedCache`, `UiaNodeFromFocus`, and `UiaNodeFromPoint`
 /// without holding `SLOT_T3_TEXT_UI_2` across COM/OLEAUT32/user32 callbacks.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> TextUi2UnlockedResult needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+) -> TextUi2UnlockedResult needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease, win32_rt_base.GuestIo } {
     if internal_w26_slot_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(wslot) {
         return riched_dispatch_internal_u(wslot, a)
     }
@@ -598,4 +598,13 @@ pub fn try_dispatch_unlocked(
         return uia_run_cache_req_u(a.r8, 1i32, 0u64, a.r9, a.arg(4u64), 2u8, 0u64, a.f64(0u64), a.f64(1u64))
     }
     .Fallback
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> TextUi2UnlockedResult needs { port_guest_mem.GuestMemSys, TextUi2Host, TextUi2StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

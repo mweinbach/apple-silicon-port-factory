@@ -29,21 +29,21 @@ priv fn t_free_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.Guest
     if (try h.destroy()) is .Err(_) {}
 }
 
-priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(s)
     let p = t_alloc(mut h, enc.len() + 2u64)
     let _ = guest_write_bytes(p, enc.view_of())
     p
 }
 
-priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut h, s.len() + 2u64)
     write_ansi_z(p, s.len() + 1u64, s)
     p
 }
 
 priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let p = t_alloc(mut h, 20u64)
     let _ = guest_write_guid(p, g)
@@ -113,7 +113,7 @@ priv const MOCK_EVENT_HANDLE: u64 = 0x3000_0001u64
 priv const MOCK_EV_MSG: u32 = 0xC123u32
 
 priv fn t_make_stream(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let vtbl = t_alloc(mut h, 64u64)
     port_guest_mem.GuestMemSys.wr_u64(vtbl + 24u64, MOCK_FN_ISTREAM_READ)
@@ -130,7 +130,7 @@ priv fn t_make_stream(mut h: win32_rt_base.GuestHeap, data: [u8]) -> u64 needs {
 }
 
 priv fn t_make_mbuf(mut h: win32_rt_base.GuestHeap, data: [u8], cap: u64) -> (u64, u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     let vtbl = t_alloc(mut h, 64u64)
     port_guest_mem.GuestMemSys.wr_u64(vtbl + 24u64, MOCK_FN_MBUF_SETLEN)
@@ -148,7 +148,7 @@ priv fn t_make_mbuf(mut h: win32_rt_base.GuestHeap, data: [u8], cap: u64) -> (u6
 }
 
 priv fn mock_call_guest_inner(fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys, win32_rt_base.GuestIo
 } {
     if fn_va == MOCK_FN_ISTREAM_SEEK {
         let obj = args[0u64]
@@ -217,7 +217,7 @@ priv fn mock_call_guest_inner(fn_va: u64, args: [u64]) -> Option<u64> needs {
     .None
 }
 
-priv layer MockPrintHost: PrintImg2Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockPrintHost: PrintImg2Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn is_callable(fn_va: u64) -> bool { fn_va >= MOCK_FN_ISTREAM_READ && fn_va <= MOCK_FN_TW_CB }
     fn call_guest(fn_va: u64, args: [u64]) -> Option<u64> {
@@ -326,7 +326,7 @@ test "catalog layout, ordinals, forwards and destroy idempotency" {
     assert(!is_dispatch_va(COM_VTABLE_END))
     assert(!is_dispatch_va(DISPATCH_END))
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         t_eq(data_exports(s).len(), 0u64)
         assert(!s.is_destroyed())
@@ -459,7 +459,7 @@ test "colorcnv BT.601 roundtrips, DMO pipeline and property interfaces" {
         if fmt == .Argb32 || fmt == .Ayuv { t_eq(dec[3u64], 0x99u8) } else { t_eq(dec[3u64], 0xFFu8) }
     }
 
-    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockPrintHost } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let s = new()
         t_eq(t_hr(t_call(mut s, DLL_COLORCNV, "DllCanUnloadNow", Win64Args.default())), S_FALSE)
@@ -572,7 +572,7 @@ test "photometadatahandler probes PNG/BMP/GIF/JPEG and tracks refcounts" {
     let jpg: [u8; 11] = [0xFFu8, 0xD8u8, 0xFFu8, 0xC0u8, 0x00u8, 0x07u8, 8u8, 0x00u8, 0x64u8, 0x00u8, 0xC8u8]
     t_eq(probe_image_dimensions(jpg), .Some((200u32, 100u32)))
 
-    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockPrintHost } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let s = new()
         t_eq(t_hr(t_call(mut s, DLL_PHOTOMETADATAHANDLER, "DllCanUnloadNow", Win64Args.default())), S_OK)
@@ -643,7 +643,7 @@ test "wmphoto JXR decoder/frame/encoder lifecycle" {
     let bad: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
     assert(parse_jxr_header(bad).is_err())
 
-    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockPrintHost } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let s = new()
         let clsid = t_guid(mut h, CLSID_WIC_WMP_DECODER)
@@ -701,7 +701,7 @@ test "wmphoto JXR decoder/frame/encoder lifecycle" {
 // ---------------------------------------------------------------------------
 
 test "twaindsm open/status/entrypoint/mem and mock ds callback" {
-    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockPrintHost } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let s = new()
         let app = t_alloc(mut h, 160u64) + 1u64
@@ -755,7 +755,7 @@ test "twaindsm open/status/entrypoint/mem and mock ds callback" {
     }
 
     // Fail-closed under Unavailable: GETFIRST -> TWCC_NODS
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let s = new()
         let ds = t_alloc(mut h, 160u64)
@@ -771,7 +771,7 @@ test "twaindsm open/status/entrypoint/mem and mock ds callback" {
 }
 
 test "wiaservc COM objects, ServiceMain, out-ptr zeroing and XMM dispatch" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let s = new()
         t_eq(t_call(mut s, DLL_WIASERVC, "ServiceMain", Win64Args.default()), 0u64)
@@ -847,7 +847,7 @@ test "wiaservc COM objects, ServiceMain, out-ptr zeroing and XMM dispatch" {
 // ---------------------------------------------------------------------------
 
 test "localui, winprint and ntprint end-to-end" {
-    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockPrintHost } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let s = new()
 
@@ -930,7 +930,7 @@ test "localui, winprint and ntprint end-to-end" {
 }
 
 test "winspool_drv printers, jobs, data, devmode, xcv and notifications" {
-    provide { port_guest_mem.GuestMemSys, MockPrintHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockPrintHost } {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { assert(false); return }
         let s = new()
         assert(t_call_h(mut s, DLL_WINSPOOL, "SpoolerInit", Win64Args.default()) == 1u64)
@@ -1109,7 +1109,7 @@ test "register_winspool_replacements registers and dispatches 9 winspool exports
     assert((try reg.resolve_ordinal(DLL_WINSPOOL, 201u16)) == .Ok(.FnPtr(WINSPOOL_REPL_BASE)))
     assert((try reg.resolve_ordinal(DLL_WINSPOOL, 203u16)) == .Ok(.FnPtr(WINSPOOL_REPL_BASE + 16u64)))
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = PrintImg2State.new()
         assert(dispatch_va(mut st, WINSPOOL_REPL_BASE + 6u64 * 16u64, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))
         assert(dispatch_va(mut st, WINSPOOL_REPL_BASE + 4u64 * 16u64, Win64Args.from_regs(0u64, 0u64, 0u64, 0u64, 0u64)) == .Some(0u64))

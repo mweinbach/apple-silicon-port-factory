@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused test verifying `win32_d3dx_d3dkmt_ext` routes guest probes, reads,
+/// and writes through `win32_rt_base.GuestIo` on a 16 KiB `PROT_NONE` mapping
+/// whose subpage 0 (`[0..0x1000)`) is RW-aliased and subpages 1..3
+/// (`[0x1000..0x4000)`) are denied.
+namespace win32_d3dx_d3dkmt_ext
+
+priv const SP_D3DX_HOST_LEN: u64 = 16384u64
+priv const SP_D3DX_ALLOW_END: u64 = 4096u64
+
+priv fn sp_d3dx_xlate(guard: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    if len > std.u64.MAX - addr { return .None }
+    let end = addr + len
+    let g_end = guard + SP_D3DX_HOST_LEN
+    if end <= guard || addr >= g_end { return .Some(addr) }
+    if addr < guard || end > guard + SP_D3DX_ALLOW_END { return .None }
+    .Some(backing + (addr - guard))
+}
+
+priv fn sp_d3dx_bump(count_va: u64, off: u64) needs { port_guest_mem.GuestMemSys } {
+    let cur = port_guest_mem.GuestMemSys.rd_u64(count_va + off)
+    port_guest_mem.GuestMemSys.wr_u64(count_va + off, cur + 1u64)
+}
+
+priv layer SubpageIoD3dx(
+    guard: u64,
+    backing: u64,
+    count_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_d3dx_xlate(guard, backing, addr, len) else { return false }
+        if tva != addr { sp_d3dx_bump(count_va, 0u64) }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        let .Some(tva) = sp_d3dx_xlate(guard, backing, addr, dst.len()) else { return false }
+        if tva != addr { sp_d3dx_bump(count_va, 8u64) }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let .Some(tva) = sp_d3dx_xlate(guard, backing, addr, src.len()) else { return false }
+        if tva != addr { sp_d3dx_bump(count_va, 16u64) }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if addr < guard || addr >= guard + SP_D3DX_HOST_LEN {
+            return win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+        }
+        let .Some(tva) = sp_d3dx_xlate(guard, backing, addr, unit_bytes) else { return .None }
+        let rem = (guard + SP_D3DX_ALLOW_END - addr) / unit_bytes
+        sp_d3dx_bump(count_va, 8u64)
+        win32_rt_base.direct_read_cstr_z(tva, unit_bytes, std.num.min(max_units, rem))
+    }
+}
+
+priv layer SubpageD3dxHost: D3dxD3dkmtExtHost {
+    fn probe_memory(_addr: u64, _len: u64, _write: bool) -> Option<bool> { .Some(true) }
+    fn kmt_device_state(h_device: u32) -> KmtDeviceState {
+        if h_device == 0x11u32 { .Active } else { .NotFound }
+    }
+    fn kmt_monitor_id_for_source(vid_pn_source_id: u32) -> Option<u32> {
+        if vid_pn_source_id == 0u32 { .Some(1u32) } else { .None }
+    }
+    fn kmt_is_exclusive_owner(monitor_id: u32, h_device: u32) -> bool {
+        monitor_id == 1u32 && h_device == 0x11u32
+    }
+    fn create_effect_sdk26(_req: EffectCreateRequest) -> Option<i32> { .None }
+}
+
+test "d3dx_d3dkmt_ext dispatch_va_with_host_io routes through mock GuestIo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_D3DX_HOST_LEN)
+        let guard = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let st = D3dxD3dkmtExtState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guard, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.zero(backing, SP_D3DX_HOST_LEN)
+        let count_va = backing + 0x3F00u64
+        let rsp = backing + 0x3000u64
+
+        // Seed 12-byte D3DKMT_SETDISPLAYPRIVATEDRIVERFORMAT packet at unaligned offset +1.
+        port_guest_mem.GuestMemSys.wr_u32(backing + 1u64, 0x11u32)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 5u64, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(backing + 9u64, 0u32)
+
+        // Seed writable output slot and denied subpage-1 sentinel.
+        port_guest_mem.GuestMemSys.wr_u64(backing + 0x41u64, 0xDEAD_BEEF_CAFE_BABEu64)
+        port_guest_mem.GuestMemSys.wr_u64(backing + 4096u64, 0xDEAD_BEEF_CAFE_BABEu64)
+
+        let kmt_va = DISPATCH_BASE + SLOT_D3D11_KMT_SET_FMT.to_u64() * DISPATCH_STRIDE
+        let fx_va = DISPATCH_BASE + SLOT_D3DX9_26_EFFECT_BASE.to_u64() * DISPATCH_STRIDE
+        let inv = D3DERR_INVALIDCALL.cast_unsigned().to_u64()
+        let notimpl = E_NOTIMPL.cast_unsigned().to_u64()
+        let bad_param = STATUS_INVALID_PARAMETER.cast_unsigned().to_u64()
+
+        provide { SubpageIoD3dx(guard, backing, count_va), SubpageD3dxHost } {
+            // Allowed subpage-0 read via D3DKMTSetDisplayPrivateDriverFormat.
+            assert dispatch_va_with_host_io(
+                mut st,
+                kmt_va,
+                Win64Args.from_host_call(guard + 1u64, 0u64, 0u64, 0u64, 0u64),
+            ) == .Some(STATUS_SUCCESS.cast_unsigned().to_u64())
+
+            // Denied subpage-1 read fails closed without trapping.
+            assert dispatch_va_with_host_io(
+                mut st,
+                kmt_va,
+                Win64Args.from_host_call(guard + 4096u64, 0u64, 0u64, 0u64, 0u64),
+            ) == .Some(bad_param)
+
+            // Allowed subpage-0 write + probe via D3DXCreateEffect (clears out_effect to 0, returns E_NOTIMPL).
+            write_stack_arg(rsp, 4u64, 0u64)
+            write_stack_arg(rsp, 5u64, 0u64)
+            write_stack_arg(rsp, 6u64, 0u64)
+            write_stack_arg(rsp, 7u64, guard + 0x41u64)
+            write_stack_arg(rsp, 8u64, 0u64)
+            assert dispatch_va_with_host_io(
+                mut st,
+                fx_va,
+                Win64Args.from_host_call(guard + 0x100u64, guard + 0x140u64, 16u64, 0u64, rsp),
+            ) == .Some(notimpl)
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 0x41u64) == 0u64
+
+            // Denied subpage-1 out_effect fails closed without mutating sentinel.
+            write_stack_arg(rsp, 7u64, guard + 4096u64)
+            assert dispatch_va_with_host_io(
+                mut st,
+                fx_va,
+                Win64Args.from_host_call(guard + 0x100u64, guard + 0x140u64, 16u64, 0u64, rsp),
+            ) == .Some(inv)
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 4096u64) == 0xDEAD_BEEF_CAFE_BABEu64
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 8u64) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(count_va + 16u64) > 0u64
+    }
+}

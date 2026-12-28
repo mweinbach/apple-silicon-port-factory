@@ -197,7 +197,7 @@ priv fn create_texture_impl(
     wrap_in: u32,
     attr_h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) || image_h == 0u64 || wrap_in > 4u32 {
         return GP_INVALID_PARAMETER
@@ -252,23 +252,23 @@ priv fn create_texture_impl(
     brush_insert_new(mut st, .Texture(move tex), out_va)
 }
 
-pub fn gdip_create_texture(mut st: GdiplusCState, image: u64, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_texture(mut st: GdiplusCState, image: u64, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     create_texture_impl(mut st, image, .None, wrap, 0u64, out_va)
 }
 
-pub fn gdip_create_texture2(mut st: GdiplusCState, image: u64, wrap: u32, x: f32, y: f32, w: f32, h: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_texture2(mut st: GdiplusCState, image: u64, wrap: u32, x: f32, y: f32, w: f32, h: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     create_texture_impl(mut st, image, .Some(GpRectF { x, y, width: w, height: h }), wrap, 0u64, out_va)
 }
 
-pub fn gdip_create_texture2_i(mut st: GdiplusCState, image: u64, wrap: u32, x: i32, y: i32, w: i32, h: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_texture2_i(mut st: GdiplusCState, image: u64, wrap: u32, x: i32, y: i32, w: i32, h: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     gdip_create_texture2(mut st, image, wrap, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), out_va)
 }
 
-pub fn gdip_create_texture_ia(mut st: GdiplusCState, image: u64, attr: u64, x: f32, y: f32, w: f32, h: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_texture_ia(mut st: GdiplusCState, image: u64, attr: u64, x: f32, y: f32, w: f32, h: f32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     create_texture_impl(mut st, image, .Some(GpRectF { x, y, width: w, height: h }), 0u32, attr, out_va)
 }
 
-pub fn gdip_create_texture_iai(mut st: GdiplusCState, image: u64, attr: u64, x: i32, y: i32, w: i32, h: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_texture_iai(mut st: GdiplusCState, image: u64, attr: u64, x: i32, y: i32, w: i32, h: i32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     gdip_create_texture_ia(mut st, image, attr, x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32(), out_va)
 }
 
@@ -284,7 +284,7 @@ priv fn texture_take(mut st: GdiplusCState, h: u64) -> Result<TextureObj, u32> n
     }
 }
 
-pub fn gdip_get_texture_image(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_texture_image_io(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !guest_buf_ok(out_va, 1u64, 8u64, true) { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(b) = st.brushes.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -303,7 +303,13 @@ pub fn gdip_get_texture_image(st: GdiplusCState, h: u64, out_va: u64) -> u32 nee
     GP_OK
 }
 
-pub fn gdip_get_texture_wrap_mode(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_texture_image(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        gdip_get_texture_image_io(st, h, out_va)
+    }
+}
+
+pub fn gdip_get_texture_wrap_mode(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !guest_buf_ok(out_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(b) = st.brushes.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -416,7 +422,7 @@ pub fn gdip_create_cached_bitmap(
     bitmap_h: u64,
     graphics_h: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true)
         || graphics_h == 0u64
@@ -577,7 +583,7 @@ pub fn gdip_get_image_thumbnail(
     out_va: u64,
     callback_va: u64,
     cb_data: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) || image_h == 0u64 { return GP_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_va, 0u64)

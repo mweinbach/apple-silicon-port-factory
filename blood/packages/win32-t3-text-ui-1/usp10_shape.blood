@@ -471,7 +471,7 @@ priv fn ot_features_read(
     props_va: u64,
     count_i: i32,
     chars: u64,
-) -> (Option<OtFeatures>, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> (Option<OtFeatures>, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if count_i < 0i32 || count_i.to_u64() > chars { return (.None, E_INVALIDARG) }
     let count = count_i.to_u64()
     if !guest_buffer(lengths_va, count, 4u64, false) || !guest_buffer(props_va, count, 8u64, false) {
@@ -481,15 +481,15 @@ priv fn ot_features_read(
     let end = 0u64
     let avail: u64 = 1u64 << 20u64
     for i in 0u64..count {
-        let len_i = port_guest_mem.GuestMemSys.rd_u32(lengths_va + i * 4u64).cast_signed()
+        let len_i = (win32_rt_base.rd_u32_io(lengths_va + i * 4u64) ?? 0u32).cast_signed()
         if len_i <= 0i32 || len_i.to_u64() > chars - end { return (.None, E_INVALIDARG) }
         end += len_i.to_u64()
-        let p = port_guest_mem.GuestMemSys.rd_u64(props_va + i * 8u64)
+        let p = win32_rt_base.rd_u64_io(props_va + i * 8u64) ?? 0u64
         let recs: Vec<(u32, u64)> = []
         if p != 0u64 {
             if !guest_buffer(p, 12u64, 1u64, false) { return (.None, E_INVALIDARG) }
-            let start_va = port_guest_mem.GuestMemSys.rd_u64(p)
-            let n_i = port_guest_mem.GuestMemSys.rd_u32(p + 8u64).cast_signed()
+            let start_va = win32_rt_base.rd_u64_io(p) ?? 0u64
+            let n_i = (win32_rt_base.rd_u32_io(p + 8u64) ?? 0u32).cast_signed()
             if n_i < 0i32 || n_i.to_u64() > 65535u64 { return (.None, E_INVALIDARG) }
             let n = n_i.to_u64()
             if !guest_buffer(start_va, n, 8u64, false) { return (.None, E_INVALIDARG) }
@@ -499,8 +499,8 @@ priv fn ot_features_read(
             let j = n
             while j > 0u64 {
                 j -= 1u64
-                let tag = port_guest_mem.GuestMemSys.rd_u32(start_va + j * 8u64)
-                let val = port_guest_mem.GuestMemSys.rd_u32(start_va + j * 8u64 + 4u64)
+                let tag = win32_rt_base.rd_u32_io(start_va + j * 8u64) ?? 0u32
+                let val = win32_rt_base.rd_u32_io(start_va + j * 8u64 + 4u64) ?? 0u32
                 if val > 0x7FFF_FFFFu32 { return (.None, E_INVALIDARG) }
                 if seen.insert(tag) && val != 0u32 {
                     recs.push((tag, val.to_u64()))
@@ -647,10 +647,10 @@ priv fn ot_gdef_classes_off(gdef: [u8]) -> Option<u64> {
 // Public Win64 entrypoints
 // ---------------------------------------------------------------------------
 
-pub fn usp_script_get_cmap(
+pub fn usp_script_get_cmap_io(
     mut st: Win32T3TextUi1State,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let hdc = rcx
     let psc = rdx
     let chars_va = r8
@@ -671,7 +671,7 @@ pub fn usp_script_get_cmap(
         let n = min_u64(1024u64, c_chars - at)
         block.clear()
         for i in 0u64..n {
-            let u = port_guest_mem.GuestMemSys.rd_u16(chars_va + (at + i) * 2u64)
+            let u = win32_rt_base.rd_u16_io(chars_va + (at + i) * 2u64) ?? 0u16
             block.push(if (dw_flags & SGCM_RTL) != 0u32 { usp_mirror_char(u) } else { u })
         }
         if at + n < c_chars && block[n - 1u64] >= 0xD800u16 && block[n - 1u64] <= 0xDBFFu16 {
@@ -681,17 +681,26 @@ pub fn usp_script_get_cmap(
         if mhr != S_OK { return mhr }
         if missing { result = S_FALSE }
         for i in 0u64..gs.len() {
-            port_guest_mem.GuestMemSys.wr_u16(out_va + (at + i) * 2u64, gs[i])
+            let _ = win32_rt_base.wr_u16_io(out_va + (at + i) * 2u64, gs[i])
         }
         at += n
     }
     result
 }
 
-pub fn usp_script_shape(
+pub fn usp_script_get_cmap(
     mut st: Win32T3TextUi1State,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        usp_script_get_cmap_io(mut st, rcx, rdx, r8, r9, rsp)
+    }
+}
+
+pub fn usp_script_shape_io(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let hdc = rcx
     let psc = rdx
     let chars_va = r8
@@ -716,30 +725,39 @@ pub fn usp_script_shape(
     }
     let (h, hr) = ensure_cache(mut st, hdc, psc)
     if hr != S_OK { return hr }
-    let word0 = port_guest_mem.GuestMemSys.rd_u16(psa)
-    let state = port_guest_mem.GuestMemSys.rd_u16(psa + 2u64)
+    let word0 = win32_rt_base.rd_u16_io(psa) ?? 0u16
+    let state = win32_rt_base.rd_u16_io(psa + 2u64) ?? 0u16
     let chars: Vec<u16> = Vec.with_capacity(c_chars)
-    for i in 0u64..c_chars { chars.push(port_guest_mem.GuestMemSys.rd_u16(chars_va + i * 2u64)) }
+    for i in 0u64..c_chars { chars.push(win32_rt_base.rd_u16_io(chars_va + i * 2u64) ?? 0u16) }
     let (glyphs, clust, vis, shr) = usp_shape_for_font(mut st, h, hdc, chars.view_of(), mut word0, state)
     if shr != S_OK { return shr }
     if glyphs.len() > c_max_i.to_u64() { return E_OUTOFMEMORY }
     if !guest_buffer(out_g, glyphs.len(), 2u64, true) || !guest_buffer(psva, glyphs.len(), 2u64, true) {
         return E_INVALIDARG
     }
-    port_guest_mem.GuestMemSys.wr_u16(psa, word0)
+    let _ = win32_rt_base.wr_u16_io(psa, word0)
     for i in 0u64..glyphs.len() {
-        port_guest_mem.GuestMemSys.wr_u16(out_g + i * 2u64, glyphs[i])
-        port_guest_mem.GuestMemSys.wr_u16(psva + i * 2u64, vis[i])
+        let _ = win32_rt_base.wr_u16_io(out_g + i * 2u64, glyphs[i])
+        let _ = win32_rt_base.wr_u16_io(psva + i * 2u64, vis[i])
     }
-    for i in 0u64..clust.len() { port_guest_mem.GuestMemSys.wr_u16(log_c + i * 2u64, clust[i]) }
-    port_guest_mem.GuestMemSys.wr_u32(pc_g, glyphs.len().to_u32())
+    for i in 0u64..clust.len() { let _ = win32_rt_base.wr_u16_io(log_c + i * 2u64, clust[i]) }
+    let _ = win32_rt_base.wr_u32_io(pc_g, glyphs.len().to_u32())
     S_OK
 }
 
-pub fn usp_script_shape_open_type(
+pub fn usp_script_shape(
     mut st: Win32T3TextUi1State,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        usp_script_shape_io(mut st, rcx, rdx, r8, r9, rsp)
+    }
+}
+
+pub fn usp_script_shape_open_type_io(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let hdc = rcx
     let psc = rdx
     let psa = r8
@@ -771,8 +789,8 @@ pub fn usp_script_shape_open_type(
     {
         return E_INVALIDARG
     }
-    let word0 = if psa != 0u64 { port_guest_mem.GuestMemSys.rd_u16(psa) } else { 0u16 }
-    let state = if psa != 0u64 { port_guest_mem.GuestMemSys.rd_u16(psa + 2u64) } else { 0u16 }
+    let word0 = if psa != 0u64 { (win32_rt_base.rd_u16_io(psa) ?? 0u16) } else { 0u16 }
+    let state = if psa != 0u64 { (win32_rt_base.rd_u16_io(psa + 2u64) ?? 0u16) } else { 0u16 }
     let script = if tag_script == 0u32 { script_ot_tag(sa_script(word0)) } else { tag_script }
     let (feat_opt, fhr) = ot_features_read(script, tag_lang, rc_chars, rp_props, c_ranges, c_chars)
     if fhr != S_OK { return fhr }
@@ -780,7 +798,7 @@ pub fn usp_script_shape_open_type(
     let (h, hr) = ensure_cache(mut st, hdc, psc)
     if hr != S_OK { return hr }
     let chars: Vec<u16> = Vec.with_capacity(c_chars)
-    for i in 0u64..c_chars { chars.push(port_guest_mem.GuestMemSys.rd_u16(chars_va + i * 2u64)) }
+    for i in 0u64..c_chars { chars.push(win32_rt_base.rd_u16_io(chars_va + i * 2u64) ?? 0u16) }
     let (glyphs, clust, vis, shr) = usp_shape_for_font(mut st, h, hdc, chars.view_of(), mut word0, state)
     if shr != S_OK { return shr }
     if ot_features_active(features) && !sa_f_no_glyph_index(word0) && (psa == 0u64 || sa_script(word0) != SCRIPT_UNDEFINED) {
@@ -811,24 +829,33 @@ pub fn usp_script_shape_open_type(
     if !guest_buffer(out_g, glyphs.len(), 2u64, true) || !guest_buffer(out_gp, glyphs.len(), 4u64, true) {
         return E_INVALIDARG
     }
-    if psa != 0u64 { port_guest_mem.GuestMemSys.wr_u16(psa, word0) }
+    if psa != 0u64 { let _ = win32_rt_base.wr_u16_io(psa, word0) }
     for i in 0u64..glyphs.len() {
-        port_guest_mem.GuestMemSys.wr_u16(out_g + i * 2u64, glyphs[i])
-        port_guest_mem.GuestMemSys.wr_u16(out_gp + i * 4u64, vis[i])
-        port_guest_mem.GuestMemSys.wr_u16(out_gp + i * 4u64 + 2u64, 0u16)
+        let _ = win32_rt_base.wr_u16_io(out_g + i * 2u64, glyphs[i])
+        let _ = win32_rt_base.wr_u16_io(out_gp + i * 4u64, vis[i])
+        let _ = win32_rt_base.wr_u16_io(out_gp + i * 4u64 + 2u64, 0u16)
     }
     for i in 0u64..c_chars {
         let c = clust[i]
-        port_guest_mem.GuestMemSys.wr_u16(log_c + i * 2u64, c)
+        let _ = win32_rt_base.wr_u16_io(log_c + i * 2u64, c)
         if p_cprops != 0u64 {
             let alone = !usp_is_combining_mark(chars[i].to_u32())
                 && (i == 0u64 || clust[i - 1u64] != c)
                 && (i + 1u64 == c_chars || clust[i + 1u64] != c)
-            port_guest_mem.GuestMemSys.wr_u16(p_cprops + i * 2u64, if alone { 1u16 } else { 0u16 })
+            let _ = win32_rt_base.wr_u16_io(p_cprops + i * 2u64, if alone { 1u16 } else { 0u16 })
         }
     }
-    port_guest_mem.GuestMemSys.wr_u32(pc_g, glyphs.len().to_u32())
+    let _ = win32_rt_base.wr_u32_io(pc_g, glyphs.len().to_u32())
     S_OK
+}
+
+pub fn usp_script_shape_open_type(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        usp_script_shape_open_type_io(mut st, rcx, rdx, r8, r9, rsp)
+    }
 }
 
 priv fn usp_place_run(
@@ -843,7 +870,7 @@ priv fn usp_place_run(
     p_abc: u64,
     has_adj: bool,
     adj: [[i32; 3]],
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let ng = glyphs.len()
     if pi_adv == 0u64 || !guest_buffer(pi_adv, ng, 4u64, true)
         || (p_goff != 0u64 && !guest_buffer(p_goff, ng, 8u64, true))
@@ -922,24 +949,24 @@ priv fn usp_place_run(
         {
             return E_FAIL
         }
-        port_guest_mem.GuestMemSys.wr_u32(p_abc + 0u64, left.to_i32().cast_unsigned())
-        port_guest_mem.GuestMemSys.wr_u32(p_abc + 4u64, span.to_u32())
-        port_guest_mem.GuestMemSys.wr_u32(p_abc + 8u64, c_val.to_i32().cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(p_abc + 0u64, left.to_i32().cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(p_abc + 4u64, span.to_u32())
+        let _ = win32_rt_base.wr_u32_io(p_abc + 8u64, c_val.to_i32().cast_unsigned())
     }
     for i in 0u64..ng {
-        port_guest_mem.GuestMemSys.wr_u32(pi_adv + i * 4u64, adv_out[i].cast_unsigned())
+        let _ = win32_rt_base.wr_u32_io(pi_adv + i * 4u64, adv_out[i].cast_unsigned())
         if p_goff != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u32(p_goff + i * 8u64, du_out[i].cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u32(p_goff + i * 8u64 + 4u64, dv_out[i].cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(p_goff + i * 8u64, du_out[i].cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(p_goff + i * 8u64 + 4u64, dv_out[i].cast_unsigned())
         }
     }
     S_OK
 }
 
-pub fn usp_script_place(
+pub fn usp_script_place_io(
     mut st: Win32T3TextUi1State,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let hdc = rcx
     let psc = rdx
     let glyphs_va = r8
@@ -956,21 +983,30 @@ pub fn usp_script_place(
     {
         return E_INVALIDARG
     }
-    let word0 = port_guest_mem.GuestMemSys.rd_u16(psa)
+    let word0 = win32_rt_base.rd_u16_io(psa) ?? 0u16
     let glyphs: Vec<u16> = Vec.with_capacity(ng)
     let vis: Vec<u16> = Vec.with_capacity(ng)
     for i in 0u64..ng {
-        glyphs.push(port_guest_mem.GuestMemSys.rd_u16(glyphs_va + i * 2u64))
-        vis.push(port_guest_mem.GuestMemSys.rd_u16(psva + i * 2u64))
+        glyphs.push(win32_rt_base.rd_u16_io(glyphs_va + i * 2u64) ?? 0u16)
+        vis.push(win32_rt_base.rd_u16_io(psva + i * 2u64) ?? 0u16)
     }
     let empty_adj: [[i32; 3]; 0] = []
     usp_place_run(mut st, hdc, psc, glyphs.view_of(), vis.view_of(), word0, pi_adv, p_goff, p_abc, false, empty_adj)
 }
 
-pub fn usp_script_place_open_type(
+pub fn usp_script_place(
     mut st: Win32T3TextUi1State,
     rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        usp_script_place_io(mut st, rcx, rdx, r8, r9, rsp)
+    }
+}
+
+pub fn usp_script_place_open_type_io(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let hdc = rcx
     let psc = rdx
     let psa = r8
@@ -1004,7 +1040,7 @@ pub fn usp_script_place_open_type(
     {
         return E_INVALIDARG
     }
-    let word0 = if psa != 0u64 { port_guest_mem.GuestMemSys.rd_u16(psa) } else { 0u16 }
+    let word0 = if psa != 0u64 { (win32_rt_base.rd_u16_io(psa) ?? 0u16) } else { 0u16 }
     let script = if tag_script == 0u32 { script_ot_tag(sa_script(word0)) } else { tag_script }
     let (feat_opt, fhr) = ot_features_read(script, lang, lengths, props, ranges, nc)
     if fhr != S_OK { return fhr }
@@ -1012,8 +1048,8 @@ pub fn usp_script_place_open_type(
     let glyphs: Vec<u16> = Vec.with_capacity(ng)
     let vis: Vec<u16> = Vec.with_capacity(ng)
     for i in 0u64..ng {
-        glyphs.push(port_guest_mem.GuestMemSys.rd_u16(glyphs_va + i * 2u64))
-        vis.push(port_guest_mem.GuestMemSys.rd_u16(gprops_va + i * 4u64))
+        glyphs.push(win32_rt_base.rd_u16_io(glyphs_va + i * 2u64) ?? 0u16)
+        vis.push(win32_rt_base.rd_u16_io(gprops_va + i * 4u64) ?? 0u16)
     }
     let has_adj = false
     let adj: Vec<[i32; 3]> = []
@@ -1027,8 +1063,8 @@ pub fn usp_script_place_open_type(
         let chars: Vec<u16> = Vec.with_capacity(nc)
         let clust: Vec<u16> = Vec.with_capacity(nc)
         for i in 0u64..nc {
-            chars.push(port_guest_mem.GuestMemSys.rd_u16(chars_va + i * 2u64))
-            clust.push(port_guest_mem.GuestMemSys.rd_u16(clust_va + i * 2u64))
+            chars.push(win32_rt_base.rd_u16_io(chars_va + i * 2u64) ?? 0u16)
+            clust.push(win32_rt_base.rd_u16_io(clust_va + i * 2u64) ?? 0u16)
         }
         let rtl = sa_f_rtl(word0) && !sa_f_logical_order(word0)
         let reverse = sa_f_rtl(word0) && sa_f_logical_order(word0)
@@ -1044,4 +1080,13 @@ pub fn usp_script_place_open_type(
         has_adj = true
     }
     usp_place_run(mut st, hdc, psc, glyphs.view_of(), vis.view_of(), word0, pi_adv, p_goff, p_abc, has_adj, adj.view_of())
+}
+
+pub fn usp_script_place_open_type(
+    mut st: Win32T3TextUi1State,
+    rcx: u64, rdx: u64, r8: u64, r9: u64, rsp: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        usp_script_place_open_type_io(mut st, rcx, rdx, r8, r9, rsp)
+    }
 }

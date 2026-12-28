@@ -213,7 +213,7 @@ pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.G
     let .Some(off) = checked_mul64(k, 8u64) else { return 0u64 }
     let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
     let .Some(va) = checked_add64(a.rsp, disp) else { return 0u64 }
-    guest_rd_u64(va) ?? 0u64
+    (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
 }
 
 /// Read Win64 argument `index` (`0..=3` from registers, `>= 4` from stack).
@@ -491,7 +491,7 @@ priv fn ensure_vtable(
     let bytes = slots.to_u64() * 8u64
     let .Some(va) = s.arena.alloc(bytes, 8u64) else { return 0u64 }
     for i in 0u32..slots {
-        let _ = guest_wr_u64(va + i.to_u64() * 8u64, vthunk_va(vt_base + i))
+        port_guest_mem.GuestMemSys.wr_u64(va + i.to_u64() * 8u64, vthunk_va(vt_base + i))
     }
     s.vtables[bank_idx] = va
     va
@@ -502,7 +502,7 @@ priv fn alloc_com_single(
     bank_idx: u64,
     vt_base: u32,
     slots: u32,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ensure_vtable(mut s, bank_idx, vt_base, slots)
     if vtbl == 0u64 { return .None }
     let va = alloc_guest_obj(mut s, 8u64)
@@ -522,7 +522,7 @@ priv fn alloc_com_dual(
     sec_bank: u64,
     sec_base: u32,
     sec_slots: u32,
-) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys } {
+) -> Option<(u32, u64)> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let pvt = ensure_vtable(mut s, pri_bank, pri_base, pri_slots)
     let svt = ensure_vtable(mut s, sec_bank, sec_base, sec_slots)
     if pvt == 0u64 || svt == 0u64 { return .None }
@@ -539,7 +539,7 @@ priv fn alloc_com_dual(
 priv fn alloc_guest_obj(
     mut s: WicExtState,
     bytes: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.destroyed { return 0u64 }
     let sz = if bytes == 0u64 { 8u64 } else { bytes }
     let va = (try s.heap.alloc(0u32, sz)).ok() ?? 0u64
@@ -559,7 +559,7 @@ priv fn free_guest_obj(mut s: WicExtState, va: u64) needs { port_guest_mem.Guest
 priv fn alloc_guest_buf(
     mut s: WicExtState,
     bytes: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.destroyed { return 0u64 }
     let sz = if bytes == 0u64 { 1u64 } else { bytes }
     if sz <= VM_BUF_THRESHOLD {

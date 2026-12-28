@@ -184,7 +184,7 @@ priv fn photo_handler_qi(
     base: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     if base == 0u64 || photo_find_handler(state.photo, base).is_none() { return E_INVALIDARG }
@@ -206,7 +206,7 @@ priv fn photo_init_with_stream(
     mut state: PrintImg2State,
     base: u64,
     stream_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if base == 0u64 || stream_va == 0u64 || photo_find_handler(state.photo, base).is_none() {
         return E_INVALIDARG
     }
@@ -274,7 +274,7 @@ priv fn photo_factory_qi(
     ptr: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     if photo_find_factory(state.photo, ptr).is_none() { return E_POINTER }
@@ -291,7 +291,7 @@ priv fn dispatch_photo_com(
     mut state: PrintImg2State,
     s: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if s < VT_PHOTO_PS_BASE {
         let slot = s - VT_PHOTO_CF_BASE
         return match slot {
@@ -388,7 +388,7 @@ priv fn dispatch_photo_export(
     mut state: PrintImg2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match id {
         0u32 => {
             let hr = if state.photo.active_objects == 0u32 && state.photo.server_locks == 0u32 {
@@ -654,7 +654,7 @@ priv fn wmp_qi(
     ppv_va: u64,
     iid1: port_bytes.Guid,
     iid2: port_bytes.Guid,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     if wmp_find_idx(state.wmp, ptr).is_none() { return E_POINTER }
@@ -671,7 +671,7 @@ priv fn wmp_dispatch_cf(
     mut state: PrintImg2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hresult_to_rax(wmp_qi(mut state, a.rcx, a.rdx, a.r8, IID_ICLASSFACTORY, IID_ICLASSFACTORY))
         1u64 => wmp_add_ref(mut state, a.rcx).to_u64()
@@ -707,7 +707,7 @@ priv fn wmp_dispatch_dec(
     mut state: PrintImg2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hresult_to_rax(wmp_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIC_BITMAP_DECODER, IID_IWIC_BITMAP_DECODER))
         1u64 => wmp_add_ref(mut state, a.rcx).to_u64()
@@ -791,7 +791,7 @@ priv fn wmp_dispatch_frm(
     mut state: PrintImg2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hresult_to_rax(wmp_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIC_BITMAP_SOURCE, IID_IWIC_BITMAP_FRAME_DECODE))
         1u64 => wmp_add_ref(mut state, a.rcx).to_u64()
@@ -841,7 +841,7 @@ priv fn wmp_dispatch_enc(
     mut state: PrintImg2State,
     slot: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => hresult_to_rax(wmp_qi(mut state, a.rcx, a.rdx, a.r8, IID_IWIC_BITMAP_ENCODER, IID_IWIC_BITMAP_ENCODER))
         1u64 => wmp_add_ref(mut state, a.rcx).to_u64()
@@ -876,7 +876,7 @@ priv fn dispatch_wmphoto_com(
     mut state: PrintImg2State,
     s: u64,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if s < VT_WMP_DEC_BASE {
         return wmp_dispatch_cf(mut state, s - VT_WMP_CF_BASE, a)
     }
@@ -893,7 +893,7 @@ priv fn dispatch_wmphoto_export(
     mut state: PrintImg2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match id {
         0u32 => {
             let hr = if state.wmp.active_objects == 0u32 && state.wmp.server_locks == 0u32 {

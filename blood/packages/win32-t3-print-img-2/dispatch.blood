@@ -10,7 +10,8 @@
 namespace win32_t3_print_img_2
 
 priv fn dispatch_winspool_lo(mut state: PrintImg2State, id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     match id {
         111u32 => .Some(i32_to_rax(spool_advanced_setup_dialog(mut state, a.rcx, a.rdx, a.r8, a.r9))) // ADVANCEDSETUPDIALOG
@@ -107,7 +108,8 @@ priv fn dispatch_winspool_lo(mut state: PrintImg2State, id: u32, a: Win64Args) -
 }
 
 priv fn dispatch_winspool_hi(mut state: PrintImg2State, id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     match id {
         200u32 => .Some(spool_enum_printer_data_ex(mut state, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64), true).to_u64()) // EnumPrinterDataExW
@@ -213,7 +215,8 @@ priv fn dispatch_winspool_hi(mut state: PrintImg2State, id: u32, a: Win64Args) -
 }
 
 priv fn dispatch_primary(mut state: PrintImg2State, id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let idx = id.to_u64()
     if idx < RANGE_LOCALUI_START {
@@ -250,7 +253,8 @@ priv fn dispatch_primary(mut state: PrintImg2State, id: u32, a: Win64Args) -> Op
 }
 
 priv fn dispatch_com_vtable(mut state: PrintImg2State, s: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     if s < VT_TWAIN_MEM_BASE {
         return .Some(dispatch_localui_cb(mut state, s - VT_LOCALUI_BASE, a))
@@ -275,12 +279,21 @@ priv fn dispatch_com_vtable(mut state: PrintImg2State, s: u64, a: Win64Args) -> 
 
 /// Dispatch `va` using `state`'s configured `(dispatch_base, dispatch_stride)`
 /// or internal COM/callback tokens, with caller-provided `PrintImg2Host`.
-pub fn dispatch_va_with_host(mut state: PrintImg2State, va: u64, args: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+pub fn dispatch_va_with_host_io(mut state: PrintImg2State, va: u64, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo,
 } {
     let base = state.dispatch_base
     let stride = state.dispatch_stride
-    dispatch_va_at_with_host(mut state, base, stride, va, args)
+    dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+}
+
+pub fn dispatch_va_with_host(mut state: PrintImg2State, va: u64, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch `va` with fail-closed `PrintImg2Host.Unavailable`.
@@ -293,11 +306,11 @@ pub fn dispatch_va(mut state: PrintImg2State, va: u64, args: Win64Args) -> Optio
 }
 
 /// Dispatch an opt-in `winspool.drv` replacement slot (`0..WINSPOOL_REPL_COUNT`).
-pub fn dispatch_winspool_replacement_slot(
+pub fn dispatch_winspool_replacement_slot_io(
     mut state: PrintImg2State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     .Some(match slot {
         0u32 => bool_to_rax(spool_get_default_printer_a(mut state, a.rcx, a.rdx))
@@ -313,15 +326,25 @@ pub fn dispatch_winspool_replacement_slot(
     })
 }
 
+pub fn dispatch_winspool_replacement_slot(
+    mut state: PrintImg2State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_winspool_replacement_slot_io(mut state, slot, a)
+    }
+}
+
 /// Dispatch at `(base, stride)` or internal COM/callback / opt-in `winspool.drv`
 /// replacement tokens with active `PrintImg2Host`.
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut state: PrintImg2State,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_primary(mut state, id, args)
@@ -330,9 +353,21 @@ pub fn dispatch_va_at_with_host(
         return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
     }
     if winspool_repl_slot_from_va(base, stride, va) is .Some(slot) {
-        return dispatch_winspool_replacement_slot(mut state, slot, args)
+        return dispatch_winspool_replacement_slot_io(mut state, slot, args)
     }
     .None
+}
+
+pub fn dispatch_va_at_with_host(
+    mut state: PrintImg2State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
 }
 
 /// Dispatch at `(base, stride)` with fail-closed `PrintImg2Host.Unavailable`.
@@ -351,26 +386,48 @@ pub fn dispatch_va_at(
 /// Dispatch primary export `id` (`0..296`) with XMM register arguments and active host.
 /// None of the 3 XMM-taking exports (`wiasSetValidListFloat`, `wiasSetValidRangeFloat`,
 /// `wiasWritePropFloat`) return in `xmm0` (all return `HRESULT` `E_NOTIMPL` in `rax`).
-pub fn dispatch_by_id_xmm_with_host(
+pub fn dispatch_by_id_xmm_with_host_io(
     mut state: PrintImg2State,
     id: u32,
     args: Win64Args,
     _xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     let .Some(rax) = dispatch_primary(mut state, id, args) else { return .None }
     .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
 }
 
+pub fn dispatch_by_id_xmm_with_host(
+    mut state: PrintImg2State,
+    id: u32,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_xmm_with_host_io(mut state, id, args, xmm)
+    }
+}
+
 /// Dispatch `va` with XMM register arguments and active `PrintImg2Host`.
-pub fn dispatch_va_xmm_with_host(
+pub fn dispatch_va_xmm_with_host_io(
     mut state: PrintImg2State,
     va: u64,
     args: Win64Args,
     _xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
-    let .Some(rax) = dispatch_va_with_host(mut state, va, args) else { return .None }
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
+    let .Some(rax) = dispatch_va_with_host_io(mut state, va, args) else { return .None }
     .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+}
+
+pub fn dispatch_va_xmm_with_host(
+    mut state: PrintImg2State,
+    va: u64,
+    args: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_xmm_with_host_io(mut state, va, args, xmm)
+    }
 }
 
 /// Dispatch `va` with XMM register arguments under `PrintImg2Host.Unavailable`.
@@ -386,11 +443,20 @@ pub fn dispatch_va_xmm(
 }
 
 /// Dispatch primary export `id` (`0..296`) with active `PrintImg2Host`.
-pub fn dispatch_by_id_with_host(mut state: PrintImg2State, id: u32, args: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+pub fn dispatch_by_id_with_host_io(mut state: PrintImg2State, id: u32, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo,
 } {
     if state.destroyed { return .None }
     dispatch_primary(mut state, id, args)
+}
+
+pub fn dispatch_by_id_with_host(mut state: PrintImg2State, id: u32, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, PrintImg2Host
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
 }
 
 /// Dispatch primary export `id` (`0..296`) with `PrintImg2Host.Unavailable`.
@@ -411,7 +477,7 @@ pub fn dispatch_by_dll_and_name_with_host(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
     if state.destroyed { return .None }
     let .Some(id) = export_id_by_dll_and_name(dll, name) else { return .None }
-    dispatch_primary(mut state, id, args)
+    dispatch_by_id_with_host(mut state, id, args)
 }
 
 /// Dispatch `(dll, name)` with `PrintImg2Host.Unavailable`.
@@ -432,7 +498,7 @@ pub fn dispatch_by_name_with_host(mut state: PrintImg2State, name: str, args: Wi
 } {
     if state.destroyed { return .None }
     let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_primary(mut state, id, args)
+    dispatch_by_id_with_host(mut state, id, args)
 }
 
 /// Dispatch the first export matching `name` with `PrintImg2Host.Unavailable`.

@@ -129,7 +129,7 @@ pub fn palette_nearest(pal: GpPalette, argb: u32) -> u64 {
 
 pub fn palette_read_guest(
     ptr: u64,
-) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     if !guest_buf_ok(ptr, 2u64, 4u64, false) {
         fail StatusErr { status: STATUS_INVALID_PARAMETER }
     }
@@ -148,7 +148,7 @@ pub fn palette_read_guest(
 pub fn palette_write_guest(
     pal: GpPalette,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     let n = pal.entries.len()
     if !guest_buf_ok(out_va, 2u64 + n, 4u64, true) {
         return STATUS_INVALID_PARAMETER
@@ -165,7 +165,7 @@ pub fn palette_write_guest(
 pub fn gdip_set_image_palette(
     image: u64,
     pal_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if image == 0u64 { return STATUS_INVALID_PARAMETER }
     let .Some(_) = GdiplusCoreHost.image_info(image) else { return STATUS_INVALID_PARAMETER }
@@ -314,7 +314,7 @@ pub fn palette_optimal(
     bitmap: u64,
     desired: u64,
     transparent: bool,
-) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     if desired < 2u64 || desired > 256u64 {
         fail StatusErr { status: STATUS_INVALID_PARAMETER }
     }
@@ -400,7 +400,7 @@ pub fn gdip_initialize_palette(
     desired: i32,
     transparent: i32,
     bitmap: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(palette_va, 2u64, 4u64, false) { return STATUS_INVALID_PARAMETER }
     let capacity = (guest_rd_u32(palette_va + 4u64) ?? 0u32).to_u64()

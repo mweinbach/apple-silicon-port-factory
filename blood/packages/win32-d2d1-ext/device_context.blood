@@ -20,7 +20,7 @@ priv fn dispatch_geom_realization(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .GeomRealization) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     if slot == 3u64 {
@@ -46,7 +46,7 @@ priv fn create_realization(
     stroke_w: f32,
     style_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(out_va)
     if out_va == 0u64 || geom_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(rt_fac) = rt_factory_va(st, rt_va) else { return win32_abi_core.E_POINTER }
@@ -80,7 +80,7 @@ priv fn create_realization(
     win32_abi_core.S_OK
 }
 
-priv fn dc_get_image_local_bounds(st: D2d1ExtState, rt_va: u64, img_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dc_get_image_local_bounds(st: D2d1ExtState, rt_va: u64, img_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(info) = bitmap_info(st, img_va) else { return win32_abi_core.E_INVALIDARG }
     let unit = rt_unit_mode(st, rt_va)
@@ -100,7 +100,7 @@ priv fn dispatch_dc_ext_slots(
     h: ComHandle,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(fac) = rt_factory_va(st, a.rcx) else { return ret_hr(win32_abi_core.E_POINTER) }
     match slot {
         57u64 => {
@@ -359,7 +359,7 @@ priv fn dispatch_dc_ext_slots(
 // ID2D1Device1 (12 slots) & ID2D1Factory2 (28 slots)
 // ---------------------------------------------------------------------------
 
-priv fn dev_create_dc(mut st: D2d1ExtState, dev_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+priv fn dev_create_dc(mut st: D2d1ExtState, dev_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(h) = com_resolve_kind(st, dev_va, .Device1) else { return win32_abi_core.E_POINTER }
     let fac = match st.slots[h.index.to_u64()].entry {
@@ -383,7 +383,7 @@ priv fn dispatch_device(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, a.rcx, .Device1) else { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     match slot {
@@ -432,7 +432,7 @@ priv fn dispatch_device(
     }
 }
 
-priv fn fac_create_device(mut st: D2d1ExtState, fac_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fac_create_device(mut st: D2d1ExtState, fac_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     if com_resolve_kind(st, fac_va, .Factory2).is_none() { return win32_abi_core.E_INVALIDARG }
     let .Some(dev_va) = com_alloc(mut st, .Device1(DeviceData {
@@ -453,7 +453,7 @@ priv fn fac_create_stroke_common(
     dashes_va: u64,
     dashes_count: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let dashes = match resolve_stroke_dashes(props.dash_style, dashes_va, dashes_count) {
         .Ok(d) => move d
         .Err(hr) => return hr
@@ -467,7 +467,7 @@ priv fn fac_create_stroke_common(
     win32_abi_core.S_OK
 }
 
-priv fn alloc_geom_com(mut st: D2d1ExtState, fac_va: u64, move kind: GeometryKind, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_geom_com(mut st: D2d1ExtState, fac_va: u64, move kind: GeometryKind, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(va) = com_alloc(mut st, .Geometry(GeometryData { factory_va: fac_va, kind: move kind })) else {
         return win32_abi_core.E_OUTOFMEMORY
     }
@@ -480,7 +480,7 @@ priv fn dispatch_factory(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if com_resolve_kind(st, a.rcx, .Factory2).is_none() { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     match slot {
@@ -650,7 +650,7 @@ priv fn dispatch_factory(
 /// `D2D1ComputeMaximumScaleFactor` — spectral norm (maximum singular value) of
 /// the upper-left 2x2 submatrix of `*matrix_va` (returns `0.0` if null).
 /// Evaluated in `f64` to avoid intermediate `f32` overflow/underflow.
-pub fn d2d1_compute_maximum_scale_factor(matrix_va: u64) -> f32 needs { port_guest_mem.GuestMemSys } {
+pub fn d2d1_compute_maximum_scale_factor(matrix_va: u64) -> f32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(m) = guest_rd_matrix(matrix_va) else { return 0.0f32 }
     let m11 = m.m11.to_f64()
     let m12 = m.m12.to_f64()
@@ -671,7 +671,7 @@ pub fn d2d1_create_factory(
     riid_va: u64,
     _options_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !guest_wr_u64(out_va, 0u64) { return win32_abi_core.E_POINTER }
     if factory_type != D2D1_FACTORY_TYPE_SINGLE_THREADED && factory_type != D2D1_FACTORY_TYPE_MULTI_THREADED {
         return win32_abi_core.E_INVALIDARG
@@ -694,7 +694,7 @@ pub fn d2d1_create_device(
     _dxgi_device_va: u64,
     props_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !guest_wr_u64(out_va, 0u64) { return win32_abi_core.E_POINTER }
     let factory_type = D2D1_FACTORY_TYPE_MULTI_THREADED
     if props_va != 0u64 {
@@ -720,7 +720,7 @@ pub fn d2d1_create_device_context(
     dxgi_surface_va: u64,
     props_va: u64,
     out_dc_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if out_dc_va == 0u64 || !guest_wr_u64(out_dc_va, 0u64) { return win32_abi_core.E_POINTER }
     let .Some(dev_slot) = heap_alloc(mut st, 8u64) else { return win32_abi_core.E_OUTOFMEMORY }
     let hr = d2d1_create_device(mut st, dxgi_surface_va, props_va, dev_slot)
@@ -754,7 +754,7 @@ pub fn d2d1_convert_color_space(
     src_space: u32,
     dst_space: u32,
     color_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out = if color_va == 0u64 || src_space == D2D1_COLOR_SPACE_CUSTOM || dst_space == D2D1_COLOR_SPACE_CUSTOM {
         D2dColorF.default()
     } else if guest_rd_color(color_va) is .Some(c) {

@@ -489,7 +489,7 @@ priv fn bcp_read_hstr(h: u64) -> Option<str> needs { TextUi2Host } {
     TextUi2Host.hstring_read(h)
 }
 
-priv fn bcp_write_hstr(s: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_write_hstr(s: str, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if s.is_empty() { return win32_abi_core.S_OK }
@@ -498,7 +498,7 @@ priv fn bcp_write_hstr(s: str, out_va: u64) -> i32 needs { port_guest_mem.GuestM
     win32_abi_core.S_OK
 }
 
-priv fn bcp_rd_multi_sz(addr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys } {
+priv fn bcp_rd_multi_sz(addr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<str> = Vec.new()
     if addr == 0u64 { return move out }
     let i = 0u64
@@ -521,7 +521,7 @@ priv fn bcp_rd_multi_sz(addr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSy
 // Exported bcp47langs.dll handlers
 // ---------------------------------------------------------------------------
 
-priv fn bcp_get_user_languages(mut st: TextUi2State, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_user_languages(mut st: TextUi2State, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     bcp_ensure_profile(mut st)
@@ -536,7 +536,7 @@ priv fn bcp_get_font_fallback_language_list(
     buf_len: u64,
     buf_va: u64,
     req_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if buf_len == 0u64 || buf_va == 0u64 || req_va == 0u64 { return win32_abi_core.E_INVALIDARG }
     let resolved = if guest_rd_wstr(lang_va, 4096u64) is .Some(raw) {
         let .Some(parsed) = parse_bcp47(raw) else { return win32_abi_core.E_INVALIDARG }
@@ -553,7 +553,7 @@ priv fn bcp_get_font_fallback_language_list(
     win32_abi_core.S_OK
 }
 
-priv fn bcp_get_nls_form(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_nls_form(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let raw = bcp_read_hstr(tag_h) ?? ""
@@ -566,7 +566,7 @@ priv fn bcp_get_distance_of_closest(
     list_va: u64,
     delim: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_f64(out_va, 0.0f64)
     let .Some(lang_s) = guest_rd_wstr(lang_va, 4096u64) else { return win32_abi_core.E_INVALIDARG }
@@ -590,7 +590,7 @@ priv fn bcp_get_distance_of_closest(
     if best > 0.0f64 { win32_abi_core.S_OK } else { HR_ERROR_NO_MATCH }
 }
 
-priv fn bcp_is_well_formed(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_is_well_formed(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let raw = bcp_read_hstr(tag_h) ?? ""
     let ok = parse_bcp47(raw).is_some()
@@ -598,7 +598,7 @@ priv fn bcp_is_well_formed(tag_h: u64, out_va: u64) -> i32 needs { port_guest_me
     win32_abi_core.S_OK
 }
 
-priv fn bcp_normalize(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_normalize(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let raw = bcp_read_hstr(tag_h) ?? ""
@@ -606,7 +606,7 @@ priv fn bcp_normalize(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.Gue
     bcp_write_hstr(bcp_normalized(p), out_va)
 }
 
-priv fn bcp_get_neutral_form(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_neutral_form(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let raw = bcp_read_hstr(tag_h) ?? ""
@@ -614,7 +614,7 @@ priv fn bcp_get_neutral_form(tag_h: u64, out_va: u64) -> i32 needs { port_guest_
     bcp_write_hstr(bcp_neutral_form(p), out_va)
 }
 
-priv fn bcp_get_iso_lang(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_iso_lang(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let raw = bcp_read_hstr(tag_h) ?? ""
@@ -622,7 +622,7 @@ priv fn bcp_get_iso_lang(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.
     bcp_write_hstr(p.language, out_va)
 }
 
-priv fn bcp_get_iso_script(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_iso_script(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let raw = bcp_read_hstr(tag_h) ?? ""
@@ -630,7 +630,7 @@ priv fn bcp_get_iso_script(tag_h: u64, out_va: u64) -> i32 needs { port_guest_me
     bcp_write_hstr(bcp_effective_script(p), out_va)
 }
 
-priv fn bcp_get_region(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_region(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let raw = bcp_read_hstr(tag_h) ?? ""
@@ -639,7 +639,7 @@ priv fn bcp_get_region(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.Gu
     bcp_write_hstr(reg, out_va)
 }
 
-priv fn bcp_get_distance(t1_h: u64, t2_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_distance(t1_h: u64, t2_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_f64(out_va, 0.0f64)
     let .Some(p1) = parse_bcp47(bcp_read_hstr(t1_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
@@ -648,21 +648,21 @@ priv fn bcp_get_distance(t1_h: u64, t2_h: u64, out_va: u64) -> i32 needs { port_
     win32_abi_core.S_OK
 }
 
-priv fn bcp_get_directionality(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_directionality(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
     let _ = guest_wr_u32(out_va, if bcp_is_rtl(p) { BCP_DIR_RTL } else { BCP_DIR_LTR })
     win32_abi_core.S_OK
 }
 
-priv fn bcp_get_abbrev(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_abbrev(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
     bcp_write_hstr(ascii_to_upper(p.language), out_va)
 }
 
-priv fn bcp_get_ext_singletons(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_ext_singletons(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
@@ -672,7 +672,7 @@ priv fn bcp_get_ext_singletons(tag_h: u64, out_va: u64) -> i32 needs { port_gues
     bcp_write_hstr((try b.to_str()).ok() ?? "", out_va)
 }
 
-priv fn bcp_get_ext_substring(tag_h: u64, singleton_u16: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_ext_substring(tag_h: u64, singleton_u16: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
@@ -690,7 +690,7 @@ priv fn bcp_get_ext_substring(tag_h: u64, singleton_u16: u16, out_va: u64) -> i3
     HR_ERROR_NO_MATCH
 }
 
-priv fn bcp_from_lcid(lcid: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_from_lcid(lcid: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(s) = TextUi2Host.nls_lcid_to_locale_name(lcid) else { return win32_abi_core.E_INVALIDARG }
@@ -698,7 +698,7 @@ priv fn bcp_from_lcid(lcid: u32, out_va: u64) -> i32 needs { port_guest_mem.Gues
     bcp_write_hstr(s, out_va)
 }
 
-priv fn bcp_buffer_from_lcid(lcid: u32, buf_va: u64, cap: u32, written_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_buffer_from_lcid(lcid: u32, buf_va: u64, cap: u32, written_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || cap == 0u32 { return win32_abi_core.E_INVALIDARG }
     let .Some(s) = TextUi2Host.nls_lcid_to_locale_name(lcid) else { return win32_abi_core.E_INVALIDARG }
     if s.is_empty() { return win32_abi_core.E_INVALIDARG }
@@ -710,7 +710,7 @@ priv fn bcp_buffer_from_lcid(lcid: u32, buf_va: u64, cap: u32, written_va: u64) 
     win32_abi_core.S_OK
 }
 
-priv fn bcp_lcid_from_bcp47(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_lcid_from_bcp47(tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(p) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
     let lcid = TextUi2Host.nls_locale_name_to_lcid(bcp_nls_form(p))
@@ -719,7 +719,7 @@ priv fn bcp_lcid_from_bcp47(tag_h: u64, out_va: u64) -> i32 needs { port_guest_m
     win32_abi_core.S_OK
 }
 
-priv fn bcp_is_transient_lcid(lcid: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn bcp_is_transient_lcid(lcid: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let tr = lcid == 0x1000u32 || (lcid >= 0x2000u32 && lcid <= 0x4C00u32)
     let _ = guest_wr_i32(out_va, if tr { win32_abi_core.TRUE } else { win32_abi_core.FALSE })
@@ -741,7 +741,7 @@ priv fn bcp_find_closest_in_list(target: Bcp47Tag, cands: Vec<str>) -> Option<st
     move best_tag
 }
 
-priv fn bcp_find_closest_language(tag_h: u64, cands_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_find_closest_language(tag_h: u64, cands_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(target) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
@@ -752,7 +752,7 @@ priv fn bcp_find_closest_language(tag_h: u64, cands_h: u64, delim: u16, out_va: 
     }
 }
 
-priv fn bcp_get_closest_user_language(mut st: TextUi2State, tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_closest_user_language(mut st: TextUi2State, tag_h: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(target) = parse_bcp47(bcp_read_hstr(tag_h) ?? "") else { return win32_abi_core.E_INVALIDARG }
@@ -764,7 +764,7 @@ priv fn bcp_get_closest_user_language(mut st: TextUi2State, tag_h: u64, out_va: 
     }
 }
 
-priv fn bcp_list_as_mui(in_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_list_as_mui(in_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let list = bcp_split_langs(bcp_read_hstr(in_h) ?? "", delim)
@@ -775,7 +775,7 @@ priv fn bcp_list_as_mui(in_h: u64, delim: u16, out_va: u64) -> i32 needs { port_
     bcp_write_hstr(bcp_join_langs(mapped, delim), out_va)
 }
 
-priv fn bcp_resolve_languages(pref_h: u64, avail_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_resolve_languages(pref_h: u64, avail_h: u64, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let pref = bcp_split_langs(bcp_read_hstr(pref_h) ?? "", delim)
@@ -814,7 +814,7 @@ priv fn bcp_set_opt_override(tag_h: u64, is_app: bool, mut st: TextUi2State) -> 
     win32_abi_core.S_OK
 }
 
-priv fn bcp_get_app_languages(mut st: TextUi2State, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn bcp_get_app_languages(mut st: TextUi2State, delim: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return win32_abi_core.E_POINTER }
     bcp_ensure_profile(mut st)
     let list: Vec<str> = match st.bcp_profile.app_override {

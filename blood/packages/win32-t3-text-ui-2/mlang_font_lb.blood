@@ -36,7 +36,7 @@ priv fn ml_char_codepages_mask(ch: u16) -> u32 needs { TextUi2Host } {
     mask
 }
 
-priv fn ml_fl_get_str_cps(src: u64, src_len: i32, prio: u32, cps_va: u64, ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_fl_get_str_cps(src: u64, src_len: i32, prio: u32, cps_va: u64, ret_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if (cps_va != 0u64 && !guest_writable(cps_va, 4u64)) || (ret_va != 0u64 && !guest_writable(ret_va, 4u64)) {
         return win32_abi_core.E_INVALIDARG
     }
@@ -157,7 +157,7 @@ priv fn ml_create_linked_font(
     .Ok(.Some(found))
 }
 
-priv fn ml_map_font(mut st: TextUi2State, hdc: u64, src: u64, cps: u32, ch_opt: Option<u16>, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_map_font(mut st: TextUi2State, hdc: u64, src: u64, cps: u32, ch_opt: Option<u16>, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if hdc == 0u64 || src == 0u64 { return win32_abi_core.E_FAIL }
     if out_va != 0u64 && !guest_writable(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
     if TextUi2Host.gdi_get_current_object(hdc, ML_OBJ_FONT) == 0u64
@@ -224,7 +224,7 @@ priv fn ml_fl_reset_mapping(mut st: TextUi2State) -> i32 needs { TextUi2Host } {
     res
 }
 
-priv fn ml_dispatch_fl(mut st: TextUi2State, is_fl2: bool, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dispatch_fl(mut st: TextUi2State, is_fl2: bool, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_face(st, a.rcx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
     let oid = fe.obj_id
     match slot {
@@ -432,7 +432,7 @@ priv fn ml_console_byte_pos(page: u32, bytes: [u8], units: [u16], end: u64) -> R
     if utf16_units_eq(dec.view_of(), pref.view_of()) { .Ok(pos) } else { .Err(win32_abi_core.E_FAIL) }
 }
 
-priv fn ml_dispatch_lb(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dispatch_lb(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_face(st, a.rcx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
     let oid = fe.obj_id
     match slot {

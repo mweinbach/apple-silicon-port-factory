@@ -82,7 +82,7 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            (try port_guest_mem.rd_u64(va)).ok() ?? 0u64
         }
     }
 }
@@ -548,25 +548,42 @@ pub fn GdipCoreState.destroy(mut s: GdipCoreState) needs { port_guest_mem.GuestM
 
 /// Commit any deferred save encoder and release any retained DirectDraw surface
 /// attached to `image`. Invoke from `GdipDisposeImage` before removing `image`.
-pub fn dispose_image_resources(
+pub fn dispose_image_resources_io(
     mut s: GdipCoreState,
     image: u64,
-) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if s.destroyed { return }
     save_dispose(mut s, image)
     dd_dispose(mut s, image)
 }
 
+pub fn dispose_image_resources(
+    mut s: GdipCoreState,
+    image: u64,
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispose_image_resources_io(mut s, image)
+    }
+}
+
 /// Clear all active encoders, DirectDraw surface references, recorders, and TS
 /// session state on `GdiplusShutdown`.
-pub fn clear_all_resources(
+pub fn clear_all_resources_io(
     mut s: GdipCoreState,
-) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if s.destroyed { return }
     save_clear(mut s)
     dd_clear(mut s)
     recording_clear_all(mut s)
     ts_clear(mut s)
+}
+
+pub fn clear_all_resources(
+    mut s: GdipCoreState,
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        clear_all_resources_io(mut s)
+    }
 }
 
 /// Return global `DataPtr` exports owned by `win32_gdiplus_core` (always empty).
@@ -579,7 +596,7 @@ priv fn alloc_scratch(mut s: GdipCoreState, bytes: u64) -> Option<u64> needs { p
     let need = if bytes == 0u64 { 8u64 } else { bytes }
     let va = (try s.heap.alloc(0u32, need)).ok() ?? 0u64
     if va == 0u64 { return .None }
-    let _ = guest_zero(va, need)
+    port_guest_mem.GuestMemSys.zero(va, need)
     .Some(va)
 }
 
@@ -796,117 +813,97 @@ pub fn is_valid_guest_span(addr: u64, len: u64) -> bool {
 
 /// Check guest range `[addr, addr + count * elem_size)` (non-null, no overflow,
 /// and approved by `GdiplusCoreHost.check_guest_range` when wired).
-pub fn guest_buf_ok(addr: u64, count: u64, elem_size: u64, write: bool) -> bool needs { GdiplusCoreHost } {
+pub fn guest_buf_ok(addr: u64, count: u64, elem_size: u64, write: bool) -> bool needs { GdiplusCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return false }
     let .Some(total) = checked_mul64(count, elem_size) else { return false }
     if total == 0u64 { return true }
     if checked_add64(addr, total - 1u64).is_none() { return false }
-    match GdiplusCoreHost.check_guest_range(addr, total, write) {
-        .Some(ok) => ok
-        .None => true
+    if GdiplusCoreHost.check_guest_range(addr, total, write) is .Some(false) {
+        return false
     }
+    win32_rt_base.GuestIo.probe(addr, total, write)
 }
 
-pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+pub fn guest_rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 2u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+    win32_rt_base.rd_u16_io(addr)
 }
 
-pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 4u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+    win32_rt_base.rd_u32_io(addr)
 }
 
-pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     .Some(guest_rd_u32(addr)?.cast_signed())
 }
 
-pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+    win32_rt_base.rd_u64_io(addr)
 }
 
-pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     .Some(std.f32.from_bits(guest_rd_u32(addr)?))
 }
 
-pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 4u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
-    true
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, v.cast_unsigned())
 }
 
-pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 8u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
-    true
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, std.f32.to_bits(v))
 }
 
-pub fn guest_zero(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_zero(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, len) { return false }
-    if len > 0u64 {
-        port_guest_mem.GuestMemSys.zero(addr, len)
-    }
-    true
+    win32_rt_base.zero_io(addr, len)
 }
 
-pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_bytes(addr: u64, src: [u8]) -> bool needs { win32_rt_base.GuestIo } {
     let n = src.len()
     if !is_valid_guest_span(addr, n) { return false }
-    if n > 0u64 {
-        port_guest_mem.GuestMemSys.write_from(addr, src, n)
-    }
-    true
+    win32_rt_base.write_bytes_io(addr, src)
 }
 
-pub fn guest_read_into(addr: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn guest_read_into(addr: u64, mut dst: [u8]) -> bool needs { GdiplusCoreHost, win32_rt_base.GuestIo } {
     let n = dst.len()
     if n == 0u64 { return true }
     if !guest_buf_ok(addr, n, 1u64, false) { return false }
-    port_guest_mem.GuestMemSys.read_into(addr, mut dst, n)
-    true
+    win32_rt_base.GuestIo.read_into(addr, mut dst)
 }
 
-pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn guest_read_vec(addr: u64, len: u64) -> Option<Vec<u8>> needs { GdiplusCoreHost, win32_rt_base.GuestIo } {
     if len > MAX_OWNED_BYTES { return .None }
     if len == 0u64 { return .Some(Vec.new()) }
     if !guest_buf_ok(addr, len, 1u64, false) { return .None }
-    let buf: Vec<u8> = Vec.with_capacity(len)
-    for _ in 0u64..len {
-        buf.push(0u8)
-    }
-    port_guest_mem.GuestMemSys.read_into(addr, mut buf.items.slice_mut(0u64, len), len)
-    .Some(move buf)
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-pub fn guest_rd_guid(addr: u64) -> Option<[u8; 16]> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn guest_rd_guid(addr: u64) -> Option<[u8; 16]> needs { GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !guest_buf_ok(addr, 16u64, 1u64, false) { return .None }
     let out = [0u8; 16]
-    for i in 0u64..16u64 {
-        out[i] = port_guest_mem.GuestMemSys.rd_u8(addr + i)
-    }
+    if !win32_rt_base.GuestIo.read_into(addr, mut out) { return .None }
     .Some(out)
 }
 
-pub fn guest_wr_guid(addr: u64, g: [u8; 16]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_wr_guid(addr: u64, g: [u8; 16]) -> bool needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, 16u64) { return false }
-    for i in 0u64..16u64 {
-        port_guest_mem.GuestMemSys.wr_u8(addr + i, g[i])
-    }
-    true
+    win32_rt_base.GuestIo.write_from(addr, g)
 }
 
 /// Add a signed 32-bit offset (`step * count`) to a 64-bit guest address without overflow.

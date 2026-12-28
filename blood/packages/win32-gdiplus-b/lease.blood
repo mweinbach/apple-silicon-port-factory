@@ -37,7 +37,7 @@ priv fn run_enum_unlocked(
     callback: u64,
     context: u64,
     attrs: u64,
-) -> GdiplusBUnlockedResult needs { port_guest_mem.GuestMemSys, GdiplusBHost, GdiplusBStateLease } {
+) -> GdiplusBUnlockedResult needs { port_guest_mem.GuestMemSys, GdiplusBHost, GdiplusBStateLease, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Handled(GP_GDIPLUS_NOT_INITIALIZED.to_u64()) }
     if !GdiplusBHost.is_valid_callback(callback) { return .Handled(GP_INVALID_PARAMETER.to_u64()) }
     let .Some(g) = GdiplusBHost.graphics_get(graphics) else { return .Handled(GP_INVALID_PARAMETER.to_u64()) }
@@ -107,17 +107,17 @@ priv enum CoordKind {
     Int
 }
 
-priv fn rd_dest_pt(va: u64, ck: CoordKind) -> EnumDest needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+priv fn rd_dest_pt(va: u64, ck: CoordKind) -> EnumDest needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if ck == .Int { .Origin(point_to_f(rd_point(va)?)) } else { .Origin(rd_pointf(va)?) }
 }
 
-priv fn rd_dest_rect(va: u64, ck: CoordKind) -> EnumDest needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+priv fn rd_dest_rect(va: u64, ck: CoordKind) -> EnumDest needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     let r = if ck == .Int { rect_to_f(rd_rect(va)?) } else { rd_rectf(va)? }
     let cs = rect_corners(r)
     .Points(cs[0u64], cs[1u64], cs[2u64])
 }
 
-priv fn rd_src_rect(va: u64, unit: u32, ck: CoordKind) -> EnumSource needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+priv fn rd_src_rect(va: u64, unit: u32, ck: CoordKind) -> EnumSource needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     let sr = if ck == .Int { rect_to_f(rd_rect(va)?) } else { rd_rectf(va)? }
     .Rect(sr, unit)
 }
@@ -125,7 +125,7 @@ priv fn rd_src_rect(va: u64, unit: u32, ck: CoordKind) -> EnumSource needs { por
 priv fn dispatch_enum_id_unlocked(
     id: u32,
     a: Win64Args,
-) -> GdiplusBUnlockedResult needs { port_guest_mem.GuestMemSys, GdiplusBHost, GdiplusBStateLease } {
+) -> GdiplusBUnlockedResult needs { port_guest_mem.GuestMemSys, GdiplusBHost, GdiplusBStateLease, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return .Handled(GP_GDIPLUS_NOT_INITIALIZED.to_u64()) }
     let ck: CoordKind = if (id & 1u32) != 0u32 { .Int } else { .Float }
     let is_int = ck == .Int
@@ -163,13 +163,14 @@ priv fn dispatch_enum_id_unlocked(
 
 /// Dispatch all 12 `GdipEnumerateMetafile*` exports without holding
 /// `GdiplusBState` across guest callbacks.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> GdiplusBUnlockedResult needs {
     port_guest_mem.GuestMemSys,
     GdiplusBHost,
     GdiplusBStateLease,
+    win32_rt_base.GuestIo,
 } {
     let .Some(id) = export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) else {
         return .Fallback
@@ -178,4 +179,17 @@ pub fn try_dispatch_unlocked(
         return dispatch_enum_id_unlocked(id, a)
     }
     .Fallback
+}
+
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> GdiplusBUnlockedResult needs {
+    port_guest_mem.GuestMemSys,
+    GdiplusBHost,
+    GdiplusBStateLease,
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

@@ -90,7 +90,8 @@ priv fn ws_fwd_i32(op: SpoolerOp, a: Win64Args, n: u64) -> u64 needs {
 // ---------------------------------------------------------------------------
 
 priv fn localmon_open_port_w(mut state: PrintImgState, name_va: u64, ph_port_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if ph_port_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(port_name) = read_nonempty_wide_opt(name_va, 1024u64) else {
@@ -114,12 +115,13 @@ priv fn localmon_open_port_w(mut state: PrintImgState, name_va: u64, ph_port_va:
 }
 
 priv fn localmon_start_doc_port(mut state: PrintImgState, h_port: u64, p_doc_info: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let out_file: Option<str> = if p_doc_info == 0u64 {
         .None
     } else if valid_range(p_doc_info, 24u64, false) {
-        let p_out = port_guest_mem.GuestMemSys.rd_u64(p_doc_info + 8u64)
+        let p_out = win32_rt_base.rd_u64_io(p_doc_info + 8u64) ?? 0u64
         read_nonempty_wide_opt(p_out, 1024u64)
     } else {
         .None
@@ -143,7 +145,7 @@ priv fn localmon_write_port(
     buf_va: u64,
     cb_buf: u32,
     pcb_written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if pcb_written_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let _ = guest_wr_u32(pcb_written_va, 0u32)
     if cb_buf > 0u32 && (buf_va == 0u64 || !valid_range(buf_va, cb_buf.to_u64(), false)) {
@@ -153,7 +155,7 @@ priv fn localmon_write_port(
         return fail_bool(ERROR_INVALID_HANDLE)
     }
     for i in 0u64..cb_buf.to_u64() {
-        port.buf.push(port_guest_mem.GuestMemSys.rd_u8(buf_va + i))
+        port.buf.push(win32_rt_base.rd_u8_io(buf_va + i) ?? 0u8)
     }
     state.lmon_ports.insert(h_port, move port)
     let _ = guest_wr_u32(pcb_written_va, cb_buf)
@@ -193,7 +195,7 @@ priv fn localmon_xcv_open_port(
     name_va: u64,
     granted_access: u32,
     ph_xcv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if ph_xcv_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let target = read_wide_z_opt(name_va, 1024u64) ?? ""
     let id = lmon_alloc_id(mut state)
@@ -203,7 +205,8 @@ priv fn localmon_xcv_open_port(
 }
 
 priv fn localmon_xcv_data_port(state: PrintImgState, a: Win64Args) -> u32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let h_xcv = a.rcx
     let data_name_va = a.rdx
@@ -214,7 +217,8 @@ priv fn localmon_xcv_data_port(state: PrintImgState, a: Win64Args) -> u32 needs 
 }
 
 priv fn dispatch_localmon(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => ws_fwd_bool(.EnumPortsW, a, 6u64)
@@ -232,7 +236,8 @@ priv fn dispatch_localmon(mut state: PrintImgState, slot: u64, a: Win64Args) -> 
 }
 
 priv fn op_initialize_print_monitor(mut state: PrintImgState, regroot_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if read_nonempty_wide_opt(regroot_va, 1024u64).is_none() {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -250,7 +255,8 @@ priv fn op_initialize_print_monitor(mut state: PrintImgState, regroot_va: u64) -
 // ---------------------------------------------------------------------------
 
 priv fn op_spl_get_printer_driver_ex(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let srv_maj = a.arg(8u64)
     let srv_min = a.arg(9u64)
@@ -272,7 +278,8 @@ priv fn op_delete_printer_data_default(mut state: PrintImgState, printer: u64, v
 }
 
 priv fn op_spl_delete_printer_key(printer: u64, key_name_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(key) = read_nonempty_wide_opt(key_name_va, 1024u64) else {
         return ERROR_INVALID_PARAMETER
@@ -281,7 +288,8 @@ priv fn op_spl_delete_printer_key(printer: u64, key_name_va: u64) -> u32 needs {
 }
 
 priv fn op_initialize_print_providor(prov_va: u64, cb_prov: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if prov_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let copy_len = if cb_prov.to_u64() < PRINTPROVIDOR_SIZE_BYTES {
@@ -299,13 +307,14 @@ priv fn op_initialize_print_providor(prov_va: u64, cb_prov: u32) -> i32 needs {
         tmp.push_u64_le(ptr)
     }
     for i in 0u64..copy_len {
-        port_guest_mem.GuestMemSys.wr_u8(prov_va + i, tmp[i])
+        let _ = win32_rt_base.wr_u8_io(prov_va + i, tmp[i])
     }
     TRUE_VAL
 }
 
 priv fn dispatch_providor(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => ws_fwd_bool(.OpenPrinterW, a, 3u64)
@@ -398,19 +407,21 @@ priv fn dispatch_providor(mut state: PrintImgState, slot: u64, a: Win64Args) -> 
 // ---------------------------------------------------------------------------
 
 priv fn op_spl_create_spooler(mut state: PrintImgState) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let ph = priv_alloc_zero(mut state, 8u64)
     if ph == 0u64 { return 0u64 }
     let v: Vec<u64> = [0u64, ph, 0u64]
     let ok = ws_bool(.OpenPrinterW, v.view_of())
-    let h = port_guest_mem.GuestMemSys.rd_u64(ph)
+    let h = win32_rt_base.rd_u64_io(ph) ?? 0u64
     priv_free(mut state, ph)
     if ok != FALSE_VAL { h } else { 0u64 }
 }
 
 priv fn op_spl_monitor_is_installed(monitor_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(name) = read_nonempty_wide_opt(monitor_va, 1024u64) else { return FALSE_VAL }
     bool_to_i32(PrintImgHost.spooler_monitor_exists(name))
@@ -423,7 +434,7 @@ priv fn op_spl_get_driver_dir(env: u64, buf: u64, cb_buf: u32, pcb_needed: u64) 
     ws_bool(.GetPrinterDriverDirectoryW, v.view_of())
 }
 
-priv fn op_spl_get_printer_extra(pp_extra: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_spl_get_printer_extra(pp_extra: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_extra)
     TRUE_VAL
 }

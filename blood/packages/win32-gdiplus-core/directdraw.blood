@@ -90,14 +90,14 @@ priv struct DdSurfaceDesc2 {
 }
 
 /// Release any retained `IDirectDrawSurface7` attached to `image`.
-pub fn dd_dispose(mut s: GdipCoreState, image: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn dd_dispose(mut s: GdipCoreState, image: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if s.dd_surfaces.remove(image) is .Some(surf) {
         com_release(surf)
     }
 }
 
 /// Release all retained `IDirectDrawSurface7` references on shutdown.
-pub fn dd_clear(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn dd_clear(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     let keys = s.dd_surfaces.keys_view()
     let list: Vec<u64> = Vec.with_capacity(keys.len())
     for i in 0u64..keys.len() { list.push(keys[i]) }
@@ -115,7 +115,7 @@ priv fn dd_invoke(
     b: u64,
     c: u64,
     d: u64,
-) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     let hr = com_invoke5(obj, slot, a, b, c, d)?.cast_unsigned()
     match hr {
         0u32 => ()
@@ -132,7 +132,7 @@ priv fn dd_invoke(
     }
 }
 
-priv fn dd_verify_release(obj: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+priv fn dd_verify_release(obj: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     if obj == 0u64 { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
     let _ = com_method_target(obj, DD_SLOT_RELEASE)?
 }
@@ -400,7 +400,7 @@ pub fn dxt_pixel_bgra(code: u32, src: [u8], blk_off: u64, blk_len: u64, texel: u
     [f32_to_u8_unit(cb), f32_to_u8_unit(cg), f32_to_u8_unit(cr), alpha]
 }
 
-priv fn dd_fourcc_copy(desc: DdSurfaceDesc2) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+priv fn dd_fourcc_copy(desc: DdSurfaceDesc2) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     let p = desc.pf
     let code = p.four_cc
     let w = desc.width.to_u64()
@@ -541,7 +541,7 @@ priv fn dd_fourcc_copy(desc: DdSurfaceDesc2) -> NewBitmapSpec needs { port_guest
     }
 }
 
-priv fn dd_copy_pixels(desc: DdSurfaceDesc2) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+priv fn dd_copy_pixels(desc: DdSurfaceDesc2) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     if desc.size != DDSURFACEDESC2_SIZE || (desc.flags & DDSD_REQUIRED) != DDSD_REQUIRED
         || desc.surface == 0u64 || desc.width == 0u32 || desc.height == 0u32
     {
@@ -604,7 +604,7 @@ priv fn dd_read_palette(
     mut s: GdipCoreState,
     surface: u64,
     bits: u32,
-) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> GpPalette needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     let expected = match bits {
         1u32 => DDPCAPS_1BIT
         2u32 => DDPCAPS_2BIT
@@ -657,7 +657,7 @@ priv fn dd_read_palette(
     }
 }
 
-priv fn dd_read_desc2(va: u64) -> DdSurfaceDesc2 needs { port_guest_mem.GuestMemSys } {
+priv fn dd_read_desc2(va: u64) -> DdSurfaceDesc2 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     DdSurfaceDesc2 {
         size: guest_rd_u32(va) ?? 0u32
         flags: guest_rd_u32(va + 4u64) ?? 0u32
@@ -681,7 +681,7 @@ priv fn dd_read_desc2(va: u64) -> DdSurfaceDesc2 needs { port_guest_mem.GuestMem
 priv fn dd_snapshot(
     mut s: GdipCoreState,
     surface: u64,
-) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> NewBitmapSpec needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     let _ = com_method_target(surface, DD_SLOT_UNLOCK)?
     let .Some(desc_va) = alloc_scratch(mut s, DDSURFACEDESC2_SIZE.to_u64()) else {
         fail StatusErr { status: STATUS_OUT_OF_MEMORY }
@@ -718,7 +718,7 @@ pub fn gdip_create_bitmap_from_directdraw_surface(
     mut s: GdipCoreState,
     surface: u64,
     bitmap_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(bitmap_out, 1u64, 8u64, true) { return STATUS_INVALID_PARAMETER }
     let _ = guest_wr_u64(bitmap_out, 0u64)

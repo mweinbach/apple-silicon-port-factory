@@ -101,16 +101,16 @@ priv fn cpsui_string(id: u32) -> Option<str> {
     }
 }
 
-priv fn cps_write_info(va: u64, info: CpsInfoBuf) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u16(va + 0u64, PROPSHEETUI_INFO_SIZE)
-    port_guest_mem.GuestMemSys.wr_u16(va + 2u64, info.version)
-    port_guest_mem.GuestMemSys.wr_u16(va + 4u64, info.flags)
-    port_guest_mem.GuestMemSys.wr_u16(va + 6u64, info.reason)
-    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, info.hcps)
-    port_guest_mem.GuestMemSys.wr_u64(va + 16u64, info.pfn)
-    port_guest_mem.GuestMemSys.wr_u64(va + 24u64, info.lparam_init)
-    port_guest_mem.GuestMemSys.wr_u64(va + 32u64, info.user_data)
-    port_guest_mem.GuestMemSys.wr_u64(va + 40u64, info.result)
+priv fn cps_write_info(va: u64, info: CpsInfoBuf) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u16_io(va + 0u64, PROPSHEETUI_INFO_SIZE)
+    let _ = win32_rt_base.wr_u16_io(va + 2u64, info.version)
+    let _ = win32_rt_base.wr_u16_io(va + 4u64, info.flags)
+    let _ = win32_rt_base.wr_u16_io(va + 6u64, info.reason)
+    let _ = win32_rt_base.wr_u64_io(va + 8u64, info.hcps)
+    let _ = win32_rt_base.wr_u64_io(va + 16u64, info.pfn)
+    let _ = win32_rt_base.wr_u64_io(va + 24u64, info.lparam_init)
+    let _ = win32_rt_base.wr_u64_io(va + 32u64, info.user_data)
+    let _ = win32_rt_base.wr_u64_io(va + 40u64, info.result)
 }
 
 priv fn cps_invoke_pfn(
@@ -118,7 +118,7 @@ priv fn cps_invoke_pfn(
     func_va: u64,
     info: CpsInfoBuf,
     lparam: u64,
-) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> (i32, u64, u64) needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if func_va == 0u64 {
         return (0i32, info.user_data, info.result)
     }
@@ -129,8 +129,8 @@ priv fn cps_invoke_pfn(
     cps_write_info(va, info)
     let args: Vec<u64> = [va, lparam]
     let raw = PrintImgHost.call_guest(func_va, args.view_of()) ?? 0u64
-    let ud = port_guest_mem.GuestMemSys.rd_u64(va + 32u64)
-    let res = port_guest_mem.GuestMemSys.rd_u64(va + 40u64)
+    let ud = win32_rt_base.rd_u64_io(va + 32u64) ?? 0u64
+    let res = win32_rt_base.rd_u64_io(va + 40u64) ?? 0u64
     priv_free(mut state, va)
     (low_u32(raw).cast_signed(), ud, res)
 }
@@ -142,7 +142,7 @@ priv fn cps_callback(
     func: u32,
     lparam1: u64,
     lparam2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     match func {
         CPSFUNC_ADD_HPROPSHEETPAGE | CPSFUNC_ADD_PROPSHEETPAGEA | CPSFUNC_ADD_PROPSHEETPAGEW => {
             if lparam1 == 0u64 { return 0u64 }
@@ -293,7 +293,7 @@ priv fn cps_callback(
             if n > 0u64 {
                 if !valid_range(pb, n, true) { return 0u64 }
                 for i in 0u64..n {
-                    port_guest_mem.GuestMemSys.wr_u8(pb + i, data[i])
+                    let _ = win32_rt_base.wr_u8_io(pb + i, data[i])
                 }
             }
             n
@@ -309,7 +309,7 @@ priv fn run_common_propsheet_ui(
     lparam: u64,
     res_va: u64,
     unicode: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if callback == 0u64 {
         set_last_error(0u32)
         return ERR_CPSUI_GETLASTERROR
@@ -348,8 +348,8 @@ priv fn run_common_propsheet_ui(
     if init_ret > 0i32 {
         let hdr_va = priv_alloc_zero(mut state, 40u64)
         if hdr_va != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u16(hdr_va, PROPSHEETUI_INFO_HEADER_SIZE)
-            port_guest_mem.GuestMemSys.wr_u64(hdr_va + 16u64, hwnd)
+            let _ = win32_rt_base.wr_u16_io(hdr_va, PROPSHEETUI_INFO_HEADER_SIZE)
+            let _ = win32_rt_base.wr_u64_io(hdr_va + 16u64, hwnd)
             info.reason = PROPSHEETUI_REASON_GET_INFO_HEADER
             let (hdr_ret, ud2, res2) = cps_invoke_pfn(mut state, callback, info, hdr_va)
             priv_free(mut state, hdr_va)
@@ -413,7 +413,7 @@ priv fn op_common_property_sheet_ui_a(
     callback: u64,
     lparam: u64,
     res_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if callback == 0u64 { return CPSUI_CANCEL }
     run_common_propsheet_ui(mut state, hwnd, callback, lparam, res_va, false)
 }
@@ -424,7 +424,7 @@ priv fn op_common_property_sheet_ui_w(
     callback: u64,
     lparam: u64,
     res_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     run_common_propsheet_ui(mut state, hwnd, callback, lparam, res_va, true)
 }
 

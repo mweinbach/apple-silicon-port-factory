@@ -103,7 +103,7 @@ priv fn find_dialog_publish_u(
     id: u32,
     hwnd: u64,
     action: u32,
-) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = Win32T3TextUi1StateLease.take() else { return }
     let snap: Option<(FindReplaceReq, bool, bool, u64, u32, u32)> = if find_idx_by_id(st0, id) is .Some(idx) {
         if action == FR_DIALOGTERM {
@@ -150,8 +150,8 @@ priv fn find_dialog_publish_u(
     }
     if !find_bytes.is_empty() { let _ = guest_write_bytes(req.find_va, find_bytes.view_of()) }
     if !repl_bytes.is_empty() { let _ = guest_write_bytes(req.replace_va, repl_bytes.view_of()) }
-    let cur_flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
-    port_guest_mem.GuestMemSys.wr_u32(flags_va, (cur_flags & bitnot32(FR_MASK)) | choices | action)
+    let cur_flags = win32_rt_base.rd_u32_io(flags_va) ?? 0u32
+    let _ = win32_rt_base.wr_u32_io(flags_va, (cur_flags & bitnot32(FR_MASK)) | choices | action)
     if action == 0u32 {
         let _ = Win32T3TextUi1Host.user32_send_message_w(req.owner, help_msg, hwnd, original_va.cast_signed())
     } else {
@@ -165,7 +165,7 @@ priv fn find_dialog_command_u(
     hwnd: u64,
     ctrl_id: i32,
     notification: u16,
-) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     if notification == EN_CHANGE && ctrl_id == EDT1 {
         find_update_buttons(hwnd, replace)
         return
@@ -190,7 +190,7 @@ priv fn comdlg_find_proc_u(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || !Win32T3TextUi1Host.can_invoke_guest_hooks() {
         return .Handled(0u64)
     }
@@ -269,7 +269,7 @@ priv fn comdlg_find_show_u(
     original_va: u64,
     wide: bool,
     replace: bool,
-) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease } {
+) -> TextUi1UnlockedResult needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, Win32T3TextUi1StateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = Win32T3TextUi1StateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         Win32T3TextUi1StateLease.put(move st0)
@@ -281,7 +281,7 @@ priv fn comdlg_find_show_u(
     Win32T3TextUi1Host.set_commdlg_extended_error(0u32)
 
     if !is_accessible(original_va, 4u64, false) { return find_finish_err_u(CDERR_INITIALIZATION) }
-    if port_guest_mem.GuestMemSys.rd_u32(original_va).to_u64() != FINDREPLACE_SIZE {
+    if (win32_rt_base.rd_u32_io(original_va) ?? 0u32).to_u64() != FINDREPLACE_SIZE {
         return find_finish_err_u(CDERR_STRUCTSIZE)
     }
     if !is_accessible(original_va, FINDREPLACE_SIZE, false) || !is_accessible(original_va + 0x18u64, 4u64, true) {

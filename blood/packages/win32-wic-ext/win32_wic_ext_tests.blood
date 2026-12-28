@@ -214,7 +214,7 @@ priv layer MockWicHost(move sh: std.sync.Shared<std.sync.Mutex<MockWicState>>): 
     }
 }
 
-priv fn make_stack_args(mut s: WicExtState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn make_stack_args(mut s: WicExtState, vals: [u64]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sp = alloc_guest_obj(mut s, 0x20u64 + vals.len() * 8u64)
     assert sp != 0u64
     for i in 0u64..vals.len() {
@@ -223,7 +223,7 @@ priv fn make_stack_args(mut s: WicExtState, vals: [u64]) -> u64 needs { port_gue
     sp
 }
 
-priv fn alloc_mock_com_obj(mut s: WicExtState, slots: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_mock_com_obj(mut s: WicExtState, slots: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = alloc_guest_obj(mut s, slots * 8u64)
     assert vtbl != 0u64
     for i in 0u64..slots {
@@ -246,7 +246,7 @@ priv fn test_call_com(
     a5: u64,
     a6: u64,
     a7: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = guest_rd_u64(obj) ?? 0u64
     let method = guest_rd_u64(vtbl + slot * 8u64) ?? 0u64
     let sp = make_stack_args(mut s, [a4, a5, a6, a7])
@@ -255,7 +255,7 @@ priv fn test_call_com(
     low_i32(r)
 }
 
-priv fn test_write_wstr(mut s: WicExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn test_write_wstr(mut s: WicExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = win32_rt_base.utf16_code_unit_len(text) + 1u64
     let va = alloc_guest_obj(mut s, units * 2u64)
     assert va != 0u64
@@ -356,7 +356,7 @@ test "registration, band bounds, zero overlap with win32-d2d, and idempotent des
         assert reg.resolve_name(DLL_WINDOWSCODECS, d)? == .FnPtr(0xFFFF_4000_0D00_0000u64)
     }
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()?
         assert data_exports(s).is_empty()
         assert !s.is_destroyed()
@@ -369,7 +369,7 @@ test "registration, band bounds, zero overlap with win32-d2d, and idempotent des
 }
 
 test "proxy forwarding, float-bridged XMM, 8-arg proxy, WriteSource rect normalization, and Dll entrypoints" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()?
         assert dispatch_by_name(mut s, "DllCanUnloadNow", Win64Args.zero()) == .Some(hr_to_rax(S_FALSE))
         assert dispatch_by_name(mut s, "DllRegisterServer", Win64Args.zero()) == .Some(hr_to_rax(S_OK))
@@ -511,7 +511,7 @@ test "BMP, PNG (RGBA, RGB48, RGBA64, indexed), and DDS BC1 codec round-trips" {
 }
 
 test "COM factory, dual-interface QI, encoder/decoder PNG pipeline, converter, scaler, flip-rotator, clipper, color transform" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()?
         let out = alloc_guest_obj(mut s, 64u64)
         let iid_buf = out + 32u64
@@ -647,7 +647,7 @@ test "COM factory, dual-interface QI, encoder/decoder PNG pipeline, converter, s
 }
 
 test "palette, color context, component info, enumerator, metadata match, DDS QI, and host hooks" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()?
         let out = alloc_guest_obj(mut s, 64u64)
         let gbuf = out + 32u64
@@ -841,7 +841,7 @@ test "ICO decode, RLE8 BMP, HDR f16/f32 conversion, and scaler interpolation mod
 }
 
 test "streams, substreams, encoder format conversion proxy, context dispatch, and destroy_with_host cleanup" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()?
         let out = alloc_guest_obj(mut s, 64u64)
         let gbuf = out + 32u64

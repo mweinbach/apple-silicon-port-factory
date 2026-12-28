@@ -64,21 +64,21 @@ priv fn rib_bytes20_eq(a: [u8; 20], b: [u8; 20]) -> bool {
     true
 }
 
-priv fn rib_rd20(addr: u64) -> Option<[u8; 20]> needs { port_guest_mem.GuestMemSys } {
+priv fn rib_rd20(addr: u64) -> Option<[u8; 20]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 20u64) { return .None }
     let out: [u8; 20] = [0u8; 20]
     for i in 0u64..20u64 { out[i] = guest_rd_u8(addr + i)? }
     .Some(out)
 }
 
-priv fn rib_rd24(addr: u64) -> Option<[u8; 24]> needs { port_guest_mem.GuestMemSys } {
+priv fn rib_rd24(addr: u64) -> Option<[u8; 24]> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return .None }
     let out: [u8; 24] = [0u8; 24]
     for i in 0u64..24u64 { out[i] = guest_rd_u8(addr + i)? }
     .Some(out)
 }
 
-priv fn rib_wr24(addr: u64, v: [u8; 24]) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn rib_wr24(addr: u64, v: [u8; 24]) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !guest_span_ok(addr, 24u64) { return false }
     for i in 0u64..24u64 {
         if !guest_wr_u8(addr + i, v[i]) { return false }
@@ -88,7 +88,7 @@ priv fn rib_wr24(addr: u64, v: [u8; 24]) -> bool needs { port_guest_mem.GuestMem
 
 // --- IUIRibbon (6 slots) ---
 
-priv fn rib_view_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn rib_view_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -108,7 +108,7 @@ priv fn rib_view_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn rib_view_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rib_view_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_VIEW) else { return 0u32 }
     let .Some(o) = st.rib_views.remove(fe.obj_id) else { return 0u32 }
     if o.refs <= 1u32 {
@@ -121,7 +121,7 @@ priv fn rib_view_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port
     nr
 }
 
-priv fn rib_dispatch_view(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+priv fn rib_dispatch_view(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(rib_view_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(rib_view_add_ref(mut st, a.rcx))
@@ -140,7 +140,7 @@ priv fn rib_dispatch_view(mut st: TextUi2State, slot: u64, a: Win64Args) -> Disp
 
 // --- IUIFramework (12 slots) ---
 
-priv fn rib_fw_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn rib_fw_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -161,7 +161,7 @@ priv fn rib_fw_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn rib_fw_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn rib_fw_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_FW) else { return 0u32 }
     let .Some(o) = st.rib_fws.remove(fe.obj_id) else { return 0u32 }
     if o.refs <= 1u32 {
@@ -177,7 +177,7 @@ priv fn rib_fw_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_g
     nr
 }
 
-priv fn rib_dispatch_fw(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn rib_dispatch_fw(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(rib_fw_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(rib_fw_add_ref(mut st, a.rcx))
@@ -292,7 +292,7 @@ priv fn rib_img_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn rib_dispatch_img(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn rib_dispatch_img(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if a.r8 == 0u64 { return ret_hr(win32_abi_core.E_POINTER) }
@@ -330,7 +330,7 @@ priv fn rib_dispatch_img(mut st: TextUi2State, slot: u64, a: Win64Args) -> Dispa
     }
 }
 
-priv fn rib_ifb_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn rib_ifb_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -350,7 +350,7 @@ priv fn rib_ifb_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn rib_ifb_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rib_ifb_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_IFB) else { return 0u32 }
     let .Some(o) = st.rib_ifbs.remove(fe.obj_id) else { return 0u32 }
     if o.refs <= 1u32 {
@@ -363,7 +363,7 @@ priv fn rib_ifb_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_
     nr
 }
 
-priv fn rib_dispatch_ifb(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+priv fn rib_dispatch_ifb(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(rib_ifb_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(rib_ifb_add_ref(mut st, a.rcx))
@@ -387,7 +387,7 @@ priv fn rib_dispatch_ifb(mut st: TextUi2State, slot: u64, a: Win64Args) -> Dispa
 
 // --- IClassFactory & DLL Exports ---
 
-priv fn rib_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn rib_cf_qi(mut st: TextUi2State, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = guest_rd_guid(riid_va) else { return win32_abi_core.E_POINTER }
@@ -407,7 +407,7 @@ priv fn rib_cf_add_ref(mut st: TextUi2State, this_va: u64) -> u32 {
     nr
 }
 
-priv fn rib_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn rib_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_kind(st, this_va, CK_RIB_CF) else { return 0u32 }
     let .Some(o) = st.rib_cfs.remove(fe.obj_id) else { return 0u32 }
     if o.refs <= 1u32 {
@@ -420,7 +420,7 @@ priv fn rib_cf_release(mut st: TextUi2State, this_va: u64) -> u32 needs { port_g
     nr
 }
 
-priv fn rib_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn rib_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(rib_cf_qi(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(rib_cf_add_ref(mut st, a.rcx))
@@ -461,7 +461,7 @@ priv fn rib_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return win32_abi_core.CLASS_E_CLASSNOTAVAILABLE }

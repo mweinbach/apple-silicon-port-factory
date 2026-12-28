@@ -203,7 +203,7 @@ priv fn ml_rfc_info(e: MlRfcEntry, lcid: u32, display_lang: str) -> Option<MlRfc
     .Some(MlRfcInfo { lcid, tag, locale_units: move trimmed })
 }
 
-priv fn ml_wr_rfc1766info(dst_va: u64, info: MlRfcInfo) needs { port_guest_mem.GuestMemSys } {
+priv fn ml_wr_rfc1766info(dst_va: u64, info: MlRfcInfo) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero_bytes(dst_va, SIZEOF_RFC1766INFO)
     let _ = guest_wr_u32(dst_va + 0u64, info.lcid)
     ml_wr_wbuf(dst_va + 4u64, MAX_RFC1766_NAME, info.tag)
@@ -250,7 +250,7 @@ priv fn ml_lcid_from_rfc1766_str(mut st: TextUi2State, tag: str) -> Option<u32> 
     match exact_lcid { .Some(v) => .Some(v), .None => neutral }
 }
 
-priv fn ml_write_rfc1766(mut st: TextUi2State, lcid: u32, dst: u64, cap: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_write_rfc1766(mut st: TextUi2State, lcid: u32, dst: u64, cap: i32, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if dst == 0u64 || cap <= 0i32 { return win32_abi_core.E_INVALIDARG }
     let .Some(entry) = ml_rfc_from_lcid(mut st, lcid) else { return win32_abi_core.E_FAIL }
     let tag = ml_rfc_tag(entry, lcid)
@@ -265,7 +265,7 @@ priv fn ml_write_rfc1766(mut st: TextUi2State, lcid: u32, dst: u64, cap: i32, wi
     if written > tag.len() { win32_abi_core.S_OK } else { win32_abi_core.E_INVALIDARG }
 }
 
-priv fn ml_read_rfc1766(mut st: TextUi2State, out_va: u64, src: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_read_rfc1766(mut st: TextUi2State, out_va: u64, src: u64, wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if src == 0u64 || !guest_writable(out_va, 4u64) { return win32_abi_core.E_INVALIDARG }
     let elem_sz = if wide { 2u64 } else { 1u64 }
     let buf = std.bytes.Bytes.with_capacity(MAX_RFC1766_NAME)
@@ -553,7 +553,7 @@ priv fn ml_is_convert_available(src: u32, dst: u32) -> i32 needs { TextUi2Host }
     win32_abi_core.S_FALSE
 }
 
-priv fn ml_checked_text_len_u8(ptr: u64, req: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_checked_text_len_u8(ptr: u64, req: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if req < -1i32 { return .None }
     if req >= 0i32 {
         let n = req.to_u64()
@@ -571,7 +571,7 @@ priv fn ml_checked_text_len_u8(ptr: u64, req: i32) -> Option<u64> needs { port_g
     .None
 }
 
-priv fn ml_checked_text_len_u16(ptr: u64, req: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_checked_text_len_u16(ptr: u64, req: i32) -> Option<u64> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if req < -1i32 { return .None }
     if req >= 0i32 {
         let n = req.to_u64()
@@ -591,14 +591,14 @@ priv fn ml_checked_text_len_u16(ptr: u64, req: i32) -> Option<u64> needs { port_
     .None
 }
 
-priv fn ml_rd_wide_units(ptr: u64, req: i32) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_rd_wide_units(ptr: u64, req: i32) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let n = ml_checked_text_len_u16(ptr, req)?
     let out: Vec<u16> = Vec.with_capacity(n)
     for i in 0u64..n { out.push(guest_rd_u16(ptr + i * 2u64)?) }
     .Some(move out)
 }
 
-priv fn ml_rd_wstr_bounded(ptr: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_rd_wstr_bounded(ptr: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if ptr <= 0xFFFFu64 { return "" }
     let out: Vec<u16> = Vec.new()
     for i in 0u64..max_u {
@@ -611,7 +611,7 @@ priv fn ml_rd_wstr_bounded(ptr: u64, max_u: u64) -> str needs { port_guest_mem.G
     ""
 }
 
-priv fn ml_copy_utf16_stream(src: u64, dst: u64, bytes: u64, swap: bool) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn ml_copy_utf16_stream(src: u64, dst: u64, bytes: u64, swap: bool) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(buf) = guest_rd_bytes(src, bytes) else { return false }
     if swap {
         let i = 0u64
@@ -625,7 +625,7 @@ priv fn ml_copy_utf16_stream(src: u64, dst: u64, bytes: u64, swap: bool) -> bool
     guest_wr_bytes(dst, buf.view_of())
 }
 
-priv fn ml_counts_valid(pc_src: u64, pc_dst: u64) -> bool needs { TextUi2Host } {
+priv fn ml_counts_valid(pc_src: u64, pc_dst: u64) -> bool needs { TextUi2Host, win32_rt_base.GuestIo } {
     (pc_src == 0u64 || guest_writable(pc_src, 4u64)) && (pc_dst == 0u64 || guest_writable(pc_dst, 4u64))
 }
 
@@ -669,7 +669,7 @@ priv fn ml_convert_mb_to_unicode(
     pc_src: u64,
     p_dst: u64,
     pc_dst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if pc_dst == 0u64 || !ml_counts_valid(pc_src, pc_dst) { return win32_abi_core.E_FAIL }
     let req = if pc_src == 0u64 { -1i32 } else { guest_rd_i32(pc_src) ?? 0i32 }
     let cap = if p_dst == 0u64 { 0i32 } else { guest_rd_i32(pc_dst) ?? 0i32 }
@@ -722,7 +722,7 @@ priv fn ml_nls_flags(opts: MlEncodeOpts, cp: u32) -> u32 {
     }
 }
 
-priv fn ml_prepare_encode(cp: u32, units: [u16], opts: MlEncodeOpts) -> Result<Option<Vec<u16>>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_prepare_encode(cp: u32, units: [u16], opts: MlEncodeOpts) -> Result<Option<Vec<u16>>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let custom = (opts.flags & MLCONVCHARF_USEDEFCHAR) != 0u32 && opts.fallback_va != 0u64
     if cp == CP_UNICODE || cp == CP_UTF16BE || cp == CP_UTF7 || cp == CP_UTF8
         || (!custom && (opts.flags & (MLCONVCHARF_NCR_ENTITIZE | MLCONVCHARF_NAME_ENTITIZE)) == 0u32)
@@ -837,7 +837,7 @@ priv fn ml_utf7_direct(u: u16) -> bool {
         || b == ':' || b == '?'
 }
 
-priv fn ml_utf7_write_partial(units: [u16], p_dst: u64, cap: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn ml_utf7_write_partial(units: [u16], p_dst: u64, cap: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
     let pos: u64 = 0u64
     let i: u64 = 0u64
@@ -885,7 +885,7 @@ priv fn ml_utf7_write_partial(units: [u16], p_dst: u64, cap: u64) needs { port_g
     }
 }
 
-priv fn ml_encode_inet_fail(pc_src: u64, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ml_encode_inet_fail(pc_src: u64, hr: i32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pc_src != 0u64 { let _ = guest_wr_i32(pc_src, 0i32) }
     hr
 }
@@ -897,7 +897,7 @@ priv fn ml_encode_inet(
     p_dst: u64,
     pc_dst: u64,
     opts: MlEncodeOpts,
-) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if pc_dst == 0u64 { return win32_abi_core.S_OK }
     if !ml_counts_valid(pc_src, pc_dst) { return win32_abi_core.E_FAIL }
     let req = if pc_src == 0u64 { -1i32 } else { guest_rd_i32(pc_src) ?? 0i32 }
@@ -976,7 +976,7 @@ priv fn ml_convert_inet(
     p_dst: u64,
     pc_dst: u64,
     opts: MlEncodeOpts,
-) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !ml_counts_valid(pc_src, pc_dst) { return win32_abi_core.E_FAIL }
     if src_enc == CP_UNICODE {
         if pc_src == 0u64 || (guest_rd_i32(pc_src) ?? 0i32) == -1i32 {
@@ -1034,7 +1034,7 @@ priv fn ml_convert_inet(
 
 // --- IStream helpers ---
 
-priv fn ml_read_stream_bytes(mut st: TextUi2State, stream: u64, limit_opt: Option<u64>) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_read_stream_bytes(mut st: TextUi2State, stream: u64, limit_opt: Option<u64>) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !any_com_slot_ok(st, stream, 3u64) { return .Err(win32_abi_core.E_INVALIDARG) }
     if limit_opt is .Some(n) { if n > ML_STREAM_LIMIT { return .Err(win32_abi_core.E_INVALIDARG) } }
     let .Some(chunk_va) = heap_alloc(mut st, 8196u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
@@ -1066,7 +1066,7 @@ priv fn ml_read_stream_bytes(mut st: TextUi2State, stream: u64, limit_opt: Optio
     match err_hr { .Some(hr) => .Err(hr), .None => .Ok(move out) }
 }
 
-priv fn ml_read_all_istream(mut st: TextUi2State, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_read_all_istream(mut st: TextUi2State, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !any_com_slot_ok(st, stream, 12u64) { return .Err(win32_abi_core.E_INVALIDARG) }
     let .Some(stat_va) = heap_alloc(mut st, 80u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
     let _ = guest_zero_bytes(stat_va, 80u64)
@@ -1079,7 +1079,7 @@ priv fn ml_read_all_istream(mut st: TextUi2State, stream: u64) -> Result<Vec<u8>
     ml_read_stream_bytes(mut st, stream, .Some(cb_size))
 }
 
-priv fn ml_probe_istream(mut st: TextUi2State, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_probe_istream(mut st: TextUi2State, stream: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !any_com_slot_ok(st, stream, 5u64) { return .Err(win32_abi_core.E_INVALIDARG) }
     let .Some(pos_va) = heap_alloc(mut st, 8u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
     let _ = guest_wr_u64(pos_va, 0u64)
@@ -1101,7 +1101,7 @@ priv fn ml_probe_istream(mut st: TextUi2State, stream: u64) -> Result<Vec<u8>, i
     }
 }
 
-priv fn ml_write_all_istream(mut st: TextUi2State, stream: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_write_all_istream(mut st: TextUi2State, stream: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !any_com_slot_ok(st, stream, 4u64) { return win32_abi_core.E_INVALIDARG }
     let .Some(buf_va) = heap_alloc(mut st, 8196u64) else { return win32_abi_core.E_OUTOFMEMORY }
     let act_va = buf_va + 8192u64
@@ -1307,7 +1307,7 @@ priv fn ml_detect_encoding_bytes(data: [u8], flags: u32, pref: u32, cap: u64) ->
     .Ok(move out)
 }
 
-priv fn ml_publish_detection(res: [MlDetectRec], out_va: u64, cnt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_publish_detection(res: [MlDetectRec], out_va: u64, cnt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(cnt_va, 4u64) || (res.len() > 0u64 && !guest_writable(out_va, res.len() * SIZEOF_DETECTENCODINGINFO)) {
         return win32_abi_core.E_INVALIDARG
     }

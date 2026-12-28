@@ -64,7 +64,7 @@ priv fn save_params_setting(p: SaveParams, codec_id: u32) -> SaveSetting fails {
 
 priv fn save_params_read(
     ptr: u64,
-) -> SaveParams needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> SaveParams needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     let out = SaveParams.default()
     if ptr == 0u64 { return out }
     if !guest_buf_ok(ptr, 4u64, 1u64, false) { fail StatusErr { status: STATUS_INVALID_PARAMETER } }
@@ -136,7 +136,7 @@ pub struct ActiveEncoder {
     pub setting: SaveSetting
 }
 
-priv fn save_sink_close(sink: SaveSink) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+priv fn save_sink_close(sink: SaveSink) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     match sink {
         .File(fid) => GdiplusCoreHost.file_close(fid)
         .Stream(stream) => com_release(stream)
@@ -167,7 +167,7 @@ priv fn validate_encoding_frame(frame: HostEncodingFrame, setting: SaveSetting) 
 pub fn save_direct_encode(
     image: u64,
     codec_id: u32,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     if codec_id != CODEC_PNG && codec_id != CODEC_BMP { return .None }
     let img = match GdiplusCoreHost.image_snapshot(image) {
         .Bitmap(snap) => move snap
@@ -293,7 +293,7 @@ priv fn save_single_image(
     image: u64,
     codec_id: u32,
     setting: SaveSetting,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     let indexed: Option<Vec<u8>> = if setting.kind == SETTING_TIFF && (setting.tiff_compression == 3u16 || setting.tiff_compression == 4u16) {
         .None
     } else if setting.kind == SETTING_TIFF {
@@ -327,7 +327,7 @@ priv fn save_open_file(win_path: str) -> u32 needs { GdiplusCoreHost } fails { S
 priv fn encoder_finish(
     mut s: GdipCoreState,
     move enc: ActiveEncoder,
-) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     let sink = enc.sink
     let data_res = try {
         match enc.pages {
@@ -353,14 +353,14 @@ priv fn encoder_finish(
 }
 
 /// Commit any unfinished deferred save attached to `image`.
-pub fn save_dispose(mut s: GdipCoreState, image: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn save_dispose(mut s: GdipCoreState, image: u64) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if s.encoders.remove(image) is .Some(enc) {
         let _ = (try encoder_finish(mut s, move enc)).is_ok()
     }
 }
 
 /// Discard all active deferred encoders on `GdiplusShutdown` (closing sinks without committing).
-pub fn save_clear(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+pub fn save_clear(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     let keys = s.encoders.keys_view()
     let list: Vec<u64> = Vec.with_capacity(keys.len())
     for i in 0u64..keys.len() { list.push(keys[i]) }
@@ -372,13 +372,13 @@ pub fn save_clear(mut s: GdipCoreState) needs { port_guest_mem.GuestMemSys, Gdip
 }
 
 /// Begin an immediate or deferred (`EncoderValueMultiFrame`) save for `image`.
-pub fn save_begin(
+pub fn save_begin_io(
     mut s: GdipCoreState,
     image: u64,
     dest: SaveDestination,
     codec_id: u32,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     let res = try {
         let params = save_params_read(params_va)?
         save_dispose(mut s, image)
@@ -445,12 +445,24 @@ pub fn save_begin(
     }
 }
 
+pub fn save_begin(
+    mut s: GdipCoreState,
+    image: u64,
+    dest: SaveDestination,
+    codec_id: u32,
+    params_va: u64,
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        save_begin_io(mut s, image, dest, codec_id, params_va)
+    }
+}
+
 /// `GpStatus GdipSaveAdd(GpImage *image, GDIPCONST EncoderParameters *encoderParams)`.
 pub fn gdip_save_add(
     mut s: GdipCoreState,
     image: u64,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     gdip_save_add_image(mut s, image, image, params_va)
 }
 
@@ -460,7 +472,7 @@ pub fn gdip_save_add_image(
     image: u64,
     additional: u64,
     params_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if params_va == 0u64 || !GdiplusCoreHost.image_exists(image) || !GdiplusCoreHost.image_exists(additional) {
         return STATUS_INVALID_PARAMETER

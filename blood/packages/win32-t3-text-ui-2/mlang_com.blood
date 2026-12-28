@@ -94,7 +94,7 @@ priv fn ml_clone_rfc_vec(v: Vec<MlRfcInfo>) -> Vec<MlRfcInfo> {
 
 // --- Enumerators (7 slots: QI, AddRef, Release, Clone, Next, Reset, Skip) ---
 
-priv fn ml_enum_check_next(total: u64, pos: u64, req: u32, out_va: u64, fetched_va: u64, elem_sz: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_enum_check_next(total: u64, pos: u64, req: u32, out_va: u64, fetched_va: u64, elem_sz: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if fetched_va == 0u64 { return .Err(win32_abi_core.S_FALSE) }
     if !guest_writable(fetched_va, 4u64) { return .Err(win32_abi_core.E_INVALIDARG) }
     let _ = guest_wr_u32(fetched_va, 0u32)
@@ -113,7 +113,7 @@ priv fn ml_enum_skip_calc(total: u64, pos: u64, req: u32) -> Option<u64> {
     if end <= total { .Some(end) } else { .None }
 }
 
-priv fn ml_create_enum_cp(mut st: TextUi2State, flags: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn ml_create_enum_cp(mut st: TextUi2State, flags: u32) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let eff = if flags == 0u32 { MIMECONTF_MIME_LATEST } else { flags }
     let items: Vec<u64> = Vec.new()
     for ci in 0u64..MLANG_CP_COUNT {
@@ -125,7 +125,7 @@ priv fn ml_create_enum_cp(mut st: TextUi2State, flags: u32) -> Option<u64> needs
     .Some(f)
 }
 
-priv fn ml_dispatch_enum_cp(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dispatch_enum_cp(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !guest_writable(a.r8, 8u64) { return ret_hr(win32_abi_core.E_POINTER) }
@@ -209,7 +209,7 @@ priv fn ml_dispatch_enum_cp(mut st: TextUi2State, slot: u64, a: Win64Args) -> Di
     }
 }
 
-priv fn ml_create_enum_rfc(mut st: TextUi2State, lang: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_create_enum_rfc(mut st: TextUi2State, lang: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
     let dlang = ml_rfc_language(mut st, lang)
     let tbl = ml_rfc_table(mut st)
@@ -227,7 +227,7 @@ priv fn ml_create_enum_rfc(mut st: TextUi2State, lang: u16, out_va: u64) -> i32 
     win32_abi_core.S_OK
 }
 
-priv fn ml_dispatch_enum_rfc(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dispatch_enum_rfc(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !guest_writable(a.r8, 8u64) { return ret_hr(win32_abi_core.E_POINTER) }
@@ -309,7 +309,7 @@ priv fn ml_dispatch_enum_rfc(mut st: TextUi2State, slot: u64, a: Win64Args) -> D
     }
 }
 
-priv fn ml_dispatch_enum_script(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dispatch_enum_script(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !guest_writable(a.r8, 8u64) { return ret_hr(win32_abi_core.E_POINTER) }
@@ -385,7 +385,7 @@ priv fn ml_dispatch_enum_script(mut st: TextUi2State, slot: u64, a: Win64Args) -
 
 // --- IMLangConvertCharset (10 slots) ---
 
-priv fn ml_cc_create(mut st: TextUi2State) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn ml_cc_create(mut st: TextUi2State) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let f = com_alloc_face(mut st, CK_ML_CC, id, 0u8)?
     st.ml_ccs.insert(id, MlCcObj { refs: 1u32, face_va: f })
@@ -393,7 +393,7 @@ priv fn ml_cc_create(mut st: TextUi2State) -> Option<u64> needs { port_guest_mem
     .Some(f)
 }
 
-priv fn ml_cc_jpn_source(o: MlCcObj, src: u64, sz_va: u64) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_cc_jpn_source(o: MlCcObj, src: u64, sz_va: u64) -> Result<Option<u32>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let check = o.source == 50932u32 || ((o.properties & MLCONVCHARF_DETECTJPN) != 0u32 && ml_detected_family(o.source) == 932u32)
     if !check || src == 0u64 { return .Ok(.None) }
     let req = if sz_va == 0u64 {
@@ -426,7 +426,7 @@ priv fn ml_cc_initialize(mut st: TextUi2State, this_va: u64, src_cp: u32, dst_cp
     }
 }
 
-priv fn ml_dispatch_cc(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dispatch_cc(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !guest_writable(a.r8, 8u64) { return ret_hr(win32_abi_core.E_POINTER) }
@@ -500,7 +500,7 @@ priv fn ml_dispatch_cc(mut st: TextUi2State, slot: u64, a: Win64Args) -> Dispatc
 
 // --- CMultiLanguage core (5 faces) ---
 
-priv fn ml_core_new(mut st: TextUi2State) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+priv fn ml_core_new(mut st: TextUi2State) -> Option<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let id = next_u32_id(mut st)
     let f1 = com_alloc_face(mut st, CK_ML_ML1, id, 0u8)?
     let f2 = com_alloc_face(mut st, CK_ML_ML3, id, 1u8)?
@@ -512,7 +512,7 @@ priv fn ml_core_new(mut st: TextUi2State) -> Option<u32> needs { port_guest_mem.
     .Some(id)
 }
 
-priv fn ml_core_qi(mut st: TextUi2State, oid: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_core_qi(mut st: TextUi2State, oid: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(ppv_va, 8u64) { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if !guest_readable(riid_va, 16u64) { return win32_abi_core.E_INVALIDARG }
@@ -538,7 +538,7 @@ priv fn ml_core_qi(mut st: TextUi2State, oid: u32, riid_va: u64, ppv_va: u64) ->
     win32_abi_core.S_OK
 }
 
-priv fn ml_core_release(mut st: TextUi2State, oid: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn ml_core_release(mut st: TextUi2State, oid: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(o) = st.ml_cores.remove(oid) else { return 0u32 }
     if o.refs <= 1u32 {
         com_retire_face(mut st, o.face_ml1)
@@ -555,7 +555,7 @@ priv fn ml_core_release(mut st: TextUi2State, oid: u32) -> u32 needs { port_gues
     nr
 }
 
-priv fn ml_get_cp_info(cp: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_get_cp_info(cp: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_va, SIZEOF_MIMECPINFO) { return win32_abi_core.E_INVALIDARG }
     for ci in 0u64..MLANG_CP_COUNT {
         if ML_CP_CODE[ci] == cp {
@@ -566,7 +566,7 @@ priv fn ml_get_cp_info(cp: u32, out_va: u64) -> i32 needs { port_guest_mem.Guest
     win32_abi_core.S_FALSE
 }
 
-priv fn ml_get_charset_info(cs_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_get_charset_info(cs_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_va, SIZEOF_MIMECSETINFO) || cs_va == 0u64 { return win32_abi_core.E_FAIL }
     let q = ml_rd_wstr_bounded(cs_va, MAX_MIMECP_NAME)
     if q.is_empty() { return win32_abi_core.E_FAIL }
@@ -592,7 +592,7 @@ priv fn ml_get_charset_info(cs_va: u64, out_va: u64) -> i32 needs { port_guest_m
     win32_abi_core.E_FAIL
 }
 
-priv fn ml_get_rfc1766_from_lcid(mut st: TextUi2State, lcid: u32, pbstr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_get_rfc1766_from_lcid(mut st: TextUi2State, lcid: u32, pbstr_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(pbstr_va, 8u64) { return win32_abi_core.E_INVALIDARG }
     let .Some(e) = ml_rfc_from_lcid(mut st, lcid) else { return win32_abi_core.E_FAIL }
     let tag = ml_rfc_tag(e, lcid)
@@ -602,7 +602,7 @@ priv fn ml_get_rfc1766_from_lcid(mut st: TextUi2State, lcid: u32, pbstr_va: u64)
     win32_abi_core.S_OK
 }
 
-priv fn ml_get_rfc1766_info(mut st: TextUi2State, locale: u32, lang: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_get_rfc1766_info(mut st: TextUi2State, locale: u32, lang: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_va, SIZEOF_RFC1766INFO) { return win32_abi_core.E_INVALIDARG }
     let prim = locale & 0x3FFu32
     if ((locale & 0xFFFFu32) >> 10u32) == 0u32 && prim != 1u32 && prim != 4u32 && prim != 9u32 {
@@ -615,7 +615,7 @@ priv fn ml_get_rfc1766_info(mut st: TextUi2State, locale: u32, lang: u16, out_va
     win32_abi_core.S_OK
 }
 
-priv fn ml_create_convert_charset(mut st: TextUi2State, src_cp: u32, dst_cp: u32, prop: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_create_convert_charset(mut st: TextUi2State, src_cp: u32, dst_cp: u32, prop: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(out_va, 8u64) { return win32_abi_core.E_INVALIDARG }
     let .Some(cc) = ml_cc_create(mut st) else { return win32_abi_core.E_OUTOFMEMORY }
     let hr = ml_cc_initialize(mut st, cc, src_cp, dst_cp, prop)
@@ -664,7 +664,7 @@ priv fn ml_detect_outbound(
     det_va: u64,
     cnt_va: u64,
     spec_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if (flags & 0xFFFF_FF00u32) != 0u32
         || !guest_writable(cnt_va, 4u64)
         || !guest_writable(det_va, 4u64)
@@ -808,7 +808,7 @@ priv fn ml_detect_outbound(
     if pages.is_empty() { win32_abi_core.S_FALSE } else { win32_abi_core.S_OK }
 }
 
-priv fn ml_dispatch_ml(mut st: TextUi2State, is_ml3: bool, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dispatch_ml(mut st: TextUi2State, is_ml3: bool, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(fe) = com_lookup_face(st, a.rcx) else { return ret_hr(win32_abi_core.E_INVALIDARG) }
     let oid = fe.obj_id
     match slot {
@@ -965,7 +965,7 @@ priv fn ml_dispatch_ml(mut st: TextUi2State, is_ml3: bool, slot: u64, a: Win64Ar
 
 // --- IClassFactory & DLL exports ---
 
-priv fn ml_get_global_font_link(mut st: TextUi2State, pp_obj: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_get_global_font_link(mut st: TextUi2State, pp_obj: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(pp_obj, 8u64) { return win32_abi_core.E_INVALIDARG }
     let _ = guest_wr_u64(pp_obj, 0u64)
     if st.ml_global_fl_id == 0u32 {
@@ -979,7 +979,7 @@ priv fn ml_get_global_font_link(mut st: TextUi2State, pp_obj: u64) -> i32 needs 
     hr
 }
 
-priv fn ml_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !guest_writable(a.r8, 8u64) { return ret_hr(win32_abi_core.E_POINTER) }
@@ -1035,7 +1035,7 @@ priv fn ml_dispatch_cf(mut st: TextUi2State, slot: u64, a: Win64Args) -> Dispatc
     }
 }
 
-priv fn ml_dll_get_class_object(mut st: TextUi2State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn ml_dll_get_class_object(mut st: TextUi2State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_writable(ppv_va, 8u64) { return win32_abi_core.E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if !guest_readable(rclsid_va, 16u64) || !guest_readable(riid_va, 16u64) { return win32_abi_core.E_INVALIDARG }

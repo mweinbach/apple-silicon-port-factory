@@ -231,7 +231,7 @@ priv fn color_context_from_bytes(
     rt_va: u64,
     move profile: Vec<u8>,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_icc_profile(profile.view_of()) || profile.len() > std.u32.MAX.to_u64() {
         return win32_abi_core.E_INVALIDARG
     }
@@ -266,7 +266,7 @@ priv fn dc_create_color_context(
     profile_va: u64,
     size: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(out_va)
     if rt_va == 0u64 || out_va == 0u64 { return win32_abi_core.E_POINTER }
     let bytes = match space {
@@ -290,7 +290,7 @@ priv fn dc_create_color_context_from_filename(
     rt_va: u64,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(out_va)
     if rt_va == 0u64 || out_va == 0u64 || name_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(name) = guest_rd_wstr(name_va, MAX_WSTR_UNITS) else { return win32_abi_core.E_POINTER }
@@ -305,7 +305,7 @@ priv fn dc_create_color_context_from_wic(
     rt_va: u64,
     wic_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     guest_zero_out_ptr(out_va)
     if rt_va == 0u64 || out_va == 0u64 || wic_va == 0u64 { return win32_abi_core.E_POINTER }
     let .Some(scratch) = heap_alloc(mut st, 16u64) else { return win32_abi_core.E_OUTOFMEMORY }
@@ -385,7 +385,7 @@ priv fn dc_create_color_context_from_wic(
     color_context_from_bytes(mut st, rt_va, move bytes, out_va)
 }
 
-priv fn cc_get_factory(mut st: D2d1ExtState, this_va: u64, out_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn cc_get_factory(mut st: D2d1ExtState, this_va: u64, out_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return }
     let .Some(h) = com_resolve_kind(st, this_va, .ColorContext) else { return }
     let fac_va = match st.slots[h.index.to_u64()].entry {
@@ -399,7 +399,7 @@ priv fn cc_get_factory(mut st: D2d1ExtState, this_va: u64, out_va: u64) needs { 
     let _ = guest_wr_u64(out_va, fac_va)
 }
 
-priv fn cc_get_color_space(st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn cc_get_color_space(st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, this_va, .ColorContext) else { return 0u32 }
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
@@ -410,7 +410,7 @@ priv fn cc_get_color_space(st: D2d1ExtState, this_va: u64) -> u32 needs { port_g
     }
 }
 
-priv fn cc_get_profile_size(st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn cc_get_profile_size(st: D2d1ExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(h) = com_resolve_kind(st, this_va, .ColorContext) else { return 0u32 }
     match st.slots[h.index.to_u64()].entry {
         .Some(e) => match e.payload {
@@ -426,7 +426,7 @@ priv fn cc_get_profile(
     this_va: u64,
     buffer_va: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || (buffer_va == 0u64 && size != 0u32) {
         return win32_abi_core.E_POINTER
     }

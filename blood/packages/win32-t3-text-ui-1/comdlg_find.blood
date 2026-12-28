@@ -195,19 +195,19 @@ priv fn standard_find_template(replace: bool) -> Vec<u8> {
     move bytes
 }
 
-priv fn find_read_req(va: u64) -> FindReplaceReq needs { port_guest_mem.GuestMemSys } {
+priv fn find_read_req(va: u64) -> FindReplaceReq needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     FindReplaceReq {
-        size: port_guest_mem.GuestMemSys.rd_u32(va)
-        owner: port_guest_mem.GuestMemSys.rd_u64(va + 0x08u64)
-        instance: port_guest_mem.GuestMemSys.rd_u64(va + 0x10u64)
-        flags: port_guest_mem.GuestMemSys.rd_u32(va + 0x18u64)
-        find_va: port_guest_mem.GuestMemSys.rd_u64(va + 0x20u64)
-        replace_va: port_guest_mem.GuestMemSys.rd_u64(va + 0x28u64)
-        find_len: port_guest_mem.GuestMemSys.rd_u16(va + 0x30u64)
-        replace_len: port_guest_mem.GuestMemSys.rd_u16(va + 0x32u64)
-        custom_data: port_guest_mem.GuestMemSys.rd_u64(va + 0x38u64).cast_signed()
-        hook: port_guest_mem.GuestMemSys.rd_u64(va + 0x40u64)
-        template_va: port_guest_mem.GuestMemSys.rd_u64(va + 0x48u64)
+        size: win32_rt_base.rd_u32_io(va) ?? 0u32
+        owner: win32_rt_base.rd_u64_io(va + 0x08u64) ?? 0u64
+        instance: win32_rt_base.rd_u64_io(va + 0x10u64) ?? 0u64
+        flags: win32_rt_base.rd_u32_io(va + 0x18u64) ?? 0u32
+        find_va: win32_rt_base.rd_u64_io(va + 0x20u64) ?? 0u64
+        replace_va: win32_rt_base.rd_u64_io(va + 0x28u64) ?? 0u64
+        find_len: win32_rt_base.rd_u16_io(va + 0x30u64) ?? 0u16
+        replace_len: win32_rt_base.rd_u16_io(va + 0x32u64) ?? 0u16
+        custom_data: (win32_rt_base.rd_u64_io(va + 0x38u64) ?? 0u64).cast_signed()
+        hook: win32_rt_base.rd_u64_io(va + 0x40u64) ?? 0u64
+        template_va: win32_rt_base.rd_u64_io(va + 0x48u64) ?? 0u64
     }
 }
 
@@ -215,7 +215,7 @@ priv fn find_read_field(
     ptr: u64,
     cap_u16: u16,
     wide: bool,
-) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let cap = cap_u16.to_u64()
     let bytes = cap * (if wide { 2u64 } else { 1u64 })
     if ptr == 0u64 || (bytes != 0u64 && (!is_accessible(ptr, bytes, false) || !is_accessible(ptr, bytes, true))) {
@@ -472,7 +472,7 @@ priv fn find_dialog_publish(
     id: u32,
     hwnd: u64,
     action: u32,
-) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let .Some(idx) = find_idx_by_id(st, id) else { return }
     if action == FR_DIALOGTERM {
         if st.find_dialogs[idx].closing { return }
@@ -525,8 +525,8 @@ priv fn find_dialog_publish(
     if !repl_bytes.is_empty() {
         let _ = guest_write_bytes(req.replace_va, repl_bytes.view_of())
     }
-    let cur_flags = port_guest_mem.GuestMemSys.rd_u32(flags_va)
-    port_guest_mem.GuestMemSys.wr_u32(flags_va, (cur_flags & bitnot32(FR_MASK)) | choices | action)
+    let cur_flags = win32_rt_base.rd_u32_io(flags_va) ?? 0u32
+    let _ = win32_rt_base.wr_u32_io(flags_va, (cur_flags & bitnot32(FR_MASK)) | choices | action)
     if action == 0u32 {
         let _ = Win32T3TextUi1Host.user32_send_message_w(
             req.owner,
@@ -551,7 +551,7 @@ priv fn find_dialog_command(
     hwnd: u64,
     ctrl_id: i32,
     notification: u16,
-) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if notification == EN_CHANGE && ctrl_id == EDT1 {
         find_update_buttons(hwnd, replace)
         return
@@ -577,7 +577,7 @@ priv fn comdlg_find_proc(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if hwnd == 0u64 || !Win32T3TextUi1Host.can_invoke_guest_hooks() {
         return 0i64
     }
@@ -729,11 +729,11 @@ priv fn find_open(
     original_va: u64,
     wide: bool,
     replace: bool,
-) -> (u64, u32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> (u64, u32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if !is_accessible(original_va, 4u64, false) {
         return (0u64, CDERR_INITIALIZATION)
     }
-    if port_guest_mem.GuestMemSys.rd_u32(original_va).to_u64() != FINDREPLACE_SIZE {
+    if (win32_rt_base.rd_u32_io(original_va) ?? 0u32).to_u64() != FINDREPLACE_SIZE {
         return (0u64, CDERR_STRUCTSIZE)
     }
     if !is_accessible(original_va, FINDREPLACE_SIZE, false)
@@ -806,7 +806,7 @@ priv fn comdlg_find_show(
     ptr: u64,
     wide: bool,
     replace: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     st.last_commdlg_err = 0u32
     Win32T3TextUi1Host.set_commdlg_extended_error(0u32)
     let (hwnd, err) = find_open(mut st, ptr, wide, replace)
@@ -822,7 +822,7 @@ priv fn dispatch_comdlg32(
     mut st: Win32T3TextUi1State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     match id {
         76u32 => .Some(comdlg_find_show(mut st, a.rcx, false, false)) // FindTextA
         77u32 => .Some(comdlg_find_show(mut st, a.rcx, true, false)) // FindTextW

@@ -18,22 +18,23 @@ priv const CMS_USEHOOK: u32 = 0x0000_0080u32
 priv const CMS_USEAPPLYCALLBACK: u32 = 0x0000_0100u32
 
 priv fn op_setup_color_matching(cms_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if cms_va == 0u64 || !valid_range(cms_va, 136u64, false) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    let dw_size = port_guest_mem.GuestMemSys.rd_u32(cms_va + 0u64)
-    let dw_version = port_guest_mem.GuestMemSys.rd_u32(cms_va + 4u64)
-    let dw_flags = port_guest_mem.GuestMemSys.rd_u32(cms_va + 8u64)
-    let p_monitor = port_guest_mem.GuestMemSys.rd_u64(cms_va + 56u64)
-    let cc_monitor = port_guest_mem.GuestMemSys.rd_u32(cms_va + 64u64)
-    let p_printer = port_guest_mem.GuestMemSys.rd_u64(cms_va + 72u64)
-    let cc_printer = port_guest_mem.GuestMemSys.rd_u32(cms_va + 80u64)
-    let p_target = port_guest_mem.GuestMemSys.rd_u64(cms_va + 88u64)
-    let cc_target = port_guest_mem.GuestMemSys.rd_u32(cms_va + 96u64)
-    let lpfn_hook = port_guest_mem.GuestMemSys.rd_u64(cms_va + 104u64)
-    let lpfn_apply = port_guest_mem.GuestMemSys.rd_u64(cms_va + 120u64)
+    let dw_size = win32_rt_base.rd_u32_io(cms_va + 0u64) ?? 0u32
+    let dw_version = win32_rt_base.rd_u32_io(cms_va + 4u64) ?? 0u32
+    let dw_flags = win32_rt_base.rd_u32_io(cms_va + 8u64) ?? 0u32
+    let p_monitor = win32_rt_base.rd_u64_io(cms_va + 56u64) ?? 0u64
+    let cc_monitor = win32_rt_base.rd_u32_io(cms_va + 64u64) ?? 0u32
+    let p_printer = win32_rt_base.rd_u64_io(cms_va + 72u64) ?? 0u64
+    let cc_printer = win32_rt_base.rd_u32_io(cms_va + 80u64) ?? 0u32
+    let p_target = win32_rt_base.rd_u64_io(cms_va + 88u64) ?? 0u64
+    let cc_target = win32_rt_base.rd_u32_io(cms_va + 96u64) ?? 0u32
+    let lpfn_hook = win32_rt_base.rd_u64_io(cms_va + 104u64) ?? 0u64
+    let lpfn_apply = win32_rt_base.rd_u64_io(cms_va + 120u64) ?? 0u64
 
     if dw_size != COLORMATCHSETUP_SIZE || dw_version != COLOR_MATCH_VERSION {
         return fail_bool(ERROR_INVALID_PARAMETER)
@@ -61,13 +62,14 @@ priv fn op_setup_color_matching(cms_va: u64) -> i32 needs {
 priv const IWICIMAGINGFACTORY_CREATE_COLOR_TRANSFORMER: u64 = 16u64
 priv const IWICCOLORTRANSFORM_INITIALIZE: u64 = 8u64
 
-priv fn op_wicext_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_wicext_dll_get_class_object(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(ppv)
     CLASS_E_CLASSNOTAVAILABLE
 }
 
 priv fn op_wic_create_color_transform_proxy(pp_ct: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if pp_ct == 0u64 { return E_INVALIDARG }
     write_null_out(pp_ct)

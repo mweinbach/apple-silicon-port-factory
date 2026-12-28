@@ -77,7 +77,7 @@ pub fn blend_set_factors(
     vals: u64,
     positions: u64,
     count: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if count <= 0i32 || vals == 0u64 || positions == 0u64 { return GP_INVALID_PARAMETER }
     let n = count.to_u64()
     if n > MAX_OWNED_BYTES / 8u64 { return GP_OUT_OF_MEMORY }
@@ -85,15 +85,15 @@ pub fn blend_set_factors(
         return GP_INVALID_PARAMETER
     }
     if n > 1u64 {
-        let p0 = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions))
-        let pn = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions + (n - 1u64) * 4u64))
+        let p0 = std.f32.from_bits(win32_rt_base.rd_u32_io(positions) ?? 0u32)
+        let pn = std.f32.from_bits(win32_rt_base.rd_u32_io(positions + (n - 1u64) * 4u64) ?? 0u32)
         if p0 != 0.0f32 || pn != 1.0f32 { return GP_INVALID_PARAMETER }
     }
     let out: Vec<FactorStop> = Vec.with_capacity(n)
     let last = std.f32.NEG_INFINITY
     for i in 0u64..n {
-        let p = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions + i * 4u64))
-        let v = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(vals + i * 4u64))
+        let p = std.f32.from_bits(win32_rt_base.rd_u32_io(positions + i * 4u64) ?? 0u32)
+        let v = std.f32.from_bits(win32_rt_base.rd_u32_io(vals + i * 4u64) ?? 0u32)
         if !std.f32.is_finite(p) || p < last || !std.f32.is_finite(v) {
             return GP_INVALID_PARAMETER
         }
@@ -110,7 +110,7 @@ pub fn blend_get_factors(
     positions: u64,
     count: i32,
     is_path: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if count <= 0i32 || vals == 0u64 || positions == 0u64 { return GP_INVALID_PARAMETER }
     let n = b.factors.len()
     if count.to_u64() < n { return GP_INSUFFICIENT_BUFFER }
@@ -120,9 +120,9 @@ pub fn blend_get_factors(
     }
     for i in 0u64..n {
         let s = b.factors[i]
-        port_guest_mem.GuestMemSys.wr_u32(vals + i * 4u64, std.f32.to_bits(s.factor))
+        let _ = win32_rt_base.wr_u32_io(vals + i * 4u64, std.f32.to_bits(s.factor))
         if !skip_pos {
-            port_guest_mem.GuestMemSys.wr_u32(positions + i * 4u64, std.f32.to_bits(s.pos))
+            let _ = win32_rt_base.wr_u32_io(positions + i * 4u64, std.f32.to_bits(s.pos))
         }
     }
     GP_OK
@@ -133,21 +133,21 @@ pub fn blend_set_preset(
     colors: u64,
     positions: u64,
     count: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if count < 2i32 || colors == 0u64 || positions == 0u64 { return GP_INVALID_PARAMETER }
     let n = count.to_u64()
     if n > MAX_OWNED_BYTES / 8u64 { return GP_OUT_OF_MEMORY }
     if !guest_buf_elems(colors, n, 4u64, false) || !guest_buf_elems(positions, n, 4u64, false) {
         return GP_INVALID_PARAMETER
     }
-    let p0 = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions))
-    let pn = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions + (n - 1u64) * 4u64))
+    let p0 = std.f32.from_bits(win32_rt_base.rd_u32_io(positions) ?? 0u32)
+    let pn = std.f32.from_bits(win32_rt_base.rd_u32_io(positions + (n - 1u64) * 4u64) ?? 0u32)
     if p0 != 0.0f32 || pn != 1.0f32 { return GP_INVALID_PARAMETER }
     let out: Vec<ColorStop> = Vec.with_capacity(n)
     let last = std.f32.NEG_INFINITY
     for i in 0u64..n {
-        let p = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(positions + i * 4u64))
-        let c = port_guest_mem.GuestMemSys.rd_u32(colors + i * 4u64)
+        let p = std.f32.from_bits(win32_rt_base.rd_u32_io(positions + i * 4u64) ?? 0u32)
+        let c = win32_rt_base.rd_u32_io(colors + i * 4u64) ?? 0u32
         if !std.f32.is_finite(p) || p < last { return GP_INVALID_PARAMETER }
         last = p
         out.push(ColorStop { pos: p, color: c })
@@ -197,7 +197,7 @@ pub fn blend_get_preset(
     positions: u64,
     count: i32,
     is_path: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if is_path && count < 0i32 { return GP_OUT_OF_MEMORY }
     if count < 2i32 || colors == 0u64 || positions == 0u64 { return GP_INVALID_PARAMETER }
     let n = b.colors.len()
@@ -209,8 +209,8 @@ pub fn blend_get_preset(
     }
     for i in 0u64..n {
         let s = b.colors[i]
-        port_guest_mem.GuestMemSys.wr_u32(colors + i * 4u64, s.color)
-        port_guest_mem.GuestMemSys.wr_u32(positions + i * 4u64, std.f32.to_bits(s.pos))
+        let _ = win32_rt_base.wr_u32_io(colors + i * 4u64, s.color)
+        let _ = win32_rt_base.wr_u32_io(positions + i * 4u64, std.f32.to_bits(s.pos))
     }
     GP_OK
 }

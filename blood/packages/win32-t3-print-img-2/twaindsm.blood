@@ -111,16 +111,14 @@ priv fn tw_id_set_u16(mut id: TwIdentityRaw, off: u64, v: u16) {
     id.bytes[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
 }
 
-priv fn tw_read_identity(addr: u64) -> Option<TwIdentityRaw> needs { port_guest_mem.GuestMemSys } {
+priv fn tw_read_identity(addr: u64) -> Option<TwIdentityRaw> needs { win32_rt_base.GuestIo } {
     if !is_valid_guest_span(addr, TW_IDENTITY_SIZE) { return .None }
     let out = tw_identity_zero()
-    for i in 0u64..TW_IDENTITY_SIZE {
-        out.bytes[i] = port_guest_mem.GuestMemSys.rd_u8(addr + i)
-    }
+    if !win32_rt_base.GuestIo.read_into(addr, mut out.bytes) { return .None }
     .Some(out)
 }
 
-priv fn tw_write_identity(addr: u64, id: TwIdentityRaw) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn tw_write_identity(addr: u64, id: TwIdentityRaw) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_write_bytes(addr, id.bytes)
 }
 
@@ -213,7 +211,8 @@ priv fn dispatch_twain_mem_cb(
 }
 
 priv fn tw_write_entrypoint(state: PrintImg2State, addr: u64) -> bool needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_guest_span(addr, TW_ENTRYPOINT_SIZE) { return false }
     let dsm_va = wrap_add64(state.dispatch_base, SLOT_DSM_ENTRY.to_u64() * state.dispatch_stride)
@@ -250,7 +249,7 @@ priv fn tw_invoke_ds_entry(
     dat: u16,
     msg: u16,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if ds_entry == 0u64 { return TWRC_FAILURE }
     let args: [u64; 5] = [origin_va, dg.to_u64(), dat.to_u64(), msg.to_u64(), data_va]
     match invoke_target(mut state, ds_entry, args) {
@@ -260,7 +259,8 @@ priv fn tw_invoke_ds_entry(
 }
 
 priv fn tw_autodetect_sources(mut state: PrintImg2State) needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     if state.twain.detection_run { return }
     state.twain.detection_run = true
@@ -325,7 +325,7 @@ priv fn tw_handle_open_dsm(
     mut state: PrintImg2State,
     origin_va: u64,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     let ev_msg = PrintImg2Host.register_window_message("WINE TWAIN_32 EVENT")
     if !state.twain.initialized {
         if origin_va != 0u64 && is_valid_guest_span(origin_va, TW_IDENTITY_SIZE) {
@@ -349,7 +349,7 @@ priv fn tw_handle_open_dsm(
 priv fn tw_handle_close_dsm(
     mut state: PrintImg2State,
     origin_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if !state.twain.initialized {
         state.twain.tw_cc = TWCC_SEQERROR
         return TWRC_FAILURE
@@ -383,7 +383,7 @@ priv fn tw_handle_close_dsm(
 priv fn tw_handle_get_status(
     mut state: PrintImg2State,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys } {
+) -> u16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if data_va == 0u64 || !is_valid_guest_span(data_va, TW_STATUS_SIZE) {
         state.twain.tw_cc = TWCC_BADVALUE
         return TWRC_FAILURE
@@ -397,7 +397,7 @@ priv fn tw_handle_get_status(
 priv fn tw_handle_get_entrypoint(
     mut state: PrintImg2State,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys } {
+) -> u16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if data_va == 0u64 || !is_valid_guest_span(data_va, TW_ENTRYPOINT_SIZE) {
         state.twain.tw_cc = TWCC_BADVALUE
         return TWRC_FAILURE
@@ -415,7 +415,7 @@ priv fn tw_handle_get_entrypoint(
 priv fn tw_handle_identity_get_default(
     mut state: PrintImg2State,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
         state.twain.tw_cc = TWCC_BADVALUE
         return TWRC_FAILURE
@@ -433,7 +433,7 @@ priv fn tw_handle_identity_get_default(
 priv fn tw_handle_identity_get_first(
     mut state: PrintImg2State,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
         state.twain.tw_cc = TWCC_BADVALUE
         return TWRC_FAILURE
@@ -453,7 +453,7 @@ priv fn tw_handle_identity_get_first(
 priv fn tw_handle_identity_get_next(
     mut state: PrintImg2State,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys } {
+) -> u16 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
         state.twain.tw_cc = TWCC_BADVALUE
         return TWRC_FAILURE
@@ -474,7 +474,7 @@ priv fn tw_handle_open_ds(
     mut state: PrintImg2State,
     origin_va: u64,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
         state.twain.tw_cc = TWCC_BADVALUE
         return TWRC_FAILURE
@@ -565,7 +565,7 @@ priv fn tw_handle_close_ds(
     mut state: PrintImg2State,
     origin_va: u64,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if data_va == 0u64 || !is_valid_guest_span(data_va, TW_IDENTITY_SIZE) {
         state.twain.tw_cc = TWCC_BADVALUE
         return TWRC_FAILURE
@@ -592,7 +592,7 @@ priv fn tw_handle_control_null(
     origin_va: u64,
     dest_va: u64,
     msg: u16,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if origin_va == 0u64 || !is_valid_guest_span(origin_va, TW_IDENTITY_SIZE) {
         state.twain.tw_cc = TWCC_BADPROTOCOL
         return TWRC_FAILURE
@@ -656,7 +656,7 @@ priv fn tw_handle_process_event(
     mut state: PrintImg2State,
     dest_id: u32,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if data_va == 0u64 || !is_valid_guest_span(data_va, TW_EVENT_SIZE) {
         return TWRC_NOTDSEVENT
     }
@@ -697,7 +697,7 @@ priv fn tw_source_manager_handler(
     dat: u16,
     msg: u16,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     match dat {
         DAT_IDENTITY => match msg {
             MSG_CLOSEDS => tw_handle_close_ds(mut state, origin_va, data_va)
@@ -754,7 +754,7 @@ priv fn twain_dsm_entry(
     dat: u16,
     msg: u16,
     data_va: u64,
-) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> u16 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if dg == DG_CONTROL && dat == DAT_NULL {
         return tw_handle_control_null(mut state, origin_va, dest_va, msg)
     }

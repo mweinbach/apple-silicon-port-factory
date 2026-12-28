@@ -126,7 +126,7 @@ priv fn ia2_psf_qi(
     this_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if this_va == 0u64 || !st.ia2_psf_refs.contains(this_va) { return E_INVALIDARG }
@@ -166,7 +166,7 @@ priv fn ia2_cf_qi(
     this_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if this_va == 0u64 || !st.ia2_cf_refs.contains(this_va) { return E_INVALIDARG }
@@ -184,7 +184,7 @@ priv fn ia2_cf_create_instance(
     outer: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -213,7 +213,7 @@ priv fn ia2_dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = guest_rd_guid(rclsid_va) else { return E_INVALIDARG }
@@ -237,7 +237,7 @@ priv fn dispatch_ia2_internal(
     mut st: Win32T3TextUi1State,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if slot >= INTERNAL_SLOT_IA2_CF_BASE && slot < INTERNAL_SLOT_IA2_PSF_BASE {
         match slot - INTERNAL_SLOT_IA2_CF_BASE {
             0u64 => return .Some(i32_to_rax(ia2_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
@@ -295,7 +295,8 @@ priv fn init_riched20_iid_data(mut st: Win32T3TextUi1State) -> bool needs { port
     if va == 0u64 { return false }
     for i in 0u64..DATA_EXPORT_COUNT {
         let .Some(g) = riched20_iid_by_index(i) else { return false }
-        let _ = guest_wr_guid(va + i * 16u64, g)
+        port_guest_mem.GuestMemSys.wr_u64(va + i * 16u64, g.lo)
+        port_guest_mem.GuestMemSys.wr_u64(va + i * 16u64 + 8u64, g.hi)
     }
     st.riched20_iid_va = va
     true
@@ -311,7 +312,7 @@ priv const DLLVERSIONINFO2_SIZE: u32 = 32u32
 
 priv fn riched32_dll_get_version(
     pdvi: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     let _ = Win32T3TextUi1Host.riched20_ensure_class("RICHEDIT", false)
     if pdvi == 0u64 { return E_INVALIDARG }
     let .Some(cb) = guest_rd_u32(pdvi) else { return E_INVALIDARG }

@@ -98,7 +98,7 @@ priv fn cc_qi(
     base: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
     if base == 0u64 || cc_find_obj(state.colorcnv, base).is_none() { return E_POINTER }
@@ -152,7 +152,8 @@ priv fn cc_empty_spec_for_input(fmt: VideoPixelFormat, inp: Option<VideoStreamSp
 // ---------------------------------------------------------------------------
 
 priv fn cc_dmo_process_input(mut state: PrintImg2State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
     if a.u32(1u64) != 0u32 { return DMO_E_INVALIDSTREAMINDEX }
@@ -180,7 +181,8 @@ priv fn cc_dmo_process_input(mut state: PrintImg2State, base: u64, a: Win64Args)
 }
 
 priv fn cc_dmo_process_output(mut state: PrintImg2State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
     let pdw_status = a.arg(4u64)
@@ -229,7 +231,8 @@ priv fn cc_dmo_process_output(mut state: PrintImg2State, base: u64, a: Win64Args
 }
 
 priv fn cc_dispatch_dmo(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let base = a.rcx
     match slot {
@@ -384,7 +387,8 @@ priv fn cc_dispatch_dmo(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u
 // ---------------------------------------------------------------------------
 
 priv fn cc_mft_process_input(mut state: PrintImg2State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
     if a.u32(1u64) != 0u32 { return MF_E_INVALIDSTREAMNUMBER }
@@ -405,7 +409,8 @@ priv fn cc_mft_process_input(mut state: PrintImg2State, base: u64, a: Win64Args)
 }
 
 priv fn cc_mft_process_output(mut state: PrintImg2State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(idx) = cc_find_obj(state.colorcnv, base) else { return E_POINTER }
     let status_va = a.arg(4u64)
@@ -438,7 +443,8 @@ priv fn cc_mft_process_output(mut state: PrintImg2State, base: u64, a: Win64Args
 }
 
 priv fn cc_dispatch_mft(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let base = cc_base_from_off(a.rcx, 8u64)
     match slot {
@@ -631,7 +637,8 @@ priv fn cc_dispatch_mft(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u
 // ---------------------------------------------------------------------------
 
 priv fn cc_dispatch_props(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = cc_base_from_off(a.rcx, 16u64)
     match slot {
@@ -689,7 +696,8 @@ priv fn cc_dispatch_props(mut state: PrintImg2State, slot: u64, a: Win64Args) ->
 }
 
 priv fn cc_dispatch_bag(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = cc_base_from_off(a.rcx, 24u64)
     match slot {
@@ -748,7 +756,8 @@ priv fn cc_fac_release(mut state: PrintImg2State, ptr: u64) -> u32 needs {
 }
 
 priv fn cc_fac_qi(mut state: PrintImg2State, ptr: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
@@ -763,7 +772,8 @@ priv fn cc_fac_qi(mut state: PrintImg2State, ptr: u64, riid_va: u64, ppv_va: u64
 }
 
 priv fn cc_dispatch_cf(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => hresult_to_rax(cc_fac_qi(mut state, a.rcx, a.rdx, a.r8))
@@ -797,7 +807,8 @@ priv fn cc_dispatch_cf(mut state: PrintImg2State, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn dispatch_colorcnv_com(mut state: PrintImg2State, s: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     if s < VT_CC_DMO_BASE { return cc_dispatch_cf(mut state, s - VT_CC_CF_BASE, a) }
     if s < VT_CC_MFT_BASE { return cc_dispatch_dmo(mut state, s - VT_CC_DMO_BASE, a) }
@@ -810,7 +821,7 @@ priv fn dispatch_colorcnv_export(
     mut state: PrintImg2State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(hresult_to_rax(S_FALSE)) // DllCanUnloadNow
         1u32 => {

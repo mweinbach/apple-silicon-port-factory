@@ -67,7 +67,8 @@ priv fn op_color_cpl_uninitialize(mut state: PrintImgState) needs {
 }
 
 priv fn op_color_cpl_get_default_profile_scope(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let profile_type = a.u32(0u64)
     let subtype = a.u32(1u64)
@@ -112,7 +113,7 @@ priv fn op_color_cpl_get_default_profile_scope(state: PrintImgState, a: Win64Arg
 priv fn op_color_cpl_get_default_rendering_intent_scope(
     state: PrintImgState,
     scope_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if !valid_range(scope_va, 4u64, true) { return E_INVALIDARG }
     let sys_intent = state.mscms.settings.intent_sys ?? 0u32
     let user_intent = state.mscms.settings.intent_user ?? sys_intent
@@ -206,7 +207,7 @@ priv fn cpl_store_prop_string(
     props_va: u64,
     offset: u64,
     val: str,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let mem = retail_alloc_wide_heap(mut state, val)
     if mem == 0u64 { return .Err(E_OUTOFMEMORY) }
     let _ = state.mscms.retail.prop_strings.insert(mem)
@@ -220,7 +221,7 @@ priv fn cpl_try_store_prop(
     offset: u64,
     val: str,
     populated: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     match cpl_store_prop_string(mut state, props_va, offset, val) {
         .Ok(()) => S_OK
         .Err(hr) => {
@@ -231,9 +232,9 @@ priv fn cpl_try_store_prop(
     }
 }
 
-priv fn cpl_write_w5(props_va: u64, offset: u64, w5: [u16; 5]) needs { port_guest_mem.GuestMemSys } {
+priv fn cpl_write_w5(props_va: u64, offset: u64, w5: [u16; 5]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..5u64 {
-        port_guest_mem.GuestMemSys.wr_u16(props_va + offset + i * 2u64, w5[i])
+        let _ = win32_rt_base.wr_u16_io(props_va + offset + i * 2u64, w5[i])
     }
 }
 
@@ -241,13 +242,13 @@ priv fn op_color_cpl_get_profile_properties(
     mut state: PrintImgState,
     profile_name_va: u64,
     props_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if !cpl_initialized(state) { return COLORCPL_E_NOT_INITIALIZED }
     let .Some(name) = read_nonempty_wide_checked(profile_name_va, 4096u64) else { return E_INVALIDARG }
     if !valid_range(props_va, COLORCPL_PROPS_SIZE, true) { return E_INVALIDARG }
-    let version = port_guest_mem.GuestMemSys.rd_u32(props_va)
+    let version = win32_rt_base.rd_u32_io(props_va) ?? 0u32
     if version != 1u32 { return E_INVALIDARG }
-    let req = port_guest_mem.GuestMemSys.rd_u32(props_va + 4u64)
+    let req = win32_rt_base.rd_u32_io(props_va + 4u64) ?? 0u32
     let _ = guest_wr_u32(props_va + 8u64, 0u32)
 
     let .Some((data, _hp)) = load_profile_bytes_from_path(name) else {
@@ -268,14 +269,14 @@ priv fn op_color_cpl_get_profile_properties(
         populated = populated | PROP_TYPE
     }
     if (req & PROP_DATETIME) != 0u32 {
-        port_guest_mem.GuestMemSys.wr_u16(props_va + 0x14u64, read_be_u16(dv, 0x18u64) ?? 0u16)
-        port_guest_mem.GuestMemSys.wr_u16(props_va + 0x16u64, read_be_u16(dv, 0x1Au64) ?? 0u16)
-        port_guest_mem.GuestMemSys.wr_u16(props_va + 0x18u64, 0u16)
-        port_guest_mem.GuestMemSys.wr_u16(props_va + 0x1Au64, read_be_u16(dv, 0x1Cu64) ?? 0u16)
-        port_guest_mem.GuestMemSys.wr_u16(props_va + 0x1Cu64, read_be_u16(dv, 0x1Eu64) ?? 0u16)
-        port_guest_mem.GuestMemSys.wr_u16(props_va + 0x1Eu64, read_be_u16(dv, 0x20u64) ?? 0u16)
-        port_guest_mem.GuestMemSys.wr_u16(props_va + 0x20u64, read_be_u16(dv, 0x22u64) ?? 0u16)
-        port_guest_mem.GuestMemSys.wr_u16(props_va + 0x22u64, 0u16)
+        let _ = win32_rt_base.wr_u16_io(props_va + 0x14u64, read_be_u16(dv, 0x18u64) ?? 0u16)
+        let _ = win32_rt_base.wr_u16_io(props_va + 0x16u64, read_be_u16(dv, 0x1Au64) ?? 0u16)
+        let _ = win32_rt_base.wr_u16_io(props_va + 0x18u64, 0u16)
+        let _ = win32_rt_base.wr_u16_io(props_va + 0x1Au64, read_be_u16(dv, 0x1Cu64) ?? 0u16)
+        let _ = win32_rt_base.wr_u16_io(props_va + 0x1Cu64, read_be_u16(dv, 0x1Eu64) ?? 0u16)
+        let _ = win32_rt_base.wr_u16_io(props_va + 0x1Eu64, read_be_u16(dv, 0x20u64) ?? 0u16)
+        let _ = win32_rt_base.wr_u16_io(props_va + 0x20u64, read_be_u16(dv, 0x22u64) ?? 0u16)
+        let _ = win32_rt_base.wr_u16_io(props_va + 0x22u64, 0u16)
         populated = populated | PROP_DATETIME
     }
     if (req & PROP_CLASS) != 0u32 {
@@ -344,10 +345,10 @@ priv fn op_color_cpl_get_profile_properties(
         let ver_w = str_to_utf16_units_z("$major.$minor.$bugfix")
         let count = if ver_w.len() < 16u64 { ver_w.len() } else { 16u64 }
         for i in 0u64..count {
-            port_guest_mem.GuestMemSys.wr_u16(props_va + 0x58u64 + i * 2u64, ver_w[i])
+            let _ = win32_rt_base.wr_u16_io(props_va + 0x58u64 + i * 2u64, ver_w[i])
         }
         if count == 16u64 {
-            port_guest_mem.GuestMemSys.wr_u16(props_va + 0x58u64 + 30u64, 0u16)
+            let _ = win32_rt_base.wr_u16_io(props_va + 0x58u64 + 30u64, 0u16)
         }
         populated = populated | PROP_VERSION
     }
@@ -370,15 +371,15 @@ priv fn op_color_cpl_get_profile_properties(
 priv fn op_color_cpl_release_profile_properties(
     mut state: PrintImgState,
     props_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if !cpl_initialized(state) { return COLORCPL_E_NOT_INITIALIZED }
     if !valid_range(props_va, COLORCPL_PROPS_SIZE, true) { return E_INVALIDARG }
-    let mask = port_guest_mem.GuestMemSys.rd_u32(props_va + 8u64)
+    let mask = win32_rt_base.rd_u32_io(props_va + 8u64) ?? 0u32
     let bits: [u32; 6] = [PROP_COPYRIGHT, PROP_AUTHOR, PROP_DESCRIPTION, PROP_TITLE, PROP_MODEL, PROP_MANUFACTURER]
     let offs: [u64; 6] = [0x28u64, 0x30u64, 0x38u64, 0x40u64, 0x48u64, 0x50u64]
     for i in 0u64..6u64 {
         if (mask & bits[i]) != 0u32 {
-            let p = port_guest_mem.GuestMemSys.rd_u64(props_va + offs[i])
+            let p = win32_rt_base.rd_u64_io(props_va + offs[i]) ?? 0u64
             if p != 0u64 {
                 if state.mscms.retail.prop_strings.remove(p) {
                     host_heap_free(mut state, p)
@@ -396,7 +397,7 @@ priv fn op_color_cpl_set_use_per_user_profiles(
     device_va: u64,
     dev_class: u32,
     enable: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if !cpl_initialized(state) { return COLORCPL_E_NOT_INITIALIZED }
     let .Some(dev) = read_nonempty_wide_checked(device_va, 4096u64) else { return E_INVALIDARG }
     if !wcs_class_ok(dev_class) { return E_INVALIDARG }
@@ -433,7 +434,7 @@ priv fn cpl_check_per_user_device(
     state: PrintImgState,
     device_va: u64,
     dev_class: u32,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if !cpl_initialized(state) { return .Err(COLORCPL_E_NOT_INITIALIZED) }
     let .Some(dev) = read_nonempty_wide_checked(device_va, 4096u64) else { return .Err(E_INVALIDARG) }
     if !wcs_class_ok(dev_class) { return .Err(E_INVALIDARG) }
@@ -448,7 +449,7 @@ priv fn op_color_cpl_has_system_changed(
     device_va: u64,
     dev_class: u32,
     changed_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if !cpl_initialized(state) { return COLORCPL_E_NOT_INITIALIZED }
     let .Some(dev) = read_nonempty_wide_checked(device_va, 4096u64) else { return E_INVALIDARG }
     if !wcs_class_ok(dev_class) || !valid_range(changed_va, 4u64, true) { return E_INVALIDARG }
@@ -472,7 +473,7 @@ priv fn op_color_cpl_reset_system_warning(
     mut state: PrintImgState,
     device_va: u64,
     dev_class: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let dev = match cpl_check_per_user_device(state, device_va, dev_class) {
         .Ok(d) => move d
         .Err(hr) => return hr
@@ -485,7 +486,7 @@ priv fn op_color_cpl_overwrite_per_user(
     mut state: PrintImgState,
     device_va: u64,
     dev_class: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let dev = match cpl_check_per_user_device(state, device_va, dev_class) {
         .Ok(d) => move d
         .Err(hr) => return hr
@@ -505,7 +506,7 @@ priv fn op_color_cpl_merge_assoc_lists(
     mut state: PrintImgState,
     device_va: u64,
     dev_class: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let dev = match cpl_check_per_user_device(state, device_va, dev_class) {
         .Ok(d) => move d
         .Err(hr) => return hr
@@ -531,7 +532,8 @@ priv fn op_color_cpl_merge_assoc_lists(
 }
 
 priv fn op_color_cpl_save_assoc_list(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if !cpl_initialized(state) { return COLORCPL_E_NOT_INITIALIZED }
     let scope = a.u32(0u64)
@@ -560,7 +562,8 @@ priv fn op_color_cpl_save_assoc_list(state: PrintImgState, a: Win64Args) -> i32 
 }
 
 priv fn op_color_cpl_load_assoc_list(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if !cpl_initialized(state) { return COLORCPL_E_NOT_INITIALIZED }
     let scope = a.u32(0u64)

@@ -76,45 +76,46 @@ priv fn bmformat_bpp(fmt: u32) -> Option<u64> {
 }
 
 priv fn read_bm_pixel(ptr: u64, fmt: u32) -> ([f64; 3], f64, bool) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match fmt {
         BM_RGBTRIPLETS | BM_XRGBQUADS => {
-            let b = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
-            let g = port_guest_mem.GuestMemSys.rd_u8(ptr + 1u64).to_f64() / 255.0f64
-            let r = port_guest_mem.GuestMemSys.rd_u8(ptr + 2u64).to_f64() / 255.0f64
+            let b = (win32_rt_base.rd_u8_io(ptr) ?? 0u8).to_f64() / 255.0f64
+            let g = (win32_rt_base.rd_u8_io(ptr + 1u64) ?? 0u8).to_f64() / 255.0f64
+            let r = (win32_rt_base.rd_u8_io(ptr + 2u64) ?? 0u8).to_f64() / 255.0f64
             ([r, g, b], 0.0f64, false)
         }
         BM_BGRTRIPLETS | BM_XBGRQUADS => {
-            let r = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
-            let g = port_guest_mem.GuestMemSys.rd_u8(ptr + 1u64).to_f64() / 255.0f64
-            let b = port_guest_mem.GuestMemSys.rd_u8(ptr + 2u64).to_f64() / 255.0f64
+            let r = (win32_rt_base.rd_u8_io(ptr) ?? 0u8).to_f64() / 255.0f64
+            let g = (win32_rt_base.rd_u8_io(ptr + 1u64) ?? 0u8).to_f64() / 255.0f64
+            let b = (win32_rt_base.rd_u8_io(ptr + 2u64) ?? 0u8).to_f64() / 255.0f64
             ([r, g, b], 0.0f64, false)
         }
         BM_GRAY => {
-            let v = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
+            let v = (win32_rt_base.rd_u8_io(ptr) ?? 0u8).to_f64() / 255.0f64
             ([v, v, v], 0.0f64, true)
         }
         BM_16B_GRAY => {
-            let v = port_guest_mem.GuestMemSys.rd_u16(ptr).to_f64() / 65535.0f64
+            let v = (win32_rt_base.rd_u16_io(ptr) ?? 0u16).to_f64() / 65535.0f64
             ([v, v, v], 0.0f64, true)
         }
         BM_X555RGB => {
-            let v = port_guest_mem.GuestMemSys.rd_u16(ptr)
+            let v = win32_rt_base.rd_u16_io(ptr) ?? 0u16
             ([((v >> 10) & 0x1Fu16).to_f64() / 31.0f64, ((v >> 5) & 0x1Fu16).to_f64() / 31.0f64, (v & 0x1Fu16).to_f64() / 31.0f64], 0.0f64, false)
         }
         BM_565RGB => {
-            let v = port_guest_mem.GuestMemSys.rd_u16(ptr)
+            let v = win32_rt_base.rd_u16_io(ptr) ?? 0u16
             ([((v >> 11) & 0x1Fu16).to_f64() / 31.0f64, ((v >> 5) & 0x3Fu16).to_f64() / 63.0f64, (v & 0x1Fu16).to_f64() / 31.0f64], 0.0f64, false)
         }
         BM_16B_RGB => {
-            let r = port_guest_mem.GuestMemSys.rd_u16(ptr).to_f64() / 65535.0f64
-            let g = port_guest_mem.GuestMemSys.rd_u16(ptr + 2u64).to_f64() / 65535.0f64
-            let b = port_guest_mem.GuestMemSys.rd_u16(ptr + 4u64).to_f64() / 65535.0f64
+            let r = (win32_rt_base.rd_u16_io(ptr) ?? 0u16).to_f64() / 65535.0f64
+            let g = (win32_rt_base.rd_u16_io(ptr + 2u64) ?? 0u16).to_f64() / 65535.0f64
+            let b = (win32_rt_base.rd_u16_io(ptr + 4u64) ?? 0u16).to_f64() / 65535.0f64
             ([r, g, b], 0.0f64, false)
         }
         BM_10B_RGB | BM_R10G10B10A2 => {
-            let v = port_guest_mem.GuestMemSys.rd_u32(ptr)
+            let v = win32_rt_base.rd_u32_io(ptr) ?? 0u32
             let r = (v & 0x3FFu32).to_f64() / 1023.0f64
             let g = ((v >> 10) & 0x3FFu32).to_f64() / 1023.0f64
             let b = ((v >> 20) & 0x3FFu32).to_f64() / 1023.0f64
@@ -122,37 +123,37 @@ priv fn read_bm_pixel(ptr: u64, fmt: u32) -> ([f64; 3], f64, bool) needs {
             ([r, g, b], a, false)
         }
         BM_CMYKQUADS => {
-            let k = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
-            let y = port_guest_mem.GuestMemSys.rd_u8(ptr + 1u64).to_f64() / 255.0f64
-            let m = port_guest_mem.GuestMemSys.rd_u8(ptr + 2u64).to_f64() / 255.0f64
-            let c = port_guest_mem.GuestMemSys.rd_u8(ptr + 3u64).to_f64() / 255.0f64
+            let k = (win32_rt_base.rd_u8_io(ptr) ?? 0u8).to_f64() / 255.0f64
+            let y = (win32_rt_base.rd_u8_io(ptr + 1u64) ?? 0u8).to_f64() / 255.0f64
+            let m = (win32_rt_base.rd_u8_io(ptr + 2u64) ?? 0u8).to_f64() / 255.0f64
+            let c = (win32_rt_base.rd_u8_io(ptr + 3u64) ?? 0u8).to_f64() / 255.0f64
             ([(1.0f64 - c) * (1.0f64 - k), (1.0f64 - m) * (1.0f64 - k), (1.0f64 - y) * (1.0f64 - k)], 0.0f64, false)
         }
         BM_KYMCQUADS => {
-            let c = port_guest_mem.GuestMemSys.rd_u8(ptr).to_f64() / 255.0f64
-            let m = port_guest_mem.GuestMemSys.rd_u8(ptr + 1u64).to_f64() / 255.0f64
-            let y = port_guest_mem.GuestMemSys.rd_u8(ptr + 2u64).to_f64() / 255.0f64
-            let k = port_guest_mem.GuestMemSys.rd_u8(ptr + 3u64).to_f64() / 255.0f64
+            let c = (win32_rt_base.rd_u8_io(ptr) ?? 0u8).to_f64() / 255.0f64
+            let m = (win32_rt_base.rd_u8_io(ptr + 1u64) ?? 0u8).to_f64() / 255.0f64
+            let y = (win32_rt_base.rd_u8_io(ptr + 2u64) ?? 0u8).to_f64() / 255.0f64
+            let k = (win32_rt_base.rd_u8_io(ptr + 3u64) ?? 0u8).to_f64() / 255.0f64
             ([(1.0f64 - c) * (1.0f64 - k), (1.0f64 - m) * (1.0f64 - k), (1.0f64 - y) * (1.0f64 - k)], 0.0f64, false)
         }
         BM_32B_SCRGB => {
-            let r = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr)).to_f64()
-            let g = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64)).to_f64()
-            let b = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 8u64)).to_f64()
+            let r = std.f32.from_bits(win32_rt_base.rd_u32_io(ptr) ?? 0u32).to_f64()
+            let g = std.f32.from_bits(win32_rt_base.rd_u32_io(ptr + 4u64) ?? 0u32).to_f64()
+            let b = std.f32.from_bits(win32_rt_base.rd_u32_io(ptr + 8u64) ?? 0u32).to_f64()
             ([r, g, b], 1.0f64, false)
         }
         BM_32B_SCARGB => {
-            let a = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr)).to_f64()
-            let r = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 4u64)).to_f64()
-            let g = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 8u64)).to_f64()
-            let b = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(ptr + 12u64)).to_f64()
+            let a = std.f32.from_bits(win32_rt_base.rd_u32_io(ptr) ?? 0u32).to_f64()
+            let r = std.f32.from_bits(win32_rt_base.rd_u32_io(ptr + 4u64) ?? 0u32).to_f64()
+            let g = std.f32.from_bits(win32_rt_base.rd_u32_io(ptr + 8u64) ?? 0u32).to_f64()
+            let b = std.f32.from_bits(win32_rt_base.rd_u32_io(ptr + 12u64) ?? 0u32).to_f64()
             ([r, g, b], a, false)
         }
         BM_R16G16B16A16_FLOAT => {
-            let r = f16_to_f32(port_guest_mem.GuestMemSys.rd_u16(ptr)).to_f64()
-            let g = f16_to_f32(port_guest_mem.GuestMemSys.rd_u16(ptr + 2u64)).to_f64()
-            let b = f16_to_f32(port_guest_mem.GuestMemSys.rd_u16(ptr + 4u64)).to_f64()
-            let a = f16_to_f32(port_guest_mem.GuestMemSys.rd_u16(ptr + 6u64)).to_f64()
+            let r = f16_to_f32(win32_rt_base.rd_u16_io(ptr) ?? 0u16).to_f64()
+            let g = f16_to_f32(win32_rt_base.rd_u16_io(ptr + 2u64) ?? 0u16).to_f64()
+            let b = f16_to_f32(win32_rt_base.rd_u16_io(ptr + 4u64) ?? 0u16).to_f64()
+            let a = f16_to_f32(win32_rt_base.rd_u16_io(ptr + 6u64) ?? 0u16).to_f64()
             ([r, g, b], a, false)
         }
         _ => ([0.0f64, 0.0f64, 0.0f64], 0.0f64, false)
@@ -160,56 +161,57 @@ priv fn read_bm_pixel(ptr: u64, fmt: u32) -> ([f64; 3], f64, bool) needs {
 }
 
 priv fn write_bm_pixel(ptr: u64, fmt: u32, rgb: [f64; 3], gray: f64, alpha: f64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match fmt {
         BM_RGBTRIPLETS => {
-            port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(rgb[2u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(rgb[1u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(rgb[0u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr, quant_u8(rgb[2u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 1u64, quant_u8(rgb[1u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 2u64, quant_u8(rgb[0u64]))
         }
         BM_BGRTRIPLETS => {
-            port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(rgb[0u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(rgb[1u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(rgb[2u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr, quant_u8(rgb[0u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 1u64, quant_u8(rgb[1u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 2u64, quant_u8(rgb[2u64]))
         }
         BM_XRGBQUADS => {
-            port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(rgb[2u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(rgb[1u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(rgb[0u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 3u64, 0u8)
+            let _ = win32_rt_base.wr_u8_io(ptr, quant_u8(rgb[2u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 1u64, quant_u8(rgb[1u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 2u64, quant_u8(rgb[0u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 3u64, 0u8)
         }
         BM_XBGRQUADS => {
-            port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(rgb[0u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(rgb[1u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(rgb[2u64]))
-            port_guest_mem.GuestMemSys.wr_u8(ptr + 3u64, 0u8)
+            let _ = win32_rt_base.wr_u8_io(ptr, quant_u8(rgb[0u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 1u64, quant_u8(rgb[1u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 2u64, quant_u8(rgb[2u64]))
+            let _ = win32_rt_base.wr_u8_io(ptr + 3u64, 0u8)
         }
-        BM_GRAY => port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(gray))
-        BM_16B_GRAY => port_guest_mem.GuestMemSys.wr_u16(ptr, quant_u16(gray))
+        BM_GRAY => { let _ = win32_rt_base.wr_u8_io(ptr, quant_u8(gray)) }
+        BM_16B_GRAY => { let _ = win32_rt_base.wr_u16_io(ptr, quant_u16(gray)) }
         BM_X555RGB => {
             let r = quant_u16_scaled(rgb[0u64], 0.0f64, 1.0f64, 31.0f64)
             let g = quant_u16_scaled(rgb[1u64], 0.0f64, 1.0f64, 31.0f64)
             let b = quant_u16_scaled(rgb[2u64], 0.0f64, 1.0f64, 31.0f64)
-            port_guest_mem.GuestMemSys.wr_u16(ptr, (r << 10) | (g << 5) | b)
+            let _ = win32_rt_base.wr_u16_io(ptr, (r << 10) | (g << 5) | b)
         }
         BM_565RGB => {
             let r = quant_u16_scaled(rgb[0u64], 0.0f64, 1.0f64, 31.0f64)
             let g = quant_u16_scaled(rgb[1u64], 0.0f64, 1.0f64, 63.0f64)
             let b = quant_u16_scaled(rgb[2u64], 0.0f64, 1.0f64, 31.0f64)
-            port_guest_mem.GuestMemSys.wr_u16(ptr, (r << 11) | (g << 5) | b)
+            let _ = win32_rt_base.wr_u16_io(ptr, (r << 11) | (g << 5) | b)
         }
         BM_16B_RGB => {
-            port_guest_mem.GuestMemSys.wr_u16(ptr, quant_u16(rgb[0u64]))
-            port_guest_mem.GuestMemSys.wr_u16(ptr + 2u64, quant_u16(rgb[1u64]))
-            port_guest_mem.GuestMemSys.wr_u16(ptr + 4u64, quant_u16(rgb[2u64]))
+            let _ = win32_rt_base.wr_u16_io(ptr, quant_u16(rgb[0u64]))
+            let _ = win32_rt_base.wr_u16_io(ptr + 2u64, quant_u16(rgb[1u64]))
+            let _ = win32_rt_base.wr_u16_io(ptr + 4u64, quant_u16(rgb[2u64]))
         }
         BM_10B_RGB | BM_R10G10B10A2 => {
             let r = quant_u16_scaled(rgb[0u64], 0.0f64, 1.0f64, 1023.0f64).to_u32()
             let g = quant_u16_scaled(rgb[1u64], 0.0f64, 1.0f64, 1023.0f64).to_u32()
             let b = quant_u16_scaled(rgb[2u64], 0.0f64, 1.0f64, 1023.0f64).to_u32()
             let a = quant_u16_scaled(alpha, 0.0f64, 1.0f64, 3.0f64).to_u32()
-            port_guest_mem.GuestMemSys.wr_u32(ptr, r | (g << 10) | (b << 20) | (a << 30))
+            let _ = win32_rt_base.wr_u32_io(ptr, r | (g << 10) | (b << 20) | (a << 30))
         }
         BM_CMYKQUADS | BM_KYMCQUADS => {
             let mx = std.f64.max(rgb[0u64], std.f64.max(rgb[1u64], rgb[2u64]))
@@ -219,33 +221,33 @@ priv fn write_bm_pixel(ptr: u64, fmt: u32, rgb: [f64; 3], gray: f64, alpha: f64)
             let m = (1.0f64 - rgb[1u64] - k) / denom
             let y = (1.0f64 - rgb[2u64] - k) / denom
             if fmt == BM_CMYKQUADS {
-                port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(k))
-                port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(y))
-                port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(m))
-                port_guest_mem.GuestMemSys.wr_u8(ptr + 3u64, quant_u8(c))
+                let _ = win32_rt_base.wr_u8_io(ptr, quant_u8(k))
+                let _ = win32_rt_base.wr_u8_io(ptr + 1u64, quant_u8(y))
+                let _ = win32_rt_base.wr_u8_io(ptr + 2u64, quant_u8(m))
+                let _ = win32_rt_base.wr_u8_io(ptr + 3u64, quant_u8(c))
             } else {
-                port_guest_mem.GuestMemSys.wr_u8(ptr, quant_u8(c))
-                port_guest_mem.GuestMemSys.wr_u8(ptr + 1u64, quant_u8(m))
-                port_guest_mem.GuestMemSys.wr_u8(ptr + 2u64, quant_u8(y))
-                port_guest_mem.GuestMemSys.wr_u8(ptr + 3u64, quant_u8(k))
+                let _ = win32_rt_base.wr_u8_io(ptr, quant_u8(c))
+                let _ = win32_rt_base.wr_u8_io(ptr + 1u64, quant_u8(m))
+                let _ = win32_rt_base.wr_u8_io(ptr + 2u64, quant_u8(y))
+                let _ = win32_rt_base.wr_u8_io(ptr + 3u64, quant_u8(k))
             }
         }
         BM_32B_SCRGB => {
-            port_guest_mem.GuestMemSys.wr_u32(ptr, std.f32.to_bits(rgb[0u64].to_f32()))
-            port_guest_mem.GuestMemSys.wr_u32(ptr + 4u64, std.f32.to_bits(rgb[1u64].to_f32()))
-            port_guest_mem.GuestMemSys.wr_u32(ptr + 8u64, std.f32.to_bits(rgb[2u64].to_f32()))
+            let _ = win32_rt_base.wr_u32_io(ptr, std.f32.to_bits(rgb[0u64].to_f32()))
+            let _ = win32_rt_base.wr_u32_io(ptr + 4u64, std.f32.to_bits(rgb[1u64].to_f32()))
+            let _ = win32_rt_base.wr_u32_io(ptr + 8u64, std.f32.to_bits(rgb[2u64].to_f32()))
         }
         BM_32B_SCARGB => {
-            port_guest_mem.GuestMemSys.wr_u32(ptr, std.f32.to_bits(alpha.to_f32()))
-            port_guest_mem.GuestMemSys.wr_u32(ptr + 4u64, std.f32.to_bits(rgb[0u64].to_f32()))
-            port_guest_mem.GuestMemSys.wr_u32(ptr + 8u64, std.f32.to_bits(rgb[1u64].to_f32()))
-            port_guest_mem.GuestMemSys.wr_u32(ptr + 12u64, std.f32.to_bits(rgb[2u64].to_f32()))
+            let _ = win32_rt_base.wr_u32_io(ptr, std.f32.to_bits(alpha.to_f32()))
+            let _ = win32_rt_base.wr_u32_io(ptr + 4u64, std.f32.to_bits(rgb[0u64].to_f32()))
+            let _ = win32_rt_base.wr_u32_io(ptr + 8u64, std.f32.to_bits(rgb[1u64].to_f32()))
+            let _ = win32_rt_base.wr_u32_io(ptr + 12u64, std.f32.to_bits(rgb[2u64].to_f32()))
         }
         BM_R16G16B16A16_FLOAT => {
-            port_guest_mem.GuestMemSys.wr_u16(ptr, f32_to_f16(rgb[0u64].to_f32()))
-            port_guest_mem.GuestMemSys.wr_u16(ptr + 2u64, f32_to_f16(rgb[1u64].to_f32()))
-            port_guest_mem.GuestMemSys.wr_u16(ptr + 4u64, f32_to_f16(rgb[2u64].to_f32()))
-            port_guest_mem.GuestMemSys.wr_u16(ptr + 6u64, f32_to_f16(alpha.to_f32()))
+            let _ = win32_rt_base.wr_u16_io(ptr, f32_to_f16(rgb[0u64].to_f32()))
+            let _ = win32_rt_base.wr_u16_io(ptr + 2u64, f32_to_f16(rgb[1u64].to_f32()))
+            let _ = win32_rt_base.wr_u16_io(ptr + 4u64, f32_to_f16(rgb[2u64].to_f32()))
+            let _ = win32_rt_base.wr_u16_io(ptr + 6u64, f32_to_f16(alpha.to_f32()))
         }
         _ => {}
     }
@@ -362,10 +364,11 @@ priv fn match_enum_record(
 }
 
 priv fn read_enum_filter_guest(rec_va: u64, wide: bool) -> EnumFilter needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
-    let fields = port_guest_mem.GuestMemSys.rd_u32(rec_va + 8u64)
-    let p_dev = port_guest_mem.GuestMemSys.rd_u64(rec_va + 16u64)
+    let fields = win32_rt_base.rd_u32_io(rec_va + 8u64) ?? 0u32
+    let p_dev = win32_rt_base.rd_u64_io(rec_va + 16u64) ?? 0u64
     let dev_name: Option<str> = if (fields & ET_DEVICENAME) != 0u32 && p_dev != 0u64 {
         if wide { read_wide_z_opt(p_dev, 1024u64) } else { read_ansi_z_opt(p_dev, 1024u64) }
     } else {
@@ -374,20 +377,20 @@ priv fn read_enum_filter_guest(rec_va: u64, wide: bool) -> EnumFilter needs {
     EnumFilter {
         fields
         device_name: move dev_name
-        cmm_type: port_guest_mem.GuestMemSys.rd_u32(rec_va + 40u64)
-        class: port_guest_mem.GuestMemSys.rd_u32(rec_va + 44u64)
-        data_space: port_guest_mem.GuestMemSys.rd_u32(rec_va + 48u64)
-        conn_space: port_guest_mem.GuestMemSys.rd_u32(rec_va + 52u64)
-        sig: port_guest_mem.GuestMemSys.rd_u32(rec_va + 56u64)
-        platform: port_guest_mem.GuestMemSys.rd_u32(rec_va + 60u64)
-        flags: port_guest_mem.GuestMemSys.rd_u32(rec_va + 64u64)
-        manufacturer: port_guest_mem.GuestMemSys.rd_u32(rec_va + 68u64)
-        model: port_guest_mem.GuestMemSys.rd_u32(rec_va + 72u64)
-        attr0: port_guest_mem.GuestMemSys.rd_u32(rec_va + 76u64)
-        attr1: port_guest_mem.GuestMemSys.rd_u32(rec_va + 80u64)
-        intent: port_guest_mem.GuestMemSys.rd_u32(rec_va + 84u64)
-        creator: port_guest_mem.GuestMemSys.rd_u32(rec_va + 88u64)
-        device_class: port_guest_mem.GuestMemSys.rd_u32(rec_va + 92u64)
+        cmm_type: win32_rt_base.rd_u32_io(rec_va + 40u64) ?? 0u32
+        class: win32_rt_base.rd_u32_io(rec_va + 44u64) ?? 0u32
+        data_space: win32_rt_base.rd_u32_io(rec_va + 48u64) ?? 0u32
+        conn_space: win32_rt_base.rd_u32_io(rec_va + 52u64) ?? 0u32
+        sig: win32_rt_base.rd_u32_io(rec_va + 56u64) ?? 0u32
+        platform: win32_rt_base.rd_u32_io(rec_va + 60u64) ?? 0u32
+        flags: win32_rt_base.rd_u32_io(rec_va + 64u64) ?? 0u32
+        manufacturer: win32_rt_base.rd_u32_io(rec_va + 68u64) ?? 0u32
+        model: win32_rt_base.rd_u32_io(rec_va + 72u64) ?? 0u32
+        attr0: win32_rt_base.rd_u32_io(rec_va + 76u64) ?? 0u32
+        attr1: win32_rt_base.rd_u32_io(rec_va + 80u64) ?? 0u32
+        intent: win32_rt_base.rd_u32_io(rec_va + 84u64) ?? 0u32
+        creator: win32_rt_base.rd_u32_io(rec_va + 88u64) ?? 0u32
+        device_class: win32_rt_base.rd_u32_io(rec_va + 92u64) ?? 0u32
     }
 }
 
@@ -424,14 +427,14 @@ priv fn open_color_profile_impl(
     access: u32,
     creation: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if profile_va == 0u64 || !valid_range(profile_va, PROFILE_STRUCT_SIZE, false) {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
     }
-    let dw_type = port_guest_mem.GuestMemSys.rd_u32(profile_va + 0u64)
-    let p_data = port_guest_mem.GuestMemSys.rd_u64(profile_va + 8u64)
-    let cb_size = port_guest_mem.GuestMemSys.rd_u32(profile_va + 16u64)
+    let dw_type = win32_rt_base.rd_u32_io(profile_va + 0u64) ?? 0u32
+    let p_data = win32_rt_base.rd_u64_io(profile_va + 8u64) ?? 0u64
+    let cb_size = win32_rt_base.rd_u32_io(profile_va + 16u64) ?? 0u32
     if p_data == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -525,7 +528,8 @@ priv fn op_close_color_profile(mut state: PrintImgState, handle: u64) -> i32 nee
 }
 
 priv fn op_get_color_profile_header(state: PrintImgState, handle: u64, hdr_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if hdr_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -535,7 +539,8 @@ priv fn op_get_color_profile_header(state: PrintImgState, handle: u64, hdr_va: u
 }
 
 priv fn op_set_color_profile_header(mut state: PrintImgState, handle: u64, hdr_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(p) = state.mscms.profiles.remove(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if hdr_va == 0u64 {
@@ -558,7 +563,8 @@ priv fn op_set_color_profile_header(mut state: PrintImgState, handle: u64, hdr_v
 }
 
 priv fn op_get_count_color_profile_elements(state: PrintImgState, handle: u64, count_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if count_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -572,7 +578,7 @@ priv fn op_get_color_profile_element_tag(
     handle: u64,
     index: u32,
     tag_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if tag_va == 0u64 || index == 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let tags = parse_icc_tag_table(p.data.view_of())
@@ -587,7 +593,7 @@ priv fn op_is_color_profile_tag_present(
     handle: u64,
     sig: u32,
     present_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if present_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let present = if find_icc_tag(p.data.view_of(), sig).is_some() { 1u32 } else { 0u32 }
@@ -596,7 +602,8 @@ priv fn op_is_color_profile_tag_present(
 }
 
 priv fn op_is_color_profile_valid(state: PrintImgState, handle: u64, valid_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if valid_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -606,7 +613,8 @@ priv fn op_is_color_profile_valid(state: PrintImgState, handle: u64, valid_va: u
 }
 
 priv fn op_get_color_profile_element(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let handle = a.rcx
     let sig = a.u32(1u64)
@@ -621,14 +629,14 @@ priv fn op_get_color_profile_element(state: PrintImgState, a: Win64Args) -> i32 
     let tsz = entry.size.to_u64()
     if eff_off > tsz { return fail_bool(ERROR_INVALID_PARAMETER) }
     let avail = tsz - eff_off
-    let cap = port_guest_mem.GuestMemSys.rd_u32(size_va).to_u64()
+    let cap = (win32_rt_base.rd_u32_io(size_va) ?? 0u32).to_u64()
     if buf_va == 0u64 || cap < avail {
         let _ = guest_wr_u32(size_va, avail.to_u32())
         return fail_bool(ERROR_INSUFFICIENT_BUFFER)
     }
     let src_off = entry.offset.to_u64() + eff_off
     for i in 0u64..avail {
-        port_guest_mem.GuestMemSys.wr_u8(buf_va + i, p.data[src_off + i])
+        let _ = win32_rt_base.wr_u8_io(buf_va + i, p.data[src_off + i])
     }
     let _ = guest_wr_u32(size_va, avail.to_u32())
     let linked = if is_icc_tag_linked(p.data.view_of(), entry) { 1u32 } else { 0u32 }
@@ -637,7 +645,8 @@ priv fn op_get_color_profile_element(state: PrintImgState, a: Win64Args) -> i32 
 }
 
 priv fn op_set_color_profile_element(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let handle = a.rcx
     let sig = a.u32(1u64)
@@ -663,11 +672,11 @@ priv fn op_set_color_profile_element(mut state: PrintImgState, a: Win64Args) -> 
         state.mscms.profiles.insert(handle, move p)
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    let req = port_guest_mem.GuestMemSys.rd_u32(size_va).to_u64()
+    let req = (win32_rt_base.rd_u32_io(size_va) ?? 0u32).to_u64()
     let n = if req < tsz - off { req } else { tsz - off }
     let dst_off = entry.offset.to_u64() + off
     for i in 0u64..n {
-        p.data[dst_off + i] = port_guest_mem.GuestMemSys.rd_u8(buf_va + i)
+        p.data[dst_off + i] = win32_rt_base.rd_u8_io(buf_va + i) ?? 0u8
     }
     let _ = guest_wr_u32(size_va, n.to_u32())
     p.dirty = true
@@ -770,11 +779,11 @@ priv fn op_get_color_profile_from_handle(
     handle: u64,
     buf_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let needed = p.data.len().to_u32()
-    if buf_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(size_va) < needed {
+    if buf_va == 0u64 || (win32_rt_base.rd_u32_io(size_va) ?? 0u32) < needed {
         let _ = guest_wr_u32(size_va, needed)
         return fail_bool(ERROR_INSUFFICIENT_BUFFER)
     }
@@ -788,7 +797,8 @@ priv fn op_get_color_profile_from_handle(
 // ---------------------------------------------------------------------------
 
 priv fn write_sized_string(dst_va: u64, size_va: u64, text: str, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let raw = if wide {
         str_to_utf16le_z(text)
@@ -798,7 +808,7 @@ priv fn write_sized_string(dst_va: u64, size_va: u64, text: str, wide: bool) -> 
         move b
     }
     let needed = raw.len().to_u32()
-    if dst_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(size_va) < needed {
+    if dst_va == 0u64 || (win32_rt_base.rd_u32_io(size_va) ?? 0u32) < needed {
         let _ = guest_wr_u32(size_va, needed)
         return fail_bool(ERROR_INSUFFICIENT_BUFFER)
     }
@@ -808,7 +818,8 @@ priv fn write_sized_string(dst_va: u64, size_va: u64, text: str, wide: bool) -> 
 }
 
 priv fn op_get_color_directory(machine: u64, buf_va: u64, size_va: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     if size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -822,7 +833,7 @@ priv fn op_get_std_color_space(
     buf_va: u64,
     size_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     if size_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(path) = state.mscms.standard_profiles.lookup(space_id) else {
@@ -837,7 +848,7 @@ priv fn op_set_std_color_space(
     space_id: u32,
     prof_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let s = if wide { read_wide_z_opt(prof_va, 4096u64) ?? "" } else { read_ansi_z_opt(prof_va, 4096u64) ?? "" }
@@ -852,7 +863,7 @@ priv fn op_associate_profile(
     prof_va: u64,
     dev_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if prof_va == 0u64 || dev_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     let prof_s = if wide { read_wide_z_opt(prof_va, 4096u64) ?? "" } else { read_ansi_z_opt(prof_va, 4096u64) ?? "" }
@@ -878,7 +889,7 @@ priv fn op_disassociate_profile(
     prof_va: u64,
     dev_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if prof_va == 0u64 || dev_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     let prof_s = if wide { read_wide_z_opt(prof_va, 4096u64) ?? "" } else { read_ansi_z_opt(prof_va, 4096u64) ?? "" }
@@ -898,7 +909,7 @@ priv fn op_enum_color_profiles(
     state: PrintImgState,
     a: Win64Args,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let machine = a.rcx
     let rec_va = a.rdx
     let buf_va = a.r8
@@ -908,8 +919,8 @@ priv fn op_enum_color_profiles(
     if rec_va == 0u64 || size_va == 0u64 || !valid_range(rec_va, ENUMTYPE_SIZE, false) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
-    let dw_size = port_guest_mem.GuestMemSys.rd_u32(rec_va + 0u64)
-    let dw_ver = port_guest_mem.GuestMemSys.rd_u32(rec_va + 4u64)
+    let dw_size = win32_rt_base.rd_u32_io(rec_va + 0u64) ?? 0u32
+    let dw_ver = win32_rt_base.rd_u32_io(rec_va + 4u64) ?? 0u32
     if dw_size != 96u32 || dw_ver != ENUM_TYPE_VERSION { return fail_bool(ERROR_INVALID_PARAMETER) }
     let filter = read_enum_filter_guest(rec_va, wide)
     let cands = collect_candidate_profiles(state)
@@ -929,7 +940,7 @@ priv fn op_enum_color_profiles(
     if wide { multi.push_u16_le(0u16) } else { multi.push_byte(0u8) }
     let needed = multi.len().to_u32()
     if num_va != 0u64 { let _ = guest_wr_u32(num_va, count) }
-    if buf_va == 0u64 || port_guest_mem.GuestMemSys.rd_u32(size_va) < needed {
+    if buf_va == 0u64 || (win32_rt_base.rd_u32_io(size_va) ?? 0u32) < needed {
         let _ = guest_wr_u32(size_va, needed)
         return fail_bool(ERROR_INSUFFICIENT_BUFFER)
     }
@@ -939,7 +950,8 @@ priv fn op_enum_color_profiles(
 }
 
 priv fn op_install_color_profile_w(mut state: PrintImgState, machine: u64, prof_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -961,7 +973,8 @@ priv fn op_install_color_profile_w(mut state: PrintImgState, machine: u64, prof_
 }
 
 priv fn op_install_color_profile_a(mut state: PrintImgState, machine: u64, prof_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -979,7 +992,7 @@ priv fn op_uninstall_color_profile(
     prof_va: u64,
     del: i32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if machine != 0u64 { return fail_bool(ERROR_NOT_SUPPORTED) }
     if prof_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let name = if wide { read_wide_z_opt(prof_va, 4096u64) ?? "" } else { read_ansi_z_opt(prof_va, 4096u64) ?? "" }
@@ -1009,7 +1022,7 @@ priv fn op_create_color_transform(
     dest: u64,
     target: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let wcs = (flags & WCS_ALWAYS) != 0u32
     if !valid_range(space_va, LCS_PREFIX_SIZE, false) || dest == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -1057,7 +1070,8 @@ priv fn op_create_color_transform(
 }
 
 priv fn op_create_multi_profile_transform(mut state: PrintImgState, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let profiles_va = a.rcx
     let n_profiles = a.u32(1u64)
@@ -1086,7 +1100,7 @@ priv fn op_create_multi_profile_transform(mut state: PrintImgState, a: Win64Args
     }
     if wcs {
         for i in 0u64..n_intents.to_u64() {
-            let it = port_guest_mem.GuestMemSys.rd_u32(intents_va + i * 4u64)
+            let it = win32_rt_base.rd_u32_io(intents_va + i * 4u64) ?? 0u32
             if it > 3u32 && it != 0xFFFF_FFFFu32 {
                 set_last_error(ERROR_INVALID_PARAMETER)
                 return 0u64
@@ -1095,7 +1109,7 @@ priv fn op_create_multi_profile_transform(mut state: PrintImgState, a: Win64Args
     }
     let models: Vec<ParsedColorModel> = Vec.with_capacity(n_profiles.to_u64())
     for i in 0u64..n_profiles.to_u64() {
-        let ph = port_guest_mem.GuestMemSys.rd_u64(profiles_va + i * 8u64)
+        let ph = win32_rt_base.rd_u64_io(profiles_va + i * 8u64) ?? 0u64
         let .Some(pobj) = state.mscms.profiles.get_view(ph) else {
             set_last_error(ERROR_INVALID_HANDLE)
             return 0u64
@@ -1132,7 +1146,8 @@ priv fn op_delete_color_transform(mut state: PrintImgState, handle: u64) -> i32 
 }
 
 priv fn op_translate_colors(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(tr) = state.mscms.transforms.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_HANDLE) }
     let in_va = a.rdx
@@ -1144,30 +1159,31 @@ priv fn op_translate_colors(state: PrintImgState, a: Win64Args) -> i32 needs {
     for i in 0u64..count.to_u64() {
         let off = i * 16u64
         let c_in = ColorUnion {
-            w0: port_guest_mem.GuestMemSys.rd_u16(in_va + off)
-            w1: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 2u64)
-            w2: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 4u64)
-            w3: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 6u64)
+            w0: win32_rt_base.rd_u16_io(in_va + off) ?? 0u16
+            w1: win32_rt_base.rd_u16_io(in_va + off + 2u64) ?? 0u16
+            w2: win32_rt_base.rd_u16_io(in_va + off + 4u64) ?? 0u16
+            w3: win32_rt_base.rd_u16_io(in_va + off + 6u64) ?? 0u16
         }
         if tr.identity_rgb && in_ty == COLOR_RGB && out_ty == COLOR_RGB {
             for k in 0u64..16u64 {
-                port_guest_mem.GuestMemSys.wr_u8(out_va + off + k, port_guest_mem.GuestMemSys.rd_u8(in_va + off + k))
+                let _ = win32_rt_base.wr_u8_io(out_va + off + k, win32_rt_base.rd_u8_io(in_va + off + k) ?? 0u8)
             }
             continue
         }
         let .Some(xyz) = color_to_xyz(c_in, in_ty, tr.src) else { return fail_bool(ERROR_INVALID_PARAMETER) }
         let .Some(c_out) = xyz_to_color(xyz, out_ty, tr.dst) else { return fail_bool(ERROR_INVALID_PARAMETER) }
         let _ = guest_zero(out_va + off, 16u64)
-        port_guest_mem.GuestMemSys.wr_u16(out_va + off, c_out.w0)
-        port_guest_mem.GuestMemSys.wr_u16(out_va + off + 2u64, c_out.w1)
-        port_guest_mem.GuestMemSys.wr_u16(out_va + off + 4u64, c_out.w2)
-        port_guest_mem.GuestMemSys.wr_u16(out_va + off + 6u64, c_out.w3)
+        let _ = win32_rt_base.wr_u16_io(out_va + off, c_out.w0)
+        let _ = win32_rt_base.wr_u16_io(out_va + off + 2u64, c_out.w1)
+        let _ = win32_rt_base.wr_u16_io(out_va + off + 4u64, c_out.w2)
+        let _ = win32_rt_base.wr_u16_io(out_va + off + 6u64, c_out.w3)
     }
     TRUE_VAL
 }
 
 priv fn op_translate_bitmap_bits(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(tr_v) = state.mscms.transforms.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_HANDLE) }
     let tr = tr_v.clone()
@@ -1219,7 +1235,8 @@ priv fn lin_in_gamut(lin: [f64; 3]) -> bool {
 }
 
 priv fn op_check_colors(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(tr) = state.mscms.transforms.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_HANDLE) }
     let in_va = a.rdx
@@ -1230,20 +1247,21 @@ priv fn op_check_colors(state: PrintImgState, a: Win64Args) -> i32 needs {
     for i in 0u64..count.to_u64() {
         let off = i * 16u64
         let c_in = ColorUnion {
-            w0: port_guest_mem.GuestMemSys.rd_u16(in_va + off)
-            w1: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 2u64)
-            w2: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 4u64)
-            w3: port_guest_mem.GuestMemSys.rd_u16(in_va + off + 6u64)
+            w0: win32_rt_base.rd_u16_io(in_va + off) ?? 0u16
+            w1: win32_rt_base.rd_u16_io(in_va + off + 2u64) ?? 0u16
+            w2: win32_rt_base.rd_u16_io(in_va + off + 4u64) ?? 0u16
+            w3: win32_rt_base.rd_u16_io(in_va + off + 6u64) ?? 0u16
         }
         let .Some(xyz) = color_to_xyz(c_in, in_ty, tr.src) else { return fail_bool(ERROR_INVALID_PARAMETER) }
         let lin = mul_3x3_vec(tr.dst.from_xyz, xyz)
-        port_guest_mem.GuestMemSys.wr_u8(res_va + i, if lin_in_gamut(lin) { 0u8 } else { 255u8 })
+        let _ = win32_rt_base.wr_u8_io(res_va + i, if lin_in_gamut(lin) { 0u8 } else { 255u8 })
     }
     TRUE_VAL
 }
 
 priv fn op_check_bitmap_bits(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(tr_v) = state.mscms.transforms.get_view(a.rcx) else { return fail_bool(ERROR_INVALID_HANDLE) }
     let tr = tr_v.clone()
@@ -1264,7 +1282,7 @@ priv fn op_check_bitmap_bits(state: PrintImgState, a: Win64Args) -> i32 needs {
             let (in_rgb, _, is_gray) = read_bm_pixel(sline + x * in_bpp, in_fmt)
             let xyz = if is_gray { model_gray_to_xyz(tr.src, in_rgb[0u64]) } else { model_rgb_to_xyz(tr.src, in_rgb) }
             let lin = mul_3x3_vec(tr.dst.from_xyz, xyz)
-            port_guest_mem.GuestMemSys.wr_u8(res_va + y * width + x, if lin_in_gamut(lin) { 0u8 } else { 255u8 })
+            let _ = win32_rt_base.wr_u8_io(res_va + y * width + x, if lin_in_gamut(lin) { 0u8 } else { 255u8 })
         }
         if callback != 0u64 {
             let cba: Vec<u64> = [height, y + 1u64, cb_data]
@@ -1279,7 +1297,7 @@ priv fn op_create_profile_from_lcs(
     mut state: PrintImgState,
     space_va: u64,
     out_buf_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if space_va == 0u64 || out_buf_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     write_null_out(out_buf_va)
     let pfx = read_lcs_prefix_guest(space_va)
@@ -1335,7 +1353,7 @@ priv fn op_register_cmm(
     cmm_id: u32,
     dll_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if machine != 0u64 || dll_va == 0u64 || cmm_id == 0u32 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let s = if wide { read_wide_z_opt(dll_va, 1024u64) ?? "" } else { read_ansi_z_opt(dll_va, 1024u64) ?? "" }
     state.mscms.registered_cmms.insert(cmm_id, move s)
@@ -1350,19 +1368,20 @@ priv fn op_unregister_cmm(mut state: PrintImgState, machine: u64, cmm_id: u32) -
 }
 
 priv fn op_get_named_profile_info(state: PrintImgState, handle: u64, info_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(p) = state.mscms.profiles.get_view(handle) else { return fail_bool(ERROR_INVALID_HANDLE) }
     if info_va == 0u64 { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(entry) = find_icc_tag(p.data.view_of(), SIG_NCL2) else { return fail_bool(ERROR_INVALID_PROFILE) }
     if entry.size < 84u32 { return fail_bool(ERROR_INVALID_PROFILE) }
     let off = entry.offset.to_u64()
-    port_guest_mem.GuestMemSys.wr_u32(info_va + 0u64, std.bytes.load_u32_be(p.data.view_of(), off + 8u64))
-    port_guest_mem.GuestMemSys.wr_u32(info_va + 4u64, std.bytes.load_u32_be(p.data.view_of(), off + 12u64))
-    port_guest_mem.GuestMemSys.wr_u32(info_va + 8u64, std.bytes.load_u32_be(p.data.view_of(), off + 16u64))
+    let _ = win32_rt_base.wr_u32_io(info_va + 0u64, std.bytes.load_u32_be(p.data.view_of(), off + 8u64))
+    let _ = win32_rt_base.wr_u32_io(info_va + 4u64, std.bytes.load_u32_be(p.data.view_of(), off + 12u64))
+    let _ = win32_rt_base.wr_u32_io(info_va + 8u64, std.bytes.load_u32_be(p.data.view_of(), off + 16u64))
     for i in 0u64..32u64 {
-        port_guest_mem.GuestMemSys.wr_u8(info_va + 12u64 + i, p.data[off + 20u64 + i])
-        port_guest_mem.GuestMemSys.wr_u8(info_va + 44u64 + i, p.data[off + 52u64 + i])
+        let _ = win32_rt_base.wr_u8_io(info_va + 12u64 + i, p.data[off + 20u64 + i])
+        let _ = win32_rt_base.wr_u8_io(info_va + 44u64 + i, p.data[off + 52u64 + i])
     }
     TRUE_VAL
 }
@@ -1373,7 +1392,7 @@ priv fn op_named_color_unsupported(state: PrintImgState, handle: u64) -> i32 nee
     if !state.mscms.profiles.contains(handle) { fail_bool(ERROR_INVALID_HANDLE) } else { fail_bool(ERROR_NOT_SUPPORTED) }
 }
 
-priv fn op_create_device_link_profile(out_buf: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn op_create_device_link_profile(out_buf: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out_buf)
     fail_bool(ERROR_NOT_SUPPORTED)
 }

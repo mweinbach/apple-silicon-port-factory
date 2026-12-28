@@ -271,7 +271,7 @@ pub fn read_scanline_into(
     row_bytes: u64,
     mut out: Vec<u8>,
     dst_off: u64,
-) -> bool needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if y >= img.height || dst_off + row_bytes > out.len() { return false }
     if row_bytes == 0u64 { return true }
     match img.backing {
@@ -298,7 +298,7 @@ pub fn read_scanline_vec(
     img: ImageSnapshot,
     y: u32,
     row_bytes: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     let buf = (try zero_vec(row_bytes)).ok()?
     if !read_scanline_into(img, y, row_bytes, mut buf, 0u64) { return .None }
     .Some(move buf)
@@ -307,7 +307,7 @@ pub fn read_scanline_vec(
 /// Convert the full `img` snapshot into top-down `32bppPARGB` BGRA bytes (`w * h * 4`).
 pub fn copy_image_to_pargb(
     img: ImageSnapshot,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     let bpp = pixel_format_bpp(img.format)?
     let src_row_bytes = min_row_bytes(img.width, bpp)?
     let w = img.width.to_u64()
@@ -352,7 +352,7 @@ pub fn rows_accessible(
     height: u32,
     row: u64,
     write: bool,
-) -> bool needs { GdiplusCoreHost } {
+) -> bool needs { GdiplusCoreHost, win32_rt_base.GuestIo } {
     let abs_stride = abs_i32_to_u32(stride).to_u64()
     if abs_stride < row { return false }
     let .Some((start, span)) = rows_bounds(scan0, stride, height, row) else { return false }

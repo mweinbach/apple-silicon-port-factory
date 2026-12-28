@@ -99,7 +99,7 @@ pub fn gdip_create_hatch_brush(
     foreground: u32,
     background: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if style >= 53u32 || !guest_buf_ok(out_va, 1u64, 8u64, true) {
         return GP_INVALID_PARAMETER
@@ -118,7 +118,7 @@ priv fn get_hatch_field(
     h: u64,
     out_va: u64,
     which: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 4u64, true) { return GP_INVALID_PARAMETER }
     let .Some(b) = st.brushes.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -134,15 +134,15 @@ priv fn get_hatch_field(
     GP_OK
 }
 
-pub fn gdip_get_hatch_background_color(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_hatch_background_color(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     get_hatch_field(st, h, out_va, 0u32)
 }
 
-pub fn gdip_get_hatch_foreground_color(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_hatch_foreground_color(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     get_hatch_field(st, h, out_va, 1u32)
 }
 
-pub fn gdip_get_hatch_style(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_hatch_style(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     get_hatch_field(st, h, out_va, 2u32)
 }
 
@@ -228,7 +228,7 @@ priv fn line_new(
     end_c: u32,
     wrap: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let tr = line_initial_transform(rect, dx, dy)
     if !mat_is_finite(tr) { return GP_INVALID_PARAMETER }
     let (has_inv_x, inv_x) = line_compute_inv_x(tr)
@@ -254,7 +254,7 @@ priv fn line_from_points(
     end_c: u32,
     wrap: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if wrap == WRAP_CLAMP
         || !guest_buf_ok(out_va, 1u64, 8u64, true)
@@ -295,11 +295,11 @@ priv fn line_from_points(
     line_new(mut st, GpRectF { x: rx, y: ry, width: rw, height: rh }, dx.to_f64(), dy.to_f64(), start_c, end_c, wrap, out_va)
 }
 
-pub fn gdip_create_line_brush(mut st: GdiplusCState, p: u64, q: u64, c0: u32, c1: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_line_brush(mut st: GdiplusCState, p: u64, q: u64, c0: u32, c1: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     line_from_points(mut st, p, q, false, c0, c1, wrap, out_va)
 }
 
-pub fn gdip_create_line_brush_i(mut st: GdiplusCState, p: u64, q: u64, c0: u32, c1: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_line_brush_i(mut st: GdiplusCState, p: u64, q: u64, c0: u32, c1: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     line_from_points(mut st, p, q, true, c0, c1, wrap, out_va)
 }
 
@@ -315,7 +315,7 @@ priv fn line_from_rect(
     scalable_in: i32,
     wrap: u32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if wrap == WRAP_CLAMP
         || !guest_buf_ok(out_va, 1u64, 8u64, true)
@@ -370,19 +370,19 @@ priv fn line_from_rect(
     line_new(mut st, rect, dx, dy, start_c, end_c, wrap, out_va)
 }
 
-pub fn gdip_create_line_brush_from_rect(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, mode: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_line_brush_from_rect(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, mode: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     line_from_rect(mut st, r, false, c0, c1, false, mode, 0.0f32, 1i32, wrap, out_va)
 }
 
-pub fn gdip_create_line_brush_from_rect_i(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, mode: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_line_brush_from_rect_i(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, mode: u32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     line_from_rect(mut st, r, true, c0, c1, false, mode, 0.0f32, 1i32, wrap, out_va)
 }
 
-pub fn gdip_create_line_brush_from_rect_with_angle(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, angle: f32, scalable: i32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_line_brush_from_rect_with_angle(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, angle: f32, scalable: i32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     line_from_rect(mut st, r, false, c0, c1, true, 0u32, angle, scalable, wrap, out_va)
 }
 
-pub fn gdip_create_line_brush_from_rect_with_angle_i(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, angle: f32, scalable: i32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_line_brush_from_rect_with_angle_i(mut st: GdiplusCState, r: u64, c0: u32, c1: u32, angle: f32, scalable: i32, wrap: u32, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     line_from_rect(mut st, r, true, c0, c1, true, 0u32, angle, scalable, wrap, out_va)
 }
 
@@ -407,19 +407,19 @@ priv fn line_get_clone(st: GdiplusCState, h: u64) -> Result<LineObj, u32> needs 
     }
 }
 
-pub fn gdip_get_line_rect(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_rect(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     if !guest_buf_ok(out_va, 1u64, 16u64, true) || !guest_wr_rect_f(out_va, l.rect) { return GP_INVALID_PARAMETER }
     GP_OK
 }
 
-pub fn gdip_get_line_rect_i(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_rect_i(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     if !guest_buf_ok(out_va, 1u64, 16u64, true) || !guest_wr_rect_i(out_va, recti_from_f(l.rect)) { return GP_INVALID_PARAMETER }
     GP_OK
 }
 
-pub fn gdip_get_line_colors(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_colors(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     if !guest_buf_ok(out_va, 2u64, 4u64, true)
         || !guest_wr_u32(out_va, l.colors[0])
@@ -437,7 +437,7 @@ pub fn gdip_set_line_colors(mut st: GdiplusCState, h: u64, c0: u32, c1: u32) -> 
     GP_OK
 }
 
-pub fn gdip_get_line_gamma_correction(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_gamma_correction(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     if !guest_buf_ok(out_va, 1u64, 4u64, true) || !guest_wr_i32(out_va, l.gamma) { return GP_INVALID_PARAMETER }
     GP_OK
@@ -450,7 +450,7 @@ pub fn gdip_set_line_gamma_correction(mut st: GdiplusCState, h: u64, gamma: i32)
     GP_OK
 }
 
-pub fn gdip_get_line_wrap_mode(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_wrap_mode(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     if !guest_buf_ok(out_va, 1u64, 4u64, true) || !guest_wr_u32(out_va, l.wrap) { return GP_INVALID_PARAMETER }
     GP_OK
@@ -466,36 +466,36 @@ pub fn gdip_set_line_wrap_mode(mut st: GdiplusCState, h: u64, wrap: u32) -> u32 
     rc
 }
 
-pub fn gdip_get_line_blend_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_blend_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     if !guest_buf_ok(out_va, 1u64, 4u64, true) || !guest_wr_i32(out_va, l.blend.factors.len().to_i32()) { return GP_INVALID_PARAMETER }
     GP_OK
 }
 
-pub fn gdip_get_line_blend(st: GdiplusCState, h: u64, factors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_blend(st: GdiplusCState, h: u64, factors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     blend_get_factors(l.blend, factors_va, pos_va, count)
 }
 
-pub fn gdip_set_line_blend(mut st: GdiplusCState, h: u64, factors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_set_line_blend(mut st: GdiplusCState, h: u64, factors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
     let rc = blend_set_factors(mut l.blend, factors_va, pos_va, count)
     st.brushes.insert(h, .Line(move l))
     rc
 }
 
-pub fn gdip_get_line_preset_blend_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_preset_blend_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     if !guest_buf_ok(out_va, 1u64, 4u64, true) || !guest_wr_i32(out_va, l.blend.colors.len().to_i32()) { return GP_INVALID_PARAMETER }
     GP_OK
 }
 
-pub fn gdip_get_line_preset_blend(st: GdiplusCState, h: u64, colors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_line_preset_blend(st: GdiplusCState, h: u64, colors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_get_clone(st, h) { .Ok(v) => v, .Err(e) => return e }
     blend_get_preset(l.blend, colors_va, pos_va, count)
 }
 
-pub fn gdip_set_line_preset_blend(mut st: GdiplusCState, h: u64, colors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_set_line_preset_blend(mut st: GdiplusCState, h: u64, colors_va: u64, pos_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let l = match line_take(mut st, h) { .Ok(v) => v, .Err(e) => return e }
     let rc = blend_set_preset(mut l.blend, colors_va, pos_va, count)
     st.brushes.insert(h, .Line(move l))

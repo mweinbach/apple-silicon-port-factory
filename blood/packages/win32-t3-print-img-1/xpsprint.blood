@@ -73,7 +73,8 @@ priv fn xps_shared_release(mut state: PrintImgState, job_key: u64) needs { Print
 // ---------------------------------------------------------------------------
 
 priv fn dispatch_xps_job(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -161,7 +162,7 @@ priv fn xps_stream_write(
     pv: u64,
     cb: u32,
     pcb_written: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if pcb_written != 0u64 { let _ = guest_wr_u32(pcb_written, 0u32) }
     let .Some(obj) = state.xps_stream_objs.lookup(this_va) else { return E_INVALIDARG }
     if cb > 0u32 && pv == 0u64 { return E_POINTER }
@@ -182,7 +183,7 @@ priv fn xps_stream_write(
                 return E_POINTER
             }
             for i in 0u64..cb.to_u64() {
-                job.print_ticket.push(port_guest_mem.GuestMemSys.rd_u8(pv + i))
+                job.print_ticket.push(win32_rt_base.rd_u8_io(pv + i) ?? 0u8)
             }
         }
         state.xps_jobs.insert(obj.job_key, move job)
@@ -202,7 +203,7 @@ priv fn xps_stream_write(
         if w_slot == 0u64 { return E_OUTOFMEMORY }
         let wa: Vec<u64> = [h, pv, cb.to_u64(), w_slot]
         let ok = ws_bool(.WritePrinter, wa.view_of())
-        written = port_guest_mem.GuestMemSys.rd_u32(w_slot)
+        written = win32_rt_base.rd_u32_io(w_slot) ?? 0u32
         priv_free(mut state, w_slot)
         if ok == 0i32 {
             let hr = hresult_from_win32(get_last_error())
@@ -254,7 +255,8 @@ priv fn xps_stream_close(mut state: PrintImgState, this_va: u64) -> i32 needs { 
 }
 
 priv fn dispatch_xps_stream(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -316,7 +318,8 @@ priv fn dispatch_xps_stream(mut state: PrintImgState, slot: u64, a: Win64Args) -
 // ---------------------------------------------------------------------------
 
 priv fn dispatch_xps_target(mut state: PrintImgState, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -385,7 +388,7 @@ priv fn open_xps_spool_job(
     progress_ev: u64,
     completion_ev: u64,
     wrappers: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let .Some(pname) = read_wide_z_opt(printer_name_va, 4096u64) else { return .Err(E_POINTER) }
     if pname.is_empty() { return .Err(E_INVALIDARG) }
     if !ensure_tables(mut state) { return .Err(E_OUTOFMEMORY) }
@@ -399,7 +402,7 @@ priv fn open_xps_spool_job(
     }
     let oa: Vec<u64> = [pname_buf, ph_slot, 0u64]
     let ok = ws_bool(.OpenPrinterW, oa.view_of())
-    let hprn = port_guest_mem.GuestMemSys.rd_u64(ph_slot)
+    let hprn = win32_rt_base.rd_u64_io(ph_slot) ?? 0u64
     priv_free(mut state, ph_slot)
     priv_free(mut state, pname_buf)
     if ok == 0i32 { return .Err(hresult_from_win32(get_last_error())) }
@@ -423,9 +426,9 @@ priv fn open_xps_spool_job(
         let _ = PrintImgHost.winspool_call(.ClosePrinter, ca.view_of())
         return .Err(E_OUTOFMEMORY)
     }
-    port_guest_mem.GuestMemSys.wr_u64(doc_buf + 0u64, jname_buf)
-    port_guest_mem.GuestMemSys.wr_u64(doc_buf + 8u64, out_buf)
-    port_guest_mem.GuestMemSys.wr_u64(doc_buf + 16u64, dtype_buf)
+    let _ = win32_rt_base.wr_u64_io(doc_buf + 0u64, jname_buf)
+    let _ = win32_rt_base.wr_u64_io(doc_buf + 8u64, out_buf)
+    let _ = win32_rt_base.wr_u64_io(doc_buf + 16u64, dtype_buf)
     let sa: Vec<u64> = [hprn, 1u64, doc_buf]
     let job_id = ws_u32(.StartDocPrinterW, sa.view_of())
     priv_free(mut state, jname_buf)
@@ -458,7 +461,8 @@ priv fn open_xps_spool_job(
 }
 
 priv fn op_start_xps_print_job(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let pname = a.rcx
     let jname = a.rdx
@@ -506,7 +510,8 @@ priv fn op_start_xps_print_job(mut state: PrintImgState, a: Win64Args) -> i32 ne
 }
 
 priv fn op_start_xps_print_job1(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let pname = a.rcx
     let jname = a.rdx

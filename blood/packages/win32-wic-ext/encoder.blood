@@ -87,11 +87,11 @@ priv fn negotiate_encoder_format(
 // IWICBitmapFrameEncode (14 slots)
 // ---------------------------------------------------------------------------
 
-priv fn fe_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn fe_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     com_qi_1(mut s, this_va, riid_va, ppv, IID_IWICBITMAPFRAMEENCODE)
 }
 
-priv fn fe_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+priv fn fe_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
     let rem = obj_dec_ref(mut s, id)
     if rem != 0u32 { return rem }
@@ -148,7 +148,7 @@ priv fn fe_set_pixel_format(
     mut s: WicExtState,
     this_va: u64,
     pfmt: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || pfmt == 0u64 { return E_INVALIDARG }
     let .Some(req) = guest_read_guid(pfmt) else { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -169,7 +169,7 @@ priv fn fe_set_palette(
     mut s: WicExtState,
     this_va: u64,
     p_pal: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_pal == 0u64 { return E_INVALIDARG }
     let colors = read_palette_colors(mut s, p_pal)
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -192,7 +192,7 @@ priv fn fe_write_pixels_common(
     guest_va: u64,
     host_slice: [u8],
     from_host: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || (line_count > 0u32 && !from_host && guest_va == 0u64) {
         return E_INVALIDARG
     }
@@ -263,11 +263,13 @@ priv fn fe_write_pixels_common(
                 rec.pixels[dst_off + k] = host_slice[so + k]
             }
         } else {
-            port_guest_mem.GuestMemSys.read_into(
+            if !win32_rt_base.GuestIo.read_into(
                 guest_va + i * cs,
                 mut rec.pixels.items.slice_mut(dst_off, dst_off + rb),
-                rb,
-            )
+            ) {
+                s.frame_encodes.insert(id, move rec)
+                return E_INVALIDARG
+            }
         }
     }
     rec.lines_written += line_count
@@ -282,7 +284,7 @@ priv fn fe_write_pixels(
     cb_stride: u32,
     cb_buf_size: u32,
     pb_pixels: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let empty: [u8; 0] = []
     fe_write_pixels_common(mut s, this_va, line_count, cb_stride, cb_buf_size, pb_pixels, empty, false)
 }
@@ -292,7 +294,7 @@ priv fn fe_write_source(
     this_va: u64,
     p_src: u64,
     prc: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_src == 0u64 { return E_INVALIDARG }
     let (src_w, src_h) = try { source_get_size(mut s, p_src)? } catch { HrErr { code } => return code }
     let rc = if prc == 0u64 {
@@ -421,7 +423,7 @@ priv fn fe_commit(mut s: WicExtState, this_va: u64) -> i32 {
 priv fn new_wic_encoder(
     mut s: WicExtState,
     container: port_bytes.Guid,
-) -> u64 needs { port_guest_mem.GuestMemSys } fails { HrErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { HrErr } {
     if encoder_clsid_for_container(container).is_none() {
         fail HrErr { code: WINCODEC_ERR_COMPONENTNOTFOUND }
     }
@@ -438,11 +440,11 @@ priv fn new_wic_encoder(
     va
 }
 
-priv fn enc_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn enc_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     com_qi_1(mut s, this_va, riid_va, ppv, IID_IWICBITMAPENCODER)
 }
 
-priv fn enc_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+priv fn enc_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     let .Some(id) = s.va_to_id.lookup(this_va) else { return 0u32 }
     let rem = obj_dec_ref(mut s, id)
     if rem != 0u32 { return rem }
@@ -458,7 +460,7 @@ priv fn enc_initialize(
     mut s: WicExtState,
     this_va: u64,
     p_stream: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_stream == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.encoders.remove(id) else { return E_INVALIDARG }
@@ -472,7 +474,7 @@ priv fn enc_initialize(
     S_OK
 }
 
-priv fn enc_get_container_format(s: WicExtState, this_va: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn enc_get_container_format(s: WicExtState, this_va: u64, pguid: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if this_va == 0u64 || pguid == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(r) = s.encoders.get_view(id) else { return E_INVALIDARG }
@@ -484,7 +486,7 @@ priv fn enc_get_encoder_info(
     mut s: WicExtState,
     this_va: u64,
     pp_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_info)
     if this_va == 0u64 || pp_info == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -497,7 +499,7 @@ priv fn enc_set_palette(
     mut s: WicExtState,
     this_va: u64,
     p_pal: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 || p_pal == 0u64 { return E_INVALIDARG }
     let colors = read_palette_colors(mut s, p_pal)
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -512,7 +514,7 @@ priv fn enc_create_new_frame(
     this_va: u64,
     pp_frame: u64,
     pp_opts: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_frame)
     write_null_out(pp_opts)
     if this_va == 0u64 || pp_frame == 0u64 { return E_INVALIDARG }
@@ -555,7 +557,7 @@ priv fn enc_create_new_frame(
     S_OK
 }
 
-priv fn enc_commit(mut s: WicExtState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+priv fn enc_commit(mut s: WicExtState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if this_va == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.encoders.remove(id) else { return E_INVALIDARG }

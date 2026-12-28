@@ -34,7 +34,7 @@ priv struct UiaCacheSpec {
     full: bool
 }
 
-priv fn uia_read_i32_list(ptr: u64, count: i32) -> Result<Vec<i32>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn uia_read_i32_list(ptr: u64, count: i32) -> Result<Vec<i32>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if count == 0i32 { return .Ok(Vec.new()) }
     if count < 1i32 || count > 4096i32 { return .Err(win32_abi_core.E_INVALIDARG) }
     let n = count.to_u64()
@@ -47,7 +47,7 @@ priv fn uia_read_i32_list(ptr: u64, count: i32) -> Result<Vec<i32>, i32> needs {
     .Ok(move out)
 }
 
-priv fn uia_read_bstr_units(val: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn uia_read_bstr_units(val: u64) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if val == 0u64 { return .Ok(Vec.new()) }
     let len_va = wrap_sub_u64(val, 4u64)
     if !guest_readable(len_va, 4u64) { return .Err(win32_abi_core.E_INVALIDARG) }
@@ -71,7 +71,7 @@ priv fn uia_capture_cond(
     p: u64,
     mut budget: u32,
     mut pool: Vec<UiaCondNode>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if budget == 0u32 { return .Err(win32_abi_core.E_INVALIDARG) }
     budget -= 1u32
     if !guest_readable(p, 4u64) { return .Err(win32_abi_core.E_INVALIDARG) }
@@ -150,7 +150,7 @@ priv fn uia_norm_units(units: [u16], flags: u32) -> Vec<u16> {
     win32_rt_base.utf8_to_utf16_units(ascii_to_lower(s))
 }
 
-priv fn uia_clear_temp_variant(mut st: TextUi2State, v: VariantRaw) needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn uia_clear_temp_variant(mut st: TextUi2State, v: VariantRaw) needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if v.vt == VT_EMPTY { return }
     if heap_alloc(mut st, 24u64) is .Some(sc) {
         let _ = guest_wr_variant(sc, v)
@@ -159,7 +159,7 @@ priv fn uia_clear_temp_variant(mut st: TextUi2State, v: VariantRaw) needs { port
     }
 }
 
-priv fn uia_read_node_prop(mut st: TextUi2State, hnode: u64, prop_id: i32) -> Result<VariantRaw, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn uia_read_node_prop(mut st: TextUi2State, hnode: u64, prop_id: i32) -> Result<VariantRaw, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(sc) = heap_alloc(mut st, 24u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
     let _ = guest_wr_variant(sc, VariantRaw.default())
     let hr = uia_get_property_value(mut st, hnode, prop_id, sc)
@@ -177,7 +177,7 @@ priv fn uia_eval_cond(
     pool: Vec<UiaCondNode>,
     idx: u64,
     hnode: u64,
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let kind = pool[idx].kind
     if kind == COND_CONST { return .Ok(pool[idx].flag_val) }
     if kind == COND_NOT {
@@ -229,7 +229,7 @@ priv fn uia_eval_cond(
     matched
 }
 
-priv fn uia_capture_cache(req_va: u64, norm: i32, custom_va: u64) -> Result<UiaCacheSpec, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn uia_capture_cache(req_va: u64, norm: i32, custom_va: u64) -> Result<UiaCacheSpec, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !guest_readable(req_va, 48u64) { return .Err(win32_abi_core.E_INVALIDARG) }
     let cond_va = guest_rd_u64(req_va + 0u64) ?? 0u64
     let scope = guest_rd_i32(req_va + 8u64) ?? 0i32
@@ -263,7 +263,7 @@ priv fn uia_capture_cache(req_va: u64, norm: i32, custom_va: u64) -> Result<UiaC
     .Ok(UiaCacheSpec { properties: move props, patterns: move pats, cond_nodes: move pool, cond_root: root, full: mode == 1i32 })
 }
 
-priv fn uia_sa_put(mut st: TextUi2State, sa: u64, col: i32, v: VariantRaw) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn uia_sa_put(mut st: TextUi2State, sa: u64, col: i32, v: VariantRaw) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let .Some(sc) = heap_alloc(mut st, 24u64) else { return .Err(win32_abi_core.E_OUTOFMEMORY) }
     let _ = guest_wr_variant(sc, v)
     let idxs: [i32; 2] = [0i32, col]
@@ -272,7 +272,7 @@ priv fn uia_sa_put(mut st: TextUi2State, sa: u64, col: i32, v: VariantRaw) -> Re
     if hr < 0i32 { .Err(hr) } else { .Ok(()) }
 }
 
-priv fn uia_fill_cache(mut st: TextUi2State, spec: UiaCacheSpec, node: UiaNodeRec, hnode: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn uia_fill_cache(mut st: TextUi2State, spec: UiaCacheSpec, node: UiaNodeRec, hnode: u64) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     let matched = uia_eval_cond(mut st, spec.cond_nodes, spec.cond_root, hnode)?
     if !matched {
         let is_const_false = spec.cond_nodes[spec.cond_root].kind == COND_CONST && !spec.cond_nodes[spec.cond_root].flag_val
@@ -334,7 +334,7 @@ priv fn uia_fill_cache(mut st: TextUi2State, spec: UiaCacheSpec, node: UiaNodeRe
     .Ok((sa, tree))
 }
 
-priv fn uia_window_node(mut st: TextUi2State, hwnd: u64, has_pt: bool, px: f64, py: f64) -> Result<UiaNodeRec, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+priv fn uia_window_node(mut st: TextUi2State, hwnd: u64, has_pt: bool, px: f64, py: f64) -> Result<UiaNodeRec, i32> needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if hwnd == 0u64 { return .Err(HR_UIA_E_ELEMENTNOTAVAILABLE) }
     if !TextUi2Host.user_is_window(hwnd) { return .Err(win32_abi_core.E_INVALIDARG) }
     let pid = match st.uia_hwnd_provs.get_cloned(hwnd) {
@@ -398,7 +398,7 @@ priv fn uia_run_cache_req(
     hnode: u64,
     px: f64,
     py: f64,
-) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, TextUi2Host, win32_rt_base.GuestIo } {
     if !uia_zero_output(out_data, 8u64) || !uia_zero_output(out_tree, 8u64) {
         return win32_abi_core.E_INVALIDARG
     }

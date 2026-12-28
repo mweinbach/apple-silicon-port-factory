@@ -156,7 +156,8 @@ priv fn wcs_replace_profiles(mut state: PrintImgState, scope: u32, key: str, mov
 }
 
 priv fn wcs_read_device_key(ptr: u64) -> Option<str> needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = read_nonempty_wide_checked(ptr, 32768u64) else { return .None }
     .Some(to_ascii_lower(s))
@@ -167,7 +168,7 @@ priv fn op_wcs_get_use_per_user_profiles(
     device_va: u64,
     class: u32,
     enabled_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let .Some(key) = wcs_read_device_key(device_va) else { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !wcs_class_ok(class) || !valid_range(enabled_va, 4u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
@@ -182,7 +183,7 @@ priv fn op_wcs_set_use_per_user_profiles(
     device_va: u64,
     class: u32,
     enabled: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let .Some(key) = wcs_read_device_key(device_va) else { return fail_bool(ERROR_INVALID_PARAMETER) }
     if !wcs_class_ok(class) { return fail_bool(ERROR_INVALID_PARAMETER) }
     if enabled != FALSE_VAL {
@@ -205,7 +206,7 @@ priv fn op_wcs_get_default_rendering_intent(
     state: PrintImgState,
     scope: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if scope > WCS_SCOPE_USER || !valid_range(out_va, 4u64, true) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -244,7 +245,7 @@ priv fn op_wcs_set_default_rendering_intent(
 priv fn op_wcs_get_calibration_management_state(
     state: PrintImgState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if !valid_range(out_va, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
     let _ = guest_wr_u32(out_va, if state.mscms.settings.calibration { 1u32 } else { 0u32 })
     TRUE_VAL
@@ -309,7 +310,7 @@ priv fn wcs_change_assoc(
     profile_va: u64,
     device_va: u64,
     add: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let .Some(key) = wcs_read_device_key(device_va) else { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(filename) = read_nonempty_wide_checked(profile_va, 32768u64) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
@@ -361,7 +362,7 @@ priv fn op_wcs_associate_color_profile_with_device(
     scope: u32,
     profile_va: u64,
     device_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     wcs_change_assoc(mut state, scope, profile_va, device_va, true)
 }
 
@@ -370,7 +371,7 @@ priv fn op_wcs_disassociate_color_profile_from_device(
     scope: u32,
     profile_va: u64,
     device_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     wcs_change_assoc(mut state, scope, profile_va, device_va, false)
 }
 
@@ -380,7 +381,7 @@ priv fn wcs_default_key_from_guest(
     ty: u32,
     subtype: u32,
     id: u32,
-) -> Result<WcsDefaultKey, u32> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> Result<WcsDefaultKey, u32> needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if scope > WCS_SCOPE_USER || ty > 3u32 || subtype > CPST_CUSTOM {
         return .Err(ERROR_INVALID_PARAMETER)
     }
@@ -399,7 +400,8 @@ priv fn wcs_default_key_from_guest(
 }
 
 priv fn op_wcs_set_default_color_profile(mut state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let scope = a.u32(0u64)
     let device_va = a.rdx
@@ -509,7 +511,7 @@ priv fn wcs_default_profile_units(
     ty: u32,
     subtype_in: u32,
     id: u32,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     let subtype = if device_va == 0u64 && ty == CPT_ICC && subtype_in == 0u32 && id == 0u32 {
         CPST_RGB
     } else {
@@ -545,19 +547,21 @@ priv fn wcs_default_profile_units(
 }
 
 priv fn wcs_copy_multi_u16(wide: [u16], out_va: u64, capacity: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let bytes = wide.len() * 2u64
     if capacity.to_u64() < bytes { return fail_bool(ERROR_INSUFFICIENT_BUFFER) }
     if !valid_range(out_va, bytes, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
     for i in 0u64..wide.len() {
-        port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, wide[i])
+        let _ = win32_rt_base.wr_u16_io(out_va + i * 2u64, wide[i])
     }
     TRUE_VAL
 }
 
 priv fn op_wcs_get_default_color_profile_size(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let size_va = a.arg(5u64)
     if !valid_range(size_va, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
@@ -570,7 +574,8 @@ priv fn op_wcs_get_default_color_profile_size(state: PrintImgState, a: Win64Args
 }
 
 priv fn op_wcs_get_default_color_profile(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let size = a.u32(5u64)
     let out_va = a.arg(6u64)
@@ -586,13 +591,13 @@ priv fn wcs_enumerate_impl(
     state: PrintImgState,
     scope: u32,
     rec_va: u64,
-) -> Result<(Vec<u16>, u32), u32> needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> Result<(Vec<u16>, u32), u32> needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if scope > WCS_SCOPE_USER || !valid_range(rec_va, ENUMTYPE_SIZE, false) {
         return .Err(ERROR_INVALID_PARAMETER)
     }
-    let dw_size = port_guest_mem.GuestMemSys.rd_u32(rec_va)
-    let dw_version = port_guest_mem.GuestMemSys.rd_u32(rec_va + 4u64)
-    let dw_fields = port_guest_mem.GuestMemSys.rd_u32(rec_va + 8u64)
+    let dw_size = win32_rt_base.rd_u32_io(rec_va) ?? 0u32
+    let dw_version = win32_rt_base.rd_u32_io(rec_va + 4u64) ?? 0u32
+    let dw_fields = win32_rt_base.rd_u32_io(rec_va + 8u64) ?? 0u32
     if dw_size.to_u64() != ENUMTYPE_SIZE
         || dw_version != ENUM_TYPE_VERSION
         || (dw_fields & (0xFFFF_FFFFu32 ^ 0x0001_FFFFu32)) != 0u32
@@ -600,14 +605,14 @@ priv fn wcs_enumerate_impl(
         return .Err(ERROR_INVALID_PARAMETER)
     }
     if (dw_fields & 0xEu32) != 0u32 { return .Err(ERROR_NOT_SUPPORTED) }
-    let p_dev = port_guest_mem.GuestMemSys.rd_u64(rec_va + 16u64)
+    let p_dev = win32_rt_base.rd_u64_io(rec_va + 16u64) ?? 0u64
     let device: Option<str> = if (dw_fields & ET_DEVICENAME) != 0u32 {
         let .Some(k) = wcs_read_device_key(p_dev) else { return .Err(ERROR_INVALID_PARAMETER) }
         .Some(move k)
     } else {
         .None
     }
-    let dev_class_raw = port_guest_mem.GuestMemSys.rd_u32(rec_va + 92u64)
+    let dev_class_raw = win32_rt_base.rd_u32_io(rec_va + 92u64) ?? 0u32
     let class_opt: Option<u32> = if (dw_fields & ET_DEVICECLASS) != 0u32 {
         if !wcs_class_ok(dev_class_raw) { return .Err(ERROR_INVALID_PARAMETER) }
         .Some(dev_class_raw)
@@ -618,19 +623,19 @@ priv fn wcs_enumerate_impl(
     let filter = EnumFilter {
         fields: dw_fields & (0xFFFF_FFFFu32 ^ ET_DEVICENAME)
         device_name: .None
-        cmm_type: port_guest_mem.GuestMemSys.rd_u32(rec_va + 40u64)
-        class: port_guest_mem.GuestMemSys.rd_u32(rec_va + 44u64)
-        data_space: port_guest_mem.GuestMemSys.rd_u32(rec_va + 48u64)
-        conn_space: port_guest_mem.GuestMemSys.rd_u32(rec_va + 52u64)
-        sig: port_guest_mem.GuestMemSys.rd_u32(rec_va + 56u64)
-        platform: port_guest_mem.GuestMemSys.rd_u32(rec_va + 60u64)
-        flags: port_guest_mem.GuestMemSys.rd_u32(rec_va + 64u64)
-        manufacturer: port_guest_mem.GuestMemSys.rd_u32(rec_va + 68u64)
-        model: port_guest_mem.GuestMemSys.rd_u32(rec_va + 72u64)
-        attr0: port_guest_mem.GuestMemSys.rd_u32(rec_va + 76u64)
-        attr1: port_guest_mem.GuestMemSys.rd_u32(rec_va + 80u64)
-        intent: port_guest_mem.GuestMemSys.rd_u32(rec_va + 84u64)
-        creator: port_guest_mem.GuestMemSys.rd_u32(rec_va + 88u64)
+        cmm_type: win32_rt_base.rd_u32_io(rec_va + 40u64) ?? 0u32
+        class: win32_rt_base.rd_u32_io(rec_va + 44u64) ?? 0u32
+        data_space: win32_rt_base.rd_u32_io(rec_va + 48u64) ?? 0u32
+        conn_space: win32_rt_base.rd_u32_io(rec_va + 52u64) ?? 0u32
+        sig: win32_rt_base.rd_u32_io(rec_va + 56u64) ?? 0u32
+        platform: win32_rt_base.rd_u32_io(rec_va + 60u64) ?? 0u32
+        flags: win32_rt_base.rd_u32_io(rec_va + 64u64) ?? 0u32
+        manufacturer: win32_rt_base.rd_u32_io(rec_va + 68u64) ?? 0u32
+        model: win32_rt_base.rd_u32_io(rec_va + 72u64) ?? 0u32
+        attr0: win32_rt_base.rd_u32_io(rec_va + 76u64) ?? 0u32
+        attr1: win32_rt_base.rd_u32_io(rec_va + 80u64) ?? 0u32
+        intent: win32_rt_base.rd_u32_io(rec_va + 84u64) ?? 0u32
+        creator: win32_rt_base.rd_u32_io(rec_va + 88u64) ?? 0u32
         device_class: dev_class_raw
     }
 
@@ -689,7 +694,7 @@ priv fn op_wcs_enum_color_profiles_size(
     scope: u32,
     rec_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImgHost, win32_rt_base.GuestIo } {
     if !valid_range(size_va, 4u64, true) { return fail_bool(ERROR_INVALID_PARAMETER) }
     let (wide, _count) = match wcs_enumerate_impl(state, scope, rec_va) {
         .Ok(r) => move r
@@ -700,7 +705,8 @@ priv fn op_wcs_enum_color_profiles_size(
 }
 
 priv fn op_wcs_enum_color_profiles(state: PrintImgState, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     let scope = a.u32(0u64)
     let rec_va = a.rdx

@@ -73,7 +73,7 @@ priv fn read_embedded_stream(
     mut st: Win32T3TextUi1State,
     read_fn: u64,
     read_ctx: u64,
-) -> (Option<Vec<u8>>, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> (Option<Vec<u8>>, i32) needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if read_fn == 0u64 { return (.None, T2_E_STREAMREADERROR) }
     let chunk_va = heap_alloc_zero(mut st, STREAM_CHUNK_BYTES)
     if chunk_va == 0u64 { return (.None, T2_E_ERRORACCESSINGFONTDATA) }
@@ -114,7 +114,7 @@ priv fn tt_load_embedded_font(
     lpv_read: u64,
     sz_win_name: u64,
     sz_mac_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if ph_font_ref == 0u64 { return T2_E_FONTREFERENCEINVALID }
     let _ = guest_wr_u64(ph_font_ref, 0u64)
     if lpfn_read == 0u64 { return T2_E_STREAMREADERROR }
@@ -157,7 +157,7 @@ priv fn tt_delete_embedded_font(
     mut st: Win32T3TextUi1State,
     h_font_ref: u64,
     pul_status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if pul_status != 0u64 { let _ = guest_wr_u32(pul_status, 0u32) }
     if h_font_ref == 0u64 { return T2_E_FONTREFERENCEINVALID }
     let .Some(entry) = st.t2_fonts.remove(h_font_ref) else { return T2_E_FONTREFERENCEINVALID }
@@ -173,7 +173,7 @@ priv fn tt_get_new_font_name(
     cch_max_win: i32,
     sz_mac_name: u64,
     cch_max_mac: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ph_font_ref == 0u64 { return T2_E_FONTREFERENCEINVALID }
     let .Some(h) = guest_rd_u64(ph_font_ref) else { return T2_E_FONTREFERENCEINVALID }
     let .Some(entry) = st.t2_fonts.get_view(h) else { return T2_E_FONTREFERENCEINVALID }
@@ -205,7 +205,7 @@ priv fn tt_get_embedded_font_info(
     pul_status: u64,
     lpfn_read: u64,
     lpv_read: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if lpfn_read == 0u64 { return T2_E_STREAMREADERROR }
     let (raw_opt, err) = read_embedded_stream(mut st, lpfn_read, lpv_read)
     let .Some(raw) = raw_opt else { return err }
@@ -218,7 +218,7 @@ priv fn tt_get_embedded_font_info(
 priv fn tt_get_embedding_type(
     hdc: u64,
     status: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if hdc == 0u64 { return T2_E_HDCINVALID }
     let .Some(tm) = Win32T3TextUi1Host.gdi_get_text_metrics(hdc) else {
         return T2_E_NOTATRUETYPEFONT
@@ -234,7 +234,7 @@ priv fn tt_get_embedding_type(
 priv fn tt_is_embedding_enabled_for_str(
     face_str: str,
     enabled: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if enabled == 0u64 { return T2_E_PBENABLEDINVALID }
     let _ = guest_wr_i32(enabled, WIN32_TRUE)
     let .Some(entries) = Win32T3TextUi1Host.advapi32_reg_enum_dwords(HKEY_LOCAL_MACHINE, T2EMBED_REG_SUBKEY) else {
@@ -252,7 +252,7 @@ priv fn tt_is_embedding_enabled_for_str(
 priv fn tt_is_embedding_enabled_for_facename(
     facename: u64,
     enabled: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if facename == 0u64 { return T2_E_FACENAMEINVALID }
     if enabled == 0u64 { return T2_E_PBENABLEDINVALID }
     let .Some(face_str) = guest_read_ansi_opt(facename) else { return T2_E_FACENAMEINVALID }
@@ -262,7 +262,7 @@ priv fn tt_is_embedding_enabled_for_facename(
 priv fn tt_enable_embedding_for_facename(
     facename: u64,
     b_enable: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if facename == 0u64 { return T2_E_FACENAMEINVALID }
     let .Some(face_str) = guest_read_ansi_opt(facename) else { return T2_E_FACENAMEINVALID }
     let val = if b_enable != WIN32_FALSE { 1u32 } else { 0u32 }
@@ -276,7 +276,7 @@ priv fn tt_enable_embedding_for_facename(
 priv fn tt_is_embedding_enabled(
     hdc: u64,
     enabled: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     if hdc == 0u64 { return T2_E_HDCINVALID }
     if Win32T3TextUi1Host.gdi_get_text_metrics(hdc).is_none() {
         return T2_E_ERRORACCESSINGFACENAME
@@ -324,7 +324,7 @@ priv fn dispatch_t2embed(
     mut st: Win32T3TextUi1State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3TextUi1Host, win32_rt_base.GuestIo } {
     match id {
         201u32 | 215u32 => .Some(i32_to_rax(tt_char_to_unicode(
             a.rcx, a.rdx, a.u32(2u64), a.r9, a.u32(4u64),

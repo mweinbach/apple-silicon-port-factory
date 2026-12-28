@@ -26,7 +26,7 @@ pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.G
     let .Some(off) = checked_mul_u64(k, 8u64) else { return 0u64 }
     let .Some(disp) = checked_add_u64(WIN64_STACK_ARG_OFFSET, off) else { return 0u64 }
     let .Some(addr) = checked_add_u64(a.rsp, disp) else { return 0u64 }
-    guest_rd_u64(addr) ?? 0u64
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
 }
 
 pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
@@ -173,7 +173,7 @@ priv fn dispatch_iunknown(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => ret_hr(com_query_interface(mut st, a.rcx, a.rdx, a.r8))
         1u64 => ret_u32(com_add_ref(mut st, a.rcx))
@@ -182,7 +182,7 @@ priv fn dispatch_iunknown(
     }
 }
 
-priv fn bad_this_result(slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys } {
+priv fn bad_this_result(slot: u64, a: Win64Args) -> DispatchResult needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         guest_zero_out_ptr(a.r8)
         return ret_hr(win32_abi_core.E_INVALIDARG)
@@ -195,7 +195,7 @@ priv fn dispatch_color_context(
     mut st: D2d1ExtState,
     slot: u64,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if com_resolve_kind(st, a.rcx, .ColorContext).is_none() { return bad_this_result(slot, a) }
     if slot < 3u64 { return dispatch_iunknown(mut st, slot, a) }
     match slot {
@@ -211,7 +211,7 @@ priv fn dispatch_vtable_slot(
     mut st: D2d1ExtState,
     s: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if s < VT_BASE_DEVICE1 { return .Some(dispatch_factory(mut st, s - VT_BASE_FACTORY2, a)) }
     if s < VT_BASE_RT_GENERIC { return .Some(dispatch_device(mut st, s - VT_BASE_DEVICE1, a)) }
     if s < VT_BASE_RT_BITMAP { return .Some(dispatch_render_target(mut st, s - VT_BASE_RT_GENERIC, a)) }
@@ -248,11 +248,11 @@ priv fn dispatch_vtable_slot(
 // ---------------------------------------------------------------------------
 
 /// Dispatch dense export ID `0..2` using active `D2d1ExtHost`.
-pub fn dispatch_by_id_with_host(
+pub fn dispatch_by_id_with_host_io(
     mut st: D2d1ExtState,
     id: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match id {
         0u64 => .Some(ret_f32(d2d1_compute_maximum_scale_factor(a.rcx)))
@@ -261,18 +261,28 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+pub fn dispatch_by_id_with_host(
+    mut st: D2d1ExtState,
+    id: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
 /// Dispatch an export or synthetic COM vtable VA relative to `(base_va, stride)`
 /// with active `D2d1ExtHost`.
-pub fn dispatch_va_at_with_host(
+pub fn dispatch_va_at_with_host_io(
     mut st: D2d1ExtState,
     base_va: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va(base_va, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if vtable_slot_from_va_at(base_va, stride, va) is .Some(vslot) {
         return dispatch_vtable_slot(mut st, vslot, a)
@@ -283,6 +293,18 @@ pub fn dispatch_va_at_with_host(
         }
     }
     .None
+}
+
+pub fn dispatch_va_at_with_host(
+    mut st: D2d1ExtState,
+    base_va: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base_va, stride, va, a)
+    }
 }
 
 /// Dispatch an export or synthetic COM vtable VA at `(base_va, stride)` using
@@ -301,12 +323,22 @@ pub fn dispatch_va_at(
 
 /// Dispatch an export or synthetic COM vtable VA in `[DISPATCH_BASE, DISPATCH_END)`
 /// with active `D2d1ExtHost`.
+pub fn dispatch_va_with_host_io(
+    mut st: D2d1ExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 pub fn dispatch_va_with_host(
     mut st: D2d1ExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, D2d1ExtHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch an export or synthetic COM vtable VA in `[DISPATCH_BASE, DISPATCH_END)`

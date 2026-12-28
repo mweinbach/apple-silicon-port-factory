@@ -30,16 +30,16 @@ pub fn span_ok(addr: u64, len: u64) -> bool {
     addr != 0u64 && checked_add64(addr, len).is_some()
 }
 
-pub fn guest_buf_ok(addr: u64, len: u64, write: bool) -> bool needs { GdiplusBHost } {
+pub fn guest_buf_ok(addr: u64, len: u64, write: bool) -> bool needs { GdiplusBHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !span_ok(addr, len) { return false }
-    match GdiplusBHost.check_guest_range(addr, len, write) {
-        .Some(ok) => ok
-        .None => true
+    if GdiplusBHost.check_guest_range(addr, len, write) is .Some(false) {
+        return false
     }
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-pub fn guest_buf_elems(addr: u64, count: u64, elem_size: u64, write: bool) -> bool needs { GdiplusBHost } {
+pub fn guest_buf_elems(addr: u64, count: u64, elem_size: u64, write: bool) -> bool needs { GdiplusBHost, win32_rt_base.GuestIo } {
     let .Some(total) = checked_mul64(count, elem_size) else { return false }
     guest_buf_ok(addr, total, write)
 }
@@ -55,63 +55,51 @@ pub fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
 // Unaligned-safe `port_guest_mem` (`align 1`) readers and writers
 // ---------------------------------------------------------------------------
 
-pub fn rd_u8(addr: u64) -> Option<u8> needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u8(addr))
+pub fn rd_u8(addr: u64) -> Option<u8> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u8_io(addr)
 }
 
-pub fn rd_u16(addr: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
-    if !span_ok(addr, 2u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u16(addr))
+pub fn rd_u16(addr: u64) -> Option<u16> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u16_io(addr)
 }
 
-pub fn rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
-    if !span_ok(addr, 4u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u32(addr))
+pub fn rd_u32(addr: u64) -> Option<u32> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u32_io(addr)
 }
 
-pub fn rd_i32(addr: u64) -> Option<i32> needs { port_guest_mem.GuestMemSys } {
+pub fn rd_i32(addr: u64) -> Option<i32> needs { win32_rt_base.GuestIo } {
     if rd_u32(addr) is .Some(v) { .Some(v.cast_signed()) } else { .None }
 }
 
-pub fn rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
-    if !span_ok(addr, 8u64) { return .None }
-    .Some(port_guest_mem.GuestMemSys.rd_u64(addr))
+pub fn rd_u64(addr: u64) -> Option<u64> needs { win32_rt_base.GuestIo } {
+    win32_rt_base.rd_u64_io(addr)
 }
 
-pub fn rd_f32(addr: u64) -> Option<f32> needs { port_guest_mem.GuestMemSys } {
+pub fn rd_f32(addr: u64) -> Option<f32> needs { win32_rt_base.GuestIo } {
     if rd_u32(addr) is .Some(bits) { .Some(std.f32.from_bits(bits)) } else { .None }
 }
 
-pub fn wr_u8(addr: u64, v: u8) -> bool needs { port_guest_mem.GuestMemSys } {
-    if addr == 0u64 { return false }
-    port_guest_mem.GuestMemSys.wr_u8(addr, v)
-    true
+pub fn wr_u8(addr: u64, v: u8) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u8_io(addr, v)
 }
 
-pub fn wr_u16(addr: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !span_ok(addr, 2u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u16(addr, v)
-    true
+pub fn wr_u16(addr: u64, v: u16) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u16_io(addr, v)
 }
 
-pub fn wr_u32(addr: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !span_ok(addr, 4u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u32(addr, v)
-    true
+pub fn wr_u32(addr: u64, v: u32) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u32_io(addr, v)
 }
 
-pub fn wr_i32(addr: u64, v: i32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn wr_i32(addr: u64, v: i32) -> bool needs { win32_rt_base.GuestIo } {
     wr_u32(addr, v.cast_unsigned())
 }
 
-pub fn wr_u64(addr: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
-    if !span_ok(addr, 8u64) { return false }
-    port_guest_mem.GuestMemSys.wr_u64(addr, v)
-    true
+pub fn wr_u64(addr: u64, v: u64) -> bool needs { win32_rt_base.GuestIo } {
+    win32_rt_base.wr_u64_io(addr, v)
 }
 
-pub fn wr_f32(addr: u64, v: f32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn wr_f32(addr: u64, v: f32) -> bool needs { win32_rt_base.GuestIo } {
     wr_u32(addr, std.f32.to_bits(v))
 }
 
@@ -137,112 +125,128 @@ pub fn vec_i32_zeroed(len: u64) -> Vec<i32> {
     move out
 }
 
-pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+pub fn rd_bytes(addr: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return .Some([]) }
     if !span_ok(addr, len) { return .None }
-    let buf = std.bytes.Bytes.zeroed(len)
-    port_guest_mem.GuestMemSys.read_into(addr, mut buf.slice_mut(0u64, len), len)
-    .Some(std.bytes.Bytes.into_vec(move buf))
+    win32_rt_base.read_bytes_io(addr, len)
 }
 
-pub fn wr_bytes(addr: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn wr_bytes(addr: u64, src: [u8]) -> bool needs { win32_rt_base.GuestIo } {
     let n = src.len()
     if n == 0u64 { return true }
     if !span_ok(addr, n) { return false }
-    port_guest_mem.GuestMemSys.write_from(addr, src, n)
-    true
+    win32_rt_base.write_bytes_io(addr, src)
 }
 
-pub fn zero_guest(addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn zero_guest(addr: u64, len: u64) -> bool needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !span_ok(addr, len) { return false }
-    port_guest_mem.GuestMemSys.zero(addr, len)
-    true
+    win32_rt_base.zero_io(addr, len)
 }
 
-pub fn rd_pointf(addr: u64) -> GpPointF needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn rd_pointf(addr: u64) -> GpPointF needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 8u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let raw: [u8; 8] = [0u8; 8]
+    if !win32_rt_base.GuestIo.read_into(addr, mut raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
     GpPointF {
-        x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
-        y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 4u64))
+        x: std.f32.from_bits(std.bytes.load_u32_le(raw, 0u64))
+        y: std.f32.from_bits(std.bytes.load_u32_le(raw, 4u64))
     }
 }
 
-pub fn wr_pointf(addr: u64, p: GpPointF) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn wr_pointf(addr: u64, p: GpPointF) needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 8u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
-    port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(p.x))
-    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, std.f32.to_bits(p.y))
+    let raw: [u8; 8] = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, std.f32.to_bits(p.x))
+    std.bytes.store_u32_le_slice(mut raw, 4u64, std.f32.to_bits(p.y))
+    if !win32_rt_base.GuestIo.write_from(addr, raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
 }
 
-pub fn rd_point(addr: u64) -> GpPoint needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn rd_point(addr: u64) -> GpPoint needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 8u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let raw: [u8; 8] = [0u8; 8]
+    if !win32_rt_base.GuestIo.read_into(addr, mut raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
     GpPoint {
-        x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
-        y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
+        x: std.bytes.load_u32_le(raw, 0u64).cast_signed()
+        y: std.bytes.load_u32_le(raw, 4u64).cast_signed()
     }
 }
 
-pub fn wr_point(addr: u64, p: GpPoint) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn wr_point(addr: u64, p: GpPoint) needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 8u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
-    port_guest_mem.GuestMemSys.wr_u32(addr, p.x.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, p.y.cast_unsigned())
+    let raw: [u8; 8] = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, p.x.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 4u64, p.y.cast_unsigned())
+    if !win32_rt_base.GuestIo.write_from(addr, raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
 }
 
-pub fn rd_rectf(addr: u64) -> GpRectF needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn rd_rectf(addr: u64) -> GpRectF needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 16u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let raw: [u8; 16] = [0u8; 16]
+    if !win32_rt_base.GuestIo.read_into(addr, mut raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
     GpRectF {
-        x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
-        y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 4u64))
-        width: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 8u64))
-        height: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 12u64))
+        x: std.f32.from_bits(std.bytes.load_u32_le(raw, 0u64))
+        y: std.f32.from_bits(std.bytes.load_u32_le(raw, 4u64))
+        width: std.f32.from_bits(std.bytes.load_u32_le(raw, 8u64))
+        height: std.f32.from_bits(std.bytes.load_u32_le(raw, 12u64))
     }
 }
 
-pub fn wr_rectf(addr: u64, r: GpRectF) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn wr_rectf(addr: u64, r: GpRectF) needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 16u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
-    port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(r.x))
-    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, std.f32.to_bits(r.y))
-    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, std.f32.to_bits(r.width))
-    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, std.f32.to_bits(r.height))
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, std.f32.to_bits(r.x))
+    std.bytes.store_u32_le_slice(mut raw, 4u64, std.f32.to_bits(r.y))
+    std.bytes.store_u32_le_slice(mut raw, 8u64, std.f32.to_bits(r.width))
+    std.bytes.store_u32_le_slice(mut raw, 12u64, std.f32.to_bits(r.height))
+    if !win32_rt_base.GuestIo.write_from(addr, raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
 }
 
-pub fn rd_rect(addr: u64) -> GpRect needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn rd_rect(addr: u64) -> GpRect needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 16u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let raw: [u8; 16] = [0u8; 16]
+    if !win32_rt_base.GuestIo.read_into(addr, mut raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
     GpRect {
-        x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
-        y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
-        width: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).cast_signed()
-        height: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).cast_signed()
+        x: std.bytes.load_u32_le(raw, 0u64).cast_signed()
+        y: std.bytes.load_u32_le(raw, 4u64).cast_signed()
+        width: std.bytes.load_u32_le(raw, 8u64).cast_signed()
+        height: std.bytes.load_u32_le(raw, 12u64).cast_signed()
     }
 }
 
-pub fn wr_rect(addr: u64, r: GpRect) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn wr_rect(addr: u64, r: GpRect) needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 16u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
-    port_guest_mem.GuestMemSys.wr_u32(addr, r.x.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, r.y.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, r.width.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, r.height.cast_unsigned())
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, r.x.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 4u64, r.y.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 8u64, r.width.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 12u64, r.height.cast_unsigned())
+    if !win32_rt_base.GuestIo.write_from(addr, raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
 }
 
-pub fn rd_gdi_rect(addr: u64) -> GdiRect needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn rd_gdi_rect(addr: u64) -> GdiRect needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 16u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let raw: [u8; 16] = [0u8; 16]
+    if !win32_rt_base.GuestIo.read_into(addr, mut raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
     GdiRect {
-        left: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed()
-        top: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed()
-        right: port_guest_mem.GuestMemSys.rd_u32(addr + 8u64).cast_signed()
-        bottom: port_guest_mem.GuestMemSys.rd_u32(addr + 12u64).cast_signed()
+        left: std.bytes.load_u32_le(raw, 0u64).cast_signed()
+        top: std.bytes.load_u32_le(raw, 4u64).cast_signed()
+        right: std.bytes.load_u32_le(raw, 8u64).cast_signed()
+        bottom: std.bytes.load_u32_le(raw, 12u64).cast_signed()
     }
 }
 
-pub fn wr_gdi_rect(addr: u64, r: GdiRect) needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn wr_gdi_rect(addr: u64, r: GdiRect) needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 16u64, true) { fail GpErr { code: GP_INVALID_PARAMETER } }
-    port_guest_mem.GuestMemSys.wr_u32(addr, r.left.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, r.top.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(addr + 8u64, r.right.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(addr + 12u64, r.bottom.cast_unsigned())
+    let raw: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut raw, 0u64, r.left.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 4u64, r.top.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 8u64, r.right.cast_unsigned())
+    std.bytes.store_u32_le_slice(mut raw, 12u64, r.bottom.cast_unsigned())
+    if !win32_rt_base.GuestIo.write_from(addr, raw) { fail GpErr { code: GP_INVALID_PARAMETER } }
 }
 
-pub fn rd_guid(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn rd_guid(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if !guest_buf_ok(addr, 16u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
     let .Some(bytes) = rd_bytes(addr, 16u64) else { fail GpErr { code: GP_INVALID_PARAMETER } }
     let .Ok(g) = (try port_bytes.Guid.from_le_slice(bytes)) else { fail GpErr { code: GP_INVALID_PARAMETER } }
@@ -250,7 +254,7 @@ pub fn rd_guid(addr: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys,
 }
 
 /// Read a NUL-terminated UTF-16LE string up to `max_units` (excluding NUL).
-pub fn rd_wstr_z(addr: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn rd_wstr_z(addr: u64, max_units: u64) -> Vec<u16> needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if addr == 0u64 { fail GpErr { code: GP_INVALID_PARAMETER } }
     let out: Vec<u16> = []
     while out.len() < max_units {
@@ -261,8 +265,11 @@ pub fn rd_wstr_z(addr: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.G
         let left = max_units - out.len()
         let chunk = if step0 < left { step0 } else { left }
         if !guest_buf_elems(p, chunk, 2u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+        let .Some(raw) = win32_rt_base.read_bytes_io(p, chunk * 2u64) else {
+            fail GpErr { code: GP_INVALID_PARAMETER }
+        }
         for i in 0u64..chunk {
-            let u = port_guest_mem.GuestMemSys.rd_u16(p + i * 2u64)
+            let u = std.bytes.load_u16_le(raw.view_of(), i * 2u64)
             if u == 0u16 { return move out }
             out.push(u)
         }
@@ -271,16 +278,19 @@ pub fn rd_wstr_z(addr: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.G
 }
 
 /// Read `count` UTF-16LE code units (or NUL-terminated if `length == -1`).
-pub fn rd_wstr_len(addr: u64, length: i32, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, GdiplusBHost } fails { GpErr } {
+pub fn rd_wstr_len(addr: u64, length: i32, max_units: u64) -> Vec<u16> needs { GdiplusBHost, win32_rt_base.GuestIo } fails { GpErr } {
     if addr == 0u64 || length < -1i32 { fail GpErr { code: GP_INVALID_PARAMETER } }
     if length == -1i32 { return rd_wstr_z(addr, max_units)? }
     let n = length.to_u64()
     if n > max_units { fail GpErr { code: GP_OUT_OF_MEMORY } }
     if n == 0u64 { return [] }
     if !guest_buf_elems(addr, n, 2u64, false) { fail GpErr { code: GP_INVALID_PARAMETER } }
+    let .Some(raw) = win32_rt_base.read_bytes_io(addr, n * 2u64) else {
+        fail GpErr { code: GP_INVALID_PARAMETER }
+    }
     let out: Vec<u16> = Vec.with_capacity(n)
     for i in 0u64..n {
-        out.push(port_guest_mem.GuestMemSys.rd_u16(addr + i * 2u64))
+        out.push(std.bytes.load_u16_le(raw.view_of(), i * 2u64))
     }
     move out
 }

@@ -569,58 +569,58 @@ priv fn parse_icc_header(data: [u8]) -> Option<ProfileHeader> {
     })
 }
 
-priv fn write_icc_header_guest(dst: u64, h: ProfileHeader) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u32(dst + 0u64, h.ph_size)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 4u64, h.ph_cmm_type)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 8u64, h.ph_version)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 12u64, h.ph_class)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 16u64, h.ph_data_color_space)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 20u64, h.ph_connection_space)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 24u64, h.ph_dt0)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 28u64, h.ph_dt1)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 32u64, h.ph_dt2)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 36u64, h.ph_signature)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 40u64, h.ph_platform)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 44u64, h.ph_profile_flags)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 48u64, h.ph_manufacturer)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 52u64, h.ph_model)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 56u64, h.ph_attr0)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 60u64, h.ph_attr1)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 64u64, h.ph_rendering_intent)
-    port_guest_mem.GuestMemSys.wr_u32(dst + 68u64, h.ph_illum_x.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(dst + 72u64, h.ph_illum_y.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(dst + 76u64, h.ph_illum_z.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(dst + 80u64, h.ph_creator)
+priv fn write_icc_header_guest(dst: u64, h: ProfileHeader) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    let _ = win32_rt_base.wr_u32_io(dst + 0u64, h.ph_size)
+    let _ = win32_rt_base.wr_u32_io(dst + 4u64, h.ph_cmm_type)
+    let _ = win32_rt_base.wr_u32_io(dst + 8u64, h.ph_version)
+    let _ = win32_rt_base.wr_u32_io(dst + 12u64, h.ph_class)
+    let _ = win32_rt_base.wr_u32_io(dst + 16u64, h.ph_data_color_space)
+    let _ = win32_rt_base.wr_u32_io(dst + 20u64, h.ph_connection_space)
+    let _ = win32_rt_base.wr_u32_io(dst + 24u64, h.ph_dt0)
+    let _ = win32_rt_base.wr_u32_io(dst + 28u64, h.ph_dt1)
+    let _ = win32_rt_base.wr_u32_io(dst + 32u64, h.ph_dt2)
+    let _ = win32_rt_base.wr_u32_io(dst + 36u64, h.ph_signature)
+    let _ = win32_rt_base.wr_u32_io(dst + 40u64, h.ph_platform)
+    let _ = win32_rt_base.wr_u32_io(dst + 44u64, h.ph_profile_flags)
+    let _ = win32_rt_base.wr_u32_io(dst + 48u64, h.ph_manufacturer)
+    let _ = win32_rt_base.wr_u32_io(dst + 52u64, h.ph_model)
+    let _ = win32_rt_base.wr_u32_io(dst + 56u64, h.ph_attr0)
+    let _ = win32_rt_base.wr_u32_io(dst + 60u64, h.ph_attr1)
+    let _ = win32_rt_base.wr_u32_io(dst + 64u64, h.ph_rendering_intent)
+    let _ = win32_rt_base.wr_u32_io(dst + 68u64, h.ph_illum_x.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(dst + 72u64, h.ph_illum_y.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(dst + 76u64, h.ph_illum_z.cast_unsigned())
+    let _ = win32_rt_base.wr_u32_io(dst + 80u64, h.ph_creator)
     for i in 0u64..44u64 {
-        port_guest_mem.GuestMemSys.wr_u8(dst + 84u64 + i, h.ph_reserved[i])
+        let _ = win32_rt_base.wr_u8_io(dst + 84u64 + i, h.ph_reserved[i])
     }
 }
 
-priv fn read_icc_header_guest(src: u64) -> ProfileHeader needs { port_guest_mem.GuestMemSys } {
+priv fn read_icc_header_guest(src: u64) -> ProfileHeader needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let res: [u8; 44] = [0u8; 44]
-    for i in 0u64..44u64 { res[i] = port_guest_mem.GuestMemSys.rd_u8(src + 84u64 + i) }
+    for i in 0u64..44u64 { res[i] = win32_rt_base.rd_u8_io(src + 84u64 + i) ?? 0u8 }
     ProfileHeader {
-        ph_size: port_guest_mem.GuestMemSys.rd_u32(src + 0u64)
-        ph_cmm_type: port_guest_mem.GuestMemSys.rd_u32(src + 4u64)
-        ph_version: port_guest_mem.GuestMemSys.rd_u32(src + 8u64)
-        ph_class: port_guest_mem.GuestMemSys.rd_u32(src + 12u64)
-        ph_data_color_space: port_guest_mem.GuestMemSys.rd_u32(src + 16u64)
-        ph_connection_space: port_guest_mem.GuestMemSys.rd_u32(src + 20u64)
-        ph_dt0: port_guest_mem.GuestMemSys.rd_u32(src + 24u64)
-        ph_dt1: port_guest_mem.GuestMemSys.rd_u32(src + 28u64)
-        ph_dt2: port_guest_mem.GuestMemSys.rd_u32(src + 32u64)
-        ph_signature: port_guest_mem.GuestMemSys.rd_u32(src + 36u64)
-        ph_platform: port_guest_mem.GuestMemSys.rd_u32(src + 40u64)
-        ph_profile_flags: port_guest_mem.GuestMemSys.rd_u32(src + 44u64)
-        ph_manufacturer: port_guest_mem.GuestMemSys.rd_u32(src + 48u64)
-        ph_model: port_guest_mem.GuestMemSys.rd_u32(src + 52u64)
-        ph_attr0: port_guest_mem.GuestMemSys.rd_u32(src + 56u64)
-        ph_attr1: port_guest_mem.GuestMemSys.rd_u32(src + 60u64)
-        ph_rendering_intent: port_guest_mem.GuestMemSys.rd_u32(src + 64u64)
-        ph_illum_x: port_guest_mem.GuestMemSys.rd_u32(src + 68u64).cast_signed()
-        ph_illum_y: port_guest_mem.GuestMemSys.rd_u32(src + 72u64).cast_signed()
-        ph_illum_z: port_guest_mem.GuestMemSys.rd_u32(src + 76u64).cast_signed()
-        ph_creator: port_guest_mem.GuestMemSys.rd_u32(src + 80u64)
+        ph_size: win32_rt_base.rd_u32_io(src + 0u64) ?? 0u32
+        ph_cmm_type: win32_rt_base.rd_u32_io(src + 4u64) ?? 0u32
+        ph_version: win32_rt_base.rd_u32_io(src + 8u64) ?? 0u32
+        ph_class: win32_rt_base.rd_u32_io(src + 12u64) ?? 0u32
+        ph_data_color_space: win32_rt_base.rd_u32_io(src + 16u64) ?? 0u32
+        ph_connection_space: win32_rt_base.rd_u32_io(src + 20u64) ?? 0u32
+        ph_dt0: win32_rt_base.rd_u32_io(src + 24u64) ?? 0u32
+        ph_dt1: win32_rt_base.rd_u32_io(src + 28u64) ?? 0u32
+        ph_dt2: win32_rt_base.rd_u32_io(src + 32u64) ?? 0u32
+        ph_signature: win32_rt_base.rd_u32_io(src + 36u64) ?? 0u32
+        ph_platform: win32_rt_base.rd_u32_io(src + 40u64) ?? 0u32
+        ph_profile_flags: win32_rt_base.rd_u32_io(src + 44u64) ?? 0u32
+        ph_manufacturer: win32_rt_base.rd_u32_io(src + 48u64) ?? 0u32
+        ph_model: win32_rt_base.rd_u32_io(src + 52u64) ?? 0u32
+        ph_attr0: win32_rt_base.rd_u32_io(src + 56u64) ?? 0u32
+        ph_attr1: win32_rt_base.rd_u32_io(src + 60u64) ?? 0u32
+        ph_rendering_intent: win32_rt_base.rd_u32_io(src + 64u64) ?? 0u32
+        ph_illum_x: (win32_rt_base.rd_u32_io(src + 68u64) ?? 0u32).cast_signed()
+        ph_illum_y: (win32_rt_base.rd_u32_io(src + 72u64) ?? 0u32).cast_signed()
+        ph_illum_z: (win32_rt_base.rd_u32_io(src + 76u64) ?? 0u32).cast_signed()
+        ph_creator: win32_rt_base.rd_u32_io(src + 80u64) ?? 0u32
         ph_reserved: res
     }
 }
@@ -652,25 +652,25 @@ priv fn write_icc_header_vec(mut data: Vec<u8>, h: ProfileHeader) -> bool {
     true
 }
 
-priv fn read_lcs_prefix_guest(src: u64) -> LcsPrefix needs { port_guest_mem.GuestMemSys } {
+priv fn read_lcs_prefix_guest(src: u64) -> LcsPrefix needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     LcsPrefix {
-        lcs_signature: port_guest_mem.GuestMemSys.rd_u32(src + 0u64)
-        lcs_version: port_guest_mem.GuestMemSys.rd_u32(src + 4u64)
-        lcs_size: port_guest_mem.GuestMemSys.rd_u32(src + 8u64)
-        lcs_cs_type: port_guest_mem.GuestMemSys.rd_u32(src + 12u64)
-        lcs_intent: port_guest_mem.GuestMemSys.rd_u32(src + 16u64)
-        rx: port_guest_mem.GuestMemSys.rd_u32(src + 20u64).cast_signed()
-        ry: port_guest_mem.GuestMemSys.rd_u32(src + 24u64).cast_signed()
-        rz: port_guest_mem.GuestMemSys.rd_u32(src + 28u64).cast_signed()
-        gx: port_guest_mem.GuestMemSys.rd_u32(src + 32u64).cast_signed()
-        gy: port_guest_mem.GuestMemSys.rd_u32(src + 36u64).cast_signed()
-        gz: port_guest_mem.GuestMemSys.rd_u32(src + 40u64).cast_signed()
-        bx: port_guest_mem.GuestMemSys.rd_u32(src + 44u64).cast_signed()
-        by: port_guest_mem.GuestMemSys.rd_u32(src + 48u64).cast_signed()
-        bz: port_guest_mem.GuestMemSys.rd_u32(src + 52u64).cast_signed()
-        gamma_red: port_guest_mem.GuestMemSys.rd_u32(src + 56u64)
-        gamma_green: port_guest_mem.GuestMemSys.rd_u32(src + 60u64)
-        gamma_blue: port_guest_mem.GuestMemSys.rd_u32(src + 64u64)
+        lcs_signature: win32_rt_base.rd_u32_io(src + 0u64) ?? 0u32
+        lcs_version: win32_rt_base.rd_u32_io(src + 4u64) ?? 0u32
+        lcs_size: win32_rt_base.rd_u32_io(src + 8u64) ?? 0u32
+        lcs_cs_type: win32_rt_base.rd_u32_io(src + 12u64) ?? 0u32
+        lcs_intent: win32_rt_base.rd_u32_io(src + 16u64) ?? 0u32
+        rx: (win32_rt_base.rd_u32_io(src + 20u64) ?? 0u32).cast_signed()
+        ry: (win32_rt_base.rd_u32_io(src + 24u64) ?? 0u32).cast_signed()
+        rz: (win32_rt_base.rd_u32_io(src + 28u64) ?? 0u32).cast_signed()
+        gx: (win32_rt_base.rd_u32_io(src + 32u64) ?? 0u32).cast_signed()
+        gy: (win32_rt_base.rd_u32_io(src + 36u64) ?? 0u32).cast_signed()
+        gz: (win32_rt_base.rd_u32_io(src + 40u64) ?? 0u32).cast_signed()
+        bx: (win32_rt_base.rd_u32_io(src + 44u64) ?? 0u32).cast_signed()
+        by: (win32_rt_base.rd_u32_io(src + 48u64) ?? 0u32).cast_signed()
+        bz: (win32_rt_base.rd_u32_io(src + 52u64) ?? 0u32).cast_signed()
+        gamma_red: win32_rt_base.rd_u32_io(src + 56u64) ?? 0u32
+        gamma_green: win32_rt_base.rd_u32_io(src + 60u64) ?? 0u32
+        gamma_blue: win32_rt_base.rd_u32_io(src + 64u64) ?? 0u32
     }
 }
 
@@ -724,7 +724,8 @@ priv fn is_icc_tag_linked(data: [u8], target: IccTagEntry) -> bool {
 }
 
 priv fn read_raw_icc_snapshot(ptr: u64) -> Result<Vec<u8>, u32> needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !valid_range(ptr, 132u64, false) { return .Err(ERROR_INVALID_PROFILE) }
@@ -1329,7 +1330,8 @@ priv fn catalog_device_has_profile(state: PrintImgState, device: str) -> bool ne
 }
 
 priv fn catalog_update_legacy(mut state: PrintImgState, name: str, command: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImgHost
+    port_guest_mem.GuestMemSys, PrintImgHost,
+    win32_rt_base.GuestIo
 } {
     if command == 1u32 {
         let .Some((data, host)) = load_profile_bytes_from_path(name) else {

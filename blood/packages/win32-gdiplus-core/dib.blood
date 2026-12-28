@@ -495,7 +495,7 @@ priv fn read_dib_palette_guest(
     info_va: u64,
     bits_va: u64,
     alloc_sz: Option<u64>,
-) -> Option<GpPalette> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } fails { StatusErr } {
+) -> Option<GpPalette> needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } fails { StatusErr } {
     if h.depth != 1u16 && h.depth != 4u16 && h.depth != 8u16 { return .None }
     let cap = 1u64 << h.depth.to_u64()
     let count = if h.colors_used == 0u32 { cap } else { h.colors_used.to_u64() }
@@ -522,7 +522,7 @@ pub fn gdip_create_bitmap_from_gdi_dib(
     info_va: u64,
     bits_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) || !guest_buf_ok(info_va, 4u64, 1u64, false) || bits_va == 0u64 {
         return STATUS_INVALID_PARAMETER
@@ -584,7 +584,7 @@ pub fn gdip_create_bitmap_from_resource(
     instance: u64,
     name_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) || name_va == 0u64 { return STATUS_INVALID_PARAMETER }
     let hbm = GdiplusCoreHost.user_load_bitmap_resource(instance, name_va)
@@ -642,7 +642,7 @@ priv fn build_icon_image(info: HostIconInfo) -> NewBitmapSpec needs { GdiplusCor
 pub fn gdip_create_bitmap_from_hicon(
     icon: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) || icon == 0u64 { return STATUS_INVALID_PARAMETER }
     let .Some(info) = GdiplusCoreHost.user_get_icon_info(icon) else { return STATUS_INVALID_PARAMETER }
@@ -664,7 +664,7 @@ pub fn gdip_create_bitmap_from_hicon(
 pub fn gdip_create_hicon_from_bitmap(
     image: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCoreHost, win32_rt_base.GuestIo } {
     if !GdiplusCoreHost.is_initialized() { return STATUS_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_va, 1u64, 8u64, true) { return STATUS_INVALID_PARAMETER }
     let img = match GdiplusCoreHost.image_snapshot(image) {

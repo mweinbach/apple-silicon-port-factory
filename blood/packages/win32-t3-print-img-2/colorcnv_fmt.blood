@@ -730,7 +730,7 @@ priv fn encode_rgba_to_frame(spec: VideoStreamSpec, rgba: [u8]) -> Option<Vec<u8
 // DMO / MF media-type & buffer marshaling (unaligned-safe)
 // ---------------------------------------------------------------------------
 
-priv fn cc_read_rect4(addr: u64) -> [i32; 4] needs { port_guest_mem.GuestMemSys } {
+priv fn cc_read_rect4(addr: u64) -> [i32; 4] needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     [
         guest_rd_i32(addr) ?? 0i32
         guest_rd_i32(addr + 4u64) ?? 0i32
@@ -739,7 +739,7 @@ priv fn cc_read_rect4(addr: u64) -> [i32; 4] needs { port_guest_mem.GuestMemSys 
     ]
 }
 
-priv fn cc_write_rect4(addr: u64, r: [i32; 4]) needs { port_guest_mem.GuestMemSys } {
+priv fn cc_write_rect4(addr: u64, r: [i32; 4]) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u32(addr, r[0u64].cast_unsigned())
     let _ = guest_wr_u32(addr + 4u64, r[1u64].cast_unsigned())
     let _ = guest_wr_u32(addr + 8u64, r[2u64].cast_unsigned())
@@ -752,7 +752,8 @@ priv fn cc_validate_dims(w: u64, h: u64) -> bool {
 }
 
 priv fn parse_video_dmo_media_type(pmt: u64) -> Result<VideoStreamSpec, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if pmt == 0u64 || !is_valid_guest_span(pmt, DMO_MEDIA_TYPE_SIZE) { return .Err(E_POINTER) }
     let .Some(major) = guest_read_guid(pmt) else { return .Err(E_POINTER) }
@@ -805,7 +806,7 @@ priv fn write_video_dmo_media_type(
     pmt: u64,
     spec: VideoStreamSpec,
     include_fmt: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     if pmt == 0u64 || !is_valid_guest_span(pmt, DMO_MEDIA_TYPE_SIZE) { return E_POINTER }
     let cb_format = 0u32
     let pb_format = 0u64
@@ -844,7 +845,8 @@ priv fn write_video_dmo_media_type(
 }
 
 priv fn mf_attr_get_guid(mut state: PrintImg2State, obj: u64, key: port_bytes.Guid) -> Option<port_bytes.Guid> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 32u64)
     if sc == 0u64 { return .None }
@@ -856,7 +858,8 @@ priv fn mf_attr_get_guid(mut state: PrintImg2State, obj: u64, key: port_bytes.Gu
 }
 
 priv fn mf_attr_get_u32(mut state: PrintImg2State, obj: u64, key: port_bytes.Guid) -> Option<u32> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 24u64)
     if sc == 0u64 { return .None }
@@ -868,7 +871,8 @@ priv fn mf_attr_get_u32(mut state: PrintImg2State, obj: u64, key: port_bytes.Gui
 }
 
 priv fn mf_attr_get_u64(mut state: PrintImg2State, obj: u64, key: port_bytes.Guid) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 24u64)
     if sc == 0u64 { return .None }
@@ -880,7 +884,8 @@ priv fn mf_attr_get_u64(mut state: PrintImg2State, obj: u64, key: port_bytes.Gui
 }
 
 priv fn mf_attr_set_guid(mut state: PrintImg2State, obj: u64, key: port_bytes.Guid, val: port_bytes.Guid) needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 32u64)
     if sc == 0u64 { return }
@@ -891,7 +896,8 @@ priv fn mf_attr_set_guid(mut state: PrintImg2State, obj: u64, key: port_bytes.Gu
 }
 
 priv fn mf_attr_set_u32(mut state: PrintImg2State, obj: u64, key: port_bytes.Guid, val: u32) needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 16u64)
     if sc == 0u64 { return }
@@ -901,7 +907,8 @@ priv fn mf_attr_set_u32(mut state: PrintImg2State, obj: u64, key: port_bytes.Gui
 }
 
 priv fn mf_attr_set_u64(mut state: PrintImg2State, obj: u64, key: port_bytes.Guid, val: u64) needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     let sc = priv_alloc_zero(mut state, 16u64)
     if sc == 0u64 { return }
@@ -911,7 +918,8 @@ priv fn mf_attr_set_u64(mut state: PrintImg2State, obj: u64, key: port_bytes.Gui
 }
 
 priv fn parse_video_mf_media_type(mut state: PrintImg2State, mt: u64) -> Result<VideoStreamSpec, i32> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     if mt == 0u64 { return .Err(E_POINTER) }
     let .Some(major) = mf_attr_get_guid(mut state, mt, MF_MT_MAJOR_TYPE) else { return .Err(MF_E_INVALIDMEDIATYPE) }
@@ -961,7 +969,7 @@ priv fn create_video_mf_media_type(
     mut state: PrintImg2State,
     spec: Option<VideoStreamSpec>,
     fmt: VideoPixelFormat,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     let mt = match PrintImg2Host.mf_create_media_type() {
         .Ok(p) => if p != 0u64 { p } else { return .Err(E_OUTOFMEMORY) }
         .Err(hr) => return .Err(hr)
@@ -994,7 +1002,8 @@ priv fn create_video_mf_media_type(
 }
 
 priv fn read_dmo_buffer(mut state: PrintImg2State, buf: u64) -> Option<Vec<u8>> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     if buf == 0u64 { return .None }
     let sc = priv_alloc_zero(mut state, 16u64)
@@ -1008,7 +1017,8 @@ priv fn read_dmo_buffer(mut state: PrintImg2State, buf: u64) -> Option<Vec<u8>> 
 }
 
 priv fn write_dmo_buffer(mut state: PrintImg2State, buf: u64, data: [u8]) -> i32 needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     if buf == 0u64 { return E_POINTER }
     let sc = priv_alloc_zero(mut state, 24u64)
@@ -1039,7 +1049,8 @@ priv struct MfSampleData {
 }
 
 priv fn read_mf_sample(mut state: PrintImg2State, sample: u64) -> Option<MfSampleData> needs {
-    port_guest_mem.GuestMemSys, PrintImg2Host
+    port_guest_mem.GuestMemSys, PrintImg2Host,
+    win32_rt_base.GuestIo
 } {
     if sample == 0u64 { return .None }
     let sc = priv_alloc_zero(mut state, 32u64)
@@ -1078,7 +1089,7 @@ priv fn write_mf_sample(
     data: [u8],
     timestamp: Option<i64>,
     duration: Option<i64>,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PrintImg2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PrintImg2Host, win32_rt_base.GuestIo } {
     let created = false
     let sample = in_sample
     if sample == 0u64 {

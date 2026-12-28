@@ -275,7 +275,7 @@ pub fn path_insert_new(
     mut st: GdiplusCState,
     move p: PathData,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let snap = path_to_snapshot(p)
@@ -310,7 +310,7 @@ pub fn read_guest_points_f(
     addr: u64,
     count: i32,
     min: i32,
-) -> Result<Vec<GpPointF>, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> Result<Vec<GpPointF>, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || count < min { return .Err(GP_INVALID_PARAMETER) }
     let n = count.to_u64()
     if n > MAX_PATH_POINTS { return .Err(GP_OUT_OF_MEMORY) }
@@ -327,7 +327,7 @@ pub fn read_guest_points_i(
     addr: u64,
     count: i32,
     min: i32,
-) -> Result<Vec<GpPointF>, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> Result<Vec<GpPointF>, u32> needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if addr == 0u64 || count < min { return .Err(GP_INVALID_PARAMETER) }
     let n = count.to_u64()
     if n > MAX_PATH_POINTS { return .Err(GP_OUT_OF_MEMORY) }
@@ -345,7 +345,7 @@ pub fn path_add_rectangles_guest(
     rects_va: u64,
     count: i32,
     is_int: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if rects_va == 0u64 || count == 0i32 { return GP_INVALID_PARAMETER }
     if count < 0i32 || count.to_u64() > MAX_PATH_POINTS / 4u64 { return GP_OUT_OF_MEMORY }
     let n = count.to_u64()
@@ -454,7 +454,7 @@ priv fn path_add_curve_guest(
     tension: f32,
     closed: bool,
     is_int: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if offset < 0i32 || segments < 1i32 || count < 2i32 { return GP_INVALID_PARAMETER }
     if !closed {
         if offset.to_i64() + segments.to_i64() >= count.to_i64() { return GP_INVALID_PARAMETER }
@@ -499,7 +499,7 @@ priv fn create_path2_impl(
     fill: u32,
     out_va: u64,
     is_int: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if pts_va == 0u64 || types_va == 0u64 || out_va == 0u64 { return GP_INVALID_PARAMETER }
     if count <= 0i32 || count.to_u64() > MAX_PATH_POINTS {
         let _ = guest_wr_u64(out_va, 0u64)
@@ -536,11 +536,11 @@ priv fn create_path2_impl(
     path_insert_new(mut st, move data, out_va)
 }
 
-pub fn gdip_create_path2(mut st: GdiplusCState, pts: u64, tys: u64, cnt: i32, fill: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_path2(mut st: GdiplusCState, pts: u64, tys: u64, cnt: i32, fill: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     create_path2_impl(mut st, pts, tys, cnt, fill, out, false)
 }
 
-pub fn gdip_create_path2_i(mut st: GdiplusCState, pts: u64, tys: u64, cnt: i32, fill: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_create_path2_i(mut st: GdiplusCState, pts: u64, tys: u64, cnt: i32, fill: u32, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     create_path2_impl(mut st, pts, tys, cnt, fill, out, true)
 }
 
@@ -578,7 +578,7 @@ pub fn gdip_clear_path_markers(mut st: GdiplusCState, h: u64) -> u32 needs { Gdi
     GP_OK
 }
 
-pub fn gdip_get_path_last_point(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_path_last_point(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
@@ -589,7 +589,7 @@ pub fn gdip_get_path_last_point(st: GdiplusCState, h: u64, out_va: u64) -> u32 n
     GP_OK
 }
 
-pub fn gdip_get_path_points(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_path_points(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
@@ -603,7 +603,7 @@ pub fn gdip_get_path_points(st: GdiplusCState, h: u64, out_va: u64, count: i32) 
     GP_OK
 }
 
-pub fn gdip_get_path_points_i(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_path_points_i(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if count <= 0i32 || out_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
@@ -619,7 +619,7 @@ pub fn gdip_get_path_points_i(st: GdiplusCState, h: u64, out_va: u64, count: i32
     GP_OK
 }
 
-pub fn gdip_get_path_types(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_path_types(st: GdiplusCState, h: u64, out_va: u64, count: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
@@ -632,7 +632,7 @@ pub fn gdip_get_path_types(st: GdiplusCState, h: u64, out_va: u64, count: i32) -
     GP_OK
 }
 
-pub fn gdip_get_path_data(st: GdiplusCState, h: u64, data_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_get_path_data(st: GdiplusCState, h: u64, data_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !guest_buf_ok(data_va, 24u64, 1u64, false) || !guest_buf_ok(data_va, 4u64, 1u64, true) {
         return GP_INVALID_PARAMETER
     }
@@ -693,7 +693,7 @@ priv fn add_path_array(
     kind: u8,
     closed: bool,
     is_int: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     let min: i32 = if closed { 3i32 } else if kind == PT_BEZIER { 4i32 } else { 1i32 }
     if kind == PT_BEZIER && (count % 3i32) != 1i32 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
@@ -714,14 +714,14 @@ priv fn add_path_array(
     s
 }
 
-pub fn gdip_add_path_line2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_LINE, false, false) }
-pub fn gdip_add_path_line2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_LINE, false, true) }
-pub fn gdip_add_path_polygon(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_LINE, true, false) }
-pub fn gdip_add_path_polygon_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_LINE, true, true) }
-pub fn gdip_add_path_beziers(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_BEZIER, false, false) }
-pub fn gdip_add_path_beziers_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_array(mut st, h, pts, cnt, PT_BEZIER, false, true) }
+pub fn gdip_add_path_line2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_array(mut st, h, pts, cnt, PT_LINE, false, false) }
+pub fn gdip_add_path_line2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_array(mut st, h, pts, cnt, PT_LINE, false, true) }
+pub fn gdip_add_path_polygon(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_array(mut st, h, pts, cnt, PT_LINE, true, false) }
+pub fn gdip_add_path_polygon_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_array(mut st, h, pts, cnt, PT_LINE, true, true) }
+pub fn gdip_add_path_beziers(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_array(mut st, h, pts, cnt, PT_BEZIER, false, false) }
+pub fn gdip_add_path_beziers_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_array(mut st, h, pts, cnt, PT_BEZIER, false, true) }
 
-priv fn add_path_rects(mut st: GdiplusCState, h: u64, r_va: u64, cnt: i32, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+priv fn add_path_rects(mut st: GdiplusCState, h: u64, r_va: u64, cnt: i32, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
     let s = path_add_rectangles_guest(mut p, r_va, cnt, is_int)
@@ -729,8 +729,8 @@ priv fn add_path_rects(mut st: GdiplusCState, h: u64, r_va: u64, cnt: i32, is_in
     s
 }
 
-pub fn gdip_add_path_rectangles(mut st: GdiplusCState, h: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_rects(mut st, h, r, cnt, false) }
-pub fn gdip_add_path_rectangles_i(mut st: GdiplusCState, h: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_rects(mut st, h, r, cnt, true) }
+pub fn gdip_add_path_rectangles(mut st: GdiplusCState, h: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_rects(mut st, h, r, cnt, false) }
+pub fn gdip_add_path_rectangles_i(mut st: GdiplusCState, h: u64, r: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_rects(mut st, h, r, cnt, true) }
 
 priv fn add_path_arc_op(mut st: GdiplusCState, h: u64, r: GpRectF, start: f32, sweep: f32, kind: u32) -> u32 needs { GdiplusCHost } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
@@ -761,7 +761,7 @@ pub fn gdip_add_path_bezier_i(mut st: GdiplusCState, h: u64, x1: i32, y1: i32, x
     gdip_add_path_bezier(mut st, h, x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32(), x3.to_f32(), y3.to_f32(), x4.to_f32(), y4.to_f32())
 }
 
-priv fn add_path_curve_op(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, tension: f32, closed: bool, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+priv fn add_path_curve_op(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, tension: f32, closed: bool, is_int: bool) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(p) = path_snapshot(st, h) else { return GP_INVALID_PARAMETER }
     let s = path_add_curve_guest(mut p, pts, cnt, off, segs, tension, closed, is_int)
@@ -771,16 +771,16 @@ priv fn add_path_curve_op(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off
 
 priv fn sat_sub_1(v: i32) -> i32 { if v == std.i32.MIN { std.i32.MIN } else { v - 1i32 } }
 
-pub fn gdip_add_path_curve(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), 0.5f32, false, false) }
-pub fn gdip_add_path_curve2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), ten, false, false) }
-pub fn gdip_add_path_curve3(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, off, segs, ten, false, false) }
-pub fn gdip_add_path_closed_curve(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, 0.5f32, true, false) }
-pub fn gdip_add_path_closed_curve2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, ten, true, false) }
-pub fn gdip_add_path_curve_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), 0.5f32, false, true) }
-pub fn gdip_add_path_curve2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), ten, false, true) }
-pub fn gdip_add_path_curve3_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, off, segs, ten, false, true) }
-pub fn gdip_add_path_closed_curve_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, 0.5f32, true, true) }
-pub fn gdip_add_path_closed_curve2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, ten, true, true) }
+pub fn gdip_add_path_curve(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), 0.5f32, false, false) }
+pub fn gdip_add_path_curve2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), ten, false, false) }
+pub fn gdip_add_path_curve3(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, off, segs, ten, false, false) }
+pub fn gdip_add_path_closed_curve(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, 0.5f32, true, false) }
+pub fn gdip_add_path_closed_curve2(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, ten, true, false) }
+pub fn gdip_add_path_curve_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), 0.5f32, false, true) }
+pub fn gdip_add_path_curve2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, 0i32, sat_sub_1(cnt), ten, false, true) }
+pub fn gdip_add_path_curve3_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, off: i32, segs: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, off, segs, ten, false, true) }
+pub fn gdip_add_path_closed_curve_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, 0.5f32, true, true) }
+pub fn gdip_add_path_closed_curve2_i(mut st: GdiplusCState, h: u64, pts: u64, cnt: i32, ten: f32) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } { add_path_curve_op(mut st, h, pts, cnt, 0i32, cnt, ten, true, true) }
 
 pub fn gdip_flatten_path(mut st: GdiplusCState, h: u64, matrix: u64, flatness: f32) -> u32 needs { GdiplusCHost } {
     let m = if matrix == 0u64 {
@@ -832,7 +832,7 @@ pub fn gdip_get_path_world_bounds(
     out_va: u64,
     matrix: u64,
     pen_h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let m = if matrix == 0u64 {
         mat_identity()
@@ -901,7 +901,7 @@ pub fn gdip_get_path_world_bounds_i(
     out_va: u64,
     matrix: u64,
     pen_h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let m = if matrix == 0u64 {
         mat_identity()
@@ -974,7 +974,7 @@ pub fn gdip_create_path_iter(
     mut st: GdiplusCState,
     out_va: u64,
     path_h: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     let entries: Vec<Vertex> = []
     if path_h != 0u64 {
@@ -994,7 +994,7 @@ pub fn gdip_delete_path_iter(mut st: GdiplusCState, h: u64) -> u32 needs { Gdipl
     if st.iterators.remove(h).is_some() { GP_OK } else { GP_INVALID_PARAMETER }
 }
 
-pub fn gdip_path_iter_get_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_path_iter_get_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -1002,7 +1002,7 @@ pub fn gdip_path_iter_get_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 n
     GP_OK
 }
 
-pub fn gdip_path_iter_get_subpath_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_path_iter_get_subpath_count(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -1014,7 +1014,7 @@ pub fn gdip_path_iter_get_subpath_count(st: GdiplusCState, h: u64, out_va: u64) 
     GP_OK
 }
 
-pub fn gdip_path_iter_has_curve(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_path_iter_has_curve(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -1029,7 +1029,7 @@ pub fn gdip_path_iter_has_curve(st: GdiplusCState, h: u64, out_va: u64) -> u32 n
     GP_OK
 }
 
-pub fn gdip_path_iter_is_valid(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_path_iter_is_valid(st: GdiplusCState, h: u64, out_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -1056,7 +1056,7 @@ pub fn gdip_path_iter_copy_data(
     tys_va: u64,
     start: i32,
     end: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 || pts_va == 0u64 || tys_va == 0u64 { return GP_INVALID_PARAMETER }
     if !GdiplusCHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     let .Some(it) = st.iterators.get_view(h) else { return GP_INVALID_PARAMETER }
@@ -1088,7 +1088,7 @@ pub fn gdip_path_iter_enumerate(
     pts_va: u64,
     tys_va: u64,
     requested: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 || requested < 0i32 { return GP_INVALID_PARAMETER }
     if requested == 0i32 {
         let _ = guest_wr_i32(count_va, 0i32)
@@ -1107,7 +1107,7 @@ priv fn iter_next_range(
     has_path: bool,
     dst_path_h: u64,
     by_marker: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if count_va == 0u64
         || (!by_marker && closed_va == 0u64)
         || (!has_path && (start_va == 0u64 || end_va == 0u64)) {
@@ -1188,19 +1188,19 @@ priv fn iter_next_range(
     status
 }
 
-pub fn gdip_path_iter_next_marker(mut st: GdiplusCState, h: u64, c: u64, s: u64, e: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_path_iter_next_marker(mut st: GdiplusCState, h: u64, c: u64, s: u64, e: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     iter_next_range(mut st, h, c, s, e, 0u64, false, 0u64, true)
 }
 
-pub fn gdip_path_iter_next_marker_path(mut st: GdiplusCState, h: u64, c: u64, p: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_path_iter_next_marker_path(mut st: GdiplusCState, h: u64, c: u64, p: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     iter_next_range(mut st, h, c, 0u64, 0u64, 0u64, true, p, true)
 }
 
-pub fn gdip_path_iter_next_subpath(mut st: GdiplusCState, h: u64, c: u64, s: u64, e: u64, cl: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_path_iter_next_subpath(mut st: GdiplusCState, h: u64, c: u64, s: u64, e: u64, cl: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     iter_next_range(mut st, h, c, s, e, cl, false, 0u64, false)
 }
 
-pub fn gdip_path_iter_next_subpath_path(mut st: GdiplusCState, h: u64, c: u64, p: u64, cl: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+pub fn gdip_path_iter_next_subpath_path(mut st: GdiplusCState, h: u64, c: u64, p: u64, cl: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     iter_next_range(mut st, h, c, 0u64, 0u64, cl, true, p, false)
 }
 
@@ -1211,7 +1211,7 @@ pub fn gdip_path_iter_next_path_type(
     kind_va: u64,
     start_va: u64,
     end_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusCHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 || kind_va == 0u64 || start_va == 0u64 || end_va == 0u64 {
         return GP_INVALID_PARAMETER
     }

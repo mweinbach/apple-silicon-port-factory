@@ -51,7 +51,7 @@ priv fn create_wic_bitmap(
     pixel_format: port_bytes.Guid,
     init_src_va: u64,
     init_src_len: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } fails { HrErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { HrErr } {
     if width == 0u32 || height == 0u32 { fail HrErr { code: E_INVALIDARG } }
     let .Some(bpp) = pixel_format_bpp(pixel_format) else {
         fail HrErr { code: WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT }
@@ -122,7 +122,7 @@ priv fn create_wic_bitmap_from_section_view(
     view_base: u64,
     offset_in_view: u64,
     total_len: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } fails { HrErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { HrErr } {
     let .Some(bpp) = pixel_format_bpp(pixel_format) else {
         fail HrErr { code: WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT }
     }
@@ -150,7 +150,7 @@ priv fn create_wic_bitmap_from_section_view(
     va
 }
 
-priv fn bmp_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn bmp_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -181,7 +181,7 @@ priv fn bmp_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest_
     0u32
 }
 
-priv fn bmp_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn bmp_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pw == 0u64 || ph == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.bitmaps.get_view(id) else { return E_INVALIDARG }
@@ -190,7 +190,7 @@ priv fn bmp_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i32 need
     S_OK
 }
 
-priv fn bmp_get_pixel_format(s: WicExtState, this_va: u64, pfmt: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn bmp_get_pixel_format(s: WicExtState, this_va: u64, pfmt: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pfmt == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.bitmaps.get_view(id) else { return E_INVALIDARG }
@@ -198,7 +198,7 @@ priv fn bmp_get_pixel_format(s: WicExtState, this_va: u64, pfmt: u64) -> i32 nee
     S_OK
 }
 
-priv fn bmp_get_resolution(s: WicExtState, this_va: u64, pdx: u64, pdy: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn bmp_get_resolution(s: WicExtState, this_va: u64, pdx: u64, pdy: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pdx == 0u64 || pdy == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.bitmaps.get_view(id) else { return E_INVALIDARG }
@@ -207,7 +207,7 @@ priv fn bmp_get_resolution(s: WicExtState, this_va: u64, pdx: u64, pdy: u64) -> 
     S_OK
 }
 
-priv fn bmp_copy_palette(mut s: WicExtState, this_va: u64, pal_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+priv fn bmp_copy_palette(mut s: WicExtState, this_va: u64, pal_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if pal_va == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let colors: Option<Vec<u32>> = if s.bitmaps.get_view(id) is .Some(rec) {
@@ -226,7 +226,7 @@ priv fn bmp_copy_pixels(
     cb_stride: u32,
     cb_buf_size: u32,
     pb: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.bitmaps.get_view(id) else { return E_INVALIDARG }
     copy_pixels_guest_to_guest(rec.bpp, rec.data_va, rec.width, rec.height, rec.stride.to_u64(), prc, cb_stride, cb_buf_size, pb)
@@ -238,7 +238,7 @@ priv fn bmp_lock(
     prc: u64,
     flags: u32,
     pp_lock: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(pp_lock)
     if pp_lock == 0u64 || (flags & (WIC_BITMAP_LOCK_READ | WIC_BITMAP_LOCK_WRITE)) == 0u32 {
         return E_INVALIDARG
@@ -328,7 +328,7 @@ priv fn bmp_set_palette(
     mut s: WicExtState,
     this_va: u64,
     pal_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, WicExtHost, win32_rt_base.GuestIo } {
     if pal_va == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     if !s.bitmaps.contains(id) { return E_INVALIDARG }
@@ -353,7 +353,7 @@ priv fn bmp_set_resolution(mut s: WicExtState, this_va: u64, dx_bits: u64, dy_bi
 // IWICBitmapLock (7 vtable slots)
 // ---------------------------------------------------------------------------
 
-priv fn lock_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn lock_qi(mut s: WicExtState, this_va: u64, riid_va: u64, ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
@@ -390,7 +390,7 @@ priv fn lock_release(mut s: WicExtState, this_va: u64) -> u32 needs { port_guest
     0u32
 }
 
-priv fn lock_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn lock_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pw == 0u64 || ph == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.bitmap_locks.get_view(id) else { return E_INVALIDARG }
@@ -399,7 +399,7 @@ priv fn lock_get_size(s: WicExtState, this_va: u64, pw: u64, ph: u64) -> i32 nee
     S_OK
 }
 
-priv fn lock_get_stride(s: WicExtState, this_va: u64, pstride: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn lock_get_stride(s: WicExtState, this_va: u64, pstride: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pstride == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.bitmap_locks.get_view(id) else { return E_INVALIDARG }
@@ -407,7 +407,7 @@ priv fn lock_get_stride(s: WicExtState, this_va: u64, pstride: u64) -> i32 needs
     S_OK
 }
 
-priv fn lock_get_data_pointer(s: WicExtState, this_va: u64, pcb: u64, ppb: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn lock_get_data_pointer(s: WicExtState, this_va: u64, pcb: u64, ppb: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pcb == 0u64 || ppb == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.bitmap_locks.get_view(id) else { return E_INVALIDARG }
@@ -422,7 +422,7 @@ priv fn lock_get_data_pointer(s: WicExtState, this_va: u64, pcb: u64, ppb: u64) 
     S_OK
 }
 
-priv fn lock_get_pixel_format(s: WicExtState, this_va: u64, pfmt: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn lock_get_pixel_format(s: WicExtState, this_va: u64, pfmt: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pfmt == 0u64 { return E_INVALIDARG }
     let .Some(id) = s.va_to_id.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.bitmap_locks.get_view(id) else { return E_INVALIDARG }

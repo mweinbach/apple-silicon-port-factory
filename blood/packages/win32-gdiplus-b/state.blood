@@ -100,7 +100,7 @@ pub fn get_graphics_text_contrast(st: GdiplusBState, h: u64) -> u32 {
     }
 }
 
-pub fn gdip_get_text_contrast(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_get_text_contrast(st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
     match try fetch_graphics_unlocked(h) {
@@ -128,7 +128,7 @@ pub fn gdip_get_rendering_origin(
     h: u64,
     out_x: u64,
     out_y: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out_x, 4u64, true) || !guest_buf_ok(out_y, 4u64, true) {
         return GP_INVALID_PARAMETER
@@ -162,7 +162,7 @@ pub fn gdip_transform_points(
     pts: u64,
     count: i32,
     is_int: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if pts == 0u64 || count <= 0i32 { return GP_INVALID_PARAMETER }
     let n = count.to_u64()
@@ -174,23 +174,23 @@ pub fn gdip_transform_points(
         let addr = pts + i * 8u64
         let p = if is_int {
             GpPointF {
-                x: port_guest_mem.GuestMemSys.rd_u32(addr).cast_signed().to_f32()
-                y: port_guest_mem.GuestMemSys.rd_u32(addr + 4u64).cast_signed().to_f32()
+                x: (win32_rt_base.rd_u32_io(addr) ?? 0u32).cast_signed().to_f32()
+                y: (win32_rt_base.rd_u32_io(addr + 4u64) ?? 0u32).cast_signed().to_f32()
             }
         } else {
             GpPointF {
-                x: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr))
-                y: std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(addr + 4u64))
+                x: std.f32.from_bits(win32_rt_base.rd_u32_io(addr) ?? 0u32)
+                y: std.f32.from_bits(win32_rt_base.rd_u32_io(addr + 4u64) ?? 0u32)
             }
         }
         let q = matrix_transform_pt(m, p.x, p.y)
         if is_int {
             let qi = pointf_to_i(q)
-            port_guest_mem.GuestMemSys.wr_u32(addr, qi.x.cast_unsigned())
-            port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, qi.y.cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(addr, qi.x.cast_unsigned())
+            let _ = win32_rt_base.wr_u32_io(addr + 4u64, qi.y.cast_unsigned())
         } else {
-            port_guest_mem.GuestMemSys.wr_u32(addr, std.f32.to_bits(q.x))
-            port_guest_mem.GuestMemSys.wr_u32(addr + 4u64, std.f32.to_bits(q.y))
+            let _ = win32_rt_base.wr_u32_io(addr, std.f32.to_bits(q.x))
+            let _ = win32_rt_base.wr_u32_io(addr + 4u64, std.f32.to_bits(q.y))
         }
     }
     GP_OK
@@ -253,7 +253,7 @@ pub fn pop_graphics_save(
     GP_OK
 }
 
-pub fn gdip_begin_container2(mut st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_begin_container2(mut st: GdiplusBState, h: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
     let g = fetch_graphics_unlocked(h) catch { GpErr { code } => return code }
@@ -273,7 +273,7 @@ priv fn begin_container_rects(
     src: GpRectF,
     unit: u32,
     out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if unit < 2u32 || unit > 6u32 { return GP_INVALID_PARAMETER }
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if !guest_buf_ok(out, 4u64, true) { return GP_INVALID_PARAMETER }
@@ -314,7 +314,7 @@ pub fn gdip_begin_container(
     src_va: u64,
     unit: u32,
     out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if unit < 2u32 || unit > 6u32 { return GP_INVALID_PARAMETER }
     let dst = rd_rectf(dst_va) catch { GpErr { code } => return code }
@@ -329,7 +329,7 @@ pub fn gdip_begin_container_i(
     src_va: u64,
     unit: u32,
     out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if unit < 2u32 || unit > 6u32 { return GP_INVALID_PARAMETER }
     let dst = rd_rect(dst_va) catch { GpErr { code } => return code }
@@ -337,7 +337,7 @@ pub fn gdip_begin_container_i(
     begin_container_rects(mut st, h, rect_to_f(dst), rect_to_f(src), unit, out)
 }
 
-pub fn gdip_create_from_hdc2(hdc: u64, device: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost } {
+pub fn gdip_create_from_hdc2(hdc: u64, device: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, GdiplusBHost, win32_rt_base.GuestIo } {
     if !GdiplusBHost.is_initialized() { return GP_GDIPLUS_NOT_INITIALIZED }
     if hdc == 0u64 { return GP_OUT_OF_MEMORY }
     if device != 0u64 { return GP_NOT_IMPLEMENTED }

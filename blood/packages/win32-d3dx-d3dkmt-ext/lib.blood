@@ -152,7 +152,9 @@ pub fn Win64Args.try_arg(
             let .Some(slot_off) = checked_mul64(index - 4u64, 8u64) else { return .None }
             let .Some(disp) = checked_add64(WIN64_STACK_ARG_OFFSET, slot_off) else { return .None }
             let .Some(va) = checked_add64(a.rsp, disp) else { return .None }
-            guest_rd_u64(va)
+            if !valid_span_raw(va, 8u64) { return .None }
+            if D3dxD3dkmtExtHost.probe_memory(va, 8u64, false) is .Some(false) { return .None }
+            (try port_guest_mem.rd_u64(va)).ok()
         }
     }
 }
@@ -362,37 +364,31 @@ priv fn valid_span_raw(addr: u64, len: u64) -> bool {
     checked_add64(addr, len - 1u64).is_some()
 }
 
-priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { D3dxD3dkmtExtHost } {
+priv fn can_access(addr: u64, len: u64, write: bool) -> bool needs { D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return true }
     if !valid_span_raw(addr, len) { return false }
-    if D3dxD3dkmtExtHost.probe_memory(addr, len, write) is .Some(ok) {
-        return ok
+    if D3dxD3dkmtExtHost.probe_memory(addr, len, write) is .Some(false) {
+        return false
     }
-    true
+    win32_rt_base.GuestIo.probe(addr, len, write)
 }
 
-priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+priv fn guest_rd_u32(addr: u64) -> Option<u32> needs { D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 4u64, false) { return .None }
-    match (try port_guest_mem.rd_u32(addr)) {
-        .Ok(v) => .Some(v)
-        .Err(_) => .None
-    }
+    win32_rt_base.rd_u32_io(addr)
 }
 
-priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+priv fn guest_rd_u64(addr: u64) -> Option<u64> needs { D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 8u64, false) { return .None }
-    match (try port_guest_mem.rd_u64(addr)) {
-        .Ok(v) => .Some(v)
-        .Err(_) => .None
-    }
+    win32_rt_base.rd_u64_io(addr)
 }
 
-priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+priv fn guest_wr_u64(addr: u64, val: u64) -> bool needs { D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
     if !can_access(addr, 8u64, true) { return false }
-    (try port_guest_mem.wr_u64(addr, val)).is_ok()
+    win32_rt_base.wr_u64_io(addr, val)
 }
 
-priv fn clear_out_ptr(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost } {
+priv fn clear_out_ptr(addr: u64) -> bool needs { port_guest_mem.GuestMemSys, D3dxD3dkmtExtHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return true }
     guest_wr_u64(addr, 0u64)
 }
