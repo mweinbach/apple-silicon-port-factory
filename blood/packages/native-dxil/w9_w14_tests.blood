@@ -49,7 +49,7 @@ test "w9 dxr 1.0/1.1 and sm6.9 libraries compile cleanly on Metal 4 incl PAQ" {
 
         // `ray_paq.dxil` (`lib_6_6` with `!dx.dxrPayloadAnnotations`) compiles cleanly with
         // masked stage-local payload copy-in/out for `Miss` `Copy`.
-        let paq = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
+        let paq = std.sys.Fs.read("../tests/fixtures/dxil-metal/ray_paq.dxil")?
         let paq_t = translate_library(paq, .None, .None, 64u32, 32u32)?
         assert paq_t.producer == .NativeDxil
         assert paq_t.entry_names.len() == 2u64
@@ -59,7 +59,7 @@ test "w9 dxr 1.0/1.1 and sm6.9 libraries compile cleanly on Metal 4 incl PAQ" {
         assert paq_t.export_stages.contains(.Miss)
 
         // `dispatch_rays.lib.dxil` exercises embedded global RS + local RS `RootConstants(2, b0, space1)`.
-        let disp = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/dispatch_rays.lib.dxil")?
+        let disp = std.sys.Fs.read("../tests/fixtures/d3d12-metal/dispatch_rays.lib.dxil")?
         let local_rs = make_local_cbv_rs(0u32, 1u32, 2u32)
         let disp_t = translate_library(disp, .None, .Some(local_rs), 64u32, 32u32)?
         assert disp_t.producer == .NativeDxil
@@ -75,7 +75,7 @@ test "w9 dxr 1.0/1.1 and sm6.9 libraries compile cleanly on Metal 4 incl PAQ" {
         assert disp_t.export_stages.contains(.Miss)
 
         // `procedural.lib.dxil` covers procedural `Intersection` (`ReportHit` + `[[intersection]]`).
-        let proc_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/procedural.lib.dxil")?
+        let proc_bytes = std.sys.Fs.read("../tests/fixtures/d3d12-metal/procedural.lib.dxil")?
         let proc_t = translate_library(proc_bytes, .None, .None, 64u32, 32u32)?
         assert proc_t.entry_names.len() == 6u64
         assert proc_t.export_stages.contains(.Intersection)
@@ -83,17 +83,17 @@ test "w9 dxr 1.0/1.1 and sm6.9 libraries compile cleanly on Metal 4 incl PAQ" {
         assert proc_t.msl.contains("pf_rt_report_hit")
 
         // `native_ray.dxil` covers 10 exports including `Callable` (`CallShader`).
-        let nat_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_ray.dxil")?
+        let nat_bytes = std.sys.Fs.read("../tests/fixtures/d3d12-metal/native_ray.dxil")?
         let nat_t = translate_library(nat_bytes, .None, .None, 64u32, 32u32)?
         assert nat_t.entry_names.len() == 10u64
 
         // `native_texture_69.dxil` (`lib_6_9`) compiles all exports cleanly.
-        let tex69_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_texture_69.dxil")?
+        let tex69_bytes = std.sys.Fs.read("../tests/fixtures/d3d12-metal/native_texture_69.dxil")?
         let tex69_t = translate_library(tex69_bytes, .None, .None, 64u32, 32u32)?
         assert tex69_t.entry_names.len() == 3u64
 
         // `native_vector.dxil` (`lib_6_9`): `Distance` and `Residency` compile; `Wide` stays Unsupported.
-        let vec_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_vector.dxil")?
+        let vec_bytes = std.sys.Fs.read("../tests/fixtures/d3d12-metal/native_vector.dxil")?
         let vec_t = translate_library_exports(vec_bytes, ["Distance"], .None, .None, 64u32, 32u32)?
         assert vec_t.entry_names.len() == 1u64
         let vec_r = translate_library_exports(vec_bytes, ["Residency"], .None, .None, 64u32, 32u32)?
@@ -102,7 +102,7 @@ test "w9 dxr 1.0/1.1 and sm6.9 libraries compile cleanly on Metal 4 incl PAQ" {
             is .Err(.Unsupported(_))
 
         // `native_distance.dxil` (`lib_6_6`): main exports compile; `Nested` stays Unsupported.
-        let dist_bytes = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/native_distance.dxil")?
+        let dist_bytes = std.sys.Fs.read("../tests/fixtures/d3d12-metal/native_distance.dxil")?
         let dist_t = translate_library_exports(
             dist_bytes,
             ["Distance", "DistanceHit", "DistanceMiss"],
@@ -140,21 +140,21 @@ test "w9 and w14 d3d12-metal AS/MS, ROV, and HS/DS fixtures compile on Metal 4" 
         }
 
         let cases: Vec<(str, shader_types.ShaderStage, str)> = [
-            ("../crates/d3d12-metal/tests/fixtures/mesh.as.dxil", .Amplification, "port_amplification")
-            ("../crates/d3d12-metal/tests/fixtures/mesh.ms.dxil", .Mesh, "port_mesh")
-            ("../crates/d3d12-metal/tests/fixtures/mesh_direct.ms.dxil", .Mesh, "port_mesh")
-            ("../crates/d3d12-metal/tests/fixtures/mesh_wave.as.dxil", .Amplification, "port_amplification")
-            ("../crates/d3d12-metal/tests/fixtures/mesh_wave.ms.dxil", .Mesh, "port_mesh")
-            ("../crates/d3d12-metal/tests/fixtures/mesh_lines.ms.dxil", .Mesh, "port_mesh")
-            ("../crates/d3d12-metal/tests/fixtures/rov.ps.dxil", .Fragment, "port_fragment")
-            ("../crates/d3d12-metal/tests/fixtures/ordered_Words.ps.dxil", .Fragment, "port_fragment")
-            ("../crates/d3d12-metal/tests/fixtures/ordered_Heap.ps.dxil", .Fragment, "port_fragment")
-            ("../crates/d3d12-metal/tests/fixtures/ordered_routes_both.ps.dxil", .Fragment, shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY)
-            ("../crates/d3d12-metal/tests/fixtures/tess_quad.hs.dxil", .Hull, "pf_tess_object_v2")
-            ("../crates/d3d12-metal/tests/fixtures/tess_quad.ds.dxil", .Domain, "pf_tess_domain_v3")
-            ("../crates/d3d12-metal/tests/fixtures/tess_tri.hs.dxil", .Hull, "pf_tess_object_v2")
-            ("../crates/d3d12-metal/tests/fixtures/tess_tri.ds.dxil", .Domain, "pf_tess_domain_v3")
-            ("../crates/d3d12-metal/tests/fixtures/tess_swizzle.gs.dxil", .Geometry, "port_geometry")
+            ("../tests/fixtures/d3d12-metal/mesh.as.dxil", .Amplification, "port_amplification")
+            ("../tests/fixtures/d3d12-metal/mesh.ms.dxil", .Mesh, "port_mesh")
+            ("../tests/fixtures/d3d12-metal/mesh_direct.ms.dxil", .Mesh, "port_mesh")
+            ("../tests/fixtures/d3d12-metal/mesh_wave.as.dxil", .Amplification, "port_amplification")
+            ("../tests/fixtures/d3d12-metal/mesh_wave.ms.dxil", .Mesh, "port_mesh")
+            ("../tests/fixtures/d3d12-metal/mesh_lines.ms.dxil", .Mesh, "port_mesh")
+            ("../tests/fixtures/d3d12-metal/rov.ps.dxil", .Fragment, "port_fragment")
+            ("../tests/fixtures/d3d12-metal/ordered_Words.ps.dxil", .Fragment, "port_fragment")
+            ("../tests/fixtures/d3d12-metal/ordered_Heap.ps.dxil", .Fragment, "port_fragment")
+            ("../tests/fixtures/d3d12-metal/ordered_routes_both.ps.dxil", .Fragment, shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY)
+            ("../tests/fixtures/d3d12-metal/tess_quad.hs.dxil", .Hull, "pf_tess_object_v2")
+            ("../tests/fixtures/d3d12-metal/tess_quad.ds.dxil", .Domain, "pf_tess_domain_v3")
+            ("../tests/fixtures/d3d12-metal/tess_tri.hs.dxil", .Hull, "pf_tess_object_v2")
+            ("../tests/fixtures/d3d12-metal/tess_tri.ds.dxil", .Domain, "pf_tess_domain_v3")
+            ("../tests/fixtures/d3d12-metal/tess_swizzle.gs.dxil", .Geometry, "port_geometry")
         ]
         std.r#test.with_temp_dir("native-dxil-w9w14-m4-") { dir =>
             let src = std.path.join(dir, "stage.metal")
@@ -171,12 +171,12 @@ test "w9 and w14 d3d12-metal AS/MS, ROV, and HS/DS fixtures compile on Metal 4" 
         }?
 
         // Check ROV reflection, raster_order_group(0), and flat ordered-routing varyings.
-        let standalone = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/standalone_ordered.ps.dxil")?
+        let standalone = std.sys.Fs.read("../tests/fixtures/dxil-metal/standalone_ordered.ps.dxil")?
         let st_t = translate_strict(standalone)?
         assert st_t.stage == .Fragment
         assert st_t.msl.contains("raster_order_group(0)")
 
-        let routed = std.sys.Fs.read("../crates/d3d12-metal/tests/fixtures/ordered_routes_both.ps.dxil")?
+        let routed = std.sys.Fs.read("../tests/fixtures/d3d12-metal/ordered_routes_both.ps.dxil")?
         let rt_t = translate_strict(routed)?
         assert rt_t.entry_name == shader_types.STANDALONE_ORDERED_FRAGMENT_ENTRY
         assert rt_t.stage_info is .OrderedStandaloneFragment { .. }
@@ -185,7 +185,7 @@ test "w9 and w14 d3d12-metal AS/MS, ROV, and HS/DS fixtures compile on Metal 4" 
         assert rt_t.msl.contains("raster_order_group(0)")
 
         // Multi-stream GS emits auxiliary `pf_so1` stream-out buffer and a clear warning.
-        let multi = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/geometry/Multiple.dxil")?
+        let multi = std.sys.Fs.read("../tests/fixtures/dxil-metal/geometry/Multiple.dxil")?
         let m_t = translate_strict(multi)?
         assert m_t.stage == .Geometry
         assert m_t.msl.contains("pf_so1")
@@ -300,7 +300,7 @@ test "w14 Texture2dMs and Texture2dMsArray load and getDimensions compile on Met
 
 test "w14 pf_spec_flags toggle and fp64 lowering preserve exact binary64" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
-        let cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let cs = std.sys.Fs.read("../tests/fixtures/dxil-metal/dispatch_axis.cs.dxil")?
         let t_off = translate_strict(cs)?
         assert !t_off.msl.contains("pf_spec_flags")
         assert !t_off.reflection.needs_function_constants
@@ -315,13 +315,13 @@ test "w14 pf_spec_flags toggle and fp64 lowering preserve exact binary64" {
         assert allows_native_function_constants(t_on.reflection)
 
         // `binary64.dxil` keeps exact 64-bit `pf_dmul` with zero fallback warnings.
-        let bin64 = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/binary64.dxil")?
+        let bin64 = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_dxil/binary64.dxil")?
         let b_t = translate_strict(bin64)?
         assert b_t.msl.contains("pf_dmul")
         assert b_t.warnings.is_empty()
 
         // `fp64_in_register.cs.dxil` lowers cleanly via `llvm_bitcode.lower_dxil_container`.
-        let fp64 = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/fp64_in_register.cs.dxil")?
+        let fp64 = std.sys.Fs.read("../tests/fixtures/dxil-metal/fp64_in_register.cs.dxil")?
         assert inspect(fp64)?.supported
         let f_t = translate_strict(fp64)?
         assert !f_t.warnings.is_empty()
@@ -426,24 +426,24 @@ test "w25 calculateLOD op 81 and emulated pre-GS/pre-HS VS compile on Metal 4" {
         // Pre-GS (`pf_geometry_object_v3`) & pre-HS (`pf_tess_vertex_v2`) VS (#2-#7) pass
         // with default `stage_in_mode` (relaxed), while `HeapWrite` (#8) is rejected.
         let emu_cases: Vec<(str, bool, str)> = [
-            ("../crates/dxil-metal/tests/fixtures/geometry/Values.dxil", false, "pf_geometry_object_v3")
-            ("../crates/dxil-metal/tests/fixtures/geometry/Pull.dxil", false, "pf_geometry_object_v3")
-            ("../crates/dxil-metal/tests/fixtures/geometry/HeapValues.dxil", false, "pf_geometry_object_v3")
-            ("../crates/dxil-metal/tests/fixtures/tessellation/comparison.vs.dxil", true, "pf_tess_vertex_v2")
-            ("../crates/dxil-metal/tests/fixtures/tessellation/heaps.vs.dxil", true, "pf_tess_vertex_v2")
-            ("../crates/dxil-metal/tests/fixtures/tessellation/layer.vs.dxil", true, "pf_tess_vertex_v2")
+            ("../tests/fixtures/dxil-metal/geometry/Values.dxil", false, "pf_geometry_object_v3")
+            ("../tests/fixtures/dxil-metal/geometry/Pull.dxil", false, "pf_geometry_object_v3")
+            ("../tests/fixtures/dxil-metal/geometry/HeapValues.dxil", false, "pf_geometry_object_v3")
+            ("../tests/fixtures/dxil-metal/tessellation/comparison.vs.dxil", true, "pf_tess_vertex_v2")
+            ("../tests/fixtures/dxil-metal/tessellation/heaps.vs.dxil", true, "pf_tess_vertex_v2")
+            ("../tests/fixtures/dxil-metal/tessellation/layer.vs.dxil", true, "pf_tess_vertex_v2")
         ]
         // Default raster mode still rejects `Pull` and `HeapWrite` (no SV_Position).
         for neg in [
-            "../crates/dxil-metal/tests/fixtures/geometry/Pull.dxil",
-            "../crates/dxil-metal/tests/fixtures/geometry/HeapWrite.dxil",
+            "../tests/fixtures/dxil-metal/geometry/Pull.dxil",
+            "../tests/fixtures/dxil-metal/geometry/HeapWrite.dxil",
         ] {
             let nb = std.sys.Fs.read(neg)?
             assert (try translate_strict(nb)) is .Err(.Unsupported(m)) && m == "raster vertex entry needs SV_Position"
         }
         // `HeapWrite` is rejected by `check_repeatable` in repeating `emu_vs` mode,
         // and compiles via opt-in `pre_gs_vertex_prepass`.
-        let hw = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/geometry/HeapWrite.dxil")?
+        let hw = std.sys.Fs.read("../tests/fixtures/dxil-metal/geometry/HeapWrite.dxil")?
         let hw_req = CompileRequest.strict(hw)
         hw_req.options.geometry_tessellation_emulation = true
         assert (try translate(hw_req)) is .Err(.Unsupported(m)) && m.contains("UAV in a geometry pre-raster stage")

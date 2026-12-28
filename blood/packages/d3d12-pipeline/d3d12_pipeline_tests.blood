@@ -1169,10 +1169,10 @@ test "live dxil lowering via native dxil to compute and graphics pipelines" {
         let comp = try { port_metal4.Compiler.new(dev)? } catch { e => fail err_from_metal(e) }
         defer port_metal4.release(comp.handle())
 
-        let cs_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
-        let lin_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/linear_bindings.cs.dxil")?
-        let vs_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")?
-        let ps_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+        let cs_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/dispatch_axis.cs.dxil")?
+        let lin_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/linear_bindings.cs.dxil")?
+        let vs_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/native_graphics.vs.dxil")?
+        let ps_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/native_graphics.ps.dxil")?
 
         // 1) Compute DXIL via `.Dxil` with no explicit root signature (`translate_with_profile`).
         let cs_synth = ComputePipeline.create(dev, comp, ComputePipelineDesc {
@@ -1376,7 +1376,7 @@ test "dxil strict vs compat profile propagation and math mode enforcement" {
     assert effective_native_math_mode(.DebugFaults, port_metal4.MATH_MODE_RELAXED) == port_metal4.MATH_MODE_RELAXED
 
     provide { port_metal4.Metal4Ffi, std.sys.SystemFs } {
-        let cs_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let cs_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/dispatch_axis.cs.dxil")?
         let tgt = native_dxil.default_target()
         let base_opts = shader_types.CompileOptions.default()
 
@@ -1474,10 +1474,10 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         // `ComputePipeline.create` with an honest stage-mismatch `InvalidArgument`
         // (both via `.Dxil` and DXBC-wrapped `.Dxbc`).
         let stage_mismatch_fixtures = [
-            ("../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil", "Mesh")
-            ("../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil", "Hull")
-            ("../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil", "Domain")
-            ("../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil", "Geometry")
+            ("../tests/fixtures/dxil-metal/native_dxil/guard_stages.ms.dxil", "Mesh")
+            ("../tests/fixtures/dxil-metal/entry_hull_v2.hs.dxil", "Hull")
+            ("../tests/fixtures/dxil-metal/tessellation/comparison.ds.dxil", "Domain")
+            ("../tests/fixtures/dxil-metal/geometry/Adjacent.dxil", "Geometry")
         ]
         for pair in stage_mismatch_fixtures {
             let rel = pair.0
@@ -1505,13 +1505,13 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
 
         // SM 6.7 `gather_raw.dxil` now compiles cleanly, and `extension_sized.dxil`
         // succeeds when `ShaderCompileOptions.nvapi_ext_slot` proves `NoneRegistered`.
-        let gr_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil")?
+        let gr_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/native_dxil/gather_raw.dxil")?
         let gr_pso = ComputePipeline.create(dev, comp, ComputePipelineDesc {
             shader: .Dxil { bytes: gr_bytes }
         })?
         gr_pso.close()
 
-        let ext_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/extension_sized.dxil")?
+        let ext_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/native_dxil/extension_sized.dxil")?
         let ext_none = ComputePipeline.create(dev, comp, ComputePipelineDesc {
             shader: .Dxil { bytes: ext_bytes.clone() }
             compile_opts: ShaderCompileOptions { nvapi_ext_slot: .NoneRegistered }
@@ -1528,7 +1528,7 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         ext_other.close()
 
         // Typed buffer residency now lowers and compiles cleanly on Metal 4.
-        let tr_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/typed_residency.dxil")?
+        let tr_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/native_dxil/typed_residency.dxil")?
         let tr_pso = try {
             ComputePipeline.create(dev, comp, ComputePipelineDesc {
                 shader: .Dxil { bytes: tr_bytes }
@@ -1541,8 +1541,8 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         // Genuinely unsupported compute fixtures (unlabeled NVAPI-sized counter
         // UAV and divergent group sync) remain `Unsupported`.
         let unsupported_fixtures = [
-            "../crates/dxil-metal/src/native_dxil/fixtures/extension_sized.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/extension_sized.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/split_sync.dxil"
         ]
         for rel in unsupported_fixtures {
             let data = read_dxil_fixture(rel)?
@@ -1568,12 +1568,12 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
 
         // `ray_paq.dxil` (`lib_6_6` PAQ) stays unsupported on `ComputePipeline.create` (Library
         // stage) while compiling cleanly through `native_dxil.translate_library`.
-        let paq_bytes = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
+        let paq_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/ray_paq.dxil")?
         let paq_lib = native_dxil.translate_library(paq_bytes, .None, .None, 64u32, 32u32)?
         assert paq_lib.entry_names.len() == 2u64
 
         // SM 6.5 floating-point `waveMatch.f32` (`match.dxil`) now compiles cleanly via `pf_wave_match_f32`.
-        let match_bytes = read_dxil_fixture("../crates/dxil-metal/src/native_dxil/fixtures/match.dxil")?
+        let match_bytes = read_dxil_fixture("../tests/fixtures/dxil-metal/native_dxil/match.dxil")?
         let match_pso = ComputePipeline.create(dev, comp, ComputePipelineDesc {
             shader: .Dxil { bytes: match_bytes }
         })?
@@ -1581,7 +1581,7 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
 
         // SM 6.8 vertex shader (`native_graphics_system.vs.dxil`) now translates cleanly in
         // `native-dxil` (both via `.Dxil` and DXBC-wrapped `.Dxbc`) when paired with a rasterized target.
-        let vs68 = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics_system.vs.dxil")?
+        let vs68 = read_dxil_fixture("../tests/fixtures/dxil-metal/native_graphics_system.vs.dxil")?
         let vs68_pso = GraphicsPipeline.create(dev, comp, GraphicsPipelineDesc {
             vs: .Dxil { bytes: vs68.clone() }
             rtv_formats: [28u32]
@@ -1596,7 +1596,7 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         // Amplification (14) is now wired in `native-dxil`, so patching a Compute
         // container's program header to Amplification fails validation as
         // `ShaderLower`; RayGeneration (7) remains `Unsupported`.
-        let cs = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let cs = read_dxil_fixture("../tests/fixtures/dxil-metal/dispatch_axis.cs.dxil")?
         let amp = patch_dxil_shader_kind(cs.view_of(), 14u16)
         match (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
             shader: .Dxil { bytes: amp }
@@ -1644,7 +1644,7 @@ test "dxil unported stages return unsupported and corrupt containers fail cleanl
         })) is .Err(.ShaderLower { .. })
 
         // VS supplied to ComputePipeline fails as InvalidArgument.
-        let vs = read_dxil_fixture("../crates/dxil-metal/tests/fixtures/native_graphics.vs.dxil")?
+        let vs = read_dxil_fixture("../tests/fixtures/dxil-metal/native_graphics.vs.dxil")?
         assert (try ComputePipeline.create(dev, comp, ComputePipelineDesc {
             shader: .Dxil { bytes: vs }
         })) is .Err(.InvalidArgument { .. })

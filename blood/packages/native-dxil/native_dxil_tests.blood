@@ -2,7 +2,7 @@ namespace native_dxil
 
 // Unit and full-corpus integration tests for `native_dxil`.
 // Pure unit tests require no filesystem access; fixture tests sweep all 392
-// tracked `.dxil` containers under `../crates/dxil-metal/` read-only.
+// tracked `.dxil` containers under `../tests/fixtures/dxil-metal/` read-only.
 
 priv fn str_to_bytes(s: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(s.len())
@@ -247,7 +247,7 @@ test "allows_native_reflection_json and allows_native_function_constants" {
 
 test "translate profiles, passes, request controls, inspect, and phi_refinements" {
     provide { std.sys.SystemFs } {
-        let cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let cs = std.sys.Fs.read("../tests/fixtures/dxil-metal/dispatch_axis.cs.dxil")?
         let t_strict = translate_strict(cs)?
         let t_unopt = translate_unoptimized(cs)?
         let t_compat = translate_with_profile(
@@ -328,7 +328,7 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         assert (try translate(req_cs_mask)) is .Err(.Unsupported(_))
 
         // Embedded RTS0 inspection and ignore_embedded_root_signature behavior.
-        let lin = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/linear_bindings.cs.dxil")?
+        let lin = std.sys.Fs.read("../tests/fixtures/dxil-metal/linear_bindings.cs.dxil")?
         let lin_info = inspect(lin)?
         assert lin_info.has_embedded_root_signature
         assert lin_info.supported
@@ -338,12 +338,12 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         assert (try translate(lin_no_rts)) is .Err(.Unsupported(_))
 
         // TGSM and derivative inspection metadata.
-        let tgsm = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/coherent_mip.dxil")?
+        let tgsm = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_dxil/coherent_mip.dxil")?
         let tgsm_info = inspect(tgsm)?
         assert tgsm_info.supported
         assert tgsm_info.tgsm_bytes == 4u64
 
-        let deriv = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/computed_ps.dxil")?
+        let deriv = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_dxil/computed_ps.dxil")?
         let deriv_info = inspect(deriv)?
         assert deriv_info.uses_derivatives
         assert deriv_info.supported
@@ -352,7 +352,7 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         assert deriv_tr.msl.contains("quad_any(pf_live)")
 
         // Pixel shader custom entry name and sample_mask.
-        let ps = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+        let ps = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_graphics.ps.dxil")?
         let ps_req = CompileRequest.compat(ps)
         ps_req.options.metal_function_name = .Some("custom_ps")
         ps_req.sample_mask = .Some(0x3u32)
@@ -363,7 +363,7 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
 
         // Undef-PHI refinements: `guard_open` refines 1 edge and emits MSL;
         // `guard_masked` is proved unobserved (0 refinements).
-        let open = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/guard_open.ps.dxil")?
+        let open = std.sys.Fs.read("../tests/fixtures/dxil-metal/guard_open.ps.dxil")?
         let refs_open = phi_refinements(open)?
         assert refs_open.len() == 1u64
         assert !refs_open[0].1.is_empty()
@@ -374,7 +374,7 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         assert open_info.supported
         assert open_info.undef_phi_count >= 1u64
 
-        let masked = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/guard_masked.ps.dxil")?
+        let masked = std.sys.Fs.read("../tests/fixtures/dxil-metal/guard_masked.ps.dxil")?
         assert phi_refinements(masked)?.is_empty()
         let masked_t = translate_strict(masked)?
         assert masked_t.refined_phi_count == 0u64
@@ -384,7 +384,7 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
         assert masked_info.undef_phi_count >= 1u64
 
         // SM 6.6 `WaveSize(32)` compute wave fixture translates cleanly via `dxil_wave`.
-        let waves = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/waves.dxil")?
+        let waves = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_dxil/waves.dxil")?
         let waves_t = translate_strict(waves)?
         assert waves_t.stage == .Compute
         assert waves_t.msl.contains("uint pf_lane_idx [[thread_index_in_simdgroup]]")
@@ -400,11 +400,11 @@ test "translate profiles, passes, request controls, inspect, and phi_refinements
 test "unsupported stages and features return Error.Unsupported" {
     provide { std.sys.SystemFs } {
         let unsupported_paths = [
-            "../crates/dxil-metal/tests/fixtures/ray_paq.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/vertex_wave.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/include_helpers.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/extension_sized.dxil"
+            "../tests/fixtures/dxil-metal/ray_paq.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/vertex_wave.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/include_helpers.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/split_sync.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/extension_sized.dxil"
         ]
         for path in unsupported_paths {
             let data = std.sys.Fs.read(path)?
@@ -417,16 +417,16 @@ test "unsupported stages and features return Error.Unsupported" {
         // Previously deferred HS, DS, GS adjacency, MS, ROV, Wave64, float WaveAllEqual/WaveMatch,
         // and GatherCmp fixtures now translate cleanly.
         for unlocked_stage in [
-            "../crates/dxil-metal/tests/fixtures/entry_hull_v2.hs.dxil"
-            "../crates/dxil-metal/tests/fixtures/tessellation/comparison.ds.dxil"
-            "../crates/dxil-metal/tests/fixtures/geometry/Adjacent.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/guard_stages.ms.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/typed_residency.dxil"
-            "../crates/dxil-metal/tests/fixtures/standalone_ordered.ps.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/wide.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/equal.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/match.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/gather_depth.dxil"
+            "../tests/fixtures/dxil-metal/entry_hull_v2.hs.dxil"
+            "../tests/fixtures/dxil-metal/tessellation/comparison.ds.dxil"
+            "../tests/fixtures/dxil-metal/geometry/Adjacent.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/guard_stages.ms.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/typed_residency.dxil"
+            "../tests/fixtures/dxil-metal/standalone_ordered.ps.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/wide.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/equal.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/match.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/gather_depth.dxil"
         ] {
             let udata = std.sys.Fs.read(unlocked_stage)?
             assert inspect(udata)?.supported
@@ -435,7 +435,7 @@ test "unsupported stages and features return Error.Unsupported" {
 
         // Patched RayGeneration (7) fails with Unsupported; patched Amplification (14) on a CS body
         // is rejected because it lacks AS PSV0/metadata.
-        let cs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let cs = std.sys.Fs.read("../tests/fixtures/dxil-metal/dispatch_axis.cs.dxil")?
         let amp = patch_dxil_program(cs, 14u16, .None)
         assert (try translate_strict(amp)).is_err()
 
@@ -448,7 +448,7 @@ test "unsupported stages and features return Error.Unsupported" {
         // `gather_raw.dxil` (SM 6.7, op 223) now translates cleanly (with raw-bit-view
         // contract); `native_graphics_system.vs.dxil` (SM 6.8), `partitions.dxil`, and
         // `barrier68.dxil` also translate cleanly.
-        let sm67 = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/gather_raw.dxil")?
+        let sm67 = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_dxil/gather_raw.dxil")?
         let sm67_t = translate_strict(sm67)?
         assert sm67_t.msl.contains("texture2d<uint, access::sample>")
         assert sm67_t.msl.contains("component::x")
@@ -457,7 +457,7 @@ test "unsupported stages and features return Error.Unsupported" {
         assert sm67_info.shader_model_minor == 7u8
         assert sm67_info.supported
 
-        let vs68 = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics_system.vs.dxil")?
+        let vs68 = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_graphics_system.vs.dxil")?
         let vs68_info = inspect(vs68)?
         assert vs68_info.shader_model_major == 6u8
         assert vs68_info.shader_model_minor == 8u8
@@ -465,8 +465,8 @@ test "unsupported stages and features return Error.Unsupported" {
         let _ = translate_strict(vs68)?
 
         for unlocked in [
-            "../crates/dxil-metal/src/native_dxil/fixtures/partitions.dxil",
-            "../crates/dxil-metal/src/native_dxil/fixtures/barrier68.dxil",
+            "../tests/fixtures/dxil-metal/native_dxil/partitions.dxil",
+            "../tests/fixtures/dxil-metal/native_dxil/barrier68.dxil",
         ] {
             let udata = std.sys.Fs.read(unlocked)?
             assert inspect(udata)?.supported
@@ -493,8 +493,7 @@ test "unsupported stages and features return Error.Unsupported" {
 test "sweeps all 392 tracked dxil fixtures end-to-end" {
     provide { std.sys.SystemFs } {
         let files: Vec<str> = []
-        collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
-        collect_dxil_files("../crates/dxil-metal/src", mut files)?
+        collect_dxil_files("../tests/fixtures/dxil-metal", mut files)?
         files.sort()
         assert files.len() == 392u64
 
@@ -792,8 +791,7 @@ priv fn run_metal_strict_shard(
         return true
     }
     let files: Vec<str> = []
-    collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
-    collect_dxil_files("../crates/dxil-metal/src", mut files)?
+    collect_dxil_files("../tests/fixtures/dxil-metal", mut files)?
     files.sort()
     assert files.len() == 392u64
 
@@ -839,8 +837,7 @@ priv fn run_metal_guard_wave_matrix() -> bool needs {
         return true
     }
     let files: Vec<str> = []
-    collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
-    collect_dxil_files("../crates/dxil-metal/src", mut files)?
+    collect_dxil_files("../tests/fixtures/dxil-metal", mut files)?
     files.sort()
 
     let compat_opts = shader_types.CompileOptions.default()
@@ -883,10 +880,10 @@ priv fn run_metal_guard_wave_matrix() -> bool needs {
         // (and rejected by `dxil_opt` convergence) also compile cleanly on Metal 4.
         let emit_cfg = dxil_emit.default_config()
         let emit_only_wave = [
-            "../crates/dxil-metal/src/native_dxil/fixtures/rendezvous.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/single_sync.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil"
-            "../crates/dxil-metal/src/native_dxil/fixtures/width_sync.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/rendezvous.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/single_sync.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/split_sync.dxil"
+            "../tests/fixtures/dxil-metal/native_dxil/width_sync.dxil"
         ]
         for rel in emit_only_wave {
             let data = std.sys.Fs.read(rel)?
@@ -1273,7 +1270,7 @@ priv fn run_metal_gs_ray_matrix() -> bool needs {
         return true
     }
         let files: Vec<str> = []
-        collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
+        collect_dxil_files("../tests/fixtures/dxil-metal", mut files)?
         files.sort()
         let opts = shader_types.CompileOptions.default()
         let tgt = default_target()
@@ -1364,7 +1361,7 @@ test "compiles 11 unlocked GS fixtures and inline RayQuery matrix on Metal 4" {
 
 test "native_half and collective publication fixtures emit expected MSL" {
     provide { std.sys.SystemFs } {
-        let base = "../crates/dxil-metal/src/native_dxil/fixtures"
+        let base = "../tests/fixtures/dxil-metal/native_dxil"
         let nh = translate_strict(std.sys.Fs.read("$base/native_half.dxil")?)?
         assert nh.msl.contains("half")
         let ca = translate_strict(std.sys.Fs.read("$base/collective_append.dxil")?)?

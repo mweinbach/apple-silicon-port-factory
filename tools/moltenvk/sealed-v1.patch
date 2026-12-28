@@ -1,0 +1,331 @@
+--- a/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCmdTransfer.mm
+@@ -602,0 +603,4 @@
++            if (!mtlRPS) {
++                cmdEncoder->_cmdBuffer->setConfigurationResult(cmdEncoder->getDevice()->markLost());
++                return;
++            }
+@@ -1540,0 +1545,5 @@
++    auto rps = cmdEncPool->getCmdClearMTLRenderPipelineState(rpsKey);
++    if (!rps) {
++        cmdEncoder->_cmdBuffer->setConfigurationResult(cmdEncoder->getDevice()->markLost());
++        return;
++    }
+@@ -1542 +1551 @@
+-    [mtlRendEnc setRenderPipelineState: cmdEncPool->getCmdClearMTLRenderPipelineState(rpsKey)];
++    [mtlRendEnc setRenderPipelineState: rps];
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.h
+@@ -495,0 +496,2 @@
++	id<MTLLibrary> commandLibrary() { return _mtlLibrary; }
++
+@@ -508 +509,0 @@
+-	id<MTLFunction> newMTLFunction(NSString* mslSrcCode, NSString* funcName);
+@@ -514 +515 @@
+-	id<MTLLibrary> _mtlLibrary;
++	id<MTLLibrary> _mtlLibrary = nil;
+--- a/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
++++ b/MoltenVK/MoltenVK/Commands/MVKCommandResourceFactory.mm
+@@ -19,0 +20,2 @@
++#include "PFCommandLibrary.h"
++#ifdef PF_EMIT_COMMAND_MSL
+@@ -20,0 +23,2 @@
++#include "NSString+MoltenVK.h"
++#else
+@@ -37,0 +42,5 @@
++    if (!vtxFunc || !fragFunc) {
++        [vtxFunc release];
++        [fragFunc release];
++        return nil;
++    }
+@@ -119,0 +129,5 @@
++    if (!vtxFunc || !fragFunc) {
++        [vtxFunc release];
++        [fragFunc release];
++        return nil;
++    }
+@@ -170,23 +184 @@
+-static char getSwizzleChar(char defaultChar, VkComponentSwizzle vkSwizzle) {
+-	switch (vkSwizzle) {
+-		case VK_COMPONENT_SWIZZLE_IDENTITY: return defaultChar;
+-		// FIXME: 0 and 1 (currently not used in any default swizzles)
+-		case VK_COMPONENT_SWIZZLE_R:		return 'x';
+-		case VK_COMPONENT_SWIZZLE_G:		return 'y';
+-		case VK_COMPONENT_SWIZZLE_B:		return 'z';
+-		case VK_COMPONENT_SWIZZLE_A:		return 'w';
+-		default:							return defaultChar;
+-	}
+-}
+-
+-static void getSwizzleString(char swizzleStr[4], VkComponentMapping vkMapping) {
+-	swizzleStr[0] = getSwizzleChar('x', vkMapping.r);
+-	swizzleStr[1] = getSwizzleChar('y', vkMapping.g);
+-	swizzleStr[2] = getSwizzleChar('z', vkMapping.b);
+-	swizzleStr[3] = getSwizzleChar('w', vkMapping.a);
+-}
+-
+-id<MTLFunction> MVKCommandResourceFactory::newBlitFragFunction(MVKRPSKeyBlitImg& blitKey) {
+-	@autoreleasepool {
+-		bool isLayeredBlit = blitKey.dstSampleCount > 1 ? getMetalFeatures().multisampleLayeredRendering : getMetalFeatures().layeredRendering;
+-		NSString* typeStr = getMTLFormatTypeString(blitKey.getSrcMTLPixelFormat());
++#endif
+@@ -193,0 +186,5 @@
++// Compile only these source emitters into the offline generator. Sealed
++// playback requires native texture swizzle, so the shader uses identity.
++#ifdef PF_EMIT_COMMAND_MSL
++static NSString* pfBlitSource(MVKRPSKeyBlitImg& blitKey, bool isLayeredBlit, NSString* typeStr) {
++    @autoreleasepool {
+@@ -231,3 +227,0 @@
+-		if (!getMetalFeatures().nativeTextureSwizzle) {
+-			getSwizzleString(swizzleArg, blitKey.getSrcSwizzle());
+-		}
+@@ -305 +299 @@
+-		return newMTLFunction(msl, funcName);
++		return [msl copy];
+@@ -309 +303 @@
+-id<MTLFunction> MVKCommandResourceFactory::newClearVertFunction(MVKRPSKeyClearAtt& attKey) {
++static NSString* pfClearVertSource(bool layered) {
+@@ -325 +319 @@
+-		[msl appendFormat:  @"    uint layer%s;", attKey.isLayeredRenderingEnabled() ? " [[render_target_array_index]]" : ""];
++		[msl appendFormat:  @"    uint layer%s;", layered ? " [[render_target_array_index]]" : ""];
+@@ -341 +335 @@
+-		return newMTLFunction(msl, funcName);
++		return [msl copy];
+@@ -345 +339 @@
+-id<MTLFunction> MVKCommandResourceFactory::newClearFragFunction(MVKRPSKeyClearAtt& attKey) {
++static NSString* pfClearFragSource() {
+@@ -359,8 +353,18 @@
+-		[msl appendLineMVK: @"typedef struct {"];
+-		for (uint32_t caIdx = 0; caIdx < kMVKClearColorAttachmentCount; caIdx++) {
+-			if (attKey.isAttachmentUsed(caIdx)) {
+-				NSString* typeStr = getMTLFormatTypeString((MTLPixelFormat)attKey.attachmentMTLPixelFormats[caIdx]);
+-				[msl appendFormat: @"    %@4 color%u [[color(%u)]];", typeStr, caIdx, caIdx];
+-				[msl appendLineMVK];
+-			}
+-		}
++        // Each destination independently chooses no output or one of the
++        // original six typed outputs. Keep inactive reads out of the shader.
++        NSMutableString* fields = [NSMutableString string];
++        NSMutableString* writes = [NSMutableString string];
++        for (uint32_t i = 0; i < kMVKClearColorAttachmentCount; ++i) {
++            [msl appendFormat:@"constant uint format%u [[function_constant(%u)]];\n", i, i];
++            uint32_t tag = 0;
++            for (NSString* type in pfColorTypes()) {
++                auto name = [NSString stringWithFormat:@"%@_%u", type, i];
++                [msl appendFormat:@"constant bool use_%@ = format%u == %u;\n", name, i, ++tag];
++                [fields appendFormat:@"    %@4 color_%@ [[color(%u), function_constant(use_%@)]];\n",
++                                     type, name, i, name];
++                [writes appendFormat:@"    if (use_%@) ccOut.color_%@ = %@4(ccIn.colors[%u]);\n",
++                                     name, name, type, i];
++            }
++        }
++        [msl appendLineMVK:@"typedef struct {"];
++        [msl appendString:fields];
+@@ -374,7 +378 @@
+-		for (uint32_t caIdx = 0; caIdx < kMVKClearColorAttachmentCount; caIdx++) {
+-			if (attKey.isAttachmentUsed(caIdx)) {
+-				NSString* typeStr = getMTLFormatTypeString((MTLPixelFormat)attKey.attachmentMTLPixelFormats[caIdx]);
+-				[msl appendFormat: @"    ccOut.color%u = %@4(ccIn.colors[%u]);", caIdx, typeStr, caIdx];
+-				[msl appendLineMVK];
+-			}
+-		}
++        [msl appendString:writes];
+@@ -386 +384 @@
+-		return newMTLFunction(msl, funcName);
++		return [msl copy];
+@@ -389,0 +388,2 @@
++#else
++
+@@ -635,27 +634,0 @@
+-id<MTLFunction> MVKCommandResourceFactory::newMTLFunction(NSString* mslSrcCode, NSString* funcName) {
+-	@autoreleasepool {
+-		id<MTLFunction> mtlFunc = nil;
+-		NSError* err = nil;
+-
+-		uint64_t startTime = getPerformanceTimestamp();
+-		id<MTLLibrary> mtlLib = [getMTLDevice() newLibraryWithSource: mslSrcCode
+-															 options: getDevice()->getMTLCompileOptions()
+-															   error: &err];	// temp retain
+-		addPerformanceInterval(getPerformanceStats().shaderCompilation.mslCompile, startTime);
+-
+-		if (err) {
+-			reportError(VK_ERROR_INITIALIZATION_FAILED,
+-						"Could not compile support shader from MSL source (Error code %li):\n%s\n%s",
+-						(long)err.code, mslSrcCode.UTF8String, err.localizedDescription.UTF8String);
+-		} else {
+-			startTime = getPerformanceTimestamp();
+-			mtlFunc = [mtlLib newFunctionWithName: funcName];
+-			addPerformanceInterval(getPerformanceStats().shaderCompilation.functionRetrieval, startTime);
+-		}
+-
+-		[mtlLib release];														// temp release
+-
+-		return mtlFunc;
+-	}
+-}
+-
+@@ -693,13 +665,0 @@
+-// Initializes the Metal shaders used for command activity.
+-void MVKCommandResourceFactory::initMTLLibrary() {
+-    @autoreleasepool {
+-        NSError* err = nil;
+-		uint64_t startTime = getPerformanceTimestamp();
+-        _mtlLibrary = [getMTLDevice() newLibraryWithSource: _MVKStaticCmdShaderSource
+-                                                   options: getDevice()->getMTLCompileOptions()
+-                                                     error: &err];    // retained
+-		MVKAssert( !err, "Could not compile command shaders (Error code %li):\n%s", (long)err.code, err.localizedDescription.UTF8String);
+-		addPerformanceInterval(getPerformanceStats().shaderCompilation.mslCompile, startTime);
+-    }
+-}
+-
+@@ -722,0 +683,2 @@
++
++#endif // PF_EMIT_COMMAND_MSL
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2971,2 +2971,4 @@
+-	readData(pCreateInfo);
++    // The only serialized entries in this version are compressed MSL. Treat
++    // initial data as a cold cache. Direct binary modules never use that cache.
++    if (pCreateInfo->initialDataSize) { MVKLogInfo("Sealed playback ignores source pipeline cache data."); }
+ }
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -563,0 +564,2 @@
++    // A sealed utility failure during synchronous encoding must reach vkQueueSubmit.
++    if (getDevice()->getConfigurationResult() == VK_ERROR_DEVICE_LOST) { rslt = VK_ERROR_DEVICE_LOST; }
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKShaderModule.mm
+@@ -471,15 +471,11 @@
+ MVKMTLFunction MVKShaderModule::getMTLFunction(SPIRVToMSLConversionConfiguration* pShaderConfig,
+-											   const VkSpecializationInfo* pSpecializationInfo,
+-											   MVKPipeline* pipeline,
+-											   VkPipelineCreationFeedback* pShaderFeedback) {
+-	MVKShaderLibrary* mvkLib = _directMSLLibrary;
+-	if ( !mvkLib ) {
+-		uint64_t startTime = pShaderFeedback ? mvkGetTimestamp() : getPerformanceTimestamp();
+-		MVKPipelineCache* pipelineCache = pipeline->getPipelineCache();
+-		if (pipelineCache) {
+-			mvkLib = pipelineCache->getShaderLibrary(pShaderConfig, this, pipeline, pShaderFeedback, startTime);
+-		} else {
+-			lock_guard<mutex> lock(_accessLock);
+-			mvkLib = _shaderLibraryCache.getShaderLibrary(pShaderConfig, this, pipeline, nullptr, pShaderFeedback, startTime);
+-		}
++											   const VkSpecializationInfo* pSpecializationInfo,
++											   MVKPipeline* pipeline,
++											   VkPipelineCreationFeedback* pShaderFeedback) {
++	MVKShaderLibrary* mvkLib = _directMSLLibrary;
++	if ( !mvkLib ) {
++        // Original SPIR-V handles still support host metadata and vertex reflection.
++        // Only a direct binary module can supply a pipeline function on this build.
++        reportError(VK_ERROR_INITIALIZATION_FAILED, "Sealed playback requires a compiled shader module.");
++        return MVKMTLFunctionNull;
+     } else if (_portMetadata) {
+@@ -591,16 +587,4 @@
+-		case kMVKMagicNumberMSLSourceCode: {				// MSL source code
+-			size_t hdrSize = sizeof(MVKMSLSPIRVHeader);
+-			char* pMSLCode = (char*)(uintptr_t(pCreateInfo->pCode) + hdrSize);
+-			size_t mslCodeLen = codeSize - hdrSize;
+-
+-			uint64_t startTime = getPerformanceTimestamp();
+-			codeHash = mvkHash(&magicNum);
+-			codeHash = mvkHash(pMSLCode, mslCodeLen, codeHash);
+-			addPerformanceInterval(getPerformanceStats().shaderCompilation.hashShaderCode, startTime);
+-
+-			SPIRVToMSLConversionResult conversionResult;
+-			conversionResult.msl = pMSLCode;
+-			_directMSLLibrary = new MVKShaderLibrary(this, conversionResult);
+-
+-			break;
+-		}
++        case kMVKMagicNumberMSLSourceCode:
++            setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED,
++                                                "Sealed playback rejects MSL source modules."));
++            return;
+@@ -640,33 +624,3 @@
+-	unique_lock<mutex> lock(_completionLock);
+-
+-	compile(lock, ^{
+-		auto mtlDev = getMTLDevice();
+-		@synchronized (mtlDev) {
+-			@autoreleasepool {
+-				auto mtlCompileOptions = getDevice()->getMTLCompileOptions(shaderConversionResults.entryPoint.fpFastMathFlags,
+-																		   shaderConversionResults.isPositionInvariant);
+-				if (!specializationMacroDef.empty()) {
+-					size_t macro_count = specializationMacroDef.size();
+-					NSString *macro_names[macro_count];
+-					NSNumber *macro_values[macro_count];
+-					for (uint32_t i = 0; i < specializationMacroDef.size(); i++) {
+-						macro_names[i] = @(specializationMacroDef[i].first.name.c_str());
+-						macro_values[i] = getMacroValue(specializationMacroDef[i].first, specializationMacroDef[i].second);
+-					}
+-					mtlCompileOptions.preprocessorMacros = [NSDictionary dictionaryWithObjects: macro_values
+-																					   forKeys: macro_names
+-																						 count: macro_count];
+-				}
+-				logCompilation(mtlCompileOptions);
+-
+-				[mtlDev newLibraryWithSource: mslSourceCode
+-									options: mtlCompileOptions
+-						completionHandler: ^(id<MTLLibrary> mtlLib, NSError* error) {
+-							bool isLate = compileComplete(mtlLib, error);
+-							if (isLate) { destroy(); }
+-						}];
+-			}
+-		}
+-	});
+-
+-	return [_mtlLibrary retain];
++    // Defense in depth for any future source-bearing path, including macro variants.
++    reportError(VK_ERROR_INITIALIZATION_FAILED, "Metal source compilation is disabled in sealed playback.");
++    return nil;
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSwapchain.mm
+@@ -27 +27 @@
+-#include "MVKWatermarkShaderSource.h"
++#include "MVKCommandResourceFactory.h"
+@@ -153 +153 @@
+-                                                       __watermarkShaderSource);
++                                                       _device->getCommandResourceFactory()->commandLibrary());
+--- a/MoltenVK/MoltenVK/Utility/MVKWatermark.h
++++ b/MoltenVK/MoltenVK/Utility/MVKWatermark.h
+@@ -93 +93 @@
+-                 const char* mtlShaderSource);
++                 id<MTLLibrary> library);
+@@ -103 +103 @@
+-    void initShaders(const char* mslSourceCode);
++    void initShaders(id<MTLLibrary> library);
+@@ -164 +164 @@
+-                       const char* mtlShaderSource);
++                       id<MTLLibrary> library);
+--- a/MoltenVK/MoltenVK/Utility/MVKWatermark.mm
++++ b/MoltenVK/MoltenVK/Utility/MVKWatermark.mm
+@@ -255 +255 @@
+-                           const char* mslSourceCode) : _position(0, 0), _size(1, 1), _color(1, 1, 1, 0.25) {
++                           id<MTLLibrary> library) : _position(0, 0), _size(1, 1), _color(1, 1, 1, 0.25) {
+@@ -266 +266 @@
+-    initShaders(mslSourceCode);
++    initShaders(library);
+@@ -306,13 +306,3 @@
+-void MVKWatermark::initShaders(const char* mslSourceCode) {
+-    NSError* err = nil;
+-	NSString* nsSrc = [[NSString alloc] initWithUTF8String: mslSourceCode];	// temp retained
+-	id<MTLLibrary> mtlLib = [_mtlDevice newLibraryWithSource: nsSrc
+-													 options: nil
+-													   error: &err];		// temp retained
+-	MVKAssert( !err, "Could not compile watermark shaders (Error code %li):\n%s", (long)err.code, err.localizedDescription.UTF8String);
+-
+-    _mtlFunctionVertex = [mtlLib newFunctionWithName: @"watermarkVertex"];          // retained
+-    _mtlFunctionFragment = [mtlLib newFunctionWithName: @"watermarkFragment"];      // retained
+-
+-	[nsSrc release];	// temp released
+-	[mtlLib release];	// temp released
++void MVKWatermark::initShaders(id<MTLLibrary> library) {
++    _mtlFunctionVertex = [library newFunctionWithName:@"watermarkVertex"];
++    _mtlFunctionFragment = [library newFunctionWithName:@"watermarkFragment"];
+@@ -469 +459 @@
+-                                       const char* mslSourceCode) : MVKWatermark(mtlDevice,
++                                       id<MTLLibrary> library) : MVKWatermark(mtlDevice,
+@@ -475 +465 @@
+-                                                                                 mslSourceCode), _positionVelocity(0, 0) {
++                                                                                 library), _positionVelocity(0, 0) {

@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Standalone runner for Rust's headless Win64 guest corpus test suites.
+"""Standalone runner for headless Win64 guest corpus test suites.
 
-Discovers test declarations directly from `crates/port-loader/tests/` and
-`db/wine12_exports.tsv` so the suites can be executed against Blood's compiled
-`port-runner` binary (or Rust's `port-runner`) without invoking `cargo test`
-or modifying any repository sources.
+Discovers test declarations from `tests/guest-corpus/manifest.json` and
+`db/wine12_exports.tsv` (with shader fixtures under `tests/fixtures/`) so the
+suites can be executed against a compiled `port-runner` binary without invoking
+`cargo test` or modifying any repository sources.
 
 Supported suites:
-  - `os`:    `os_guest_corpus.rs` (inline C/C++ + `os_guests/*.c`)
-  - `stubs`: `wine_stub_exceptions.rs` (all `stub`/`syscall` rows from TSV)
-  - `abi`:   `wine_abi_guests.rs` (freestanding MSVC-ABI `clang` + `lld-link`)
-  - `wine`:  `wine_guest_corpus.rs` (`wine/mod.rs`, `ordinal_pass/mod.rs`,
-             and `wine_abi/paired.rs`)
+  - `os`:    OS/runtime guests (extracted inline C/C++ + `os_guests/*.c`)
+  - `stubs`: `wine_stub_exceptions` (all `stub`/`syscall` rows from TSV)
+  - `abi`:   MSVC-ABI guests (freestanding `clang` + `lld-link`)
+  - `wine`:  Wine bindings, ordinal-pass, and paired driver/IME guests
   - `gpu`:   standalone GPU E2E C guests (`d3d12_e2e`, `d3d12_advanced_e2e`,
              `d3d11_e2e`, `d3d10_e2e`, `vulkan_e2e`, `opengl_e2e`, `sm13_e2e`,
              `sm13_precompiled`, plus any standalone `os_guests/*.c`)
@@ -47,7 +46,6 @@ from typing import Any
 
 CACHE_SCHEMA_VERSION = "v1"
 DEFAULT_CACHE_DIR = "/tmp/blood-guest-corpus-cache"
-_ACTIVE_CACHE_DIR = Path(DEFAULT_CACHE_DIR)
 DEFAULT_TIMEOUT_SECS = 45.0
 STUBS_TIMEOUT_SECS = 180.0
 SUITES = ("os", "stubs", "abi", "wine", "gpu", "e2e")
@@ -82,281 +80,6 @@ PASSTHROUGH_ENV_KEYS = (
     "PORT_AOT_CPU_FEATS",
     "PORT_JIT_LSE2",
 )
-
-
-# ---------------------------------------------------------------------------
-# Minimal Rust lexical scanner for test-declaration files
-# ---------------------------------------------------------------------------
-
-def _is_ident_start(ch: str) -> bool:
-    return ch.isalpha() or ch == "_"
-
-
-def _is_ident_cont(ch: str) -> bool:
-    return ch.isalnum() or ch == "_"
-
-
-def skip_ws_and_comments(src: str, pos: int) -> int:
-    n = len(src)
-    while pos < n:
-        ch = src[pos]
-        if ch.isspace():
-            pos += 1
-        elif ch == "/" and pos + 1 < n and src[pos + 1] == "/":
-            nl = src.find("\n", pos + 2)
-            pos = n if nl == -1 else nl + 1
-        elif ch == "/" and pos + 1 < n and src[pos + 1] == "*":
-            pos += 2
-            depth = 1
-            while pos + 1 < n and depth > 0:
-                if src[pos] == "/" and src[pos + 1] == "*":
-                    depth += 1
-                    pos += 2
-                elif src[pos] == "*" and src[pos + 1] == "/":
-                    depth -= 1
-                    pos += 2
-                else:
-                    pos += 1
-            if depth > 0:
-                return n
-        else:
-            break
-    return pos
-
-
-def read_rust_ident(src: str, pos: int) -> tuple[str | None, int]:
-    pos = skip_ws_and_comments(src, pos)
-    n = len(src)
-    if pos < n and _is_ident_start(src[pos]):
-        end = pos + 1
-        while end < n and _is_ident_cont(src[end]):
-            end += 1
-        return src[pos:end], end
-    return None, pos
-
-
-def try_read_rust_raw_string(src: str, pos: int) -> tuple[str | None, int]:
-    n = len(src)
-    if pos >= n:
-        return None, pos
-    p = pos
-    if src[p] == "b" and p + 1 < n and src[p + 1] == "r":
-        p += 1
-    if src[p] != "r":
-        return None, pos
-    if pos > 0 and _is_ident_cont(src[pos - 1]):
-        return None, pos
-    p += 1
-    hashes = 0
-    while p < n and src[p] == "#":
-        hashes += 1
-        p += 1
-    if p >= n or src[p] != '"':
-        return None, pos
-    p += 1
-    end_delim = '"' + ("#" * hashes)
-    end = src.find(end_delim, p)
-    if end == -1:
-        raise ValueError(f"unterminated Rust raw string at offset {pos}")
-    return src[p:end], end + len(end_delim)
-
-
-def read_rust_cooked_string(src: str, pos: int) -> tuple[str, int]:
-    n = len(src)
-    if pos < n and src[pos] in ("b", "c") and pos + 1 < n and src[pos + 1] == '"':
-        pos += 1
-    if pos >= n or src[pos] != '"':
-        raise ValueError(f"expected '\"' at offset {pos}")
-    pos += 1
-    out: list[str] = []
-    simple_escapes = {
-        "\\": "\\",
-        '"': '"',
-        "'": "'",
-        "n": "\n",
-        "r": "\r",
-        "t": "\t",
-        "0": "\0",
-    }
-    while pos < n:
-        ch = src[pos]
-        if ch == '"':
-            return "".join(out), pos + 1
-        if ch == "\\":
-            pos += 1
-            if pos >= n:
-                raise ValueError("unterminated escape in Rust string")
-            esc = src[pos]
-            if esc in simple_escapes:
-                out.append(simple_escapes[esc])
-                pos += 1
-            elif esc == "\n" or (esc == "\r" and pos + 1 < n and src[pos + 1] == "\n"):
-                pos += 2 if esc == "\r" else 1
-                while pos < n and src[pos] in (" ", "\t", "\n", "\r"):
-                    pos += 1
-            elif esc == "x":
-                out.append(chr(int(src[pos + 1 : pos + 3], 16)))
-                pos += 3
-            elif esc == "u" and pos + 1 < n and src[pos + 1] == "{":
-                close = src.index("}", pos + 2)
-                code_hex = src[pos + 2 : close].replace("_", "")
-                out.append(chr(int(code_hex, 16)))
-                pos = close + 1
-            else:
-                out.append(esc)
-                pos += 1
-        else:
-            out.append(ch)
-            pos += 1
-    raise ValueError("unterminated Rust string literal")
-
-
-def read_rust_string(src: str, pos: int) -> tuple[str, int]:
-    pos = skip_ws_and_comments(src, pos)
-    raw, end = try_read_rust_raw_string(src, pos)
-    if raw is not None:
-        return raw, end
-    return read_rust_cooked_string(src, pos)
-
-
-def skip_rust_literal_or_comment(src: str, pos: int) -> tuple[int, bool]:
-    n = len(src)
-    if pos >= n:
-        return pos, False
-    ch = src[pos]
-    if ch == "/" and pos + 1 < n and src[pos + 1] in ("/", "*"):
-        return skip_ws_and_comments(src, pos), True
-    if ch in ("r", "b") and (pos == 0 or not _is_ident_cont(src[pos - 1])):
-        raw, end = try_read_rust_raw_string(src, pos)
-        if raw is not None:
-            return end, True
-    if ch == '"':
-        _, end = read_rust_cooked_string(src, pos)
-        return end, True
-    if ch in ("b", "c") and pos + 1 < n and src[pos + 1] == '"':
-        if pos == 0 or not _is_ident_cont(src[pos - 1]):
-            _, end = read_rust_cooked_string(src, pos)
-            return end, True
-    if ch == "'":
-        # Distinguish char literals from lifetimes (`'static`).
-        p = pos + 1
-        if p < n and src[p] == "\\":
-            p += 2
-            while p < n and src[p] not in ("'", "\n") and p - pos <= 12:
-                p += 1
-            if p < n and src[p] == "'":
-                return p + 1, True
-        elif p + 1 < n and src[p] not in ("'", "\n") and src[p + 1] == "'":
-            return p + 2, True
-    return pos, False
-
-
-def read_balanced(src: str, pos: int, open_ch: str, close_ch: str) -> tuple[str, int]:
-    pos = skip_ws_and_comments(src, pos)
-    n = len(src)
-    if pos >= n or src[pos] != open_ch:
-        raise ValueError(f"expected {open_ch!r} at offset {pos}")
-    start = pos + 1
-    pos = start
-    depth = 1
-    while pos < n and depth > 0:
-        nxt, skipped = skip_rust_literal_or_comment(src, pos)
-        if skipped:
-            pos = nxt
-            continue
-        ch = src[pos]
-        if ch == open_ch:
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                return src[start:pos], pos + 1
-        pos += 1
-    raise ValueError(f"unbalanced {open_ch!r} starting at offset {start - 1}")
-
-
-def split_top_level_commas(text: str) -> list[str]:
-    parts: list[str] = []
-    n = len(text)
-    pos = 0
-    start = 0
-    depth = 0
-    while pos < n:
-        nxt, skipped = skip_rust_literal_or_comment(text, pos)
-        if skipped:
-            pos = nxt
-            continue
-        ch = text[pos]
-        if ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth = max(0, depth - 1)
-        elif ch == "," and depth == 0:
-            chunk = text[start:pos].strip()
-            if chunk:
-                parts.append(chunk)
-            start = pos + 1
-        pos += 1
-    tail = text[start:n].strip()
-    if tail:
-        parts.append(tail)
-    return parts
-
-
-def find_call_args(body: str, callee: str) -> list[str]:
-    """Return the parenthesized argument substring for every top-level call."""
-    results: list[str] = []
-    n = len(body)
-    pos = 0
-    clen = len(callee)
-    while pos < n:
-        nxt, skipped = skip_rust_literal_or_comment(body, pos)
-        if skipped:
-            pos = nxt
-            continue
-        if body.startswith(callee, pos):
-            before_ok = pos == 0 or not _is_ident_cont(body[pos - 1])
-            after = pos + clen
-            after_ok = after >= n or not _is_ident_cont(body[after])
-            if before_ok and after_ok:
-                p = skip_ws_and_comments(body, after)
-                if p < n and body[p] == "(":
-                    inner, end = read_balanced(body, p, "(", ")")
-                    results.append(inner)
-                    pos = end
-                    continue
-        pos += 1
-    return results
-
-
-def parse_string_slice_expr(expr: str) -> list[str]:
-    s = expr.strip()
-    if s.startswith("&"):
-        s = s[1:].strip()
-    inner, _ = read_balanced(s, 0, "[", "]")
-    return [read_rust_string(item, 0)[0] for item in split_top_level_commas(inner)]
-
-
-def parse_include_str(expr: str) -> str | None:
-    s = expr.strip()
-    if not s.startswith("include_str!"):
-        return None
-    inner, _ = read_balanced(s, len("include_str!"), "(", ")")
-    return read_rust_string(inner, 0)[0]
-
-
-def parse_ident_slice_expr(expr: str) -> list[str]:
-    s = expr.strip()
-    if s.startswith("&"):
-        s = s[1:].strip()
-    inner, _ = read_balanced(s, 0, "[", "]")
-    out: list[str] = []
-    for item in split_top_level_commas(inner):
-        ident, _ = read_rust_ident(item, 0)
-        if ident is None:
-            raise ValueError(f"expected identifier in slice element: {item!r}")
-        out.append(ident)
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -482,250 +205,132 @@ class CompiledArtifacts:
 
 
 # ---------------------------------------------------------------------------
-# Discovery parsers
+# Manifest-based discovery (`tests/guest-corpus/manifest.json`)
 # ---------------------------------------------------------------------------
 
-def _iter_rust_items(
-    src: str,
-) -> list[tuple[str, tuple[str, ...], list[str], str, str]]:
-    """Scan top-level and `mod { ... }` items while skipping `macro_rules!`.
-
-    Returns tuples of `(kind, mod_path, attrs, name, payload)` where:
-      - `kind == "test"`:  `payload` is the function body inside `{ ... }`.
-      - `kind == "macro"`: `name` is the macro identifier (without `!`),
-                           `payload` is the argument text inside `(...)`.
-    """
-    items: list[tuple[str, tuple[str, ...], list[str], str, str]] = []
-    n = len(src)
-
-    def walk(start: int, end: int, mod_path: tuple[str, ...]) -> None:
-        pos = start
-        attrs: list[str] = []
-        while pos < end:
-            pos = skip_ws_and_comments(src, pos)
-            if pos >= end:
-                break
-            if src.startswith("#[", pos):
-                inner, pos = read_balanced(src, pos + 1, "[", "]")
-                attrs.append(inner.strip())
-                continue
-            if src.startswith("#![", pos):
-                _, pos = read_balanced(src, pos + 2, "[", "]")
-                continue
-            if src[pos] == ";":
-                pos += 1
-                attrs.clear()
-                continue
-            if src[pos] == "}":
-                pos += 1
-                continue
-            if src[pos] in "{([":
-                open_ch = src[pos]
-                close = {"{": "}", "(": ")", "[": "]"}[open_ch]
-                _, pos = read_balanced(src, pos, open_ch, close)
-                if open_ch == "{":
-                    attrs.clear()
-                continue
-            ident, ident_end = read_rust_ident(src, pos)
-            if ident is None:
-                nxt, skipped = skip_rust_literal_or_comment(src, pos)
-                pos = nxt if skipped else pos + 1
-                continue
-            after = skip_ws_and_comments(src, ident_end)
-            if ident == "macro_rules" and after < end and src[after] == "!":
-                _, p = read_rust_ident(src, after + 1)
-                p = skip_ws_and_comments(src, p)
-                if p < end and src[p] in "{([":
-                    close = {"{": "}", "(": ")", "[": "]"}[src[p]]
-                    _, pos = read_balanced(src, p, src[p], close)
-                else:
-                    pos = p
-                attrs.clear()
-                continue
-            if ident == "pub":
-                p = after
-                if p < end and src[p] == "(":
-                    _, p = read_balanced(src, p, "(", ")")
-                pos = p
-                continue
-            if ident == "mod":
-                mname, p = read_rust_ident(src, after)
-                p = skip_ws_and_comments(src, p)
-                if mname and p < end and src[p] == "{":
-                    body, pos = read_balanced(src, p, "{", "}")
-                    body_start = p + 1
-                    body_end = body_start + len(body)
-                    walk(body_start, body_end, mod_path + (mname,))
-                else:
-                    semi = src.find(";", p)
-                    pos = end if semi == -1 else semi + 1
-                attrs.clear()
-                continue
-            if ident == "fn":
-                fname, p = read_rust_ident(src, after)
-                # Advance past optional generics/params/return type/where clause to `{` or `;`.
-                while p < end and src[p] not in ("{", ";"):
-                    nxt, skipped = skip_rust_literal_or_comment(src, p)
-                    if skipped:
-                        p = nxt
-                        continue
-                    if src[p] in "([":
-                        close = ")" if src[p] == "(" else "]"
-                        _, p = read_balanced(src, p, src[p], close)
-                        continue
-                    p += 1
-                if p < end and src[p] == "{":
-                    body, pos = read_balanced(src, p, "{", "}")
-                    if fname and any(a == "test" for a in attrs):
-                        items.append(("test", mod_path, list(attrs), fname, body))
-                elif p < end and src[p] == ";":
-                    pos = p + 1
-                else:
-                    pos = p
-                attrs.clear()
-                continue
-            if ident in ("const", "static", "use", "type"):
-                # Skip to terminating `;`, skipping string literals and `{}`.
-                p = after
-                while p < end and src[p] != ";":
-                    nxt, skipped = skip_rust_literal_or_comment(src, p)
-                    if skipped:
-                        p = nxt
-                        continue
-                    if src[p] == "{":
-                        _, p = read_balanced(src, p, "{", "}")
-                        continue
-                    p += 1
-                pos = p + 1 if p < end else end
-                attrs.clear()
-                continue
-            if after < end and src[after] == "!":
-                p = skip_ws_and_comments(src, after + 1)
-                if p < end and src[p] == "(":
-                    inner, pos = read_balanced(src, p, "(", ")")
-                    items.append(("macro", mod_path, list(attrs), ident, inner))
-                    pos = skip_ws_and_comments(src, pos)
-                    if pos < end and src[pos] == ";":
-                        pos += 1
-                elif p < end and src[p] in "{[":
-                    close = "}" if src[p] == "{" else "]"
-                    _, pos = read_balanced(src, p, src[p], close)
-                else:
-                    pos = p
-                attrs.clear()
-                continue
-            pos = ident_end
-
-    walk(0, n, ())
-    return items
+def _load_manifest(tests_dir: Path) -> dict[str, Any]:
+    manifest_path = tests_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"guest corpus manifest not found: {manifest_path}")
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if data.get("schema_version") != 1:
+        raise ValueError(f"{manifest_path}: unsupported schema_version {data.get('schema_version')!r}")
+    return data
 
 
-def _parse_str_consts(src: str) -> dict[str, str]:
-    consts: dict[str, str] = {}
-    pat = re.compile(r"^\s*(?:pub\s+)?const\s+([A-Z0-9_]+)\s*:\s*&str\s*=", re.MULTILINE)
-    for m in pat.finditer(src):
-        val, _ = read_rust_string(src, m.end())
-        consts[m.group(1)] = val
-    return consts
-
-
-def discover_os_suite(tests_dir: Path, wine_extensions: bool) -> list[TestCase]:
-    rs_path = tests_dir / "os_guest_corpus.rs"
-    src = rs_path.read_text(encoding="utf-8")
-    consts = _parse_str_consts(src)
-    cases: list[TestCase] = []
-
-    for kind, _mod_path, _attrs, name, body in _iter_rust_items(src):
-        if kind != "test":
-            continue
-        core_calls = find_call_args(body, "run_core_guest")
-        if core_calls:
-            args = split_top_level_commas(core_calls[0])
-            exe_stem = read_rust_string(args[0], 0)[0]
-            rel_src = parse_include_str(args[1])
-            if rel_src is None:
-                raise ValueError(f"os_guest_corpus.rs:{name}: expected include_str!")
-            libs = tuple(parse_string_slice_expr(args[2]))
-            cases.append(
-                TestCase(
-                    suite="os",
-                    name=name,
-                    full_name=name,
-                    exe_stem=exe_stem,
-                    build_kind="zig_c",
-                    src_path=(tests_dir / rel_src).resolve(),
-                    header_kind="core",
-                    libs=libs,
-                    markers=(f"PASS {exe_stem}",),
-                    define_wine_extensions=wine_extensions,
-                )
-            )
-            continue
-
-        c_calls = find_call_args(body, "compile_c_guest")
-        cpp_calls = find_call_args(body, "compile_cpp_guest")
-        if c_calls:
-            build_kind = "zig_c"
-            c_args = split_top_level_commas(c_calls[0])
-        elif cpp_calls:
-            build_kind = "zig_cpp"
-            c_args = split_top_level_commas(cpp_calls[0])
+def _resolve_abi_libraries(tests_dir: Path, manifest: dict[str, Any]) -> dict[str, MsvcLibSpec]:
+    libs: dict[str, MsvcLibSpec] = {}
+    for key, spec in manifest.get("abi_libraries", {}).items():
+        if "symbols_file" in spec:
+            symbols = (tests_dir / spec["symbols_file"]).read_text(encoding="utf-8")
         else:
-            raise ValueError(f"os_guest_corpus.rs:{name}: no compile call found")
+            symbols = spec["symbols"]
+        libs[key] = MsvcLibSpec(dll=spec["dll"], symbols=symbols)
+    return libs
 
-        exe_stem = read_rust_string(c_args[2], 0)[0]
-        src_expr = c_args[3].strip()
-        rel_src = parse_include_str(src_expr)
-        src_path: Path | None = None
-        src_inline: str | None = None
-        if rel_src is not None:
-            src_path = (tests_dir / rel_src).resolve()
-        elif src_expr in consts:
-            src_inline = consts[src_expr]
+
+def _manifest_cases_for_suite(
+    tests_dir: Path,
+    manifest: dict[str, Any],
+    suite: str,
+    wine_extensions: bool,
+    abi_libs: dict[str, MsvcLibSpec] | None = None,
+) -> list[TestCase]:
+    out: list[TestCase] = []
+    for entry in manifest.get("cases", []):
+        if entry["suite"] != suite:
+            continue
+        if entry.get("requires_wine_extensions", False) and not wine_extensions:
+            continue
+        src_path = (tests_dir / entry["src_path"]).resolve() if "src_path" in entry else None
+        if "src_inline_file" in entry:
+            src_inline: str | None = (tests_dir / entry["src_inline_file"]).read_text(encoding="utf-8")
         else:
-            raise ValueError(f"os_guest_corpus.rs:{name}: unresolved source {src_expr!r}")
-        libs = tuple(parse_string_slice_expr(c_args[4]))
-
-        run_calls = find_call_args(body, "run_guest_both_modes")
-        if not run_calls:
-            raise ValueError(f"os_guest_corpus.rs:{name}: missing run_guest_both_modes")
-        r_args = split_top_level_commas(run_calls[0])
-        markers = tuple(parse_string_slice_expr(r_args[3]))
-
-        header_kind = "core" if "check.h" in body else "none"
-        companions: list[CompanionDll] = []
-        if "notify_fixture.dll" in body:
-            companions.append(
-                CompanionDll(
-                    output_name="notify_fixture.dll",
-                    src_path=(tests_dir / "os_guests/notify_dll.c").resolve(),
-                    opt_flag="-O2",
-                )
+            src_inline = entry.get("src_inline")
+        companions = tuple(
+            CompanionDll(
+                output_name=c["output_name"],
+                src_path=(tests_dir / c["src_path"]).resolve(),
+                opt_flag=c.get("opt_flag", "-O2"),
+                extra_flags=tuple(c.get("extra_flags", ())),
+                rc_path=(tests_dir / c["rc_path"]).resolve() if "rc_path" in c else None,
             )
-        extra_kind = ""
-        if name == "guest_cpu_topology_and_cross_thread_priority":
-            extra_kind = "cpu_topo"
-        elif name == "guest_wrong_arch_pe32_fallback_and_prewarm":
-            extra_kind = "wrong_arch_pe32"
-
-        cases.append(
+            for c in entry.get("companions", ())
+        )
+        if "msvc_lib_refs" in entry:
+            if abi_libs is None:
+                abi_libs = _resolve_abi_libraries(tests_dir, manifest)
+            msvc_libs = tuple(abi_libs[ref] for ref in entry["msvc_lib_refs"])
+        else:
+            msvc_libs = tuple(
+                MsvcLibSpec(dll=ml["dll"], symbols=ml["symbols"])
+                for ml in entry.get("msvc_libs", ())
+            )
+        def_lib_raw = entry.get("def_lib")
+        def_lib = (def_lib_raw[0], def_lib_raw[1]) if def_lib_raw is not None else None
+        out.append(
             TestCase(
-                suite="os",
-                name=name,
-                full_name=name,
-                exe_stem=exe_stem,
-                build_kind=build_kind,
+                suite=suite,
+                name=entry["name"],
+                full_name=entry["full_name"],
+                exe_stem=entry["exe_stem"],
+                build_kind=entry["build_kind"],
                 src_path=src_path,
                 src_inline=src_inline,
-                header_kind=header_kind,
-                libs=libs,
-                markers=markers,
-                companions=tuple(companions),
-                extra_kind=extra_kind,
-                define_wine_extensions=(wine_extensions and build_kind == "zig_c"),
+                src_prefix=entry.get("src_prefix", ""),
+                header_kind=entry.get("header_kind", "none"),
+                extra_headers=tuple((k, v) for k, v in entry.get("extra_headers", ())),
+                libs=tuple(entry.get("libs", ())),
+                opt_flag=entry.get("opt_flag", "-O2"),
+                werror=entry.get("werror", False),
+                markers=tuple(entry.get("markers", ())),
+                default_timeout=float(entry.get("default_timeout", DEFAULT_TIMEOUT_SECS)),
+                companions=companions,
+                needs_removable=entry.get("needs_removable", False),
+                exe_cases=tuple(entry.get("exe_cases", ())),
+                extra_kind=entry.get("extra_kind", ""),
+                msvc_ext=entry.get("msvc_ext", ""),
+                msvc_build=entry.get("msvc_build", ""),
+                msvc_flags=tuple(entry.get("msvc_flags", ())),
+                msvc_libs=msvc_libs,
+                ime_provider_path=(
+                    (tests_dir / entry["ime_provider_path"]).resolve()
+                    if "ime_provider_path" in entry
+                    else None
+                ),
+                ime_install_rc_path=(
+                    (tests_dir / entry["ime_install_rc_path"]).resolve()
+                    if "ime_install_rc_path" in entry
+                    else None
+                ),
+                ime_install_dll=entry.get("ime_install_dll", False),
+                define_wine_extensions=(
+                    wine_extensions if entry.get("propagate_wine_extensions", False) else False
+                ),
+                extra_c_flags=tuple(entry.get("extra_c_flags", ())),
+                extra_link_flags=tuple(entry.get("extra_link_flags", ())),
+                two_step_link=entry.get("two_step_link", False),
+                no_default_warnings=entry.get("no_default_warnings", False),
+                def_lib=def_lib,
+                extra_env=tuple((k, v) for k, v in entry.get("extra_env", ())),
+                extra_runner_args=tuple(entry.get("extra_runner_args", ())),
+                expected_exit_code=int(entry.get("expected_exit_code", 0)),
+                allow_forbidden=entry.get("allow_forbidden", False),
+                forbidden_markers=tuple(entry.get("forbidden_markers", ())),
+                windowed=entry.get("windowed", False),
+                compile_skip_reason=entry.get("compile_skip_reason"),
+                external_builder=entry.get("external_builder", ""),
+                gpu_meta=tuple((k, v) for k, v in entry.get("gpu_meta", ())),
             )
         )
-    return cases
+    return out
+
+
+def discover_os_suite(
+    tests_dir: Path, wine_extensions: bool, manifest: dict[str, Any] | None = None
+) -> list[TestCase]:
+    data = _load_manifest(tests_dir) if manifest is None else manifest
+    return _manifest_cases_for_suite(tests_dir, data, "os", wine_extensions)
 
 
 def _c_string_literal(text: str) -> str:
@@ -752,7 +357,7 @@ def _c_string_literal(text: str) -> str:
 
 
 def generate_wine_stubs_header(tsv_path: Path) -> tuple[str, int]:
-    """Generate `wine-stubs.h` matching `wine_stub_exceptions.rs` exactly."""
+    """Generate `wine-stubs.h` for the `wine_stub_exceptions` guest fixture."""
     lines = tsv_path.read_text(encoding="utf-8").splitlines()
     if not lines or lines[0] != "module\tsymbol\tordinal\troute\ttarget":
         raise ValueError(f"{tsv_path}: unexpected header {lines[0] if lines else '<empty>'!r}")
@@ -828,339 +433,18 @@ def discover_stubs_suite(repo_root: Path, tests_dir: Path, wine_extensions: bool
     ]
 
 
-def discover_abi_suite(tests_dir: Path) -> list[TestCase]:
-    rs_path = tests_dir / "wine_abi_guests.rs"
-    src = rs_path.read_text(encoding="utf-8")
-
-    # Parse `const NAME: Library = ("dll", "..." | include_str!("..."));`
-    libs_map: dict[str, MsvcLibSpec] = {}
-    lib_pat = re.compile(r"const\s+([A-Z0-9_]+)\s*:\s*Library\s*=")
-    for m in lib_pat.finditer(src):
-        tuple_inner, _ = read_balanced(src, m.end(), "(", ")")
-        parts = split_top_level_commas(tuple_inner)
-        if len(parts) != 2:
-            raise ValueError(f"wine_abi_guests.rs: bad Library const {m.group(1)}")
-        dll = read_rust_string(parts[0], 0)[0]
-        rel = parse_include_str(parts[1])
-        if rel is not None:
-            symbols = (tests_dir / rel).read_text(encoding="utf-8")
-        else:
-            symbols = read_rust_string(parts[1], 0)[0]
-        libs_map[m.group(1)] = MsvcLibSpec(dll=dll, symbols=symbols)
-    if "KERNEL" not in libs_map:
-        raise ValueError("wine_abi_guests.rs: missing KERNEL Library definition")
-    kernel_lib = libs_map["KERNEL"]
-
-    msvc_dir = tests_dir / "os_guests/wine_abi/msvc"
-    cases: list[TestCase] = []
-    for kind, _mod_path, _attrs, macro_name, inner in _iter_rust_items(src):
-        if kind != "macro" or macro_name != "fixture":
-            continue
-        args = split_top_level_commas(inner)
-        if len(args) != 6:
-            raise ValueError(f"wine_abi_guests.rs: expected 6 fixture! args, got {len(args)}")
-        name, _ = read_rust_ident(args[0], 0)
-        assert name is not None
-        ext = read_rust_string(args[1], 0)[0]
-        marker = read_rust_string(args[2], 0)[0]
-        build, _ = read_rust_ident(args[3], 0)
-        assert build is not None
-        flags = tuple(parse_string_slice_expr(args[4]))
-        lib_names = parse_ident_slice_expr(args[5])
-        msvc_libs = (kernel_lib,) + tuple(libs_map[ln] for ln in lib_names)
-        cases.append(
-            TestCase(
-                suite="abi",
-                name=name,
-                full_name=name,
-                exe_stem=name,
-                build_kind="msvc_abi",
-                src_path=(msvc_dir / f"{name}{ext}").resolve(),
-                markers=(marker,),
-                msvc_ext=ext,
-                msvc_build=build,
-                msvc_flags=flags,
-                msvc_libs=msvc_libs,
-            )
-        )
-    return cases
-
-
-def _has_wine_extensions_cfg(attrs: list[str]) -> bool:
-    for a in attrs:
-        compact = "".join(ch for ch in a if not ch.isspace())
-        if 'cfg(feature="wine-extensions")' in compact:
-            return True
-    return False
-
-
-def _discover_wine_mod_file(
-    rs_path: Path,
-    base_dir: Path,
-    mod_prefix: str,
-    wine_extensions: bool,
+def discover_abi_suite(
+    tests_dir: Path, manifest: dict[str, Any] | None = None
 ) -> list[TestCase]:
-    src = rs_path.read_text(encoding="utf-8")
-    cases: list[TestCase] = []
-    for kind, mod_path, attrs, ident, payload in _iter_rust_items(src):
-        if _has_wine_extensions_cfg(attrs) and not wine_extensions:
-            continue
-        scope = "::".join((mod_prefix,) + mod_path)
-        if kind == "macro" and ident == "guest":
-            args = split_top_level_commas(payload)
-            sub_dir, _ = read_rust_ident(args[0], 0)
-            name, _ = read_rust_ident(args[1], 0)
-            assert sub_dir is not None and name is not None
-            libs = tuple(read_rust_string(a, 0)[0] for a in args[2:])
-            cases.append(
-                TestCase(
-                    suite="wine",
-                    name=name,
-                    full_name=f"{scope}::{name}",
-                    exe_stem=name,
-                    build_kind="zig_c",
-                    src_path=(base_dir / sub_dir / f"{name}.c").resolve(),
-                    header_kind="wine",
-                    libs=libs,
-                    markers=(f"PASS {name}",),
-                    define_wine_extensions=wine_extensions,
-                )
-            )
-        elif kind == "macro" and ident == "facet_slot":
-            args = split_top_level_commas(payload)
-            name, _ = read_rust_ident(args[0], 0)
-            assert name is not None
-            provider = args[1].strip()
-            slot = args[2].strip()
-            prefix = f"#define FACET_PROVIDER {provider}\n#define FACET_SLOT {slot}\n"
-            cases.append(
-                TestCase(
-                    suite="wine",
-                    name=name,
-                    full_name=f"{scope}::{name}",
-                    exe_stem="msvcp_locale_purecall",
-                    build_kind="zig_c",
-                    src_path=(base_dir / "msvcp/msvcp_locale_purecall.c").resolve(),
-                    src_prefix=prefix,
-                    header_kind="wine",
-                    markers=("PASS msvcp_locale_purecall",),
-                    define_wine_extensions=wine_extensions,
-                )
-            )
-        elif kind == "macro" and ident == "fh4":
-            args = split_top_level_commas(payload)
-            name, _ = read_rust_ident(args[0], 0)
-            assert name is not None
-            feature = read_rust_string(args[1], 0)[0]
-            cases.append(
-                TestCase(
-                    suite="wine",
-                    name=name,
-                    full_name=f"{scope}::{name}",
-                    exe_stem="ucrt_fh4",
-                    build_kind="zig_c",
-                    src_path=(base_dir / "ucrt/ucrt_fh4.c").resolve(),
-                    src_prefix=f"#define {feature} 1\n",
-                    header_kind="wine",
-                    markers=("PASS ucrt_fh4",),
-                    define_wine_extensions=wine_extensions,
-                )
-            )
-        elif kind == "macro" and ident == "first_bind":
-            args = split_top_level_commas(payload)
-            name, _ = read_rust_ident(args[0], 0)
-            assert name is not None
-            entry = args[1].strip()
-            prefix = f'#define FIRST {entry}\n#define TEST_NAME "{name}"\n'
-            cases.append(
-                TestCase(
-                    suite="wine",
-                    name=name,
-                    full_name=f"{scope}::{name}",
-                    exe_stem=name,
-                    build_kind="zig_c",
-                    src_path=(base_dir / "providers/zero_bind623.c").resolve(),
-                    src_prefix=prefix,
-                    header_kind="wine",
-                    markers=(f"PASS {name}",),
-                    define_wine_extensions=wine_extensions,
-                )
-            )
-        elif kind == "test":
-            c_calls = find_call_args(payload, "compile_c_guest")
-            r_calls = find_call_args(payload, "run_guest_both_modes")
-            if not c_calls or not r_calls:
-                raise ValueError(f"{rs_path}:{ident}: unsupported standalone test")
-            c_args = split_top_level_commas(c_calls[0])
-            exe_stem = read_rust_string(c_args[2], 0)[0]
-            rel_src = parse_include_str(c_args[3])
-            if rel_src is None:
-                raise ValueError(f"{rs_path}:{ident}: expected include_str!")
-            libs = tuple(parse_string_slice_expr(c_args[4]))
-            r_args = split_top_level_commas(r_calls[0])
-            markers = tuple(parse_string_slice_expr(r_args[3]))
-
-            needs_removable = 'join("removable")' in payload
-            companions: list[CompanionDll] = []
-            dll_pat = re.compile(
-                r'\(\s*"([^"]+)"\s*,\s*include_str!\s*\(\s*"([^"]+)"\s*\)\s*\)'
-            )
-            for dm in dll_pat.finditer(payload):
-                stem, dll_rel = dm.group(1), dm.group(2)
-                companions.append(
-                    CompanionDll(
-                        output_name=f"{stem}.dll",
-                        src_path=(base_dir / dll_rel).resolve(),
-                        opt_flag="-O2",
-                        extra_flags=("-Wall", "-Wextra"),
-                    )
-                )
-            exe_cases: tuple[str, ...] = ()
-            case_m = re.search(r"for\s+case\s+in\s*(\[[^\]]+\])", payload)
-            if case_m:
-                exe_cases = tuple(parse_string_slice_expr(case_m.group(1)))
-
-            cases.append(
-                TestCase(
-                    suite="wine",
-                    name=ident,
-                    full_name=f"{scope}::{ident}",
-                    exe_stem=exe_stem,
-                    build_kind="zig_c",
-                    src_path=(base_dir / rel_src).resolve(),
-                    header_kind="wine",
-                    libs=libs,
-                    markers=markers,
-                    companions=tuple(companions),
-                    needs_removable=needs_removable,
-                    exe_cases=exe_cases,
-                    define_wine_extensions=wine_extensions,
-                )
-            )
-    return cases
+    data = _load_manifest(tests_dir) if manifest is None else manifest
+    return _manifest_cases_for_suite(tests_dir, data, "abi", False)
 
 
-def _discover_paired(tests_dir: Path) -> list[TestCase]:
-    base_dir = tests_dir / "os_guests/wine_abi"
-    rs_path = base_dir / "paired.rs"
-    src = rs_path.read_text(encoding="utf-8")
-    cases: list[TestCase] = []
-    for kind, _mod_path, _attrs, name, body in _iter_rust_items(src):
-        if kind != "test":
-            continue
-        drv_calls = find_call_args(body, "driver")
-        if drv_calls:
-            args = split_top_level_commas(drv_calls[0])
-            tname = read_rust_string(args[0], 0)[0]
-            guest_rel = parse_include_str(args[1])
-            provider = read_rust_string(args[2], 0)[0]
-            drv_rel = parse_include_str(args[3])
-            assert guest_rel is not None and drv_rel is not None
-            rc_expr = args[4].strip()
-            rc_path: Path | None = None
-            if rc_expr.startswith("Some"):
-                some_inner, _ = read_balanced(rc_expr, len("Some"), "(", ")")
-                rc_rel = parse_include_str(some_inner)
-                assert rc_rel is not None
-                rc_path = (base_dir / rc_rel).resolve()
-            cases.append(
-                TestCase(
-                    suite="wine",
-                    name=name,
-                    full_name=f"paired::{name}",
-                    exe_stem=tname,
-                    build_kind="paired_driver",
-                    src_path=(base_dir / guest_rel).resolve(),
-                    header_kind="wine",
-                    libs=("advapi32", "user32"),
-                    opt_flag="-O1",
-                    werror=True,
-                    markers=(f"{tname} OK",),
-                    companions=(
-                        CompanionDll(
-                            output_name=provider,
-                            src_path=(base_dir / drv_rel).resolve(),
-                            opt_flag="-O1",
-                            extra_flags=("-Wall", "-Wextra", "-Werror"),
-                            rc_path=rc_path,
-                        ),
-                    ),
-                )
-            )
-            continue
-        ime_calls = find_call_args(body, "ime")
-        if ime_calls:
-            args = split_top_level_commas(ime_calls[0])
-            tname = read_rust_string(args[0], 0)[0]
-            guest_rel = parse_include_str(args[1])
-            marker = read_rust_string(args[2], 0)[0]
-            assert guest_rel is not None
-            is_install = tname == "imm_install"
-            cases.append(
-                TestCase(
-                    suite="wine",
-                    name=name,
-                    full_name=f"paired::{name}",
-                    exe_stem=tname,
-                    build_kind="paired_ime",
-                    src_path=(base_dir / guest_rel).resolve(),
-                    header_kind="wine",
-                    libs=("user32",),
-                    opt_flag="-O1",
-                    werror=True,
-                    markers=(marker,),
-                    ime_provider_path=(base_dir / "ime_provider.c").resolve(),
-                    ime_install_rc_path=(
-                        (base_dir / "ime_install.rc").resolve() if is_install else None
-                    ),
-                    ime_install_dll=is_install,
-                )
-            )
-            continue
-        raise ValueError(f"paired.rs:{name}: unsupported test body")
-    return cases
-
-
-def discover_wine_suite(tests_dir: Path, wine_extensions: bool) -> list[TestCase]:
-    cases: list[TestCase] = []
-    cases.extend(
-        _discover_wine_mod_file(
-            tests_dir / "os_guests/wine/mod.rs",
-            tests_dir / "os_guests/wine",
-            "bindings",
-            wine_extensions,
-        )
-    )
-    cases.extend(
-        _discover_wine_mod_file(
-            tests_dir / "os_guests/wine/ordinal_pass/mod.rs",
-            tests_dir / "os_guests/wine/ordinal_pass",
-            "ordinal_pass",
-            wine_extensions,
-        )
-    )
-    cases.extend(_discover_paired(tests_dir))
-    return cases
-
-
-def _parse_u32_slice_const(src: str, const_name: str) -> list[str] | None:
-    pat = re.compile(
-        rf"^\s*(?:pub\s+)?const\s+{re.escape(const_name)}\s*:\s*&\s*\[\s*u32\s*\]\s*=",
-        re.MULTILINE,
-    )
-    m = pat.search(src)
-    if not m:
-        return None
-    pos = skip_ws_and_comments(src, m.end())
-    if pos < len(src) and src[pos] == "&":
-        pos += 1
-    inner, _ = read_balanced(src, pos, "[", "]")
-    words: list[str] = []
-    for item in split_top_level_commas(inner):
-        tok = item.split("//", 1)[0].strip().replace("_", "")
-        if tok:
-            words.append(tok if tok.endswith("u") else f"{tok}u")
-    return words if words else None
+def discover_wine_suite(
+    tests_dir: Path, wine_extensions: bool, manifest: dict[str, Any] | None = None
+) -> list[TestCase]:
+    data = _load_manifest(tests_dir) if manifest is None else manifest
+    return _manifest_cases_for_suite(tests_dir, data, "wine", wine_extensions)
 
 
 # ---------------------------------------------------------------------------
@@ -1312,11 +596,16 @@ _VULKAN_DIRECT_SAMPLES = (
     ("FORCES", "compute_nbody/glsl/particle_calculate.comp", "96af51d09871bd8d56cda8db35f9b91c"),
     ("PARTICLE", "compute_nbody/glsl/particle_integrate.comp", "d0105d3f9c19c6842a387cbbcf4587d5"),
 )
+_VULKAN_DIRECT_PREFIX_WGSL = (
+    "@group(0) @binding(1) var<storage, read_write> mark: u32; "
+    "@compute @workgroup_size(1) fn main() { mark = 0x13579bdfu; }\n"
+)
 _VULKAN_DIRECT_WGSL = (
-    ("LENGTH", "vulkan_lengths.wgsl"),
-    ("DYNAMIC", "vulkan_dynamic.wgsl"),
-    ("RASTER_V", "vulkan_raster_vertex.wgsl"),
-    ("RASTER_F", "vulkan_raster_fragment.wgsl"),
+    ("PREFIX", None, "vulkan_direct_prefix.spv"),
+    ("LENGTH", "vulkan_lengths.wgsl", "vulkan_lengths.spv"),
+    ("DYNAMIC", "vulkan_dynamic.wgsl", "vulkan_dynamic.spv"),
+    ("RASTER_V", "vulkan_raster_vertex.wgsl", "vulkan_raster_vertex.spv"),
+    ("RASTER_F", "vulkan_raster_fragment.wgsl", "vulkan_raster_fragment.spv"),
 )
 _VULKAN_TIMELINE_INPUTS = (
     ("G_INIT", "glsl/game_of_life_init.comp.spv", "750b4cd83ef560f503269435a26b04cbad3f8ad79d20fc0a26555801dbf29162"),
@@ -1343,7 +632,7 @@ def _rotl64(val: int, shift: int) -> int:
 
 
 def _xxh64(data: bytes, seed: int) -> int:
-    """Reference XXH64 matching `crates/dxil-metal/src/hash.rs`."""
+    """Reference XXH64 matching `llvm-bitcode` / `shader-types` two-lane XXH64."""
     def xround(acc: int, inp: int) -> int:
         return (_rotl64((acc + ((inp * _XXH_P2) & _MASK64)) & _MASK64, 31) * _XXH_P1) & _MASK64
 
@@ -1586,7 +875,7 @@ def _d3d10_signature(name: str, system: int, mask: int) -> bytes:
 
 
 def _d3d10_shaders_header(case_kind: str) -> str:
-    """Synthesize `shaders.h` matching `crates/port-loader/tests/d3d10_e2e.rs`."""
+    """Synthesize `shaders.h` for the D3D10 SM 4.0/4.1 E2E guest fixtures."""
     header = [
         "#define HLSL 0\n",
         f"#define SAMPLE {1 if case_kind == 'sample' else 0}\n",
@@ -1677,10 +966,10 @@ def _d3d10_shaders_header(case_kind: str) -> str:
 
 
 def _d3d12_advanced_shaders_header(repo_root: Path) -> str:
-    crates = repo_root / "crates"
+    fixtures_dir = repo_root / "tests/fixtures"
     lines: list[str] = []
     for name, krate, rel in _D3D12_ADVANCED_DXIL:
-        raw = (crates / krate / "tests/fixtures" / f"{rel}.dxil").read_bytes()
+        raw = (fixtures_dir / krate / f"{rel}.dxil").read_bytes()
         signed = _dxbc_sign_container(raw)
         lines.append(f"static const unsigned char {name}[] = {{\n")
         for off in range(0, len(signed), 32):
@@ -1705,62 +994,8 @@ def _env_dir(var: str) -> Path | None:
     return p if p.is_dir() else None
 
 
-_NAGA_HELPER_CACHE: Path | None = None
-_NAGA_HELPER_TRIED = False
-
-
-def _ensure_naga_helper() -> Path | None:
-    """Build `tools/naga-wgsl2spv` offline in a staged temp dir so the repo stays clean."""
-    global _NAGA_HELPER_CACHE, _NAGA_HELPER_TRIED
-    if _NAGA_HELPER_TRIED:
-        return _NAGA_HELPER_CACHE
-    _NAGA_HELPER_TRIED = True
-    helper_dir = Path(__file__).resolve().parent / "naga-wgsl2spv"
-    manifest = helper_dir / "Cargo.toml"
-    src_main = helper_dir / "src/main.rs"
-    cargo = shutil.which("cargo")
-    if not (manifest.is_file() and src_main.is_file() and cargo):
-        return None
-    digest = hashlib.sha256(manifest.read_bytes() + src_main.read_bytes()).hexdigest()[:12]
-    cache_bin = _ACTIVE_CACHE_DIR / f"naga-wgsl2spv-{digest}"
-    if cache_bin.is_file() and os.access(cache_bin, os.X_OK):
-        _NAGA_HELPER_CACHE = cache_bin
-        return cache_bin
-    try:
-        with tempfile.TemporaryDirectory(prefix="bgc-naga-build-") as td:
-            tdir = Path(td)
-            (tdir / "src").mkdir()
-            shutil.copy2(manifest, tdir / "Cargo.toml")
-            shutil.copy2(src_main, tdir / "src/main.rs")
-            root_lock = Path(__file__).resolve().parent.parent / "Cargo.lock"
-            if root_lock.is_file():
-                shutil.copy2(root_lock, tdir / "Cargo.lock")
-            env = dict(os.environ)
-            env["CARGO_TARGET_DIR"] = str(tdir / "target")
-            res = subprocess.run(
-                [cargo, "build", "--offline", "--release", "--manifest-path", str(tdir / "Cargo.toml")],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=120,
-                check=False,
-            )
-            built = tdir / "target/release/naga-wgsl2spv"
-            if res.returncode != 0 or not built.is_file():
-                return None
-            cache_bin.parent.mkdir(parents=True, exist_ok=True)
-            tmp_out = cache_bin.with_suffix(".tmp")
-            shutil.copy2(built, tmp_out)
-            os.replace(tmp_out, cache_bin)
-            _NAGA_HELPER_CACHE = cache_bin
-            return cache_bin
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
 def _find_naga_cli() -> Path | None:
-    found = _resolve_tool(None, "NAGA", "naga", ("/opt/homebrew/bin/naga", "/usr/local/bin/naga"))
-    return found if found is not None else _ensure_naga_helper()
+    return _resolve_tool(None, "NAGA", "naga", ("/opt/homebrew/bin/naga", "/usr/local/bin/naga"))
 
 
 def _find_dxc() -> tuple[Path | None, Path | None]:
@@ -1962,6 +1197,13 @@ def _read_spv_words(path: Path) -> list[str]:
     return [f"{w}u" for w in struct.unpack(f"<{len(raw) // 4}I", raw)]
 
 
+def _read_spv_hex_words(path: Path) -> list[str]:
+    raw = path.read_bytes()
+    if len(raw) % 4 != 0:
+        raise CompileError(f"{path.name}: SPIR-V byte length {len(raw)} is not a multiple of 4")
+    return [f"0x{w:08x}u" for w in struct.unpack(f"<{len(raw) // 4}I", raw)]
+
+
 def _read_pinned_spv_hash128(root: Path, rel: str, expected_hex: str) -> list[str]:
     p = root / rel
     if not p.is_file():
@@ -2063,9 +1305,8 @@ def _build_external_gpu_sources(
         samples = _env_dir("PORT_TEST_VULKAN_SAMPLES")
         if samples is None:
             raise SkipTest("requires PORT_TEST_VULKAN_SAMPLES (pinned Vulkan-Samples shaders directory)")
-        comp_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_compute.rs"
-        comp_words = _parse_u32_slice_const(comp_rs.read_text(encoding="utf-8"), "COMPUTE")
-        assert comp_words is not None
+        comp_spv = repo_root / "tests/fixtures/dxil-metal/vulkan_compute.spv"
+        comp_words = _read_spv_hex_words(comp_spv)
         part_words = _read_pinned_spv_hash128(
             samples, "compute_nbody/glsl/particle_integrate.comp.spv", "d0105d3f9c19c6842a387cbbcf4587d5"
         )
@@ -2086,15 +1327,15 @@ def _build_external_gpu_sources(
         samples = _env_dir("PORT_TEST_VULKAN_SAMPLES")
         if samples is None:
             raise SkipTest("requires PORT_TEST_VULKAN_SAMPLES (pinned Vulkan-Samples shaders directory)")
-        naga = _find_naga_cli()
-        if naga is None:
+        fix_dir = repo_root / "tests/fixtures/dxil-metal"
+        missing_spv = [spv for _, _, spv in _VULKAN_DIRECT_WGSL if not (fix_dir / spv).is_file()]
+        naga = _find_naga_cli() if missing_spv else None
+        if missing_spv and naga is None:
             raise SkipTest(
-                "requires naga CLI (on PATH or NAGA) to compile WGSL fixtures to SPIR-V "
-                "(or run cargo test -p port-loader --test vulkan_e2e direct::external_whole_programs)"
+                f"missing precompiled SPIR-V fixture(s) {', '.join(missing_spv)} "
+                "and no naga CLI found on PATH or NAGA"
             )
-        comp_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_compute.rs"
-        comp_words = _parse_u32_slice_const(comp_rs.read_text(encoding="utf-8"), "COMPUTE")
-        assert comp_words is not None
+        comp_words = _read_spv_hex_words(fix_dir / "vulkan_compute.spv")
         drv = _find_moltenvk_dylib()
         keep_bound = drv is not None and _dylib_exports_symbol(drv, "_portSetShaderMetadataMVK1")
         lines = ["#define DIRECT_PROGRAMS 1\n#define VERIFY_SAMPLES 1\n"]
@@ -2104,24 +1345,24 @@ def _build_external_gpu_sources(
         for label, stem, hhex in _VULKAN_DIRECT_SAMPLES:
             words = _read_pinned_spv_hash128(samples, f"{stem}.spv", hhex)
             lines.append(f"static const uint32_t {label}_SPV[] = {{{','.join(words)}}};\n")
-        wgsl_sources: list[tuple[str, str]] = [
-            (
-                "PREFIX",
-                "@group(0) @binding(1) var<storage, read_write> mark: u32; "
-                "@compute @workgroup_size(1) fn main() { mark = 0x13579bdfu; }\n",
-            )
-        ]
-        fix_dir = repo_root / "crates/dxil-metal/tests/fixtures"
-        for label, fname in _VULKAN_DIRECT_WGSL:
-            wgsl_sources.append((label, (fix_dir / fname).read_text(encoding="utf-8")))
         with tempfile.TemporaryDirectory(prefix="bgc-naga-") as td:
             tdir = Path(td)
-            for label, wgsl in wgsl_sources:
-                in_p = tdir / f"{label}.wgsl"
-                out_p = tdir / f"{label}.spv"
-                in_p.write_text(wgsl, encoding="utf-8")
-                _compile_checked([str(naga), str(in_p), str(out_p)], tdir, dict(os.environ), f"naga {label}")
-                words = _read_spv_words(out_p)
+            for label, wgsl_name, spv_name in _VULKAN_DIRECT_WGSL:
+                spv_path = fix_dir / spv_name
+                if spv_path.is_file():
+                    words = _read_spv_words(spv_path)
+                else:
+                    assert naga is not None
+                    wgsl = (
+                        _VULKAN_DIRECT_PREFIX_WGSL
+                        if wgsl_name is None
+                        else (fix_dir / wgsl_name).read_text(encoding="utf-8")
+                    )
+                    in_p = tdir / f"{label}.wgsl"
+                    out_p = tdir / f"{label}.spv"
+                    in_p.write_text(wgsl, encoding="utf-8")
+                    _compile_checked([str(naga), str(in_p), str(out_p)], tdir, dict(os.environ), f"naga {label}")
+                    words = _read_spv_words(out_p)
                 lines.append(f"static const uint32_t {label}_SPV[] = {{{','.join(words)}}};\n")
         return "", (("shader_words.h", "".join(lines)),)
 
@@ -2149,8 +1390,10 @@ def _vk_shader_words_header(
     )
 
 
-def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
-    """Discover GPU E2E Win64 guest-PE fixtures from `crates/port-loader/tests/`.
+def discover_gpu_suite(
+    repo_root: Path, tests_dir: Path, manifest: dict[str, Any] | None = None
+) -> list[TestCase]:
+    """Discover GPU E2E Win64 guest-PE fixtures from `tests/guest-corpus/`.
 
     Covers all 40 guest-PE tests across the 43 Rust `#[test]` functions in
     `d3d12_e2e`, `d3d12_advanced_e2e`, `d3d11_e2e` (incl. `input.rs`, `sdl.rs`),
@@ -2167,6 +1410,8 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
     Tests requiring external downloaded files/tools skip honestly with the
     required environment variable rather than failing or faking success.
     """
+    data = _load_manifest(tests_dir) if manifest is None else manifest
+    gpu_sources = data.get("gpu_sources", {})
     cases: list[TestCase] = []
     d3d11_forbidden = (*_METAL_ERROR_MARKERS, "format conversion not implemented")
     d3d10_forbidden = (*_METAL_ERROR_MARKERS, "panicked at", "FAIL line ")
@@ -2182,14 +1427,8 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
             "D3D12_E2E: compute dispatch verified (64/64 float4 exact match)",
             "D3D12_E2E: PASS ALL",
         )
-        d3d12_rs = tests_dir / "d3d12_e2e.rs"
-        if d3d12_rs.is_file():
-            rs_src = d3d12_rs.read_text(encoding="utf-8")
-            calls = find_call_args(rs_src, "run_guest_both_modes")
-            if calls:
-                r_args = split_top_level_commas(calls[0])
-                if len(r_args) >= 4:
-                    markers = tuple(parse_string_slice_expr(r_args[3]))
+        if "d3d12_e2e_markers" in gpu_sources:
+            markers = tuple(gpu_sources["d3d12_e2e_markers"])
         cases.append(
             TestCase(
                 suite="gpu",
@@ -2206,9 +1445,9 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
         )
 
     adv_c = tests_dir / "d3d12/advanced.c"
-    crates_dir = repo_root / "crates"
+    fixtures_dir = repo_root / "tests/fixtures"
     if adv_c.is_file() and all(
-        (crates_dir / krate / "tests/fixtures" / f"{rel}.dxil").is_file()
+        (fixtures_dir / krate / f"{rel}.dxil").is_file()
         for _, krate, rel in _D3D12_ADVANCED_DXIL
     ):
         adv_hdr = _d3d12_advanced_shaders_header(repo_root)
@@ -2249,11 +1488,12 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
 
     # 2. `d3d11_e2e` (existing `stress_4096` + 8 remaining guest-PE tests;
     #    `sparse_translation_matches_the_runtime_root_and_access_plan` is pure Rust).
-    d3d11_rs = tests_dir / "d3d11_e2e.rs"
     d3d11_dir = tests_dir / "d3d11_e2e"
-    if d3d11_rs.is_file():
-        d3d11_consts = _parse_str_consts(d3d11_rs.read_text(encoding="utf-8"))
-        stress_src = d3d11_consts.get("STRESS_GUEST_C_SOURCE")
+    d3d11_stress_rel = gpu_sources.get("d3d11_stress")
+    d3d11_guest_rel = gpu_sources.get("d3d11_guest")
+    if d3d11_stress_rel or d3d11_guest_rel or d3d11_dir.is_dir():
+        stress_p = (tests_dir / d3d11_stress_rel) if d3d11_stress_rel else None
+        stress_src = stress_p.read_text(encoding="utf-8") if (stress_p and stress_p.is_file()) else None
         if stress_src:
             cases.append(
                 TestCase(
@@ -2310,7 +1550,8 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
         else:
             sparse_case = None
 
-        guest_src = d3d11_consts.get("GUEST_C_SOURCE")
+        guest_p = (tests_dir / d3d11_guest_rel) if d3d11_guest_rel else None
+        guest_src = guest_p.read_text(encoding="utf-8") if (guest_p and guest_p.is_file()) else None
         if guest_src:
             vs_prefix = _c_u8_array("kVsScale", scale_vs)
             headless_case: TestCase | None = TestCase(
@@ -2525,17 +1766,28 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
     #    Offline `vulkan_store::rebuild()` replay, `optimize_spirv()` byte
     #    checks, and the Rust CPU Game-of-Life oracle remain in
     #    `cargo test -p port-loader --test vulkan_e2e`.
-    vk_rs = tests_dir / "vulkan_e2e.rs"
     vk_dir = tests_dir / "vulkan"
     vk_compute_h = vk_dir / "compute.h"
-    vk_comp_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_compute.rs"
-    vk_frag_rs = repo_root / "crates/dxil-metal/tests/fixtures/vulkan_fragment.rs"
-    if vk_rs.is_file() and vk_compute_h.is_file() and vk_comp_rs.is_file() and vk_frag_rs.is_file():
-        vk_consts = _parse_str_consts(vk_rs.read_text(encoding="utf-8"))
-        vk_c = vk_consts.get("VULKAN_E2E_C")
-        vk_def = vk_consts.get("VULKAN_DEF")
-        comp_words = _parse_u32_slice_const(vk_comp_rs.read_text(encoding="utf-8"), "COMPUTE")
-        frag_words = _parse_u32_slice_const(vk_frag_rs.read_text(encoding="utf-8"), "FRAGMENT")
+    vk_fix_dir = repo_root / "tests/fixtures/dxil-metal"
+    vk_comp_spv = vk_fix_dir / "vulkan_compute.spv"
+    vk_frag_spv = vk_fix_dir / "vulkan_fragment.spv"
+    vk_c_rel = gpu_sources.get("vulkan_e2e")
+    vk_def_rel = gpu_sources.get("vulkan_def")
+    vk_c_p = (tests_dir / vk_c_rel) if vk_c_rel else None
+    vk_def_p = (tests_dir / vk_def_rel) if vk_def_rel else None
+    if (
+        vk_c_p is not None
+        and vk_c_p.is_file()
+        and vk_def_p is not None
+        and vk_def_p.is_file()
+        and vk_compute_h.is_file()
+        and vk_comp_spv.is_file()
+        and vk_frag_spv.is_file()
+    ):
+        vk_c = vk_c_p.read_text(encoding="utf-8")
+        vk_def = vk_def_p.read_text(encoding="utf-8")
+        comp_words = _read_spv_hex_words(vk_comp_spv)
+        frag_words = _read_spv_hex_words(vk_frag_spv)
         if vk_c and vk_def and comp_words and frag_words:
             compute_h_txt = vk_compute_h.read_text(encoding="utf-8")
             shader_words_h = _vk_shader_words_header(comp_words, frag_words)
@@ -2637,10 +1889,11 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
             vk_resources_h = vk_dir / "resources.h"
             if vk_direct_h.is_file() and vk_resources_h.is_file():
                 direct_skip = samples_skip
-                if direct_skip is None and _find_naga_cli() is None:
+                missing_spv = [spv for _, _, spv in _VULKAN_DIRECT_WGSL if not (vk_fix_dir / spv).is_file()]
+                if direct_skip is None and missing_spv and _find_naga_cli() is None:
                     direct_skip = (
-                        "requires naga CLI (on PATH or NAGA) to compile WGSL fixtures to SPIR-V "
-                        "(or run cargo test -p port-loader --test vulkan_e2e direct::external_whole_programs)"
+                        f"missing precompiled SPIR-V fixture(s) {', '.join(missing_spv)} "
+                        "and no naga CLI found on PATH or NAGA"
                     )
                 cases.append(
                     TestCase(
@@ -2667,7 +1920,7 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
 
             vk_store_compute_h = vk_dir / "store_compute.h"
             vk_store_probe_h = vk_dir / "store_probe.h"
-            vk_volume_rs = vk_dir / "volume.rs"
+            vk_volume_spv = vk_dir / "volume.spv"
             if vk_store_compute_h.is_file() and vk_store_probe_h.is_file():
                 store_hdrs = (
                     ("compute.h", compute_h_txt),
@@ -2691,8 +1944,8 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
                         def_lib=("vulkan-1.def", vk_def),
                     )
 
-                if vk_volume_rs.is_file():
-                    vol_words = _parse_u32_slice_const(vk_volume_rs.read_text(encoding="utf-8"), "VOLUME")
+                if vk_volume_spv.is_file():
+                    vol_words = _read_spv_hex_words(vk_volume_spv)
                     if vol_words:
                         vol_sub = _vk_store_sub(
                             "vk_store_volume",
@@ -3034,125 +2287,17 @@ def discover_gpu_suite(repo_root: Path, tests_dir: Path) -> list[TestCase]:
     return cases
 
 
-def discover_e2e_suite(tests_dir: Path) -> list[TestCase]:
-    """Discover standalone runtime E2E C guest fixtures when their files exist.
+def discover_e2e_suite(
+    tests_dir: Path, manifest: dict[str, Any] | None = None
+) -> list[TestCase]:
+    """Discover runtime E2E C guest fixtures from the manifest and `os_guests/`.
 
-    Note: `create_process_guest.rs` and `run_limits_and_json.rs` currently
-    assemble raw PE bytes inline in Rust; they are included automatically if
-    standalone `.c` counterparts are placed under `crates/port-loader/tests/os_guests/`.
+    Note: `create_process_guest` and `run_limits_and_json` are included
+    automatically if standalone `.c` counterparts are placed under
+    `tests/guest-corpus/os_guests/`.
     """
-    cases: list[TestCase] = []
-
-    fl_rs = tests_dir / "fail_loudly_e2e.rs"
-    if fl_rs.is_file():
-        fl_consts = _parse_str_consts(fl_rs.read_text(encoding="utf-8"))
-        nt_src = fl_consts.get("GUEST_NTSYSCALL_C")
-        if nt_src:
-            cases.append(
-                TestCase(
-                    suite="e2e",
-                    name="fail_loudly_ntsyscall",
-                    full_name="fail_loudly_e2e::fail_loudly_ntsyscall",
-                    exe_stem="ntsyscall_guest",
-                    build_kind="zig_c",
-                    src_inline=nt_src,
-                    libs=("kernel32",),
-                    markers=("NTSYSCALL_E2E: PASS ALL",),
-                )
-            )
-        unimpl_src = fl_consts.get("GUEST_UNIMPL_OP_C")
-        if unimpl_src:
-            cases.append(
-                TestCase(
-                    suite="e2e",
-                    name="fail_loudly_unimpl_op_default",
-                    full_name="fail_loudly_e2e::fail_loudly_unimpl_op_default",
-                    exe_stem="unimpl_op_guest",
-                    build_kind="zig_c",
-                    src_inline=unimpl_src,
-                    libs=("kernel32",),
-                    markers=("UNIMPLEMENTED mnemonic Rdpkru",),
-                    expected_exit_code=86,
-                    allow_forbidden=True,
-                    forbidden_markers=("SURVIVED_UNIMPL_OP",),
-                )
-            )
-            cases.append(
-                TestCase(
-                    suite="e2e",
-                    name="fail_loudly_unimpl_op_opt_out",
-                    full_name="fail_loudly_e2e::fail_loudly_unimpl_op_opt_out",
-                    exe_stem="unimpl_op_guest",
-                    build_kind="zig_c",
-                    src_inline=unimpl_src,
-                    libs=("kernel32",),
-                    markers=("SURVIVED_UNIMPL_OP",),
-                    extra_env=(("PORT_FAIL_ON_UNIMPL_OP", "0"),),
-                    allow_forbidden=True,
-                )
-            )
-        com_src = fl_consts.get("GUEST_COM_TRAP_C")
-        if com_src:
-            cases.append(
-                TestCase(
-                    suite="e2e",
-                    name="fail_loudly_com_trap",
-                    full_name="fail_loudly_e2e::fail_loudly_com_trap",
-                    exe_stem="com_trap_guest",
-                    build_kind="zig_c",
-                    src_inline=com_src,
-                    libs=("dxgi", "ole32", "kernel32", "uuid"),
-                    markers=("UNIMPLEMENTED IDXGIOutput6::GetGammaControlCapabilities",),
-                    expected_exit_code=0x39,
-                    allow_forbidden=True,
-                )
-            )
-
-    sr_rs = tests_dir / "stub_report_e2e.rs"
-    if sr_rs.is_file():
-        sr_consts = _parse_str_consts(sr_rs.read_text(encoding="utf-8"))
-        clean_src = sr_consts.get("CLEAN_WIN32_GUEST_C")
-        if clean_src:
-            cases.append(
-                TestCase(
-                    suite="e2e",
-                    name="stub_report_clean_win32",
-                    full_name="stub_report_e2e::stub_report_clean_win32",
-                    exe_stem="clean_win32_guest",
-                    build_kind="zig_c",
-                    src_inline=clean_src,
-                    libs=("ws2_32", "crypt32", "advapi32", "dbghelp", "user32", "oleaut32", "kernel32"),
-                    markers=("GUEST_WIN32_PASS",),
-                )
-            )
-        stub_src = sr_consts.get("STUB_HITTING_GUEST_C")
-        if stub_src:
-            cases.append(
-                TestCase(
-                    suite="e2e",
-                    name="stub_report_stub_hit",
-                    full_name="stub_report_e2e::stub_report_stub_hit",
-                    exe_stem="stub_hit_guest",
-                    build_kind="zig_c",
-                    src_inline=stub_src,
-                    libs=("ws2_32", "user32", "kernel32"),
-                    markers=("GUEST_STUBS_DONE",),
-                )
-            )
-        cred_src = sr_consts.get("CRED_WRITER_GUEST_C")
-        if cred_src:
-            cases.append(
-                TestCase(
-                    suite="e2e",
-                    name="stub_report_cred_writer",
-                    full_name="stub_report_e2e::stub_report_cred_writer",
-                    exe_stem="cred_writer",
-                    build_kind="zig_c",
-                    src_inline=cred_src,
-                    libs=("advapi32", "crypt32", "kernel32"),
-                    markers=("CRED_WRITER_PASS",),
-                )
-            )
+    data = _load_manifest(tests_dir) if manifest is None else manifest
+    cases = _manifest_cases_for_suite(tests_dir, data, "e2e", False)
 
     for stem in ("create_process_guest", "fail_loudly_e2e", "run_limits_and_json", "stub_report_e2e"):
         cand = tests_dir / "os_guests" / f"{stem}.c"
@@ -3177,21 +2322,22 @@ def discover_e2e_suite(tests_dir: Path) -> list[TestCase]:
 def discover_suites(
     repo_root: Path, selected: tuple[str, ...], wine_extensions: bool
 ) -> list[TestCase]:
-    tests_dir = repo_root / "crates/port-loader/tests"
+    tests_dir = repo_root / "tests/guest-corpus"
+    manifest = _load_manifest(tests_dir) if any(s != "stubs" for s in selected) else None
     out: list[TestCase] = []
     for suite in selected:
         if suite == "os":
-            out.extend(discover_os_suite(tests_dir, wine_extensions))
+            out.extend(discover_os_suite(tests_dir, wine_extensions, manifest))
         elif suite == "stubs":
             out.extend(discover_stubs_suite(repo_root, tests_dir, wine_extensions))
         elif suite == "abi":
-            out.extend(discover_abi_suite(tests_dir))
+            out.extend(discover_abi_suite(tests_dir, manifest))
         elif suite == "wine":
-            out.extend(discover_wine_suite(tests_dir, wine_extensions))
+            out.extend(discover_wine_suite(tests_dir, wine_extensions, manifest))
         elif suite == "gpu":
-            out.extend(discover_gpu_suite(repo_root, tests_dir))
+            out.extend(discover_gpu_suite(repo_root, tests_dir, manifest))
         elif suite == "e2e":
-            out.extend(discover_e2e_suite(tests_dir))
+            out.extend(discover_e2e_suite(tests_dir, manifest))
         else:
             raise ValueError(f"unknown suite: {suite}")
     return out
@@ -5446,8 +4592,8 @@ def _stage_vulkan_shader_kit(
             return None, _ExecFailure("failed", "runtime_error", None, "missing sealed MoltenVK driver and notices", "")
         built_root = tmp_dir / "built-sealed"
         built_root.mkdir(parents=True, exist_ok=True)
-        build_sh = repo_root / "crates/dxil-metal/tools/moltenvk/build.sh"
-        notices_py = repo_root / "crates/dxil-metal/tools/moltenvk/notices.py"
+        build_sh = repo_root / "tools/moltenvk/build.sh"
+        notices_py = repo_root / "tools/moltenvk/notices.py"
         rc, out, err, timed_out = _run_cmd(
             ["/bin/bash", str(build_sh), "--sealed", "--archives", str(archives), "--out", str(built_root)],
             cwd=repo_root, timeout=max(timeout, 600.0),
@@ -6283,7 +5429,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     default_root = Path(__file__).resolve().parent.parent
     default_jobs = min(8, os.cpu_count() or 4)
     p = argparse.ArgumentParser(
-        description="Run Rust's Win64 guest corpus suites against a port-runner binary.",
+        description="Run headless Win64 guest corpus suites against a port-runner binary.",
     )
     p.add_argument(
         "--runner",
@@ -6412,7 +5558,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--timeout must be > 0")
 
     repo_root = args.repo_root.expanduser().resolve()
-    tests_dir = repo_root / "crates/port-loader/tests"
+    tests_dir = repo_root / "tests/guest-corpus"
     if not tests_dir.is_dir():
         print(f"error: tests directory not found: {tests_dir}", file=sys.stderr)
         return 2
@@ -6475,10 +5621,8 @@ def main(argv: list[str] | None = None) -> int:
         "core": check_h,
         "wine": check_h + b"\n" + runtime_h,
     }
-    global _ACTIVE_CACHE_DIR
     cache_dir = args.cache_dir.expanduser().resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    _ACTIVE_CACHE_DIR = cache_dir
     host_cpu = detect_host_cpu()
 
     stop_event = threading.Event()

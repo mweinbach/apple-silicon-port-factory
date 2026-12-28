@@ -1,7 +1,7 @@
 namespace dxil_emit
 
 // Read-only integration test sweeping all 392 tracked `.dxil` fixtures under
-// `../crates/dxil-metal/tests/fixtures/` (85) and `../crates/dxil-metal/src/` (307)
+// `../tests/fixtures/dxil-metal/` (85 top-level/subtrees + 307 `native_dxil/`)
 // through `translate_unoptimized(data, default_config())`.
 //
 // Verifies 0 traps, 0 `Invalid` errors, non-empty MSL 4 output on every `Ok`
@@ -22,8 +22,7 @@ priv fn collect_dxil_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fai
 test "translates all 392 tracked dxil fixtures with zero traps and zero invalid errors" {
     provide { std.sys.SystemFs } {
         let files: Vec<str> = []
-        collect_dxil_files("../crates/dxil-metal/tests/fixtures", mut files)?
-        collect_dxil_files("../crates/dxil-metal/src", mut files)?
+        collect_dxil_files("../tests/fixtures/dxil-metal", mut files)?
         files.sort()
         assert files.len() == 392u64
 
@@ -121,7 +120,7 @@ test "translates all 392 tracked dxil fixtures with zero traps and zero invalid 
         assert unsup_unclassified == 0u64
 
         // Verify `translate_unoptimized_with_root` requires an explicit root signature for resources.
-        let disp = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/dispatch_axis.cs.dxil")?
+        let disp = std.sys.Fs.read("../tests/fixtures/dxil-metal/dispatch_axis.cs.dxil")?
         let opts = shader_types.CompileOptions.default()
         let tgt = shader_types.MetalTarget.macos(26u16, 0u16)
         let no_rs = try translate_unoptimized_with_root(disp, .None, opts, .Strict, tgt, false)
@@ -134,7 +133,7 @@ test "translates all 392 tracked dxil fixtures with zero traps and zero invalid 
         assert with_rs.reflection.function_name == "port_compute"
 
         // Verify fragment fixture reflection & entry name override.
-        let ps_bytes = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/native_graphics.ps.dxil")?
+        let ps_bytes = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_graphics.ps.dxil")?
         let ps_cfg = default_config()
         ps_cfg.function_name = "my_ps"
         ps_cfg.int_rt_mask = 1u8
@@ -154,7 +153,7 @@ test "translates all 392 tracked dxil fixtures with zero traps and zero invalid 
         assert std.text.show(err_i).contains("bad")
 
         // Verify `native_half.dxil` emits typed native 16-bit `half` storage.
-        let nh_bytes = std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/native_half.dxil")?
+        let nh_bytes = std.sys.Fs.read("../tests/fixtures/dxil-metal/native_dxil/native_half.dxil")?
         let nh_em = translate_unoptimized(nh_bytes, default_config())?
         assert nh_em.msl.contains("half")
         assert nh_em.msl.contains("threadgroup half") || nh_em.msl.contains("constant half")
