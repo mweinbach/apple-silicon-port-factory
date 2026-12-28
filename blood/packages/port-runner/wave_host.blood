@@ -15,6 +15,10 @@ namespace port_runner
 
 priv const WAVE_HOST_CTX_CLONE_TRIES: u64 = 4096u64
 priv const WAVE_HOST_WAIT_NS: u64 = 50_000u64
+/// Bounded cross-thread wait timeout for leaf-only `WDIR_SLOT_SHARED_HANDLES`
+/// claims (matching `T4K_SHARED_WAIT_NS` / `T4C_SHARED_TIMEOUT_NS`). Same-thread
+/// re-entrancy still returns `.Reentrant` immediately via `ShardPkgTable.claim`.
+pub const WAVE_SHARED_HANDLES_WAIT_NS: u64 = 5_000_000_000u64
 priv const WAVE_GUEST_PAGE_SIZE: u64 = 0x1000u64
 priv const WAVE_GUEST_PAGE_MASK: u64 = 0xFFFF_FFFF_FFFF_F000u64
 priv const WAVE_GUEST_MIN_ADDR: u64 = 0x10000u64
@@ -38,7 +42,7 @@ priv fn wave_w25_ctx_ref_inc(dh: u64) needs { port_guest_mem.GuestMemSys } {
     let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return }
     defer port_wave_abi.shared_table_release(move sh)
     sh.with { tbl =>
-        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) is .Claimed { lease, value } {
+        if tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, WAVE_SHARED_HANDLES_WAIT_NS) is .Claimed { lease, value } {
             let cur = if value.entries.get_view(WAVE_W25_CTX_REFS_KEY) is .Some(ev) { ev.native_val } else { 0u64 }
             let next = std.u64.saturating_add(cur, 1u64)
             value.entries.insert(
@@ -55,7 +59,7 @@ priv fn wave_w25_ctx_ref_dec_was_last(dh: u64) -> bool needs { port_guest_mem.Gu
     let .Some(sh) = port_wave_abi.shared_table_clone(dh) else { return false }
     defer port_wave_abi.shared_table_release(move sh)
     sh.with { tbl =>
-        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, WAVE_SHARED_HANDLES_WAIT_NS) {
             .Claimed { lease, value } => {
                 let cur = if value.entries.get_view(WAVE_W25_CTX_REFS_KEY) is .Some(ev) { ev.native_val } else { 0u64 }
                 let was_last = if cur <= 1u64 {
@@ -90,7 +94,7 @@ priv fn wave_w25_slot_get_or_init<T: std.Portable + std.Storable>(
     defer port_wave_abi.shared_table_release(move sh)
     let key = wave_w25_slot_key(slot)
     sh.with { tbl =>
-        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, WAVE_SHARED_HANDLES_WAIT_NS) {
             .Claimed { lease, value } => {
                 let out: Option<u64> = if value.entries.get_view(key) is .Some(ev) && ev.native_val != 0u64 {
                     .Some(ev.native_val)
@@ -130,7 +134,7 @@ priv fn wave_w25_slot_take<T: std.Storable>(
     defer port_wave_abi.shared_table_release(move sh)
     let key = wave_w25_slot_key(slot)
     let bh: u64 = sh.with { tbl =>
-        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, 0u64) {
+        match tbl.claim<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, WAVE_SHARED_HANDLES_WAIT_NS) {
             .Claimed { lease, value } => {
                 let prev = if value.entries.remove(key) is .Some(ev) { ev.native_val } else { 0u64 }
                 tbl.release<WaveSharedHandleTable>(WDIR_SLOT_SHARED_HANDLES, move lease, move value)
@@ -666,8 +670,11 @@ priv fn wave_op_preserves_last_error(op: u32, subop: u64) -> bool {
             || (subop >= 33u64 && subop <= 78u64)
         port_wave_abi.WAVE_OP_AUDIO_MMDEV_OP => subop >= 20u64 && subop <= 61u64
         port_wave_abi.WAVE_OP_MF_MEDIA_OP => subop >= 10u64 && subop <= 32u64
-        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP => subop == 0u64 || (subop >= 20u64 && subop <= 65u64)
-        port_wave_abi.WAVE_OP_STEAM_EOS_OP => subop >= 100u64 && subop <= 104u64
+        port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP => subop == 0u64
+            || (subop >= 20u64 && subop <= 65u64)
+            || (subop >= 70u64 && subop <= 79u64)
+        port_wave_abi.WAVE_OP_STEAM_EOS_OP => (subop >= 100u64 && subop <= 104u64)
+            || (subop >= 110u64 && subop <= 112u64)
         port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION => subop >= 30u64 && subop <= 33u64
         port_wave_abi.WAVE_OP_SHARD_PEER_CALL => subop == 0u64
             || subop == 1u64
@@ -700,6 +707,8 @@ priv fn wave_host_entry_inner(
     RunnerNetMibFfi,
     RunnerCupsFfi,
     RunnerMwPcapFfi,
+    RunnerFfmpegFfi,
+    RunnerDotnetFfi,
     WaveShardFfi,
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
@@ -843,6 +852,8 @@ priv fn runner_wave_host_callback(
         RunnerNetMibFfi,
         RunnerCupsFfi,
         RunnerMwPcapFfi,
+        RunnerFfmpegFfi,
+        RunnerDotnetFfi,
         WaveShardFfi,
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,

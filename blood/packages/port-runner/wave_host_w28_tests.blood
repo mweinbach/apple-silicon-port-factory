@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit tests for Wave 28 opt-in FFmpeg (`0x1605` subops `70..=79`),
+/// opt-in hostfxr/Mono (`0x1604` subops `110..=112`), and shared-handle wait
+/// wiring in `port-runner`.
+namespace port_runner
+
+priv const W28_FF_ENV: str = "PORT_FFMPEG_LIB_DIR"
+priv const W28_HOSTFXR_ENV: str = "PORT_HOSTFXR_PATH"
+priv const W28_HOSTFXR_ALT_ENV: str = "AW2_HOSTFXR_PATH"
+priv const W28_MONO_ENV: str = "PORT_MONO_PATH"
+priv const W28_MONO_ALT_ENV: str = "AW2_MONO_PATH"
+priv const W28_OPT_NONE: u32 = 0xFFFF_FFFFu32
+priv const W28_HR_E_INVALIDARG: i32 = -2147024809i32 // 0x80070057
+priv const W28_HR_MF_E_INVALIDMEDIATYPE: i32 = -1072875852i32 // 0xC00D36B4
+
+priv fn w28_restore_env(name: str, orig: Option<str>) needs { win32_vulkan.MoltenVkSys } {
+    match orig {
+        .Some(v) => { let _ = win32_vulkan.mvk_set_process_env(name, v) }
+        .None => { let _ = win32_vulkan.mvk_unset_process_env(name) }
+    }
+}
+
+priv fn w28_call_bufs8(
+    op: u32,
+    subop: u64,
+    args: [u64; 8],
+    in_buf: [u8],
+    mut out_buf: [u8],
+) -> (i32, port_wave_abi.WaveHostRep) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let req = port_wave_abi.WaveHostReq.for_op(op)
+    req.subop = subop
+    req.a0 = args[0]
+    req.a1 = args[1]
+    req.a2 = args[2]
+    req.a3 = args[3]
+    req.a4 = args[4]
+    req.a5 = args[5]
+    req.a6 = args[6]
+    req.a7 = args[7]
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_buf, mut out_buf)
+    (rc, rep)
+}
+
+priv fn w28_assert_ff_unavailable(sentinel: u32) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let ds = port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP
+    let unavail = port_wave_abi.WAVE_HOST_UNAVAILABLE
+    win32_rt_base.tls_set_last_error(sentinel)
+    let (r_open, rep_open) = wave_test_call_op(ds, 70u64, 16u64, 16u64, 0u64, 0u64)
+    assert r_open == unavail && rep_open.win32_err == sentinel
+    assert win32_rt_base.tls_get_last_error() == sentinel
+
+    let (r_avail, rep_avail) = wave_test_call_op(ds, 75u64, 0u64, 0u64, 0u64, 0u64)
+    assert r_avail == unavail && rep_avail.win32_err == sentinel
+    assert win32_rt_base.tls_get_last_error() == sentinel
+
+    let a_wma: [u64; 8] = [
+        0x0161u64 | (2u64 << 16u32),
+        44_100u64,
+        16_000u64,
+        2973u64 | (16u64 << 16u32),
+        0x0001u64 | (16u64 << 16u32),
+        0u64,
+        0u64,
+        0u64,
+    ]
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    let (r_wo, rep_wo) = w28_call_bufs8(ds, 76u64, a_wma, empty_in, mut empty_out)
+    assert r_wo == unavail && rep_wo.win32_err == sentinel
+    assert win32_rt_base.tls_get_last_error() == sentinel
+}
+
+priv fn w28_push_lp32(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn w28_push_opt_lp32(mut b: std.bytes.Bytes, s_opt: Option<str>) {
+    match s_opt {
+        .Some(s) => w28_push_lp32(mut b, s)
+        .None => b.push_u32_le(W28_OPT_NONE)
+    }
+}
+
+priv fn w28_encode_hostfxr_main(args: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(args.len().to_u32())
+    for i in 0u64..args.len() {
+        w28_push_lp32(mut b, args[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn w28_encode_hostfxr_startupinfo(
+    args: [str],
+    host_path: Option<str>,
+    dotnet_root: Option<str>,
+    app_path: Option<str>,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(args.len().to_u32())
+    for i in 0u64..args.len() {
+        w28_push_lp32(mut b, args[i])
+    }
+    w28_push_opt_lp32(mut b, host_path)
+    w28_push_opt_lp32(mut b, dotnet_root)
+    w28_push_opt_lp32(mut b, app_path)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "w28_ffmpeg_opt_fail_closed_and_gpl_reject" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        RunnerFfmpegFfi,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        assert WAVE_SHARED_HANDLES_WAIT_NS == 5_000_000_000u64
+        assert port_wave_abi.WAVE_OP_COUNT == 184u32
+        for sub in 70u64..=79u64 {
+            assert wave_op_preserves_last_error(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, sub)
+        }
+        assert !wave_op_preserves_last_error(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 69u64)
+        assert !wave_op_preserves_last_error(port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP, 80u64)
+        for sub in 110u64..=112u64 {
+            assert wave_op_preserves_last_error(port_wave_abi.WAVE_OP_STEAM_EOS_OP, sub)
+        }
+        assert !wave_op_preserves_last_error(port_wave_abi.WAVE_OP_STEAM_EOS_OP, 109u64)
+        assert !wave_op_preserves_last_error(port_wave_abi.WAVE_OP_STEAM_EOS_OP, 113u64)
+
+        let orig_ff = std.sys.Env.var(W28_FF_ENV)
+        defer w28_restore_env(W28_FF_ENV, orig_ff)
+
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w28-ff-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let scope = shard_table_direct_handle(shards)
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer {
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        // Unset -> fail closed.
+        assert win32_vulkan.mvk_unset_process_env(W28_FF_ENV)
+        w28_assert_ff_unavailable(0x2801u32)
+
+        // Empty -> fail closed.
+        assert win32_vulkan.mvk_set_process_env(W28_FF_ENV, "")
+        w28_assert_ff_unavailable(0x2802u32)
+
+        // Relative path -> fail closed.
+        assert win32_vulkan.mvk_set_process_env(W28_FF_ENV, "relative/ffmpeg/lib")
+        w28_assert_ff_unavailable(0x2803u32)
+
+        // Missing directory -> fail closed.
+        assert win32_vulkan.mvk_set_process_env(W28_FF_ENV, "/nonexistent/aspf-w28-ffmpeg-lib")
+        w28_assert_ff_unavailable(0x2804u32)
+
+        // GPL Homebrew directory -> rejected with WAVE_HOST_UNAVAILABLE.
+        assert win32_vulkan.mvk_set_process_env(W28_FF_ENV, "/opt/homebrew/lib")
+        w28_assert_ff_unavailable(0x2805u32)
+
+        // Refcount helper and scope clear behave cleanly with 0 and nested refs.
+        assert !wave_w25_ctx_ref_dec_was_last(0u64)
+        wave_w25_ctx_ref_inc(scope)
+        assert !wave_w25_ctx_ref_dec_was_last(scope)
+        wave_host_clear_ffmpeg_scope(0u64)
+        wave_host_clear_ffmpeg_scope(scope)
+    }
+}
+
+test "w28_ffmpeg_opt_live_iv50_and_wma" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        RunnerFfmpegFfi,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        // Unconditional wire-contract checks before gating live decode on `PORT_FFMPEG_LIB_DIR`.
+        let ds = port_wave_abi.WAVE_OP_DSTORAGE_CODEC_OP
+        assert WAVE_FFMPEG_SUBOP_MIN == 70u64 && WAVE_FFMPEG_SUBOP_MAX == 79u64
+        assert wave_op_preserves_last_error(ds, 70u64) && wave_op_preserves_last_error(ds, 79u64)
+        let env_dir = std.sys.Env.var(W28_FF_ENV)
+        let .Some(ff_dir) = env_dir else {
+            // Confirm `WMA_AVAILABLE` fails closed when `PORT_FFMPEG_LIB_DIR` is unset.
+            let dummy_in: [u8; 1] = [0u8]
+            let dummy_out: [u8; 1] = [0u8]
+            let rep_u64: [u64; 6] = [0u64; 6]
+            assert RunnerFfmpegFfi.dispatch(0u64, 75u32, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, dummy_in, 0u32, mut dummy_out, 0u32, mut rep_u64) == port_wave_abi.WAVE_HOST_UNAVAILABLE
+            return
+        }
+        if ff_dir.is_empty() { return }
+
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w28-live-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let scope = shard_table_direct_handle(shards)
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer {
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        let ok = port_wave_abi.WAVE_HOST_OK
+        let sentinel: u32 = 0x2810u32
+        win32_rt_base.tls_set_last_error(sentinel)
+
+        // 1. WMA availability probe.
+        let (r_av, rep_av) = wave_test_call_op(ds, 75u64, 0u64, 0u64, 0u64, 0u64)
+        assert r_av == ok && rep_av.r0 == 1u64 && rep_av.ntstatus == 0i32
+        assert rep_av.win32_err == sentinel
+
+        // 2. IV50 29-byte 16x16 intra frame (all Y/U/V == 128).
+        let (r_io, rep_io) = wave_test_call_op(ds, 70u64, 32u64, 16u64, 0u64, 0u64)
+        assert r_io == ok && rep_io.ntstatus == 0i32 && rep_io.r0 != 0u64
+        let iv_h = rep_io.r0
+
+        let frame: [u8; 29] = [
+            0x1fu8, 0u8, 0u8, 0x78u8, 8u8, 0u8, 1u8, 0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            2u8, 14u8, 0u8, 0u8, 0u8, 2u8, 14u8, 0u8, 0u8, 0u8, 2u8, 14u8, 0u8, 0u8,
+        ]
+        let empty_in: [u8; 0] = []
+        let empty_out: [u8; 0] = []
+        let (r_sub, rep_sub) = wave_test_call_bufs(ds, 71u64, 0u16, iv_h, 1u64, 1234u64, 0u64, frame, mut empty_out)
+        assert r_sub == ok && rep_sub.ntstatus == 0i32
+        assert rep_sub.r0 == 1u64 && rep_sub.r1 == 16u64 && rep_sub.r2 == 16u64
+
+        // Render across all 9 IV50 output layouts: (kind, av_fmt, stride, row, total, is_yuv).
+        let layouts: [(u64, u64, u64, u64, u64, bool); 9] = [
+            (0u64, 0u64, 16u64, 16u64, 384u64, true),
+            (1u64, 1u64, 32u64, 32u64, 512u64, true),
+            (2u64, 7u64, 16u64, 16u64, 384u64, true),
+            (3u64, 23u64, 16u64, 16u64, 384u64, true),
+            (4u64, 121u64, 64u64, 64u64, 1024u64, false),
+            (5u64, 3u64, 48u64, 48u64, 768u64, false),
+            (6u64, 37u64, 32u64, 32u64, 512u64, false),
+            (7u64, 39u64, 32u64, 32u64, 512u64, false),
+            (8u64, 20u64, 16u64, 16u64, 256u64, false),
+        ]
+        for i in 0u64..9u64 {
+            let (kind, av_fmt, stride, row, total, is_yuv) = layouts[i]
+            let px = Vec.zeroed_u8(total)
+            let a_rd: [u64; 8] = [iv_h, 16u64, 16u64, av_fmt, kind, stride, row, total]
+            let (rr, repr) = w28_call_bufs8(ds, 72u64, a_rd, empty_in, mut px.view_of_mut())
+            assert rr == ok && repr.ntstatus == 0i32 && repr.out_len.to_u64() == total
+            assert repr.win32_err == sentinel
+            if is_yuv {
+                for j in 0u64..total {
+                    assert px[j] == 128u8
+                }
+            } else {
+                let any_nz = for j in 0u64..total {
+                    if px[j] != 0u8 { break true }
+                } else {
+                    false
+                }
+                assert any_nz
+            }
+        }
+
+        // Negative-stride RGB24 render (-52, 832 bytes).
+        let neg_stride = (-52i32).cast_unsigned().to_u64()
+        let rgb_flip = Vec.zeroed_u8(832u64)
+        let a_flip: [u64; 8] = [iv_h, 16u64, 16u64, 3u64, 5u64, neg_stride, 48u64, 832u64]
+        let (rf, repf) = w28_call_bufs8(ds, 72u64, a_flip, empty_in, mut rgb_flip.view_of_mut())
+        assert rf == ok && repf.ntstatus == 0i32 && repf.out_len == 832u32
+
+        // Spill round-trip via subop 79 when initial output buffer is too small.
+        let tiny = Vec.zeroed_u8(64u64)
+        let a_sp: [u64; 8] = [iv_h, 16u64, 16u64, 0u64, 0u64, 16u64, 16u64, 384u64]
+        let (rsp, repsp) = w28_call_bufs8(ds, 72u64, a_sp, empty_in, mut tiny.view_of_mut())
+        assert rsp == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+        assert repsp.out_len == 384u32 && repsp.r3 != 0u64
+        let drained = Vec.zeroed_u8(384u64)
+        let (rsd, repsd) = wave_test_call_bufs(ds, 79u64, 0u16, repsp.r3, 0u64, 0u64, 0u64, empty_in, mut drained.view_of_mut())
+        assert rsd == ok && repsd.out_len == 384u32 && repsd.r1 == 0u64
+        for j in 0u64..384u64 {
+            assert drained[j] == 128u8
+        }
+
+        // Consume, empty reject, corrupt reject, close, and stale-handle reject.
+        assert wave_test_call_op(ds, 73u64, iv_h, 0u64, 0u64, 0u64).0 == ok
+        let (r_emp, rep_emp) = wave_test_call_bufs(ds, 71u64, 0u16, iv_h, 0u64, 0u64, 0u64, empty_in, mut empty_out)
+        assert r_emp == ok && rep_emp.ntstatus == W28_HR_E_INVALIDARG
+        let bad_pkt: [u8; 20] = [0u8; 20]
+        let (r_bad, rep_bad) = wave_test_call_bufs(ds, 71u64, 0u16, iv_h, 0u64, 0u64, 0u64, bad_pkt, mut empty_out)
+        assert r_bad == ok && rep_bad.ntstatus < 0i32
+        assert wave_test_call_op(ds, 74u64, iv_h, 0u64, 0u64, 0u64).0 == ok
+        assert wave_test_call_bufs(ds, 71u64, 0u16, iv_h, 0u64, 0u64, 0u64, frame, mut empty_out).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+
+        // Scope clear retires still-open handles for `scope`.
+        let (r_io2, rep_io2) = wave_test_call_op(ds, 70u64, 16u64, 16u64, 0u64, 0u64)
+        assert r_io2 == ok && rep_io2.r0 != 0u64
+        wave_host_clear_ffmpeg_scope(scope)
+        assert wave_test_call_bufs(ds, 71u64, 0u16, rep_io2.r0, 0u64, 0u64, 0u64, frame, mut empty_out).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+
+        // 3. WMA open / invalid tag / empty-packet reject / drain / close.
+        let a_wbad: [u64; 8] = [
+            0x9999u64 | (2u64 << 16u32),
+            44_100u64,
+            16_000u64,
+            2973u64 | (16u64 << 16u32),
+            0x0001u64 | (16u64 << 16u32),
+            0u64,
+            0u64,
+            0u64,
+        ]
+        let (r_wb, rep_wb) = w28_call_bufs8(ds, 76u64, a_wbad, empty_in, mut empty_out)
+        assert r_wb == ok && rep_wb.ntstatus == W28_HR_MF_E_INVALIDMEDIATYPE
+
+        let wma_extra_v1: [u8; 4] = [0u8; 4]
+        let wma_extra_v2: [u8; 10] = [0u8; 10]
+        let wma_extra_pro: [u8; 18] = [
+            16u8, 0u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        for tag in [0x0160u64, 0x0161u64, 0x0162u64, 0x0163u64] {
+            let a_wo: [u64; 8] = [
+                tag | (2u64 << 16u32),
+                44_100u64,
+                16_000u64,
+                2973u64 | (16u64 << 16u32),
+                0x0001u64 | (16u64 << 16u32),
+                0u64,
+                0u64,
+                0u64,
+            ]
+            let extra: [u8] = if tag == 0x0160u64 {
+                wma_extra_v1
+            } else if tag == 0x0161u64 {
+                wma_extra_v2
+            } else {
+                wma_extra_pro
+            }
+            let (r_wo, rep_wo) = w28_call_bufs8(ds, 76u64, a_wo, extra, mut empty_out)
+            assert r_wo == ok && rep_wo.ntstatus == 0i32 && rep_wo.r0 != 0u64
+            let wh = rep_wo.r0
+            let (r_we, rep_we) = wave_test_call_bufs(ds, 77u64, 0u16, wh, 1u64, 0u64, 0u64, empty_in, mut empty_out)
+            assert r_we == ok && rep_we.ntstatus == W28_HR_E_INVALIDARG
+            let (r_wd, rep_wd) = wave_test_call_bufs(ds, 77u64, 0u16, wh, 0u64, 0u64, 0u64, empty_in, mut empty_out)
+            assert r_wd == ok && rep_wd.ntstatus == 0i32 && (rep_wd.r0 & 1u64) == 0u64
+            assert wave_test_call_op(ds, 78u64, wh, 0u64, 0u64, 0u64).0 == ok
+            assert wave_test_call_bufs(ds, 77u64, 0u16, wh, 0u64, 0u64, 0u64, empty_in, mut empty_out).0 == port_wave_abi.WAVE_HOST_NOT_FOUND
+        }
+        assert win32_rt_base.tls_get_last_error() == sentinel
+    }
+}
+
+test "w28_dotnet_opt_fail_closed_and_mock" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        RunnerDotnetFfi,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let orig_fxr = std.sys.Env.var(W28_HOSTFXR_ENV)
+        let orig_fxr_alt = std.sys.Env.var(W28_HOSTFXR_ALT_ENV)
+        let orig_mono = std.sys.Env.var(W28_MONO_ENV)
+        let orig_mono_alt = std.sys.Env.var(W28_MONO_ALT_ENV)
+        defer {
+            w28_restore_env(W28_HOSTFXR_ENV, orig_fxr)
+            w28_restore_env(W28_HOSTFXR_ALT_ENV, orig_fxr_alt)
+            w28_restore_env(W28_MONO_ENV, orig_mono)
+            w28_restore_env(W28_MONO_ALT_ENV, orig_mono_alt)
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w28-dn-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false; return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer {
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        let op = port_wave_abi.WAVE_OP_STEAM_EOS_OP
+        let ok = port_wave_abi.WAVE_HOST_OK
+        let unavail = port_wave_abi.WAVE_HOST_UNAVAILABLE
+        let sentinel: u32 = 0x2820u32
+        let empty_args: [str; 0] = []
+        let empty_main = w28_encode_hostfxr_main(empty_args)
+        let empty_si = w28_encode_hostfxr_startupinfo(empty_args, .None, .None, .None)
+        let empty_out: [u8; 0] = []
+
+        // 1. Unset -> fail closed (112 clear with a0=0 stays OK/0 without dlopen).
+        assert win32_vulkan.mvk_unset_process_env(W28_HOSTFXR_ENV)
+        assert win32_vulkan.mvk_unset_process_env(W28_HOSTFXR_ALT_ENV)
+        assert win32_vulkan.mvk_unset_process_env(W28_MONO_ENV)
+        assert win32_vulkan.mvk_unset_process_env(W28_MONO_ALT_ENV)
+        win32_rt_base.tls_set_last_error(sentinel)
+
+        let (r0, rep0) = wave_test_call_bufs(op, 110u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_main.view_of(), mut empty_out)
+        assert r0 == unavail && rep0.win32_err == sentinel
+        let (r1, rep1) = wave_test_call_bufs(op, 111u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_si.view_of(), mut empty_out)
+        assert r1 == unavail && rep1.win32_err == sentinel
+        let (r2c, rep2c) = wave_test_call_op(op, 112u64, 0u64, 0u64, 0u64, 0u64)
+        assert r2c == ok && rep2c.r0 == 0u64 && rep2c.win32_err == sentinel
+        let (r2s, rep2s) = wave_test_call_op(op, 112u64, 0xDEAD_BEEFu64, 0u64, 0u64, 0u64)
+        assert r2s == unavail && rep2s.win32_err == sentinel
+
+        // Relative and missing paths -> fail closed.
+        assert win32_vulkan.mvk_set_process_env(W28_HOSTFXR_ENV, "relative/libhostfxr.dylib")
+        assert win32_vulkan.mvk_set_process_env(W28_MONO_ENV, "relative/libmonobdwgc-2.0.dylib")
+        assert wave_test_call_bufs(op, 110u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_main.view_of(), mut empty_out).0 == unavail
+        assert wave_test_call_bufs(op, 111u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_si.view_of(), mut empty_out).0 == unavail
+        assert wave_test_call_op(op, 112u64, 0xDEAD_BEEFu64, 0u64, 0u64, 0u64).0 == unavail
+
+        assert win32_vulkan.mvk_set_process_env(W28_HOSTFXR_ENV, "/nonexistent/aspf-w28-libhostfxr.dylib")
+        assert wave_test_call_bufs(op, 110u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_main.view_of(), mut empty_out).0 == unavail
+
+        // Truncated/non-empty invalid wire payloads.
+        let short_in: [u8; 2] = [0u8, 0u8]
+        assert wave_test_call_bufs(op, 110u64, 0u16, 0u64, 0u64, 0u64, 0u64, short_in, mut empty_out).0 == port_wave_abi.WAVE_HOST_INVALID_ARG
+        assert wave_test_call_bufs(op, 112u64, 0u16, 0u64, 0u64, 0u64, 0u64, short_in, mut empty_out).0 == port_wave_abi.WAVE_HOST_INVALID_ARG
+
+        // 2. Live mock dylib checks when `PORT_HOSTFXR_PATH` / `PORT_MONO_PATH` are supplied.
+        if orig_fxr is .Some(fxr_path) && !fxr_path.is_empty() {
+            assert win32_vulkan.mvk_set_process_env(W28_HOSTFXR_ENV, fxr_path)
+            let main_args: [str; 2] = ["--info", "C:\\Windows\\app.dll"]
+            let main_wire = w28_encode_hostfxr_main(main_args)
+            let (rm, repm) = wave_test_call_bufs(op, 110u64, 0u16, 0u64, 0u64, 0u64, 0u64, main_wire.view_of(), mut empty_out)
+            assert rm == ok && repm.r0 == 42u64 && repm.win32_err == sentinel
+
+            let si_args: [str; 1] = ["-v"]
+            let si_wire = w28_encode_hostfxr_startupinfo(
+                si_args,
+                .None,
+                .Some("/opt/dotnet"),
+                .Some("C:\\app\\demo.dll"),
+            )
+            let (rsi, repsi) = wave_test_call_bufs(op, 111u64, 0u16, 0u64, 0u64, 0u64, 0u64, si_wire.view_of(), mut empty_out)
+            assert rsi == ok && repsi.r0 == 0x8000_8083u64 && repsi.win32_err == sentinel
+        }
+
+        if orig_mono is .Some(mono_path) && !mono_path.is_empty() {
+            assert win32_vulkan.mvk_set_process_env(W28_MONO_ENV, mono_path)
+            // Dummy Win64 VA `0xDEAD_BEEF` must never be invoked; bridge installs safe AAPCS64 trampoline.
+            let (rm_set, repm_set) = wave_test_call_op(op, 112u64, 0xDEAD_BEEFu64, 0u64, 0u64, 0u64)
+            assert rm_set == ok && repm_set.r0 == 1u64 && repm_set.win32_err == sentinel
+
+            // Clearing passes NULL cleanly to the loaded Mono dylib.
+            let (rm_clr, repm_clr) = wave_test_call_op(op, 112u64, 0u64, 0u64, 0u64, 0u64)
+            assert rm_clr == ok && repm_clr.r0 == 1u64 && repm_clr.win32_err == sentinel
+        }
+
+        assert win32_rt_base.tls_get_last_error() == sentinel
+    }
+}
