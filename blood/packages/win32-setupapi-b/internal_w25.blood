@@ -46,7 +46,7 @@ priv fn w25_enum_device_info(
     set_h: u64,
     index: u32,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(data_va, DEV_DATA_SIZE.to_u64(), true)
         || (guest_rd_u32(data_va) ?? 0u32) != DEV_DATA_SIZE
     {
@@ -79,7 +79,7 @@ priv fn w25_get_device_instance_id(
     cap: u32,
     req_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = match dev_lookup_entry(st, set_h, data_va, false) {
         .Ok(v) => move v
         .Err(er) => return cm_setup_error(er)
@@ -93,7 +93,7 @@ priv fn w25_write_prop_setup(
     cap: u32,
     req_va: u64,
     val: Option<PropVal>,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if (ty_va != 0u64 && !accessible(ty_va, 4u64, true))
         || (req_va != 0u64 && !accessible(req_va, 4u64, true))
         || (out_va == 0u64 && cap != 0u32)
@@ -123,7 +123,7 @@ priv fn w25_get_device_reg_prop(
     cap: u32,
     req_va: u64,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = match dev_lookup_entry(st, set_h, data_va, false) {
         .Ok(v) => move v
         .Err(er) => return cm_setup_error(er)
@@ -141,7 +141,7 @@ priv fn w25_get_device_prop_w(
     cap: u32,
     req_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return cm_setup_error(ERROR_INVALID_FLAGS) }
     let e = match dev_lookup_entry(st, set_h, data_va, false) {
         .Ok(v) => move v
@@ -170,7 +170,7 @@ priv fn w25_open_dev_reg_key(
     profile: u32,
     key_type: u32,
     sam: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = match dev_lookup_entry(st, set_h, data_va, false) {
         .Ok(v) => move v
         .Err(er) => return reg_setup_key_ret(.Err(er))
@@ -202,7 +202,7 @@ priv fn w25_enum_device_interfaces(
     guid_va: u64,
     index: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(want_guid) = guest_rd_guid(guid_va) else { return cm_setup_error(ERROR_INVALID_PARAMETER) }
     if !accessible(out_va, DEV_DATA_SIZE.to_u64(), true)
         || (guest_rd_u32(out_va) ?? 0u32) != DEV_DATA_SIZE
@@ -248,7 +248,7 @@ priv fn w25_get_device_interface_detail(
     req_va: u64,
     dev_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = match dev_lookup_entry(st, set_h, ifd_va, true) {
         .Ok(v) => move v
         .Err(er) => return cm_setup_error(er)
@@ -294,6 +294,7 @@ priv fn w25_get_device_interface_detail(
 priv fn w25_cm_get_parent(st: SetupApiBState, out_va: u64, node: u32, flags: u32) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !accessible(out_va, 4u64, true) { return CR_INVALID_POINTER }
     if flags != 0u32 { return CR_INVALID_FLAG }
@@ -309,7 +310,7 @@ priv fn dispatch_internal_w25(
     mut st: SetupApiBState,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !is_internal_w25_va(va) { return .None }
     let slot = (va - INTERNAL_W25_BASE) / DISPATCH_STRIDE
     match slot {
@@ -327,8 +328,8 @@ priv fn dispatch_internal_w25(
         11u64 => .Some(op_cm_locate_devnode(st, a.rcx, a.rdx, low_u32(a.r8), false).to_u64())
         12u64 => .Some(op_cm_locate_devnode(st, a.rcx, a.rdx, low_u32(a.r8), true).to_u64())
         13u64 => .Some(op_cm_get_device_id_size(st, a.rcx, low_u32(a.rdx), low_u32(a.r8)).to_u64())
-        14u64 => .Some(op_cm_get_device_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), false).to_u64())
-        15u64 => .Some(op_cm_get_device_id(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), true).to_u64())
+        14u64 => .Some(op_cm_get_device_id_io(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), false).to_u64())
+        15u64 => .Some(op_cm_get_device_id_io(st, low_u32(a.rcx), a.rdx, low_u32(a.r8), low_u32(a.r9), true).to_u64())
         16u64 => .Some(op_cm_get_devnode_property(st, low_u32(a.rcx), a.rdx, a.r8, a.r9, win64_arg(a, 4u64), low_u32(win64_arg(a, 5u64))).to_u64())
         17u64 => .Some(bool_rax(op_setup_di_class_name_from_guid_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, 0u64, 0u64, false)))
         18u64 => .Some(bool_rax(op_setup_di_class_name_from_guid_ex(a.rcx, a.rdx, low_u32(a.r8), a.r9, 0u64, 0u64, true)))

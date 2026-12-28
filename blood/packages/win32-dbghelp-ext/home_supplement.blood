@@ -39,7 +39,7 @@ priv fn set_home_impl(
     process: u64,
     dir_va: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let _ = session_search_path(st, process)?
     let requested = if dir_va == 0u64 { SYSTEM_DIR.clone() } else { unit_input(dir_va, wide)? }
     let name = absolute_local(requested)?
@@ -70,7 +70,7 @@ priv fn get_home_impl(
     dir_va: u64,
     cap_units: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let home_raw = match DbghelpExtHost.get_env(ENV_HOME) {
         .Some(v) => if v.is_empty() { SYSTEM_DIR.clone() } else { v }
         .None => SYSTEM_DIR.clone()
@@ -91,16 +91,16 @@ priv fn get_home_impl(
     dir_va
 }
 
-pub fn sym_get_home_directory(kind: u32, dir: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_home_directory(kind: u32, dir: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try get_home_impl(kind, dir, cap, false))
 }
-pub fn sym_get_home_directory_w(kind: u32, dir: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_home_directory_w(kind: u32, dir: u64, cap: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try get_home_impl(kind, dir, cap, true))
 }
-pub fn sym_set_home_directory(mut st: DbghelpExtState, proc: u64, dir: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_set_home_directory(mut st: DbghelpExtState, proc: u64, dir: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try set_home_impl(mut st, proc, dir, false))
 }
-pub fn sym_set_home_directory_w(mut st: DbghelpExtState, proc: u64, dir: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_set_home_directory_w(mut st: DbghelpExtState, proc: u64, dir: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try set_home_impl(mut st, proc, dir, true))
 }
 
@@ -192,16 +192,16 @@ priv fn is_store_impl(
     process: u64,
     path_va: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if process != 0u64 { let _ = session_search_path(st, process)? }
     let p = unit_read(path_va, MAX_SEARCH_PATH, wide)?
     check_store_path(p)?
 }
 
-pub fn sym_srv_is_store(st: DbghelpExtState, proc: u64, path: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_is_store(st: DbghelpExtState, proc: u64, path: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try is_store_impl(st, proc, path, false))
 }
-pub fn sym_srv_is_store_w(st: DbghelpExtState, proc: u64, path: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_is_store_w(st: DbghelpExtState, proc: u64, path: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try is_store_impl(st, proc, path, true))
 }
 
@@ -362,7 +362,7 @@ priv fn sym_get_symbol_file_impl(
     full_va: u64,
     full_cap: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if sym_va == 0u64 || full_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     if full_cap < MAX_PATH_LEN || sym_cap == 0u64 { fail dbg_err(ERROR_INSUFFICIENT_BUFFER) }
     let search = local_search_path(st, process, unit_read(search_va, MAX_SEARCH_PATH, wide)?)?
@@ -382,10 +382,10 @@ priv fn sym_get_symbol_file_impl(
     let _ = guest_write_bytes(full_va, pb)
 }
 
-pub fn sym_get_symbol_file(st: DbghelpExtState, p: u64, s: u64, img: u64, k: u32, sym: u64, sc: u64, full: u64, fc: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_symbol_file(st: DbghelpExtState, p: u64, s: u64, img: u64, k: u32, sym: u64, sc: u64, full: u64, fc: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_symbol_file_impl(st, p, s, img, k, sym, sc, full, fc, false))
 }
-pub fn sym_get_symbol_file_w(st: DbghelpExtState, p: u64, s: u64, img: u64, k: u32, sym: u64, sc: u64, full: u64, fc: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_symbol_file_w(st: DbghelpExtState, p: u64, s: u64, img: u64, k: u32, sym: u64, sc: u64, full: u64, fc: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_symbol_file_impl(st, p, s, img, k, sym, sc, full, fc, true))
 }
 
@@ -405,7 +405,7 @@ priv fn srv_search_path(
     process: u64,
     path_va: u64,
     wide: bool,
-) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let cur = session_search_path(st, process)?
     if path_va == 0u64 { cur } else { unit_read(path_va, MAX_SEARCH_PATH, wide)? }
 }
@@ -422,7 +422,7 @@ priv fn srv_return_str(
     mut st: DbghelpExtState,
     res: Result<str, DbgErr>,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let text = match res {
         .Ok(s) => s
         .Err(e) => {
@@ -448,7 +448,7 @@ priv fn srv_delta_impl(
     file1_va: u64,
     file2_va: u64,
     wide: bool,
-) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let search = srv_search_path(st, process, path_va, wide)?
     let ext = unit_input(kind_va, wide)?
     srv_component(ext)?
@@ -468,7 +468,7 @@ priv fn srv_supplement_impl(
     node_va: u64,
     file_va: u64,
     wide: bool,
-) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let search = srv_search_path(st, process, path_va, wide)?
     let node = unit_input(node_va, wide)?
     let file = unit_input(file_va, wide)?
@@ -503,7 +503,7 @@ priv fn srv_publish_impl(
     source_va: u64,
     flags: u32,
     wide: bool,
-) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let search = srv_search_path(st, process, path_va, wide)?
     let supported = if has_node {
         SYMSRV_COMPRESS
@@ -561,27 +561,27 @@ priv fn srv_publish_impl(
     output
 }
 
-pub fn sym_srv_delta_name(mut st: DbghelpExtState, p: u64, sp: u64, k: u64, f1: u64, f2: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_delta_name(mut st: DbghelpExtState, p: u64, sp: u64, k: u64, f1: u64, f2: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     srv_return_str(mut st, try srv_delta_impl(st, p, sp, k, f1, f2, false), false)
 }
-pub fn sym_srv_delta_name_w(mut st: DbghelpExtState, p: u64, sp: u64, k: u64, f1: u64, f2: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_delta_name_w(mut st: DbghelpExtState, p: u64, sp: u64, k: u64, f1: u64, f2: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     srv_return_str(mut st, try srv_delta_impl(st, p, sp, k, f1, f2, true), true)
 }
-pub fn sym_srv_get_supplement(mut st: DbghelpExtState, p: u64, sp: u64, n: u64, f: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_get_supplement(mut st: DbghelpExtState, p: u64, sp: u64, n: u64, f: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     srv_return_str(mut st, try srv_supplement_impl(st, p, sp, n, f, false), false)
 }
-pub fn sym_srv_get_supplement_w(mut st: DbghelpExtState, p: u64, sp: u64, n: u64, f: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_get_supplement_w(mut st: DbghelpExtState, p: u64, sp: u64, n: u64, f: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     srv_return_str(mut st, try srv_supplement_impl(st, p, sp, n, f, true), true)
 }
-pub fn sym_srv_store_file(mut st: DbghelpExtState, p: u64, sp: u64, src: u64, fl: u32) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_store_file(mut st: DbghelpExtState, p: u64, sp: u64, src: u64, fl: u32) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     srv_return_str(mut st, try srv_publish_impl(st, p, sp, false, 0u64, src, fl, false), false)
 }
-pub fn sym_srv_store_file_w(mut st: DbghelpExtState, p: u64, sp: u64, src: u64, fl: u32) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_store_file_w(mut st: DbghelpExtState, p: u64, sp: u64, src: u64, fl: u32) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     srv_return_str(mut st, try srv_publish_impl(st, p, sp, false, 0u64, src, fl, true), true)
 }
-pub fn sym_srv_store_supplement(mut st: DbghelpExtState, p: u64, sp: u64, n: u64, src: u64, fl: u32) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_store_supplement(mut st: DbghelpExtState, p: u64, sp: u64, n: u64, src: u64, fl: u32) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     srv_return_str(mut st, try srv_publish_impl(st, p, sp, true, n, src, fl, false), false)
 }
-pub fn sym_srv_store_supplement_w(mut st: DbghelpExtState, p: u64, sp: u64, n: u64, src: u64, fl: u32) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_srv_store_supplement_w(mut st: DbghelpExtState, p: u64, sp: u64, n: u64, src: u64, fl: u32) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     srv_return_str(mut st, try srv_publish_impl(st, p, sp, true, n, src, fl, true), true)
 }

@@ -13,7 +13,8 @@ namespace win32_t3_diag_wmi_2
 // EVT_LOGIN_CLASS
 
 priv fn evt_create_render_context(mut state: DiagWmi2State, count: u32, paths_ptr: u64, flags: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if flags > EVT_RENDER_CONTEXT_USER || (flags == EVT_RENDER_CONTEXT_VALUES && count > 0u32 && paths_ptr == 0u64) {
         set_last_err(ERR_INVALID_PARAMETER)
@@ -39,7 +40,7 @@ priv fn evt_render(
     buf: u64,
     used: u64,
     prop_count: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if used == 0u64 || prop_count == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     if flags == EVT_RENDER_EVENT_XML || flags == EVT_RENDER_BOOKMARK {
         let .Some(fid) = evt_decode_handle(h_frag) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
@@ -141,7 +142,7 @@ priv fn evt_open_publisher_metadata(
     _log_path: u64,
     locale: u32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pub_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
     let pub_id = read_wstr_lossy(pub_ptr, EVT_MAX_WSTR)
     if pub_id.is_empty() { set_last_err(ERR_EVT_PUBLISHER_METADATA_NOT_FOUND); return 0u64 }
@@ -166,7 +167,7 @@ priv fn evt_get_publisher_metadata_property(
     buf_size: u32,
     buf: u64,
     used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32 || used == 0u64 || (buf_size > 0u32 && buf == 0u64) {
         set_last_err(ERR_INVALID_PARAMETER); return 0u32
     }
@@ -210,7 +211,7 @@ priv fn evt_subscribe(
     _ctx: u64,
     callback: u64,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let valid = EVT_SUBSCRIBE_ORIGIN_MASK | EVT_SUBSCRIBE_TOLERATE_QUERY_ERRORS | EVT_SUBSCRIBE_STRICT
     if (signal_event == 0u64 && callback == 0u64)
         || (signal_event != 0u64 && callback != 0u64)
@@ -301,7 +302,8 @@ priv fn evt_export_log_str(state: DiagWmi2State, session: u64, ch: str, target: 
 }
 
 priv fn evt_export_log(state: DiagWmi2State, session: u64, path_ptr: u64, _q: u64, target_ptr: u64, _flags: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if path_ptr == 0u64 || target_ptr == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     evt_export_log_str(state, session, read_wstr_lossy(path_ptr, EVT_MAX_WSTR), read_wstr_lossy(target_ptr, EVT_MAX_WSTR))
@@ -322,7 +324,8 @@ priv fn evt_clear_log_str(mut state: DiagWmi2State, session: u64, ch: str, targe
 }
 
 priv fn evt_clear_log(mut state: DiagWmi2State, session: u64, ch_ptr: u64, target_ptr: u64, flags: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if ch_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let ch = read_wstr_lossy(ch_ptr, EVT_MAX_WSTR)
@@ -331,7 +334,8 @@ priv fn evt_clear_log(mut state: DiagWmi2State, session: u64, ch_ptr: u64, targe
 }
 
 priv fn evt_open_log(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if path_ptr == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
     let s = read_wstr_lossy(path_ptr, EVT_MAX_WSTR)
@@ -341,7 +345,8 @@ priv fn evt_open_log(mut state: DiagWmi2State, session: u64, path_ptr: u64, flag
 }
 
 priv fn evt_get_log_info(state: DiagWmi2State, h_log: u64, prop_id: u32, buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if used == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let .Some(id) = evt_decode_handle(h_log) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
@@ -363,7 +368,7 @@ priv fn evt_get_log_info(state: DiagWmi2State, h_log: u64, prop_id: u32, buf_siz
     }
 }
 
-priv fn evt_create_bookmark(mut state: DiagWmi2State, xml_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn evt_create_bookmark(mut state: DiagWmi2State, xml_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let xml = if xml_ptr == 0u64 { "<BookmarkList></BookmarkList>" } else { read_wstr_lossy(xml_ptr, EVT_MAX_WSTR) }
     evt_alloc_handle(mut state.evt, .Bookmark { xml })
 }
@@ -420,7 +425,8 @@ priv fn evt_open_publisher_enum(mut state: DiagWmi2State, session: u64, flags: u
 }
 
 priv fn evt_next_publisher_id(mut state: DiagWmi2State, h_enum: u64, buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if used == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let .Some(id) = evt_decode_handle(h_enum) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
@@ -447,7 +453,7 @@ priv fn evt_next_publisher_id(mut state: DiagWmi2State, h_enum: u64, buf_size: u
     }
 }
 
-priv fn evt_get_extended_status(buf_size: u32, buf: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn evt_get_extended_status(buf_size: u32, buf: u64, used: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if used == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     guest_wr_u32(used, 1u32)
     if buf == 0u64 || buf_size < 1u32 { set_last_err(ERR_INSUFFICIENT_BUFFER); return 0u32 }
@@ -456,7 +462,8 @@ priv fn evt_get_extended_status(buf_size: u32, buf: u64, used: u64) -> u32 needs
 }
 
 priv fn evt_get_event_info(state: DiagWmi2State, h_ev: u64, prop_id: u32, buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if used == 0u64 || (buf_size > 0u32 && buf == 0u64) { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let .Some(id) = evt_decode_handle(h_ev) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
@@ -469,7 +476,8 @@ priv fn evt_get_event_info(state: DiagWmi2State, h_ev: u64, prop_id: u32, buf_si
 }
 
 priv fn evt_get_query_info(state: DiagWmi2State, h_q: u64, prop_id: u32, buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if used == 0u64 || (buf_size > 0u32 && buf == 0u64) { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let .Some(id) = evt_decode_handle(h_q) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
@@ -496,7 +504,7 @@ priv fn evt_format_message(
     buf_size: u32,
     buf: u64,
     used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if used == 0u64 || (buf_size > 0u32 && buf == 0u64) || (val_count > 0u32 && vals_ptr == 0u64) || flags < 1u32 || flags > 9u32 {
         set_last_err(ERR_INVALID_PARAMETER); return 0u32
     }
@@ -573,7 +581,8 @@ priv fn evt_format_message(
 }
 
 priv fn evt_get_object_array_size(state: DiagWmi2State, h_arr: u64, out_ptr: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if out_ptr == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let .Some(id) = evt_decode_handle(h_arr) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
@@ -595,7 +604,7 @@ priv fn evt_get_object_array_property(
     buf_size: u32,
     buf: u64,
     used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32 || used == 0u64 || (buf_size > 0u32 && buf == 0u64) {
         set_last_err(ERR_INVALID_PARAMETER); return 0u32
     }
@@ -665,7 +674,7 @@ priv fn evt_get_event_metadata_property(
     buf_size: u32,
     buf: u64,
     used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32 || used == 0u64 || (buf_size > 0u32 && buf == 0u64) {
         set_last_err(ERR_INVALID_PARAMETER); return 0u32
     }

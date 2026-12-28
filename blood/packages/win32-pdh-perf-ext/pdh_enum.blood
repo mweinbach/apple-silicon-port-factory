@@ -81,7 +81,7 @@ priv fn lookup_live_object(name: str) -> LiveObject needs { PdhPerfExtHost } fai
     }
 }
 
-priv fn check_capacity(out: u64, len_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys } fails { PdhError } {
+priv fn check_capacity(out: u64, len_ptr: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { PdhError } {
     if len_ptr == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
     let n = rd_u32(len_ptr).to_u64()
     if n > 0u64 && out == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
@@ -93,7 +93,7 @@ priv fn deliver_multisz(
     len_ptr: u64,
     items: [str],
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let avail = try { check_capacity(out, len_ptr)? } catch { PdhError.Code(e) => return e }
     if wide {
         let u = encode_multisz_wide(items)
@@ -149,7 +149,7 @@ priv fn resolve_enum_source(
     source_arg: u64,
     by_handle: bool,
     wide: bool,
-) -> (PdhSource, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+) -> (PdhSource, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { PdhError } {
     if by_handle {
         (pdh_source_lookup(st, source_arg)?, false)
     } else {
@@ -165,7 +165,7 @@ priv fn pdh_enum_machines(
     len_ptr: u64,
     by_handle: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
         PdhError.Code(e) => return e
     }
@@ -234,7 +234,7 @@ priv fn pdh_enum_objects(
     detail: u32,
     by_handle: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
         PdhError.Code(e) => return e
     }
@@ -344,7 +344,7 @@ priv fn pdh_enum_object_items(
     flags: u32,
     by_handle: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
         PdhError.Code(e) => return e
     }
@@ -368,7 +368,7 @@ priv fn pdh_enum_object_items_inner(
     detail: u32,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if src.is_live() {
         if pdh_read_unit_opt(machine_ptr, wide) is .Some(m) {
             if !pdh_is_local_machine(trim_start_byte(m, 92u8)) { return PDH_CSTATUS_NO_MACHINE }
@@ -596,7 +596,7 @@ priv fn pdh_expand_wildcard_path(
     flags: u32,
     by_handle: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
         PdhError.Code(e) => return e
     }
@@ -627,7 +627,7 @@ priv fn pdh_get_default_perf_object(
     len_ptr: u64,
     by_handle: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
         PdhError.Code(e) => return e
     }
@@ -663,7 +663,7 @@ priv fn pdh_get_default_perf_counter(
     len_ptr: u64,
     by_handle: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let (src, owned) = try { resolve_enum_source(mut st, source_arg, by_handle, wide)? } catch {
         PdhError.Code(e) => return e
     }

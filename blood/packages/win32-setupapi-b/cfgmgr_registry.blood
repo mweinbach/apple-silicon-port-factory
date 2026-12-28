@@ -122,7 +122,7 @@ pub fn op_cm_open_class_key(
     disp: u32,
     out_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if name_va != 0u64 { return CR_INVALID_DATA }
     let .Ok(g) = dev_opt_class(class_va) else { return CR_INVALID_POINTER }
     if !accessible(out_va, 8u64, true) { return CR_INVALID_POINTER }
@@ -138,6 +138,7 @@ pub fn op_cm_open_class_key(
 pub fn op_setup_di_open_class_reg_key(class_va: u64, access: u32, flags: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let cm_flags = if flags == 1u32 { 0u32 } else if flags == 2u32 { 1u32 } else {
         return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER))
@@ -207,7 +208,7 @@ pub fn op_cm_open_devnode_key(
     disp: u32,
     out_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(out_va, 8u64, true) { return CR_INVALID_POINTER }
     let .Some(e) = cm_device(st, node) else { return CR_NO_SUCH_DEVNODE }
     match reg_open_node(st, e, access, profile, disp, flags) {
@@ -228,7 +229,7 @@ priv fn reg_open_setup_node(
     kind: u32,
     access: u32,
     disp: u32,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = dev_lookup_entry(st, set_h, data, false)?
     let sf = if scope == 1u32 { 0u32 } else if scope == 2u32 { CM_REGISTRY_CONFIG } else {
         return .Err(ERROR_INVALID_FLAGS)
@@ -262,7 +263,7 @@ pub fn op_setup_di_create_dev_reg_key(
     kind: u32,
     inf_h: u64,
     section_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if reg_check_no_inf(inf_h, section_va) is .Err(e) { return reg_setup_key_ret(.Err(e)) }
     reg_setup_key_ret(reg_open_setup_node(st, set_h, data, scope, profile, kind, KEY_READ_WRITE, REG_DISP_OPEN_ALWAYS))
 }
@@ -286,6 +287,7 @@ priv fn reg_ensure_interface_parameters(st: SetupApiBState, e: DevEntryKind) -> 
 priv fn reg_resolve_iface(st: SetupApiBState, path_va: u64, wide: bool) -> Result<DevEntryKind, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let .Ok(.Some(p)) = guest_opt_text(path_va, wide) else { return .Err(CR_INVALID_POINTER) }
     if !p.starts_with("\\\\?\\") || !p.contains("#") { return .Err(CR_INVALID_DATA) }
@@ -303,7 +305,7 @@ pub fn op_cm_open_device_interface_key(
     out_va: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(out_va, 8u64, true) { return CR_INVALID_POINTER }
     if flags != 0u32 { return CR_INVALID_FLAG }
     let e = match reg_resolve_iface(st, path_va, wide) { .Ok(v) => move v, .Err(cr) => return cr }
@@ -323,7 +325,7 @@ pub fn op_setup_di_open_device_interface_reg_key(
     data: u64,
     reserved: u32,
     access: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER)) }
     let e = match dev_lookup_entry(st, set_h, data, true) { .Ok(v) => move v, .Err(er) => return reg_setup_key_ret(.Err(er)) }
     let p = match reg_parameter_path(st, e, true) { .Ok(v) => move v, .Err(cr) => return reg_setup_key_ret(.Err(reg_setup_status(cr))) }
@@ -341,7 +343,7 @@ pub fn op_setup_di_create_device_interface_reg_key(
     access: u32,
     inf_h: u64,
     section_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if reg_check_no_inf(inf_h, section_va) is .Err(er) { return reg_setup_key_ret(.Err(er)) }
     if reserved != 0u32 { return reg_setup_key_ret(.Err(ERROR_INVALID_PARAMETER)) }
     let e = match dev_lookup_entry(st, set_h, data, true) { .Ok(v) => move v, .Err(er) => return reg_setup_key_ret(.Err(er)) }
@@ -375,6 +377,7 @@ pub fn op_cm_delete_devnode_key(st: SetupApiBState, node: u32, profile: u32, fla
 pub fn op_cm_delete_device_interface_key(st: SetupApiBState, path_va: u64, flags: u32, wide: bool) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     match reg_resolve_iface(st, path_va, wide) {
@@ -390,7 +393,7 @@ pub fn op_setup_di_delete_dev_reg_key(
     scope: u32,
     profile: u32,
     kind: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = match dev_lookup_entry(st, set_h, data, false) { .Ok(v) => move v, .Err(er) => return cm_setup_error(er) }
     if (scope != 1u32 && scope != 2u32) || (kind != 1u32 && kind != DIREG_DRV && kind != 4u32) {
         return cm_setup_error(ERROR_INVALID_FLAGS)
@@ -405,7 +408,7 @@ pub fn op_setup_di_delete_device_interface_reg_key(
     set_h: u64,
     data: u64,
     reserved: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return cm_setup_error(ERROR_INVALID_PARAMETER) }
     match dev_lookup_entry(st, set_h, data, true) {
         .Ok(e) => cm_setup_result(reg_delete_parameters(st, e, true))
@@ -628,6 +631,7 @@ priv fn reg_setup_classes_visible(flags: u32) -> Result<Vec<port_bytes.Guid>, u3
 priv fn reg_cm_output(ty_va: u64, out: u64, size_va: u64, move res: Result<PropVal, u32>) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let cap = guest_rd_u32(size_va) ?? 0u32
     match res {
@@ -651,7 +655,7 @@ pub fn op_cm_get_class_registry_property(
     flags: u32,
     machine: u64,
     ansi: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !cm_local_machine(st, machine) { return CR_CALL_NOT_IMPLEMENTED }
     if flags != 0u32 { return CR_INVALID_FLAG }
     let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
@@ -683,7 +687,7 @@ pub fn op_setup_di_get_class_registry_property_w(
     req_va: u64,
     machine: u64,
     reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !cm_local_setup(machine, reserved) { return WIN32_FALSE }
     if class_va == 0u64 { return cm_setup_error(ERROR_INVALID_PARAMETER) }
     if req_va != 0u64 && !accessible(req_va, 4u64, true) { return cm_setup_error(ERROR_INVALID_PARAMETER) }
@@ -752,7 +756,7 @@ pub fn op_cm_get_devnode_custom_property(
     size_va: u64,
     flags: u32,
     ansi: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(e) = cm_device(st, node) else { return CR_NO_SUCH_DEVNODE }
     if (flags & not32(1u32)) != 0u32 { return CR_INVALID_FLAG }
     let .Ok(.Some(nm)) = guest_opt_text(name_va, !ansi) else { return CR_INVALID_POINTER }
@@ -773,7 +777,7 @@ pub fn op_setup_di_get_custom_device_property(
     cap: u32,
     req_va: u64,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = match dev_lookup_entry(st, set_h, data, false) { .Ok(v) => move v, .Err(er) => return cm_setup_error(er) }
     if name_va == 0u64 { return cm_setup_error(ERROR_INVALID_PARAMETER) }
     if req_va != 0u64 && !accessible(req_va, 4u64, true) { return cm_setup_error(ERROR_INVALID_PARAMETER) }
@@ -807,7 +811,7 @@ pub fn op_cm_set_class_registry_property(
     flags: u32,
     machine: u64,
     ansi: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !cm_local_machine(st, machine) { return CR_CALL_NOT_IMPLEMENTED }
     if flags != 0u32 { return CR_INVALID_FLAG }
     let .Some(cls) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
@@ -853,6 +857,7 @@ pub fn op_cm_set_class_registry_property(
 pub fn op_cm_delete_class_key(class_va: u64, flags: u32) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if (flags & not32(3u32)) != 0u32 { return CR_INVALID_FLAG }
     let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }

@@ -102,7 +102,7 @@ priv fn wd_dec_active(mut state: DiagWmi3State) {
     }
 }
 
-priv fn wd_disp_stub(slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn wd_disp_stub(slot: u64, a: Win64Args) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match slot {
         3u64 => { // GetTypeInfoCount
             if a.rdx == 0u64 { return hresult_to_rax(E_POINTER) }
@@ -142,7 +142,8 @@ priv fn wd_create_security(mut state: DiagWmi3State) -> u64 needs { port_guest_m
 }
 
 priv fn wd_dispatch_sec(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
@@ -219,7 +220,8 @@ priv fn wd_create_enum_var(mut state: DiagWmi3State, move items: Vec<u64>) -> u6
 }
 
 priv fn wd_dispatch_enum_var(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -314,7 +316,8 @@ priv fn wd_dispatch_enum_var(mut state: DiagWmi3State, slot: u64, a: Win64Args) 
 // ---------------------------------------------------------------------------
 
 priv fn wd_create_property(mut state: DiagWmi3State, wbem_obj: u64, name: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     com_call_add_ref(mut state, wbem_obj)
     let p = alloc_com_obj(mut state, VT_WD_PROP)
@@ -328,7 +331,8 @@ priv fn wd_create_property(mut state: DiagWmi3State, wbem_obj: u64, name: str) -
 }
 
 priv fn wd_dispatch_prop(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
@@ -442,7 +446,8 @@ priv fn wd_dispatch_prop(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u
 }
 
 priv fn wd_fetch_prop_names(mut state: DiagWmi3State, wbem_obj: u64) -> Vec<str> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let sa_va = priv_alloc_zero(mut state, 8u64)
     let args: [u64; 4] = [0u64, 0x40u64, 0u64, sa_va]
@@ -471,7 +476,8 @@ priv fn wd_fetch_prop_names(mut state: DiagWmi3State, wbem_obj: u64) -> Vec<str>
 }
 
 priv fn wd_create_prop_set(mut state: DiagWmi3State, wbem_obj: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     com_call_add_ref(mut state, wbem_obj)
     let p = alloc_com_obj(mut state, VT_WD_PSET)
@@ -485,7 +491,8 @@ priv fn wd_create_prop_set(mut state: DiagWmi3State, wbem_obj: u64) -> u64 needs
 }
 
 priv fn wd_dispatch_pset(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
@@ -566,7 +573,8 @@ priv fn wd_dispatch_pset(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u
 // ---------------------------------------------------------------------------
 
 priv fn wd_create_object(mut state: DiagWmi3State, wbem_obj: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     com_call_add_ref(mut state, wbem_obj)
     let p = alloc_com_obj(mut state, VT_WD_OBJ)
@@ -580,7 +588,8 @@ priv fn wd_create_object(mut state: DiagWmi3State, wbem_obj: u64) -> u64 needs {
 }
 
 priv fn wd_dispatch_obj(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }
@@ -669,7 +678,8 @@ priv fn wd_dispatch_obj(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn wd_drain_enum_to_oset(mut state: DiagWmi3State, enum_wbem: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let objects: Vec<u64> = []
     let scratch = priv_alloc_zero(mut state, 16u64)
@@ -700,7 +710,8 @@ priv fn wd_drain_enum_to_oset(mut state: DiagWmi3State, enum_wbem: u64) -> u64 n
 }
 
 priv fn wd_dispatch_oset(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if slot >= 3u64 && slot <= 6u64 { return wd_disp_stub(slot, a) }

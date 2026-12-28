@@ -278,7 +278,7 @@ priv fn unw_live_read(
     limit: u32,
     rva: u32,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(addr) = checked_add64(base, rva.to_u64()) else { fail dbg_err(ERROR_BAD_EXE_FORMAT) }
     if rva > limit || len > (limit - rva).to_u64() || is_inaccessible(addr, len, false) {
         fail dbg_err(ERROR_BAD_EXE_FORMAT)
@@ -292,7 +292,7 @@ priv fn unw_lookup_live(
     pc: u64,
     base: u64,
     limit: u32,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(hrf) = lookup_rf_no_callbacks(st, pc) else { fail dbg_err(ERROR_NOT_FOUND) }
     if hrf.image_base != base { fail dbg_err(ERROR_NOT_FOUND) }
     let rf = pe_image.RuntimeFunction {
@@ -329,7 +329,7 @@ priv fn sym_get_unwind_info_impl(
     address: u64,
     buffer_va: u64,
     size_va: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if size_va == 0u64
         || is_inaccessible(size_va, 4u64, false)
         || is_inaccessible(size_va, 4u64, true)
@@ -378,6 +378,6 @@ pub fn sym_get_unwind_info(
     address: u64,
     buffer_va: u64,
     size_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_unwind_info_impl(st, process, address, buffer_va, size_va))
 }

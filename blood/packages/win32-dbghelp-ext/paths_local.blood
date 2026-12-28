@@ -231,7 +231,7 @@ priv fn identity_requested(
     three: u32,
     flags: u32,
     needed: bool,
-) -> Option<FileIdentity> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Option<FileIdentity> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if flags != 0u32 && flags != SSRVOPT_DWORD && flags != SSRVOPT_DWORDPTR && flags != SSRVOPT_GUIDPTR {
         fail dbg_err(ERROR_INVALID_PARAMETER)
     }
@@ -368,7 +368,7 @@ priv fn symbol_candidates(
 
 priv fn make_sure_dir_impl(
     name_va: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let raw = unit_input(name_va, false)?
     if str_rfind_sep(raw) is .Some(last) {
         let dir = absolute_local(str_slice(raw, 0u64, last + 1u64))?
@@ -382,7 +382,7 @@ priv fn make_sure_dir_impl(
 /// `BOOL MakeSureDirectoryPathExists(PCSTR DirPath)`.
 pub fn make_sure_directory_path_exists(
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try make_sure_dir_impl(name_va))
 }
 
@@ -400,7 +400,7 @@ priv fn walk_tree(
     callback: u64,
     context: u64,
     wide: bool,
-) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if process != 0u64 && cancel_symbol_search(mut st, process, dir) {
         fail dbg_err(ERROR_CANCELLED)
     }
@@ -461,7 +461,7 @@ priv fn tree_search_impl(
     context: u64,
     output_required: bool,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if output_required && out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     check_optional_callback(callback)?
     if process != 0u64 { let _ = session_search_path(st, process)? }
@@ -479,19 +479,19 @@ priv fn tree_search_impl(
     if !found { fail dbg_err(ERROR_FILE_NOT_FOUND) }
 }
 
-pub fn search_tree_for_file(mut st: DbghelpExtState, root: u64, file: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn search_tree_for_file(mut st: DbghelpExtState, root: u64, file: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try tree_search_impl(mut st, 0u64, root, file, out, 0u64, 0u64, true, false))
 }
 
-pub fn search_tree_for_file_w(mut st: DbghelpExtState, root: u64, file: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn search_tree_for_file_w(mut st: DbghelpExtState, root: u64, file: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try tree_search_impl(mut st, 0u64, root, file, out, 0u64, 0u64, true, true))
 }
 
-pub fn enum_dir_tree(mut st: DbghelpExtState, proc: u64, root: u64, file: u64, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn enum_dir_tree(mut st: DbghelpExtState, proc: u64, root: u64, file: u64, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try tree_search_impl(mut st, proc, root, file, out, cb, ctx, false, false))
 }
 
-pub fn enum_dir_tree_w(mut st: DbghelpExtState, proc: u64, root: u64, file: u64, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn enum_dir_tree_w(mut st: DbghelpExtState, proc: u64, root: u64, file: u64, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try tree_search_impl(mut st, proc, root, file, out, cb, ctx, false, true))
 }
 
@@ -512,7 +512,7 @@ priv fn find_in_path_impl(
     callback: u64,
     context: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     check_optional_callback(callback)?
     let session = session_search_path(st, process)?
@@ -573,19 +573,19 @@ priv fn find_in_path_impl(
     fail dbg_err(failure)
 }
 
-pub fn sym_find_file_in_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_find_file_in_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try find_in_path_impl(mut st, p, s, f, id, two, three, fl, out, cb, ctx, false))
 }
 
-pub fn sym_find_file_in_path_w(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_find_file_in_path_w(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64, cb: u64, ctx: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try find_in_path_impl(mut st, p, s, f, id, two, three, fl, out, cb, ctx, true))
 }
 
-pub fn find_file_in_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn find_file_in_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, id: u64, two: u32, three: u32, fl: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_find_file_in_path(mut st, p, s, f, id, two, three, fl, out, 0u64, 0u64)
 }
 
-pub fn find_file_in_search_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, one: u32, two: u32, three: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn find_file_in_search_path(mut st: DbghelpExtState, p: u64, s: u64, f: u64, one: u32, two: u32, three: u32, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     find_file_in_path(mut st, p, s, f, one.to_u64(), two, three, SSRVOPT_DWORD, out)
 }
 
@@ -604,7 +604,7 @@ priv fn open_checked(
     callback: u64,
     context: u64,
     wide: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     check_local(path, FS_CHECK_FILE)?
     let encoded = unit_output_path(path, wide)?
     let opened = DbghelpExtHost.fs_open_read(path)
@@ -651,7 +651,7 @@ priv fn find_open_impl(
     callback: u64,
     context: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     check_optional_callback(callback)?
     let paths = if use_session {
@@ -741,33 +741,33 @@ priv fn find_open_impl(
     fail dbg_err(failure)
 }
 
-pub fn find_executable_image(mut st: DbghelpExtState, name: u64, paths: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn find_executable_image(mut st: DbghelpExtState, name: u64, paths: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     find_executable_image_ex(mut st, name, paths, out, 0u64, 0u64)
 }
-pub fn find_executable_image_ex(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn find_executable_image_ex(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_IMAGE, false, paths, name, out, cb, ctx, false))
 }
-pub fn find_executable_image_ex_w(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn find_executable_image_ex_w(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_IMAGE, false, paths, name, out, cb, ctx, true))
 }
-pub fn sym_find_executable_image(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_find_executable_image(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_IMAGE, true, proc, name, out, cb, ctx, false))
 }
-pub fn sym_find_executable_image_w(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_find_executable_image_w(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_IMAGE, true, proc, name, out, cb, ctx, true))
 }
-pub fn find_debug_info_file(mut st: DbghelpExtState, name: u64, paths: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn find_debug_info_file(mut st: DbghelpExtState, name: u64, paths: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_DEBUG, false, paths, name, out, 0u64, 0u64, false))
 }
-pub fn find_debug_info_file_ex(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn find_debug_info_file_ex(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_DEBUG_EX, false, paths, name, out, cb, ctx, false))
 }
-pub fn find_debug_info_file_ex_w(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn find_debug_info_file_ex_w(mut st: DbghelpExtState, name: u64, paths: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_DEBUG_EX, false, paths, name, out, cb, ctx, true))
 }
-pub fn sym_find_debug_info_file(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_find_debug_info_file(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_DEBUG_EX, true, proc, name, out, cb, ctx, false))
 }
-pub fn sym_find_debug_info_file_w(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_find_debug_info_file_w(mut st: DbghelpExtState, proc: u64, name: u64, out: u64, cb: u64, ctx: u64) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try find_open_impl(mut st, SEARCH_DEBUG_EX, true, proc, name, out, cb, ctx, true))
 }

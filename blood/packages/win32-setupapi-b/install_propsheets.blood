@@ -96,6 +96,7 @@ priv fn ins_field_bytes(value: [u16], units: u64, wide: bool) -> Result<Vec<u8>,
 priv fn ins_check_params(va: u64, wide: bool, write: bool) -> Result<(), u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let expected: u64 = if wide { 584u64 } else { 320u64 }
@@ -123,6 +124,7 @@ priv fn ins_text_size(func: u32, wide: bool) -> u64 {
 priv fn ins_read_class_params(va: u64, size: u64, wide: bool) -> Result<ClassParams, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if size < INS_CLASS_HEADER || !accessible(va, INS_CLASS_HEADER, false)
         || (guest_rd_u32(va) ?? 0u32) != INS_CLASS_HEADER.to_u32()
@@ -183,6 +185,7 @@ priv fn ins_class_bytes(cp: ClassParams, wide: bool) -> Result<Vec<u8>, u32> {
 priv fn ins_apply_get(p: InstallParams, out: u64, wide: bool) -> Result<(), u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let _ = ins_check_params(out, wide, true)?
     let path = ins_field_bytes(p.driver_path.view_of(), INS_PATH_UNITS, wide)?
@@ -201,6 +204,7 @@ priv fn ins_apply_get(p: InstallParams, out: u64, wide: bool) -> Result<(), u32>
 priv fn ins_apply_set(mut p: InstallParams, input: u64, wide: bool) -> Result<(), u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let _ = ins_check_params(input, wide, false)?
     let flags = guest_rd_u32(input + 4u64) ?? 0u32
@@ -226,7 +230,7 @@ pub fn op_setup_di_get_device_install_params(
     data: u64,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     if data == 0u64 {
         return dev_finish(ins_apply_get(list.install, out, wide))
@@ -246,7 +250,7 @@ pub fn SetupApiBState.set_driver_ro_flags(
     data: u64,
     ro_flags: u32,
     ro_flags_ex: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.remove(set_h) else { return 0i32 }
     let ok = if data == 0u64 {
         list.install.flags = (list.install.flags & not32(0x430u32)) | (ro_flags & 0x430u32)
@@ -272,7 +276,7 @@ pub fn op_setup_di_set_device_install_params(
     data: u64,
     input: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     let res: Result<(), u32> = if data == 0u64 {
         ins_apply_set(mut list.install, input, wide)
@@ -291,7 +295,7 @@ priv fn ins_apply_set_class(
     input: u64,
     size: u32,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if input == 0u64 {
         if size != 0u32 { return .Err(ERROR_INVALID_PARAMETER) }
         p.class_params = .None
@@ -310,7 +314,7 @@ priv fn ins_apply_get_class(
     size: u32,
     required: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if out == 0u64 && size != 0u32 { return .Err(ERROR_INVALID_USER_BUFFER) }
     let .Some(cp) = p.class_params else { return .Err(ERROR_NO_CLASSINSTALL_PARAMS) }
     let bytes = ins_class_bytes(cp, wide)?
@@ -335,7 +339,7 @@ pub fn op_setup_di_set_class_install_params(
     input: u64,
     size: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     let res: Result<(), u32> = if data == 0u64 {
         ins_apply_set_class(mut list.install, input, size, wide)
@@ -357,7 +361,7 @@ pub fn op_setup_di_get_class_install_params(
     size: u32,
     required: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     if data == 0u64 {
         return dev_finish(ins_apply_get_class(list.install, out, size, required, wide))
@@ -378,7 +382,7 @@ pub fn dispatch_prop_page_cb(
     mut st: SetupApiBState,
     hpage: u64,
     lparam: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if hpage == 0u64 || lparam == 0u64 { return WIN32_FALSE }
     let .Some(col) = st.prop_collectors.remove(lparam) else { return WIN32_FALSE }
     col.added = sat_add_u32(col.added, 1u32)
@@ -399,6 +403,7 @@ pub fn dispatch_prop_page_cb(
 priv fn ps_create_synthetic_page(mut st: SetupApiBState) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let (psp_va, _) = st_vm_alloc(mut st, PROPSHEETPAGE_V4_SIZE)
     if psp_va == 0u64 { return 0u64 }
@@ -413,7 +418,7 @@ pub fn op_extension_prop_sheet_page_proc(
     request_va: u64,
     add_page_proc: u64,
     lparam: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(request_va, SP_PROPSHEETPAGE_REQUEST_SIZE, false)
         || !SetupApiBHost.valid_callback(add_page_proc)
     {
@@ -457,7 +462,7 @@ pub fn op_setup_di_get_wizard_page(
     wizard_data: u64,
     page_type: u32,
     flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if page_type != SPWPT_SELECTDEVICE {
         set_err(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -522,7 +527,7 @@ pub fn op_setup_di_get_class_dev_property_sheets(
     page_list_size: u32,
     required_size: u64,
     sheet_type: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if psh == 0u64 {
         set_err(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE

@@ -92,7 +92,7 @@ pub fn pla_time_units(time_type: u16, auto_mode: u32, value: u32, unit: u32) -> 
     }
 }
 
-pub fn pla_rd_time(addr: u64) -> PlaTimeInfo needs { port_guest_mem.GuestMemSys } {
+pub fn pla_rd_time(addr: u64) -> PlaTimeInfo needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     PlaTimeInfo {
         w_data_type: rd_u16(addr)
         w_time_type: rd_u16(addr + 2u64)
@@ -102,7 +102,7 @@ pub fn pla_rd_time(addr: u64) -> PlaTimeInfo needs { port_guest_mem.GuestMemSys 
     }
 }
 
-pub fn pla_wr_time(addr: u64, t: PlaTimeInfo) needs { port_guest_mem.GuestMemSys } {
+pub fn pla_wr_time(addr: u64, t: PlaTimeInfo) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u16(addr, t.w_data_type)
     wr_u16(addr + 2u64, t.w_time_type)
     wr_u32(addr + 4u64, t.dw_auto_mode)
@@ -144,7 +144,7 @@ pub fn pla_local_now_filetime() -> i64 needs { PdhPerfExtHost } {
     PdhPerfExtHost.now_filetime_local().cast_signed()
 }
 
-pub fn pla_read_multisz_wide(ptr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+pub fn pla_read_multisz_wide(ptr: u64) -> Vec<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { PdhError } {
     if ptr == 0u64 { return [] }
     let items: Vec<str> = []
     let addr = ptr
@@ -289,7 +289,7 @@ pub fn pla_write_multisz_out(
     pcch: u64,
     short_code: i32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !writable(pcch, 4u64) { return PDH_INVALID_ARGUMENT }
     let cap = rd_u32(pcch)
     if buf == 0u64 && cap != 0u32 { return PDH_INVALID_ARGUMENT }
@@ -321,7 +321,7 @@ pub fn pdh_list_log_file_header(
     header_buf: u64,
     pcch_size: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if file_ptr == 0u64 || !writable(pcch_size, 4u64) { return PDH_INVALID_ARGUMENT }
     let path_str = try { pdh_read_text_required(file_ptr, wide)? } catch {
         PdhError.Code(_) => return PDH_INVALID_ARGUMENT
@@ -356,7 +356,7 @@ pub fn pdh_relog_impl(
     h_log_input: u64,
     p_info: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if h_log_input == 0u64 { return PDH_INVALID_HANDLE }
     if !writable(p_info, PDH_RELOG_INFO_SIZE_X64) { return PDH_INVALID_ARGUMENT }
     let str_ptr = rd_u64(p_info)
@@ -439,7 +439,7 @@ priv fn pdh_relog_run(
     req_stride: u32,
     status_fn: u64,
     p_info: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let (h_log_out, _) = try {
         pdh_open_log_internal(mut st, out_path, dw_flags, ft_log_type, bound_query, 0u32, false)?
     } catch {
@@ -531,7 +531,7 @@ pub fn pdh_log_service_control(
     info_buf: u64,
     pcb_size: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !writable(pcb_size, 4u64) { return PDH_INVALID_ARGUMENT }
     let machine = try {
         if wide { read_wide_z_strict_opt(machine_ptr, 32768u64)? } else { read_ansi_z_strict_opt(machine_ptr, 32768u64)? }
@@ -642,7 +642,7 @@ pub fn pdh_log_service_command(
     dw_flags: u32,
     lpdw_status: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let machine = try {
         if wide { read_wide_z_strict_opt(machine_ptr, 32768u64)? } else { read_ansi_z_strict_opt(machine_ptr, 32768u64)? }
     } catch { PdhError.Code(e) => return e }
@@ -719,7 +719,7 @@ pub fn pdh_log_service_command(
 pub fn pla_time_info_to_milliseconds(
     p_time_info: u64,
     p_ms: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !readable(p_time_info, PLA_TIME_INFO_SIZE) || !writable(p_ms, 8u64) {
         return PDH_INVALID_ARGUMENT
     }
@@ -750,7 +750,7 @@ pub fn pdhi_pla_replace_blanks_unit(server: Option<str>) -> Option<u16> needs { 
 pub fn pdhi_pla_format_blanks_w(
     server_ptr: u64,
     buf_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if buf_ptr == 0u64 { return ERROR_SUCCESS_I32 }
     let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
     if (try pla_check_local_server(server)) is .Err(PdhError.Code(e)) { return e }
@@ -798,7 +798,7 @@ pub fn pdhi_pla_get_version_internal(server: Option<str>) -> (u32, u32) needs { 
 pub fn pdhi_pla_get_version(
     server_ptr: u64,
     p_ver: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !writable(p_ver, PDH_PLA_VERSION_SIZE) { return PDH_INVALID_ARGUMENT }
     let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }
     let (major, build) = try { pdhi_pla_get_version_internal(server)? } catch {
@@ -817,7 +817,7 @@ pub fn pdhi_pla_get_version(
 pub fn pdhi_pla_2003_sp1_installed(
     server_ptr: u64,
     pb_inst: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !writable(pb_inst, 4u64) { return PDH_INVALID_ARGUMENT }
     wr_i32(pb_inst, 0i32)
     let server = try { read_wide_z_strict_opt(server_ptr, 32768u64)? } catch { PdhError.Code(e) => return e }

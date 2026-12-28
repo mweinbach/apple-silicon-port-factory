@@ -85,7 +85,7 @@ priv fn pdh_handle_browse_msg_u(
     init_path: Option<str>,
     delivered_via_cb: bool,
     move selected_snap: Vec<str>,
-) -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease, win32_rt_base.GuestIo } {
     let single = (flags & FLAG_SINGLE_COUNTER_PER_DIALOG) != 0u32
     if msg == WM_INITDIALOG {
         let machines: Vec<str> = []
@@ -294,7 +294,8 @@ priv fn pdh_handle_select_msg_u(
 }
 
 priv fn pdh_dialog_proc_u(hwnd: u64, msg: u32, wp: u64, lp: i64) -> PdhPerfExtUnlockedResult needs {
-    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = PdhPerfExtStateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -446,7 +447,8 @@ priv fn pdh_run_dialog_session_u(
 }
 
 priv fn pdh_browse_counters_inner_u(cfg_va: u64, wide: bool, by_handle: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if !writable(cfg_va, 72u64) { return PDH_INVALID_ARGUMENT }
     let flags = rd_u32(cfg_va)
@@ -530,7 +532,8 @@ priv fn pdh_browse_counters_inner_u(cfg_va: u64, wide: bool, by_handle: bool) ->
 }
 
 priv fn pdh_select_data_source_inner_u(owner: u64, flags: u32, out_buf: u64, buf_len: u64, wide: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if (flags & (PDH_FLAGS_FILE_BROWSER_ONLY ^ std.u32.MAX)) != 0u32 || !writable(buf_len, 4u64) {
         return PDH_INVALID_ARGUMENT
@@ -561,7 +564,8 @@ priv fn pdh_select_data_source_inner_u(owner: u64, flags: u32, out_buf: u64, buf
 }
 
 priv fn pdh_vb_create_list_inner_u(detail_level: u32, caption_ptr: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if detail_level != 0u32 && detail_level != 100u32 && detail_level != 200u32 && detail_level != 300u32 && detail_level != 400u32 {
         return 0u32
@@ -612,7 +616,8 @@ priv fn pdh_vb_create_list_inner_u(detail_level: u32, caption_ptr: u64) -> u32 n
 }
 
 priv fn pdh_vb_get_one_inner_u(buf: u64, buf_len: u32, detail_level: u32, caption_ptr: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease
+    port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease,
+    win32_rt_base.GuestIo
 } {
     if buf == 0u64 || buf_len == 0u32 || !writable(buf, buf_len.to_u64()) { return 0u32 }
     if detail_level != 0u32 && detail_level != 100u32 && detail_level != 200u32 && detail_level != 300u32 && detail_level != 400u32 {
@@ -645,11 +650,12 @@ priv fn pdh_vb_get_one_inner_u(buf: u64, buf_len: u32, detail_level: u32, captio
 }
 
 /// Dispatch PDH dialog exports and `INTERNAL_CB_DIALOG_PROC` without holding
-/// `PdhPerfExtState` across `DLGPROC` dispatch or guest browse callbacks.
-pub fn try_dispatch_unlocked(
+/// `PdhPerfExtState` across `DLGPROC` dispatch or guest browse callbacks,
+/// routing guest memory access through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> PdhPerfExtUnlockedResult needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease } {
+) -> PdhPerfExtUnlockedResult needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease, win32_rt_base.GuestIo } {
     if internal_cb_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) == .Some(INTERNAL_CB_DIALOG_PROC) {
         return pdh_dialog_proc_u(a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed())
     }
@@ -670,5 +676,15 @@ pub fn try_dispatch_unlocked(
         131u32 => .Handled(res_i32(pdh_select_data_source_inner_u(a.rcx, low_u32(a.rdx), a.r8, a.r9, true)).rax)
         148u32 => .Handled(res_u32(pdh_vb_create_list_inner_u(low_u32(a.rcx), a.rdx)).rax)
         _ => .Handled(res_u32(pdh_vb_get_one_inner_u(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)).rax)
+    }
+}
+
+/// Dispatch PDH dialog exports under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> PdhPerfExtUnlockedResult needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, PdhPerfExtStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

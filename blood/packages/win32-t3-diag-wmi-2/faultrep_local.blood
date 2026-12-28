@@ -62,7 +62,8 @@ priv struct ParsedFaultRepInfo {
 }
 
 priv fn read_fault_rep_info(pfri: u64) -> Option<ParsedFaultRepInfo> needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     let .Ok(raw) = checked_read_bytes(pfri, FAULT_REP_INFO_SIZE) else { return .None }
     let v = raw.view_of()
@@ -249,7 +250,8 @@ pub fn parse_systemtime_from_queue_entry(data: [u8]) -> Option<u64> {
 // ---------------------------------------------------------------------------
 
 priv fn read_mapped_pe_slice(base: u64, image_size: u64, rva: u64, len: u64) -> Option<Vec<u8>> needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(end) = checked_add64(rva, len) else { return .None }
     if end > image_size { return .None }
@@ -258,7 +260,8 @@ priv fn read_mapped_pe_slice(base: u64, image_size: u64, rva: u64, len: u64) -> 
 }
 
 priv fn read_pe_timestamp_from_memory(base: u64, image_size: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 || image_size < 0x40u64 { return 0u32 }
     let .Some(dos) = read_mapped_pe_slice(base, image_size, 0u64, 0x40u64) else { return 0u32 }
@@ -281,7 +284,7 @@ priv fn find_mapped_resource_entry(
     has_b: bool,
     allow_fallback: bool,
     want_subdir: bool,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if checked_add64(dir_off, 16u64) is .Some(end) && end <= res_size {
         let .Some(hdr) = read_mapped_pe_slice(base, image_size, res_root + dir_off, 16u64) else { return .None }
         let count = rd_u16_le(hdr.view_of(), 12u64).to_u64() + rd_u16_le(hdr.view_of(), 14u64).to_u64()
@@ -317,7 +320,8 @@ priv fn find_mapped_resource_entry(
 }
 
 priv fn read_version_words_from_memory(base: u64, image_size: u64) -> [u16; 4] needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     let zero: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
     if base == 0u64 || image_size < 0x40u64 { return zero }
@@ -423,7 +427,7 @@ priv fn snapshot_exception_pointers(
     pep_ptr: u64,
     tid: u32,
     cur_tid: u32,
-) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>)> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> Option<(Option<Vec<u8>>, Option<Vec<u8>>)> needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if pep_ptr == 0u64 {
         let ctx: Option<Vec<u8>> = if tid == cur_tid {
             match DiagWmi2Host.capture_guest_context() {
@@ -527,7 +531,7 @@ priv fn serialize_queue_entry(
 priv fn faultrep_report_fault_to_queue(
     mut state: DiagWmi2State,
     pfri: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if state.faultrep_active {
         set_last_err(ERR_BUSY)
         return FRRV_ERR_NO_DW
@@ -541,7 +545,7 @@ priv fn faultrep_report_fault_to_queue(
 priv fn report_fault_to_queue_inner(
     mut state: DiagWmi2State,
     pfri: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     let .Some(info) = read_fault_rep_info(pfri) else {
         set_last_err(ERR_INVALID_PARAMETER)
         return FRRV_ERR_NO_DW
@@ -806,7 +810,7 @@ priv fn faultrep_report_er_event(
     eet: u32,
     wsz_dump: u64,
     pei: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if state.faultrep_active {
         set_last_err(ERR_BUSY)
         return FRRV_ERR
@@ -821,7 +825,7 @@ priv fn report_er_event_inner(
     eet: u32,
     wsz_dump: u64,
     pei: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if eet > EET_USE_EVENT_INFO {
         set_last_err(ERR_INVALID_PARAMETER)
         return FRRV_ERR

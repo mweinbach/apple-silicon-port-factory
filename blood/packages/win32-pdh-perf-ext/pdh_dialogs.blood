@@ -142,7 +142,7 @@ priv fn lb_selected(hwnd: u64, id: i32) -> Option<str> needs { PdhPerfExtHost } 
     PdhPerfExtHost.lb_get_text(lb, idx.cast_unsigned(), MAX_DLG_PATH_CHARS)
 }
 
-priv fn dlg_read_bounded_text(ptr: u64, max_units: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn dlg_read_bounded_text(ptr: u64, max_units: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 || max_units == 0u64 { return .None }
     let cap = min_u64(max_units, MAX_DLG_PATH_CHARS)
     if wide {
@@ -160,7 +160,7 @@ priv fn write_browse_buffer(
     paths: [str],
     single: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let cap_u64 = cap.to_u64()
     if buf == 0u64 && cap_u64 != 0u64 { return PDH_INVALID_ARGUMENT }
     if wide {
@@ -260,7 +260,7 @@ priv fn browse_deliver(
     callback: u64,
     callback_arg: u64,
     paths: [str],
-) -> (i32, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> (i32, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if callback == 0u64 {
         if !writable(cfg_va, 72u64) { return (PDH_INVALID_ARGUMENT, false) }
         let buf = rd_u64(cfg_va + 24u64)
@@ -311,7 +311,7 @@ pub fn pdh_dialog_proc_dispatch(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let token: i64 = 0i64
     if msg == WM_INITDIALOG {
         if st.dialog_sessions.is_empty() { return 0u64 }
@@ -352,7 +352,7 @@ priv fn handle_browse_msg(
     hwnd: u64,
     msg: u32,
     wp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let .Browse(bd) = st.dialog_sessions[idx].kind else { return 0u64 }
     let cfg_va = bd.cfg_va
     let wide = bd.wide
@@ -636,7 +636,7 @@ priv fn pdh_browse_counters(
     cfg_va: u64,
     wide: bool,
     by_handle: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !writable(cfg_va, 72u64) { return PDH_INVALID_ARGUMENT }
     let flags = rd_u32(cfg_va)
     let owner = rd_u64(cfg_va + 8u64)
@@ -664,7 +664,7 @@ priv fn pdh_browse_counters_body(
     owner: u64,
     src: PdhSource,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if src is .Write(_) || src is .SqlWrite(_) { return PDH_INVALID_DATASOURCE }
     let return_buf = rd_u64(cfg_va + 24u64)
     let return_cch = rd_u32(cfg_va + 32u64)
@@ -715,7 +715,7 @@ pub fn pdh_select_data_source(
     out_buf: u64,
     buf_len: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if (flags & (PDH_FLAGS_FILE_BROWSER_ONLY ^ std.u32.MAX)) != 0u32 || !writable(buf_len, 4u64) {
         return PDH_INVALID_ARGUMENT
     }
@@ -749,7 +749,7 @@ pub fn pdh_vb_create_counter_path_list(
     mut st: PdhPerfExtState,
     detail_level: u32,
     caption_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if detail_level != 0u32 && detail_level != 100u32 && detail_level != 200u32 && detail_level != 300u32 && detail_level != 400u32 {
         return 0u32
     }
@@ -793,7 +793,7 @@ pub fn pdh_vb_get_counter_path_from_list(
     dw_index: u32,
     buf: u64,
     buf_len: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if dw_index == 0u32 || buf == 0u64 || buf_len == 0u32 || !writable(buf, buf_len.to_u64()) {
         return 0u32
     }
@@ -812,7 +812,7 @@ pub fn pdh_vb_get_one_counter_path(
     buf_len: u32,
     detail_level: u32,
     caption_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if buf == 0u64 || buf_len == 0u32 || !writable(buf, buf_len.to_u64()) { return 0u32 }
     if detail_level != 0u32 && detail_level != 100u32 && detail_level != 200u32 && detail_level != 300u32 && detail_level != 400u32 {
         return 0u32

@@ -22,7 +22,7 @@ priv fn dispatch_band_0(
     mut st: PdhPerfExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let r: DispatchResult = match id {
         // 0..14: loadperf.dll (14)
         0u32 => res_u32(backup_perf_registry_to_file_w(st, a.rcx, a.rdx))
@@ -99,7 +99,7 @@ priv fn dispatch_band_1(
     mut st: PdhPerfExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let r: DispatchResult = match id {
         50u32 => res_i32(pdh_enum_objects(mut st, a.rcx, a.rdx, a.r8, a.r9, a.u32(4u64), false, true))
         51u32 => res_i32(pdh_expand_wildcard_path(mut st, 0u64, a.rcx, a.rdx, a.r8, 0u32, false, false))
@@ -162,7 +162,7 @@ priv fn dispatch_band_2(
     mut st: PdhPerfExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let r: DispatchResult = match id {
         100u32 => res_i32(pdh_open_query_h(mut st, a.rcx, a.rdx, a.r8))
         101u32 => res_i32(pdh_open_query_w(mut st, a.rcx, a.rdx, a.r8))
@@ -225,7 +225,7 @@ priv fn dispatch_band_3(
     mut st: PdhPerfExtState,
     id: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let r: DispatchResult = match id {
         150u32 => res_u32(pdh_vb_get_counter_path_from_list(st, low_u32(a.rcx), a.rdx, low_u32(a.r8)))
         151u32 => res_f64(pdh_vb_get_double_counter_value(st, a.rcx, a.rdx))
@@ -292,7 +292,7 @@ priv fn dispatch_internal_cb(
     mut st: PdhPerfExtState,
     slot: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if slot == INTERNAL_CB_DIALOG_PROC {
         return .Some(res_u64(pdh_dialog_proc_dispatch(
             mut st, a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed(),
@@ -301,17 +301,29 @@ priv fn dispatch_internal_cb(
     .None
 }
 
+/// Dispatch dense slot `id` (`0..199`) with active `PdhPerfExtHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut st: PdhPerfExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id < 50u32 { return dispatch_band_0(mut st, id, a) }
+    if id < 100u32 { return dispatch_band_1(mut st, id, a) }
+    if id < 150u32 { return dispatch_band_2(mut st, id, a) }
+    dispatch_band_3(mut st, id, a)
+}
+
 /// Dispatch dense slot `id` (`0..199`) with active `PdhPerfExtHost`.
 pub fn dispatch_by_id_with_host(
     mut st: PdhPerfExtState,
     id: u32,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
-    if st.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
-    if id < 50u32 { return dispatch_band_0(mut st, id, a) }
-    if id < 100u32 { return dispatch_band_1(mut st, id, a) }
-    if id < 150u32 { return dispatch_band_2(mut st, id, a) }
-    dispatch_band_3(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
 }
 
 /// Dispatch dense slot `id` (`0..199`) under fail-closed `PdhPerfExtHost.Unavailable`.
@@ -326,17 +338,17 @@ pub fn dispatch_by_id(
 }
 
 /// Dispatch a synthetic export or internal callback VA relative to `(base, stride)`
-/// with active `PdhPerfExtHost`.
-pub fn dispatch_va_at_with_host(
+/// with active `PdhPerfExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut st: PdhPerfExtState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+        return dispatch_by_id_with_host_io(mut st, id, a)
     }
     if internal_cb_slot_from_va_at(base, stride, va) is .Some(slot) {
         return dispatch_internal_cb(mut st, slot, a)
@@ -347,6 +359,20 @@ pub fn dispatch_va_at_with_host(
         }
     }
     .None
+}
+
+/// Dispatch a synthetic export or internal callback VA relative to `(base, stride)`
+/// with active `PdhPerfExtHost`.
+pub fn dispatch_va_at_with_host(
+    mut st: PdhPerfExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
+    }
 }
 
 /// Dispatch a synthetic VA relative to `(base, stride)` under `PdhPerfExtHost.Unavailable`.
@@ -362,13 +388,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band synthetic VA with active `PdhPerfExtHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: PdhPerfExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch a default-band synthetic VA with active `PdhPerfExtHost`.
 pub fn dispatch_va_with_host(
     mut st: PdhPerfExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under `PdhPerfExtHost.Unavailable`.

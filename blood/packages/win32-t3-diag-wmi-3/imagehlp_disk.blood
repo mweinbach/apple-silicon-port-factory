@@ -380,7 +380,8 @@ priv fn ih_layout_imports(l: IhLayout, data: [u8]) -> Result<Vec<IhImport>, u32>
 // ---------------------------------------------------------------------------
 
 priv fn ih_read_u8_unit(ptr: u64, cap: u64) -> Result<str, u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Ok("") }
     let limit = match DiagWmi3Host.first_inaccessible(ptr, cap, false) {
@@ -403,7 +404,8 @@ priv fn ih_read_u8_unit(ptr: u64, cap: u64) -> Result<str, u32> needs {
 }
 
 priv fn ih_read_u8_input(ptr: u64) -> Result<str, u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let s = match ih_read_u8_unit(ptr, IH_PATH_CAP) {
         .Ok(v) => move v
@@ -791,7 +793,8 @@ priv fn ih_update_checksum(mut bytes: Vec<u8>, nt: u64) -> Result<(), u32> {
 }
 
 priv fn ih_checksum_mapped_file(base: u64, file_length: u32, header_sum_va: u64, checksum_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 || file_length == 0u32 || header_sum_va == 0u64 || checksum_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -885,7 +888,8 @@ priv fn ih_checksum_file_handle(handle: u64) -> Result<IhChecksums, u32> needs {
 }
 
 priv fn ih_map_file_and_checksum_path(win_path: str, header_sum_va: u64, checksum_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if header_sum_va == 0u64 || checksum_va == 0u64 { return CHECKSUM_MAPVIEW_FAILURE }
     let .Ok(handle) = DiagWmi3Host.file_open_local(win_path, false) else {
@@ -904,14 +908,16 @@ priv fn ih_map_file_and_checksum_path(win_path: str, header_sum_va: u64, checksu
 }
 
 priv fn ih_map_file_and_checksum_w(filename_va: u64, header_sum_va: u64, checksum_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(path) = read_wide_z_opt(filename_va, MAX_GUEST_STR) else { return CHECKSUM_OPEN_FAILURE }
     ih_map_file_and_checksum_path(path, header_sum_va, checksum_va)
 }
 
 priv fn ih_map_file_and_checksum_a(filename_va: u64, header_sum_va: u64, checksum_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(path) = read_ansi_z_opt(filename_va, MAX_GUEST_STR) else { return CHECKSUM_OPEN_FAILURE }
     ih_map_file_and_checksum_path(path, header_sum_va, checksum_va)

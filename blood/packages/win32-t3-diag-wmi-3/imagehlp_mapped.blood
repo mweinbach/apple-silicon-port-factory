@@ -173,7 +173,8 @@ priv fn ih_find_image_str(name: str, paths: str, dll: bool) -> Result<str, u32> 
 }
 
 priv fn ih_find_image(name_va: u64, paths_va: u64, dll: bool) -> Result<str, u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let name = match ih_read_u8_unit(name_va, 260u64) {
         .Ok(v) => move v
@@ -187,7 +188,8 @@ priv fn ih_find_image(name_va: u64, paths_va: u64, dll: bool) -> Result<str, u32
 }
 
 priv fn ih_view_open(mut state: DiagWmi3State, path: str, writable: bool) -> Result<IhView, u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if writable {
         if DiagWmi3Host.file_check_local(path) is .Err(e) { return .Err(e) }
@@ -311,7 +313,8 @@ priv fn ih_view_drop(mut state: DiagWmi3State, v: IhView) needs {
 }
 
 priv fn ih_view_flush(v: IhView) -> Result<(), u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(snap) = v.snapshot else { return .Ok(()) }
     let .Some(cur) = safe_read_checked(v.base, snap.bytes.len()) else { return .Err(ERROR_NOACCESS) }
@@ -325,7 +328,7 @@ priv fn ih_view_flush(v: IhView) -> Result<(), u32> needs {
     ih_snapshot_commit(snap, cur.view_of())
 }
 
-priv fn ih_write_loaded_image(addr: u64, v: IhView) needs { port_guest_mem.GuestMemSys } {
+priv fn ih_write_loaded_image(addr: u64, v: IhView) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let links = addr + 64u64
     let sections = v.base + v.header.sections
     let _ = guest_wr_u64(addr, v.name_va)
@@ -357,7 +360,7 @@ priv fn ih_find_owned_by_path(state: DiagWmi3State, path: str) -> Option<u64> {
     .None
 }
 
-priv fn ih_relink_owned(mut state: DiagWmi3State) needs { port_guest_mem.GuestMemSys } {
+priv fn ih_relink_owned(mut state: DiagWmi3State) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if state.imagehlp.head_va == 0u64 {
         state.imagehlp.head_va = priv_alloc_zero(mut state, 16u64)
         if state.imagehlp.head_va == 0u64 { return }
@@ -384,7 +387,7 @@ priv fn ih_load_impl(
     dll: bool,
     caller_va: u64,
     writable: bool,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     let path = match ih_find_image(name_va, paths_va, dll) {
         .Ok(p) => move p
         .Err(e) => return .Err(e)
@@ -425,7 +428,8 @@ priv fn ih_load_impl(
 }
 
 priv fn ih_unload_impl(mut state: DiagWmi3State, image_va: u64, owned: bool) -> Result<(), u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let (matches_owned, handle) = match state.imagehlp.views.get_view(image_va) {
         .Some(v) => (v.owned_record == owned, v.handle)
@@ -459,7 +463,7 @@ priv fn ih_map_and_load(
     image_va: u64,
     dot_dll: i32,
     read_only: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if image_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -474,13 +478,15 @@ priv fn ih_map_and_load(
 }
 
 priv fn ih_unmap_and_load(mut state: DiagWmi3State, image_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     ih_finish(ih_unload_impl(mut state, image_va, false))
 }
 
 priv fn ih_image_load(mut state: DiagWmi3State, name_va: u64, paths_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     match ih_load_impl(mut state, name_va, paths_va, true, 0u64, false) {
         .Ok(addr) => addr
@@ -492,13 +498,15 @@ priv fn ih_image_load(mut state: DiagWmi3State, name_va: u64, paths_va: u64) -> 
 }
 
 priv fn ih_image_unload(mut state: DiagWmi3State, image_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     ih_finish(ih_unload_impl(mut state, image_va, true))
 }
 
 priv fn ih_get_image_unused_header_bytes(state: DiagWmi3State, image_va: u64, count_va: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if count_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -517,7 +525,8 @@ priv fn ih_get_image_unused_header_bytes(state: DiagWmi3State, image_va: u64, co
 }
 
 priv fn ih_get_image_config_information(state: DiagWmi3State, image_va: u64, output_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if output_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -555,7 +564,8 @@ priv fn ih_get_image_config_information(state: DiagWmi3State, image_va: u64, out
 }
 
 priv fn ih_set_image_config_information(state: DiagWmi3State, image_va: u64, input_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(v) = state.imagehlp.views.get_view(image_va) else {
         return ih_finish(.Err(ERROR_INVALID_PARAMETER))

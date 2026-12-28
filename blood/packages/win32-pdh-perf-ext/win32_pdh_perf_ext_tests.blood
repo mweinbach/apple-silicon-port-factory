@@ -64,7 +64,7 @@ priv const MOCK_MANIFEST_XML: str = """
 
 priv const MOCK_CSV_LOG: str = "\"(PDH-CSV 4.0) (UTC)(0)\",\"\\\\WIN64PORT\\Memory\\Available Bytes\"\r\n\"01/02/2025 03:04:05.000\",\"1048576\"\r\n\"01/02/2025 03:04:06.000\",\"2097152\"\r\n"
 
-priv layer MockPdhPerfHost(cfg: u64): PdhPerfExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockPdhPerfHost(cfg: u64): PdhPerfExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
         if write && rd_u64(cfg + MCFG_DENY_WRITE) != 0u64 { return false }
         is_valid_guest_span(addr, len)
@@ -306,7 +306,7 @@ priv layer MockPdhPerfHost(cfg: u64): PdhPerfExtHost needs { port_guest_mem.Gues
     }
 }
 
-priv fn t_wr_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wstr(addr: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let w = win32_rt_base.utf8_to_utf16le_z(s)
     wr_bytes(addr, w.view_of())
 }
@@ -344,7 +344,7 @@ priv fn t_call0(
     t_call(mut st, dll, name, Win64Args.from_host_call(rcx, rdx, r8, r9, 0u64))
 }
 
-priv fn t_stack_write(rsp: u64, slot: u64, val: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_stack_write(rsp: u64, slot: u64, val: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_u64(rsp + WIN64_STACK_ARG_OFFSET + slot * 8u64, val)
 }
 
@@ -429,7 +429,7 @@ test "export table layout band decode and registry preservation" {
 }
 
 test "loadperf lifecycle and backup restore roundtrip" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
         let mem = state_heap_alloc(mut st, 16384u64, true)
         assert mem != 0u64
@@ -470,7 +470,7 @@ test "loadperf lifecycle and backup restore roundtrip" {
 }
 
 test "pdh query telemetry unaligned outputs and xmm0 vb double" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
         let mem = state_heap_alloc(mut st, 8192u64, true)
         let cfg = mem
@@ -530,7 +530,7 @@ test "pdh query telemetry unaligned outputs and xmm0 vb double" {
 }
 
 test "pdh csv log paths retail sql dialogs and pla rollback" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
         let mem = state_heap_alloc(mut st, 16384u64, true)
         let cfg = mem
@@ -644,7 +644,7 @@ test "pdh csv log paths retail sql dialogs and pla rollback" {
 }
 
 test "tdh manifest decoding handles format property and wbem helpers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
         let mem = state_heap_alloc(mut st, 16384u64, true)
         let cfg = mem
@@ -785,7 +785,7 @@ test "tdh manifest decoding handles format property and wbem helpers" {
 }
 
 test "pdh paths enumeration raw math and fail closed timers" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
         let mem = state_heap_alloc(mut st, 16384u64, true)
         let cfg = mem
@@ -920,7 +920,7 @@ test "pdh paths enumeration raw math and fail closed timers" {
 }
 
 test "tdh wbem accepts com heap bstr and safearray" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = (try PdhPerfExtState.new()) else { assert false; return }
         let mem = state_heap_alloc(mut st, 4096u64, true)
         assert mem != 0u64

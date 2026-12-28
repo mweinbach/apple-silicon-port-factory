@@ -675,7 +675,7 @@ priv fn inline_symbol_at(
     process: u64,
     address: u64,
     context: u32,
-) -> InlineSymbol needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> InlineSymbol needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(sess_idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     let .Some(midx) = session_find_module_idx_containing(st.sessions[sess_idx], address) else {
         fail dbg_err(ERROR_MOD_NOT_FOUND)
@@ -723,7 +723,7 @@ priv fn inline_depth_at(
     mut st: DbghelpExtState,
     process: u64,
     address: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(sess_idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     let .Some(midx) = session_find_module_idx_containing(st.sessions[sess_idx], address) else {
         fail dbg_err(ERROR_MOD_NOT_FOUND)
@@ -746,7 +746,7 @@ pub fn sym_addr_include_inline_trace(
     mut st: DbghelpExtState,
     process: u64,
     address: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     match try inline_depth_at(mut st, process, address) {
         .Ok(d) => d
         .Err(e) => {
@@ -764,7 +764,7 @@ priv fn compare_inline_impl(
     ret1: u64,
     addr2: u64,
     ret2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(sess_idx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     let .Some(midx) = session_find_module_idx_containing(st.sessions[sess_idx], addr1) else {
         fail dbg_err(ERROR_MOD_NOT_FOUND)
@@ -811,7 +811,7 @@ priv fn compare_inline_impl(
 pub fn sym_compare_inline_trace(
     mut st: DbghelpExtState,
     p: u64, a1: u64, c1: u32, r1: u64, a2: u64, r2: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     match try compare_inline_impl(mut st, p, a1, c1, r1, a2, r2) {
         .Ok(v) => v
         .Err(e) => {
@@ -830,7 +830,7 @@ priv fn query_inline_impl(
     current: u64,
     ctx_out: u64,
     idx_out: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let diff = if ctx_out >= idx_out { ctx_out - idx_out } else { idx_out - ctx_out }
     if ctx_out == 0u64 || idx_out == 0u64 || diff < 4u64
         || is_inaccessible(ctx_out, 4u64, true) || is_inaccessible(idx_out, 4u64, true)
@@ -865,6 +865,6 @@ priv fn query_inline_impl(
 pub fn sym_query_inline_trace(
     mut st: DbghelpExtState,
     p: u64, start: u64, sc: u32, ra: u64, cur: u64, ctx: u64, fidx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try query_inline_impl(mut st, p, start, sc, ra, cur, ctx, fidx))
 }

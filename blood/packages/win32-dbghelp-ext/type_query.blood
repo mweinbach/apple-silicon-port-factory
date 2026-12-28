@@ -25,7 +25,7 @@ priv fn type_snapshot(
     process: u64,
     base: u64,
     filter: Option<str>,
-) -> Vec<(u64, u32)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Vec<(u64, u32)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     let mod_count = st.sessions[sidx].modules.len()
     let found = false
@@ -69,7 +69,7 @@ priv fn put_cache_types(mut st: DbghelpExtState, cid: u32, move tbl: TypeTable) 
 priv fn type_read_name(
     ptr: u64,
     wide: bool,
-) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> str needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if ptr == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     unit_read(ptr, DEFAULT_MAX_STR_LEN, wide)?
 }
@@ -105,7 +105,7 @@ priv fn type_sym_write(
     out: u64,
     cap: u64,
     enumerating: bool,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let text_units = sat_sub64(rec.unit_count, 1u64)
     let count = min64(text_units, sat_sub64(cap, 1u64))
     let _ = guest_zero(out + 4u64, 76u64)
@@ -138,7 +138,7 @@ priv fn sym_get_type_from_name_impl(
     name_va: u64,
     out: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if out == 0u64 || is_inaccessible(out, SYMBOL_INFO_SIZE, false) {
         fail dbg_err(ERROR_INVALID_PARAMETER)
     }
@@ -189,13 +189,13 @@ priv fn sym_get_type_from_name_impl(
 
 pub fn sym_get_type_from_name(
     mut st: DbghelpExtState, process: u64, base: u64, name: u64, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_type_from_name_impl(mut st, process, base, name, out, false))
 }
 
 pub fn sym_get_type_from_name_w(
     mut st: DbghelpExtState, process: u64, base: u64, name: u64, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_type_from_name_impl(mut st, process, base, name, out, true))
 }
 
@@ -207,7 +207,7 @@ priv fn sym_enum_types_impl(
     callback: u64,
     context: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let pattern = if name_va == 0u64 { "*" } else { type_read_name(name_va, wide)? }
     let mod_filter: Option<str> = .None
@@ -281,25 +281,25 @@ priv fn sym_enum_types_impl(
 
 pub fn sym_enum_types(
     mut st: DbghelpExtState, p: u64, b: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enum_types_impl(mut st, p, b, 0u64, cb, ctx, false))
 }
 
 pub fn sym_enum_types_w(
     mut st: DbghelpExtState, p: u64, b: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enum_types_impl(mut st, p, b, 0u64, cb, ctx, true))
 }
 
 pub fn sym_enum_types_by_name(
     mut st: DbghelpExtState, p: u64, b: u64, name: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enum_types_impl(mut st, p, b, name, cb, ctx, false))
 }
 
 pub fn sym_enum_types_by_name_w(
     mut st: DbghelpExtState, p: u64, b: u64, name: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enum_types_impl(mut st, p, b, name, cb, ctx, true))
 }
 
@@ -317,7 +317,7 @@ priv struct StagedName {
 priv fn alloc_staged_name(
     mut st: DbghelpExtState,
     name: str,
-) -> StagedName needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> StagedName needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let raw = win32_rt_base.utf8_to_utf16le_z(name)
     let bytes = raw.len()
     if DbghelpExtHost.local_alloc(bytes) is .Some(ptr) {
@@ -362,7 +362,7 @@ priv fn answer_size(a: TypeAnswer) -> u64 {
     }
 }
 
-priv fn answer_write(a: TypeAnswer, out: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn answer_write(a: TypeAnswer, out: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match a {
         .Dword(v) => { let _ = guest_wr_u32(out, v) }
         .Qword(v) => { let _ = guest_wr_u64(out, v) }
@@ -387,7 +387,7 @@ priv fn tt_query(
     mut tbl: TypeTable,
     id_in: u32,
     request: u32,
-) -> TypeAnswer needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> TypeAnswer needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let id = id_in
     let view = tt_view(mut tbl, id)?
     if view is .Nested { parent, ty, .. } {
@@ -591,7 +591,7 @@ priv fn tt_find_children(
     mut tbl: TypeTable,
     id: u32,
     out: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if is_inaccessible(out, 8u64, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let .Some(count) = guest_rd_u32(out) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let .Some(start) = guest_rd_u32(out + 4u64) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
@@ -629,7 +629,7 @@ priv fn sym_get_type_info_impl(
     id: u32,
     request: u32,
     out: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if out == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let caches = type_snapshot(mut st, process, base, .None)?
     if caches.is_empty() { fail dbg_err(ERROR_NOT_FOUND) }
@@ -660,7 +660,7 @@ priv fn sym_get_type_info_impl(
 
 pub fn sym_get_type_info(
     mut st: DbghelpExtState, p: u64, b: u64, id: u32, req: u32, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_type_info_impl(mut st, p, b, id, req, out))
 }
 
@@ -717,7 +717,7 @@ priv fn ti_check_span(
 
 priv fn ti_parse_requests(
     p: BatchParams,
-) -> Vec<BatchReq> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Vec<BatchReq> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if (p.flags & ((INFO_UNCACHED | INFO_CHILDREN) ^ std.u32.MAX)) != 0u32 { fail dbg_err(ERROR_INVALID_FLAGS) }
     let n = p.num_reqs.to_u64()
     if p.num_ids == 0u32 || n < 1u64 || n > 64u64 || p.stride == 0u64 {
@@ -778,7 +778,7 @@ priv fn ti_select_one(
 priv fn ti_select_ids(
     mut tbl: TypeTable,
     p: BatchParams,
-) -> (BatchSummary, Vec<u32>) needs { port_guest_mem.GuestMemSys } fails { DbgErr } {
+) -> (BatchSummary, Vec<u32>) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { DbgErr } {
     let summary = BatchSummary { matched: 0u32, filled: 0u32, tags: 0u64, valid: 0u64 }
     let ids: Vec<u32> = []
     let capacity = p.buffer_size / p.stride
@@ -804,7 +804,7 @@ priv fn sym_get_type_info_ex_impl(
     process: u64,
     base: u64,
     raw: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let _ = ti_check_span(raw, 4u64, 1u64, false)?
     let .Some(sz) = guest_rd_u32(raw) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
     if sz.to_u64() < TYPE_PARAMS_SIZE { fail dbg_err(ERROR_INVALID_PARAMETER) }
@@ -938,6 +938,6 @@ priv fn sym_get_type_info_ex_impl(
 
 pub fn sym_get_type_info_ex(
     mut st: DbghelpExtState, p: u64, b: u64, params: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_type_info_ex_impl(mut st, p, b, params))
 }

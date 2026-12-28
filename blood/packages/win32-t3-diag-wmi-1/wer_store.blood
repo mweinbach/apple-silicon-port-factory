@@ -91,7 +91,7 @@ priv fn register_store(
     store_type: u32,
     move root_path: Vec<u16>,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64) { return E_INVALIDARG }
     if state.store_by_handle.len() >= MAX_STORES { return E_OUTOFMEMORY }
     let h = state.next_store_handle
@@ -117,7 +117,7 @@ priv fn open_machine_store(
     subdir: str,
     store_type: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64) { return E_INVALIDARG }
     guest_wr_u64(out_va, 0u64)
     let root = match resolve_machine_store_root(subdir) {
@@ -132,7 +132,7 @@ priv fn open_user_store(
     subdir: str,
     store_type: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64) { return E_INVALIDARG }
     guest_wr_u64(out_va, 0u64)
     let root = match resolve_user_store_root(subdir) {
@@ -245,7 +245,8 @@ priv fn read_guest_wer_file(path: [u16]) -> Result<Vec<u8>, i32> needs { DiagWmi
 }
 
 priv fn write_wide_field_trunc_guest(base: u64, byte_off: u64, max_units: u64, src: [u16]) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     guest_zero(base + byte_off, max_units * 2u64)
     if max_units == 0u64 { return }
@@ -261,7 +262,7 @@ priv fn build_report_from_kv(
     store_dir_for_files: Option<Vec<u16>>,
     store_location: Option<Vec<u16>>,
     store_type: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let event_u: Vec<u16> = match kv.get_view("eventtype") {
         .Some(v) if v.len() > 0u64 => clone_units(v.view_of())
         _ => return .Err(E_INVALIDARG)
@@ -502,25 +503,29 @@ priv fn delete_report_files(dir: [u16], report_wer: [u16]) -> Result<(), i32> ne
 // ---------------------------------------------------------------------------
 
 priv fn werp_open_machine_archive(mut state: DiagWmi1State, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     open_machine_store(mut state, "ReportArchive", E_STORE_MACHINE_ARCHIVE, out_va)
 }
 
 priv fn werp_open_machine_queue(mut state: DiagWmi1State, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     open_machine_store(mut state, "ReportQueue", E_STORE_MACHINE_QUEUE, out_va)
 }
 
 priv fn werp_open_user_archive(mut state: DiagWmi1State, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     open_user_store(mut state, "ReportArchive", E_STORE_USER_ARCHIVE, out_va)
 }
 
 priv fn werp_open_user_queue(mut state: DiagWmi1State, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     open_user_store(mut state, "ReportQueue", E_STORE_USER_QUEUE, out_va)
 }
@@ -543,7 +548,8 @@ priv fn werp_enumerate_store_start(mut state: DiagWmi1State, h_store: u64) -> i3
 }
 
 priv fn werp_enumerate_store_next(mut state: DiagWmi1State, h_store: u64, ph_key: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_store_ptr(h_store) { return E_INVALIDARG }
     if ph_key != 0u64 && !writable(ph_key, 8u64) { return E_INVALIDARG }
@@ -584,7 +590,7 @@ priv fn werp_load_report_units(
     mut state: DiagWmi1State,
     h_store: u64,
     key_units: [u16],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if key_units.len() == 0u64 { return .Err(E_INVALIDARG) }
     let wer_path: Vec<u16> = []
     let store_dir_for_files: Option<Vec<u16>> = .None
@@ -617,7 +623,7 @@ priv fn werp_load_report(
     out_va: u64,
     flags: u32,
     lock: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64) { return E_INVALIDARG }
     guest_wr_u64(out_va, 0u64)
     if flags != 0u32 || lock != FALSE { return E_NOTIMPL }
@@ -633,7 +639,7 @@ priv fn werp_get_store_location(
     h_report: u64,
     out_path_va: u64,
     pcch_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || !writable(pcch_va, 4u64) { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
     let loc_u: Vec<u16> = match state.reports[ri].report.store_location {
@@ -653,7 +659,8 @@ priv fn werp_get_store_location(
 }
 
 priv fn werp_get_store_type(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if h_report == 0u64 || !writable(out_va, 4u64) { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
@@ -667,7 +674,8 @@ priv fn werp_get_store_type(state: DiagWmi1State, h_report: u64, out_va: u64) ->
 }
 
 priv fn werp_delete_report(state: DiagWmi1State, h_store: u64, key_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_store_ptr(h_store) { return E_INVALIDARG }
     let .Some(key_u) = read_wide_units_z(key_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
@@ -699,7 +707,7 @@ priv fn werp_get_text_from_report(
     h_report: u64,
     key_va: u64,
     out_val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if out_val_va != 0u64 && !writable(out_val_va, 8u64) { return E_INVALIDARG }
     if h_report == 0u64 { return E_INVALIDARG }
     let .Some(key_u) = read_wide_units_z(key_va, MAX_CSTRING_LEN + 1u64) else { return E_INVALIDARG }

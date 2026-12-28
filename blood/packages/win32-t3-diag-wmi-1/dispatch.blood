@@ -15,7 +15,7 @@ priv fn dispatch_primary(
     mut state: DiagWmi1State,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let idx = id.to_u64()
     if idx < WER_BASE_ID { return .Some(dispatch_dbgeng(mut state, idx.to_u32(), a)) }
     if idx < EXPORT_COUNT { return .Some(dispatch_wer(mut state, (idx - WER_BASE_ID).to_u32(), a)) }
@@ -26,7 +26,7 @@ priv fn dispatch_dbgeng(
     mut state: DiagWmi1State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => hr_ret(dbg_connect(a.rcx, a.rdx, a.r8)) // DebugConnect
         1u32 => hr_ret(dbg_connect_wide(a.rcx, a.rdx, a.r8)) // DebugConnectWide
@@ -40,7 +40,7 @@ priv fn dispatch_wer(
     mut state: DiagWmi1State,
     local: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     match local {
         0u32 => hr_ret(wer_add_excluded_application(a.rcx, low_u32(a.rdx).cast_signed()))
         1u32 => hr_ret(wer_get_flags(state, a.rcx, a.rdx))
@@ -128,7 +128,7 @@ priv fn dispatch_com_vtable(
     mut state: DiagWmi1State,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if state.destroyed || slot >= COM_VTABLE_COUNT { return .None }
     if slot < VT_DBG_DATASPACES { return .Some(dbg_client_dispatch(mut state, slot - VT_DBG_CLIENT, a)) }
     if slot < VT_DBG_SYMBOLS { return .Some(dbg_dataspaces_dispatch(mut state, slot - VT_DBG_DATASPACES, a)) }
@@ -142,12 +142,13 @@ priv fn dispatch_com_vtable(
     .Some(wer_upsell_dlg_proc(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9.cast_signed()).cast_unsigned())
 }
 
-/// Dispatch an opt-in `wer.dll` replacement slot (`0..WER_REPL_COUNT`).
-pub fn dispatch_wer_replacement_slot(
+/// Dispatch an opt-in `wer.dll` replacement slot (`0..WER_REPL_COUNT`) using
+/// active `DiagWmi1Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_wer_replacement_slot_io(
     mut state: DiagWmi1State,
     slot: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     .Some(match slot {
         0u32 => hr_ret(wer_report_create(mut state, a.rcx, low_u32(a.rdx), a.r8, a.r9))
@@ -159,6 +160,40 @@ pub fn dispatch_wer_replacement_slot(
     })
 }
 
+/// Dispatch an opt-in `wer.dll` replacement slot (`0..WER_REPL_COUNT`).
+pub fn dispatch_wer_replacement_slot(
+    mut state: DiagWmi1State,
+    slot: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_wer_replacement_slot_io(mut state, slot, a)
+    }
+}
+
+/// Dispatch a synthetic VA at `(base, stride)` (or internal COM vtable / dialog-proc
+/// or opt-in `wer.dll` replacement band) with caller-provided `DiagWmi1Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut state: DiagWmi1State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_primary(mut state, id, args)
+    }
+    if is_com_vtable_va(va) {
+        return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
+    }
+    if wer_repl_slot_from_va(base, stride, va) is .Some(slot) {
+        return dispatch_wer_replacement_slot_io(mut state, slot, args)
+    }
+    .None
+}
+
 /// Dispatch a synthetic VA at `(base, stride)` (or internal COM vtable / dialog-proc
 /// or opt-in `wer.dll` replacement band) with caller-provided `DiagWmi1Host`.
 pub fn dispatch_va_at_with_host(
@@ -168,17 +203,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
-    if state.destroyed { return .None }
-    if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_primary(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
     }
-    if is_com_vtable_va(va) {
-        return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
-    }
-    if wer_repl_slot_from_va(base, stride, va) is .Some(slot) {
-        return dispatch_wer_replacement_slot(mut state, slot, args)
-    }
-    .None
 }
 
 /// Dispatch at `(base, stride)` under fail-closed `DiagWmi1Host.Unavailable`.
@@ -194,13 +221,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch a default-band synthetic VA with caller-provided `DiagWmi1Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: DiagWmi1State,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, state.dispatch_base, state.dispatch_stride, va, args)
+}
+
 /// Dispatch a default-band synthetic VA with caller-provided `DiagWmi1Host`.
 pub fn dispatch_va_with_host(
     mut state: DiagWmi1State,
     va: u64,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
-    dispatch_va_at_with_host(mut state, state.dispatch_base, state.dispatch_stride, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch a default-band synthetic VA under fail-closed `DiagWmi1Host.Unavailable`.
@@ -232,14 +271,26 @@ pub fn dispatch_token(
     dispatch_va(mut state, token, args)
 }
 
+/// Dispatch primary export `id` (`0..82`) with caller-provided `DiagWmi1Host`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: DiagWmi1State,
+    id: u32,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
 /// Dispatch primary export `id` (`0..82`) with caller-provided `DiagWmi1Host`.
 pub fn dispatch_by_id_with_host(
     mut state: DiagWmi1State,
     id: u32,
     args: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
-    if state.destroyed { return .None }
-    dispatch_primary(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
 }
 
 /// Dispatch primary export `id` (`0..82`) under `DiagWmi1Host.Unavailable`.
@@ -262,7 +313,7 @@ pub fn dispatch_by_name_with_host(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
     if state.destroyed { return .None }
     let .Some(id) = export_id_by_name(dll, name) else { return .None }
-    dispatch_primary(mut state, id, args)
+    dispatch_by_id_with_host(mut state, id, args)
 }
 
 /// Dispatch named export `(dll, name)` under `DiagWmi1Host.Unavailable`.

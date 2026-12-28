@@ -354,7 +354,8 @@ priv fn evt_validate_session(e: EvtState, session: u64) -> Result<(), u32> {
 
 // EVT_VARIANT & WCHAR output writers
 priv fn write_variant_string(s: str, buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let needed = low_u32(EVT_VARIANT_SIZE + raw.len())
@@ -372,7 +373,8 @@ priv fn write_variant_string(s: str, buf_size: u32, buf: u64, used: u64) -> u32 
 }
 
 priv fn write_variant_scalar(val: u64, ty: u32, buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let needed = low_u32(EVT_VARIANT_SIZE)
     guest_wr_u32(used, needed)
@@ -386,7 +388,8 @@ priv fn write_variant_scalar(val: u64, ty: u32, buf_size: u32, buf: u64, used: u
 }
 
 priv fn write_variant_guid(guid: [u8; 16], buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let needed = low_u32(EVT_VARIANT_SIZE + 16u64)
     guest_wr_u32(used, needed)
@@ -402,7 +405,8 @@ priv fn write_variant_guid(guid: [u8; 16], buf_size: u32, buf: u64, used: u64) -
 }
 
 priv fn write_variant_u32_array(vals: [u32], buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(body) = checked_mul64(vals.len(), 4u64) else { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let .Some(total) = checked_add64(EVT_VARIANT_SIZE, body) else { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
@@ -431,7 +435,8 @@ priv fn write_variant_u32_array(vals: [u32], buf_size: u32, buf: u64, used: u64)
 }
 
 priv fn write_variant_string_array(strings: [str], buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let encoded: Vec<Vec<u8>> = Vec.with_capacity(strings.len())
     for i in 0u64..strings.len() {
@@ -471,7 +476,8 @@ priv fn write_variant_string_array(strings: [str], buf_size: u32, buf: u64, used
 }
 
 priv fn write_wide_chars_out(raw_le_bytes: [u8], buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let units = raw_le_bytes.len() / 2u64
     if units > 0xFFFF_FFFFu64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
@@ -556,7 +562,8 @@ priv fn collect_publisher_channel_refs(e: EvtState, pub_id: str) -> Vec<ChannelR
 // ---------------------------------------------------------------------------
 
 priv fn evt_open_session(mut state: DiagWmi2State, login_class: u32, login_ptr: u64, _timeout: u32, flags: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if login_class != EVT_RPC_LOGIN || flags != 0u32 {
         set_last_err(ERR_INVALID_PARAMETER)
@@ -587,7 +594,8 @@ priv fn evt_close(mut state: DiagWmi2State, obj: u64) -> u32 needs { port_guest_
 }
 
 priv fn evt_open_channel_config(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if path_ptr == 0u64 || flags != 0u32 {
         set_last_err(ERR_INVALID_PARAMETER)
@@ -616,7 +624,7 @@ priv fn evt_get_channel_config_property(
     buf_size: u32,
     buf: u64,
     used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32 || used == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let .Some(id) = evt_decode_handle(h_cfg) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
     let .Some(.ChannelConfig { draft, .. }) = state.evt.handles.lookup(id) else {
@@ -654,7 +662,7 @@ priv fn evt_set_channel_config_property(
     prop_id: u32,
     flags: u32,
     val_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if flags != 0u32 || val_ptr == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let v_val = guest_rd_u64(val_ptr) ?? 0u64
     let v_ty = guest_rd_u32(val_ptr + 12u64) ?? 0u32
@@ -726,7 +734,8 @@ priv fn evt_open_channel_enum(mut state: DiagWmi2State, session: u64, flags: u32
 }
 
 priv fn evt_next_channel_path(mut state: DiagWmi2State, h_enum: u64, buf_size: u32, buf: u64, used: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if used == 0u64 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     let .Some(id) = evt_decode_handle(h_enum) else { set_last_err(ERR_INVALID_HANDLE); return 0u32 }
@@ -754,7 +763,8 @@ priv fn evt_next_channel_path(mut state: DiagWmi2State, h_enum: u64, buf_size: u
 }
 
 priv fn evt_query(mut state: DiagWmi2State, session: u64, path_ptr: u64, query_ptr: u64, flags: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     let valid = EVT_QUERY_CHANNEL_PATH | EVT_QUERY_FILE_PATH | EVT_QUERY_FORWARD_DIRECTION | EVT_QUERY_REVERSE_DIRECTION | EVT_QUERY_TOLERATE_QUERY_ERRORS
     if (flags & (valid ^ 0xFFFF_FFFFu32)) != 0u32
@@ -879,7 +889,8 @@ priv fn evt_query(mut state: DiagWmi2State, session: u64, path_ptr: u64, query_p
 }
 
 priv fn evt_next(mut state: DiagWmi2State, h_res: u64, ev_size: u32, ev_ptr: u64, _timeout: u32, flags: u32, ret_ptr: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if flags != 0u32 || ret_ptr == 0u64 || (ev_size > 0u32 && ev_ptr == 0u64) {
         set_last_err(ERR_INVALID_PARAMETER)

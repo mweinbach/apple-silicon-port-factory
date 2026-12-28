@@ -32,7 +32,8 @@ priv fn setup_commit_unlocked(
     context: u64,
     wide: bool,
 ) -> SetupApiCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(state) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
     let slot = match queue_check_building(state, handle) {
@@ -82,7 +83,8 @@ priv fn setup_install_file_unlocked(
     in_use_va: u64,
     wide: bool,
 ) -> SetupApiCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let has_in_use = variant == .Extended
     if has_in_use && !mem_accessible(in_use_va, 4u64, true) {
@@ -125,7 +127,8 @@ priv fn setup_scan_unlocked(
     out_va: u64,
     wide: bool,
 ) -> SetupApiCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(state) = SetupApiCoreStateLease.take() else { return .StateUnavailable }
     let slot = match queue_lookup_slot(state, handle) {
@@ -209,12 +212,13 @@ priv fn setup_scan_unlocked(
     .Handled(bool_rax(WIN32_TRUE))
 }
 
-/// Dispatch callback-invoking `win32_setupapi_core` tokens with `SetupApiCoreStateLease`.
-pub fn try_dispatch_unlocked(
+/// Dispatch callback-invoking `win32_setupapi_core` tokens with
+/// `SetupApiCoreStateLease` and `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> SetupApiCoreUnlockedResult needs {
-    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease, win32_rt_base.GuestIo
 } {
     if va == INTERNAL_OEM_DLGPROC_VA {
         return .Handled(SetupApiCoreHost.oem_dlg_dispatch(0u32, a.rcx, low_u32(a.rdx), a.r8, a.r9))
@@ -237,5 +241,17 @@ pub fn try_dispatch_unlocked(
         181u32 | 182u32 => setup_scan_unlocked(a.rcx, low_u32(a.rdx), a.r9, a.arg(4u64), a.arg(5u64), false)
         183u32 => setup_scan_unlocked(a.rcx, low_u32(a.rdx), a.r9, a.arg(4u64), a.arg(5u64), true)
         _ => .Fallback
+    }
+}
+
+/// Dispatch callback-invoking `win32_setupapi_core` tokens with `SetupApiCoreStateLease`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> SetupApiCoreUnlockedResult needs {
+    port_guest_mem.GuestMemSys, SetupApiCoreHost, SetupApiCoreStateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
 }

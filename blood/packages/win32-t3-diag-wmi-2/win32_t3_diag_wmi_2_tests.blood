@@ -136,7 +136,7 @@ priv fn mock_state_new(buf: u64) -> MockState {
     }
 }
 
-priv fn mk_bump(mut s: MockState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn mk_bump(mut s: MockState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sz = if bytes == 0u64 { 8u64 } else { ((bytes + 7u64) / 8u64) * 8u64 }
     if s.bump_ptr == 0u64 || s.bump_ptr + sz > s.bump_end { return 0u64 }
     let p = s.bump_ptr
@@ -221,7 +221,7 @@ priv fn mock_read_file_inner(mut s: MockState, h: u64, max_bytes: u32) -> Result
 
 priv layer MockDiagHost(
     move st: std.sync.Shared<std.sync.Mutex<MockState>>,
-): DiagWmi2Host needs { port_guest_mem.GuestMemSys } {
+): DiagWmi2Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     defer release_mock(move st)
 
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool {
@@ -641,18 +641,18 @@ priv fn t_free_buf(p: u64) needs { port_guest_mem.GuestMemSys } {
     if p != 0u64 { let _ = (try port_guest_mem.vm_free(p, TEST_BUF_SIZE)).is_ok() }
 }
 
-priv fn t_wstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(text)
     let _ = guest_write_bytes_raw(addr, raw.view_of())
 }
 
-priv fn t_cstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_cstr(addr: u64, text: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(text)
     let _ = guest_write_bytes_raw(addr, raw.view_of())
     guest_wr_u8(addr + raw.len(), 0u8)
 }
 
-priv fn t_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+priv fn t_guid(addr: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(addr, g.data1)
     guest_wr_u16(addr + 4u64, g.data2)
     guest_wr_u16(addr + 6u64, g.data3)
@@ -676,7 +676,8 @@ priv fn t_call_unavail(mut st: DiagWmi2State, dll: str, name: str, a: Win64Args)
 }
 
 priv fn t_com(mut st: DiagWmi2State, obj: u64, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     let vt = guest_rd_u64(obj) ?? 0u64
     let fva = guest_rd_u64(vt + slot * 8u64) ?? 0u64
@@ -691,7 +692,8 @@ priv fn t_a3(a0: u64, a1: u64, a2: u64) -> Win64Args { Win64Args.from_regs(a0, a
 priv fn t_a4(a0: u64, a1: u64, a2: u64, a3: u64) -> Win64Args { Win64Args.from_regs(a0, a1, a2, a3, 0u64) }
 
 priv fn t_as(sp: u64, a0: u64, a1: u64, a2: u64, a3: u64, extra: [u64]) -> Win64Args needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..extra.len() { guest_wr_u64(sp + i * 8u64, extra[i]) }
     Win64Args.from_regs(a0, a1, a2, a3, sp)
@@ -748,7 +750,7 @@ test "registry band contract data exports and concrete preservation" {
     assert (try register_exports_at(mut reg, 0x1000u64, 0u64)) == .Err(.ZeroStride)
     assert (try register_exports_at(mut reg, std.u64.MAX - 16u64, 16u64)) == .Err(.AddressOverflow)
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Some(st) = t_new_state() else { assert false; return }
         defer st.destroy()
         let des = data_exports(st)
@@ -791,7 +793,7 @@ test "registry band contract data exports and concrete preservation" {
 }
 
 test "fail closed defaults under unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc_buf()
         defer t_free_buf(buf)
         let .Some(st) = t_new_state() else { assert false; return }
@@ -839,7 +841,7 @@ test "fail closed defaults under unavailable host" {
 }
 
 test "faultrep exclusion minidump hang queue and er event" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc_buf()
         defer t_free_buf(buf)
         let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
@@ -947,7 +949,7 @@ test "faultrep exclusion minidump hang queue and er event" {
 }
 
 test "wdscore diagnostics logging printf blackboard and collections" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc_buf()
         defer t_free_buf(buf)
         let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
@@ -1070,7 +1072,7 @@ test "wdscore diagnostics logging printf blackboard and collections" {
 }
 
 test "wmiutils com factory path keylist and status code text" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc_buf()
         defer t_free_buf(buf)
         let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
@@ -1152,7 +1154,7 @@ test "wmiutils com factory path keylist and status code text" {
 }
 
 test "wevtapi core query render config format archive and classic" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc_buf()
         defer t_free_buf(buf)
         let mock = std.sync.Shared.new_mutex(mock_state_new(buf))
@@ -1281,7 +1283,7 @@ test "wevtapi core query render config format archive and classic" {
 }
 
 test "wevtapi evt137 binxml roundtrip and local evtx logfile" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let buf = t_alloc_buf()
         defer t_free_buf(buf)
         let mock = std.sync.Shared.new_mutex(mock_state_new(buf))

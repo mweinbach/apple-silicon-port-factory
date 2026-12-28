@@ -257,7 +257,7 @@ pub fn api_setup_initialize_file_log(
     name_va: u64,
     flags: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if (flags & ~(SPFILELOG_SYSTEMLOG | SPFILELOG_FORCENEW | SPFILELOG_QUERYONLY)) != 0u32 {
         set_err(ERROR_INVALID_FLAGS)
         return INVALID_HANDLE_VALUE
@@ -343,7 +343,7 @@ pub fn api_setup_query_file_log(
     capacity: u32,
     required_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(slot) = state.file_log_index.lookup(handle) else { return finish_bool(ERROR_INVALID_HANDLE) }
     if !state.file_logs[slot].alive { return finish_bool(ERROR_INVALID_HANDLE) }
     if info > SETUPFLOG_OTHER_INFO { return finish_bool(ERROR_INVALID_PARAMETER) }
@@ -409,7 +409,7 @@ priv fn valid_log_field(s: str) -> bool {
         && !str_contains_byte(s, 0x1Au8)
 }
 
-priv fn read_log_section_name(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+priv fn read_log_section_name(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(s) = guest_read_str_nonempty(va, wide) else { return .Err(ERROR_INVALID_PARAMETER) }
     if !valid_log_field(s) || str_contains_byte(s, '[') || str_contains_byte(s, ']')
         || win32_rt_base.utf16_code_unit_len(s) > 255u64
@@ -497,7 +497,7 @@ pub fn api_setup_log_file(
     extra_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if (flags & ~1u32) != 0u32 { return finish_bool(ERROR_INVALID_FLAGS) }
     let section = match read_log_section_name(section_va, wide) {
         .Ok(s) => s
@@ -552,7 +552,7 @@ pub fn api_setup_remove_file_log_entry(
     section_va: u64,
     target_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let section = match read_log_section_name(section_va, wide) {
         .Ok(s) => s
         .Err(e) => return finish_bool(e)

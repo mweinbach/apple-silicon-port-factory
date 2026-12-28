@@ -29,7 +29,7 @@ priv fn dw1_notify_wer_cb_u(
     h_report: u64,
     event_type: u32,
     status: i32,
-) -> bool needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+) -> bool needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease, win32_rt_base.GuestIo } {
     if !DiagWmi1Host.valid_callback(entry.callback) { return false }
     let cur_gen = DiagWmi1Host.callback_generation(entry.callback)
     let gen_ok = match cur_gen {
@@ -64,7 +64,7 @@ priv fn dw1_run_submit_callbacks_u(
     recover: bool,
     has_exc: bool,
     exc_code: u32,
-) needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+) needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease, win32_rt_base.GuestIo } {
     if h_report == 0u64 { return }
     let pre_cancelled = false
     let has_doc_cb = false
@@ -123,7 +123,8 @@ priv fn dw1_run_submit_callbacks_u(
 }
 
 priv fn dw1_submit_store_locked_u(report: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease
+    port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = DiagWmi1StateLease.take() else { return .Err(E_FAIL) }
     let .Some(ri) = find_report_slot(st, report) else {
@@ -157,7 +158,8 @@ priv fn dw1_submit_store_locked_u(report: u64) -> Result<u32, i32> needs {
 }
 
 priv fn dw1_submit_store_with_report_u(report: u64, dir: [u16], kind: u32) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease
+    port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = DiagWmi1StateLease.take() else { return .Err(E_FAIL) }
     let .Some(ri) = find_report_slot(st, report) else {
@@ -201,7 +203,8 @@ priv fn dw1_submit_store_with_report_u(report: u64, dir: [u16], kind: u32) -> Re
 }
 
 priv fn dw1_submit_store_inner_u(h_store: u64, key_va: u64, in_report: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease
+    port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(units) = read_wide_units_z(key_va, 256u64) else { return .Err(E_INVALIDARG) }
     let .Some(key) = units_to_str_strict(units.view_of()) else { return .Err(E_INVALIDARG) }
@@ -277,7 +280,7 @@ priv fn dw1_werp_submit_from_store_u(
     archive_key_va: u64,
     flags: u32,
     out_va: u64,
-) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = DiagWmi1StateLease.take() else { return .StateUnavailable }
     let dead = st0.destroyed
     DiagWmi1StateLease.put(move st0)
@@ -315,7 +318,7 @@ priv fn dw1_wer_report_submit_u(
     consent: u32,
     flags: u32,
     submit_result_va: u64,
-) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = DiagWmi1StateLease.take() else { return .StateUnavailable }
     let dead = st0.destroyed
     DiagWmi1StateLease.put(move st0)
@@ -398,7 +401,7 @@ priv fn dw1_resp_fetch_body_u(
     output: u64,
     post: bool,
     cid: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return E_NOTIMPL }
     let .Some(u) = read_wide_units_z(url_va, 2049u64) else { return E_INVALIDARG }
     let .Some(url) = units_to_str_strict(u.view_of()) else { return E_INVALIDARG }
@@ -444,7 +447,7 @@ priv fn dw1_resp_fetch_u(
     url_va: u64,
     output: u64,
     post: bool,
-) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease, win32_rt_base.GuestIo } {
     let .Some(st0) = DiagWmi1StateLease.take() else { return .StateUnavailable }
     if st0.destroyed {
         DiagWmi1StateLease.put(move st0)
@@ -487,11 +490,12 @@ priv fn dw1_resp_fetch_u(
 
 /// Dispatch `WerpSubmitReportFromStore` (export `81`), `WerReportSubmit`
 /// (replacement slot `3`), and `Werp{Cancel,Download}Response*` without holding
-/// `DiagWmi1State` across guest callbacks or loopback HTTP I/O.
-pub fn try_dispatch_unlocked(
+/// `DiagWmi1State` across guest callbacks or loopback HTTP I/O, routing guest
+/// memory access through `win32_rt_base.GuestIo`.
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         let base = WER_BASE_ID.to_u32()
         if id == base + 27u32 {
@@ -526,4 +530,14 @@ pub fn try_dispatch_unlocked(
         return dw1_wer_report_submit_u(a.rcx, low_u32(a.rdx), low_u32(a.r8), a.r9)
     }
     .Fallback
+}
+
+/// Dispatch unlocked `wer.dll` exports under `win32_rt_base.GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> DiagWmi1UnlockedResult needs { port_guest_mem.GuestMemSys, DiagWmi1Host, DiagWmi1StateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

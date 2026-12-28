@@ -38,7 +38,8 @@ priv struct AssertedPublisher {
 }
 
 priv fn evt137_read_config_path(ptr: u64) -> Result<str, u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     let s = match read_guest_wstr_strict(ptr, EVT_MAX_RPC_CHANNEL_LEN) {
         .Ok(v) => v
@@ -388,7 +389,8 @@ priv fn evt137_walk_pub_channels(
 }
 
 priv fn evt_int_assert_config(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     let res = evt137_assert_impl(mut state, session, path_ptr, flags)
     match res {
@@ -398,7 +400,8 @@ priv fn evt_int_assert_config(mut state: DiagWmi2State, session: u64, path_ptr: 
 }
 
 priv fn evt137_assert_impl(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> Result<(), u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(ERR_INVALID_PARAMETER) }
     if evt_validate_session(state.evt, session) is .Err(e) { return .Err(e) }
@@ -452,7 +455,8 @@ priv fn evt137_assert_impl(mut state: DiagWmi2State, session: u64, path_ptr: u64
 }
 
 priv fn evt_int_retract_config(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     match evt137_retract_impl(mut state, session, path_ptr, flags) {
         .Ok(()) => { set_last_err(ERR_SUCCESS); 1u32 }
@@ -461,7 +465,8 @@ priv fn evt_int_retract_config(mut state: DiagWmi2State, session: u64, path_ptr:
 }
 
 priv fn evt137_retract_impl(mut state: DiagWmi2State, session: u64, path_ptr: u64, flags: u32) -> Result<(), u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if (flags & (1u32 ^ 0xFFFF_FFFFu32)) != 0u32 { return .Err(ERR_INVALID_PARAMETER) }
     if evt_validate_session(state.evt, session) is .Err(e) { return .Err(e) }
@@ -536,7 +541,7 @@ priv fn evt_int_report_event_and_source_async(
     data_size: u32,
     strings_ptr: u64,
     raw_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     match evt137_report_impl(mut state, thread_ctx, src_ptr, ev_type, ev_cat, ev_id, sid_ptr, num_strings, data_size, strings_ptr, raw_ptr) {
         .Ok(()) => { set_last_err(ERR_SUCCESS); 1u32 }
         .Err(e) => { set_last_err(e); 0u32 }
@@ -555,7 +560,7 @@ priv fn evt137_report_impl(
     data_size: u32,
     strings_ptr: u64,
     raw_ptr: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if (data_size != 0u32 && raw_ptr == 0u64) || (num_strings != 0u16 && strings_ptr == 0u64) || src_ptr == 0u64 {
         return .Err(ERR_INVALID_PARAMETER)
     }

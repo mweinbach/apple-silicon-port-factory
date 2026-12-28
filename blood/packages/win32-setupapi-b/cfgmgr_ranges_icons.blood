@@ -162,6 +162,7 @@ priv fn rng_replace(mut st: SetupApiBState, handle: u64, move next: Vec<RangeSpa
 pub fn op_cm_create_range_list(mut st: SetupApiBState, out: u64, flags: u32) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if !accessible(out, 8u64, true) { return CR_INVALID_POINTER }
@@ -250,7 +251,7 @@ pub fn op_cm_find_range(
     end: u64,
     handle: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if !accessible(out, 8u64, true) { return CR_INVALID_POINTER }
     let .Some(list) = st.range_lists.get_view(handle) else { return CR_INVALID_RANGE_LIST }
@@ -269,7 +270,7 @@ priv fn rng_select(
     start_va: u64,
     end_va: u64,
     cursor_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(start_va, 8u64, true) || !accessible(end_va, 8u64, true)
         || !accessible(cursor_va, 8u64, true)
     {
@@ -299,7 +300,7 @@ pub fn op_cm_first_range(
     end_va: u64,
     cursor_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     rng_select(st, .Some(handle), start_va, end_va, cursor_va)
 }
@@ -310,7 +311,7 @@ pub fn op_cm_next_range(
     start_va: u64,
     end_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     rng_select(st, .None, start_va, end_va, cursor_va)
 }
@@ -503,6 +504,7 @@ priv fn ico_registered_mini(mut st: SetupApiBState, g: port_bytes.Guid) -> Optio
 pub fn op_setup_di_get_class_bitmap_index(mut st: SetupApiBState, class_va: u64, index_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !accessible(index_va, 4u64, true) || (class_va != 0u64 && !accessible(class_va, 16u64, false)) {
         return dev_finish(.Err(ERROR_INVALID_PARAMETER))
@@ -524,7 +526,7 @@ pub fn op_setup_di_load_class_icon(
     class_va: u64,
     large_va: u64,
     mini_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if (large_va == 0u64 && mini_va == 0u64)
         || (class_va != 0u64 && !accessible(class_va, 16u64, false))
         || (large_va != 0u64 && !accessible(large_va, 8u64, true))
@@ -576,6 +578,7 @@ pub fn op_setup_di_load_class_icon(
 priv fn ico_valid_list_data(data: u64, write: bool) -> bool needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     accessible(data, ICO_LIST_SIZE.to_u64(), write) && (guest_rd_u32(data) ?? 0u32) == ICO_LIST_SIZE
 }
@@ -583,6 +586,7 @@ priv fn ico_valid_list_data(data: u64, write: bool) -> bool needs {
 pub fn op_setup_di_get_class_image_list(mut st: SetupApiBState, data: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !ico_valid_list_data(data, true) { return dev_finish(.Err(ERROR_INVALID_USER_BUFFER)) }
     let classes = match reg_setup_classes_all() {
@@ -625,6 +629,7 @@ pub fn op_setup_di_get_class_image_list(mut st: SetupApiBState, data: u64) -> i3
 pub fn op_setup_di_get_class_image_index(st: SetupApiBState, data: u64, class_va: u64, index_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !ico_valid_list_data(data, false) { return dev_finish(.Err(ERROR_INVALID_USER_BUFFER)) }
     if !accessible(index_va, 4u64, true) || !accessible(class_va, 16u64, false) {
@@ -649,6 +654,7 @@ pub fn op_setup_di_get_class_image_index(st: SetupApiBState, data: u64, class_va
 pub fn op_setup_di_destroy_class_image_list(mut st: SetupApiBState, data: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !ico_valid_list_data(data, true) { return dev_finish(.Err(ERROR_INVALID_USER_BUFFER)) }
     let himl = guest_rd_u64(data + 8u64) ?? 0u64
@@ -683,7 +689,7 @@ pub fn op_setup_di_draw_mini_icon(
     rect_va: u64,
     index: i32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(rect_va, 16u64, false) || index < 0i32 {
         set_err(ERROR_INVALID_PARAMETER)
         return 0i32
@@ -781,7 +787,7 @@ pub fn op_cm_register_notification(
     context: u64,
     callback: u64,
     handle_out: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(handle_out, 8u64, true) { return CR_FAILURE }
     let _ = guest_wr_u64(handle_out, 0u64)
     if callback == 0u64 { return CR_INVALID_DATA }
@@ -878,7 +884,7 @@ pub fn notify_hid_change(
     id: str,
     path: str,
     arrived: bool,
-) needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if st.notifications.is_empty() { return }
     let tokens: Vec<u64> = []
     let ks = st.notifications.keys_view()

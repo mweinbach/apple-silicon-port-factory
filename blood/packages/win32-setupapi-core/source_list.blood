@@ -67,7 +67,7 @@ priv fn is_platform_dir_suffix(suffix: str) -> bool {
         || eq_ci(suffix, "ppc")
 }
 
-priv fn source_read(va: u64, wide: bool) -> Result<SourceEntry, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+priv fn source_read(va: u64, wide: bool) -> Result<SourceEntry, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(display) = guest_read_str_nonempty(va, wide) else {
         return .Err(ERROR_INVALID_PARAMETER)
     }
@@ -101,7 +101,7 @@ pub fn api_setup_set_source_list(
     list_va: u64,
     count: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let allowed = SRCLIST_TEMPORARY | SRCLIST_NOBROWSE | SRCLIST_SYSTEM | SRCLIST_USER
     if (flags & ~allowed) != 0u32
         || (flags & (SRCLIST_SYSTEM | SRCLIST_USER | SRCLIST_TEMPORARY)) == 0u32
@@ -164,7 +164,7 @@ pub fn api_setup_change_source_list(
     source_va: u64,
     op: SourceListOp,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let add = op == .Add
     let extra = if add { SRCLIST_APPEND } else { SRCLIST_SUBDIRS }
     let allowed = SRCLIST_SYSTEM | SRCLIST_USER | SRCLIST_SYSIFADMIN | extra
@@ -216,7 +216,7 @@ pub fn api_setup_query_source_list(
     out_va: u64,
     count_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let allowed = SRCLIST_SYSTEM | SRCLIST_USER | SRCLIST_NOSTRIPPLATFORM
     if (flags & ~allowed) != 0u32 {
         return src_finish(ERROR_INVALID_FLAGS)
@@ -284,7 +284,7 @@ pub fn api_setup_free_source_list(
     out_va: u64,
     count: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !mem_accessible(out_va, 8u64, true) {
         return src_finish(ERROR_INVALID_PARAMETER)
     }
@@ -371,7 +371,7 @@ pub fn api_setup_prompt_for_disk(
     capacity: u32,
     required_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(file) = guest_read_str(file_va, wide) else {
         set_err(ERROR_INVALID_PARAMETER)
         return DPROMPT_CANCEL

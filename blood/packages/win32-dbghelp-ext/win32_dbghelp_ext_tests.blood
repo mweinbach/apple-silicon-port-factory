@@ -60,7 +60,7 @@ priv const IMM_DBGHELP_NAMES: [str; 34] = [
 // +72: valid_hwnd (u64)
 // +80: valid_proc (u64)
 // +88: cb_fn_tag (u64)
-priv layer MockDbgHost(cfg: u64): DbghelpExtHost needs { port_guest_mem.GuestMemSys } {
+priv layer MockDbgHost(cfg: u64): DbghelpExtHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn inaccessible_at(_a: u64, _l: u64, _w: bool) -> Option<Option<u64>> { .None }
     fn is_unregistered_host_text(_a: u64) -> Option<bool> { .Some(false) }
     fn call_guest8(
@@ -213,11 +213,11 @@ priv layer MockDbgHost(cfg: u64): DbghelpExtHost needs { port_guest_mem.GuestMem
     }
 }
 
-priv fn t_read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_read_cstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_guest_cstr_opt(va, 4096u64) ?? ""
 }
 
-priv fn t_read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_read_wstr(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     read_guest_wstr_opt(va, 4096u64) ?? ""
 }
 
@@ -285,7 +285,7 @@ test "dispatch contract, 166 ascending names, zero overlap, registry, destroy" {
     assert reg.resolve_name(DBGHELP_DLL, "SymRegisterCallback")? == reg.resolve_name(DBGHELP_DLL, "SymRegisterCallback64")?
     assert reg.resolve_name(DBGHELP_DLL, "SymRegisterFunctionEntryCallback")? == reg.resolve_name(DBGHELP_DLL, "SymRegisterFunctionEntryCallback64")?
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert (try DbghelpExtState.with_dispatch_base(0u64, 16u64)).is_err()
         assert (try DbghelpExtState.with_dispatch_base(DISPATCH_BASE, 0u64)).is_err()
         assert (try DbghelpExtState.with_dispatch_base(std.u64.MAX - 8u64, 16u64)).is_err()
@@ -310,7 +310,7 @@ test "dispatch contract, 166 ascending names, zero overlap, registry, destroy" {
 }
 
 test "fail-closed defaults, matching, images, undname, and extended options" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try DbghelpExtState.new() else { assert false
  return }
         let .Some(scratch) = alloc_guest_zero(mut st, 4096u64) else { assert false
@@ -408,7 +408,7 @@ test "fail-closed defaults, matching, images, undname, and extended options" {
 }
 
 test "symbols lifecycle, callbacks, source tokens, and host mock" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try DbghelpExtState.new() else { assert false
  return }
         let .Some(cfg) = alloc_guest_zero(mut st, 128u64) else { assert false
@@ -562,7 +562,7 @@ test "symbols lifecycle, callbacks, source tokens, and host mock" {
 }
 
 test "StackWalk64, StackWalkEx, and SymGetUnwindInfo" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try DbghelpExtState.new() else { assert false
  return }
         let .Some(cfg) = alloc_guest_zero(mut st, 128u64) else { assert false
@@ -708,7 +708,7 @@ test "34 core replacements, canonical aliases, unified dispatch, and Image* help
     assert reg.resolve_name(DBGHELP_DLL, "SymMatchString")? == reg.resolve_name(DBGHELP_DLL, "SymMatchStringA")?
     assert reg.resolve_name(DBGHELP_DLL, "SymUnDName")? == reg.resolve_name(DBGHELP_DLL, "SymUnDName64")?
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try DbghelpExtState.new() else {
             assert false
             return

@@ -106,7 +106,8 @@ priv fn retail_report_ext_new() -> RetailReportExt {
 }
 
 priv fn ensure_report_info_va(mut state: DiagWmi1State, ri: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let cur = state.reports[ri].report.ext.report_info_va
     if cur != 0u64 { return cur }
@@ -142,13 +143,15 @@ priv fn trim_wide_ws(u: [u16]) -> Vec<u16> {
 }
 
 priv fn force_nul_unit_guest(base: u64, byte_off: u64, max_units: u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     guest_wr_u16(base + byte_off + (max_units - 1u64) * 2u64, 0u16)
 }
 
 priv fn read_wide_field_guest_str(base: u64, byte_off: u64, max_units: u64) -> str needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let units: Vec<u16> = []
     for i in 0u64..max_units {
@@ -160,7 +163,8 @@ priv fn read_wide_field_guest_str(base: u64, byte_off: u64, max_units: u64) -> s
 }
 
 priv fn read_wide_field_guest_units(base: u64, byte_off: u64, max_units: u64) -> Vec<u16> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let units: Vec<u16> = []
     for i in 0u64..max_units {
@@ -172,7 +176,8 @@ priv fn read_wide_field_guest_units(base: u64, byte_off: u64, max_units: u64) ->
 }
 
 priv fn retail_ensure_file_entry(mut state: DiagWmi1State, ri: u64, idx: u64) -> bool needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if state.reports[ri].report.ext.files.contains(idx) { return true }
     let path_str = state.reports[ri].report.files[idx].path.clone()
@@ -209,7 +214,8 @@ priv struct ExtractFileItem {
 }
 
 priv fn retail_extraction_files(mut state: DiagWmi1State, h_report: u64) -> Result<Vec<ExtractFileItem>, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(ri) = find_report_slot(state, h_report) else { return .Err(E_INVALIDARG) }
     let budget: u64 = 8u64 << 20u64
@@ -242,7 +248,8 @@ priv fn is_valid_report_info_size(sz: u64) -> bool {
 }
 
 priv fn retail_update_information(mut state: DiagWmi1State, ri: u64, info_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if !readable(info_va, 4u64) { return E_INVALIDARG }
     let sz = guest_rd_u32(info_va).to_u64()
@@ -270,7 +277,8 @@ priv fn retail_update_information(mut state: DiagWmi1State, ri: u64, info_va: u6
 // ---------------------------------------------------------------------------
 
 priv fn werp_get_event_type(mut state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va != 0u64 && !writable(out_va, 8u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -292,7 +300,8 @@ priv fn werp_get_event_type(mut state: DiagWmi1State, h_report: u64, out_va: u64
 }
 
 priv fn werp_set_event_name(mut state: DiagWmi1State, h_report: u64, name_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if h_report == 0u64 || name_va == 0u64 { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
@@ -315,7 +324,8 @@ priv fn werp_set_event_name(mut state: DiagWmi1State, h_report: u64, name_va: u6
 }
 
 priv fn werp_get_report_type(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -325,7 +335,8 @@ priv fn werp_get_report_type(state: DiagWmi1State, h_report: u64, out_va: u64) -
 }
 
 priv fn werp_get_report_flags(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -342,7 +353,8 @@ priv fn werp_set_report_flags(mut state: DiagWmi1State, h_report: u64, flags: u3
 }
 
 priv fn werp_get_report_information(mut state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va != 0u64 && !writable(out_va, 8u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -354,7 +366,8 @@ priv fn werp_get_report_information(mut state: DiagWmi1State, h_report: u64, out
 }
 
 priv fn werp_set_report_information(mut state: DiagWmi1State, h_report: u64, info_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if h_report == 0u64 || info_va == 0u64 { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
@@ -362,7 +375,8 @@ priv fn werp_set_report_information(mut state: DiagWmi1State, h_report: u64, inf
 }
 
 priv fn werp_get_report_time(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va != 0u64 && !writable(out_va, 8u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -372,7 +386,8 @@ priv fn werp_get_report_time(state: DiagWmi1State, h_report: u64, out_va: u64) -
 }
 
 priv fn werp_set_report_time(mut state: DiagWmi1State, h_report: u64, time_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if h_report == 0u64 || !readable(time_va, 8u64) { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
@@ -383,7 +398,8 @@ priv fn werp_set_report_time(mut state: DiagWmi1State, h_report: u64, time_va: u
 }
 
 priv fn werp_get_num_sig_params(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -402,7 +418,7 @@ priv fn werp_get_sig_param_by_index(
     param_idx: u32,
     out_val_va: u64,
     out_name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if (out_val_va != 0u64 && !writable(out_val_va, 8u64))
         || (out_name_va != 0u64 && !writable(out_name_va, 8u64))
     {
@@ -461,7 +477,7 @@ priv fn werp_get_ui_param_by_index(
     h_report: u64,
     ui_type_id: u32,
     out_val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if out_val_va != 0u64 && !writable(out_val_va, 8u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_val_va == 0u64 { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
@@ -499,7 +515,7 @@ priv fn werp_set_dynamic_parameter_units(
     param_id: u32,
     name_in: [u16],
     val_in: [u16],
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if h_report == 0u64 || param_id >= WER_MAX_DYNAMIC_SET_PARAMS { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
     let nlen = if name_in.len() > WER_MAX_DYNAMIC_NAME_LEN { WER_MAX_DYNAMIC_NAME_LEN } else { name_in.len() }
@@ -527,7 +543,7 @@ priv fn werp_set_dynamic_parameter(
     param_id: u32,
     name_va: u64,
     val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || param_id >= WER_MAX_DYNAMIC_SET_PARAMS || name_va == 0u64 || val_va == 0u64 {
         return E_INVALIDARG
     }
@@ -543,7 +559,7 @@ priv fn werp_get_dynamic_parameter(
     param_id: u32,
     out_name_va: u64,
     out_val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if (out_name_va != 0u64 && !writable(out_name_va, 8u64))
         || (out_val_va != 0u64 && !writable(out_val_va, 8u64))
     {
@@ -573,7 +589,7 @@ priv fn werp_add_file_units(
     file_flags: u32,
     disp_opt: Option<Vec<u16>>,
     cab_opt: Option<Vec<u16>>,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || rep_file_type < 0i32 || rep_file_type >= WER_FILE_TYPE_MAX_WERP {
         return E_INVALIDARG
     }
@@ -651,7 +667,7 @@ priv fn werp_add_file(
     file_flags: u32,
     disp_va: u64,
     cab_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || path_va == 0u64 || rep_file_type < 0i32 || rep_file_type >= WER_FILE_TYPE_MAX_WERP {
         return E_INVALIDARG
     }
@@ -670,7 +686,8 @@ priv fn werp_add_file(
 }
 
 priv fn werp_get_num_files(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -688,7 +705,7 @@ priv fn werp_get_file_by_index(
     p_disp: u64,
     p_path: u64,
     p_cab: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if (p_type != 0u64 && !writable(p_type, 4u64))
         || (p_flags != 0u64 && !writable(p_flags, 4u64))
         || (p_disp != 0u64 && !writable(p_disp, 8u64))
@@ -721,7 +738,7 @@ priv fn werp_get_file_path_by_index(
     h_report: u64,
     dw_index: u32,
     out_path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if out_path_va != 0u64 && !writable(out_path_va, 8u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_path_va == 0u64 { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }

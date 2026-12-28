@@ -408,7 +408,7 @@ pub fn op_cm_create_devnode(
     parent: u32,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(out, 4u64, true) { return CR_INVALID_POINTER }
     let .Some(raw) = guest_req_text(id_va, wide) else { return CR_INVALID_POINTER }
     if (flags & not32(0xFu32)) != 0u32 { return CR_INVALID_FLAG }
@@ -444,6 +444,7 @@ pub fn op_cm_create_devnode(
 priv fn loc_check_emit_path(path: str, out: u64, len_va: u64, wide: bool) -> Result<(Vec<u8>, u64), u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !accessible(len_va, 4u64, true) || out == 0u64 { return .Err(CR_INVALID_POINTER) }
     let cap = (guest_rd_u32(len_va) ?? 0u32).to_u64()
@@ -465,7 +466,7 @@ pub fn op_cm_get_device_interface_alias(
     len_va: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     let .Some(path) = guest_req_text(path_va, wide) else { return CR_INVALID_POINTER }
     let .Some(cls) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
@@ -492,7 +493,7 @@ pub fn op_cm_register_device_interface(
     len_va: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     let .Some(cls) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
     let .Ok(ref_opt) = guest_opt_text(ref_va, wide) else { return CR_INVALID_POINTER }
@@ -531,6 +532,7 @@ pub fn op_cm_register_device_interface(
 pub fn op_cm_unregister_device_interface(mut st: SetupApiBState, path_va: u64, flags: u32, wide: bool) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     let .Some(p) = guest_req_text(path_va, wide) else { return CR_INVALID_POINTER }
@@ -627,7 +629,7 @@ priv fn op_cm_request_eject_or_remove(
     flags: u32,
     eject: bool,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if (flags & not32(if eject { 0u32 } else { 7u32 })) != 0u32 { return CR_INVALID_FLAG }
     if veto_va != 0u64 && !accessible(veto_va, 4u64, true) { return CR_INVALID_POINTER }
     let u_sz: u64 = if wide { 2u64 } else { 1u64 }
@@ -669,6 +671,7 @@ pub fn op_cm_setup_devnode(st: SetupApiBState, node: u32, flags: u32) -> u32 nee
 pub fn op_cm_get_global_state(out: u64, flags: u32) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if !accessible(out, 4u64, true) { return CR_INVALID_POINTER }
@@ -843,6 +846,7 @@ priv fn root_retire_endpoint_path(sym_link: str, cls: port_bytes.Guid) -> Result
 pub fn op_cm_add_id(st: SetupApiBState, inst: u32, id_va: u64, flags: u32, wide: bool) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if (flags & not32(1u32)) != 0u32 { return CR_INVALID_FLAG }
     let .Some(id) = guest_req_text(id_va, wide) else { return CR_INVALID_POINTER }

@@ -184,7 +184,7 @@ priv fn resp_fetch_inner(
     output: u64,
     post: bool,
     cid: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if url_va == 0u64 { return .Err(E_NOTIMPL) }
     let .Some(u) = read_wide_units_z(url_va, 2049u64) else { return .Err(E_INVALIDARG) }
     let .Some(url) = units_to_str_strict(u.view_of()) else { return .Err(E_INVALIDARG) }
@@ -232,7 +232,7 @@ priv fn resp_fetch(
     url_va: u64,
     output: u64,
     post: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if output == 0u64 || (!post && url_va == 0u64) { return E_INVALIDARG }
     let .Some(ri) = find_report_slot(state, handle) else { return E_INVALIDARG }
     if state.reports[ri].report.download_cancel_id != 0u64 { return E_BUSY }
@@ -258,7 +258,7 @@ priv fn werp_download_response_template(
     handle: u64,
     url_va: u64,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     resp_fetch(mut state, handle, url_va, output, false)
 }
 
@@ -271,7 +271,7 @@ priv fn werp_download_response(
     _primary: u32,
     _secondary: u32,
     _manufacturer_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     resp_fetch(mut state, handle, url_va, output, true)
 }
 
@@ -305,7 +305,8 @@ priv fn missing_update_parent(key: str) -> bool needs { DiagWmi1Host } {
 }
 
 priv fn submit_load_fixed(mut state: DiagWmi1State, dir: [u16], kind: u32) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(name) = units_to_str_strict(dir) else { return .Err(E_INVALIDARG) }
     if DiagWmi1Host.fixed_mount_root(name).is_none() { return .Err(E_NOTIMPL) }
@@ -322,7 +323,7 @@ priv fn submit_store_inner(
     h_store: u64,
     key_va: u64,
     in_report: u64,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let .Some(units) = read_wide_units_z(key_va, 256u64) else { return .Err(E_INVALIDARG) }
     let .Some(key) = units_to_str_strict(units.view_of()) else { return .Err(E_INVALIDARG) }
     if key.is_empty() { return .Err(E_INVALIDARG) }
@@ -356,7 +357,7 @@ priv fn submit_store_with_report(
     report: u64,
     dir: [u16],
     kind: u32,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let .Some(ri) = find_report_slot(state, report) else { return .Err(E_FAIL) }
     let loc_ok = match state.reports[ri].report.store_location {
         .Some(loc) => units_eq(loc.view_of(), dir)
@@ -388,7 +389,8 @@ priv fn submit_store_with_report(
 }
 
 priv fn submit_store_locked(mut state: DiagWmi1State, report: u64) -> Result<u32, i32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ri) = find_report_slot(state, report) else { return .Err(E_FAIL) }
     if state.reports[ri].report.store_submitted {
@@ -423,7 +425,7 @@ priv fn werp_submit_report_from_store(
     archive_key_va: u64,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let watch: Option<u64> = if out_va == 0u64 {
         .None
     } else {

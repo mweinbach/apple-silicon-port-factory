@@ -186,7 +186,8 @@ pub fn Win64Args.stack_arg(a: Win64Args, k: u64) -> u64 needs { port_guest_mem.G
     let .Ok(slot_off) = (try port_bytes.checked_mul_u64(k, 8u64)) else { return 0u64 }
     let .Ok(off) = (try port_bytes.checked_add_u64(WIN64_STACK_ARG_BASE, slot_off)) else { return 0u64 }
     let .Ok(addr) = (try port_bytes.checked_add_u64(a.rsp, off)) else { return 0u64 }
-    guest_read_u64(addr) ?? 0u64
+    if !probe_guest_span(addr, 8u64, false) { return 0u64 }
+    (try port_guest_mem.rd_u64(addr)).ok() ?? 0u64
 }
 
 /// Read zero-based Win64 argument `index` (`0..=3` registers, `4+` stack).
@@ -544,66 +545,68 @@ pub fn mem_accessible(addr: u64, len: u64, write: bool) -> bool needs { SetupApi
     SetupApiCoreHost.check_memory(addr, len, write)
 }
 
-pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn canonical_guest_span(addr: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return false }
+    let .Ok(last) = (try port_bytes.checked_add_u64(addr, len - 1u64)) else { return false }
+    last < 0xFFFF_0000_0000_0000u64
+}
+
+pub fn guest_read_exact(va: u64, mut dst: [u8]) -> bool needs { win32_rt_base.GuestIo } {
     if dst.len() == 0u64 { return true }
-    if !probe_guest_span(va, dst.len(), false) { return false }
-    (try port_guest_mem.read_into(va, mut dst)).is_ok()
+    if !canonical_guest_span(va, dst.len()) { return false }
+    win32_rt_base.GuestIo.read_into(va, mut dst)
 }
 
-pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_exact(va: u64, src: [u8]) -> bool needs { win32_rt_base.GuestIo } {
     if src.len() == 0u64 { return true }
-    if !probe_guest_span(va, src.len(), true) { return false }
-    (try port_guest_mem.write_from(va, src)).is_ok()
+    if !canonical_guest_span(va, src.len()) { return false }
+    win32_rt_base.GuestIo.write_from(va, src)
 }
 
-pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_read_u16(va: u64) -> Option<u16> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: [u8; 2] = [0u8; 2]
     if !guest_read_exact(va, mut buf) { return .None }
     .Some(std.bytes.load_u16_le(buf, 0u64))
 }
 
-pub fn guest_write_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_u16(va: u64, v: u16) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: [u8; 2] = [0u8; 2]
     std.bytes.store_u16_le_slice(mut buf, 0u64, v)
     guest_write_exact(va, buf)
 }
 
-pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_read_u32(va: u64) -> Option<u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: [u8; 4] = [0u8; 4]
     if !guest_read_exact(va, mut buf) { return .None }
     .Some(std.bytes.load_u32_le(buf, 0u64))
 }
 
-pub fn guest_write_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_u32(va: u64, v: u32) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: [u8; 4] = [0u8; 4]
     std.bytes.store_u32_le_slice(mut buf, 0u64, v)
     guest_write_exact(va, buf)
 }
 
-pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_read_u64(va: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: [u8; 8] = [0u8; 8]
     if !guest_read_exact(va, mut buf) { return .None }
     .Some(std.bytes.load_u64_le(buf, 0u64))
 }
 
-pub fn guest_write_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_u64(va: u64, v: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf: [u8; 8] = [0u8; 8]
     std.bytes.store_u64_le_slice(mut buf, 0u64, v)
     guest_write_exact(va, buf)
 }
 
-pub fn guest_read_bytes_vec(va: u64, len: u64) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys } {
+pub fn guest_read_bytes_vec(va: u64, len: u64) -> Option<Vec<u8>> needs { win32_rt_base.GuestIo } {
     if len == 0u64 { return .Some(Vec.new()) }
-    if !probe_guest_span(va, len, false) { return .None }
-    let out = Vec.with_capacity(len)
-    for _ in 0u64..len { out.push(0u8) }
-    if (try port_guest_mem.read_into(va, mut out.view_of_mut())).is_err() {
-        return .None
-    }
-    .Some(out)
+    if !canonical_guest_span(va, len) { return .None }
+    win32_rt_base.read_bytes_io(va, len)
 }
 
-pub fn guest_read_str(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+pub fn guest_read_str(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .None }
     if wide {
         let .Some(units) = guest_read_wide_units(va, MAX_GUEST_STR_LEN) else { return .None }
@@ -619,20 +622,20 @@ pub fn guest_read_str(va: u64, wide: bool) -> Option<str> needs { port_guest_mem
             last_page = page
         }
         if addr <= 0xFFFFu64 || addr >= 0xFFFF_0000_0000_0000u64 { return .None }
-        let .Ok(b) = try port_guest_mem.probe_ld8(addr) else { return .None }
+        let .Some(b) = win32_rt_base.rd_u8_io(addr) else { return .None }
         if b == 0u8 { return .Some(std.text.from_utf8_lossy(out.view_of())) }
         out.push_byte(b)
     }
     .None
 }
 
-pub fn guest_read_str_nonempty(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+pub fn guest_read_str_nonempty(va: u64, wide: bool) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(s) = guest_read_str(va, wide) else { return .None }
     if s.is_empty() { .None } else { .Some(s) }
 }
 
 /// Read raw NUL-terminated UTF-16LE code units (without trailing NUL), bounded by `max_units`.
-pub fn guest_read_wide_units(va: u64, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+pub fn guest_read_wide_units(va: u64, max_units: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if va == 0u64 { return .None }
     let out: Vec<u16> = Vec.new()
     let last_page = std.u64.MAX
@@ -653,7 +656,7 @@ pub fn guest_read_wide_units(va: u64, max_units: u64) -> Option<Vec<u16>> needs 
 }
 
 /// Write raw UTF-16LE code units to `va` (no implicit NUL added).
-pub fn guest_write_wide_units(va: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn guest_write_wide_units(va: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = units.len()
     if n == 0u64 { return true }
     let buf = std.bytes.Bytes.with_capacity(n * 2u64)
@@ -698,6 +701,18 @@ pub fn text_unit_len(text: str, wide: bool) -> u64 {
     if wide { win32_rt_base.utf16_code_unit_len(text) } else { text.len() }
 }
 
+pub fn guest_write_str_z(dst: u64, cap: u64, text: str, wide: bool) -> bool needs { win32_rt_base.GuestIo } {
+    if wide {
+        win32_rt_base.write_wstr_io(dst, cap, text).is_some()
+    } else {
+        let .Ok(req) = (try port_bytes.checked_add_u64(text.len(), 1u64)) else { return false }
+        if dst == 0u64 || cap < req { return false }
+        let raw = std.bytes.of_str(text)
+        raw.push(0u8)
+        win32_rt_base.write_bytes_io(dst, raw.view_of())
+    }
+}
+
 /// Write a NUL-terminated ANSI/UTF-16 string following SetupAPI's `emit_string`
 /// contract: always reports `*needed = len + 1` (in code units); returns `0`
 /// (success) when `dst == 0` (size probe); returns `ERROR_INSUFFICIENT_BUFFER`
@@ -708,7 +723,7 @@ pub fn emit_string_out(
     cap: u32,
     needed: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let unit_len = text_unit_len(text, wide)
     let .Ok(req64) = (try port_bytes.checked_add_u64(unit_len, 1u64)) else { return ERROR_NOT_ENOUGH_MEMORY }
     let .Some(req) = u64_to_u32(req64) else { return ERROR_NOT_ENOUGH_MEMORY }
@@ -722,11 +737,7 @@ pub fn emit_string_out(
     let stride = if wide { 2u64 } else { 1u64 }
     let .Ok(nbytes) = (try port_bytes.checked_mul_u64(req64, stride)) else { return ERROR_NOT_ENOUGH_MEMORY }
     if !mem_accessible(dst, nbytes, true) { return ERROR_INVALID_USER_BUFFER }
-    let ok = if wide {
-        (try win32_rt_base.write_wstr_u16(dst, cap.to_u64(), text)).is_ok()
-    } else {
-        (try win32_rt_base.write_cstr_u8(dst, cap.to_u64(), text)).is_ok()
-    }
+    let ok = guest_write_str_z(dst, cap.to_u64(), text, wide)
     if ok { ERROR_SUCCESS } else { ERROR_INVALID_USER_BUFFER }
 }
 
@@ -738,7 +749,7 @@ pub fn emit_string_require_buf(
     cap: u32,
     needed: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let unit_len = text_unit_len(text, wide)
     let .Ok(req64) = (try port_bytes.checked_add_u64(unit_len, 1u64)) else { return ERROR_INVALID_DATA }
     let .Some(req) = u64_to_u32(req64) else { return ERROR_INVALID_DATA }
@@ -754,11 +765,7 @@ pub fn emit_string_require_buf(
         let _ = guest_write_u32(needed, req)
     }
     if dst == 0u64 || cap < req { return ERROR_INSUFFICIENT_BUFFER }
-    let ok = if wide {
-        (try win32_rt_base.write_wstr_u16(dst, cap.to_u64(), text)).is_ok()
-    } else {
-        (try win32_rt_base.write_cstr_u8(dst, cap.to_u64(), text)).is_ok()
-    }
+    let ok = guest_write_str_z(dst, cap.to_u64(), text, wide)
     if ok { ERROR_SUCCESS } else { ERROR_INVALID_USER_BUFFER }
 }
 
@@ -778,7 +785,7 @@ pub fn emit_multisz_out(
     cap: u32,
     needed: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let double_empty = empty_mode == .DoubleNul
     let out = std.bytes.Bytes.new()
     let units: u64 = 0u64
@@ -820,7 +827,7 @@ pub fn emit_bytes_out(
     dst: u64,
     cap: u32,
     needed: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(req) = u64_to_u32(data.len()) else { return ERROR_NOT_ENOUGH_MEMORY }
     if needed != 0u64 {
         if !mem_accessible(needed, 4u64, true) || !guest_write_u32(needed, req) {
@@ -1293,7 +1300,7 @@ pub fn is_inf_leaf(leaf: str) -> bool {
 }
 
 /// Write a `Vec<u16>` as NUL-terminated UTF-16LE into `va`.
-pub fn write_wide_z_at(va: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn write_wide_z_at(va: u64, units: [u16]) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let buf = std.bytes.Bytes.with_capacity((units.len() + 1u64) * 2u64)
     for i in 0u64..units.len() { buf.push_u16_le(units[i]) }
     buf.push_u16_le(0u16)
@@ -1331,7 +1338,7 @@ pub fn ymd_to_filetime(year: u32, month: u32, day: u32) -> Option<u64> {
 }
 
 /// Convert `SP_ALTPLATFORM_INFO` (20 or 28 bytes) to its INF section suffix.
-pub fn alt_platform_suffix(platform_va: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+pub fn alt_platform_suffix(platform_va: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if platform_va == 0u64 { return .Ok(".NTamd64") }
     if !mem_accessible(platform_va, 20u64, false) { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(cb) = guest_read_u32(platform_va) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -1353,7 +1360,7 @@ pub fn alt_platform_suffix(platform_va: u64) -> Result<str, u32> needs { port_gu
 }
 
 /// Convert `SP_ALTPLATFORM_INFO` into the optional architecture token (`"amd64"`, etc.).
-pub fn alt_platform_arch(platform_va: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+pub fn alt_platform_arch(platform_va: u64) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if platform_va == 0u64 { return .Ok(.None) }
     if !mem_accessible(platform_va, 4u64, false) { return .Err(ERROR_INVALID_PARAMETER) }
     let .Some(cb) = guest_read_u32(platform_va) else { return .Err(ERROR_INVALID_PARAMETER) }

@@ -105,7 +105,7 @@ pub fn drv_finish(code: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
 
 pub fn read_devinfo_bytes(
     data_va: u64,
-) -> Result<(bool, [u8; 32]), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<(bool, [u8; 32]), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return .Ok((false, [0u8; 32])) }
     if !mem_accessible(data_va, 32u64, false) { return .Err(ERROR_INVALID_USER_BUFFER) }
     let buf: [u8; 32] = [0u8; 32]
@@ -116,7 +116,7 @@ pub fn read_devinfo_bytes(
 pub fn query_scope_va(
     set: u64,
     data_va: u64,
-) -> Result<(DriverScopeInfo, bool, [u8; 32]), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<(DriverScopeInfo, bool, [u8; 32]), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let pair = match read_devinfo_bytes(data_va) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
@@ -255,7 +255,7 @@ pub fn api_setup_di_destroy_driver_info_list(
     set: u64,
     data_va: u64,
     kind: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)
@@ -405,7 +405,7 @@ pub fn api_setup_di_build_driver_info_list(
     set: u64,
     data_va: u64,
     kind: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)
@@ -585,7 +585,7 @@ pub fn api_setup_di_select_best_compat_drv(
     mut state: SetupApiCoreState,
     set: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let pair = match read_devinfo_bytes(data_va) {
         .Ok(p) => p
         .Err(e) => return drv_finish(e)
@@ -597,7 +597,7 @@ priv fn check_drvinfo_buf(
     info_va: u64,
     wide: bool,
     write: bool,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !mem_accessible(info_va, 4u64, false) { return .Err(ERROR_INVALID_USER_BUFFER) }
     let unit: u64 = if wide { 2u64 } else { 1u64 }
@@ -623,7 +623,7 @@ priv fn read_fixed_field(
     va: u64,
     units: u64,
     wide: bool,
-) -> Result<str, u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if wide {
         let out: Vec<u16> = Vec.new()
         for i in 0u64..units {
@@ -647,7 +647,7 @@ priv fn write_drvinfo_record(
     out_va: u64,
     wide: bool,
     rec: DriverRecord,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let v2 = match check_drvinfo_buf(out_va, wide, true) {
         .Ok(b) => b
         .Err(e) => return e
@@ -686,7 +686,7 @@ priv fn lookup_drvinfo_rec(
     has_data: bool,
     info_va: u64,
     wide: bool,
-) -> Result<(u32, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<(u32, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if check_drvinfo_buf(info_va, wide, false) is .Err(e) { return .Err(e) }
     let kind = guest_read_u32(info_va + 4u64) ?? 0u32
     let vc = validate_driver_kind(kind, has_data)
@@ -715,7 +715,7 @@ pub fn api_setup_di_enum_driver_info(
     index: u32,
     info_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)
@@ -742,7 +742,7 @@ pub fn api_setup_di_get_selected_driver(
     data_va: u64,
     info_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)
@@ -766,7 +766,7 @@ pub fn api_setup_di_set_selected_driver(
     data_va: u64,
     info_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)
@@ -825,7 +825,7 @@ pub fn api_setup_di_get_driver_info_detail(
     cap: u32,
     required_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)
@@ -920,7 +920,7 @@ pub fn api_setup_di_get_driver_install_params(
     info_va: u64,
     out_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)
@@ -953,7 +953,7 @@ pub fn api_setup_di_set_driver_install_params(
     info_va: u64,
     input_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)
@@ -1023,7 +1023,7 @@ pub fn api_setup_di_ask_for_oem_disk(
     mut state: SetupApiCoreState,
     set: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if data_va != 0u64 && !mem_accessible(data_va, 32u64, false) {
         return drv_finish(ERROR_INVALID_PARAMETER)
     }
@@ -1138,7 +1138,7 @@ pub fn api_setup_di_select_device(
     mut state: SetupApiCoreState,
     set: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let tid = SetupApiCoreHost.current_thread_id()
     if !state.selecting_threads.insert(tid) { return drv_finish(ERROR_BUSY) }
     let rc = select_device_inner(mut state, set, data_va)
@@ -1150,7 +1150,7 @@ priv fn select_device_inner(
     mut state: SetupApiCoreState,
     set: u64,
     data_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
@@ -1232,7 +1232,7 @@ pub fn api_setup_di_select_oem_drv(
     parent: u64,
     set: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let tid = SetupApiCoreHost.current_thread_id()
     if !state.selecting_threads.insert(tid) { return drv_finish(ERROR_BUSY) }
     let rc = select_oem_drv_inner(mut state, parent, set, data_va)
@@ -1245,7 +1245,7 @@ priv fn select_oem_drv_inner(
     parent: u64,
     set: u64,
     data_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if data_va != 0u64 && !mem_accessible(data_va, 32u64, false) { return ERROR_INVALID_PARAMETER }
     if data_va != 0u64 && !mem_accessible(data_va, 32u64, true) { return ERROR_INVALID_USER_BUFFER }
     let q = match query_scope_va(set, data_va) {
@@ -1373,7 +1373,7 @@ priv fn revalidate_oem_snapshot(
     prev_sel: Option<(u32, u64)>,
     cc0: [(u64, u32, u32, u64)],
     mc0: [(u64, u32, u32, u64)],
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let werr = SetupApiCoreHost.validate_owner_window(eff_parent)
     if werr != 0u32 { return werr }
     if SetupApiCoreHost.non_interactive_mode() { return ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION }
@@ -1408,7 +1408,7 @@ pub fn api_setup_di_call_class_installer(
     function: u32,
     set: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let q = match query_scope_va(set, data_va) {
         .Ok(r) => r
         .Err(e) => return drv_finish(e)

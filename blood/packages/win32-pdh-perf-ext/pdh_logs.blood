@@ -186,7 +186,7 @@ pub fn pdh_open_log(
     caption_ptr: u64,
     output: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !writable(output, 8u64) || !writable(kind_ptr, 4u64) { return PDH_INVALID_ARGUMENT }
     if (flags & ((PDH_LOG_ACCESS_MASK | PDH_LOG_CREATE_MASK | PDH_LOG_OPT_MASK) ^ std.u32.MAX)) != 0u32 {
         return PDH_INVALID_ARGUMENT
@@ -344,7 +344,7 @@ pub fn pdh_update_log(
     handle: u64,
     user_ptr: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 { return PDH_INVALID_HANDLE }
     let user_text: Option<str> = if user_ptr != 0u64 {
         let s = try { pdh_read_text_required(user_ptr, wide)? } catch { PdhError.Code(e) => return e }
@@ -381,7 +381,7 @@ pub fn pdh_read_raw_log_record(
     ft_record: u64,
     record: u64,
     buf_len_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 { return PDH_INVALID_HANDLE }
     if !writable(buf_len_ptr, 4u64) { return PDH_INVALID_ARGUMENT }
     let src = try { pdh_source_lookup(st, handle)? } catch { PdhError.Code(e) => return e }
@@ -449,7 +449,7 @@ priv fn pdh_get_data_source_time_range(
     size_ptr: u64,
     by_handle: bool,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let (src, owned) = try { resolve_time_range_source(mut st, source_arg, by_handle, wide)? } catch {
         PdhError.Code(e) => return e
     }
@@ -496,7 +496,7 @@ priv fn resolve_time_range_source(
     source_arg: u64,
     by_handle: bool,
     wide: bool,
-) -> (PdhSource, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+) -> (PdhSource, bool) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { PdhError } {
     if by_handle {
         (pdh_source_lookup(st, source_arg)?, false)
     } else {
@@ -508,7 +508,7 @@ pub fn pdh_set_query_time_range(
     mut st: PdhPerfExtState,
     query: u64,
     info_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let .Some(idx) = st.queries.index_of_opt(query) else { return PDH_INVALID_HANDLE }
     let src = st.queries.values_view()[idx].source
     let lid = match src {

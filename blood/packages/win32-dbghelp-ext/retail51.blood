@@ -224,7 +224,7 @@ priv fn resolve_file_pe_omap(
 priv fn resolve_memory_pe_omap(
     base: u64,
     size: u32,
-) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Option<Vec<u32>> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(dos) = safe_read_vec(base, 0x40u64) else { return .None }
     if rd_u16(dos, 0u64) != .Some(IMAGE_DOS_SIGNATURE) { return .None }
     let lfanew = rd_i32(dos, 0x3Cu64) ?? 0i32
@@ -283,7 +283,7 @@ priv fn sym_get_omap_block_base_impl(
     process: u64,
     addr: u64,
     out_va: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if out_va == 0u64 || is_inaccessible(out_va, 8u64, true) {
         fail dbg_err(ERROR_INVALID_PARAMETER)
     }
@@ -347,7 +347,7 @@ priv fn sym_get_omap_block_base_impl(
     let _ = guest_wr_u64(out_va, block_base)
 }
 
-pub fn sym_get_omap_block_base(st: DbghelpExtState, p: u64, addr: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_omap_block_base(st: DbghelpExtState, p: u64, addr: u64, out: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_omap_block_base_impl(st, p, addr, out))
 }
 
@@ -380,7 +380,7 @@ priv fn ud_file_pos(h_file: u64) -> u64 needs { DbghelpExtHost } fails { DbgErr 
 priv fn ud_copy_guest(
     ptr: u64,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if len == 0u64 { return [] }
     if ptr == 0u64 || len > R51_MAX_REC_BYTES || is_inaccessible(ptr, len, false) {
         fail dbg_err(ERROR_INVALID_PARAMETER)
@@ -395,7 +395,7 @@ priv fn ud_invoke(
     slot_va: u64,
     init_data: u64,
     user_data: u64,
-) -> (bool, u64, u32) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> (bool, u64, u32) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let _ = guest_wr_u64(slot_va, init_data)
     let _ = guest_wr_u32(slot_va + 8u64, 0u32)
@@ -438,7 +438,7 @@ priv fn ud_write_body(
     callback: u64,
     user_data: u64,
     slot_va: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let total = 0u64
     let thread_count = 0u32
     let module_count = 0u32
@@ -528,7 +528,7 @@ priv fn create_user_dump_impl(
     callback: u64,
     user_data: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     if !is_callable(callback) { return fail_bool(ERROR_INVALID_PARAMETER) }
     let .Some(slot_va) = alloc_guest_zero(mut st, 16u64) else {
         return fail_bool(ERROR_NOT_ENOUGH_MEMORY)
@@ -591,9 +591,9 @@ priv fn create_user_dump_impl(
     }
 }
 
-pub fn dbghelp_create_user_dump(mut st: DbghelpExtState, f: u64, cb: u64, ud: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn dbghelp_create_user_dump(mut st: DbghelpExtState, f: u64, cb: u64, ud: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     create_user_dump_impl(mut st, f, cb, ud, false)
 }
-pub fn dbghelp_create_user_dump_w(mut st: DbghelpExtState, f: u64, cb: u64, ud: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn dbghelp_create_user_dump_w(mut st: DbghelpExtState, f: u64, cb: u64, ud: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     create_user_dump_impl(mut st, f, cb, ud, true)
 }

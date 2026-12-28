@@ -503,7 +503,7 @@ priv enum RenderedValue {
     RawXml(str)
 }
 
-priv fn format_sid_checked(ptr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+priv fn format_sid_checked(ptr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .Ok("") }
     let hdr = match checked_read_bytes(ptr, 8u64) { .Ok(b) => move b, .Err(e) => return .Err(e) }
     let rev = hdr[0]
@@ -523,13 +523,14 @@ priv fn format_sid_checked(ptr: u64) -> Result<str, u32> needs { port_guest_mem.
     .Ok((try out.to_str()).ok() ?? "")
 }
 
-priv fn read_guest_wstr_data(addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+priv fn read_guest_wstr_data(addr: u64) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     let u = match read_guest_wide_units_checked(addr, RET_MAX_XML_CHARS) { .Ok(v) => move v, .Err(e) => return .Err(e) }
     match decode_u16_units_strict(u.view_of()) { .Some(s) => .Ok(s), .None => .Err(ERR_INVALID_DATA) }
 }
 
 priv fn decode_evt_variant_checked(val: u64, count: u32, ty: u32) -> Result<RenderedValue, u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     let is_arr = (ty & EVT_VARIANT_TYPE_ARRAY) != 0u32
     let base = ty & EVT_VARIANT_TYPE_MASK
@@ -1132,7 +1133,7 @@ priv fn evt_int_create_binxml_from_custom_xml(
     buf_ptr: u64,
     used_ptr: u64,
     tpl_id_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if used_ptr == 0u64 { return ERR_INVALID_PARAMETER }
     if checked_write_u32(used_ptr, 0u32).is_err() { return ERR_NOACCESS }
     if custom_xml_ptr == 0u64 || xml_len == 0u32 || xml_len.to_u64() > RET_MAX_XML_CHARS
@@ -1195,7 +1196,7 @@ priv fn evt_int_render_resource_event_template(
     buf_size: u32,
     buf_ptr: u64,
     used_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if tpl_ptr == 0u64 || flags != 0u32 || used_ptr == 0u64 || (val_count > 0u32 && vals_ptr == 0u64) || (buf_size > 0u32 && buf_ptr == 0u64) {
         return ERR_INVALID_PARAMETER
     }
@@ -1229,7 +1230,8 @@ priv fn evt_int_render_resource_event_template(
 }
 
 priv fn evt_int_create_local_logfile(mut state: DiagWmi2State, path_ptr: u64, flags: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if path_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u64 }
     let path = match read_guest_wstr_strict(path_ptr, 32_768u64) { .Ok(s) => s, .Err(e) => { set_last_err(e); return 0u64 } }
@@ -1241,7 +1243,8 @@ priv fn evt_int_create_local_logfile(mut state: DiagWmi2State, path_ptr: u64, fl
 }
 
 priv fn evt_int_write_xml_event_to_local_logfile(mut state: DiagWmi2State, h_log: u64, xml_ptr: u64, flags: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if h_log == 0u64 || xml_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return ERR_INVALID_PARAMETER }
     let xml = match read_guest_wstr_data(xml_ptr) { .Ok(s) => s, .Err(e) => { set_last_err(e); return e } }

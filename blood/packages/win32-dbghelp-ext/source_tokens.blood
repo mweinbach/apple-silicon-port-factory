@@ -101,7 +101,7 @@ priv fn parse_source_index(
     mut st: DbghelpExtState,
     base: u64,
     input: [u8],
-) -> SourceIndex needs { port_guest_mem.GuestMemSys } fails { DbgErr } {
+) -> SourceIndex needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { DbgErr } {
     let ilen = input.len()
     if ilen > 0u64 && input[ilen - 1u64] == 0u8 { ilen -= 1u64 }
     let trimmed = copy_slice_range(input, 0u64, ilen)
@@ -305,7 +305,7 @@ priv fn src_lookup_index_id(st: DbghelpExtState, process: u64, base: u64) -> u32
 priv fn src_copy_input(
     ptr: u64,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if ptr == 0u64 || is_inaccessible(ptr, len, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let .Some(b) = safe_read_vec(ptr, len) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
     b
@@ -319,7 +319,7 @@ priv fn sym_add_source_stream_impl(
     buf_va: u64,
     size: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if buf_va == 0u64 && file_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let .Some(sidx0) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     if session_find_module_idx_base(st.sessions[sidx0], base).is_none() { fail dbg_err(ERROR_MOD_NOT_FOUND) }
@@ -355,10 +355,10 @@ priv fn sym_add_source_stream_impl(
     if old_sid is .Some(old) { release_source_index(mut st, old) }
 }
 
-pub fn sym_add_source_stream(mut st: DbghelpExtState, p: u64, base: u64, f: u64, buf: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_add_source_stream(mut st: DbghelpExtState, p: u64, base: u64, f: u64, buf: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_add_source_stream_impl(mut st, p, base, f, buf, sz, false))
 }
-pub fn sym_add_source_stream_w(mut st: DbghelpExtState, p: u64, base: u64, f: u64, buf: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_add_source_stream_w(mut st: DbghelpExtState, p: u64, base: u64, f: u64, buf: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_add_source_stream_impl(mut st, p, base, f, buf, sz, true))
 }
 
@@ -368,7 +368,7 @@ priv fn src_from_spec(
     base: u64,
     spec_va: u64,
     wide: bool,
-) -> (u32, u64) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if spec_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let key = src_path_key(unit_read(spec_va, SRC_MAX_LINE + 1u64, wide)?)?
     let sid = src_lookup_index_id(st, process, base)?
@@ -382,7 +382,7 @@ priv fn src_from_token(
     st: DbghelpExtState,
     process: u64,
     tok_va: u64,
-) -> (u32, u64) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> (u32, u64) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let raw = src_copy_input(tok_va, SRC_TOKEN_SIZE)?
     if !slice_eq_str(raw, 0u64, "SRC1") { fail dbg_err(ERROR_INVALID_HANDLE) }
     let row = (rd_u32(raw, 4u64) ?? 0u32).to_u64()
@@ -405,7 +405,7 @@ priv fn sym_get_source_file_token_impl(
     out_va: u64,
     size_va: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if out_va == 0u64 || size_va == 0u64
         || is_inaccessible(out_va, 8u64, true)
         || is_inaccessible(size_va, 4u64, true)
@@ -419,10 +419,10 @@ priv fn sym_get_source_file_token_impl(
     let _ = guest_wr_u32(size_va, SRC_TOKEN_SIZE.to_u32())
 }
 
-pub fn sym_get_source_file_token(st: DbghelpExtState, p: u64, b: u64, s: u64, out: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_source_file_token(st: DbghelpExtState, p: u64, b: u64, s: u64, out: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_source_file_token_impl(st, p, b, s, out, sz, false))
 }
-pub fn sym_get_source_file_token_w(st: DbghelpExtState, p: u64, b: u64, s: u64, out: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_source_file_token_w(st: DbghelpExtState, p: u64, b: u64, s: u64, out: u64, sz: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_source_file_token_impl(st, p, b, s, out, sz, true))
 }
 
@@ -431,7 +431,7 @@ priv fn src_write_out(
     out_va: u64,
     cap_units: u32,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let (raw, units) = unit_encode(text, wide)
     if units > cap_units.to_u64() { fail dbg_err(ERROR_INSUFFICIENT_BUFFER) }
@@ -447,7 +447,7 @@ priv fn sym_get_source_var_impl(
     out_va: u64,
     size: u32,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if key_va == 0u64 || out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let (sid, row) = src_from_token(st, process, tok_va)?
     let key = unit_read(key_va, SRC_MAX_KEY + 1u64, wide)?
@@ -456,10 +456,10 @@ priv fn sym_get_source_var_impl(
     src_write_out(expanded, out_va, size, wide)?
 }
 
-pub fn sym_get_source_var_from_token(st: DbghelpExtState, p: u64, t: u64, _params: u64, k: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_source_var_from_token(st: DbghelpExtState, p: u64, t: u64, _params: u64, k: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_source_var_impl(st, p, t, k, out, sz, false))
 }
-pub fn sym_get_source_var_from_token_w(st: DbghelpExtState, p: u64, t: u64, _params: u64, k: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_source_var_from_token_w(st: DbghelpExtState, p: u64, t: u64, _params: u64, k: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_get_source_var_impl(st, p, t, k, out, sz, true))
 }
 
@@ -469,7 +469,7 @@ priv fn src_cached_impl(
     out_va: u64,
     size: u32,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if out_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let (sid, row) = match res {
         .Ok(p) => p
@@ -479,16 +479,16 @@ priv fn src_cached_impl(
     src_write_out(path, out_va, size, wide)?
 }
 
-pub fn sym_get_source_file(st: DbghelpExtState, p: u64, b: u64, _params: u64, s: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_source_file(st: DbghelpExtState, p: u64, b: u64, _params: u64, s: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try src_cached_impl(st, try src_from_spec(st, p, b, s, false), out, sz, false))
 }
-pub fn sym_get_source_file_w(st: DbghelpExtState, p: u64, b: u64, _params: u64, s: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_source_file_w(st: DbghelpExtState, p: u64, b: u64, _params: u64, s: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try src_cached_impl(st, try src_from_spec(st, p, b, s, true), out, sz, true))
 }
-pub fn sym_get_source_file_from_token(st: DbghelpExtState, p: u64, t: u64, _params: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_source_file_from_token(st: DbghelpExtState, p: u64, t: u64, _params: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try src_cached_impl(st, try src_from_token(st, p, t), out, sz, false))
 }
-pub fn sym_get_source_file_from_token_w(st: DbghelpExtState, p: u64, t: u64, _params: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_source_file_from_token_w(st: DbghelpExtState, p: u64, t: u64, _params: u64, out: u64, sz: u32) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try src_cached_impl(st, try src_from_token(st, p, t), out, sz, true))
 }
 
@@ -497,7 +497,7 @@ priv fn sym_enum_source_file_tokens_impl(
     process: u64,
     base: u64,
     callback: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let sid = src_lookup_index_id(st, process, base)?
     let gen = st.source_indices[sid.to_u64()].index.generation
@@ -525,6 +525,6 @@ priv fn sym_enum_source_file_tokens_impl(
     if err_out is .Some(code) { fail dbg_err(code) }
 }
 
-pub fn sym_enum_source_file_tokens(mut st: DbghelpExtState, p: u64, base: u64, cb: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_enum_source_file_tokens(mut st: DbghelpExtState, p: u64, base: u64, cb: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enum_source_file_tokens_impl(mut st, p, base, cb))
 }

@@ -421,7 +421,7 @@ priv fn tdh_parse_manifest_xml(xml: str, source_path: str) -> Vec<ManifestProvid
     move providers
 }
 
-priv fn tdh_rd_event_desc(addr: u64) -> EventDescriptor needs { port_guest_mem.GuestMemSys } {
+priv fn tdh_rd_event_desc(addr: u64) -> EventDescriptor needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     EventDescriptor {
         id: rd_u16(addr)
         version: rd_u8(addr + 2u64)
@@ -769,7 +769,7 @@ priv fn tdh_format_value(
     }
 }
 
-priv fn tdh_read_event_user_data(event: u64) -> (Guid, EventDescriptor, u64, Vec<u8>) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+priv fn tdh_read_event_user_data(event: u64) -> (Guid, EventDescriptor, u64, Vec<u8>) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     if !readable(event, 112u64) { fail .Code(ERROR_NOACCESS) }
     let flags = rd_u16(event + 4u64)
     let prov_id = rd_guid(event + 24u64)
@@ -786,7 +786,7 @@ priv fn tdh_read_event_user_data(event: u64) -> (Guid, EventDescriptor, u64, Vec
     (prov_id, desc, ptr_sz, move ud)
 }
 
-priv fn tdh_copy_blob_out(blob: [u8], buffer: u64, buffer_size: u64) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn tdh_copy_blob_out(blob: [u8], buffer: u64, buffer_size: u64) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let cap = rd_u32(buffer_size).to_u64()
     let needed = blob.len()
     wr_u32(buffer_size, low_u32(needed))
@@ -807,7 +807,7 @@ priv fn tdh_copy_blob_out(blob: [u8], buffer: u64, buffer_size: u64) -> u32 need
 pub fn tdh_load_manifest(
     mut st: PdhPerfExtState,
     manifest: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let .Some(win_path) = read_wide_z_lossy_opt(manifest, 4096u64) else {
         return ERROR_INVALID_PARAMETER
     }
@@ -833,7 +833,7 @@ pub fn tdh_load_manifest(
 
 pub fn tdh_load_manifest_from_binary(
     binary: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let .Some(win_path) = read_wide_z_lossy_opt(binary, 4096u64) else {
         return ERROR_INVALID_PARAMETER
     }
@@ -844,7 +844,7 @@ pub fn tdh_load_manifest_from_binary(
 pub fn tdh_unload_manifest(
     mut st: PdhPerfExtState,
     manifest: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let .Some(win_path) = read_wide_z_lossy_opt(manifest, 4096u64) else {
         return ERROR_INVALID_PARAMETER
     }
@@ -862,7 +862,7 @@ pub fn tdh_enumerate_providers(
     st: PdhPerfExtState,
     buffer: u64,
     buffer_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if buffer_size == 0u64 { return ERROR_INVALID_PARAMETER }
     if !writable(buffer_size, 4u64) { return ERROR_NOACCESS }
     let cap = rd_u32(buffer_size).to_u64()
@@ -888,7 +888,7 @@ pub fn tdh_get_event_information(
     event: u64,
     buffer: u64,
     buffer_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if event == 0u64 || buffer_size == 0u64 { return ERROR_INVALID_PARAMETER }
     if !writable(buffer_size, 4u64) || !readable(event, 112u64) { return ERROR_NOACCESS }
     let cap = rd_u32(buffer_size).to_u64()
@@ -908,7 +908,7 @@ pub fn tdh_get_manifest_event_information(
     event_descriptor: u64,
     buffer: u64,
     buffer_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if provider_guid == 0u64 || event_descriptor == 0u64 || buffer_size == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -932,7 +932,7 @@ pub fn tdh_get_property_size(
     prop_count: u32,
     prop_data: u64,
     prop_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if event == 0u64 || prop_data == 0u64 || prop_count == 0u32 || prop_size == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -958,7 +958,7 @@ pub fn tdh_get_property(
     prop_data: u64,
     buf_size: u32,
     buffer: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if event == 0u64 || prop_data == 0u64 || prop_count == 0u32 || buffer == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -990,7 +990,7 @@ pub fn tdh_get_property_offset_and_size(
     prop_data: u64,
     prop_offset: u64,
     prop_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if event == 0u64 || prop_data == 0u64 || prop_count == 0u32 || prop_offset == 0u64 || prop_size == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -1024,7 +1024,7 @@ pub fn tdh_format_property(
     buffer_size: u64,
     buffer: u64,
     ud_consumed: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if event_info == 0u64
         || (pointer_size != 4u32 && pointer_size != 8u32)
         || ud_len == 0u16
@@ -1115,7 +1115,7 @@ priv fn tdh_write_provider_field_array(
     entries: [ManifestFieldEntry],
     buffer: u64,
     buffer_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if entries.is_empty() { return ERROR_NOT_FOUND }
     let n = entries.len()
     let blob = Vec.zeroed_u8(8u64 + n * 16u64)
@@ -1140,7 +1140,7 @@ pub fn tdh_provider_field_info(
     field_type: u32,
     buffer: u64,
     buffer_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if pguid == 0u64 || buffer_size == 0u64 { return ERROR_INVALID_PARAMETER }
     if !readable(pguid, 16u64) || !writable(buffer_size, 4u64) { return ERROR_NOACCESS }
     let cap = rd_u32(buffer_size).to_u64()
@@ -1156,7 +1156,7 @@ pub fn tdh_enumerate_manifest_provider_events(
     pguid: u64,
     buffer: u64,
     buffer_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if pguid == 0u64 || buffer_size == 0u64 { return ERROR_INVALID_PARAMETER }
     if !readable(pguid, 16u64) || !writable(buffer_size, 4u64) { return ERROR_NOACCESS }
     let cap = rd_u32(buffer_size).to_u64()
@@ -1176,7 +1176,7 @@ pub fn tdh_enumerate_manifest_provider_events(
 pub fn tdh_open_decoding_handle(
     mut st: PdhPerfExtState,
     out_handle: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if out_handle == 0u64 { return ERROR_INVALID_PARAMETER }
     if !writable(out_handle, 8u64) { return ERROR_NOACCESS }
     let h = alloc_tdh_handle(mut st)
@@ -1198,7 +1198,7 @@ pub fn tdh_set_decoding_parameter(
     mut st: PdhPerfExtState,
     handle: u64,
     param: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || param == 0u64 { return ERROR_INVALID_PARAMETER }
     if !readable(param, 16u64) { return ERROR_NOACCESS }
     let ctx = TdhContext {
@@ -1224,7 +1224,7 @@ pub fn tdh_get_decoding_parameter(
     st: PdhPerfExtState,
     handle: u64,
     param: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if handle == 0u64 || param == 0u64 { return ERROR_INVALID_PARAMETER }
     if !readable(param, 16u64) || !writable(param, 16u64) { return ERROR_NOACCESS }
     let wanted = rd_u32(param + 8u64)
@@ -1247,7 +1247,7 @@ pub fn tdh_get_event_map_information(
     map_name: u64,
     buffer: u64,
     buffer_size: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if event == 0u64 || map_name == 0u64 || buffer_size == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -1256,7 +1256,7 @@ pub fn tdh_get_event_map_information(
 
 pub fn tdh_create_payload_filter(
     payload_filter: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if payload_filter == 0u64 { return ERROR_INVALID_PARAMETER }
     if !writable(payload_filter, 8u64) { return ERROR_NOACCESS }
     wr_u64(payload_filter, 0u64)
@@ -1265,7 +1265,7 @@ pub fn tdh_create_payload_filter(
 
 pub fn tdh_delete_payload_filter(
     payload_filter: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if payload_filter == 0u64 { return ERROR_INVALID_PARAMETER }
     if !writable(payload_filter, 8u64) { return ERROR_NOACCESS }
     wr_u64(payload_filter, 0u64)

@@ -135,7 +135,7 @@ priv fn dq_comp_validate(c: DqComposite) -> Result<DqComposite, u32> {
     .Ok(c)
 }
 
-priv fn dq_rd_comp(va: u64) -> Option<DqComposite> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+priv fn dq_rd_comp(va: u64) -> Option<DqComposite> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(g) = guest_rd_guid(va) else { return .None }
     let .Some(pid) = guest_rd_u32(va + 16u64) else { return .None }
     let .Some(store) = guest_rd_u32(va + 20u64) else { return .None }
@@ -143,7 +143,7 @@ priv fn dq_rd_comp(va: u64) -> Option<DqComposite> needs { port_guest_mem.GuestM
     .Some(DqComposite { key: DevPropKey { fmtid: g, pid }, store, locale })
 }
 
-priv fn dq_rd_prop(va: u64) -> Option<DqPropRaw> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+priv fn dq_rd_prop(va: u64) -> Option<DqPropRaw> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(comp) = dq_rd_comp(va) else { return .None }
     let .Some(ty) = guest_rd_u32(va + 32u64) else { return .None }
     let .Some(size) = guest_rd_u32(va + 36u64) else { return .None }
@@ -177,6 +177,7 @@ priv fn dq_prop_clone_opt(o: Option<PropVal>) -> Option<PropVal> {
 priv fn dq_read_filters(count: u32, data_va: u64) -> Result<Vec<DqInstr>, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let result: Vec<DqInstr> = Vec.with_capacity(count.to_u64())
     let groups: Vec<(u32, u64)> = []
@@ -654,7 +655,7 @@ priv fn dq_read_query(
     filters_va: u64,
     nparams: u32,
     params_va: u64,
-) -> Result<DqQuery, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<DqQuery, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let all = (flags & DQ_FLAG_ALL_PROPERTIES) != 0u32
     if (flags & not32(DQ_FLAG_ALL_PROPERTIES | DQ_FLAG_LOCALIZE)) != 0u32
         || (all && nkeys != 0u32) || nparams != 0u32 || params_va != 0u64
@@ -713,7 +714,7 @@ priv fn dq_alloc_slab(
     mut st: SetupApiBState,
     rows: [DqRow],
     is_props: bool,
-) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(u64, u32), u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if is_props {
         if rows.is_empty() || rows[0u64].fields.is_empty() {
             return .Ok((0u64, 0u32))
@@ -798,7 +799,7 @@ priv fn dq_publish_rows(
     is_props: bool,
     count_va: u64,
     out_ptr_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys } {
+) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (base, out_count) = match dq_alloc_slab(mut st, rows, is_props) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -824,7 +825,7 @@ pub fn op_dev_get_objects_ex(
     params_va: u64,
     count_va: u64,
     objs_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(count_va, 4u64, true) || !accessible(objs_va, 8u64, true) {
         return E_INVALIDARG_U32
     }
@@ -850,7 +851,7 @@ pub fn op_dev_get_object_properties_ex(
     params_va: u64,
     count_va: u64,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if (flags & not32(DQ_FLAG_ALL_PROPERTIES | DQ_FLAG_LOCALIZE)) != 0u32 { return E_INVALIDARG_U32 }
     if kind < 1u32 || kind > 12u32 { return HR_FILE_NOT_FOUND_U32 }
     if id_va == 0u64 { return E_INVALIDARG_U32 }
@@ -866,7 +867,7 @@ pub fn op_dev_get_object_properties_ex(
     dq_publish_rows(mut st, rows.view_of(), true, count_va, props_va)
 }
 
-priv fn dq_rd_locale(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+priv fn dq_rd_locale(va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(u) = guest_rd_wstr_units(va, 85u64) else { return .None }
     u16_to_str_strict(u.view_of())
 }
@@ -877,7 +878,7 @@ pub fn op_dev_find_property(
     locale_va: u64,
     count: u32,
     props_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if count == 0u32 || !accessible(key_va, 20u64, false)
         || !accessible(props_va, count.to_u64() * DQ_PROP_SIZE, false)
     {
@@ -936,6 +937,7 @@ priv fn dq_release_alloc(mut st: SetupApiBState, is_props: bool, count: u32, ptr
 priv fn dq_read_scope(mode: u32, src_va: u64) -> Result<Option<Set<str>>, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if mode == 0u32 { return .Ok(.None) }
     if src_va == 0u64 { return .Err(E_INVALIDARG_U32) }
@@ -977,7 +979,7 @@ pub fn op_dev_create_object_query(
     callback: u64,
     context: u64,
     handle_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(handle_va, 8u64, true) { return E_INVALIDARG_U32 }
     let _ = guest_wr_u64(handle_va, 0u64)
     if callback == 0u64 { return E_INVALIDARG_U32 }
@@ -1074,6 +1076,7 @@ priv fn dq_free_async_query(mut st: SetupApiBState, q: AsyncQuery) needs {
 
 priv fn dq_write_state_frame(frame_va: u64, q: AsyncQuery, state_val: u32) needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     guest_zero(frame_va, 64u64)
     let _ = guest_wr_u64(frame_va, q.callback)
@@ -1088,6 +1091,7 @@ priv fn dq_write_state_frame(frame_va: u64, q: AsyncQuery, state_val: u32) needs
 priv fn op_dev_async_step(mut st: SetupApiBState, tok: u64, frame_va: u64) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if frame_va == 0u64 || !accessible(frame_va, 64u64, true) { return 0u64 }
     let .Some(q) = st.async_queries.lookup(tok) else { return 0u64 }

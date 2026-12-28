@@ -20,7 +20,7 @@ pub fn imagehlp_api_version(st: DbghelpExtState) -> u64 {
 /// `LPAPI_VERSION ImagehlpApiVersionEx(LPAPI_VERSION AppVersion)`.
 pub fn imagehlp_api_version_ex(
     version_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if version_va != 0u64 {
         let _ = guest_wr_u16(wrap_add64(version_va, 0u64), 4u16)
         let _ = guest_wr_u16(wrap_add64(version_va, 2u64), 0u16)
@@ -40,7 +40,7 @@ priv fn fetch_guest(
     base: u64,
     offset: u64,
     len: u64,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some(start) = checked_add64(base, offset) else { return .None }
     if checked_add64(start, len).is_none() { return .None }
     safe_read_vec(start, len)
@@ -49,7 +49,7 @@ priv fn fetch_guest(
 /// Parity helper `ImageNtHeader(Base)` (registered in `win32-dbghelp-imm`).
 pub fn image_nt_header(
     base: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     if base == 0u64 {
         set_last_error(ERROR_BAD_EXE_FORMAT)
         return 0u64
@@ -92,7 +92,7 @@ priv struct PeSection {
 
 priv fn pe_section_read(
     address: u64,
-) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some(data) = fetch_guest(address, 12u64, 12u64) else { return .None }
     .Some(PeSection {
         address
@@ -109,7 +109,7 @@ priv fn pe_section_contains(sec: PeSection, rva: u32) -> bool {
 priv fn pe_section_find(
     nt: u64,
     rva: u32,
-) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<PeSection> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     if nt == 0u64 { return .None }
     let .Some(header) = fetch_guest(nt, 0u64, 24u64) else { return .None }
     if (rd_u32(header, 0u64) ?? 0u32) != IMAGE_NT_SIGNATURE { return .None }
@@ -130,7 +130,7 @@ pub fn image_rva_to_section(
     nt: u64,
     _base: u64,
     rva: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     match pe_section_find(nt, rva) {
         .Some(sec) => sec.address
         .None => 0u64
@@ -143,7 +143,7 @@ pub fn image_rva_to_va(
     base: u64,
     rva: u32,
     cache_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let cached = if cache_va == 0u64 { 0u64 } else { guest_rd_u64(cache_va) ?? 0u64 }
     let sec_opt: Option<PeSection> = if cached != 0u64 {
         match pe_section_read(cached) {
@@ -175,7 +175,7 @@ pub fn image_directory_entry_to_data_ex(
     directory: u16,
     size_va: u64,
     section_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     if section_va != 0u64 {
         let _ = guest_wr_u64(section_va, 0u64)
     }
@@ -218,14 +218,14 @@ pub fn image_directory_entry_to_data(
     mapped_as_image: u8,
     directory: u16,
     size_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     image_directory_entry_to_data_ex(base, mapped_as_image, directory, size_va, 0u64)
 }
 
 /// `DWORD GetTimestampForLoadedLibrary(HMODULE Module)`.
 pub fn get_timestamp_for_loaded_library(
     module: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let nt = image_nt_header(module)
     if nt == 0u64 { return 0u32 }
     let .Some(raw) = fetch_guest(nt, 8u64, 4u64) else { return 0u32 }
@@ -235,7 +235,7 @@ pub fn get_timestamp_for_loaded_library(
 priv fn dump_find_entry(
     base: u64,
     stream_type: u32,
-) -> Option<(u64, u64, u32)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<(u64, u64, u32)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some(header) = fetch_guest(base, 0u64, 32u64) else { return .None }
     if !slice_eq_str(header, 0u64, "MDMP") { return .None }
     let count = rd_u32(header, 8u64) ?? 0u32
@@ -264,7 +264,7 @@ pub fn mini_dump_read_dump_stream(
     dir_out: u64,
     stream_out: u64,
     size_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some((entry_va, data_va, length)) = dump_find_entry(base, stream_type) else {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }

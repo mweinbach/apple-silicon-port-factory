@@ -79,7 +79,7 @@ priv fn ih_image_enumerate_certificates(
     cert_count_va: u64,
     indices_va: u64,
     index_count: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if cert_count_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -112,7 +112,8 @@ priv fn ih_image_enumerate_certificates(
 }
 
 priv fn ih_image_get_certificate_header(file_handle: u64, cert_index: u32, header_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if header_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
@@ -142,7 +143,7 @@ priv fn ih_image_get_certificate_data(
     cert_index: u32,
     cert_va: u64,
     req_len_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if req_len_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -230,7 +231,8 @@ priv fn system_time_to_filetime(st: [u16; 8]) -> Option<u64> {
 }
 
 priv fn ih_touch_file_times(handle: u64, when_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let st: [u16; 8] = if when_va == 0u64 {
         let .Some(now) = DiagWmi3Host.get_system_time() else {
@@ -342,7 +344,8 @@ priv fn ih_edit_cert_table(handle: u64, add_cert: Option<Vec<u8>>, remove_idx: u
 }
 
 priv fn ih_image_add_certificate(handle: u64, cert_va: u64, index_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if index_va != 0u64 {
         if ih_buffer(index_va, 4u64, true) is .Err(e) { return ih_finish(.Err(e)) }
@@ -503,7 +506,7 @@ priv fn ih_image_get_digest_stream(
     level: u32,
     callback: u64,
     context: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if handle == 0u64 || !ih_callback_ok(callback)
         || (level & (0xFFFF_FFFFu32 ^ (IH_DIGEST_DEBUG | IH_DIGEST_RESOURCES | IH_DIGEST_ALL_IMPORTS))) != 0u32 {
         return ih_finish(.Err(ERROR_INVALID_PARAMETER))

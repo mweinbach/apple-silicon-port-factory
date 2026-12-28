@@ -72,6 +72,7 @@ pub fn op_my_realloc(mut st: SetupApiBState, mem: u64, size: u32) -> u64 needs {
 priv fn str_capture_bytes(mut st: SetupApiBState, raw: [u8], term_len: u64) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let .Ok(total) = (try port_bytes.checked_add_u64(raw.len(), term_len)) else {
         set_err(ERROR_NOT_ENOUGH_MEMORY)
@@ -95,6 +96,7 @@ priv fn str_capture_bytes(mut st: SetupApiBState, raw: [u8], term_len: u64) -> u
 pub fn op_duplicate_string(mut st: SetupApiBState, src: u64) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if src == 0u64 {
         return 0u64
@@ -110,6 +112,7 @@ pub fn op_duplicate_string(mut st: SetupApiBState, src: u64) -> u64 needs {
 pub fn op_multi_byte_to_unicode(mut st: SetupApiBState, src: u64, code_page: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if src == 0u64 {
         set_err(ERROR_INVALID_PARAMETER)
@@ -134,6 +137,7 @@ pub fn op_multi_byte_to_unicode(mut st: SetupApiBState, src: u64, code_page: u32
 pub fn op_unicode_to_multi_byte(mut st: SetupApiBState, src: u64, code_page: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if src == 0u64 {
         set_err(ERROR_INVALID_PARAMETER)
@@ -155,6 +159,7 @@ pub fn op_unicode_to_multi_byte(mut st: SetupApiBState, src: u64, code_page: u32
 pub fn op_capture_string_arg(mut st: SetupApiBState, src: u64, out: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if src == 0u64 || out == 0u64 {
         return ERROR_INVALID_PARAMETER
@@ -167,6 +172,7 @@ pub fn op_capture_string_arg(mut st: SetupApiBState, src: u64, out: u64) -> u32 
 pub fn op_capture_and_convert_ansi_arg(mut st: SetupApiBState, src: u64, out: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if src == 0u64 || out == 0u64 {
         return ERROR_INVALID_PARAMETER
@@ -190,7 +196,7 @@ pub fn op_setup_set_non_interactive_mode(mut st: SetupApiBState, enabled: i32) -
 // UTF-16 byte-offset StringTable (23 exports incl. 10 `pSetupStringTable*`)
 // ---------------------------------------------------------------------------
 
-priv fn stbl_refresh_header(t: StringTableEntry) needs { port_guest_mem.GuestMemSys } {
+priv fn stbl_refresh_header(t: StringTableEntry) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_wr_u64(t.header_va, t.data_va)
     let _ = guest_wr_u32(t.header_va + 8u64, t.next)
     let _ = guest_wr_u32(t.header_va + 12u64, t.allocated)
@@ -204,6 +210,7 @@ priv fn stbl_refresh_header(t: StringTableEntry) needs { port_guest_mem.GuestMem
 priv fn stbl_read_key(text_va: u64, flags: u32) -> Option<Vec<u16>> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(units) = guest_rd_wstr_units(text_va, 1u64 << 20u64) else { return .None }
     if (flags & STBL_CASE_SENSITIVE) == 0u32 {
@@ -217,6 +224,7 @@ priv fn stbl_read_key(text_va: u64, flags: u32) -> Option<Vec<u16>> needs {
 priv fn stbl_search(t: StringTableEntry, key: [u16], flags: u32) -> Option<StblSearch> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let hash: u32 = 0u32
     for i in 0u64..key.len() {
@@ -262,6 +270,7 @@ priv fn stbl_extra_start(t: StringTableEntry, id: u32) -> Option<u64> {
 
 priv fn stbl_read_extra(t: StringTableEntry, id: u32, out: u64, count: u32) -> i32 needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let .Some(start) = stbl_extra_start(t, id) else { return WIN32_FALSE }
     if count > 0u32 {
@@ -279,7 +288,7 @@ priv fn stbl_enum_entries(
     st: SetupApiBState,
     handle: u64,
     capacity: Option<u32>,
-) -> Option<Vec<StringTableEnumItem>> needs { port_guest_mem.GuestMemSys } {
+) -> Option<Vec<StringTableEnumItem>> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.string_tables.get_view(handle) else { return .None }
     if capacity is .Some(cap) {
         if cap < t.extra { return .None }
@@ -321,6 +330,7 @@ priv fn stbl_enum_entries(
 pub fn op_string_table_initialize_ex(mut st: SetupApiBState, extra: u32, _reserved: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let init_cap = (STBL_FIRST_ID + 4096u32 + 15u32) & not32(15u32)
     let (data_va, _) = st_vm_alloc(mut st, init_cap.to_u64())
@@ -348,6 +358,7 @@ pub fn op_string_table_initialize_ex(mut st: SetupApiBState, extra: u32, _reserv
 pub fn op_string_table_initialize(mut st: SetupApiBState) -> u64 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     op_string_table_initialize_ex(mut st, 0u32, 0u32)
 }
@@ -361,6 +372,7 @@ pub fn op_string_table_destroy(mut st: SetupApiBState, handle: u64) needs { port
 
 pub fn op_string_table_duplicate(mut st: SetupApiBState, handle: u64) -> u64 needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let .Some(src) = st.string_tables.remove(handle) else { return 0u64 }
     let (new_data, _) = st_vm_alloc(mut st, src.allocated.to_u64())
@@ -372,7 +384,18 @@ pub fn op_string_table_duplicate(mut st: SetupApiBState, handle: u64) -> u64 nee
         return 0u64
     }
     if src.next > 0u32 {
-        port_guest_mem.GuestMemSys.copy(new_data, src.data_va, src.next.to_u64())
+        let .Some(snap) = guest_rd_bytes(src.data_va, src.next.to_u64()) else {
+            st_vm_free(mut st, new_data)
+            st_vm_free(mut st, new_hdr)
+            st.string_tables.insert(handle, move src)
+            return 0u64
+        }
+        if !guest_write_exact(new_data, snap.view_of()) {
+            st_vm_free(mut st, new_data)
+            st_vm_free(mut st, new_hdr)
+            st.string_tables.insert(handle, move src)
+            return 0u64
+        }
     }
     let copied_tb: Map<u32, u32> = Map.new()
     let ks = src.text_bytes.keys_view()
@@ -397,17 +420,20 @@ pub fn op_string_table_duplicate(mut st: SetupApiBState, handle: u64) -> u64 nee
     new_hdr
 }
 
-pub fn op_string_table_trim(mut st: SetupApiBState, handle: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn op_string_table_trim(mut st: SetupApiBState, handle: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.string_tables.remove(handle) else { return }
     let new_cap = (sat_add_u32(t.next, 15u32)) & not32(15u32)
     if new_cap > 0u32 && new_cap < t.allocated {
         let (new_data, _) = st_vm_alloc(mut st, new_cap.to_u64())
         if new_data != 0u64 {
-            port_guest_mem.GuestMemSys.copy(new_data, t.data_va, t.next.to_u64())
-            st_vm_free(mut st, t.data_va)
-            t.data_va = new_data
-            t.allocated = new_cap
-            stbl_refresh_header(t)
+            if guest_rd_bytes(t.data_va, t.next.to_u64()) is .Some(snap) && guest_write_exact(new_data, snap.view_of()) {
+                st_vm_free(mut st, t.data_va)
+                t.data_va = new_data
+                t.allocated = new_cap
+                stbl_refresh_header(t)
+            } else {
+                st_vm_free(mut st, new_data)
+            }
         }
     }
     st.string_tables.insert(handle, move t)
@@ -423,6 +449,7 @@ pub fn op_string_table_add_string_ex(
 ) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if text == 0u64 { return STBL_END }
     let .Some(key) = stbl_read_key(text, flags) else { return STBL_END }
@@ -442,6 +469,7 @@ priv fn stbl_add_inner(
 ) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let link = match stbl_search(t, key, flags) {
         .Some(.Found(id)) => return id
@@ -472,7 +500,14 @@ priv fn stbl_add_inner(
     if cap > t.allocated.to_u64() {
         let (new_data, _) = st_vm_alloc(mut st, cap)
         if new_data == 0u64 { return STBL_END }
-        port_guest_mem.GuestMemSys.copy(new_data, t.data_va, t.next.to_u64())
+        let .Some(snap) = guest_rd_bytes(t.data_va, t.next.to_u64()) else {
+            st_vm_free(mut st, new_data)
+            return STBL_END
+        }
+        if !guest_write_exact(new_data, snap.view_of()) {
+            st_vm_free(mut st, new_data)
+            return STBL_END
+        }
         st_vm_free(mut st, t.data_va)
         t.data_va = new_data
         t.allocated = cap.to_u32()
@@ -503,6 +538,7 @@ pub fn op_string_table_add_string(
 ) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     op_string_table_add_string_ex(mut st, handle, text, flags, 0u64, 0u32)
 }
@@ -517,6 +553,7 @@ pub fn op_string_table_lookup_string_ex(
 ) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if text == 0u64 { return STBL_END }
     let .Some(key) = stbl_read_key(text, flags) else { return STBL_END }
@@ -536,6 +573,7 @@ pub fn op_string_table_lookup_string(
 ) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     op_string_table_lookup_string_ex(st, handle, text, flags, 0u64, 0u32)
 }
@@ -546,7 +584,7 @@ pub fn op_string_table_get_extra_data(
     id: u32,
     extra: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.string_tables.get_view(handle) else { return WIN32_FALSE }
     if size < t.extra { return WIN32_FALSE }
     stbl_read_extra(t, id, extra, t.extra)
@@ -558,7 +596,7 @@ pub fn op_string_table_set_extra_data(
     id: u32,
     extra: u64,
     size: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.string_tables.get_view(handle) else { return WIN32_FALSE }
     let .Some(start) = stbl_extra_start(t, id) else { return WIN32_FALSE }
     if size > t.extra || (size != 0u32 && extra == 0u64) { return WIN32_FALSE }
@@ -576,7 +614,7 @@ pub fn op_string_table_string_from_id(
     st: SetupApiBState,
     handle: u64,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(t) = st.string_tables.get_view(handle) else { return 0u64 }
     if !t.text_bytes.contains(id) {
         let _ = guest_wr_u16(t.header_va + 40u64, 0u16)
@@ -591,7 +629,7 @@ pub fn op_string_table_string_from_id_ex(
     id: u32,
     buffer: u64,
     buffer_bytes: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if buffer_bytes == 0u64 { return WIN32_FALSE }
     let .Some(t) = st.string_tables.get_view(handle) else {
         let _ = guest_wr_u32(buffer_bytes, 0u32)

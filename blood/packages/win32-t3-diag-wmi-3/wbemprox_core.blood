@@ -108,7 +108,8 @@ priv fn wpx_dec_active(mut state: DiagWmi3State) {
 // ---------------------------------------------------------------------------
 
 priv fn wpx_write_variant_bstr(mut state: DiagWmi3State, v: u64, s: str) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if v == 0u64 { return S_OK }
     variant_init(v)
@@ -120,7 +121,8 @@ priv fn wpx_write_variant_bstr(mut state: DiagWmi3State, v: u64, s: str) -> i32 
 }
 
 priv fn wpx_make_bstr_sa(mut state: DiagWmi3State, items: [str]) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let sa = sa_create_vector(mut state, VT_BSTR, 0i32, items.len().to_u32())
     if sa == 0u64 { return 0u64 }
@@ -141,7 +143,8 @@ priv fn wpx_make_bstr_sa(mut state: DiagWmi3State, items: [str]) -> u64 needs {
 }
 
 priv fn wpx_write_variant_wmi(mut state: DiagWmi3State, v: u64, val: WmiVal) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if v == 0u64 { return S_OK }
     variant_init(v)
@@ -250,7 +253,8 @@ priv fn wpx_write_variant_wmi(mut state: DiagWmi3State, v: u64, val: WmiVal) -> 
 }
 
 priv fn wpx_read_variant_wmi(mut state: DiagWmi3State, v: u64, hint_cim: u32) -> Result<(WmiVal, u32), i32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if v == 0u64 { return .Ok((.Null, if hint_cim != 0u32 { hint_cim } else { CIM_EMPTY })) }
     let vt = guest_rd_u16(v) ?? 0u16
@@ -338,7 +342,8 @@ priv fn wpx_create_client_security(mut state: DiagWmi3State) -> u64 needs { port
 }
 
 priv fn wpx_dispatch_cs(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -408,7 +413,8 @@ priv fn wpx_create_qual_set(mut state: DiagWmi3State, move entries: Vec<QualEntr
 }
 
 priv fn wpx_dispatch_qs(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -711,7 +717,8 @@ priv fn wpx_create_class_obj_row(
 }
 
 priv fn wpx_co_qi(mut state: DiagWmi3State, this: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
@@ -732,7 +739,8 @@ priv fn wpx_co_qi(mut state: DiagWmi3State, this: u64, riid_va: u64, ppv_va: u64
 }
 
 priv fn wpx_co_clone_inner(mut state: DiagWmi3State, this: u64, pp_copy: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if pp_copy == 0u64 { return WBEM_E_INVALID_PARAMETER }
     let .Some(co) = state.wbemprox.class_objs.get_cloned(this) else { return WBEM_E_INVALID_PARAMETER }
@@ -757,7 +765,8 @@ priv fn wpx_co_clone_inner(mut state: DiagWmi3State, this: u64, pp_copy: u64) ->
 }
 
 priv fn wpx_dispatch_co(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     if this == 0u64 && slot != 0u64 { return hresult_to_rax(WBEM_E_INVALID_PARAMETER) }
@@ -1117,7 +1126,8 @@ priv fn wpx_dispatch_co(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn wpx_co_write_prop_val(mut state: DiagWmi3State, this: u64, h: i32, num_bytes: i32, data_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if h <= 0i32 || num_bytes < 0i32 || (num_bytes > 0i32 && data_va == 0u64) {
         return WBEM_E_INVALID_PARAMETER
@@ -1167,7 +1177,8 @@ priv fn wpx_co_write_prop_val(mut state: DiagWmi3State, this: u64, h: i32, num_b
 }
 
 priv fn wpx_co_read_prop_val(state: DiagWmi3State, this: u64, h: i32, buf_sz: i32, pnum: u64, data_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if h <= 0i32 || pnum == 0u64 || buf_sz < 0i32 { return WBEM_E_INVALID_PARAMETER }
     let idx = (h - 1i32).cast_unsigned().to_u64()

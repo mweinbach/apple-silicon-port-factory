@@ -534,7 +534,7 @@ priv fn mf_pdb_symbols(
     msf: MsfFile,
     size: u32,
     opts: u32,
-) -> PdbSymbols needs { port_guest_mem.GuestMemSys } fails { DbgErr } {
+) -> PdbSymbols needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { DbgErr } {
     let cache: Option<PdbLineCache> = if (opts & SYMOPT_PUBLICS_ONLY) == 0u32 {
         let empty_rvas: Vec<u32> = []
         parse_pdb_line_cache(mut st, pdb_bytes, empty_rvas, false, [0u8; 16], 0u32)
@@ -624,7 +624,7 @@ priv fn mf_find_pdb(
     cv: Option<(str, PdbId)>,
     size: u32,
     opts: u32,
-) -> Option<PdbMatch> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<PdbMatch> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let filename = path_basename(image)
     let loose = (opts & (SYMOPT_LOAD_ANYTHING | SYMOPT_EXACT_SYMBOLS)) == SYMOPT_LOAD_ANYTHING
     let leaf = match cv {
@@ -682,7 +682,7 @@ priv fn mf_find_pdb(
 priv fn mf_copy_guest(
     addr: u64,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if is_inaccessible(addr, len, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let .Some(bytes) = safe_read_vec(addr, len) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
     if bytes.len() != len { fail dbg_err(ERROR_INVALID_PARAMETER) }
@@ -697,7 +697,7 @@ priv fn mf_supplied_pdb(
     size: u32,
     opts: u32,
     mut info: SymModuleInfo,
-) -> PdbSymbols needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> PdbSymbols needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let header = mf_copy_guest(data, 24u64)?
     if mf_dword(header, 0u64)? != 24u32 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let kind = mf_dword(header, 4u64)?
@@ -765,7 +765,7 @@ priv fn sym_load_module_ex_impl(
     data: u64,
     flags: u32,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     if base != 0u64 && session_find_module_idx_base(st.sessions[sidx], base).is_some() {
         set_last_error(ERROR_SUCCESS)
@@ -902,7 +902,7 @@ priv fn sym_load_module_ex_impl(
 pub fn sym_load_module_ex(
     mut st: DbghelpExtState, p: u64, file: u64, img: u64, module: u64,
     base: u64, size: u32, data: u64, flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try sym_load_module_ex_impl(mut st, p, file, img, module, base, size, data, flags, false))
 }
 
@@ -910,6 +910,6 @@ pub fn sym_load_module_ex(
 pub fn sym_load_module_ex_w(
     mut st: DbghelpExtState, p: u64, file: u64, img: u64, module: u64,
     base: u64, size: u32, data: u64, flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_u64(try sym_load_module_ex_impl(mut st, p, file, img, module, base, size, data, flags, true))
 }

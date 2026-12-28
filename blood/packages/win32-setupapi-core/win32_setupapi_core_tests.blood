@@ -36,13 +36,13 @@ priv fn free_test_buf(pair: (u64, u64)) needs { port_guest_mem.GuestMemSys } {
     set_err(ERROR_SUCCESS)
 }
 
-priv fn put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn put_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = std.bytes.of_str(s)
     raw.push(0u8)
     assert(guest_write_exact(va, raw.view_of()))
 }
 
-priv fn put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn put_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let units = str_to_wide_units(s)
     assert(write_wide_z_at(va, units.view_of()))
 }
@@ -87,7 +87,7 @@ priv fn call_by_name_host(
     rax
 }
 
-priv fn make_stack(vals: [u64]) -> (u64, u64) needs { port_guest_mem.GuestMemSys } {
+priv fn make_stack(vals: [u64]) -> (u64, u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let sc = alloc_test_buf(256u64)
     for i in 0u64..vals.len() {
         assert(guest_write_u64(sc.0 + WIN64_STACK_ARG_BASE + i * 8u64, vals[i]))
@@ -357,7 +357,7 @@ priv layer FixtureHost: SetupApiCoreHost {
 }
 
 test "export table sorted unique and registry upgrades stubs without clobbering concrete" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     assert(DISPATCH_BASE == 0xFFFF_4000_0F00_0000u64)
     assert(DISPATCH_STRIDE == 16u64)
     assert(EXPORT_COUNT == 213u64)
@@ -417,7 +417,7 @@ test "export table sorted unique and registry upgrades stubs without clobbering 
 }
 
 test "date filetime and 128-bit accumulator" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     assert(ymd_to_filetime(1601u32, 1u32, 1u32) == .Some(0u64))
     assert(ymd_to_filetime(1970u32, 1u32, 1u32) == .Some(116_444_736_000_000_000u64))
     assert(ymd_to_filetime(2024u32, 2u32, 29u32).is_some())
@@ -433,7 +433,7 @@ test "date filetime and 128-bit accumulator" {
 }
 
 test "disk space list lifecycle with unaligned I/O" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let state = SetupApiCoreState.new()
     let sc = alloc_test_buf(2048u64)
     let h = call_by_name(mut state, "SetupCreateDiskSpaceListW", Win64Args.from_regs(0u64, 0u64, 1u64, 0u64, 0u64))
@@ -481,7 +481,7 @@ test "disk space list lifecycle with unaligned I/O" {
 }
 
 test "source list lifecycle and platform stripping" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let state = SetupApiCoreState.new()
     let sc = alloc_test_buf(2048u64)
     // Cancel before set -> ERROR_NOT_FOUND.
@@ -524,7 +524,7 @@ test "source list lifecycle and platform stripping" {
 }
 
 test "file queue operations default callback and scan" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let state = SetupApiCoreState.new()
     let sc = alloc_test_buf(4096u64)
     let q = call_by_name(mut state, "SetupOpenFileQueue", Win64Args.default())
@@ -585,7 +585,7 @@ test "file queue operations default callback and scan" {
 }
 
 test "text71 paths75 txt98 and fixture host driver scanning" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
     let state = SetupApiCoreState.new()
     let sc = alloc_test_buf(4096u64)
     // DelimStringToMultiSz at unaligned offset +1.
@@ -688,7 +688,7 @@ test "text71 paths75 txt98 and fixture host driver scanning" {
 }
 
 test "unmapped low guest pointers are rejected by probed helpers and SetupApiCoreHost.Unavailable" {
-    provide { port_guest_mem.GuestMemSys, SetupApiCoreHost.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, SetupApiCoreHost.Unavailable } {
         let state = SetupApiCoreState.new()
         let sc = alloc_test_buf(256u64)
         let bad = 0x1000u64

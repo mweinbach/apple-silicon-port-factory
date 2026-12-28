@@ -25,12 +25,12 @@ priv fn t_free(va: u64, bytes: u64) needs { port_guest_mem.GuestMemSys } {
     }
 }
 
-priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_cstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..s.len() { guest_wr_u8(va + i, s.byte(i)) }
     guest_wr_u8(va + s.len(), 0u8)
 }
 
-priv fn t_rd_cstr(va: u64, max_b: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_cstr(va: u64, max_b: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.Bytes.new()
     for i in 0u64..max_b {
         let c = guest_rd_u8(va + i)
@@ -40,13 +40,13 @@ priv fn t_rd_cstr(va: u64, max_b: u64) -> str needs { port_guest_mem.GuestMemSys
     (try b.to_str()).ok() ?? ""
 }
 
-priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = str_to_units(s)
     for i in 0u64..u.len() { guest_wr_u16(va + i * 2u64, u[i]) }
     guest_wr_u16(va + u.len() * 2u64, 0u16)
 }
 
-priv fn t_rd_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw: Vec<u16> = []
     for i in 0u64..max_u {
         let u = guest_rd_u16(va + i * 2u64)
@@ -56,7 +56,7 @@ priv fn t_rd_wstr(va: u64, max_u: u64) -> str needs { port_guest_mem.GuestMemSys
     units_to_str_lossy(raw.view_of())
 }
 
-priv fn t_wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_guid(va: u64, g: port_bytes.Guid) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u32(va, g.data1)
     guest_wr_u16(va + 4u64, g.data2)
     guest_wr_u16(va + 6u64, g.data3)
@@ -183,7 +183,7 @@ priv fn t_vcall(
     a2: u64,
     a3: u64,
     st: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let vtbl = guest_rd_u64_raw(obj)
     let fn_va = guest_rd_u64_raw(vtbl + slot * 8u64)
     let .Some(r) = dispatch_va_with_host(mut state, fn_va, Win64Args.from_regs(obj, a1, a2, a3, st)) else {
@@ -201,7 +201,7 @@ priv fn t_vhr(
     a2: u64,
     a3: u64,
     st: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     low_u32(t_vcall(mut state, obj, slot, a1, a2, a3, st)).cast_signed()
 }
 
@@ -211,7 +211,7 @@ priv fn t_create_report(
     event_name: str,
     rep_type: u32,
     info_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     t_wr_wstr(mem, event_name)
     let out = mem + 0x1F00u64
     let hr = wer_report_create(mut state, mem, rep_type, info_va, out)
@@ -361,7 +361,7 @@ priv fn release_mock(move sh: std.sync.Shared<std.sync.Mutex<MockState>>) {
 }
 
 priv layer MockHost(move sh: std.sync.Shared<std.sync.Mutex<MockState>>): DiagWmi1Host
-    needs { port_guest_mem.GuestMemSys }
+    needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo }
 {
     defer release_mock(move sh)
 
@@ -788,7 +788,7 @@ priv fn t_check_sorted(names: [str]) {
 }
 
 test "slot 0xB0 export catalog, registration, preservation, and destroy lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert ABI_VERSION == 1u32
         assert DLL_COUNT == 2u64
         assert DISPATCH_BASE == 0xFFFF_4000_B000_0000u64
@@ -877,7 +877,7 @@ test "slot 0xB0 export catalog, registration, preservation, and destroy lifecycl
 }
 
 test "dbgeng connect, create, QI, callbacks, attach, VM R/W, modules, and options" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let sh = std.sync.Shared.new_mutex(mock_new())
         let shv = sh.share()
         defer std.sync.Shared.release_mutex(move shv)
@@ -1016,7 +1016,7 @@ test "dbgeng connect, create, QI, callbacks, attach, VM R/W, modules, and option
 }
 
 test "wer process registrations and excluded applications" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(8192u64)
         defer t_free(mem, 8192u64)
         let sh = std.sync.Shared.new_mutex(mock_new())
@@ -1064,7 +1064,7 @@ test "wer process registrations and excluded applications" {
 }
 
 test "wer report lifecycle, retail accessors, parameters, and files" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16384u64)
         defer t_free(mem, 16384u64)
         let sh = std.sync.Shared.new_mutex(mock_new())
@@ -1152,7 +1152,7 @@ test "wer report lifecycle, retail accessors, parameters, and files" {
 }
 
 test "wer52 and param168 strings, cancel, extract, secondary params, and text" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16384u64)
         defer t_free(mem, 16384u64)
         let sh = std.sync.Shared.new_mutex(mock_new())
@@ -1236,7 +1236,7 @@ test "wer52 and param168 strings, cancel, extract, secondary params, and text" {
 }
 
 test "wer store enumeration, load, location, type, and safe delete" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16384u64)
         defer t_free(mem, 16384u64)
         let sh = std.sync.Shared.new_mutex(mock_new())
@@ -1298,7 +1298,7 @@ test "wer store enumeration, load, location, type, and safe delete" {
 }
 
 test "wer consent, disabled, archive rollback, sysprep, and appcompat xml" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16384u64)
         defer t_free(mem, 16384u64)
         let sh = std.sync.Shared.new_mutex(mock_new())
@@ -1380,7 +1380,7 @@ test "wer consent, disabled, archive rollback, sysprep, and appcompat xml" {
 }
 
 test "wer recovery callbacks, prompt user, upsell, response download, and store submit" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let mem = t_alloc(16384u64)
         defer t_free(mem, 16384u64)
         let sh = std.sync.Shared.new_mutex(mock_new())

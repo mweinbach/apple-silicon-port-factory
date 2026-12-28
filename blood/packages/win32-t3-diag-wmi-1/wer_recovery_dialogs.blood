@@ -22,7 +22,7 @@ priv fn notify_wer_callback(
     h_report: u64,
     event_type: u32,
     status: i32,
-) -> bool needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> bool needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if !DiagWmi1Host.valid_callback(entry.callback) { return false }
     let cur_gen = DiagWmi1Host.callback_generation(entry.callback)
     let gen_ok = match cur_gen {
@@ -77,7 +77,7 @@ priv fn run_submit_callbacks_and_recovery(
     recover: bool,
     has_exc: bool,
     exc_code: u32,
-) needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 { return }
     let .Some(ri) = find_report_slot(state, h_report) else { return }
     if state.reports[ri].report.dispatching { return }
@@ -492,7 +492,7 @@ priv fn wer_prompt_dlg_proc(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let .Some(si) = find_prompt_session(state, msg, hwnd, lp) else { return 0i64 }
     match msg {
         WM_INITDIALOG => {
@@ -630,7 +630,8 @@ priv fn wer_prompt_dlg_proc(
 }
 
 priv fn read_opt_prompt_wide(ptr_va: u64) -> Result<Option<str>, i32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if ptr_va == 0u64 { return .Ok(.None) }
     let .Some(u) = read_wide_units_bounded(ptr_va, MAX_PROMPT_STR_CCH) else {
@@ -663,7 +664,7 @@ priv fn werp_promt_user(
     hwnd_parent: u64,
     p_input: u64,
     pb_resp: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || p_input == 0u64 || pb_resp == 0u64 { return E_INVALIDARG }
     let .Some(watch) = DiagWmi1Host.capture_output_watch(pb_resp, 4u64) else {
         return hresult_from_win32_strict(ERROR_NOACCESS)
@@ -685,7 +686,7 @@ priv fn werp_promt_user_inner(
     p_input: u64,
     pb_resp: u64,
     watch: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let (ext_id, caption) = match inspect_live_report_prompt(state, h_report, 0u64) {
         .Ok(v) => v
         .Err(hr) => return hr
@@ -753,7 +754,7 @@ priv fn werp_promt_user_modal(
     owner_id: u64,
     pb_resp: u64,
     watch: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if !DiagWmi1Host.is_interactive_gui() && !DiagWmi1Host.has_modal_driver() {
         return hresult_from_win32_strict(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION)
     }
@@ -889,7 +890,7 @@ priv fn wer_upsell_dlg_proc(
     msg: u32,
     wp: u64,
     lp: i64,
-) -> i64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i64 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let .Some(si) = find_upsell_session(state, msg, hwnd, lp) else { return 0i64 }
     match msg {
         WM_INITDIALOG => {
@@ -1018,7 +1019,7 @@ priv fn werp_show_upsell_ui(
     mut state: DiagWmi1State,
     hwnd_parent: u64,
     pb_accepted: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let tid = DiagWmi1Host.current_tid()
     if !state.in_upsell_threads.insert(tid) { return hresult_from_win32_strict(ERROR_BUSY) }
     let hr = werp_show_upsell_inner(mut state, hwnd_parent, pb_accepted)
@@ -1030,7 +1031,7 @@ priv fn werp_show_upsell_inner(
     mut state: DiagWmi1State,
     hwnd_parent: u64,
     pb_accepted: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if hwnd_parent == 0u64 || pb_accepted == 0u64 { return E_INVALIDARG }
     let .Some(watch) = DiagWmi1Host.capture_output_watch(pb_accepted, 4u64) else { return E_POINTER }
     let hr = werp_show_upsell_modal(mut state, hwnd_parent, pb_accepted, watch)
@@ -1043,7 +1044,7 @@ priv fn werp_show_upsell_modal(
     hwnd_parent: u64,
     pb_accepted: u64,
     watch: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let owner_id = match validate_owner_window(hwnd_parent, true) {
         .Ok(id) => id
         .Err(hr) => return hr

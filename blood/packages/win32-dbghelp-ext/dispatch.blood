@@ -424,7 +424,7 @@ priv fn dispatch_by_id_lo(
     mut st: DbghelpExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => .Some(i32_to_rax(dbghelp_create_user_dump(mut st, a.rcx, a.rdx, a.r8)))
         1u32 => .Some(i32_to_rax(dbghelp_create_user_dump_w(mut st, a.rcx, a.rdx, a.r8)))
@@ -517,7 +517,7 @@ priv fn dispatch_by_id_hi(
     mut st: DbghelpExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     match id {
         83u32 => .Some(i32_to_rax(sym_get_line_from_name_w64(mut st, a.rcx, a.rdx, a.r8, a.u32(3u64), a.arg(4u64), a.arg(5u64))))
         84u32 => .Some(i32_to_rax(sym_get_line_next_64(st, a.rcx, a.rdx)))
@@ -609,12 +609,13 @@ priv fn dispatch_by_id_hi(
     }
 }
 
-/// Dispatch primary export slot ID (`0..EXPORT_COUNT`) with active `DbghelpExtHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch primary export slot ID (`0..EXPORT_COUNT`) with active
+/// `DbghelpExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut st: DbghelpExtState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     if id < 83u32 {
         dispatch_by_id_lo(mut st, id, a)
@@ -625,12 +626,24 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
-/// Dispatch one of the 34 core `dbghelp.dll` replacement slots (`0..DBGHELP_REPL_COUNT`).
-pub fn dispatch_dbghelp_repl_by_id_with_host(
+/// Dispatch primary export slot ID (`0..EXPORT_COUNT`) with active `DbghelpExtHost`.
+pub fn dispatch_by_id_with_host(
     mut st: DbghelpExtState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch one of the 34 core `dbghelp.dll` replacement slots
+/// (`0..DBGHELP_REPL_COUNT`) with active `DbghelpExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_dbghelp_repl_by_id_with_host_io(
+    mut st: DbghelpExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     if st.destroyed { return .None }
     match id {
         0u32 => .Some(image_nt_header(a.rcx))
@@ -671,6 +684,36 @@ pub fn dispatch_dbghelp_repl_by_id_with_host(
     }
 }
 
+/// Dispatch one of the 34 core `dbghelp.dll` replacement slots (`0..DBGHELP_REPL_COUNT`).
+pub fn dispatch_dbghelp_repl_by_id_with_host(
+    mut st: DbghelpExtState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_dbghelp_repl_by_id_with_host_io(mut st, id, a)
+    }
+}
+
+/// Dispatch an export VA relative to `(base, stride)` with active
+/// `DbghelpExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
+    mut st: DbghelpExtState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
+    if st.destroyed { return .None }
+    if export_id_from_va_at(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut st, id, a)
+    }
+    if dbghelp_repl_slot_from_va_at(base, stride, va) is .Some(rid) {
+        return dispatch_dbghelp_repl_by_id_with_host_io(mut st, rid, a)
+    }
+    .None
+}
+
 /// Dispatch an export VA relative to `(base, stride)` with active `DbghelpExtHost`.
 pub fn dispatch_va_at_with_host(
     mut st: DbghelpExtState,
@@ -679,14 +722,9 @@ pub fn dispatch_va_at_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
-    if st.destroyed { return .None }
-    if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut st, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut st, base, stride, va, a)
     }
-    if dbghelp_repl_slot_from_va_at(base, stride, va) is .Some(rid) {
-        return dispatch_dbghelp_repl_by_id_with_host(mut st, rid, a)
-    }
-    .None
 }
 
 /// Dispatch an export VA relative to `(base, stride)` using fail-closed
@@ -703,13 +741,25 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` with active
+/// `DbghelpExtHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut st: DbghelpExtState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` with active `DbghelpExtHost`.
 pub fn dispatch_va_with_host(
     mut st: DbghelpExtState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
-    dispatch_va_at_with_host(mut st, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut st, va, a)
+    }
 }
 
 /// Dispatch an export VA in `[DISPATCH_BASE, DISPATCH_END)` using fail-closed

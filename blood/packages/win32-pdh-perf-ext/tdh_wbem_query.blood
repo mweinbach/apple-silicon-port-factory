@@ -88,7 +88,7 @@ priv struct ComWatch {
     slots: Vec<WatchedSlot>
 }
 
-priv fn com_capture(ptr: u64, slot_ids: [u64]) -> Option<ComWatch> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn com_capture(ptr: u64, slot_ids: [u64]) -> Option<ComWatch> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return .None }
     let .Some(obj_span) = capture_span(ptr, 8u64, false) else { return .None }
     let vtbl = rd_u64(ptr)
@@ -107,7 +107,7 @@ priv fn com_capture(ptr: u64, slot_ids: [u64]) -> Option<ComWatch> needs { port_
     .Some(ComWatch { ptr, obj_span, vtbl, slots: move slots })
 }
 
-priv fn com_target(w: ComWatch, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn com_target(w: ComWatch, slot: u64) -> Option<u64> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !span_valid(w.obj_span) || !readable(w.ptr, 8u64) { return .None }
     if rd_u64(w.ptr) != w.vtbl { return .None }
     for i in 0u64..w.slots.len() {
@@ -132,14 +132,14 @@ priv fn com_call(
     a4: u64,
     a5: u64,
     a6: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let .Some(target) = com_target(w, slot) else { fail .Code(ERROR_NOT_FOUND) }
     let args: [u64; 8] = [w.ptr, a0, a1, a2, a3, a4, a5, a6]
     let .Some(raw) = PdhPerfExtHost.call_guest(target, args) else { fail .Code(ERROR_NOT_FOUND) }
     low_i32(raw)
 }
 
-priv fn release_checked_com(ptr: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn release_checked_com(ptr: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 { return }
     let ids: [u64; 1] = [SLOT_RELEASE]
     if com_capture(ptr, ids) is .Some(w) {
@@ -150,14 +150,14 @@ priv fn release_checked_com(ptr: u64) needs { port_guest_mem.GuestMemSys, PdhPer
     }
 }
 
-priv fn com_release_watch(w: ComWatch) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn com_release_watch(w: ComWatch) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if com_target(w, SLOT_RELEASE) is .Some(rel) {
         let args: [u64; 8] = [w.ptr, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
         let _ = PdhPerfExtHost.call_guest(rel, args)
     }
 }
 
-priv fn com_adopt(ptr: u64, ids: [u64]) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+priv fn com_adopt(ptr: u64, ids: [u64]) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     if ptr == 0u64 { fail .Code(ERROR_NOT_FOUND) }
     let .Some(w) = com_capture(ptr, ids) else {
         release_checked_com(ptr)
@@ -204,7 +204,7 @@ priv fn checked_block_size(base: u64) -> Option<(u64, bool)> needs { PdhPerfExtH
     .None
 }
 
-priv fn check_bstr(ptr: u64) -> Option<CheckedBstr> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn check_bstr(ptr: u64) -> Option<CheckedBstr> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if ptr < 4u64 { return .None }
     let base = ptr - 4u64
     let .Some((alloc_size, is_com)) = checked_block_size(base) else { return .None }
@@ -222,7 +222,7 @@ priv fn check_bstr(ptr: u64) -> Option<CheckedBstr> needs { port_guest_mem.Guest
     .Some(CheckedBstr { base, alloc_size, byte_len, span: sp, is_com })
 }
 
-priv fn free_checked_bstr(ptr: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn free_checked_bstr(ptr: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if check_bstr(ptr) is .Some(cb) {
         if cb.is_com {
             PdhPerfExtHost.com_bstr_free(ptr)
@@ -248,7 +248,7 @@ priv struct CheckedSafeArrayDesc {
     span: CheckedSpan
 }
 
-priv fn read_safearray_desc(psa: u64) -> Option<CheckedSafeArrayDesc> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn read_safearray_desc(psa: u64) -> Option<CheckedSafeArrayDesc> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if psa < SAFEARRAY_HIDDEN_SIZE { return .None }
     let alloc_base = psa - SAFEARRAY_HIDDEN_SIZE
     let .Some((alloc_size, is_com)) = checked_block_size(alloc_base) else { return .None }
@@ -316,7 +316,7 @@ priv struct CheckedBstrElem {
     is_com: bool
 }
 
-priv fn destroy_checked_safearray(psa: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn destroy_checked_safearray(psa: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if psa == 0u64 { return }
     let .Some(desc) = read_safearray_desc(psa) else { return }
     if !validate_safearray_desc(desc) { return }
@@ -398,7 +398,7 @@ priv fn destroy_checked_safearray(psa: u64) needs { port_guest_mem.GuestMemSys, 
     let _ = PdhPerfExtHost.process_heap_free(desc.alloc_base)
 }
 
-priv fn clear_variant_at(base: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+priv fn clear_variant_at(base: u64) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if base == 0u64 { return }
     let vt = rd_u16(base)
     let payload = rd_u64(base + 8u64)
@@ -424,7 +424,7 @@ priv fn clear_variant_at(base: u64) needs { port_guest_mem.GuestMemSys, PdhPerfE
 priv fn variant_read_bstr(
     base: u64,
     max_units: u64,
-) -> Option<(Vec<u16>, str)> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> Option<(Vec<u16>, str)> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     if rd_u16(base) != VT_BSTR { fail .Code(ERROR_NOT_FOUND) }
     let bstr = rd_u64(base + 8u64)
     if bstr == 0u64 { return .None }
@@ -446,7 +446,7 @@ priv fn variant_read_bstr(
 
 priv fn variant_read_scalar_i16(
     base: u64,
-) -> i16 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> i16 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let vt = rd_u16(base)
     if (vt & (VT_ARRAY | VT_BYREF)) != 0u16 { fail .Code(ERROR_NOT_FOUND) }
     let d = base + 8u64
@@ -496,7 +496,7 @@ priv fn variant_read_scalar_i16(
 
 priv fn variant_read_event_type(
     base: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> u8 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let vt = rd_u16(base)
     if (vt & VT_ARRAY) != 0u16 { fail .Code(ERROR_NOT_SUPPORTED) }
     if (vt & VT_BYREF) != 0u16 { fail .Code(ERROR_NOT_FOUND) }
@@ -514,14 +514,14 @@ priv fn stage_alloc(mut st: PdhPerfExtState, bytes: u64) -> u64 needs { port_gue
     p
 }
 
-priv fn stage_wide(mut st: PdhPerfExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys } fails { Win32Error } {
+priv fn stage_wide(mut st: PdhPerfExtState, text: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { Win32Error } {
     let w = str_to_wunits_z(text)
     let p = stage_alloc(mut st, w.len() * 2u64)?
     write_wunits(p, w.view_of())
     p
 }
 
-priv fn stage_bstr_units(mut st: PdhPerfExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } fails { Win32Error } {
+priv fn stage_bstr_units(mut st: PdhPerfExtState, units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { Win32Error } {
     if units.len() > MAX_NAME_CHARS { fail .Code(ERROR_NOT_FOUND) }
     let bytes = units.len() * 2u64
     let base = stage_alloc(mut st, bytes + 6u64)?
@@ -603,7 +603,7 @@ priv fn wbem_create_class_enum(
     mut st: PdhPerfExtState,
     svc_watch: ComWatch,
     superclass_bstr_arg: u64,
-) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let out_enum = stage_alloc(mut st, 8u64)?
     let hr_res = try com_call(svc_watch, SLOT_SVC_CREATE_CLASS_ENUM, superclass_bstr_arg, WBEM_ENUM_FLAGS, 0u64, out_enum, 0u64, 0u64, 0u64)
     let raw = rd_u64(out_enum)
@@ -623,7 +623,7 @@ priv fn wbem_create_class_enum(
 priv fn wbem_enum_next(
     mut st: PdhPerfExtState,
     enum_w: ComWatch,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let out_obj = stage_alloc(mut st, 8u64)?
     let out_ret = try stage_alloc(mut st, 4u64)
     if out_ret is .Err(Win32Error.Code(e)) {
@@ -659,7 +659,7 @@ priv fn wbem_enum_next(
 priv fn wbem_get_qualifier_set(
     mut st: PdhPerfExtState,
     cls_w: ComWatch,
-) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let out_qs = stage_alloc(mut st, 8u64)?
     let hr_res = try com_call(cls_w, SLOT_CLASS_GET_QUALIFIER_SET, out_qs, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     let raw = rd_u64(out_qs)
@@ -682,7 +682,7 @@ priv fn wbem_call_get_var(
     slot: u64,
     name: str,
     var_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let wname = stage_wide(mut st, name)?
     let hr_res = try com_call(obj_w, slot, wname, 0u64, var_va, 0u64, 0u64, 0u64, 0u64)
     state_heap_free(mut st, wname)
@@ -697,7 +697,7 @@ priv fn wbem_qual_bstr_req(
     qs_w: ComWatch,
     name: str,
     max_units: u64,
-) -> str needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> str needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let var_va = stage_alloc(mut st, VARIANT_SIZE)?
     let res = try {
         let hr = wbem_call_get_var(mut st, qs_w, SLOT_QUALIFIER_GET, name, var_va)?
@@ -718,7 +718,7 @@ priv fn wbem_qual_bstr_opt(
     qs_w: ComWatch,
     name: str,
     require_s_ok: bool,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let var_va = stage_alloc(mut st, VARIANT_SIZE)?
     let res: Result<Option<str>, Win32Error> = try {
         let hr = wbem_call_get_var(mut st, qs_w, SLOT_QUALIFIER_GET, name, var_va)?
@@ -745,7 +745,7 @@ priv fn wbem_qual_version_matches(
     mut st: PdhPerfExtState,
     qs_w: ComWatch,
     version: u8,
-) -> bool needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> bool needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let var_va = stage_alloc(mut st, VARIANT_SIZE)?
     let res = try {
         let hr = wbem_call_get_var(mut st, qs_w, SLOT_QUALIFIER_GET, "EventVersion", var_va)?
@@ -769,7 +769,7 @@ priv fn wbem_qual_version_matches(
 priv fn wbem_qual_event_type(
     mut st: PdhPerfExtState,
     qs_w: ComWatch,
-) -> u8 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> u8 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let var_va = stage_alloc(mut st, VARIANT_SIZE)?
     let res = try {
         let hr = wbem_call_get_var(mut st, qs_w, SLOT_QUALIFIER_GET, "EventType", var_va)?
@@ -787,7 +787,7 @@ priv fn wbem_qual_event_type(
 priv fn wbem_get_class_name(
     mut st: PdhPerfExtState,
     cls_w: ComWatch,
-) -> Option<(Vec<u16>, str)> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> Option<(Vec<u16>, str)> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let var_va = stage_alloc(mut st, VARIANT_SIZE)?
     let res = try {
         let hr = wbem_call_get_var(mut st, cls_w, SLOT_CLASS_GET, "__CLASS", var_va)?
@@ -805,7 +805,7 @@ priv fn wbem_get_class_name(
 priv fn wbem_class_clone(
     mut st: PdhPerfExtState,
     evt_w: ComWatch,
-) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> ComWatch needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let out_copy = stage_alloc(mut st, 8u64)?
     let hr_res = try com_call(evt_w, SLOT_CLASS_CLONE, out_copy, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     let raw = rd_u64(out_copy)
@@ -825,7 +825,7 @@ priv fn wbem_class_clone(
 priv fn wbem_verify_no_properties(
     mut st: PdhPerfExtState,
     cloned_w: ComWatch,
-) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let wname = stage_wide(mut st, "WmiDataId")?
     let qv = state_heap_alloc(mut st, VARIANT_SIZE, true)
     if qv == 0u64 {
@@ -877,7 +877,7 @@ priv fn wbem_query_matched_category(
     provider_name: str,
     cat_w: ComWatch,
     move cat_qs: ComWatch,
-) -> WbemEvent needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> WbemEvent needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let task_res = try wbem_qual_bstr_opt(mut st, cat_qs, "DisplayName", true)
     com_release_watch(cat_qs)
     let task = match task_res {
@@ -963,7 +963,7 @@ pub fn tdh_wbem_query(
     svc: u64,
     event_guid: Guid,
     version: u8,
-) -> WbemEvent needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> WbemEvent needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     if svc == 0u64 { fail .Code(ERROR_NOT_FOUND) }
     let svc_ids: [u64; 1] = [SLOT_SVC_CREATE_CLASS_ENUM]
     let .Some(svc_w) = com_capture(svc, svc_ids) else { fail .Code(ERROR_NOT_FOUND) }

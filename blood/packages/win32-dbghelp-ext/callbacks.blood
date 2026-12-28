@@ -91,7 +91,7 @@ priv fn invoke_reg(reg: CallbackReg, process: u64, action: u32, data: u64) -> bo
 priv fn notify_options_changed(
     mut st: DbghelpExtState,
     opts: u32,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let keys = active_session_keys(st)
     for key in keys {
         let .Some(sidx) = find_session_idx(st, key) else { continue }
@@ -110,7 +110,7 @@ priv fn cancel_symbol_search(
     mut st: DbghelpExtState,
     process: u64,
     dir: str,
-) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some(sidx) = find_session_idx(st, process) else { return false }
     let .Some(reg) = st.sessions[sidx].registration else { return false }
     if reg.wide {
@@ -158,7 +158,7 @@ priv fn fe_fallback(
     process: u64,
     pc: u64,
     custom_base_cb: Option<u64>,
-) -> Option<(u64, pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<(u64, pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some(sidx) = find_session_idx(st, process) else { return .None }
     let .Some(provider) = st.sessions[sidx].function_provider else { return .None }
     if st.active_fe_sessions.len() >= 16u64 || st.active_fe_sessions.contains(process) {
@@ -182,7 +182,7 @@ priv fn fe_fallback_inner(
     pc: u64,
     custom_base_cb: Option<u64>,
     provider: FuncEntryProvider,
-) -> Option<(u64, pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<(u64, pe_image.RuntimeFunction, u64)> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     if !is_callable(provider.callback) { return .None }
     let .Some(at) = call_guest8(provider.callback, process, pc, provider.context, 0u64, 0u64, 0u64, 0u64, 0u64) else {
         return .None

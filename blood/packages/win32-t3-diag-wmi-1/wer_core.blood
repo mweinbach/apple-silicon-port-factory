@@ -247,7 +247,8 @@ priv fn insert_new_report(mut state: DiagWmi1State, move report: WerReport) -> u
 }
 
 priv fn extract_excluded_basename(exe_name_va: u64) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if exe_name_va == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(s) = read_wide_z_lossy(exe_name_va, MAX_WIDE_SCAN) else { return .Err(E_INVALIDARG) }
@@ -271,7 +272,7 @@ priv fn wer_register_runtime_exception_module(
     mut state: DiagWmi1State,
     dll_va: u64,
     ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if dll_va == 0u64 { return E_INVALIDARG }
     let .Some(dll) = read_wide_z_lossy(dll_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
     if dll.is_empty() || dll.len() >= 260u64 { return E_INVALIDARG }
@@ -290,7 +291,7 @@ priv fn wer_unregister_runtime_exception_module(
     mut state: DiagWmi1State,
     dll_va: u64,
     ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if dll_va == 0u64 { return E_INVALIDARG }
     let .Some(dll) = read_wide_z_lossy(dll_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
     if dll.is_empty() { return E_INVALIDARG }
@@ -346,7 +347,7 @@ priv fn wer_register_file(
     file_va: u64,
     reg_type: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if file_va == 0u64 || reg_type == 0u32 || reg_type >= WER_REG_FILE_TYPE_MAX {
         return E_INVALIDARG
     }
@@ -357,7 +358,8 @@ priv fn wer_register_file(
 }
 
 priv fn wer_unregister_file(mut state: DiagWmi1State, file_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if file_va == 0u64 { return E_INVALIDARG }
     let .Some(path) = read_wide_z_lossy(file_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
@@ -370,7 +372,7 @@ priv fn wer_register_custom_metadata(
     mut state: DiagWmi1State,
     key_va: u64,
     val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if key_va == 0u64 || val_va == 0u64 { return E_INVALIDARG }
     let .Some(k) = read_wide_z_lossy(key_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
     let .Some(v) = read_wide_z_lossy(val_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
@@ -380,7 +382,8 @@ priv fn wer_register_custom_metadata(
 }
 
 priv fn wer_unregister_custom_metadata(mut state: DiagWmi1State, key_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if key_va == 0u64 { return E_INVALIDARG }
     let .Some(k) = read_wide_z_lossy(key_va, MAX_WIDE_SCAN) else { return E_INVALIDARG }
@@ -395,7 +398,8 @@ priv fn wer_set_flags(mut state: DiagWmi1State, flags: u32) -> i32 {
 }
 
 priv fn wer_get_flags(state: DiagWmi1State, h_process: u64, out_flags_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_flags_va == 0u64 || !writable(out_flags_va, 4u64) { return E_INVALIDARG }
     if !DiagWmi1Host.is_self_process(h_process) {
@@ -406,7 +410,8 @@ priv fn wer_get_flags(state: DiagWmi1State, h_process: u64, out_flags_va: u64) -
 }
 
 priv fn wer_add_excluded_application(exe_name_va: u64, all_users: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     let base = match extract_excluded_basename(exe_name_va) {
         .Ok(b) => b
@@ -422,7 +427,8 @@ priv fn wer_add_excluded_application(exe_name_va: u64, all_users: i32) -> i32 ne
 }
 
 priv fn wer_remove_excluded_application(exe_name_va: u64, all_users: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     let base = match extract_excluded_basename(exe_name_va) {
         .Ok(b) => b
@@ -447,7 +453,7 @@ priv fn wer_report_add_file(
     path_va: u64,
     rep_file_type: u32,
     file_flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || path_va == 0u64 || rep_file_type == 0u32 || rep_file_type >= WER_FILE_TYPE_MAX {
         return E_INVALIDARG
     }
@@ -479,7 +485,7 @@ priv fn wer_report_set_ui_option(
     h_report: u64,
     ui_type_id: u32,
     val_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || ui_type_id == 0u32 || ui_type_id >= WER_UI_MAX {
         return E_INVALIDARG
     }
@@ -503,7 +509,7 @@ pub fn wer_report_create(
     rep_type: u32,
     report_info_va: u64,
     out_handle_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if !writable(out_handle_va, 8u64) { return E_INVALIDARG }
     guest_wr_u64(out_handle_va, 0u64)
     if event_type_va == 0u64 || rep_type >= WER_REPORT_INVALID { return E_INVALIDARG }
@@ -547,7 +553,7 @@ pub fn wer_report_set_parameter(
     param_id: u32,
     name_va: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || param_id >= WER_MAX_PARAM_COUNT || value_va == 0u64 {
         return E_INVALIDARG
     }
@@ -568,7 +574,7 @@ pub fn wer_report_add_dump(
     exc_param_va: u64,
     custom_opts_va: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if h_report == 0u64 || dump_type == 0u32 || dump_type >= WER_DUMP_TYPE_MAX {
         return E_INVALIDARG
     }
@@ -605,7 +611,7 @@ pub fn wer_report_submit(
     consent: u32,
     flags: u32,
     submit_result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let .Some(watch) = DiagWmi1Host.capture_output_watch(submit_result_va, 4u64) else {
         return E_INVALIDARG
     }

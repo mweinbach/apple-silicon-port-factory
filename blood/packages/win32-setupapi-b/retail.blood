@@ -36,7 +36,7 @@ pub fn op_string_table_enum(
     extra_buf_size: u32,
     callback: u64,
     lparam: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !SetupApiBHost.valid_callback(callback) {
         return WIN32_FALSE
     }
@@ -273,7 +273,7 @@ pub fn op_driver_store_enum(
     callback: u64,
     context: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !SetupApiBHost.valid_callback(callback) { return E_INVALIDARG_U32 }
     let pkgs = match ret_collect_packages() {
         .Ok(v) => move v
@@ -334,6 +334,7 @@ pub fn op_driver_store_enum(
 priv fn ret_write_empty_array(mut st: SetupApiBState, arr_out: u64, cnt_out: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let arr = op_my_malloc(mut st, 8u32)
     if arr == 0u64 { return ERROR_NOT_ENOUGH_MEMORY }
@@ -351,7 +352,7 @@ pub fn op_query_multisz_value_to_array(
     arr_out: u64,
     cnt_out: u64,
     fail_if_missing: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(arr_out, 8u64, true) || !accessible(cnt_out, 4u64, true) {
         return ERROR_INVALID_PARAMETER
     }
@@ -419,7 +420,7 @@ pub fn op_set_array_to_multisz_value(
     val_va: u64,
     arr_va: u64,
     count: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if count != 0u32 {
         let .Ok(pb) = (try port_bytes.checked_mul_u64(count.to_u64(), 8u64)) else {
             return ERROR_INVALID_PARAMETER
@@ -469,7 +470,7 @@ pub fn op_retrieve_service_config(
     mut st: SetupApiBState,
     svc_handle: u64,
     out_cfg: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(out_cfg, 8u64, true) { return ERROR_INVALID_PARAMETER }
     let _ = guest_wr_u64(out_cfg, 0u64)
     let buf: u64 = 0u64

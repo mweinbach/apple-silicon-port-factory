@@ -133,7 +133,8 @@ priv fn wmi_lookup_face(state: DiagWmi2State, this_va: u64, iface: u32) -> Optio
 }
 
 priv fn wmi_write_wstr_buf(s: str, out_len_ptr: u64, buf_ptr: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let needed = low_u32(raw.len() / 2u64)
@@ -391,7 +392,7 @@ priv fn wmi_kl_dispatch(
     mut state: DiagWmi2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if slot == 0u32 {
         guest_wr_null_ptr(a.r8)
         if a.r8 == 0u64 { return hr_to_rax(HR_E_POINTER) }
@@ -549,7 +550,7 @@ priv fn wmi_kl_get_key(
     pval_len: u64,
     pval: u64,
     pcim: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(d) = state.wmi.path_datas.get_view(did) else { return HR_WBEM_E_INVALID_PARAMETER }
     if idx.to_u64() >= d.keys.len() { return HR_WBEM_E_INVALID_PARAMETER }
     let k = d.keys[idx.to_u64()].clone()
@@ -580,7 +581,7 @@ priv fn wmi_kl_get_key2(
     pname: u64,
     pval: u64,
     pcim: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     let .Some(d) = state.wmi.path_datas.get_view(did) else { return HR_WBEM_E_INVALID_PARAMETER }
     if idx.to_u64() >= d.keys.len() { return HR_WBEM_E_INVALID_PARAMETER }
     let k = d.keys[idx.to_u64()].clone()
@@ -607,7 +608,7 @@ priv fn wmi_path_dispatch(
     mut state: DiagWmi2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if slot == 0u32 {
         guest_wr_null_ptr(a.r8)
         if a.r8 == 0u64 { return hr_to_rax(HR_E_POINTER) }
@@ -923,7 +924,7 @@ priv fn wmi_status_dispatch(
     mut state: DiagWmi2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if slot == 0u32 {
         guest_wr_null_ptr(a.r8)
         if a.r8 == 0u64 { return hr_to_rax(HR_E_POINTER) }
@@ -980,7 +981,8 @@ priv fn wmi_status_dispatch(
 // ---------------------------------------------------------------------------
 
 priv fn wmi_create_def_path(mut state: DiagWmi2State, riid_ptr: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return HR_E_POINTER }
     guest_wr_null_ptr(ppv)
@@ -1011,7 +1013,7 @@ priv fn wmi_cf_dispatch(
     mut state: DiagWmi2State,
     slot: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if slot == 0u32 {
         guest_wr_null_ptr(a.r8)
         if a.r8 == 0u64 { return hr_to_rax(HR_E_POINTER) }
@@ -1073,7 +1075,7 @@ priv fn wmi_dll_get_class_object(
     rclsid_ptr: u64,
     riid_ptr: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return HR_E_POINTER }
     guest_wr_null_ptr(ppv)
     let .Some(clsid) = guest_rd_guid(rclsid_ptr) else { return HR_E_POINTER }

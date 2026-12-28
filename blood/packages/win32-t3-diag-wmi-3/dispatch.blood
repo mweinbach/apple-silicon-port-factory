@@ -9,7 +9,8 @@
 namespace win32_t3_diag_wmi_3
 
 priv fn dispatch_primary(mut state: DiagWmi3State, id: u32, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     match id {
         // imagehlp.dll (0..27)
@@ -88,7 +89,8 @@ priv fn dispatch_primary(mut state: DiagWmi3State, id: u32, a: Win64Args) -> Opt
 }
 
 priv fn dispatch_com_vtable(mut state: DiagWmi3State, s: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if s == VT_WEVTSVC_HANDLER {
         wevtsvc_eventlog_handler(state, a.u32(0u64))
@@ -104,13 +106,24 @@ priv fn dispatch_com_vtable(mut state: DiagWmi3State, s: u64, a: Win64Args) -> O
 }
 
 /// Dispatch `va` using `state`'s configured `(dispatch_base, dispatch_stride)`
+/// or internal COM/callback tokens, with caller-provided `DiagWmi3Host` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(mut state: DiagWmi3State, va: u64, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo
+} {
+    let base = state.dispatch_base
+    let stride = state.dispatch_stride
+    dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+}
+
+/// Dispatch `va` using `state`'s configured `(dispatch_base, dispatch_stride)`
 /// or internal COM/callback tokens, with caller-provided `DiagWmi3Host`.
 pub fn dispatch_va_with_host(mut state: DiagWmi3State, va: u64, args: Win64Args) -> Option<u64> needs {
     port_guest_mem.GuestMemSys, DiagWmi3Host
 } {
-    let base = state.dispatch_base
-    let stride = state.dispatch_stride
-    dispatch_va_at_with_host(mut state, base, stride, va, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, args)
+    }
 }
 
 /// Dispatch `va` with fail-closed `DiagWmi3Host.Unavailable`.
@@ -122,14 +135,15 @@ pub fn dispatch_va(mut state: DiagWmi3State, va: u64, args: Win64Args) -> Option
     }
 }
 
-/// Dispatch at `(base, stride)` or internal COM/callback tokens with active `DiagWmi3Host`.
-pub fn dispatch_va_at_with_host(
+/// Dispatch at `(base, stride)` or internal COM/callback tokens with active
+/// `DiagWmi3Host` and `win32_rt_base.GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: DiagWmi3State,
     base: u64,
     stride: u64,
     va: u64,
     args: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va(base, stride, va) is .Some(id) {
         return dispatch_primary(mut state, id, args)
@@ -138,6 +152,19 @@ pub fn dispatch_va_at_with_host(
         return dispatch_com_vtable(mut state, (va - COM_VTABLE_BASE) / DISPATCH_STRIDE, args)
     }
     .None
+}
+
+/// Dispatch at `(base, stride)` or internal COM/callback tokens with active `DiagWmi3Host`.
+pub fn dispatch_va_at_with_host(
+    mut state: DiagWmi3State,
+    base: u64,
+    stride: u64,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, args)
+    }
 }
 
 /// Dispatch at `(base, stride)` with fail-closed `DiagWmi3Host.Unavailable`.
@@ -153,12 +180,22 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch primary export `id` (`0..57`) with active `DiagWmi3Host` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(mut state: DiagWmi3State, id: u32, args: Win64Args) -> Option<u64> needs {
+    port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo
+} {
+    if state.destroyed { return .None }
+    dispatch_primary(mut state, id, args)
+}
+
 /// Dispatch primary export `id` (`0..57`) with active `DiagWmi3Host`.
 pub fn dispatch_by_id_with_host(mut state: DiagWmi3State, id: u32, args: Win64Args) -> Option<u64> needs {
     port_guest_mem.GuestMemSys, DiagWmi3Host
 } {
-    if state.destroyed { return .None }
-    dispatch_primary(mut state, id, args)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, args)
+    }
 }
 
 /// Dispatch primary export `id` (`0..57`) with `DiagWmi3Host.Unavailable`.
@@ -179,7 +216,7 @@ pub fn dispatch_by_dll_and_name_with_host(
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
     if state.destroyed { return .None }
     let .Some(id) = export_id_by_dll_and_name(dll, name) else { return .None }
-    dispatch_primary(mut state, id, args)
+    dispatch_by_id_with_host(mut state, id, args)
 }
 
 /// Dispatch `(dll, name)` with `DiagWmi3Host.Unavailable`.
@@ -200,7 +237,7 @@ pub fn dispatch_by_name_with_host(mut state: DiagWmi3State, name: str, args: Win
 } {
     if state.destroyed { return .None }
     let .Some(id) = export_id_by_name(name) else { return .None }
-    dispatch_primary(mut state, id, args)
+    dispatch_by_id_with_host(mut state, id, args)
 }
 
 /// Dispatch the first export matching `name` with `DiagWmi3Host.Unavailable`.
@@ -246,16 +283,30 @@ pub fn dispatch_context(
     }
 }
 
+/// Dispatch `va` with XMM register arguments, active `DiagWmi3Host`, and
+/// `win32_rt_base.GuestIo`.
+/// No primary export or COM method in slice `0xB2` reads or returns XMM registers.
+pub fn dispatch_va_xmm_with_host_io(
+    mut state: DiagWmi3State,
+    va: u64,
+    args: Win64Args,
+    _xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
+    let .Some(rax) = dispatch_va_with_host_io(mut state, va, args) else { return .None }
+    .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+}
+
 /// Dispatch `va` with XMM register arguments and active `DiagWmi3Host`.
 /// No primary export or COM method in slice `0xB2` reads or returns XMM registers.
 pub fn dispatch_va_xmm_with_host(
     mut state: DiagWmi3State,
     va: u64,
     args: Win64Args,
-    _xmm: Win64XmmArgs,
+    xmm: Win64XmmArgs,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
-    let .Some(rax) = dispatch_va_with_host(mut state, va, args) else { return .None }
-    .Some(DispatchResult { rax, xmm0: 0u64, returns_xmm0: false })
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_xmm_with_host_io(mut state, va, args, xmm)
+    }
 }
 
 /// Dispatch `va` with XMM register arguments under `DiagWmi3Host.Unavailable`.

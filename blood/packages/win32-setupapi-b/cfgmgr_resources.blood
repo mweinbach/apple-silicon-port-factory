@@ -69,7 +69,7 @@ priv fn res_output_cursor(
     mut st: SetupApiBState,
     move cur: ResCursor,
     out: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out == 0u64 { return .Ok(()) }
     let h = st_next_cookie(mut st)
     st.log_conf_handles.insert(h, move cur)
@@ -509,6 +509,7 @@ priv fn res_mutation() -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Se
 priv fn res_supplied(id: u32, data_va: u64, length: u32) -> Result<ResDescriptor, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     res_kind_valid(id)?
     let n = length.to_u64()
@@ -532,7 +533,7 @@ pub fn op_cm_get_first_log_conf(
     out: u64,
     node: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if res_opt_ok(out, 8u64) is .Err(cr) { return cr }
     if flags > 5u32 { return CR_INVALID_FLAG }
     let entry = match res_devnode(st, node) { .Ok(e) => move e, .Err(cr) => return cr }
@@ -546,7 +547,7 @@ pub fn op_cm_get_next_log_conf(
     out: u64,
     handle: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if res_opt_ok(out, 8u64) is .Err(cr) { return cr }
     let cur = match res_lookup(st, handle, .Some(false)) { .Ok(c) => move c, .Err(cr) => return cr }
@@ -560,7 +561,7 @@ pub fn op_cm_get_log_conf_priority(
     handle: u64,
     prio_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if res_out_ok(prio_va, 4u64) is .Err(cr) { return cr }
     let cur = match res_lookup(st, handle, .Some(false)) { .Ok(c) => move c, .Err(cr) => return cr }
@@ -584,7 +585,7 @@ pub fn op_cm_get_next_res_des(
     filter: u32,
     res_id_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if res_out_ok(out, 8u64) is .Err(cr) { return cr }
     if filter == 0u32 {
@@ -619,7 +620,7 @@ pub fn op_cm_get_res_des_data_size(
     size_va: u64,
     handle: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if res_out_ok(size_va, 4u64) is .Err(cr) { return cr }
     let data = match res_descriptor_bytes(st, handle, flags) { .Ok(d) => move d, .Err(cr) => return cr }
     let _ = guest_wr_u32(size_va, data.len().to_u32())
@@ -632,7 +633,7 @@ pub fn op_cm_get_res_des_data(
     buf_va: u64,
     length: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return CR_INVALID_POINTER }
     let data = match res_descriptor_bytes(st, handle, flags) { .Ok(d) => move d, .Err(cr) => return cr }
     if length.to_u64() < data.len() { return CR_BUFFER_SMALL }
@@ -675,7 +676,7 @@ pub fn op_cm_add_res_des(
     bytes_va: u64,
     length: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if res_opt_ok(out, 8u64) is .Err(cr) { return cr }
     if res_lookup(st, config, .Some(false)) is .Err(cr) { return cr }
@@ -691,7 +692,7 @@ pub fn op_cm_modify_res_des(
     bytes_va: u64,
     length: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if res_out_ok(out, 8u64) is .Err(cr) { return cr }
     if res_lookup(st, handle, .Some(true)) is .Err(cr) { return cr }
@@ -786,7 +787,7 @@ priv fn res_collect_conflicts(
     data_va: u64,
     length: u32,
     flags: u32,
-) -> Result<Vec<ResConflict>, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<Vec<ResConflict>, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return .Err(CR_INVALID_FLAG) }
     let _ = res_devnode(st, node)?
     let sup = res_supplied(id, data_va, length)?
@@ -841,7 +842,7 @@ pub fn op_cm_detect_resource_conflict(
     length: u32,
     detected_va: u64,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if res_out_ok(detected_va, 4u64) is .Err(cr) { return cr }
     let res = match res_collect_conflicts(st, node, id, data_va, length, flags) {
         .Ok(v) => move v
@@ -860,7 +861,7 @@ pub fn op_cm_query_resource_conflict_list(
     length: u32,
     flags: u32,
     machine: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !cm_local_machine(st, machine) { return CR_CALL_NOT_IMPLEMENTED }
     if res_out_ok(out, 8u64) is .Err(cr) { return cr }
     let list = match res_collect_conflicts(st, node, id, data_va, length, flags) {
@@ -881,7 +882,7 @@ pub fn op_cm_get_resource_conflict_count(
     st: SetupApiBState,
     handle: u64,
     count_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if res_out_ok(count_va, 4u64) is .Err(cr) { return cr }
     let .Some(recs) = st.conflict_lists.get_view(handle) else { return CR_INVALID_CONFLICT_LIST }
     let _ = guest_wr_u32(count_va, recs.len().to_u32())
@@ -894,7 +895,7 @@ pub fn op_cm_get_resource_conflict_details(
     index: u32,
     out: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(out, 8u64, false) { return CR_INVALID_POINTER }
     let size: u64 = if wide { 552u64 } else { 288u64 }
     if (guest_rd_u32(out) ?? 0u32).to_u64() != size { return CR_INVALID_STRUCTURE_SIZE }

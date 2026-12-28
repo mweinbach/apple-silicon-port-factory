@@ -38,6 +38,7 @@ priv fn sw_from_cr(cr: u32) -> u32 {
 priv fn sw_read_properties(n: u32, array_va: u64) -> Result<Vec<SwUpdate>, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     dq_check_pair(n, array_va, DQ_PROP_SIZE)?
     let bytes_left: u64 = DQ_MAX_RESULT_BYTES
@@ -74,6 +75,7 @@ priv fn sw_read_properties(n: u32, array_va: u64) -> Result<Vec<SwUpdate>, u32> 
 priv fn sw_read_opt_wstr(va: u64) -> Result<Option<str>, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Ok(.None) }
     match guest_req_text(va, true) {
@@ -85,6 +87,7 @@ priv fn sw_read_opt_wstr(va: u64) -> Result<Option<str>, u32> needs {
 priv fn sw_read_id_list(start_va: u64) -> Result<Vec<str>, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let out: Vec<str> = []
     if start_va == 0u64 { return .Ok(move out) }
@@ -117,7 +120,7 @@ priv fn sw_capture(
     info_va: u64,
     n: u32,
     props_va: u64,
-) -> Result<SwRequest, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<SwRequest, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(info_va, 4u64, false)
         || (guest_rd_u32(info_va) ?? 0u32).to_u64() != SW_INFO_SIZE
         || !accessible(info_va, SW_INFO_SIZE, false)
@@ -283,7 +286,7 @@ pub fn op_sw_device_create(
     callback: u64,
     _context: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(out_va, 8u64, true) { return E_POINTER_U32 }
     if bus_va == 0u64 || parent_va == 0u64 || info_va == 0u64 || callback == 0u64 {
         return E_INVALIDARG_U32
@@ -384,7 +387,7 @@ pub fn op_sw_device_get_lifetime(
     st: SetupApiBState,
     handle: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(out_va, 4u64, true) { return E_POINTER_U32 }
     if sw_active_session_inst(st, handle) is .Err(hr) { return hr }
     let .Some(s) = st.sw_sessions.get_view(handle) else { return E_HANDLE_U32 }
@@ -406,7 +409,7 @@ pub fn op_sw_device_property_set(
     handle: u64,
     count: u32,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return E_INVALIDARG_U32 }
     let props = match sw_read_properties(count, props_va) { .Ok(p) => move p, .Err(hr) => return hr }
     let inst = match sw_active_session_inst(st, handle) { .Ok(i) => i, .Err(hr) => return hr }
@@ -422,7 +425,7 @@ pub fn op_sw_device_interface_property_set(
     id_va: u64,
     count: u32,
     props_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return E_INVALIDARG_U32 }
     let .Some(path) = guest_req_text(id_va, true) else { return E_INVALIDARG_U32 }
     let props = match sw_read_properties(count, props_va) { .Ok(p) => move p, .Err(hr) => return hr }
@@ -443,7 +446,7 @@ pub fn op_sw_device_interface_register(
     props_va: u64,
     enabled: i32,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if out_va != 0u64 && !accessible(out_va, 8u64, true) { return E_POINTER_U32 }
     let .Some(cls) = guest_rd_guid(class_va) else { return E_INVALIDARG_U32 }
     if cls == port_bytes.Guid.nil() { return E_INVALIDARG_U32 }
@@ -492,7 +495,7 @@ pub fn op_sw_device_interface_set_state(
     handle: u64,
     id_va: u64,
     enabled: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(path) = guest_req_text(id_va, true) else { return E_INVALIDARG_U32 }
     let inst = match sw_active_session_inst(st, handle) { .Ok(i) => i, .Err(hr) => return hr }
     let entry = match sw_owned_link(st, inst, path) { .Ok(e) => move e, .Err(hr) => return hr }

@@ -441,7 +441,7 @@ priv fn sort_line_entries(mut xs: Vec<PdbLineEntry>) {
 
 priv fn read_pe_debug_metadata(
     base: u64,
-) -> (u32, u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> (u32, u32, Option<Vec<u8>>) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some(dos) = safe_read_vec(base, 64u64) else { return (0u32, 0u32, .None) }
     if dos[0u64] != 0x4Du8 || dos[1u64] != 0x5Au8 { return (0u32, 0u32, .None) }
     let e_lfanew = (rd_u32(dos, 60u64) ?? 0u32).to_u64()
@@ -485,7 +485,7 @@ priv fn read_pe_debug_metadata(
 
 priv fn read_pe_section_rvas(
     base: u64,
-) -> Vec<u32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Vec<u32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some(dos) = safe_read_vec(base, 64u64) else { return [] }
     if dos[0u64] != 0x4Du8 || dos[1u64] != 0x5Au8 { return [] }
     let e_lfanew = (rd_u32(dos, 60u64) ?? 0u32).to_u64()
@@ -562,7 +562,7 @@ priv fn parse_pdb_line_cache(
     check_rsds: bool,
     expected_guid: [u8; 16],
     expected_age: u32,
-) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys } {
+) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let msf = msf_parse(pdb_bytes)?
     let pdb_info = msf_read_stream(pdb_bytes, msf, 1u64)?
     if check_rsds {
@@ -595,7 +595,7 @@ priv fn parse_c13(
     pdb_info: [u8],
     fallback_sec_rvas: [u32],
     mut types: Option<TypeTable>,
-) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys } {
+) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let names_idx = parse_pdb_names_stream_idx(pdb_info)?
     let names_stream = msf_read_stream(pdb_bytes, msf, names_idx)?
     if names_stream.len() < 12u64 || rd_u32(names_stream, 0u64)? != 0xEFFE_EFFEu32 { return .None }
@@ -784,7 +784,7 @@ priv fn load_pdb_for_module(
     mut st: DbghelpExtState,
     m: SymModule,
     search_path: str,
-) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<PdbLineCache> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let cands: Vec<str> = []
     let check_rsds = false
     let exp_guid = [0u8; 16]
@@ -844,7 +844,7 @@ priv fn session_line_cache_id(
     mut st: DbghelpExtState,
     sidx: u64,
     m: SymModule,
-) -> Option<u32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<u32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let offline = false
     if st.sessions[sidx].records.remove(m.base) is .Some(store) {
         store.deferred = false

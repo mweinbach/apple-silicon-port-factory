@@ -70,7 +70,7 @@ priv fn evt_encode_keyword_multi_sz(keywords: [str]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn evt_read_systime_guest(addr: u64) -> SystemTime needs { port_guest_mem.GuestMemSys } {
+priv fn evt_read_systime_guest(addr: u64) -> SystemTime needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     SystemTime {
         year: guest_rd_u16(addr) ?? 0u16
         month: guest_rd_u16(addr + 2u64) ?? 0u16
@@ -83,7 +83,7 @@ priv fn evt_read_systime_guest(addr: u64) -> SystemTime needs { port_guest_mem.G
     }
 }
 
-priv fn evt_format_variant(val: u64, count: u32, ty: u32) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn evt_format_variant(val: u64, count: u32, ty: u32) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let base = ty & EVT_VARIANT_TYPE_MASK
     let is_arr = (ty & EVT_VARIANT_TYPE_ARRAY) != 0u32
     if is_arr {
@@ -144,7 +144,8 @@ priv fn evt_format_variant(val: u64, count: u32, ty: u32) -> str needs { port_gu
 }
 
 priv fn evt_read_insert_values(count: u32, vals_ptr: u64) -> Result<Vec<str>, u32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if count == 0u32 { return .Ok([]) }
     if vals_ptr == 0u64 { return .Err(ERR_INVALID_PARAMETER) }
@@ -535,7 +536,8 @@ priv fn evt_replace_file_contents(handle: u64, data: [u8]) -> Result<(), u32> ne
 }
 
 priv fn evt_archive_exported_log(state: DiagWmi2State, session: u64, path_ptr: u64, locale0: u32, flags: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi2Host
+    port_guest_mem.GuestMemSys, DiagWmi2Host,
+    win32_rt_base.GuestIo
 } {
     if path_ptr == 0u64 || flags != 0u32 { set_last_err(ERR_INVALID_PARAMETER); return 0u32 }
     if session != 0u64 {
@@ -689,7 +691,7 @@ priv fn evt_int_get_classic_log_display_name(
     buf_size: u32,
     buf: u64,
     used: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host } {
+) -> u32 needs { port_guest_mem.GuestMemSys, DiagWmi2Host, win32_rt_base.GuestIo } {
     if log_name_ptr == 0u64 || used == 0u64 || (buf_size > 0u32 && buf == 0u64) || (flags & (EVT_CLASSIC_FALLBACK ^ 0xFFFF_FFFFu32)) != 0u32 {
         set_last_err(ERR_INVALID_PARAMETER); return 0u32
     }

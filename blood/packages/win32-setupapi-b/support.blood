@@ -24,6 +24,7 @@ priv const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10u32
 pub fn op_acquire_scm_lock(scm_handle: u64, scm_lock: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !accessible(scm_lock, 8u64, true) || !guest_wr_u64(scm_lock, 0u64) {
         return ERROR_INVALID_PARAMETER
@@ -75,6 +76,7 @@ priv fn scan_control_flags(
 ) -> (ExcludeScan, i32, Vec<u16>) needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let cached_state = cached_state_in
     let cached_id = move cached_id_in
@@ -130,6 +132,7 @@ priv fn scan_control_flags(
 pub fn op_should_device_be_excluded(device_id: u64, inf_handle: u64, arch_only: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if inf_handle == 0u64 || inf_handle == INVALID_HANDLE_VALUE {
         return WIN32_FALSE
@@ -204,6 +207,7 @@ priv fn sup_has_privilege(name: str) -> i32 needs {
 pub fn op_does_user_have_privilege(name_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let .Ok(.Some(name)) = guest_opt_text(name_va, true) else {
         set_err(ERROR_INVALID_PARAMETER)
@@ -215,6 +219,7 @@ pub fn op_does_user_have_privilege(name_va: u64) -> i32 needs {
 pub fn op_enable_privilege(name_va: u64, enable: i32) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let .Ok(.Some(name)) = guest_opt_text(name_va, true) else {
         set_err(ERROR_INVALID_PARAMETER)
@@ -232,6 +237,7 @@ pub fn op_enable_privilege(name_va: u64, enable: i32) -> i32 needs {
 pub fn op_delayed_move(source_va: u64, target_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let .Ok(.Some(from)) = guest_opt_text(source_va, true) else {
         set_err(ERROR_INVALID_PARAMETER)
@@ -284,6 +290,7 @@ pub fn op_setup_close_log(mut st: SetupApiBState) {
 pub fn op_setup_log_error(st: SetupApiBState, msg_va: u64, severity: u32, wide: bool) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !st.log_open {
         set_err(ERROR_FILE_INVALID)
@@ -321,7 +328,7 @@ pub fn op_setup_log_error(st: SetupApiBState, msg_va: u64, severity: u32, wide: 
 // support/helpers.rs: GUID, path, window, version, group order (11 exports)
 // ---------------------------------------------------------------------------
 
-pub fn op_guid_from_string(src: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn op_guid_from_string(src: u64, out: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if src == 0u64 || out == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -344,6 +351,7 @@ pub fn op_guid_from_string(src: u64, out: u64) -> u32 needs { port_guest_mem.Gue
 
 pub fn op_string_from_guid(guid_va: u64, out: u64, out_len: u32) -> u32 needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     if guid_va == 0u64 || out == 0u64 {
         return ERROR_INVALID_PARAMETER
@@ -359,7 +367,7 @@ pub fn op_string_from_guid(guid_va: u64, out: u64, out_len: u32) -> u32 needs {
     ERROR_SUCCESS
 }
 
-pub fn op_is_guid_null(guid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn op_is_guid_null(guid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if guid_va == 0u64 { return WIN32_FALSE }
     let b: [u8; 16] = [0u8; 16]
     if !guest_read_exact(guid_va, mut b) { return WIN32_FALSE }
@@ -370,6 +378,7 @@ pub fn op_is_guid_null(guid_va: u64) -> i32 needs { port_guest_mem.GuestMemSys }
 pub fn op_concatenate_paths(target: u64, path: u64, target_buf_size: u32, required: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if target == 0u64 || path == 0u64 {
         set_err(ERROR_INVALID_PARAMETER)
@@ -421,7 +430,7 @@ pub fn op_concatenate_paths(target: u64, path: u64, target_buf_size: u32, requir
     WIN32_TRUE
 }
 
-pub fn op_my_get_file_title(file_path: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+pub fn op_my_get_file_title(file_path: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if file_path == 0u64 { return 0u64 }
     let title = file_path
     let cur = file_path
@@ -445,6 +454,7 @@ pub fn op_get_set_file_timestamp(
 ) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(path) = guest_req_text(file_name, true) else { return ERROR_INVALID_PARAMETER }
     if set_time != 0u8 {
@@ -655,6 +665,7 @@ pub fn op_get_version_info_from_image(
 ) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if file_name == 0u64 || !accessible(file_version, 8u64, true) || !accessible(lang_id, 2u64, true) {
         set_err(ERROR_INVALID_PARAMETER)
@@ -693,6 +704,7 @@ pub fn op_get_version_info_from_image(
 pub fn op_make_sure_path_exists(full_filespec: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if full_filespec == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(units) = guest_rd_wstr_units(full_filespec, MAX_GUEST_STR_LEN) else {
@@ -753,6 +765,7 @@ pub fn op_add_tag_to_group_order_list_entry(
 ) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if group_name_va == 0u64 || tag == 0u32 { return ERROR_INVALID_PARAMETER }
     let .Some(units) = guest_rd_wstr_units(group_name_va, MAX_GUEST_STR_LEN) else {

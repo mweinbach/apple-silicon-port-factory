@@ -108,7 +108,8 @@ priv fn get_machine_archive_setting() -> u32 needs { DiagWmi1Host } {
 }
 
 priv fn read_live_report_meta(state: DiagWmi1State, h_report: u64) -> Option<(Vec<u16>, Vec<u16>, u32)> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(ri) = find_report_slot(state, h_report) else { return .None }
     let fc = state.reports[ri].report.final_consent
@@ -258,7 +259,8 @@ priv struct ArchiveKeyRollback {
 }
 
 priv fn rollback_archive_key(mut state: DiagWmi1State, rk: ArchiveKeyRollback) needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if !rk.touched || rk.out_va == 0u64 { return }
     if rk.was_null {
@@ -299,7 +301,7 @@ priv fn werp_get_report_consent(
     h_report: u64,
     dw_consent: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if out_va != 0u64 && !writable(out_va, 4u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 || dw_consent >= WER_CONSENT_MAX { return E_INVALIDARG }
     let .Some((ck, _, _)) = read_live_report_meta(state, h_report) else { return E_INVALIDARG }
@@ -308,7 +310,8 @@ priv fn werp_get_report_consent(
 }
 
 priv fn werp_is_disabled(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if !writable(out_va, 4u64) { return E_INVALIDARG }
     if h_report == 0u64 {
@@ -326,7 +329,8 @@ priv fn werp_is_disabled(state: DiagWmi1State, h_report: u64, out_va: u64) -> i3
 }
 
 priv fn werp_get_response_url(state: DiagWmi1State, h_report: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va != 0u64 && !writable(out_va, 8u64) { return E_INVALIDARG }
     if h_report == 0u64 || out_va == 0u64 { return E_INVALIDARG }
@@ -342,7 +346,7 @@ priv fn werp_archive_report(
     _wait_for_lock: i32,
     ph_archive_key: u64,
     pb_archived: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if ph_archive_key != 0u64 && !writable(ph_archive_key, 8u64) { return E_INVALIDARG }
     if pb_archived != 0u64 && !writable(pb_archived, 4u64) { return E_INVALIDARG }
     if ph_archive_key != 0u64 && pb_archived != 0u64
@@ -385,7 +389,7 @@ priv fn werp_archive_report_inner(
     h_report: u64,
     mut rk: ArchiveKeyRollback,
     pb_archived: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let .Some(ri) = find_report_slot(state, h_report) else { return E_INVALIDARG }
     let report_flags = state.reports[ri].report.ext.report_flags
     let src_dir_opt: Option<Vec<u16>> = match state.reports[ri].report.store_location {

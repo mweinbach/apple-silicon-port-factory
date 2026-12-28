@@ -199,7 +199,7 @@ pub fn api_setup_get_file_queue_count(
     handle: u64,
     op: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return q_finish(ERROR_INVALID_PARAMETER) }
     let slot = match queue_lookup_slot(state, handle) {
         .Ok(s) => s
@@ -220,7 +220,7 @@ pub fn api_setup_get_file_queue_flags(
     state: SetupApiCoreState,
     handle: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return q_finish(ERROR_INVALID_PARAMETER) }
     let slot = match queue_lookup_slot(state, handle) {
         .Ok(s) => s
@@ -337,7 +337,7 @@ priv fn enqueue_copy_fields(
     layout: u64,
     sec_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if queue_check_building(state, queue) is .Err(e) { return e }
     if layout != 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(file) = guest_read_str_nonempty(source_va, wide) else { return ERROR_INVALID_PARAMETER }
@@ -375,7 +375,7 @@ pub fn api_setup_queue_copy_indirect(
     mut state: SetupApiCoreState,
     params_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if params_va == 0u64 { return q_finish(ERROR_INVALID_PARAMETER) }
     let .Some(cb) = guest_read_u32(params_va) else { return q_finish(ERROR_INVALID_PARAMETER) }
     if cb != 96u32 || !mem_accessible(params_va, 96u64, false) {
@@ -408,7 +408,7 @@ pub fn api_setup_queue_copy(
     target_va: u64,
     style: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     q_finish(enqueue_copy_fields(mut state, queue, root_va, path_va, source_va, desc_va, tag_va, dir_va, target_va, style, 0u64, 0u64, wide))
 }
 
@@ -419,7 +419,7 @@ pub fn api_setup_queue_delete(
     first_va: u64,
     second_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if queue_check_building(state, handle) is .Err(e) { return q_finish(e) }
     let .Some(first) = guest_read_str_nonempty(first_va, wide) else {
         return q_finish(ERROR_INVALID_PARAMETER)
@@ -444,7 +444,7 @@ pub fn api_setup_queue_rename(
     target_va: u64,
     new_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if queue_check_building(state, handle) is .Err(e) { return q_finish(e) }
     let .Some(dir) = guest_read_str(dir_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
     let .Some(old) = guest_read_str_nonempty(old_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
@@ -467,7 +467,7 @@ pub fn api_setup_get_backup_information(
     handle: u64,
     out_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let v1: u64 = if wide { 528u64 } else { 268u64 }
     let v2: u64 = if wide { 1048u64 } else { 528u64 }
     if out_va == 0u64 || !mem_accessible(out_va, 4u64, false) {
@@ -511,7 +511,7 @@ pub fn api_setup_init_default_queue_callback_ex(
     owner: u64,
     progress: u64,
     message: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(va) = guest_vm_alloc(mut state, 144u64) else { return 0u64 }
     let _ = guest_write_u32(va, SPQC_MAGIC)
     let _ = guest_write_u64(va + 8u64, owner)
@@ -542,7 +542,7 @@ pub fn api_setup_default_queue_callback(
     first: u64,
     second: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(ctx) = state.default_cb_contexts.lookup(ctx_va) else {
         set_err(ERROR_INVALID_HANDLE)
         return FILEOP_ABORT
@@ -621,7 +621,7 @@ pub fn api_setup_set_platform_path_override(
     mut state: SetupApiCoreState,
     val_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if val_va == 0u64 {
         state.platform_override = .None
         return WIN32_TRUE
@@ -648,7 +648,7 @@ pub fn api_setup_set_directory_id_ex(
     reserved1: u32,
     reserved2: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if reserved1 != 0u32
         || reserved2 != 0u64
         || (flags & ~SETDIRID_NOT_FULL_PATH) != 0u32
@@ -679,7 +679,7 @@ priv fn report_queue_error(
     error: u32,
     style: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if guest_read_str_nonempty(va1, wide).is_none()
         || (check_second && guest_read_str_nonempty(va2, wide).is_none())
     {
@@ -704,7 +704,7 @@ pub fn api_setup_copy_error(
     error: u32,
     style: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     report_queue_error(dir_va, src_va, true, error, style, wide)
 }
 
@@ -713,7 +713,7 @@ pub fn api_setup_delete_error(
     error: u32,
     style: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     report_queue_error(target_va, 0u64, false, error, style, wide)
 }
 
@@ -723,7 +723,7 @@ pub fn api_setup_rename_error(
     error: u32,
     style: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     report_queue_error(src_va, target_va, true, error, style, wide)
 }
 
@@ -734,7 +734,7 @@ pub fn api_setup_set_file_queue_alternate_platform(
     platform_va: u64,
     catalog_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if queue_check_building(state, queue) is .Err(e) { return q_finish(e) }
     let arch = match alt_platform_arch(platform_va) {
         .Ok(a) => a
@@ -934,7 +934,7 @@ pub fn api_setup_queue_default_copy(
     target_va: u64,
     style: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let arch_opt = match queue_check_building(state, queue) {
         .Ok(slot) => state.queues[slot].architecture.clone()
         .Err(e) => return q_finish(e)
@@ -976,7 +976,7 @@ pub fn api_setup_queue_section(
     style: u32,
     kind: FileSecKind,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if queue_check_building(state, queue) is .Err(e) { return q_finish(e) }
     let root = if kind == FileSecKind.Copy {
         let .Some(r) = guest_read_str(root_va, wide) else { return q_finish(ERROR_INVALID_PARAMETER) }
@@ -1031,7 +1031,7 @@ pub fn api_setup_install_files_from_inf_section(
     root_va: u64,
     flags: u32,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if queue_check_building(state, queue) is .Err(e) { return q_finish(e) }
     let .Some(sec) = guest_read_str_nonempty(section_va, wide) else {
         return q_finish(ERROR_INVALID_PARAMETER)

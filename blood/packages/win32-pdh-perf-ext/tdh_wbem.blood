@@ -24,7 +24,7 @@ pub fn tdhp_get_best_trace_event_info_wbem(
     mof: u64,
     opcode: u8,
     version: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if mof == 0u64 { return BEST_NOT_FOUND }
     let slot_offset = BEST_SLOT_BASE + version.to_u64() * BEST_SLOT_STRIDE
     let .Some(slot_addr) = checked_add64(mof, slot_offset) else { return BEST_NOT_FOUND }
@@ -60,7 +60,7 @@ pub fn tdhp_get_best_trace_event_info_wbem(
 // `TdhpGetEventMapInfoWBEM` / `tdh_copy_map` / `tdh_format_mapped` (`map575.rs`)
 // ---------------------------------------------------------------------------
 
-priv fn tdh_read_wide_record(name: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+priv fn tdh_read_wide_record(name: u64, max_units: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     if name == 0u64 { fail .Code(ERROR_NOACCESS) }
     let .Some(base_sp) = capture_span(name, 2u64, false) else { fail .Code(ERROR_NOACCESS) }
     let out: Vec<u16> = []
@@ -77,7 +77,7 @@ priv fn tdh_read_wide_record(name: u64, max_units: u64) -> Vec<u16> needs { port
 priv fn tdh_map_lookup(
     name: u64,
     length: Option<u64>,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     if length is .Some(n) {
         if n < 3u64 { fail .Code(ERROR_NOT_FOUND) }
     }
@@ -120,7 +120,7 @@ pub fn tdhp_get_event_map_info_wbem(
     length: u64,
     out_ptr: u64,
     size_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let bytes = try {
         tdh_map_lookup(name, .Some(length))?
     } catch { Win32Error.Code(e) => return e }
@@ -149,7 +149,7 @@ pub fn tdh_copy_map(
     name: u64,
     buffer: u64,
     size_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     let .Some(len_sp) = capture_span(size_ptr, 4u64, true) else { return ERROR_NOACCESS }
     if !readable(size_ptr, 4u64) { return ERROR_NOACCESS }
     let cap = rd_u32(size_ptr).to_u64()
@@ -178,7 +178,7 @@ priv fn tdh_copy_map_slice(
     extent: u64,
     off: u64,
     len: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let .Some(end) = checked_add64(off, len) else { fail .Code(ERROR_NOACCESS) }
     if end > extent || checked_add64(map, end).is_none() { fail .Code(ERROR_NOACCESS) }
     let addr = map + off
@@ -191,7 +191,7 @@ priv fn tdh_copy_map_slice(
 priv fn tdh_numeric_label(
     map: u64,
     value: u32,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let .Some(base_sp) = capture_span(map, 16u64, false) else { fail .Code(ERROR_NOACCESS) }
     let extent = PdhPerfExtHost.process_heap_size(map) ?? std.u64.MAX
     let hdr = tdh_copy_map_slice(map, base_sp, extent, 0u64, 16u64)?
@@ -230,7 +230,7 @@ pub fn tdh_format_mapped(
     ty: u16,
     len: u16,
     data: u64,
-) -> (Vec<u8>, u16) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { Win32Error } {
+) -> (Vec<u8>, u16) needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { Win32Error } {
     let width: u16 = match ty {
         TDH_INTYPE_UINT8 => 1u16
         TDH_INTYPE_UINT16 => 2u16
@@ -314,7 +314,7 @@ pub fn tdhp_find_match_class_from_wbem(
     count_ptr: u64,
     list_ptr: u64,
     size_ptr: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if count_ptr == 0u64 || size_ptr == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(cnt_sp) = capture_span(count_ptr, 4u64, true) else { return ERROR_NOACCESS }
     let sz_sp_opt = capture_span(size_ptr, 4u64, true)

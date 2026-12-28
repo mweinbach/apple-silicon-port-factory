@@ -28,7 +28,7 @@ priv fn t_free_heap(mut h: win32_rt_base.GuestHeap) needs { port_guest_mem.Guest
     if (try h.destroy()) is .Err(_) {}
 }
 
-priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_alloc(mut h, s.len() + 2u64)
     let b = vec_str_bytes(s)
     let _ = guest_write_bytes(p, b.view_of())
@@ -36,14 +36,14 @@ priv fn t_astr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest
     p
 }
 
-priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(s)
     let p = t_alloc(mut h, enc.len() + 2u64)
     let _ = guest_write_bytes(p, enc.view_of())
     p
 }
 
-priv fn t_bstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_bstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let enc = win32_rt_base.utf8_to_utf16le_z(s)
     let byte_len = if enc.len() >= 2u64 { enc.len() - 2u64 } else { 0u64 }
     let base = t_alloc(mut h, 4u64 + enc.len() + 2u64)
@@ -53,7 +53,8 @@ priv fn t_bstr(mut h: win32_rt_base.GuestHeap, s: str) -> u64 needs { port_guest
 }
 
 priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let p = t_alloc(mut h, 20u64)
     let _ = guest_wr_u32(p, g.data1)
@@ -66,7 +67,8 @@ priv fn t_guid(mut h: win32_rt_base.GuestHeap, g: port_bytes.Guid) -> u64 needs 
 }
 
 priv fn t_stack(mut h: win32_rt_base.GuestHeap, vals: [u64]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let p = t_alloc(mut h, (vals.len() + 1u64) * 8u64)
     for i in 0u64..vals.len() {
@@ -117,7 +119,7 @@ priv fn t_co_create(
     dll: str,
     clsid: port_bytes.Guid,
     iid: port_bytes.Guid,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p_clsid = t_guid(mut h, clsid)
     let p_cf_iid = t_guid(mut h, IID_ICLASSFACTORY)
     let pp_cf = t_alloc(mut h, 8u64)
@@ -238,7 +240,8 @@ priv const MOCK_EVENT_HANDLE: u64 = 0x6666_0001u64
 priv const MOCK_STATUS_INV_PARAM: i32 = -0x3FFF_FFF3 // 0xC000_000D
 
 priv fn t_make_file(mut h: win32_rt_base.GuestHeap, data: [u8], cap: u64, writable: bool) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let hdr = t_alloc(mut h, 48u64)
     let buf = t_alloc(mut h, cap + 8u64)
@@ -267,7 +270,7 @@ priv fn t_u64_hex_path(prefix: str, v: u64, suffix: str) -> str {
     move out
 }
 
-priv fn t_parse_mock_path(win_path: str) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn t_parse_mock_path(win_path: str) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let lo = to_ascii_lower(win_path)
     let pref = "c:\\mock\\"
     if !lo.starts_with(pref) { return .None }
@@ -287,13 +290,13 @@ priv fn t_parse_mock_path(win_path: str) -> Option<u64> needs { port_guest_mem.G
     .Some(val)
 }
 
-priv fn t_is_mock_handle(handle: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn t_is_mock_handle(handle: u64) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     handle != 0u64 && handle != INVALID_HANDLE_VALUE
         && is_valid_guest_span(handle, 48u64)
         && (guest_rd_u64(handle + 40u64) ?? 0u64) == MOCK_FILE_MAGIC
 }
 
-priv layer MockDiagHost: DiagWmi3Host needs { port_guest_mem.GuestMemSys } {
+priv layer MockDiagHost: DiagWmi3Host needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, _write: bool) -> bool { is_valid_guest_span(addr, len) }
     fn first_inaccessible(addr: u64, len: u64, _write: bool) -> Option<u64> {
         if is_valid_guest_span(addr, len) { .None } else { .Some(addr) }
@@ -572,7 +575,7 @@ test "catalog layout, band invariants, and idempotent destroy" {
     assert((export_id_by_dll_and_name("IMAGEHLP.DLL", "CheckSumMappedFile")) == (.Some(2u32)))
     assert((export_id_by_dll_and_name("unknown.dll", "ServiceMain")) == (.None))
 
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         assert((data_exports(s).len()) == (0u64))
         assert(!s.is_destroyed())
@@ -664,7 +667,7 @@ test "register_exports: 136 clean, 0 repeat, preserves concrete, upgrades stub/f
 // ---------------------------------------------------------------------------
 
 test "vdmdbg: all 20 exports fail-closed and mock WOW/BTCPU delegation" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let h = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok()
         let .Some(heap) = move h else { assert(false); return }
@@ -739,7 +742,7 @@ test "vdmdbg: all 20 exports fail-closed and mock WOW/BTCPU delegation" {
 }
 
 test "wevtsvc: globals roundtrip, fail-closed ServiceMain, and mock lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         assert((wevtsvc_globals_va(s)) == (0u64))
         let _ = t_call(mut s, DLL_WEVTSVC, "SvchostPushServiceGlobals", Win64Args.from_regs(0xABCD_1234u64, 0u64, 0u64, 0u64, 0u64))
@@ -765,7 +768,7 @@ test "wevtsvc: globals roundtrip, fail-closed ServiceMain, and mock lifecycle" {
 // ---------------------------------------------------------------------------
 
 test "imagehlp: CheckSumMappedFile, cross-slice checksums, and RemovePrivateCvSymbolic" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let .Some(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok() else { assert(false); return }
 
@@ -833,7 +836,7 @@ test "imagehlp: CheckSumMappedFile, cross-slice checksums, and RemovePrivateCvSy
 }
 
 test "imagehlp: certs, TouchFileTimes, MapAndLoad, config, ImageLoad, rebase, remove relocs" {
-    provide { port_guest_mem.GuestMemSys, MockDiagHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockDiagHost } {
         let s = new()
         let .Some(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok() else { assert(false); return }
 
@@ -986,7 +989,7 @@ test "wbemprox: WQL parser/evaluator and schema575 numeric map" {
 }
 
 test "wbemprox: locator, services, ExecQuery, class object, ObjectAccess, context, ROOT\\WMI" {
-    provide { port_guest_mem.GuestMemSys, MockDiagHost } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct, MockDiagHost } {
         let s = new()
         let .Some(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok() else { assert(false); return }
 
@@ -1127,7 +1130,7 @@ test "wbemprox: locator, services, ExecQuery, class object, ObjectAccess, contex
 // ---------------------------------------------------------------------------
 
 test "wbemdisp: ISWbemLocator, ExecQuery, ObjectSet, PropertySet, NamedValueSet, WinMGMTS" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let s = new()
         let .Some(heap) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)).ok() else { assert(false); return }
 

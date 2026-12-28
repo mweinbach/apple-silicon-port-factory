@@ -284,7 +284,7 @@ priv fn sym_layout_cap_off(layout: u32) -> u64 {
 priv fn sym_layout_validate(
     layout: u32,
     out: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let lsz = sym_layout_size(layout)
     if out == 0u64 || is_inaccessible(out, lsz, false) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let .Some(sz) = guest_rd_u32(out) else { fail dbg_err(ERROR_INVALID_PARAMETER) }
@@ -299,7 +299,7 @@ priv fn sym_layout_write(
     layout: u32,
     out: u64,
     entry: SymEntry,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let cap = sym_layout_validate(layout, out)?
     let wide = layout == SYM_LAYOUT_WIDE
     let name_off = sym_layout_cap_off(layout) + 4u64
@@ -342,7 +342,7 @@ priv fn sym_layout_write(
 priv fn sym_read_text_opt(
     ptr: u64,
     wide: bool,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if ptr == 0u64 { return .None }
     .Some(unit_read(ptr, DEFAULT_MAX_STR_LEN, wide)?)
 }
@@ -356,7 +356,7 @@ priv fn sym_insert_user(
     size: u32,
     wide: bool,
     legacy_out: Option<u64>,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(name) = name_opt else { fail dbg_err(ERROR_INVALID_PARAMETER) }
     if name.is_empty() { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let nlen = if wide { win32_rt_base.utf8_to_utf16_units(name).len() } else { name.len() }
@@ -394,7 +394,7 @@ priv fn sym_add_impl(
     address: u64,
     size: u32,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let name = sym_read_text_opt(name_va, wide)?
     let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     sym_insert_user(mut st, sidx, base, move name, address, size, wide, .None)?
@@ -402,13 +402,13 @@ priv fn sym_add_impl(
 
 pub fn sym_add_symbol(
     mut st: DbghelpExtState, p: u64, b: u64, n: u64, a: u64, sz: u32, _fl: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_add_impl(mut st, p, b, n, a, sz, false))
 }
 
 pub fn sym_add_symbol_w(
     mut st: DbghelpExtState, p: u64, b: u64, n: u64, a: u64, sz: u32, _fl: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_add_impl(mut st, p, b, n, a, sz, true))
 }
 
@@ -418,7 +418,7 @@ priv fn sym_set_with_addr_impl(
     address: u64,
     name_va: u64,
     out: u64,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if name_va == 0u64 { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], address) else {
@@ -449,7 +449,7 @@ priv fn sym_set_with_addr_impl(
 
 pub fn sym_set_sym_with_addr_64(
     mut st: DbghelpExtState, p: u64, addr: u64, name: u64, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_set_with_addr_impl(mut st, p, addr, name, out))
 }
 
@@ -460,7 +460,7 @@ priv fn sym_delete_impl(
     name_va: u64,
     address: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let name_opt = sym_read_text_opt(name_va, wide)?
     let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     sym_check_addr(st.sessions[sidx], base, address)?
@@ -494,13 +494,13 @@ priv fn sym_delete_impl(
 
 pub fn sym_delete_symbol(
     mut st: DbghelpExtState, p: u64, b: u64, n: u64, a: u64, _fl: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_delete_impl(mut st, p, b, n, a, false))
 }
 
 pub fn sym_delete_symbol_w(
     mut st: DbghelpExtState, p: u64, b: u64, n: u64, a: u64, _fl: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_delete_impl(mut st, p, b, n, a, true))
 }
 
@@ -510,7 +510,7 @@ priv fn sym_write_address(
     disp: u64,
     addr: u64,
     record: SymEntry,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if disp != 0u64 && is_inaccessible(disp, 8u64, true) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let .Some(delta) = checked_sub64(addr, record.address) else { fail dbg_err(ERROR_INVALID_ADDRESS) }
     sym_layout_write(layout, out, record)?
@@ -524,7 +524,7 @@ priv fn sym_by_address(
     disp: u64,
     out: u64,
     layout: u32,
-) -> Option<i32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> Option<i32> needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let .Some(sidx) = find_session_idx(st, process) else { return .None }
     let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], addr) else { return .None }
     let base = st.sessions[sidx].modules[midx].base
@@ -610,7 +610,7 @@ priv fn sym_lookup_name(
 
 priv fn sym_emit_from_name(
     mut st: DbghelpExtState, p: u64, name_va: u64, out: u64, layout: u32, wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let name = match try sym_read_text_opt(name_va, wide) {
         .Ok(v) => v
         .Err(e) => return fail_bool(e.code)
@@ -625,20 +625,20 @@ priv fn sym_emit_from_name(
 /// Parity `SymFromName` (slot lives in `win32_dbghelp_imm`).
 pub fn sym_from_name(
     mut st: DbghelpExtState, p: u64, name: u64, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_emit_from_name(mut st, p, name, out, SYM_LAYOUT_ANSI, false)
 }
 
 /// Parity `SymFromNameW` (slot lives in `win32_dbghelp_imm`).
 pub fn sym_from_name_w(
     mut st: DbghelpExtState, p: u64, name: u64, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_emit_from_name(mut st, p, name, out, SYM_LAYOUT_WIDE, true)
 }
 
 pub fn sym_get_sym_from_name_64(
     mut st: DbghelpExtState, p: u64, name: u64, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_emit_from_name(mut st, p, name, out, SYM_LAYOUT_LEGACY, false)
 }
 
@@ -709,7 +709,7 @@ priv fn sym_lookup_token(
 
 pub fn sym_from_token(
     mut st: DbghelpExtState, p: u64, b: u64, tok: u32, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let rec = match try sym_lookup_token(mut st, p, b, tok) {
         .Ok(r) => r
         .Err(e) => return fail_bool(e.code)
@@ -719,7 +719,7 @@ pub fn sym_from_token(
 
 pub fn sym_from_token_w(
     mut st: DbghelpExtState, p: u64, b: u64, tok: u32, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let rec = match try sym_lookup_token(mut st, p, b, tok) {
         .Ok(r) => r
         .Err(e) => return fail_bool(e.code)
@@ -729,7 +729,7 @@ pub fn sym_from_token_w(
 
 pub fn sym_from_index(
     mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let rec = match try sym_lookup_index(mut st, p, b, idx) {
         .Ok(r) => r
         .Err(e) => return fail_bool(e.code)
@@ -739,7 +739,7 @@ pub fn sym_from_index(
 
 pub fn sym_from_index_w(
     mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let rec = match try sym_lookup_index(mut st, p, b, idx) {
         .Ok(r) => r
         .Err(e) => return fail_bool(e.code)
@@ -794,7 +794,7 @@ priv fn sym_select_proc(
 
 pub fn sym_set_context(
     mut st: DbghelpExtState, p: u64, stack_frame: u64, _ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     if stack_frame == 0u64 || is_inaccessible(stack_frame, IMAGEHLP_STACK_FRAME_SIZE, false) {
         return fail_bool(ERROR_INVALID_PARAMETER)
     }
@@ -835,7 +835,7 @@ priv fn sym_set_scope_inline_impl(
     process: u64,
     address: u64,
     context: u32,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let .Some(sidx) = find_session_idx(st, process) else { fail dbg_err(ERROR_INVALID_HANDLE) }
     let .Some(midx) = session_find_module_idx_containing(st.sessions[sidx], address) else {
         fail dbg_err(ERROR_MOD_NOT_FOUND)
@@ -871,7 +871,7 @@ priv fn sym_set_scope_inline_impl(
 
 pub fn sym_set_scope_from_inline_context(
     mut st: DbghelpExtState, p: u64, addr: u64, ctx: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let mode = ctx & INLINE_CTX_IGNORE_MASK
     if mode == INLINE_CTX_REGULAR || mode == INLINE_CTX_IGNORE_MASK {
         return sym_set_scope_from_addr(mut st, p, addr)
@@ -884,7 +884,7 @@ pub fn sym_set_scope_from_inline_context(
 
 priv fn sym_get_scope_impl(
     mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64, layout: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let rec = match try sym_lookup_index(mut st, p, b, idx) {
         .Ok(r) => r
         .Err(e) => return fail_bool(e.code)
@@ -895,19 +895,19 @@ priv fn sym_get_scope_impl(
 
 pub fn sym_get_scope(
     mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_get_scope_impl(mut st, p, b, idx, out, SYM_LAYOUT_ANSI)
 }
 
 pub fn sym_get_scope_w(
     mut st: DbghelpExtState, p: u64, b: u64, idx: u32, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_get_scope_impl(mut st, p, b, idx, out, SYM_LAYOUT_WIDE)
 }
 
 priv fn sym_from_inline_impl(
     mut st: DbghelpExtState, p: u64, addr: u64, ctx: u32, disp: u64, out: u64, layout: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let mode = ctx & INLINE_CTX_IGNORE_MASK
     if mode == INLINE_CTX_REGULAR || mode == INLINE_CTX_IGNORE_MASK {
         return match sym_by_address(mut st, p, addr, disp, out, layout) {
@@ -928,13 +928,13 @@ priv fn sym_from_inline_impl(
 
 pub fn sym_from_inline_context(
     mut st: DbghelpExtState, p: u64, a: u64, c: u32, d: u64, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_from_inline_impl(mut st, p, a, c, d, out, SYM_LAYOUT_ANSI)
 }
 
 pub fn sym_from_inline_context_w(
     mut st: DbghelpExtState, p: u64, a: u64, c: u32, d: u64, out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_from_inline_impl(mut st, p, a, c, d, out, SYM_LAYOUT_WIDE)
 }
 
@@ -944,7 +944,7 @@ priv fn sym_neighbor_impl(
     out: u64,
     layout: u32,
     forward: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     let _ = sym_layout_validate(layout, out)?
     let legacy = layout == SYM_LAYOUT_LEGACY
     let addr = guest_rd_u64(out + (if legacy { 8u64 } else { 56u64 })) ?? 0u64
@@ -989,22 +989,22 @@ priv fn sym_neighbor_impl(
     sym_layout_write(layout, out, record)?
 }
 
-pub fn sym_next(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_next(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_ANSI, true))
 }
-pub fn sym_next_w(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_next_w(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_WIDE, true))
 }
-pub fn sym_prev(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_prev(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_ANSI, false))
 }
-pub fn sym_prev_w(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_prev_w(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_WIDE, false))
 }
-pub fn sym_get_sym_next_64(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_sym_next_64(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_LEGACY, true))
 }
-pub fn sym_get_sym_prev_64(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+pub fn sym_get_sym_prev_64(mut st: DbghelpExtState, p: u64, s: u64) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_neighbor_impl(mut st, p, s, SYM_LAYOUT_LEGACY, false))
 }
 
@@ -1100,7 +1100,7 @@ priv fn sym_enumerate_impl(
     context: u64,
     wide: bool,
     by_name: bool,
-) needs { port_guest_mem.GuestMemSys, DbghelpExtHost } fails { DbgErr } {
+) needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } fails { DbgErr } {
     if !is_callable(callback) { fail dbg_err(ERROR_INVALID_PARAMETER) }
     let selected = sym_collect(mut st, process, f)?
     let layout = if wide { SYM_LAYOUT_WIDE } else { SYM_LAYOUT_ANSI }
@@ -1146,7 +1146,7 @@ priv fn sym_enumerate_impl(
 
 pub fn sym_enum_symbols(
     mut st: DbghelpExtState, p: u64, base: u64, mask_va: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let mask = match try sym_read_text_opt(mask_va, false) {
         .Ok(v) => v
         .Err(e) => return fail_bool(e.code)
@@ -1156,7 +1156,7 @@ pub fn sym_enum_symbols(
 
 pub fn sym_enum_symbols_w(
     mut st: DbghelpExtState, p: u64, base: u64, mask_va: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let mask = match try sym_read_text_opt(mask_va, true) {
         .Ok(v) => v
         .Err(e) => return fail_bool(e.code)
@@ -1166,32 +1166,32 @@ pub fn sym_enum_symbols_w(
 
 pub fn sym_enumerate_symbols_64(
     mut st: DbghelpExtState, p: u64, base: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base, mask: .None, index: 0u32, tag: 0u32, address: .None }, cb, ctx, false, true))
 }
 
 pub fn sym_enumerate_symbols_w64(
     mut st: DbghelpExtState, p: u64, base: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base, mask: .None, index: 0u32, tag: 0u32, address: .None }, cb, ctx, true, true))
 }
 
 pub fn sym_enum_symbols_for_addr(
     mut st: DbghelpExtState, p: u64, addr: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base: 0u64, mask: .None, index: 0u32, tag: 0u32, address: .Some(addr) }, cb, ctx, false, false))
 }
 
 pub fn sym_enum_symbols_for_addr_w(
     mut st: DbghelpExtState, p: u64, addr: u64, cb: u64, ctx: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     finish_bool(try sym_enumerate_impl(mut st, p, SymFilter { base: 0u64, mask: .None, index: 0u32, tag: 0u32, address: .Some(addr) }, cb, ctx, true, false))
 }
 
 priv fn sym_search_impl(
     mut st: DbghelpExtState, p: u64, base: u64, index: u32, tag: u32,
     mask_va: u64, addr: u64, cb: u64, ctx: u64, options: u32, wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     let mask = match try sym_read_text_opt(mask_va, wide) {
         .Ok(v) => v
         .Err(e) => return fail_bool(e.code)
@@ -1204,14 +1204,14 @@ priv fn sym_search_impl(
 pub fn sym_search(
     mut st: DbghelpExtState, p: u64, b: u64, idx: u32, tag: u32,
     mask: u64, addr: u64, cb: u64, ctx: u64, opts: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_search_impl(mut st, p, b, idx, tag, mask, addr, cb, ctx, opts, false)
 }
 
 pub fn sym_search_w(
     mut st: DbghelpExtState, p: u64, b: u64, idx: u32, tag: u32,
     mask: u64, addr: u64, cb: u64, ctx: u64, opts: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DbghelpExtHost, win32_rt_base.GuestIo } {
     sym_search_impl(mut st, p, b, idx, tag, mask, addr, cb, ctx, opts, true)
 }
 
@@ -1219,13 +1219,13 @@ pub fn sym_search_w(
 // IMAGEHLP_MODULE{,W}64 overlay fields
 // ---------------------------------------------------------------------------
 
-priv fn sym_wr_u32_if(dst: u64, cb: u64, off: u64, val: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn sym_wr_u32_if(dst: u64, cb: u64, off: u64, val: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if off + 4u64 <= cb { let _ = guest_wr_u32(dst + off, val) }
 }
 
 priv fn sym_wr_fname_if(
     dst: u64, cb: u64, off: u64, val: str, wide: bool,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let width = if wide { 512u64 } else { 256u64 }
     if off + width <= cb {
         let _ = guest_zero(dst + off, width)
@@ -1240,7 +1240,7 @@ priv fn sym_module_fields(
     dst: u64,
     cb: u64,
     wide: bool,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(sidx) = find_session_idx(st, process) else { return }
     let .Some(store) = st.sessions[sidx].records.get_view(m.base) else { return }
     let deferred = store.deferred

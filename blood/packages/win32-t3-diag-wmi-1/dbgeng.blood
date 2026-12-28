@@ -212,7 +212,7 @@ priv fn dbg_init_current_target_modules(mut state: DiagWmi1State, ci: u64) -> i3
     S_OK
 }
 
-priv fn dbg_write_module_params(va: u64, p: DebugModuleParams) needs { port_guest_mem.GuestMemSys } {
+priv fn dbg_write_module_params(va: u64, p: DebugModuleParams) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_wr_u64(va, p.base)
     guest_wr_u32(va + 8u64, p.size)
     guest_wr_u32(va + 12u64, p.time_date_stamp)
@@ -237,7 +237,8 @@ priv fn dbg_obj_from_iface(state: DiagWmi1State, iface: u64, off: u64) -> Option
 }
 
 priv fn dbg_client_qi(mut state: DiagWmi1State, ci: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -296,7 +297,8 @@ priv fn dbg_client_addref(mut state: DiagWmi1State, ci: u64) -> u32 {
 }
 
 priv fn dbg_client_release(mut state: DiagWmi1State, ci: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     let prev = state.dbg_clients[ci].refs
     if prev > 1u32 {
@@ -329,7 +331,7 @@ priv fn dbg_create_client_obj(
     riid_va: u64,
     initial_engine_opts: u32,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if riid_va == 0u64 { return E_POINTER }
@@ -383,7 +385,8 @@ priv fn dbg_write_cb(mut state: DiagWmi1State, ci: u64, kind: u32, val: u64) -> 
 }
 
 priv fn dbg_get_cb(mut state: DiagWmi1State, ci: u64, kind: u32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if out_va == 0u64 { return E_POINTER }
     let ptr = dbg_read_cb(state, ci, kind)
@@ -397,7 +400,8 @@ priv fn dbg_get_cb(mut state: DiagWmi1State, ci: u64, kind: u32, out_va: u64) ->
 }
 
 priv fn dbg_set_cb(mut state: DiagWmi1State, ci: u64, kind: u32, cb: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if cb != 0u64 { com_call_add_ref(mut state, cb) }
     if !state.dbg_clients[ci].alive {
@@ -420,7 +424,8 @@ priv fn dbg_set_prefix(mut state: DiagWmi1State, ci: u64, s: str) {
 }
 
 priv fn dbg_push_prefix(mut state: DiagWmi1State, ci: u64, s: str, handle_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     state.dbg_clients[ci].output_prefix_stack.push(s.clone())
     let h = state.dbg_clients[ci].output_prefix_stack.len()
@@ -429,7 +434,8 @@ priv fn dbg_push_prefix(mut state: DiagWmi1State, ci: u64, s: str, handle_va: u6
 }
 
 priv fn dbg_client_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 {
         let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 0u64) else {
@@ -615,7 +621,8 @@ priv fn dbg_client_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -
 }
 
 priv fn dbg_read_virtual(state: DiagWmi1State, ci: u64, offset: u64, buf: u64, sz: u32, out_read: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     let cur = state.dbg_clients[ci].current_target
     if cur >= state.dbg_clients[ci].targets.len() || !state.dbg_clients[ci].targets[cur].attached {
@@ -637,7 +644,8 @@ priv fn dbg_read_virtual(state: DiagWmi1State, ci: u64, offset: u64, buf: u64, s
 }
 
 priv fn dbg_write_virtual(state: DiagWmi1State, ci: u64, offset: u64, buf: u64, sz: u32, out_written: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     let cur = state.dbg_clients[ci].current_target
     if cur >= state.dbg_clients[ci].targets.len() || !state.dbg_clients[ci].targets[cur].attached {
@@ -663,7 +671,8 @@ priv fn dbg_write_virtual(state: DiagWmi1State, ci: u64, offset: u64, buf: u64, 
 }
 
 priv fn dbg_dataspaces_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 {
         let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 8u64) else {
@@ -719,7 +728,7 @@ priv fn dbg_sym_find_by_name(
     start: u32,
     idx_out: u64,
     base_out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let hr = dbg_init_current_target_modules(mut state, ci)
     if hr < 0i32 { return hr }
     let cur = state.dbg_clients[ci].current_target
@@ -748,7 +757,7 @@ priv fn dbg_sym_get_mod_name(
     buf_sz: u32,
     out_sz: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi1Host, win32_rt_base.GuestIo } {
     let hr = dbg_init_current_target_modules(mut state, ci)
     if hr < 0i32 { return hr }
     let cur = state.dbg_clients[ci].current_target
@@ -820,7 +829,8 @@ priv fn dbg_append_semi(cur: str, extra: str) -> str {
 }
 
 priv fn dbg_symbols_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 {
         let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 16u64) else {
@@ -1019,7 +1029,8 @@ priv fn dbg_symbols_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) 
 }
 
 priv fn dbg_control_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 {
         let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 24u64) else {
@@ -1176,7 +1187,8 @@ priv fn dbg_control_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) 
 }
 
 priv fn dbg_advanced_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => {
@@ -1199,7 +1211,8 @@ priv fn dbg_advanced_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args)
 }
 
 priv fn dbg_sysobj_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if slot == 0u64 {
         let .Some(ci) = dbg_obj_from_iface(state, a.rcx, 40u64) else {
@@ -1289,13 +1302,15 @@ priv fn dbg_sysobj_dispatch(mut state: DiagWmi1State, slot: u64, a: Win64Args) -
 // ---------------------------------------------------------------------------
 
 priv fn dbg_create(mut state: DiagWmi1State, riid_va: u64, obj_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     dbg_create_client_obj(mut state, riid_va, 0u32, obj_va)
 }
 
 priv fn dbg_create_ex(mut state: DiagWmi1State, riid_va: u64, opts: u32, obj_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return E_POINTER }
     write_null_out(obj_va)
@@ -1304,7 +1319,8 @@ priv fn dbg_create_ex(mut state: DiagWmi1State, riid_va: u64, opts: u32, obj_va:
 }
 
 priv fn dbg_connect(remote_options: u64, riid_va: u64, obj_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return E_POINTER }
     write_null_out(obj_va)
@@ -1316,7 +1332,8 @@ priv fn dbg_connect(remote_options: u64, riid_va: u64, obj_va: u64) -> i32 needs
 }
 
 priv fn dbg_connect_wide(remote_options: u64, riid_va: u64, obj_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi1Host
+    port_guest_mem.GuestMemSys, DiagWmi1Host,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return E_POINTER }
     write_null_out(obj_va)

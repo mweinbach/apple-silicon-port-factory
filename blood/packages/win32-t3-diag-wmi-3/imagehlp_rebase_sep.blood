@@ -169,7 +169,7 @@ priv fn ih_cv_remove(
     bound: Option<u64>,
     result_va: u64,
     length_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if ih_buffer(result_va, 8u64, true) is .Err(e) { return .Err(e) }
     if ih_buffer(length_va, 4u64, true) is .Err(e) { return .Err(e) }
     if result_va < length_va + 4u64 && length_va < result_va + 8u64 {
@@ -205,7 +205,8 @@ priv fn ih_cv_remove(
 }
 
 priv fn ih_remove_private_cv_symbolic(mut state: DiagWmi3State, input_va: u64, result_va: u64, length_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     ih_finish(ih_cv_remove(mut state, input_va, .None, result_va, length_va))
 }
@@ -216,7 +217,7 @@ priv fn ih_remove_private_cv_symbolic_ex(
     size: u32,
     result_va: u64,
     length_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     ih_finish(ih_cv_remove(mut state, input_va, .Some(size.to_u64()), result_va, length_va))
 }
 
@@ -541,7 +542,7 @@ priv fn ih_update_dbg_impl(
     output_va: u64,
     headers_va: u64,
     old_checksum: Option<u32>,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if ih_buffer(headers_va, 92u64, false) is .Err(e) { return .Err(e) }
     let .Some(hdr) = safe_read_checked(headers_va, 92u64) else { return .Err(ERROR_NOACCESS) }
     let info = match dbg_info_from_nt(hdr.view_of(), 0u64) {
@@ -605,7 +606,8 @@ priv fn ih_update_dbg_impl(
 }
 
 priv fn ih_update_debug_info_file(image_va: u64, symbols_va: u64, output_va: u64, headers_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     ih_finish(ih_update_dbg_impl(image_va, symbols_va, output_va, headers_va, .None))
 }
@@ -616,7 +618,7 @@ priv fn ih_update_debug_info_file_ex(
     output_va: u64,
     headers_va: u64,
     old_cs: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     ih_finish(ih_update_dbg_impl(image_va, symbols_va, output_va, headers_va, .Some(old_cs)))
 }
 
@@ -821,7 +823,8 @@ priv fn dbg_build_separate(
 }
 
 priv fn ih_split_impl(image_va: u64, symbols_va: u64, output_va: u64, flags: u32) -> Result<(), u32> needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if (flags & (0xFFFF_FFFFu32 ^ (SPLIT_REMOVE_PRIVATE | SPLIT_EXTRACT_ALL | SPLIT_PATH_IS_SRC))) != 0u32 {
         return .Err(ERROR_INVALID_FLAGS)
@@ -902,7 +905,8 @@ priv fn ih_split_with_snap(snap: IhSnapshot, names: DbgNames, root: str, dest: s
 }
 
 priv fn ih_split_symbols(image_va: u64, symbols_va: u64, output_va: u64, flags: u32) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     ih_finish(ih_split_impl(image_va, symbols_va, output_va, flags))
 }
@@ -1098,7 +1102,7 @@ priv fn ih_rebase_impl(
     new_size_va: u64,
     new_base_va: u64,
     timestamp: u32,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if ih_buffer(old_size_va, 4u64, true) is .Err(e) { return .Err(e) }
     if ih_buffer(old_base_va, 8u64, true) is .Err(e) { return .Err(e) }
     if ih_buffer(new_size_va, 4u64, true) is .Err(e) { return .Err(e) }
@@ -1185,7 +1189,7 @@ priv fn ih_rebase_image64(
     new_size_va: u64,
     new_base_va: u64,
     timestamp: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     ih_finish(ih_rebase_impl(
         image_va, symbols_va, do_rebase, allow_system, down, limit,
         old_size_va, old_base_va, new_size_va, new_base_va, timestamp,
@@ -1275,7 +1279,7 @@ priv fn ih_remove_relocs_impl(name: str) -> Result<(), u32> needs {
     rc
 }
 
-priv fn ih_remove_relocations(image_va: u64) needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+priv fn ih_remove_relocations(image_va: u64) needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     let raw = match ih_read_u8_input(image_va) {
         .Ok(v) => move v
         .Err(e) => { set_last_error(e); return }

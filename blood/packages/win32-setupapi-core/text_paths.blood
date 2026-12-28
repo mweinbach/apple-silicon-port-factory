@@ -148,7 +148,7 @@ priv fn delim_units_to_multisz(src: [u16], delim: u16) -> (Vec<u16>, u32) {
 pub fn api_free_string_array(
     arr_va: u64,
     count: u32,
-) needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if arr_va == 0u64 || count > 1_048_576u32 { return }
     let .Some(capacity) = SetupApiCoreHost.heap_size(arr_va) else { return }
     if count > 0u32 {
@@ -179,7 +179,7 @@ pub fn api_lookup_string_in_table(
     table_va: u64,
     str_va: u64,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if table_va == 0u64 || str_va == 0u64 || !mem_accessible(data_va, 8u64, true) {
         return WIN32_FALSE
     }
@@ -210,7 +210,7 @@ pub fn api_delim_string_to_multisz(
     str_va: u64,
     string_size: u32,
     delim: u16,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if str_va == 0u64 {
         set_err(ERROR_INVALID_PARAMETER)
         return 0u32
@@ -309,7 +309,7 @@ pub fn api_multisz_from_search_control(
     buf_va: u64,
     buf_size: u32,
     req_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
     if req_va != 0u64 && !mem_accessible(req_va, 4u64, true) { return ERROR_INVALID_PARAMETER }
     if buf_size > 0u32 {
@@ -352,7 +352,7 @@ pub fn api_multisz_from_search_control(
 pub fn api_inf_is_from_oem_location(
     full_name_va: u64,
     inf_dir_only: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(units) = guest_read_wide_units(full_name_va, MAX_GUEST_STR_LEN) else {
         set_err(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -478,7 +478,7 @@ pub fn api_p_setup_get_os_loader_drive_and_path(
     buf_va: u64,
     buf_size: u32,
     req_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if req_va != 0u64 && !mem_accessible(req_va, 4u64, true) { return ERROR_INVALID_PARAMETER }
     if buf_size > 0u32 {
         if buf_va == 0u64 { return ERROR_INVALID_PARAMETER }
@@ -504,7 +504,7 @@ pub fn api_p_setup_get_os_loader_drive_and_path(
     ERROR_SUCCESS
 }
 
-priv fn alloc_heap_wide(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+priv fn alloc_heap_wide(units: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Ok(cnt) = (try port_bytes.checked_add_u64(units.len(), 1u64)) else {
         set_err(ERROR_NOT_ENOUGH_MEMORY)
         return 0u64
@@ -566,7 +566,7 @@ priv fn parse_wcstoul_base10(units: [u16]) -> Option<u32> {
 priv fn resolve_os_loader_dirid(
     dirid: u32,
     os_loader_va: u64,
-) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<Vec<u16>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let loader: Vec<u16> = if os_loader_va != 0u64 {
         if !mem_accessible(os_loader_va, 8u64, true) { return .Err(ERROR_INVALID_PARAMETER) }
         let .Some(cached) = guest_read_u64(os_loader_va) else { return .Err(ERROR_INVALID_PARAMETER) }
@@ -612,7 +612,7 @@ pub fn api_p_setup_directory_id_to_path(
     sub_dir_va: u64,
     inf_src_va: u64,
     os_loader_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let dirid: u32 = if dir_id_va != 0u64 {
         let .Some(id_u) = guest_read_wide_units(dir_id_va, MAX_GUEST_STR_LEN) else {
             set_err(ERROR_INVALID_PARAMETER)
@@ -725,7 +725,7 @@ pub fn api_p_setup_directory_id_to_path(
 pub fn api_p_setup_get_version_datum(
     node_va: u64,
     name_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if node_va == 0u64 || name_va == 0u64 || !mem_accessible(node_va, VERSION_NODE_HEADER_MIN, false) {
         return 0u64
     }
@@ -848,7 +848,7 @@ pub fn api_p_setup_append_string_to_multisz(
     val_name_va: u64,
     string_va: u64,
     allow_duplicates: i32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(str_u) = guest_read_wide_units(string_va, MAX_GUEST_STR_LEN) else {
         return ERROR_INVALID_PARAMETER
     }
@@ -979,7 +979,7 @@ pub fn api_read_ascii_or_unicode_text_file(
     mut state: SetupApiCoreState,
     file_handle: u64,
     result_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if result_va == 0u64 || !mem_accessible(result_va, TEXTFILE_BUF_SIZE, true) {
         return ERROR_INVALID_PARAMETER
     }
@@ -1076,7 +1076,7 @@ pub fn api_read_ascii_or_unicode_text_file(
 pub fn api_destroy_text_file_read_buffer(
     mut state: SetupApiCoreState,
     buf_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || !mem_accessible(buf_va, TEXTFILE_BUF_SIZE, false) {
         set_err(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE

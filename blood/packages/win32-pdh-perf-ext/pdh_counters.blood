@@ -40,7 +40,7 @@ pub fn counter_kind_explanation(k: CounterKind) -> str {
     }
 }
 
-pub fn raw_sample_write(s: RawSample, output: u64) needs { port_guest_mem.GuestMemSys } {
+pub fn raw_sample_write(s: RawSample, output: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(output, 40u64)
     wr_u64(output + 4u64, s.stamp)
     wr_i64(output + 16u64, s.first)
@@ -48,7 +48,7 @@ pub fn raw_sample_write(s: RawSample, output: u64) needs { port_guest_mem.GuestM
     wr_u32(output + 32u64, 1u32)
 }
 
-priv fn raw_sample_read(input: u64) -> RawSample needs { port_guest_mem.GuestMemSys } fails { PdhError } {
+priv fn raw_sample_read(input: u64) -> RawSample needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } fails { PdhError } {
     if input == 0u64 { fail .Code(PDH_INVALID_ARGUMENT) }
     let st = rd_u32(input)
     if st != 0u32 && st != 1u32 { fail .Code(PDH_INVALID_DATA) }
@@ -93,7 +93,7 @@ pub fn raw_sample_processor(
     .Some(RawSample { stamp, first, second })
 }
 
-pub fn pdh_get_dll_version(output: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn pdh_get_dll_version(output: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if output == 0u64 { return PDH_INVALID_ARGUMENT }
     wr_u32(output, 0x0503u32)
     ERROR_SUCCESS_I32
@@ -104,7 +104,7 @@ pub fn pdh_open_query_a(
     source_ptr: u64,
     user: u64,
     ph_query: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !writable(ph_query, 8u64) { return PDH_INVALID_ARGUMENT }
     let src = if source_ptr == 0u64 {
         PdhSource.Live
@@ -139,7 +139,7 @@ pub fn pdh_add_counter_a(
     path_ptr: u64,
     user: u64,
     ph_counter: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if path_ptr == 0u64 || ph_counter == 0u64 || !writable(ph_counter, 8u64) {
         return PDH_INVALID_ARGUMENT
     }
@@ -185,7 +185,7 @@ pub fn pdh_get_counter_time_base(
     st: PdhPerfExtState,
     id: u64,
     value_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if value_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
     let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
     wr_i64(value_ptr, counter_kind_time_base(c.kind))
@@ -196,7 +196,7 @@ pub fn pdh_collect_query_data_with_time(
     mut st: PdhPerfExtState,
     id: u64,
     stamp_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if stamp_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
     match (try pdh_collect_query_internal(mut st, id)) {
         .Ok(ts) => {
@@ -212,7 +212,7 @@ pub fn pdh_get_raw_counter_value(
     id: u64,
     typ_ptr: u64,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if output == 0u64 { return PDH_INVALID_ARGUMENT }
     let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
     let .Some(raw) = c.raw else {
@@ -254,7 +254,7 @@ priv fn eval_raw_value(
     100.0f64 * ratio
 }
 
-priv fn write_fmt_f64(format_type: u32, value: f64, output: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_fmt_f64(format_type: u32, value: f64, output: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(output, 16u64)
     if format_type == PDH_FMT_LONG {
         wr_i32(output + 8u64, f64_to_i32_sat(value))
@@ -268,7 +268,7 @@ priv fn write_fmt_f64(format_type: u32, value: f64, output: u64) -> i32 needs { 
     ERROR_SUCCESS_I32
 }
 
-priv fn write_fmt_i64(format_type: u32, value: i64, output: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_fmt_i64(format_type: u32, value: i64, output: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     wr_zero(output, 16u64)
     if format_type == PDH_FMT_LONG {
         wr_i32(output + 8u64, low_i32(value.cast_unsigned()))
@@ -288,7 +288,7 @@ pub fn pdh_write_formatted_counter(
     value: f64,
     format: u32,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (fmt_type, scaled) = try {
         pdh_apply_format(kind, value, format)?
     } catch {
@@ -307,7 +307,7 @@ pub fn pdh_calculate_counter_from_raw_value(
     recent: u64,
     older: u64,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if recent == 0u64 || output == 0u64 { return PDH_INVALID_ARGUMENT }
     let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
     let current = try { raw_sample_read(recent)? } catch { PdhError.Code(e) => return e }
@@ -342,7 +342,7 @@ priv struct RawCounterInput {
     multi_count: u32
 }
 
-priv fn read_raw_input(input: u64) -> RawCounterInput needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+priv fn read_raw_input(input: u64) -> RawCounterInput needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { PdhError } {
     if !readable(input, 40u64) { fail .Code(PDH_INVALID_ARGUMENT) }
     let st = rd_u32(input)
     if st != 0u32 && st != 1u32 { fail .Code(PDH_INVALID_DATA) }
@@ -354,7 +354,7 @@ priv fn read_raw_input(input: u64) -> RawCounterInput needs { port_guest_mem.Gue
     }
 }
 
-priv fn read_time_base(tb_ptr: u64) -> f64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+priv fn read_time_base(tb_ptr: u64) -> f64 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { PdhError } {
     if !readable(tb_ptr, 8u64) { fail .Code(PDH_INVALID_ARGUMENT) }
     let tb = rd_i64(tb_ptr)
     if tb <= 0i64 { fail .Code(PDH_CALC_NEGATIVE_TIMEBASE) }
@@ -389,7 +389,7 @@ priv fn compute_raw_format(
     tb_ptr: u64,
     current: RawCounterInput,
     raw2: u64,
-) -> ComputedValue needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } fails { PdhError } {
+) -> ComputedValue needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } fails { PdhError } {
     match counter_type {
         0x4003_0401u32 | 0x4003_0402u32 | 0x4003_0403u32 | 0x4003_0500u32 | 0x4203_0500u32 | 0x0000_0B00u32 => {
             fail .Code(PDH_INVALID_ARGUMENT)
@@ -493,7 +493,7 @@ pub fn pdh_format_from_raw_value(
     raw1: u64,
     raw2: u64,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if !writable(output, 16u64) { return PDH_INVALID_ARGUMENT }
     let fmt_type = format & PDH_FMT_TYPE_MASK
     let mods = format & (PDH_FMT_TYPE_MASK ^ std.u32.MAX)
@@ -567,7 +567,7 @@ pub fn pdh_compute_counter_statistics(
     num_entries: u32,
     raw_array: u64,
     output: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PdhPerfExtHost, win32_rt_base.GuestIo } {
     if raw_array == 0u64 || !writable(output, 56u64) || num_entries == 0u32 || first_entry >= num_entries {
         return PDH_INVALID_ARGUMENT
     }
@@ -655,7 +655,7 @@ pub fn pdh_counter_array(
     count_ptr: u64,
     buffer: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if id == 0u64 || bytes_ptr == 0u64 || count_ptr == 0u64 { return PDH_INVALID_ARGUMENT }
     let .Some(c) = st.counters.get_view(id) else { return PDH_INVALID_HANDLE }
     let .Some(path) = pdh_path_parse(c.path) else { return PDH_INVALID_ARGUMENT }

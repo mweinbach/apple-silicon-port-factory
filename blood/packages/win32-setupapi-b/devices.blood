@@ -287,6 +287,7 @@ priv fn dev_iface_flags(st: SetupApiBState, defs: InterfaceDefaults, e: DevEntry
 priv fn dev_check_output(out: u64) -> Result<(), u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if out == 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     if !accessible(out, DEV_DATA_SIZE.to_u64(), true) { return .Err(ERROR_INVALID_USER_BUFFER) }
@@ -298,6 +299,7 @@ priv fn dev_check_output(out: u64) -> Result<(), u32> needs {
 priv fn dev_write_device(st: SetupApiBState, rec: DevRecord, out: u64) -> Result<(), u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let _ = dev_check_output(out)?
     let _ = guest_wr_guid(out + 4u64, dev_class_guid(st, rec.entry))
@@ -311,7 +313,7 @@ priv fn dev_write_interface(
     att: AttachedIface,
     out: u64,
     defs: InterfaceDefaults,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let _ = dev_check_output(out)?
     let .Some(ig) = dev_iface_guid(st, att.entry) else { return .Err(ERROR_NO_SUCH_DEVICE_INTERFACE) }
     let flags = dev_iface_flags(st, defs, att.entry)
@@ -337,6 +339,7 @@ priv fn dev_finish(res: Result<(), u32>) -> i32 needs { port_guest_mem.GuestMemS
 priv fn dev_opt_class(va: u64) -> Result<Option<port_bytes.Guid>, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if va == 0u64 { return .Ok(.None) }
     match guest_rd_guid(va) {
@@ -348,6 +351,7 @@ priv fn dev_opt_class(va: u64) -> Result<Option<port_bytes.Guid>, u32> needs {
 priv fn dev_check_local(machine_va: u64, reserved: u64, wide: bool) -> Result<(), u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if reserved != 0u64 { return .Err(ERROR_INVALID_PARAMETER) }
     let m = guest_opt_text(machine_va, wide)?
@@ -473,7 +477,7 @@ priv fn dev_set_raw_index(
     list: DevSet,
     data: u64,
     is_iface: bool,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !accessible(data, DEV_DATA_SIZE.to_u64(), false) { return .Err(ERROR_INVALID_PARAMETER) }
     if (guest_rd_u32(data) ?? 0u32) != DEV_DATA_SIZE { return .Err(ERROR_INVALID_PARAMETER) }
     let cookie = guest_rd_u64(data + 24u64) ?? 0u64
@@ -495,7 +499,7 @@ priv fn dev_set_index(
     list: DevSet,
     data: u64,
     is_iface: bool,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let idx = dev_set_raw_index(list, data, is_iface)?
     if dev_is_guest_removed(st, list.devices[idx].entry) {
         return .Err(ERROR_NO_SUCH_DEVINST)
@@ -507,7 +511,7 @@ priv fn dev_set_attached(
     st: SetupApiBState,
     list: DevSet,
     data: u64,
-) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<(u64, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let idx = dev_set_index(st, list, data, true)?
     let cookie = guest_rd_u64(data + 24u64) ?? 0u64
     for j in 0u64..list.devices[idx].interfaces.len() {
@@ -523,7 +527,7 @@ priv fn dev_lookup_entry(
     set_h: u64,
     data: u64,
     is_iface: bool,
-) -> Result<DevEntryKind, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<DevEntryKind, u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.get_view(set_h) else { return .Err(ERROR_INVALID_HANDLE) }
     if is_iface {
         let (idx, link) = dev_set_attached(st, list, data)?
@@ -547,7 +551,7 @@ priv fn dev_write_text(
     cap: u32,
     required: u64,
     wide: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let (raw, units) = encode_text_z(text, wide)
     if units > std.u32.MAX.to_u64() { return .Err(ERROR_INVALID_DATA) }
     let count = units.to_u32()
@@ -569,7 +573,7 @@ pub fn op_setup_di_create_device_info_list(
     mut st: SetupApiBState,
     class_va: u64,
     parent: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     match dev_opt_class(class_va) {
         .Ok(g) => {
             set_err(ERROR_SUCCESS)
@@ -589,7 +593,7 @@ pub fn op_setup_di_create_device_info_list_ex(
     machine_va: u64,
     reserved: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if dev_check_local(machine_va, reserved, wide) is .Err(e) {
         set_err(e)
         return INVALID_HANDLE_VALUE
@@ -601,7 +605,7 @@ pub fn op_setup_di_get_device_info_list_class(
     st: SetupApiBState,
     set_h: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     if !accessible(out, 16u64, true) { return dev_finish(.Err(ERROR_INVALID_PARAMETER)) }
     let .Some(cls) = list.class_guid else { return dev_finish(.Err(ERROR_NO_ASSOCIATED_CLASS)) }
@@ -614,7 +618,7 @@ pub fn op_setup_di_get_device_info_list_detail(
     set_h: u64,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let raw_sz: u64 = 32u64 + 263u64 * (if wide { 2u64 } else { 1u64 })
     let expected = ((raw_sz + 7u64) & not64(7u64)).to_u32()
     let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
@@ -637,7 +641,7 @@ pub fn op_setup_di_get_class_devs_ex(
     machine_va: u64,
     reserved: u64,
     wide: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if dev_check_local(machine_va, reserved, wide) is .Err(e) {
         set_err(e)
         return INVALID_HANDLE_VALUE
@@ -766,7 +770,7 @@ pub fn op_setup_di_open_device_info(
     flags: u32,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if !st.dev_sets.contains(set_h) { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     let raw_id = match guest_opt_text(inst_va, wide) {
         .Ok(.Some(s)) => if s.is_empty() { ROOT_ID.clone() } else { move s }
@@ -807,7 +811,7 @@ pub fn op_setup_di_create_device_interface(
     flags: u32,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let (token, entry) = match st.dev_sets.get_view(set_h) {
         .None => return dev_finish(.Err(ERROR_INVALID_HANDLE))
         .Some(list) => match dev_set_index(st, list, data, false) {
@@ -876,7 +880,7 @@ pub fn op_setup_di_open_device_interface(
     flags: u32,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let target = match guest_opt_text(path_va, wide) {
         .Ok(.Some(s)) => move s
         .Ok(.None) => return dev_finish(.Err(ERROR_INVALID_PARAMETER))
@@ -929,7 +933,7 @@ pub fn op_setup_di_delete_device_info(
     mut st: SetupApiBState,
     set_h: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     let idx = match dev_set_raw_index(list, data, false) {
         .Ok(i) => i
@@ -958,7 +962,7 @@ pub fn op_setup_di_delete_device_interface_data(
     mut st: SetupApiBState,
     set_h: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     let (idx, link) = match dev_set_attached(st, list, data) {
         .Ok(v) => v
@@ -983,7 +987,7 @@ pub fn op_setup_di_set_selected_device(
     mut st: SetupApiBState,
     set_h: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.remove(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     let idx = match dev_set_index(st, list, data, false) {
         .Ok(i) => i
@@ -1001,7 +1005,7 @@ pub fn op_setup_di_get_selected_device(
     st: SetupApiBState,
     set_h: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.get_view(set_h) else { return dev_finish(.Err(ERROR_INVALID_HANDLE)) }
     if dev_check_output(out) is .Err(e) { return dev_finish(.Err(e)) }
     let .Some(sel) = list.selected else { return dev_finish(.Err(ERROR_NO_DEVICE_SELECTED)) }
@@ -1037,7 +1041,7 @@ priv fn dev_attach_endpoint(
     dev_cookie: u64,
     entry: DevEntryKind,
     out: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let .Some(list) = st.dev_sets.remove(set_h) else { return .Err(ERROR_INVALID_HANDLE) }
     let found: Option<u64> = .None
     for i in 0u64..list.devices.len() {
@@ -1073,7 +1077,7 @@ pub fn op_setup_di_create_device_info(
     flags: u32,
     out: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let name = match guest_opt_text(name_va, wide) {
         .Ok(.Some(s)) => move s
         .Ok(.None) => return dev_finish(.Err(ERROR_INVALID_DEVINST_NAME))
@@ -1123,7 +1127,7 @@ pub fn op_setup_di_register_device_info(
     callback: u64,
     context: u64,
     duplicate: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let current = match dev_lookup_entry(st, set_h, data, false) {
         .Ok(e) => move e
         .Err(e) => return dev_finish(.Err(e))
@@ -1220,6 +1224,7 @@ pub fn op_setup_di_register_device_info(
 pub fn op_setup_di_remove_device(mut st: SetupApiBState, set_h: u64, data: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     match dev_lookup_entry(st, set_h, data, false) {
         .Ok(.Guest { inst, .. }) => match loc_remove(mut st, inst, .None) {
@@ -1237,7 +1242,7 @@ pub fn op_setup_di_get_device_interface_alias(
     data: u64,
     class_va: u64,
     out: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let cls = match dev_opt_class(class_va) {
         .Ok(.Some(g)) => g
         .Ok(.None) => return dev_finish(.Err(ERROR_INVALID_PARAMETER))
@@ -1259,7 +1264,7 @@ pub fn op_setup_di_remove_device_interface(
     mut st: SetupApiBState,
     set_h: u64,
     data: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let cur = match dev_lookup_entry(st, set_h, data, true) {
         .Ok(e) => move e
         .Err(e) => return dev_finish(.Err(e))

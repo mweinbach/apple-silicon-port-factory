@@ -390,6 +390,7 @@ priv fn prop_target_set(st: SetupApiBState, t: PropTarget, k: DevPropKey, ty: u3
 priv fn prop_read_input(buf_va: u64, size: u32) -> Result<Vec<u8>, u32> needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if size == 0u32 { return .Ok([]) }
     if buf_va == 0u64 { return .Err(CR_INVALID_POINTER) }
@@ -415,7 +416,7 @@ pub fn op_setup_di_set_property(
     size: u32,
     flags: u32,
     is_iface: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = match dev_lookup_entry(st, set_h, data, is_iface) { .Ok(v) => move v, .Err(er) => return cm_setup_error(er) }
     if flags != 0u32 { return cm_setup_error(ERROR_INVALID_FLAGS) }
     let .Some(k) = guest_rd_devpropkey(key_va) else { return prop_setup_write(CR_INVALID_DATA) }
@@ -435,7 +436,7 @@ pub fn op_cm_set_devnode_property(
     buf_va: u64,
     size: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     let .Some(e) = cm_device(st, node) else { return CR_INVALID_DEVNODE }
     let .Some(k) = guest_rd_devpropkey(key_va) else { return CR_INVALID_DATA }
@@ -451,7 +452,7 @@ pub fn op_cm_set_device_interface_property(
     buf_va: u64,
     size: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     let .Ok(.Some(p)) = guest_opt_text(path_va, true) else { return CR_INVALID_POINTER }
     let .Some(e) = cm_interface_entry(st, p) else { return CR_NO_SUCH_DEVICE_INTERFACE }
@@ -468,7 +469,7 @@ pub fn op_cm_set_class_property(
     buf_va: u64,
     size: u32,
     flags: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags > 1u32 { return CR_INVALID_FLAG }
     let .Some(g) = guest_rd_guid(class_va) else { return CR_INVALID_POINTER }
     let .Some(k) = guest_rd_devpropkey(key_va) else { return CR_INVALID_DATA }
@@ -479,6 +480,7 @@ pub fn op_cm_set_class_property(
 priv fn prop_legacy_call(st: SetupApiBState, e: DevEntryKind, prop: u32, buf_va: u64, size: u32, ansi: bool) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if buf_va != 0u64 && size == 0u32 { return CR_INVALID_DATA }
     let bytes = match prop_read_input(buf_va, size) { .Ok(b) => move b, .Err(cr) => return cr }
@@ -493,7 +495,7 @@ pub fn op_setup_di_set_device_registry_property(
     buf_va: u64,
     size: u32,
     ansi: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let e = match dev_lookup_entry(st, set_h, data, false) { .Ok(v) => move v, .Err(er) => return cm_setup_error(er) }
     let cr = prop_legacy_call(st, e, prop, buf_va, size, ansi)
     if cr == CR_NO_SUCH_VALUE { return cm_setup_error(ERROR_INVALID_DATA) }
@@ -508,7 +510,7 @@ pub fn op_cm_set_devnode_registry_property(
     size: u32,
     flags: u32,
     ansi: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     let .Some(e) = cm_device(st, node) else { return CR_INVALID_DEVNODE }
     if prop == 0u32 { return CR_INVALID_PROPERTY }
@@ -613,6 +615,7 @@ priv fn prof_docked() -> Result<i32, u32> needs { SetupApiBHost } {
 pub fn op_setup_di_get_hw_profile_list(out: u64, cap: u32, req_va: u64, active_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if req_va == 0u64 || (out == 0u64 && cap != 0u32) { return cm_setup_error(ERROR_INVALID_PARAMETER) }
     let cur = match prof_current_id_win32() { .Ok(id) => id, .Err(e) => return cm_setup_error(e) }
@@ -645,7 +648,7 @@ pub fn op_setup_di_get_hw_profile_friendly_name(
     cap: u32,
     req_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     let real_id = if id == 0u32 {
         match prof_current_id_win32() { .Ok(v) => v, .Err(e) => return dev_finish(.Err(e)) }
     } else { id }
@@ -660,7 +663,7 @@ pub fn op_cm_get_hw_prof_flags(
     out: u64,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if flags != 0u32 { return CR_INVALID_FLAG }
     if !accessible(out, 4u64, true) || id_va == 0u64 { return CR_INVALID_POINTER }
     let .Ok(id_opt) = guest_opt_text(id_va, wide) else { return CR_INVALID_POINTER }
@@ -678,6 +681,7 @@ pub fn op_cm_get_hw_prof_flags(
 pub fn op_cm_is_dock_station_present(out: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     if !accessible(out, 4u64, true) { return CR_INVALID_POINTER }
     match prof_docked() {
@@ -692,6 +696,7 @@ pub fn op_cm_is_dock_station_present(out: u64) -> u32 needs {
 pub fn op_cm_get_hardware_profile_info(index: u32, out: u64, flags: u32, wide: bool) -> u32 needs {
     port_guest_mem.GuestMemSys,
     SetupApiBHost,
+    win32_rt_base.GuestIo,
 } {
     let w: u64 = if wide { 2u64 } else { 1u64 }
     let bytes = 8u64 + 80u64 * w
@@ -742,7 +747,7 @@ pub fn op_cm_set_hw_prof_flags(
     value: u32,
     flags: u32,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiBHost, win32_rt_base.GuestIo } {
     if (flags & not32(1u32)) != 0u32 { return CR_INVALID_FLAG }
     if (value & not32(CSCONFIGFLAG_BITS)) != 0u32 { return CR_INVALID_DATA }
     if id_va == 0u64 { return CR_INVALID_POINTER }

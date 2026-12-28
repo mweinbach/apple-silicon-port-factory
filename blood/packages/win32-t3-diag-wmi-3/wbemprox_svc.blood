@@ -29,7 +29,8 @@ priv fn wpx_create_enum(
 }
 
 priv fn wpx_enum_next_async(mut state: DiagWmi3State, this: u64, count: u32, sink: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 || sink == 0u64 { return WBEM_E_INVALID_PARAMETER }
     let .Some(en) = state.wbemprox.enums.remove(this) else { return WBEM_E_INVALID_PARAMETER }
@@ -60,7 +61,8 @@ priv fn wpx_enum_next_async(mut state: DiagWmi3State, this: u64, count: u32, sin
 }
 
 priv fn wpx_dispatch_enum(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -171,7 +173,8 @@ priv fn wpx_create_context(mut state: DiagWmi3State, move items: Vec<(str, WmiVa
 }
 
 priv fn wpx_dispatch_ctx(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -579,7 +582,7 @@ priv fn wpx_match_row_by_keys(rows: [WmiRow], keys: [(str, str)]) -> Option<WmiR
     .None
 }
 
-priv fn wpx_read_strict_bstr(path_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+priv fn wpx_read_strict_bstr(path_va: u64) -> Option<str> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if path_va == 0u64 { return .Some("") }
     let .Some(base) = checked_sub64(path_va, 4u64) else { return .None }
     let .Some(pfx) = safe_read_checked(base, 4u64) else { return .None }
@@ -668,7 +671,8 @@ priv fn wpx_exec_wql(state: DiagWmi3State, this: u64, query_str: str) -> Result<
 }
 
 priv fn wpx_svc_get_obj_wmi(mut state: DiagWmi3State, path_bstr: u64, flags: i32) -> (i32, u64) needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let allowed = (WBEM_FLAG_USE_AMENDED_QUALIFIERS | WBEM_FLAG_DIRECT_READ).cast_unsigned()
     if (flags.cast_unsigned() & (0xFFFF_FFFFu32 ^ allowed)) != 0u32 {
@@ -743,7 +747,7 @@ priv fn wpx_svc_get_object(
     flags: i32,
     pp_obj: u64,
     pp_res: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     if state.wbemprox.services.get_view(this) is .Some(svc) {
         if svc.ns == .Wmi {
             if ih_buffer(pp_obj, 8u64, true) is .Err(_) { return WBEM_E_INVALID_PARAMETER }
@@ -798,14 +802,16 @@ priv fn wpx_svc_get_object(
 }
 
 priv fn wpx_sink_status(mut state: DiagWmi3State, sink: u64, hr: i32) needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let args: [u64; 4] = [0u64, hr.cast_unsigned().to_u64(), 0u64, 0u64]
     let _ = com_call_raw(mut state, sink, 4u64, args)
 }
 
 priv fn wpx_svc_create_class_enum(mut state: DiagWmi3State, this: u64, sup_va: u64, pp_enum: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     guest_wr_null_out(pp_enum)
     if this == 0u64 || pp_enum == 0u64 { return WBEM_E_INVALID_PARAMETER }
@@ -826,7 +832,8 @@ priv fn wpx_svc_create_class_enum(mut state: DiagWmi3State, this: u64, sup_va: u
 }
 
 priv fn wpx_svc_create_inst_enum(mut state: DiagWmi3State, this: u64, filter_va: u64, pp_enum: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     guest_wr_null_out(pp_enum)
     if this == 0u64 || filter_va == 0u64 || pp_enum == 0u64 { return WBEM_E_INVALID_PARAMETER }
@@ -850,7 +857,8 @@ priv fn wpx_svc_create_inst_enum(mut state: DiagWmi3State, this: u64, filter_va:
 }
 
 priv fn wpx_svc_exec_query(mut state: DiagWmi3State, this: u64, lang_va: u64, query_va: u64, pp_enum: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     guest_wr_null_out(pp_enum)
     if this == 0u64 || lang_va == 0u64 || query_va == 0u64 || pp_enum == 0u64 { return WBEM_E_INVALID_PARAMETER }
@@ -866,7 +874,8 @@ priv fn wpx_svc_exec_query(mut state: DiagWmi3State, this: u64, lang_va: u64, qu
 }
 
 priv fn wpx_dispatch_svc(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -1057,7 +1066,8 @@ priv fn wpx_parse_net_resource(res: str) -> Result<(Option<str>, WmiNamespace), 
 }
 
 priv fn wp_create_wbem_locator(mut state: DiagWmi3State, riid: port_bytes.Guid, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
@@ -1077,7 +1087,8 @@ priv fn wp_create_wbem_locator(mut state: DiagWmi3State, riid: port_bytes.Guid, 
 }
 
 priv fn wpx_dispatch_loc(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -1130,7 +1141,8 @@ priv fn wpx_dispatch_loc(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u
 }
 
 priv fn wpx_dispatch_cf(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -1190,7 +1202,8 @@ priv fn wpx_dispatch_cf(mut state: DiagWmi3State, slot: u64, a: Win64Args) -> u6
 }
 
 priv fn wp_dll_get_class_object(mut state: DiagWmi3State, rclsid_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if ppv_va == 0u64 { return E_POINTER }
     guest_wr_null_out(ppv_va)
@@ -1217,7 +1230,8 @@ priv fn wp_dll_can_unload_now(state: DiagWmi3State) -> i32 {
 }
 
 priv fn dispatch_wbemprox_com(mut state: DiagWmi3State, s: u64, a: Win64Args) -> u64 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     if s < VT_WP_CS { return wpx_dispatch_cf(mut state, s - VT_WP_CF, a) }
     if s < VT_WP_QS { return wpx_dispatch_cs(mut state, s - VT_WP_CS, a) }

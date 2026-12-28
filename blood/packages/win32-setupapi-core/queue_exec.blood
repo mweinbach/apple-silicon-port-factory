@@ -43,7 +43,7 @@ priv fn media_split_parts(source: str) -> (str, str) {
     (str_slice_bytes(source, 0u64, end), str_slice_bytes(source, sep + 1u64, source.len()))
 }
 
-priv fn read_replacement_path(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+priv fn read_replacement_path(va: u64, wide: bool) -> Result<str, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let found_nul = false
     if wide {
         for i in 0u64..MAX_PATH_CHARS {
@@ -146,7 +146,7 @@ priv fn invoke_permit_callback(
     target: str,
     languages: u32,
     wide: bool,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if addr == 0u64 { return .Ok(false) }
     if !SetupApiCoreHost.is_valid_callback(addr) { return .Err(ERROR_INVALID_PARAMETER) }
     let src_b = encode_cb_str(source, wide)
@@ -179,7 +179,7 @@ priv fn compare_staged_target(
     src_st: HostFileStat,
     dst_st: HostFileStat,
     wide: bool,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let notify: u32 = 0u32
     let languages: u32 = 0u32
     let newer = (style & (SP_COPY_NEWER | SP_COPY_NEWER_ONLY | SP_COPY_FORCE_NEWER)) != 0u32
@@ -220,7 +220,7 @@ priv fn perform_copy(
     callback: u64,
     context: u64,
     wide: bool,
-) -> Result<(bool, bool), (u32, bool)> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<(bool, bool), (u32, bool)> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let style = entry.style
     if (style & ~0x11_F7FFu32) != 0u32 || entry.has_security {
         return .Err((ERROR_NOT_SUPPORTED, false))
@@ -357,7 +357,7 @@ priv fn commit_need_media(
     context: u64,
     entry: CopyOp,
     wide: bool,
-) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<Option<str>, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let parts = media_split_parts(entry.source)
     let dir_b = encode_cb_str(parts.0, wide)
     let file_b = encode_cb_str(parts.1, wide)
@@ -425,7 +425,7 @@ priv fn commit_apply_one(
     target_raw: str,
     copy_opt: Option<CopyOp>,
     wide: bool,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let target = SetupApiCoreHost.path_absolute(target_raw)
     if op == FILEOP_DELETE {
         let st = match host_stat_regular_mapped(target) {
@@ -474,7 +474,7 @@ priv fn commit_one_file(
     dest: str,
     copy_opt: Option<CopyOp>,
     wide: bool,
-) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<bool, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let start_msg: u32 = match op {
         FILEOP_DELETE => SPFILENOTIFY_STARTDELETE
         FILEOP_RENAME => SPFILENOTIFY_STARTRENAME
@@ -592,7 +592,7 @@ priv fn commit_run_subqueues(
     addr: u64,
     context: u64,
     wide: bool,
-) -> (u32, bool) needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> (u32, bool) needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if snap.deletes.len() == 0u64 && snap.renames.len() == 0u64 && snap.copies.len() == 0u64 {
         return (ERROR_SUCCESS, false)
     }
@@ -680,7 +680,7 @@ pub fn queue_commit_internal(
     callback: u64,
     context: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let slot = match queue_check_building(state, handle) {
         .Ok(s) => s
         .Err(e) => return e
@@ -711,7 +711,7 @@ pub fn api_setup_commit_file_queue(
     callback: u64,
     context: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let code = queue_commit_internal(mut state, owner, queue, callback, context, wide)
     set_err(code)
     if code == ERROR_SUCCESS { WIN32_TRUE } else { WIN32_FALSE }
@@ -726,7 +726,7 @@ priv fn define_install_copy(
     dest_va: u64,
     style: u32,
     wide: bool,
-) -> Result<CopyOp, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<CopyOp, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let root: str = if (style & SP_COPY_SOURCE_ABSOLUTE) != 0u32 || root_va == 0u64 {
         ""
     } else {
@@ -826,7 +826,7 @@ pub fn api_setup_install_file(
     variant: InstallFileVariant,
     in_use_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let has_in_use = variant == .Extended
     if has_in_use && !mem_accessible(in_use_va, 4u64, true) {
         set_err(ERROR_INVALID_PARAMETER)
@@ -868,7 +868,7 @@ priv fn scan_notify(
     copy: CopyOp,
     present: bool,
     wide: bool,
-) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let tgt_b = encode_cb_str(copy.target, wide)
     let src_b = encode_cb_str(copy.source, wide)
     let total = 32u64 + tgt_b.len() + 8u64 + src_b.len() + 8u64
@@ -987,7 +987,7 @@ pub fn api_setup_scan_file_queue(
     context: u64,
     out_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let slot = match queue_lookup_slot(state, handle) {
         .Ok(s) => s
         .Err(e) => {

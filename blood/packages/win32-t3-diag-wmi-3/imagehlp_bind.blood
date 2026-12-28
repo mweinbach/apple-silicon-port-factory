@@ -654,7 +654,7 @@ priv fn bind_walk_visit(
     bytes: [u8],
     l: IhLayout,
     mut stage: Option<Vec<u8>>,
-) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> Result<Option<Vec<u8>>, u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     let machine = match ih_layout_machine(l, bytes) {
         .Ok(m) => m
         .Err(e) => return .Err(e)
@@ -809,7 +809,7 @@ priv fn ih_bind_impl(
     paths_va: u64,
     symbols_va: u64,
     callback: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     let valid_mask = BIND_NO_BOUND_IMPORTS | BIND_NO_UPDATE | BIND_ALL_IMAGES | BIND_CACHE_IMPORT_DLLS | BIND_REPORT_64BIT_VA
     if (flags & (0xFFFF_FFFFu32 ^ valid_mask)) != 0u32 { return .Err(ERROR_INVALID_FLAGS) }
     if callback != 0u64 && !ih_callback_ok(callback) { return .Err(ERROR_INVALID_PARAMETER) }
@@ -946,12 +946,13 @@ priv fn ih_bind_image_ex(
     paths_va: u64,
     symbols_va: u64,
     callback: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, DiagWmi3Host, win32_rt_base.GuestIo } {
     ih_finish(ih_bind_impl(mut state, flags, image_va, paths_va, symbols_va, callback))
 }
 
 priv fn ih_bind_image(mut state: DiagWmi3State, image_va: u64, paths_va: u64, symbols_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, DiagWmi3Host
+    port_guest_mem.GuestMemSys, DiagWmi3Host,
+    win32_rt_base.GuestIo
 } {
     ih_bind_image_ex(mut state, 0u32, image_va, paths_va, symbols_va, 0u64)
 }

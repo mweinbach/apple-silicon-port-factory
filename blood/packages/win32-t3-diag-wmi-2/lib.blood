@@ -117,7 +117,7 @@ pub fn DiagWmi2State.with_dispatch_base(
             fail .Memory(e)
         }
     }
-    guest_zero(data_va, 16u64)
+    port_guest_mem.GuestMemSys.zero(data_va, 16u64)
 
     let heap = try {
         win32_rt_base.GuestHeap.create(0u32, page_sz, 0u64)?
@@ -166,7 +166,9 @@ pub fn DiagWmi2State.set_kernel32_handle(
     h_kernel32: u64,
 ) needs { port_guest_mem.GuestMemSys } {
     if !state.destroyed && state.data_page_va != 0u64 {
-        guest_wr_u64(state.data_page_va + DATA_OFF_KERNEL32, h_kernel32)
+        provide { win32_rt_base.GuestIo.Direct } {
+            guest_wr_u64(state.data_page_va + DATA_OFF_KERNEL32, h_kernel32)
+        }
     }
 }
 
@@ -323,7 +325,7 @@ priv fn alloc_wmi_face(
     mut state: DiagWmi2State,
     iface: u32,
     id: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let face_va = priv_heap_alloc_zero(mut state, 8u64)
     if face_va == 0u64 { return 0u64 }
     guest_wr_u64(face_va, vtbl_va(state, iface))

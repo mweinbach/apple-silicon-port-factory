@@ -78,7 +78,7 @@ priv fn has_nul_byte(s: str) -> bool {
 pub fn runonce_stage(
     state: SetupApiCoreState,
     entries: [(str, str)],
-) -> Result<(Vec<RunOnceOwned>, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> Result<(Vec<RunOnceOwned>, u64), u32> needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let staged: Vec<RunOnceOwned> = Vec.new()
     let staged_bytes: u64 = 0u64
     for i in 0u64..entries.len() {
@@ -149,7 +149,7 @@ pub fn runonce_publish(
     mut state: SetupApiCoreState,
     staged: Vec<RunOnceOwned>,
     staged_bytes: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if staged.len() == 0u64 { return ERROR_SUCCESS }
     if state.runonce_nodes.len() > 0u64 {
         let tail_va = state.runonce_nodes[state.runonce_nodes.len() - 1u64].node_va
@@ -173,7 +173,7 @@ pub fn api_query_registry_value(
     out_va: u64,
     kind_va: u64,
     bytes_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || bytes_va == 0u64 {
         return ERROR_INVALID_PARAMETER.cast_signed()
     }
@@ -215,7 +215,7 @@ pub fn api_query_registry_value(
 pub fn api_file_exists(
     name_va: u64,
     find_data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(name) = guest_read_str(name_va, true) else {
         set_err(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
@@ -244,7 +244,7 @@ pub fn api_open_and_map_file_for_read(
     file_va: u64,
     section_va: u64,
     buf_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || size_va == 0u64 || file_va == 0u64 || section_va == 0u64 || buf_va == 0u64 {
         return ERROR_INVALID_PARAMETER
     }
@@ -291,7 +291,7 @@ pub fn api_unmap_and_close_file(
 pub fn api_retreive_file_security(
     name_va: u64,
     out_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !mem_accessible(out_va, 8u64, true) {
         return ERROR_INVALID_PARAMETER
     }
@@ -318,7 +318,7 @@ pub fn api_retreive_file_security(
 pub fn api_stamp_file_security(
     name_va: u64,
     sd_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || sd_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(name) = guest_read_str(name_va, true) else { return ERROR_INVALID_PARAMETER }
     match (try SetupApiCoreHost.set_file_security(name, DESCRIPTOR_PARTS, sd_va)) {
@@ -330,7 +330,7 @@ pub fn api_stamp_file_security(
 /// `TakeOwnershipOfFile`.
 pub fn api_take_ownership_of_file(
     name_va: u64,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return ERROR_INVALID_PARAMETER }
     let .Some(name) = guest_read_str(name_va, true) else { return ERROR_INVALID_PARAMETER }
     match (try SetupApiCoreHost.take_ownership_file(name)) {
@@ -345,7 +345,7 @@ pub fn api_setup_install_catalog(
     selected_va: u64,
     output_va: u64,
     wide: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let unit: u64 = if wide { 2u64 } else { 1u64 }
     if output_va != 0u64 && !mem_accessible(output_va, MAX_PATH_CHARS * unit, true) {
         return ERROR_INVALID_PARAMETER
@@ -384,7 +384,7 @@ pub fn api_setup_di_class_guids_from_name(
     capacity: u32,
     required_va: u64,
     wide: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, SetupApiCoreHost, win32_rt_base.GuestIo } {
     let .Some(name) = guest_read_str(name_va, wide) else {
         set_err(ERROR_INVALID_PARAMETER)
         return WIN32_FALSE
