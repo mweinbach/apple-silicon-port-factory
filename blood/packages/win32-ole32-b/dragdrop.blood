@@ -46,22 +46,22 @@ priv fn pack_point(x: i32, y: i32) -> u64 {
     x.cast_unsigned().to_u64() | (y.cast_unsigned().to_u64() << 32u64)
 }
 
-priv fn dd_call_ret(mut state: Ole32BState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dd_call_ret(mut state: Ole32BState, obj: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if com_method_va(state, obj, slot).is_err() { return E_NOTIMPL }
     com_call4(mut state, obj, slot, a1, a2, a3, a4)
 }
 
-priv fn dd_feedback(mut state: Ole32BState, d: DragCtx) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dd_feedback(mut state: Ole32BState, d: DragCtx) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if d.target == 0u64 {
         guest_wr_u32(d.effect_va, DROPEFFECT_NONE)
     }
-    let eff = port_guest_mem.GuestMemSys.rd_u32(d.effect_va)
+    let eff = rd_u32_raw(d.effect_va)
     if dd_call_ret(mut state, d.source, DD_SLOT_GIVE_FEEDBACK, eff.to_u64(), 0u64, 0u64, 0u64) == DRAGDROP_S_USEDEFAULTCURSORS {
         Ole32BHost.drag_set_default_cursor(eff)
     }
 }
 
-priv fn dd_leave(mut state: Ole32BState, mut d: DragCtx) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dd_leave(mut state: Ole32BState, mut d: DragCtx) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let hwnd = d.target
     d.target = 0u64
     if hwnd == 0u64 { return }
@@ -70,19 +70,19 @@ priv fn dd_leave(mut state: Ole32BState, mut d: DragCtx) needs { port_guest_mem.
     }
 }
 
-priv fn dd_target_effect(mut state: Ole32BState, d: DragCtx, tgt: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dd_target_effect(mut state: Ole32BState, d: DragCtx, tgt: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     guest_wr_u32(d.effect_va, d.allowed)
     let hr = if slot == DD_SLOT_DRAG_OVER {
         dd_call_ret(mut state, tgt, slot, d.keys.to_u64(), d.point, d.effect_va, 0u64)
     } else {
         dd_call_ret(mut state, tgt, slot, d.data, d.keys.to_u64(), d.point, d.effect_va)
     }
-    let cur = port_guest_mem.GuestMemSys.rd_u32(d.effect_va)
+    let cur = rd_u32_raw(d.effect_va)
     guest_wr_u32(d.effect_va, cur & d.allowed)
     hr
 }
 
-priv fn dd_enter(mut state: Ole32BState, mut d: DragCtx, hit: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dd_enter(mut state: Ole32BState, mut d: DragCtx, hit: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     d.hit = hit
     let hwnd = hit
     for _ in 0u64..64u64 {
@@ -105,7 +105,7 @@ priv fn dd_enter(mut state: Ole32BState, mut d: DragCtx, hit: u64) -> Result<(),
     .Ok(())
 }
 
-priv fn dd_update(mut state: Ole32BState, mut d: DragCtx, px: i32, py: i32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dd_update(mut state: Ole32BState, mut d: DragCtx, px: i32, py: i32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     d.keys = Ole32BHost.drag_key_state()
     d.point = pack_point(px, py)
     let hit = Ole32BHost.drag_window_from_point(px, py)
@@ -140,7 +140,7 @@ priv fn is_drag_mouse_msg(m: u32) -> bool {
         || m == WM_MBUTTONDOWN || m == WM_MBUTTONUP
 }
 
-priv fn dd_run(mut state: Ole32BState, mut d: DragCtx, tracker: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dd_run(mut state: Ole32BState, mut d: DragCtx, tracker: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     while true {
         if !Ole32BHost.drag_has_capture(tracker) { return DRAGDROP_S_CANCEL }
         let msg = Ole32BHost.drag_get_message()
@@ -177,7 +177,7 @@ priv fn ole_do_drag_drop(
     source_va: u64,
     allowed: u32,
     effect_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !Ole32BHost.ole_initialized() { return CO_E_NOTINITIALIZED }
     if data_va == 0u64 || source_va == 0u64 || !writable_ptr(effect_va, 4u64) {
         return E_INVALIDARG
@@ -197,7 +197,7 @@ priv fn ole_do_drag_drop(
     }
     let status = dd_run(mut state, mut drag, tracker)
     Ole32BHost.drag_release_capture(tracker)
-    let result = if status == DRAGDROP_S_DROP && drag.target != 0u64 && port_guest_mem.GuestMemSys.rd_u32(effect_va) != DROPEFFECT_NONE {
+    let result = if status == DRAGDROP_S_DROP && drag.target != 0u64 && rd_u32_raw(effect_va) != DROPEFFECT_NONE {
         match Ole32BHost.drag_query_target(drag.target) {
             .SameThread(tgt) => {
                 let hr = dd_target_effect(mut state, drag, tgt, DD_SLOT_DROP)

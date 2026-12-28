@@ -34,7 +34,7 @@ priv struct MultiValuesObj {
 priv fn extract_pv_elements(
     mut state: PropsysBState,
     src_va: u64,
-) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if validate_propvariant(state, src_va, 0u32) is .Err(hr) { return .Err(hr) }
     let vt = pv_vt(src_va)
     if vt == VT_EMPTY || vt == VT_NULL { return .Ok([]) }
@@ -94,7 +94,7 @@ priv fn extract_pv_elements(
 priv fn pack_pv_elements(
     mut state: PropsysBState,
     items: [u32],
-) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if items.is_empty() { return .Ok([0u8; 24]) }
     if items.len() > MAX_MULTI_VALUES { return .Err(E_OUTOFMEMORY) }
     let .Some(first_raw) = pv_cell_bytes(state, items[0u64]) else { return .Err(E_INVALIDARG) }
@@ -198,7 +198,7 @@ priv fn cells_equal_ci(
     mut state: PropsysBState,
     a_id: u32,
     b_id: u32,
-) -> bool needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> bool needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(a) = pv_cell_bytes(state, a_id) else { return false }
     let .Some(b) = pv_cell_bytes(state, b_id) else { return false }
     safe_pv_compare_raw(mut state, a, b, 0i32, PVCF_USESTRCMPI) == 0i32
@@ -209,7 +209,7 @@ priv fn cell_total_cmp(
     a_id: u32,
     b_id: u32,
     flags: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let a = pv_cell_bytes(state, a_id) ?? [0u8; 24]
     let b = pv_cell_bytes(state, b_id) ?? [0u8; 24]
     safe_pv_total_cmp_raw(mut state, a, b, flags)
@@ -220,7 +220,7 @@ priv fn sort_pv_cells_stable(
     mut state: PropsysBState,
     move items: Vec<u32>,
     flags: i32,
-) -> Vec<u32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Vec<u32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let n = items.len()
     if n <= 1u64 { return move items }
     let width: u64 = 1u64
@@ -298,7 +298,7 @@ priv fn pval_add_ref(mut state: PropsysBState, id: u32) -> u32 {
 priv fn pval_release(
     mut state: PropsysBState,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.prop_values.remove(id) else { return 0u32 }
     if o.retired {
         state.prop_values.insert(id, move o)
@@ -329,7 +329,7 @@ priv fn pval_qi_iid(
     id: u32,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_VALUE && iid != IID_IPROPERTY_VALUE_IMPL {
         return E_NOINTERFACE
     }
@@ -346,7 +346,7 @@ priv fn dispatch_prop_value(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !p163_writable(a2, 8u64) { return hr_ret(E_POINTER) }
@@ -486,7 +486,7 @@ priv fn create_property_value_obj(
     key: PropertyKey,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if state.live_prop_values >= MAX_LIVE_OBJECTS { return E_OUTOFMEMORY }
     let copied = match safe_pv_copy_raw(mut state, pv_va) {
         .Ok(r) => r
@@ -556,7 +556,7 @@ priv fn mval_add_ref(mut state: PropsysBState, id: u32) -> u32 {
 priv fn mval_release(
     mut state: PropsysBState,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.multi_values.remove(id) else { return 0u32 }
     if o.retired {
         state.multi_values.insert(id, move o)
@@ -586,7 +586,7 @@ priv fn mval_qi_iid(
     id: u32,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if iid != IID_IUNKNOWN && iid != IID_IPROPERTY_VALUE && iid != IID_IPROPERTY_VALUE_IMPL
         && iid != IID_IMULTIPLE_VALUES
     {
@@ -622,7 +622,7 @@ priv fn mval_merge_elements(
     id: u32,
     insert_at: Option<u64>,
     move elems: Vec<u32>,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     for _ in 0u32..MAX_OPTIMISTIC_RETRIES {
         let .Some((next, ver)) = mval_snapshot(mut state, id) else {
             pv_cell_release_all(mut state, elems)
@@ -699,7 +699,7 @@ priv fn dispatch_multi_values(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !p163_writable(a2, 8u64) { return hr_ret(E_POINTER) }
@@ -1026,7 +1026,7 @@ priv fn create_multiple_values_obj(
     key: PropertyKey,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if state.live_multi_values >= MAX_LIVE_OBJECTS {
         pv_cell_release_all(mut state, items)
         return E_OUTOFMEMORY
@@ -1057,7 +1057,7 @@ priv fn create_value_object_for_key(
     key: PropertyKey,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let is_multi = false
     let dr = PropsysBHost.ps_get_property_description(key, IID_IPROPERTY_DESCRIPTION)
     if dr.hr >= 0i32 && p163_method_target(state, dr.ptr, 2u64).is_some() {

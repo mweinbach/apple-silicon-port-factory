@@ -134,6 +134,7 @@ priv fn me_free(mut e: MockEnv, va: u64) needs { port_guest_mem.GuestMemSys } {
 
 priv fn me_bstr_bytes(mut e: MockEnv, src: u64, len_b: u32) -> u64 needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let n = len_b.to_u64()
     let base = me_alloc(mut e, 4u64 + n + 2u64, true)
@@ -145,7 +146,7 @@ priv fn me_bstr_bytes(mut e: MockEnv, src: u64, len_b: u32) -> u64 needs {
     base + 4u64
 }
 
-priv fn me_bstr_str(mut e: MockEnv, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn me_bstr_str(mut e: MockEnv, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le(s)
     let tmp = me_alloc(mut e, raw.len() + 2u64, true)
     guest_write_bytes(tmp, raw)
@@ -158,7 +159,7 @@ priv fn me_bstr_free(mut e: MockEnv, bstr: u64) needs { port_guest_mem.GuestMemS
     if bstr >= 4u64 { me_free(mut e, bstr - 4u64) }
 }
 
-priv fn me_sa_destroy(mut e: MockEnv, psa: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn me_sa_destroy(mut e: MockEnv, psa: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if psa == 0u64 { return S_OK }
     if rd_u32(psa + 8u64) != 0u32 { return -0x7FFD_FFF3 }
     let data = rd_u64(psa + 16u64)
@@ -179,7 +180,7 @@ priv fn me_sa_elem_size(vt: u16) -> u32 {
     }
 }
 
-priv fn me_var_clear(mut e: MockEnv, va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn me_var_clear(mut e: MockEnv, va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return E_INVALIDARG }
     let vt = rd_u16(va)
     if vt == VT_BSTR {
@@ -194,6 +195,7 @@ priv fn me_var_clear(mut e: MockEnv, va: u64) -> i32 needs { port_guest_mem.Gues
 
 priv fn me_var_copy(mut e: MockEnv, dst: u64, src: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     if dst == 0u64 || src == 0u64 { return E_INVALIDARG }
     if dst == src { return S_OK }
@@ -217,6 +219,7 @@ priv fn me_var_copy(mut e: MockEnv, dst: u64, src: u64) -> i32 needs {
 
 priv fn me_var_copy_ind(mut e: MockEnv, dst: u64, src: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let vt = rd_u16(src)
     if (vt & VT_BYREF) == 0u16 { return me_var_copy(mut e, dst, src) }
@@ -329,6 +332,7 @@ priv fn me_reg_del(mut tbl: Map<str, Map<str, str>>, subkey: str) -> bool {
 
 priv layer MockHost(move env: std.sync.Shared<std.sync.Mutex<MockEnv>>): Oleaut32AHost needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     defer release_mock_env(move env)
 
@@ -653,7 +657,7 @@ priv layer MockHost(move env: std.sync.Shared<std.sync.Mutex<MockEnv>>): Oleaut3
     fn acp_units_to_mb(_units: [u16]) -> HostAcpEncode { .UseDefault }
 }
 
-priv fn t_wstr(mut st: Oleaut32AState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_wstr(mut st: Oleaut32AState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let .Some(va) = heap_alloc(mut st, raw.len(), false) else {
         assert false
@@ -663,7 +667,7 @@ priv fn t_wstr(mut st: Oleaut32AState, s: str) -> u64 needs { port_guest_mem.Gue
     va
 }
 
-priv fn t_bstr_read_free(bstr: u64) -> str needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+priv fn t_bstr_read_free(bstr: u64) -> str needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if bstr == 0u64 { return "" }
     let s = match guest_text(bstr) {
         .Ok(v) => move v
@@ -676,6 +680,7 @@ priv fn t_bstr_read_free(bstr: u64) -> str needs { port_guest_mem.GuestMemSys, O
 priv fn t_com(mut st: Oleaut32AState, obj: u64, slot: u64, args: [u64]) -> u64 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let vtbl = rd_u64(obj)
     let tok = rd_u64(vtbl + slot * 8u64)
@@ -709,6 +714,7 @@ priv fn t_com(mut st: Oleaut32AState, obj: u64, slot: u64, args: [u64]) -> u64 n
 priv fn t_com_hr(mut st: Oleaut32AState, obj: u64, slot: u64, args: [u64]) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     low_i32(t_com(mut st, obj, slot, args))
 }
@@ -734,7 +740,7 @@ priv fn add_simple_var(
     ty: TypeDesc,
     val: u64,
     name: str,
-) needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let .Some(vd) = heap_alloc(mut st, VARDESC_SIZE, true) else { assert false; return }
     wr_var_desc(vd, VarDesc {
         id, schema_va: 0u64, value: val,
@@ -749,7 +755,7 @@ priv fn add_simple_var(
 }
 
 test "CreateTypeLib2 MSFT round-trip, delete compaction, cache, and metadata" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let env = mock_env_new()
         defer release_mock_env(move env)
         defer close_mock_env(env)
@@ -995,7 +1001,7 @@ test "CreateTypeLib2 MSFT round-trip, delete compaction, cache, and metadata" {
 }
 
 test "CreateTypeLib SLTG round-trip and registry lifecycle" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let env = mock_env_new()
         defer release_mock_env(move env)
         defer close_mock_env(env)
@@ -1059,7 +1065,7 @@ test "CreateTypeLib SLTG round-trip and registry lifecycle" {
 }
 
 test "CreateDispTypeInfo, CreateStdDispatch, imports, and IRecordInfo" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let env = mock_env_new()
         defer release_mock_env(move env)
         defer close_mock_env(env)
@@ -1288,7 +1294,7 @@ test "CreateDispTypeInfo, CreateStdDispatch, imports, and IRecordInfo" {
 }
 
 test "cross-library AddRefTypeInfo, circularity, GetRecordInfoFromGuids, and DISP_E_EXCEPTION" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let env = mock_env_new()
         defer release_mock_env(move env)
         defer close_mock_env(env)

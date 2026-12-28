@@ -34,7 +34,7 @@ priv fn pp_pin(mut state: PropsysBState, id: u32) -> bool {
 priv fn pp_unpin(
     mut state: PropsysBState,
     id: u32,
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.prop_providers.remove(id) else { return }
     if o.pins > 0u32 { o.pins -= 1u32 }
     if o.retired && o.pins == 0u32 {
@@ -66,7 +66,7 @@ priv fn pp_add_ref(mut state: PropsysBState, id: u32) -> u32 {
 priv fn pp_release(
     mut state: PropsysBState,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.prop_providers.remove(id) else { return 0u32 }
     if o.retired {
         state.prop_providers.insert(id, move o)
@@ -114,7 +114,7 @@ priv fn pp_is_retired(state: PropsysBState, id: u32) -> bool {
 priv fn pp_get_or_create_ftm(
     mut state: PropsysBState,
     id: u32,
-) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(u64, u64), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.prop_providers.get_view(id) else { return .Err(E_INVALIDARG) }
     if o.retired { return .Err(E_INVALIDARG) }
     let base = o.base_va
@@ -150,7 +150,7 @@ priv fn pp_qi_iid(
     id: u32,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if iid == IID_IMARSHAL {
         let (_, ftm_va) = match pp_get_or_create_ftm(mut state, id) {
             .Ok(t) => t
@@ -206,7 +206,7 @@ priv fn pp_iunknown(
     this_va: u64,
     a1: u64,
     a2: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         if !p163_writable(a2, 8u64) { return .Some(hr_ret(E_POINTER)) }
         guest_wr_u64(a2, 0u64)
@@ -233,7 +233,7 @@ priv fn pp_iunknown(
 priv fn clear_untrusted_pv(
     mut state: PropsysBState,
     pv_va: u64,
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if validate_propvariant(state, pv_va, 0u32).is_ok() {
         safe_pv_clear_va(mut state, pv_va)
     } else {
@@ -248,7 +248,7 @@ priv fn pp_get_value_internal(
     pv_out_va: u64,
     f_append: i32,
     ppsz_path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if !cb_enter(mut state) { return E_FAIL }
     let (_, del_va, cache_va) = match pp_snapshot(state, id) {
         .Ok(t) => t
@@ -453,7 +453,7 @@ priv fn pp_query_delegate_iface(
     mut state: PropsysBState,
     id: u32,
     iid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let (_, del_va, _) = match pp_snapshot(state, id) {
         .Ok(t) => t
         .Err(hr) => return .Err(hr)
@@ -466,7 +466,7 @@ priv fn dispatch_pp_prov(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if pp_iunknown(mut state, slot, 0u32, this_va, a1, a2) is .Some(v) { return v }
     match slot {
         3u64 => {
@@ -584,7 +584,7 @@ priv fn pp_set_value_impl(
     id: u32,
     pk: PropertyKey,
     pv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let copied = match safe_pv_copy_raw(mut state, pv_va) {
         .Ok(r) => r
         .Err(hr) => return hr
@@ -652,7 +652,7 @@ priv fn dispatch_pp_named(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if pp_iunknown(mut state, slot, 1u32, this_va, a1, a2) is .Some(v) { return v }
     match slot {
         3u64 => {
@@ -816,7 +816,7 @@ priv fn dispatch_pp_aux(
     face: u32,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64, a4: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if pp_iunknown(mut state, slot, face, this_va, a1, a2) is .Some(v) { return v }
     match face {
         2u32 => {
@@ -1064,7 +1064,7 @@ priv fn propsys_ordinal_400_iid(
     punk_delegate: u64,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if p163_method_target(state, punk_delegate, 0u64).is_none() { return E_INVALIDARG }
     if !cb_enter(mut state) { return E_FAIL }
     let store = match p163_qi(mut state, punk_delegate, IID_IPROPERTY_STORE) {
@@ -1114,7 +1114,7 @@ pub fn propsys_ordinal_400(
     punk_delegate: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if !p163_writable(ppv_va, 8u64) { return E_POINTER }
     guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = read_guid_checked(riid_va) else { return E_INVALIDARG }

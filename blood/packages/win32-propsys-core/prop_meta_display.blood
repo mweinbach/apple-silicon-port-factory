@@ -162,27 +162,27 @@ priv fn meta_sort(d: PropDesc) -> u32 {
     }
 }
 
-priv fn meta_wr_u32(out_va: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn meta_wr_u32(out_va: u64, val: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u32(out_va, val)
     S_OK
 }
 
-priv fn meta_wr_text(out_va: u64, text: str) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn meta_wr_text(out_va: u64, text: str) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let ptr = alloc_cotask_wide(text)
     let _ = guest_wr_u64(out_va, ptr)
     if ptr == 0u64 { E_OUTOFMEMORY } else { S_OK }
 }
 
-priv fn desc_display_name(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn desc_display_name(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let nm = match prop_column_label(d) { .Some(l) => move l, .None => d.canonical_name.clone() }
     meta_wr_text(out_va, nm)
 }
 
-priv fn desc_edit_invitation(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn desc_edit_invitation(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
@@ -190,18 +190,18 @@ priv fn desc_edit_invitation(s: PropsysCoreState, this_va: u64, out_va: u64) -> 
     match inv { .Some(t) => meta_wr_text(out_va, t), .None => TYPE_E_ELEMENTNOTFOUND }
 }
 
-priv fn desc_column_width(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_column_width(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let w = match d.meta { .Some(m) => m.width, .None => 20u32 }
     meta_wr_u32(out_va, w)
 }
 
-priv fn desc_display_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_display_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     meta_wr_u32(out_va, meta_display_kind(d).cast_unsigned())
 }
 
-priv fn desc_column_state(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_column_state(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, vf)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let st: u32 = match meta_display_kind(d) {
         1i32 => 2u32
@@ -214,12 +214,12 @@ priv fn desc_column_state(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32
     meta_wr_u32(out_va, st)
 }
 
-priv fn desc_grouping_range(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_grouping_range(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     meta_wr_u32(out_va, meta_grouping(d))
 }
 
-priv fn desc_relative_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_relative_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     meta_wr_u32(out_va, meta_relative(d))
 }
@@ -231,7 +231,7 @@ priv fn desc_relative_desc(
     right_va: u64,
     first_va: u64,
     second_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     write_null_out(first_va)
     write_null_out(second_va)
     if left_va == 0u64 || right_va == 0u64 || first_va == 0u64 || second_va == 0u64 { return E_POINTER }
@@ -258,12 +258,12 @@ priv fn desc_relative_desc(
     hr2
 }
 
-priv fn desc_sort_desc(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_sort_desc(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     meta_wr_u32(out_va, meta_sort(d))
 }
 
-priv fn desc_sort_label(s: PropsysCoreState, this_va: u64, descending: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn desc_sort_label(s: PropsysCoreState, this_va: u64, descending: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let (asc, dsc): (str, str) = match meta_sort(d) {
         1u32 => ("A on top", "Z on top")
@@ -275,7 +275,7 @@ priv fn desc_sort_label(s: PropsysCoreState, this_va: u64, descending: i32, out_
     meta_wr_text(out_va, if descending == FALSE_BOOL { asc } else { dsc })
 }
 
-priv fn desc_aggregation(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_aggregation(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let agg: u32 = match d.meta {
         .Some(m) => m.aggregate
@@ -289,7 +289,7 @@ priv fn desc_aggregation(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 
     meta_wr_u32(out_va, agg)
 }
 
-priv fn desc_condition(s: PropsysCoreState, this_va: u64, kind_va: u64, op_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_condition(s: PropsysCoreState, this_va: u64, kind_va: u64, op_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if kind_va == 0u64 || op_va == 0u64 { return E_POINTER }
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let cond_opt: Option<u32> = match d.meta { .Some(m) => m.condition, .None => .None }
@@ -314,12 +314,12 @@ priv fn desc_condition(s: PropsysCoreState, this_va: u64, kind_va: u64, op_va: u
     S_OK
 }
 
-priv fn desc_search_info(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_search_info(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     meta_wr_u32(out_va, meta_search_flags(d))
 }
 
-priv fn desc_column_index(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_column_index(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let idx: u32 = match d.meta {
         .Some(m) => m.column_index
@@ -328,7 +328,7 @@ priv fn desc_column_index(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32
     meta_wr_u32(out_va, idx)
 }
 
-priv fn desc_max_size(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_max_size(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let ms = match d.meta { .Some(m) => m.max_size, .None => 512u32 }
     meta_wr_u32(out_va, ms)
@@ -405,7 +405,7 @@ priv fn apply_reading_order(move units: Vec<u16>) -> Vec<u16> needs { PropsysCor
     units
 }
 
-priv fn format_date_text(mut s: PropsysCoreState, value_va: u64, flags: i32) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn format_date_text(mut s: PropsysCoreState, value_va: u64, flags: i32) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let empty: Vec<u16> = Vec.new()
     let ft_tmp = alloc_temp(mut s, 8u64)
     if ft_tmp == 0u64 { return (E_OUTOFMEMORY, move empty) }
@@ -507,7 +507,7 @@ priv fn apply_date_flags(flags: i32, ds: DateStyle, ts: TimeStyle) -> i32 {
     eff
 }
 
-priv fn format_month_text(mut s: PropsysCoreState, value_va: u64, include_year: bool) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn format_month_text(mut s: PropsysCoreState, value_va: u64, include_year: bool) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (hr, nv) = propvar_convert_number(mut s, value_va, 32u32, true)
     if hr < 0i32 { return (hr, Vec.new()) }
     let nu = sm_to_i64(nv).to_i32().cast_unsigned()
@@ -544,7 +544,7 @@ priv fn format_thousandths(n: u32) -> str {
     (try b.to_str()).ok() ?? ""
 }
 
-priv fn format_number_text(mut s: PropsysCoreState, value_va: u64, mode: DisplayFormat) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn format_number_text(mut s: PropsysCoreState, value_va: u64, mode: DisplayFormat) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (hr, nv) = propvar_convert_number(mut s, value_va, 32u32, false)
     if hr < 0i32 { return (hr, Vec.new()) }
     let n = nv.mag.to_u32()
@@ -567,7 +567,7 @@ priv fn display_as_text(
     desc: PropDesc,
     value_va: u64,
     flags: i32,
-) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, Vec<u16>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let vt = pv_vt(value_va)
     if vt == VT_EMPTY { return (S_OK, Vec.new()) }
     let mask = 0xFFFFu16 ^ VT_TYPEMASK
@@ -677,7 +677,7 @@ priv fn display_format_alloc(
     value_va: u64,
     flags: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let time_mask = PDFF_SHORTTIME | PDFF_LONGTIME | PDFF_HIDETIME

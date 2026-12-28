@@ -27,7 +27,7 @@ priv fn active_rot() -> Result<u64, i32> needs { Oleaut32BHost } {
 priv fn active_item_moniker(
     mut state: Oleaut32BState,
     clsid_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if clsid_va == 0u64 || !is_accessible(clsid_va, 16u64, false) {
         return .Err(E_INVALIDARG)
     }
@@ -52,7 +52,7 @@ pub fn register_active_object(
     clsid_va: u64,
     flags: u32,
     cookie_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let item = match active_item_moniker(mut state, clsid_va) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -79,7 +79,7 @@ pub fn revoke_active_object(
     mut state: Oleaut32BState,
     cookie: u32,
     _reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let table = match active_rot() {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -98,9 +98,9 @@ pub fn get_active_object(
     clsid_va: u64,
     _reserved: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, 0u64)
+    wr_u64_raw(out_va, 0u64)
     let item = match active_item_moniker(mut state, clsid_va) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -132,13 +132,14 @@ priv const PIC_MAX_PATH_UNITS: u64 = 32767u64
 priv const PIC_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 priv fn pic_stat_size(mut state: Oleaut32BState, stream_va: u64) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Ok(st) = (try state.heap.alloc(0u32, 80u64)) else { return .Err(E_OUTOFMEMORY) }
     let _ = guest_zero(st, 80u64)
     let args: [u64; 3] = [st, 1u64, 0u64]
     let hr = com_call_hr(mut state, stream_va, 12u64, args)
-    let sz = port_guest_mem.GuestMemSys.rd_u64(st + 16u64)
+    let sz = rd_u64_raw(st + 16u64)
     free_scratch(mut state, st)
     if hr < 0i32 { .Err(hr) } else { .Ok(sz) }
 }
@@ -153,7 +154,7 @@ pub fn ole_load_picture_ex(
     height: u32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     if stream_va == 0u64 || iid_va == 0u64 { return E_POINTER }
@@ -176,7 +177,7 @@ priv fn pic_load_local(
     height: u32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let hr = match pic_stat_size(mut state, stream_va) {
         .Ok(n) => {
             if n > PIC_MAX_BYTES {
@@ -199,11 +200,11 @@ priv fn pic_has_colon_after_2(units: [u16]) -> bool {
     false
 }
 
-priv fn pic_read_path_units(va: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys } {
+priv fn pic_read_path_units(va: u64) -> Vec<u16> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let out: Vec<u16> = Vec.new()
     let i: u64 = 0u64
     while i < PIC_MAX_PATH_UNITS {
-        let u = port_guest_mem.GuestMemSys.rd_u16(va + i * 2u64)
+        let u = rd_u16_raw(va + i * 2u64)
         if u == 0u16 { break }
         out.push(u)
         i += 1u64
@@ -218,7 +219,7 @@ pub fn ole_load_picture_file_ex(
     height: u32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 || out_va == 0u64 { return E_POINTER }
     if (guest_rd_u16(var_va) ?? 0u16) != VT_BSTR { return CTL_E_FILENOTFOUND }
     let name_va = guest_rd_u64(var_va + 8u64) ?? 0u64
@@ -243,7 +244,7 @@ pub fn ole_load_picture_file_ex(
 
 pub fn ole_load_picture_file(
     mut state: Oleaut32BState, var_va: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     ole_load_picture_file_ex(mut state, var_va, 0u32, 0u32, 0u32, out_va)
 }
 
@@ -332,7 +333,7 @@ pub fn ole_load_picture_path(
     _color: u32,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let chars = pic_read_path_units(name_va)
@@ -363,7 +364,7 @@ pub fn ole_save_picture_file(
     mut state: Oleaut32BState,
     disp_va: u64,
     filename_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if disp_va == 0u64 || filename_va == 0u64 { return E_POINTER }
     let (qhr, pic_va) = com_qi(mut state, disp_va, IID_IPICTURE)
     if qhr < 0i32 { return qhr }
@@ -381,7 +382,7 @@ pub fn ole_save_picture_file(
     let _ = guest_zero(scratch, 16u64)
     let sargs: [u64; 3] = [mem_va, 1u64, scratch]
     let shr = com_call_hr(mut state, pic_va, 15u64, sargs)
-    let sz = port_guest_mem.GuestMemSys.rd_u32(scratch).cast_signed()
+    let sz = rd_u32_raw(scratch).cast_signed()
     let _ = com_release(mut state, pic_va)
     if shr < 0i32 {
         free_scratch(mut state, scratch)
@@ -419,7 +420,7 @@ pub fn ole_save_picture_file(
     }
     let cargs: [u64; 4] = [file_va, sz.to_u64(), 0u64, scratch + 8u64]
     let chr = com_call_hr(mut state, mem_va, 7u64, cargs)
-    let written = port_guest_mem.GuestMemSys.rd_u64(scratch + 8u64)
+    let written = rd_u64_raw(scratch + 8u64)
     free_scratch(mut state, scratch)
     let _ = com_release(mut state, mem_va)
     if chr < 0i32 || written != sz.to_u64() {
@@ -437,20 +438,20 @@ pub fn ole_save_picture_file(
 
 priv fn errinfo_alloc_bstr(
     mut state: Oleaut32BState, units: [u16]
-) -> u64 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if units.is_empty() { return 0u64 }
     alloc_bstr_from_units(mut state, units)
 }
 
 pub fn create_error_info(
     mut state: Oleaut32BState, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !ensure_vtables(mut state) { return E_OUTOFMEMORY }
     let .Ok(obj) = (try state.heap.alloc(0u32, 24u64)) else { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(obj, state.vtables.errinfo)
-    port_guest_mem.GuestMemSys.wr_u64(obj + 8u64, state.vtables.cerrinfo)
-    port_guest_mem.GuestMemSys.wr_u64(obj + 16u64, state.vtables.serrinfo)
+    wr_u64_raw(obj, state.vtables.errinfo)
+    wr_u64_raw(obj + 8u64, state.vtables.cerrinfo)
+    wr_u64_raw(obj + 16u64, state.vtables.serrinfo)
     state.error_infos.insert(obj, ErrorInfoEntry {
         refs: 1u32
         guid: GUID_ZERO
@@ -487,7 +488,7 @@ priv fn errinfo_release(mut state: Oleaut32BState, base: u64) -> u32 needs {
 
 priv fn errinfo_qi(
     mut state: Oleaut32BState, base: u64, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if !state.error_infos.contains(base) { return E_INVALIDARG }
@@ -512,7 +513,7 @@ priv fn errinfo_qi(
 
 priv fn dispatch_errinfo(
     mut state: Oleaut32BState, slot: u64, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if slot < 8u64 {
         let base = a.rcx
         return match slot {

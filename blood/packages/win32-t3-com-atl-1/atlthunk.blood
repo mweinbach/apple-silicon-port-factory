@@ -24,7 +24,8 @@ priv fn thunk_token_for_slot(st: Win32T3ComAtl1State, slot_idx: u32) -> u64 {
 
 /// `AtlThunkData_t* WINAPI AtlThunk_AllocateData(void)`
 pub fn atlthunk_allocate_data(mut st: Win32T3ComAtl1State) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if st.destroyed { return 0u64 }
     let data_va = state_heap_alloc(mut st, ATLTHUNK_DATA_SIZE, true)
@@ -72,7 +73,7 @@ pub fn atlthunk_init_data(
     thunk_va: u64,
     proc: u64,
     arg: u64,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if thunk_va == 0u64 || st.destroyed { return }
     let .Some(slot_idx) = st.thunk_by_data.lookup(thunk_va) else { return }
     let idx = slot_idx.to_u64()
@@ -97,7 +98,8 @@ pub fn atlthunk_data_to_code(st: Win32T3ComAtl1State, thunk_va: u64) -> u64 {
 
 /// `void WINAPI AtlThunk_FreeData(AtlThunkData_t *thunk)`
 pub fn atlthunk_free_data(mut st: Win32T3ComAtl1State, thunk_va: u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if thunk_va == 0u64 || st.destroyed { return }
     let .Some(slot_idx) = st.thunk_by_data.remove(thunk_va) else { return }
@@ -126,7 +128,7 @@ pub fn dispatch_atlthunk_slot(
     mut st: Win32T3ComAtl1State,
     slot_idx: u32,
     a: Win64Args,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if st.destroyed { return 0u64 }
     let idx = slot_idx.to_u64()
     if idx >= st.thunk_slots.len() { return 0u64 }

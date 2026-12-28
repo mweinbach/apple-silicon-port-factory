@@ -11,7 +11,7 @@
 /// `DllGetClassObject`, `DllCanUnloadNow`, and `PSCreatePropertyStoreFromObject`.
 namespace win32_propsys_core
 
-priv fn ensure_store_vtables(mut s: PropsysCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_store_vtables(mut s: PropsysCoreState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.vtables.store != 0u64 { return true }
     let v0 = alloc_vtable(mut s, [
         VT_STORE_QI, VT_STORE_ADDREF, VT_STORE_RELEASE,
@@ -47,7 +47,7 @@ priv fn ensure_store_vtables(mut s: PropsysCoreState) -> bool needs { port_guest
     true
 }
 
-priv fn ensure_factory_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_factory_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.vtables.factory != 0u64 { return s.vtables.factory }
     let v = alloc_vtable(mut s, [VT_CF_QI, VT_CF_ADDREF, VT_CF_RELEASE, VT_CF_CREATE_INSTANCE, VT_CF_LOCK_SERVER])
     s.vtables.factory = v
@@ -89,7 +89,7 @@ priv fn store_add_ref(mut s: PropsysCoreState, this_va: u64) -> u32 {
     r
 }
 
-priv fn store_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn store_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some(id) = store_id_for_va(s, this_va) else { return 0u32 }
     let .Some(rec) = s.stores.remove(id) else { return 0u32 }
     if rec.refs > 1u32 {
@@ -117,7 +117,7 @@ priv fn store_qi(
     this_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_INVALIDARG }
     write_null_out(ppv_va)
     let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
@@ -172,13 +172,13 @@ priv fn store_qi(
     E_NOINTERFACE
 }
 
-priv fn numeric_store_key(key_va: u64) -> (i32, PropertyKey) needs { port_guest_mem.GuestMemSys } {
+priv fn numeric_store_key(key_va: u64) -> (i32, PropertyKey) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(pk) = read_pkey(key_va) else { return (E_POINTER, PropertyKey.default()) }
     if pk.fmtid == FMTID_NAMED_PROPERTIES { return (E_FAIL, PropertyKey.default()) }
     (S_OK, pk)
 }
 
-priv fn store_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn store_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
@@ -186,7 +186,7 @@ priv fn store_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 n
     S_OK
 }
 
-priv fn store_get_at(s: PropsysCoreState, this_va: u64, idx: u32, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn store_get_at(s: PropsysCoreState, this_va: u64, idx: u32, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pkey_va == 0u64 { return E_POINTER }
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
@@ -196,7 +196,7 @@ priv fn store_get_at(s: PropsysCoreState, this_va: u64, idx: u32, pkey_va: u64) 
     S_OK
 }
 
-priv fn store_get_value(mut s: PropsysCoreState, this_va: u64, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn store_get_value(mut s: PropsysCoreState, this_va: u64, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if pv_va == 0u64 { return E_POINTER }
     let (khr, pk) = numeric_store_key(key_va)
     if khr < 0i32 { return khr }
@@ -221,7 +221,7 @@ priv fn store_get_value(mut s: PropsysCoreState, this_va: u64, key_va: u64, pv_v
     S_OK
 }
 
-priv fn store_set_value(mut s: PropsysCoreState, this_va: u64, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn store_set_value(mut s: PropsysCoreState, this_va: u64, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (khr, pk) = numeric_store_key(key_va)
     if khr < 0i32 { return khr }
     if pv_va == 0u64 { return E_POINTER }
@@ -264,7 +264,7 @@ priv fn store_commit(s: PropsysCoreState, this_va: u64) -> i32 {
     if rec.readonly { STG_E_ACCESSDENIED } else { S_OK }
 }
 
-priv fn store_get_state(s: PropsysCoreState, this_va: u64, key_va: u64, pstate_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn store_get_state(s: PropsysCoreState, this_va: u64, key_va: u64, pstate_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pstate_va == 0u64 { return E_POINTER }
     let (khr, pk) = numeric_store_key(key_va)
     if khr < 0i32 {
@@ -289,7 +289,7 @@ priv fn store_get_value_and_state(
     key_va: u64,
     pv_va: u64,
     pstate_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if pv_va == 0u64 || pstate_va == 0u64 { return E_POINTER }
     let (khr, pk) = numeric_store_key(key_va)
     if khr < 0i32 {
@@ -326,7 +326,7 @@ priv fn store_get_value_and_state(
     TYPE_E_ELEMENTNOTFOUND
 }
 
-priv fn store_set_state(mut s: PropsysCoreState, this_va: u64, key_va: u64, state_val: u32) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn store_set_state(mut s: PropsysCoreState, this_va: u64, key_va: u64, state_val: u32) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let (khr, pk) = numeric_store_key(key_va)
     if khr < 0i32 { return khr }
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -353,7 +353,7 @@ priv fn store_set_value_and_state(
     key_va: u64,
     pv_va: u64,
     state_val: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (khr, pk) = numeric_store_key(key_va)
     if khr < 0i32 { return khr }
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -397,7 +397,7 @@ priv fn store_set_value_and_state(
 // INamedPropertyStore & IPropertyStoreCapabilities
 // ---------------------------------------------------------------------------
 
-priv fn named_get_value(mut s: PropsysCoreState, this_va: u64, name_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn named_get_value(mut s: PropsysCoreState, this_va: u64, name_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if pv_va == 0u64 || name_va == 0u64 { return E_POINTER }
     let key = read_wide_z_units(name_va)
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -421,7 +421,7 @@ priv fn named_get_value(mut s: PropsysCoreState, this_va: u64, name_va: u64, pv_
     S_OK
 }
 
-priv fn named_set_value(mut s: PropsysCoreState, this_va: u64, name_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn named_set_value(mut s: PropsysCoreState, this_va: u64, name_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || pv_va == 0u64 { return E_POINTER }
     let key = read_wide_z_units(name_va)
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -457,7 +457,7 @@ priv fn named_set_value(mut s: PropsysCoreState, this_va: u64, name_va: u64, pv_
     S_OK
 }
 
-priv fn named_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn named_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.stores.get_view(id) else { return E_INVALIDARG }
@@ -465,7 +465,7 @@ priv fn named_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 n
     S_OK
 }
 
-priv fn named_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn named_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
     let name_opt: Option<Vec<u16>> = match s.stores.get_view(id) {
@@ -484,7 +484,7 @@ priv fn named_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, out_va: u6
     if bstr == 0u64 { E_OUTOFMEMORY } else { S_OK }
 }
 
-priv fn caps_is_writable(s: PropsysCoreState, this_va: u64, key_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn caps_is_writable(s: PropsysCoreState, this_va: u64, key_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(pk) = read_pkey(key_va) else { return E_POINTER }
     if pk.fmtid == FMTID_NAMED_PROPERTIES { return S_FALSE }
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -497,7 +497,7 @@ pub fn create_memory_property_store(
     mut s: PropsysCoreState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     if !ensure_store_vtables(mut s) { return E_OUTOFMEMORY }
@@ -536,7 +536,7 @@ priv fn ps_create_property_store_from_object(
     access: u32,
     riid_va: u64,
     ret_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     write_null_out(ret_va)
     if obj_va == 0u64 || ret_va == 0u64 || riid_va == 0u64 { return E_POINTER }
     let q = com_qi_guid(mut s, obj_va, IID_IPROPERTYSTORE)
@@ -590,7 +590,7 @@ priv fn factory_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { po
     0u32
 }
 
-priv fn factory_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn factory_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
@@ -608,7 +608,7 @@ priv fn factory_create_instance(
     outer_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     write_null_out(ppv_va)
     if outer_va != 0u64 { return CLASS_E_NOAGGREGATION }
     let .Some(id) = factory_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -625,7 +625,7 @@ priv fn dll_get_class_object(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     write_null_out(ppv_va)
     let .Some(clsid) = read_guid(rclsid_va) else { return E_INVALIDARG }

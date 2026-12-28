@@ -101,7 +101,8 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            rd_u64(va)
+            if checked_add64(va, 8u64).is_none() { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
         }
     }
 }
@@ -752,20 +753,25 @@ pub fn crt_free_mem(mut st: Win32T3ComAtl1State, ptr: u64) needs {
 }
 
 pub fn bstr_alloc(mut st: Win32T3ComAtl1State, wstr_va: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if wstr_va == 0u64 { return 0u64 }
     match Win32T3ComAtl1Host.sys_alloc_string(wstr_va) {
         .Handled(va) => va
         .Unavailable => {
-            let n = (try win32_rt_base.wstr_len_u16(wstr_va, DEFAULT_MAX_STR_LEN)).ok() ?? 0u64
+            let n = match win32_rt_base.GuestIo.read_cstr_z(wstr_va, 2u64, DEFAULT_MAX_STR_LEN) {
+                .Some(raw) => raw.len() / 2u64
+                .None => 0u64
+            }
             bstr_alloc_len(mut st, wstr_va, low_u32(n))
         }
     }
 }
 
 pub fn bstr_alloc_len(mut st: Win32T3ComAtl1State, wstr_va: u64, cch: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     match Win32T3ComAtl1Host.sys_alloc_string_len(wstr_va, cch) {
         .Handled(va) => va
@@ -784,7 +790,8 @@ pub fn bstr_alloc_len(mut st: Win32T3ComAtl1State, wstr_va: u64, cch: u32) -> u6
 }
 
 pub fn bstr_alloc_str(mut st: Win32T3ComAtl1State, s: str) -> u64 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let units = win32_rt_base.utf8_to_utf16_units(s)
     let tmp = state_heap_alloc(mut st, (units.len() + 1u64) * 2u64, false)
@@ -877,7 +884,8 @@ pub fn com_token(st: Win32T3ComAtl1State, slot: u32) -> u64 {
 }
 
 priv fn write_iunk_vtbl(mut st: Win32T3ComAtl1State, extra: [u32]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let va = state_heap_alloc(mut st, (3u64 + extra.len()) * 8u64, false)
     if va == 0u64 { return 0u64 }
@@ -891,7 +899,8 @@ priv fn write_iunk_vtbl(mut st: Win32T3ComAtl1State, extra: [u32]) -> u64 needs 
 }
 
 priv fn write_disp_vtbl(mut st: Win32T3ComAtl1State, extra: [u32]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let va = state_heap_alloc(mut st, (7u64 + extra.len()) * 8u64, false)
     if va == 0u64 { return 0u64 }
@@ -908,7 +917,7 @@ priv fn write_disp_vtbl(mut st: Win32T3ComAtl1State, extra: [u32]) -> u64 needs 
     va
 }
 
-pub fn ensure_vtables(mut st: Win32T3ComAtl1State) -> bool needs { port_guest_mem.GuestMemSys } {
+pub fn ensure_vtables(mut st: Win32T3ComAtl1State) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if st.vtables_init { return true }
     if st.destroyed { return false }
     let v: Vec<u64> = Vec.with_capacity(VTBL_COUNT)
@@ -1078,7 +1087,8 @@ pub fn ensure_vtables(mut st: Win32T3ComAtl1State) -> bool needs { port_guest_me
 }
 
 pub fn alloc_obj(mut st: Win32T3ComAtl1State, kind: u8, vt_ids: [u64]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut st) { return 0u64 }
     let n = vt_ids.len()

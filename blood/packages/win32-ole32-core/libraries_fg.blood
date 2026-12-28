@@ -35,7 +35,7 @@ pub fn ole_co_allow_set_foreground_window(
     mut s: Ole32CoreState,
     obj_va: u64,
     reserved: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if reserved != 0u64 || obj_va == 0u64 {
         return E_INVALIDARG
     }
@@ -53,7 +53,7 @@ pub fn ole_co_allow_set_foreground_window(
 pub fn ole_co_load_library(
     name_va: u64,
     _auto_free: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
@@ -62,7 +62,7 @@ pub fn ole_co_load_library(
         set_last_error(ERROR_MOD_NOT_FOUND)
         return 0u64
     }
-    let .Ok(name) = (try win32_rt_base.read_wstr_u16_lossy(name_va, 32768u64)) else {
+    let .Some(name) = win32_rt_base.read_wstr_io(name_va, 32768u64) else {
         set_last_error(ERROR_INVALID_PARAMETER)
         return 0u64
     }

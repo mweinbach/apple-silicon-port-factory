@@ -56,14 +56,16 @@ priv struct PropItem {
 }
 
 priv fn persist_check(addr: u64, bytes: u64, write: bool) -> Result<(), i32> needs {
-    Win32T3ComAtl1Host
+    Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let ok = if write { writable(addr, bytes) } else { readable(addr, bytes) }
     if addr == 0u64 || !ok { .Err(E_POINTER) } else { .Ok(()) }
 }
 
 priv fn read_propmap_entry(version: u32, mut cursor: u64) -> Result<PropMapEntry, i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let addr = cursor
     let width = if version < ATL_VER_100 { 48u64 } else { 56u64 }
@@ -120,7 +122,8 @@ priv fn persist_field_size(vt: u16) -> Result<u64, i32> {
 }
 
 priv fn pvar_drop(mut st: Win32T3ComAtl1State, raw: [u8; 24]) needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let vt = raw[0u64].to_u16() | (raw[1u64].to_u16() << 8u16)
     if vt == VT_DISPATCH || vt == VT_UNKNOWN {
@@ -158,7 +161,8 @@ priv fn pvar_vt(v: [u8; 24]) -> u16 {
 }
 
 priv fn var_copy_ind_helper(mut st: Win32T3ComAtl1State, dst: u64, src: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     match Win32T3ComAtl1Host.variant_copy_ind(dst, src) {
         .Handled(hr) => hr
@@ -193,7 +197,7 @@ priv fn pvar_coerce(
     mut st: Win32T3ComAtl1State,
     mut v: [u8; 24],
     expected: u16,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if (pvar_vt(v) & VT_BYREF) != 0u16 {
         let tmp = state_heap_alloc(mut st, 48u64, true)
         if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -230,7 +234,8 @@ priv fn pvar_coerce(
 }
 
 priv fn make_member(entry: PropMapEntry, this_va: u64, load: bool) -> Result<PropMember, i32> needs {
-    Win32T3ComAtl1Host
+    Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if this_va == 0u64 { return .Err(E_POINTER) }
     let size = entry.size.to_u64()
@@ -252,7 +257,8 @@ priv fn make_member(entry: PropMapEntry, this_va: u64, load: bool) -> Result<Pro
 }
 
 priv fn member_get(mut st: Win32T3ComAtl1State, m: PropMember) -> Result<[u8; 24], i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if persist_check(m.data, m.size, false) is .Err(e) { return .Err(e) }
     if m.vt == VT_DISPATCH || m.vt == VT_UNKNOWN {
@@ -291,7 +297,7 @@ priv fn member_put(
     mut st: Win32T3ComAtl1State,
     m: PropMember,
     mut v: [u8; 24],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if persist_check(m.data, m.size, true) is .Err(e) { return .Err(e) }
     if m.vt == VT_DISPATCH || m.vt == VT_UNKNOWN {
         let old = rd_u64(m.data)
@@ -347,7 +353,7 @@ priv fn disp_invoke_prop(
     dispid: i32,
     mut v: [u8; 24],
     put: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     let .Ok(inv_va) = com_method_va(st, obj, 6u64) else { return .Err(E_POINTER) }
     // Scratch: iid_null (16) @ 0, DispParams (24) @ 16, put_id (4) @ 40, variant (24) @ 48
     let sc = state_heap_alloc(mut st, 72u64, true)
@@ -383,7 +389,8 @@ priv fn disp_invoke_prop(
 }
 
 priv fn read_prop_name_checked(name_va: u64) -> Result<Vec<u16>, i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let out: Vec<u16> = Vec.new()
     while out.len() < DEFAULT_MAX_STR_LEN {
@@ -403,7 +410,7 @@ priv fn collect_properties(
     this_va: u64,
     unk_va: u64,
     load: bool,
-) -> Result<Vec<PropItem>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> Result<Vec<PropItem>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     let cursor = map_va
     let out: Vec<PropItem> = Vec.new()
     while true {
@@ -452,7 +459,7 @@ priv fn persist_bag_impl(
     this_va: u64,
     unk_va: u64,
     load: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if bag == 0u64 || map_va == 0u64 { return E_POINTER }
     let props = match collect_properties(st, version, map_va, this_va, unk_va, load) {
         .Ok(p) => move p
@@ -588,19 +595,22 @@ priv fn persist_bag_impl(
 }
 
 pub fn atl_persist_bag_load(mut st: Win32T3ComAtl1State, ver: u32, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     persist_bag_impl(mut st, ver, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), true)
 }
 
 pub fn atl_persist_bag_save(mut st: Win32T3ComAtl1State, ver: u32, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     persist_bag_impl(mut st, ver, a.rcx, 0u64, a.r9, a.arg(4u64), a.arg(5u64), false)
 }
 
 pub fn atl_persist_stream_load(st: Win32T3ComAtl1State, ver: u32, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if a.rcx == 0u64 || a.rdx == 0u64 { return E_POINTER }
     if com_method_va(st, a.rcx, 3u64) is .Err(hr) { return hr }
@@ -609,7 +619,8 @@ pub fn atl_persist_stream_load(st: Win32T3ComAtl1State, ver: u32, a: Win64Args) 
 }
 
 pub fn atl_persist_stream_save(st: Win32T3ComAtl1State, ver: u32, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if a.rcx == 0u64 || a.r8 == 0u64 { return E_POINTER }
     if com_method_va(st, a.rcx, 4u64) is .Err(hr) { return hr }
@@ -894,7 +905,8 @@ priv fn rgs_run_script(st: Win32T3ComAtl1State, base: u64, script: str, do_reg: 
 }
 
 pub fn atl_reg_add_rep(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if a.rdx == 0u64 || a.r8 == 0u64 { return E_INVALIDARG }
     let base = resolve_obj_base(st, a.rcx, OKIND_ATL_REGISTRAR)
@@ -922,7 +934,7 @@ priv fn atl_reg_res_impl(
     id_va: u64,
     ty_va: u64,
     do_reg: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, this_va, OKIND_ATL_REGISTRAR)
     if base == 0u64 || file_va == 0u64 || id_va == 0u64 || ty_va == 0u64 { return E_INVALIDARG }
     let hmod = Win32T3ComAtl1Host.get_module_handle_w(file_va)
@@ -943,31 +955,36 @@ priv fn atl_reg_res_impl(
 }
 
 pub fn atl_reg_res_reg_sz(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     atl_reg_res_impl(st, a.rcx, a.rdx, a.r8, a.r9, true)
 }
 
 pub fn atl_reg_res_unreg_sz(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     atl_reg_res_impl(st, a.rcx, a.rdx, a.r8, a.r9, false)
 }
 
 pub fn atl_reg_res_reg(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     atl_reg_res_impl(st, a.rcx, a.rdx, a.u32(2u64).to_u64(), a.r9, true)
 }
 
 pub fn atl_reg_res_unreg(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     atl_reg_res_impl(st, a.rcx, a.rdx, a.u32(2u64).to_u64(), a.r9, false)
 }
 
 priv fn atl_reg_file_impl(mut st: Win32T3ComAtl1State, this_va: u64, fname: u64, do_reg: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, this_va, OKIND_ATL_REGISTRAR)
     if base == 0u64 || fname == 0u64 { return E_INVALIDARG }
@@ -1003,19 +1020,22 @@ priv fn atl_reg_file_impl(mut st: Win32T3ComAtl1State, this_va: u64, fname: u64,
 }
 
 pub fn atl_reg_file_reg(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     atl_reg_file_impl(mut st, a.rcx, a.rdx, true)
 }
 
 pub fn atl_reg_file_unreg(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     atl_reg_file_impl(mut st, a.rcx, a.rdx, false)
 }
 
 pub fn atl_reg_str_reg(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ATL_REGISTRAR)
     if base == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
@@ -1023,7 +1043,8 @@ pub fn atl_reg_str_reg(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn atl_reg_str_unreg(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_ATL_REGISTRAR)
     if base == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
@@ -1031,7 +1052,8 @@ pub fn atl_reg_str_unreg(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn atl_create_registrar(mut st: Win32T3ComAtl1State, ret: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ret == 0u64 { return E_POINTER }
     let obj = alloc_obj(mut st, OKIND_ATL_REGISTRAR, [VTBL_ATL_REGISTRAR])
@@ -1042,7 +1064,8 @@ pub fn atl_create_registrar(mut st: Win32T3ComAtl1State, ret: u64) -> i32 needs 
 }
 
 pub fn atl_update_registry_from_resource_d(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let inst = a.rcx
     let res = a.rdx

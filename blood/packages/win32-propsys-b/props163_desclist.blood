@@ -41,7 +41,7 @@ priv fn pdl_pin(mut state: PropsysBState, id: u32) -> bool {
 priv fn pdl_unpin(
     mut state: PropsysBState,
     id: u32,
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.desc_lists.remove(id) else { return }
     if o.pins > 0u32 { o.pins -= 1u32 }
     if o.retired && o.pins == 0u32 {
@@ -69,7 +69,7 @@ priv fn pdl_add_ref(mut state: PropsysBState, id: u32) -> u32 {
 priv fn pdl_release(
     mut state: PropsysBState,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.desc_lists.remove(id) else { return 0u32 }
     if o.retired {
         state.desc_lists.insert(id, move o)
@@ -101,14 +101,14 @@ priv fn pdl_release(
 priv fn pdl_release_vec(
     mut state: PropsysBState,
     items: [u64],
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     for i in 0u64..items.len() { safe_release_raw(mut state, items[i]) }
 }
 
 priv fn pdl_get_desc_key(
     mut state: PropsysBState,
     desc_va: u64,
-) -> Result<PropertyKey, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<PropertyKey, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let kva = match scratch_alloc(mut state, 20u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -129,7 +129,7 @@ priv fn is_valid_i32_decimal(s: str) -> bool {
 priv fn pdl_parse_proplist_string(
     mut state: PropsysBState,
     text: str,
-) -> Result<(Vec<u64>, bool), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(Vec<u64>, bool), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if !str_starts_with_ascii_ci(text, "prop:") { return .Err(E_FAIL) }
     let rest_all = text[5u64..text.len()].clone()
     let parts = rest_all.split(";")
@@ -214,7 +214,7 @@ priv fn pdl_qi_iid(
     id: u32,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let face: u64 = if iid == IID_IUNKNOWN || iid == IID_IPROPERTY_DESCRIPTION_LIST {
         0u64
     } else if iid == IID_IPROPERTY_DESCRIPTION_LIST_INIT {
@@ -244,7 +244,7 @@ priv fn pdl_iunknown(
     this_va: u64,
     a1: u64,
     a2: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         if !p163_writable(a2, 8u64) { return .Some(hr_ret(E_POINTER)) }
         guest_wr_u64(a2, 0u64)
@@ -271,7 +271,7 @@ priv fn pdl_replace_items(
     move next_items: Vec<u64>,
     ok_hr: i32,
     reset_cursor: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let (res, drop_items) = match state.desc_lists.remove(id) {
         .Some(o) => {
             if o.retired {
@@ -298,7 +298,7 @@ priv fn pdl_append_item(
     mut state: PropsysBState,
     id: u32,
     item_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let (res, drop_va) = match state.desc_lists.remove(id) {
         .Some(o) => {
             let r = if o.retired {
@@ -321,7 +321,7 @@ priv fn pdl_append_item(
 priv fn pdl_snapshot_retained(
     mut state: PropsysBState,
     id: u32,
-) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Option<Vec<u64>> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let raw: Vec<u64> = []
     if state.desc_lists.get_view(id) is .Some(o) {
         if o.retired { return .None }
@@ -341,7 +341,7 @@ priv fn pdl_create_registered(
     mut state: PropsysBState,
     move items: Vec<u64>,
     cursor: u64,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if state.live_desc_lists >= MAX_LIVE_OBJECTS {
         pdl_release_vec(mut state, items)
         return .Err(E_OUTOFMEMORY)
@@ -369,7 +369,7 @@ priv fn pdl_init_from_shell_items(
     this_va: u64,
     psia: u64,
     pkey_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 1u32) else { return E_INVALIDARG }
     if p163_method_target(state, psia, 7u64).is_none() || p163_method_target(state, psia, 8u64).is_none() {
         return E_INVALIDARG
@@ -474,7 +474,7 @@ priv fn dispatch_pdl_list_init(
     face: u32,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if pdl_iunknown(mut state, slot, face, this_va, a1, a2) is .Some(v) { return v }
     if face == 0u32 {
         if slot == 3u64 {
@@ -633,7 +633,7 @@ priv fn dispatch_pdl_ks_set_enum(
     face: u32,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if pdl_iunknown(mut state, slot, face, this_va, a1, a2) is .Some(v) { return v }
     if face == 2u32 {
         return match slot {
@@ -782,7 +782,7 @@ priv fn pdl_override_with(
     this_va: u64,
     elems_va: u64,
     count_u32: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, this_va, KIND_DESC_LIST, 3u32) else { return E_INVALIDARG }
     if count_u32 == 0u32 { return S_OK }
     let count = count_u32.to_u64()
@@ -876,7 +876,7 @@ priv fn pdl_enum_next(
     celt_u32: u32,
     rgelt_va: u64,
     fetched_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if fetched_va != 0u64 {
         if !p163_writable(fetched_va, 4u64) { return E_POINTER }
         guest_wr_u32(fetched_va, 0u32)
@@ -948,7 +948,7 @@ pub fn propsys_ordinal_416(
     mut state: PropsysBState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if !p163_writable(ppv_va, 8u64) { return E_POINTER }
     guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = read_guid_checked(riid_va) else { return E_INVALIDARG }

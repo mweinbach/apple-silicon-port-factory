@@ -82,7 +82,7 @@ priv fn pv_is_iface(vt: u16) -> bool {
 priv fn propvariant_clear_internal(
     mut s: Ole32CoreState,
     pv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if pv == 0u64 { return S_OK }
     if !is_valid_guest_span(pv, PROPVARIANT_SIZE) { return STG_E_INVALIDPARAMETER }
     let vt = guest_rd_u16(pv) ?? 0u16
@@ -179,7 +179,7 @@ priv fn propvariant_clear_internal(
 priv fn pv_copy_cotask_bytes(
     src: u64,
     len: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if len != 0u64 && !mem_readable(src, len) {
         fail HrErr { code: STG_E_INVALIDPARAMETER }
     }
@@ -199,7 +199,7 @@ priv fn pv_copy_binary_into(
     dst_va: u64,
     src_va: u64,
     clip: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_readable(src_va, 16u64) { return STG_E_INVALIDPARAMETER }
     let cb_size = guest_rd_u32(src_va) ?? 0u32
     let ul_fmt = if clip { (guest_rd_u32(src_va + 4u64) ?? 0u32).cast_signed() } else { 0i32 }
@@ -240,7 +240,7 @@ priv fn pv_copy_vector(
     c_elems: u64,
     p_elems: u64,
     depth: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if c_elems == 0u64 { return 0u64 }
     if p_elems == 0u64 { fail HrErr { code: STG_E_INVALIDPARAMETER } }
     let esz = pv_scalar_vec_elem_size(base)
@@ -284,17 +284,21 @@ priv fn pv_copy_vector(
             let sp = guest_rd_u64(p_elems + i * 8u64) ?? 0u64
             if sp == 0u64 { continue }
             let need = if base == VT_LPSTR {
-                let .Ok(n) = (try win32_rt_base.cstr_len_u8(sp, PV_MAX_STR_SCAN)) else {
+                let .Some(raw) = win32_rt_base.GuestIo.read_cstr_z(sp, 1u64, PV_MAX_STR_SCAN) else {
                     err_hr = STG_E_INVALIDPARAMETER
                     break
                 }
-                n + 1u64
+                raw.len() + 1u64
             } else {
-                let .Ok(n) = (try win32_rt_base.wstr_len_u16(sp, PV_MAX_STR_SCAN)) else {
+                let .Some(raw) = win32_rt_base.GuestIo.read_cstr_z(sp, 2u64, PV_MAX_STR_SCAN) else {
                     err_hr = STG_E_INVALIDPARAMETER
                     break
                 }
-                (n + 1u64) * 2u64
+                if (raw.len() & 1u64) != 0u64 {
+                    err_hr = STG_E_INVALIDPARAMETER
+                    break
+                }
+                raw.len() + 2u64
             }
             let dup = try { pv_copy_cotask_bytes(sp, need)? } catch { HrErr { code: hr } => {
                 err_hr = hr
@@ -383,7 +387,7 @@ priv fn propvariant_copy_depth(
     dst: u64,
     src: u64,
     depth: u8,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if dst == 0u64 || src == 0u64 { return E_INVALIDARG }
     if dst == src { return S_OK }
     if !mem_writable(dst, PROPVARIANT_SIZE) || !mem_readable(src, PROPVARIANT_SIZE) {
@@ -435,13 +439,13 @@ priv fn propvariant_copy_depth(
     } else if vt == VT_LPSTR {
         let sp = guest_rd_u64(src + 8u64) ?? 0u64
         if sp != 0u64 {
-            let .Ok(n) = (try win32_rt_base.cstr_len_u8(sp, PV_MAX_STR_SCAN)) else {
+            let .Some(raw) = win32_rt_base.GuestIo.read_cstr_z(sp, 1u64, PV_MAX_STR_SCAN) else {
                 hr = STG_E_INVALIDPARAMETER
                 let _ = guest_zero(dst, PROPVARIANT_SIZE)
                 free_guest_obj(mut s, tmp)
                 return hr
             }
-            let dup = try { pv_copy_cotask_bytes(sp, n + 1u64)? } catch { HrErr { code: e } => {
+            let dup = try { pv_copy_cotask_bytes(sp, raw.len() + 1u64)? } catch { HrErr { code: e } => {
                 hr = e
                 0u64
             } }
@@ -450,13 +454,19 @@ priv fn propvariant_copy_depth(
     } else if vt == VT_LPWSTR {
         let sp = guest_rd_u64(src + 8u64) ?? 0u64
         if sp != 0u64 {
-            let .Ok(n) = (try win32_rt_base.wstr_len_u16(sp, PV_MAX_STR_SCAN)) else {
+            let .Some(raw) = win32_rt_base.GuestIo.read_cstr_z(sp, 2u64, PV_MAX_STR_SCAN) else {
                 hr = STG_E_INVALIDPARAMETER
                 let _ = guest_zero(dst, PROPVARIANT_SIZE)
                 free_guest_obj(mut s, tmp)
                 return hr
             }
-            let dup = try { pv_copy_cotask_bytes(sp, (n + 1u64) * 2u64)? } catch { HrErr { code: e } => {
+            if (raw.len() & 1u64) != 0u64 {
+                hr = STG_E_INVALIDPARAMETER
+                let _ = guest_zero(dst, PROPVARIANT_SIZE)
+                free_guest_obj(mut s, tmp)
+                return hr
+            }
+            let dup = try { pv_copy_cotask_bytes(sp, raw.len() + 2u64)? } catch { HrErr { code: e } => {
                 hr = e
                 0u64
             } }
@@ -522,7 +532,7 @@ pub fn ole_prop_variant_copy(
     mut s: Ole32CoreState,
     dst: u64,
     src: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     propvariant_copy_depth(mut s, dst, src, 0u8)
 }
 
@@ -530,7 +540,7 @@ pub fn ole_free_prop_variant_array(
     mut s: Ole32CoreState,
     c_variants: u32,
     rgvars: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if rgvars == 0u64 { return E_INVALIDARG }
     let first_err = S_OK
     for i in 0u64..c_variants.to_u64() {

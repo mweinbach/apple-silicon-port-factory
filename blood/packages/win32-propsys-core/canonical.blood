@@ -49,7 +49,7 @@ priv fn canon_normalize(units: [u16], tree: bool) -> Vec<u16> {
     out
 }
 
-priv fn canon_is_absent(value_va: u64) -> (i32, bool) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn canon_is_absent(value_va: u64) -> (i32, bool) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let vt = pv_vt(value_va)
     if vt == VT_EMPTY || vt == VT_NULL { return (S_OK, true) }
     if vt == VT_FILETIME {
@@ -96,7 +96,7 @@ priv fn canon_string_vector(
     tree: bool,
     has_rules: bool,
     rules: PropEnum,
-) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let count = coll_element_count(value_va, true)
     let data_va = guest_rd_u64(value_va + 16u64) ?? 0u64
     if count > 0xFFFF_FFFFu32 / 8u32 { return (HRESULT_ARITHMETIC_OVERFLOW, .Keep) }
@@ -151,7 +151,7 @@ priv fn canon_numeric_vector(
     mut s: PropsysCoreState,
     value_va: u64,
     rules: PropEnum,
-) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let rvt = rules.vt
     let ok_vt = rvt == VT_UI1 || rvt == VT_I2 || rvt == VT_UI2 || rvt == VT_BOOL
         || rvt == VT_I4 || rvt == VT_UI4 || rvt == VT_I8 || rvt == VT_UI8 || rvt == VT_R8
@@ -195,7 +195,7 @@ priv fn canon_numeric_vector(
     (S_OK, .Replace(raw))
 }
 
-priv fn canon_normalized(mut s: PropsysCoreState, desc: PropDesc, value_va: u64) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn canon_normalized(mut s: PropsysCoreState, desc: PropDesc, value_va: u64) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let tree = (prop_type_flags(desc) & PDTF_ISTREEPROPERTY) != 0u32
     let rules_opt = prop_desc_enumeration(desc)
     let has_rules = rules_opt.is_some()
@@ -240,7 +240,7 @@ priv fn canon_normalized(mut s: PropsysCoreState, desc: PropDesc, value_va: u64)
     (S_OK, .Keep)
 }
 
-priv fn canon_plan(mut s: PropsysCoreState, desc: PropDesc, source_va: u64) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn canon_plan(mut s: PropsysCoreState, desc: PropDesc, source_va: u64) -> (i32, CanonChange) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let vt = pv_vt(source_va)
     if vt == VT_EMPTY { return (S_OK, .Keep) }
     let (ahr, abs) = canon_is_absent(source_va)
@@ -299,7 +299,7 @@ priv fn canon_plan(mut s: PropsysCoreState, desc: PropDesc, source_va: u64) -> (
     }
 }
 
-priv fn canonical_check(mut s: PropsysCoreState, desc: PropDesc, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn canonical_check(mut s: PropsysCoreState, desc: PropDesc, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return E_INVALIDARG }
     let vt = pv_vt(value_va)
     if vt != VT_EMPTY && vt != desc.vt && !prop_desc_accepts_any(desc) {
@@ -319,7 +319,7 @@ priv fn canonical_coerce(
     desc_hr: i32,
     desc_opt: Option<PropDesc>,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return E_INVALIDARG }
     let (rhr, ch) = match desc_opt {
         .Some(d) => canon_plan(mut s, d, value_va)
@@ -338,7 +338,7 @@ priv fn canonical_coerce(
     S_OK
 }
 
-priv fn ps_coerce_to_canonical_value(mut s: PropsysCoreState, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn ps_coerce_to_canonical_value(mut s: PropsysCoreState, key_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     match read_pkey(key_va) {
         .None => canonical_coerce(mut s, E_POINTER, .None, pv_va)
         .Some(pk) => match find_prop_by_key(s, pk) {

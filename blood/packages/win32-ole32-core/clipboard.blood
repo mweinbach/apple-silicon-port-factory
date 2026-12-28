@@ -72,7 +72,7 @@ priv fn clip_supported_media(cf: u16) -> u32 {
     0u32
 }
 
-priv fn read_global_bytes(handle: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn read_global_bytes(handle: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let size = Ole32CoreHost.global_size(handle)
     if size == 0u64 { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
     let src = Ole32CoreHost.global_lock(handle)
@@ -83,7 +83,7 @@ priv fn read_global_bytes(handle: u64) -> Vec<u8> needs { port_guest_mem.GuestMe
     move v
 }
 
-priv fn write_global_bytes(handle: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn write_global_bytes(handle: u64, bytes: [u8]) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if Ole32CoreHost.global_size(handle) < bytes.len() { fail HrErr { code: E_FAIL } }
     let dst = Ole32CoreHost.global_lock(handle)
     if dst == 0u64 { fail HrErr { code: E_FAIL } }
@@ -92,7 +92,7 @@ priv fn write_global_bytes(handle: u64, bytes: [u8]) needs { port_guest_mem.Gues
     if !ok { fail HrErr { code: E_FAIL } }
 }
 
-priv fn alloc_global_bytes(bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn alloc_global_bytes(bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if bytes.len() == 0u64 { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
     let h = Ole32CoreHost.global_alloc(GMEM_DDESHARE | GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len())
     if h == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
@@ -103,7 +103,7 @@ priv fn alloc_global_bytes(bytes: [u8]) -> u64 needs { port_guest_mem.GuestMemSy
     h
 }
 
-priv fn clip_publish(cf: u32, bytes: [u8]) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn clip_publish(cf: u32, bytes: [u8]) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let h = alloc_global_bytes(bytes)?
     if Ole32CoreHost.set_clipboard_data(cf, h) == 0u64 {
         let _ = Ole32CoreHost.global_free(h)
@@ -172,7 +172,7 @@ priv fn clip_decode_formats(data: [u8]) -> Option<Vec<OleFormat>> {
     .Some(move out)
 }
 
-priv fn ensure_clip_vtables(mut s: Ole32CoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_clip_vtables(mut s: Ole32CoreState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.vtables.clip_snap == 0u64 {
         let slots: [u32; 12] = [
             VT_CLIP_SNAP_QI, VT_CLIP_SNAP_ADDREF, VT_CLIP_SNAP_RELEASE,
@@ -198,7 +198,7 @@ priv fn clip_replace_source(
     win: u64,
     obj: u64,
     move fmts: Vec<OleFormat>,
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let ts = s.clip_threads.remove(tid) ?? default_clip_thread()
     let old_win = ts.source_window
     let old_obj = ts.source_obj_va
@@ -217,7 +217,7 @@ priv fn clip_replace_source(
     if old_obj != 0u64 { com_release(mut s, old_obj) }
 }
 
-priv fn clip_active_source_obj(mut s: Ole32CoreState, tid: u64) -> Option<(u64, u64, u64)> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn clip_active_source_obj(mut s: Ole32CoreState, tid: u64) -> Option<(u64, u64, u64)> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let info: Option<(u64, u64, u64)> = match s.clip_threads.get_view(tid) {
         .Some(ts) => if ts.source_obj_va != 0u64 { .Some((ts.source_window, ts.source_obj_va, ts.source_gen)) } else { .None }
         .None => .None
@@ -249,7 +249,7 @@ priv fn clip_set_getting(mut s: Ole32CoreState, tid: u64, val: bool) {
     s.clip_threads.insert(tid, move ts)
 }
 
-priv fn clip_read_stream_all(mut s: Ole32CoreState, stm: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn clip_read_stream_all(mut s: Ole32CoreState, stm: u64) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if com_method_va(stm, 3u64).is_none() || com_method_va(stm, 5u64).is_none() { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
     let tmp = alloc_guest_obj(mut s, 8208u64)
     if tmp == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
@@ -286,14 +286,14 @@ priv fn clip_read_stream_all(mut s: Ole32CoreState, stm: u64) -> Vec<u8> needs {
     move out
 }
 
-priv fn clip_duplicate_picture(src_h: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn clip_duplicate_picture(src_h: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let pair = marshal_read_metafile_pict(src_h) catch { RpcErr { code: _ } => fail HrErr { code: CLIPBRD_E_BAD_DATA } }
     let .Some(bits) = Ole32CoreHost.metafile_bits(pair.1) else { fail HrErr { code: CLIPBRD_E_BAD_DATA } }
     let copy = marshal_create_metafile_pict(pair.0, bits.view_of()) catch { RpcErr { code: _ } => fail HrErr { code: E_OUTOFMEMORY } }
     OleMedium { tymed: TYMED_MFPICT, data: copy, release: 0u64 }
 }
 
-priv fn clip_duplicate_gdi(cf: u16, src_h: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn clip_duplicate_gdi(cf: u16, src_h: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let kind = if cf == 0x82u16 { 2u16 } else { cf }
     if (kind != 2u16 && kind != 9u16) || src_h == 0u64 { fail HrErr { code: DV_E_TYMED } }
     let copy = ole_duplicate_data(src_h, kind, 0u32)
@@ -305,7 +305,7 @@ priv fn clip_source_handle(
     mut s: Ole32CoreState,
     data_va: u64,
     fmt: OleFormat,
-) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let ptd_va = if fmt.target.len() > 0u64 { stage_bytes(mut s, fmt.target.view_of()) } else { 0u64 }
     let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + STGMEDIUM_SIZE)
     if tmp == 0u64 {
@@ -419,7 +419,7 @@ priv fn clip_owner_wndproc(
     msg: u32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let tid = current_tid()
     if msg == CLIP_WM_RENDERFORMAT {
         let cf_id = low_u32(wp)
@@ -493,7 +493,7 @@ priv fn clip_render_all(mut s: Ole32CoreState, tid: u64, gen: u64) -> i32 needs 
     S_OK
 }
 
-priv fn clip_source_formats(mut s: Ole32CoreState, data_va: u64) -> Vec<OleFormat> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn clip_source_formats(mut s: Ole32CoreState, data_va: u64) -> Vec<OleFormat> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let tmp = alloc_guest_obj(mut s, FORMATETC_SIZE + 8u64)
     if tmp == 0u64 { fail HrErr { code: E_OUTOFMEMORY } }
     let hr = com_call_hr(mut s, data_va, 8u64, DATADIR_GET.to_u64(), tmp, 0u64, 0u64, 0u64, 0u64)
@@ -573,16 +573,26 @@ priv fn clip_owner_window(mut s: Ole32CoreState, tid: u64) -> u64 needs { Ole32C
     hwnd
 }
 
-/// Clear calling thread's OLE clipboard ownership (invoked on final `OleUninitialize`).
-pub fn clipboard_uninitialize_thread(
+/// Clear calling thread's OLE clipboard ownership (invoked on final `OleUninitialize`)
+/// under active `Ole32CoreHost` and `win32_rt_base.GuestIo`.
+pub fn clipboard_uninitialize_thread_io(
     mut s: Ole32CoreState,
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if s.destroyed { return }
     let tid = current_tid()
     clip_replace_source(mut s, tid, 0u64, 0u64, Vec.new())
 }
 
-pub fn ole_set_clipboard(mut s: Ole32CoreState, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+/// Clear calling thread's OLE clipboard ownership (invoked on final `OleUninitialize`).
+pub fn clipboard_uninitialize_thread(
+    mut s: Ole32CoreState,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        clipboard_uninitialize_thread_io(mut s)
+    }
+}
+
+pub fn ole_set_clipboard(mut s: Ole32CoreState, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if s.destroyed || !Ole32CoreHost.is_ole_initialized() { return CO_E_NOTINITIALIZED }
     let tid = current_tid()
     if clip_is_busy(s, tid) { return CLIPBRD_E_CANT_OPEN }
@@ -662,7 +672,7 @@ pub fn ole_set_clipboard(mut s: Ole32CoreState, data_va: u64) -> i32 needs { por
     hr
 }
 
-pub fn ole_is_current_clipboard(mut s: Ole32CoreState, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_is_current_clipboard(mut s: Ole32CoreState, data_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return S_FALSE }
     let _ = Ole32CoreHost.get_clipboard_sequence_number()
     let _ = clip_active_source_obj(mut s, current_tid())
@@ -674,7 +684,7 @@ pub fn ole_is_current_clipboard(mut s: Ole32CoreState, data_va: u64) -> i32 need
     }
 }
 
-pub fn ole_flush_clipboard(mut s: Ole32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_flush_clipboard(mut s: Ole32CoreState) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if s.destroyed || !Ole32CoreHost.is_ole_initialized() { return E_FAIL }
     let tid = current_tid()
     if clip_is_busy(s, tid) { return CLIPBRD_E_CANT_OPEN }
@@ -715,7 +725,7 @@ pub fn ole_flush_clipboard(mut s: Ole32CoreState) -> i32 needs { port_guest_mem.
     hr
 }
 
-pub fn ole_get_clipboard(mut s: Ole32CoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_get_clipboard(mut s: Ole32CoreState, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if s.destroyed || !mem_writable(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     let seq = Ole32CoreHost.get_clipboard_sequence_number()
@@ -747,7 +757,7 @@ pub fn ole_get_clipboard(mut s: Ole32CoreState, out_va: u64) -> i32 needs { port
 // Snapshot IDataObject & IEnumFORMATETC
 // ---------------------------------------------------------------------------
 
-priv fn clip_snap_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn clip_snap_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
@@ -767,7 +777,7 @@ priv fn clip_snap_add_ref(mut s: Ole32CoreState, this_va: u64) -> u32 {
     next
 }
 
-priv fn clip_snap_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn clip_snap_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let .Some(sid) = s.clip_snap_by_va.lookup(this_va) else { return 0u32 }
     let .Some(r) = s.clip_snaps.lookup(sid) else { return 0u32 }
     if r.refs > 1u32 {
@@ -786,7 +796,7 @@ priv fn clip_snap_release(mut s: Ole32CoreState, this_va: u64) -> u32 needs { po
     0u32
 }
 
-priv fn clip_enumerate_current_formats() -> Vec<OleFormat> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn clip_enumerate_current_formats() -> Vec<OleFormat> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let cf_obj = Ole32CoreHost.register_clipboard_format("DataObject").to_u32()
     let cf_priv = Ole32CoreHost.register_clipboard_format("Ole Private Data").to_u32()
     if cf_priv != 0u32 && Ole32CoreHost.is_clipboard_format_available(cf_priv) {
@@ -818,7 +828,7 @@ priv fn clip_snap_get_data_open(
     req: OleFormat,
     init_med: OleMedium,
     here: bool,
-) -> (i32, OleMedium) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> (i32, OleMedium) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
         // Delegate to live source in the same apartment first.
         let rec_opt = s.clip_snaps.lookup(sid)
         if rec_opt is .Some(rec) && rec.apartment_tid == tid {
@@ -935,7 +945,7 @@ priv fn clip_snap_get_data(
     fmt_va: u64,
     out_med_va: u64,
     here: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(out_med_va, STGMEDIUM_SIZE) { return E_INVALIDARG }
     let .Some(sid) = s.clip_snap_by_va.lookup(this_va) else { return E_INVALIDARG }
     let _ = clip_snap_add_ref(mut s, this_va)
@@ -982,7 +992,7 @@ priv fn clip_snap_get_data(
     }
 }
 
-priv fn clip_snap_query(fmt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn clip_snap_query(fmt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_readable(fmt_va, FORMATETC_SIZE) { return E_INVALIDARG }
     let cf = guest_rd_u16(fmt_va) ?? 0u16
     let aspect = guest_rd_u32(fmt_va + 16u64) ?? 0u32
@@ -992,7 +1002,7 @@ priv fn clip_snap_query(fmt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, 
     S_OK
 }
 
-priv fn clip_snap_canonical(in_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn clip_snap_canonical(in_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_readable(in_va, FORMATETC_SIZE) || !mem_writable(out_va, FORMATETC_SIZE) {
         return E_INVALIDARG
     }
@@ -1003,7 +1013,7 @@ priv fn clip_snap_canonical(in_va: u64, out_va: u64) -> i32 needs { port_guest_m
     DATA_S_SAMEFORMATETC
 }
 
-priv fn clip_snap_enum(mut s: Ole32CoreState, dir: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn clip_snap_enum(mut s: Ole32CoreState, dir: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     if dir != DATADIR_GET { return E_NOTIMPL }
@@ -1026,7 +1036,7 @@ priv fn clip_new_enum_formatetc(
     mut s: Ole32CoreState,
     move formats: Vec<OleFormat>,
     pos: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_clip_vtables(mut s) { return 0u64 }
     let va = alloc_guest_obj(mut s, 8u64)
     if va == 0u64 { return 0u64 }
@@ -1037,7 +1047,7 @@ priv fn clip_new_enum_formatetc(
     va
 }
 
-priv fn clip_enum_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn clip_enum_qi(mut s: Ole32CoreState, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let .Some(iid) = guest_read_guid(iid_va) else { return E_INVALIDARG }
@@ -1078,7 +1088,7 @@ priv fn clip_enum_next(
     requested: u32,
     out_va: u64,
     fetched_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if fetched_va != 0u64 {
         if !mem_writable(fetched_va, 4u64) { return E_INVALIDARG }
         let _ = guest_wr_u32(fetched_va, 0u32)
@@ -1156,7 +1166,7 @@ priv fn clip_enum_reset(mut s: Ole32CoreState, this_va: u64) -> i32 {
     S_OK
 }
 
-priv fn clip_enum_clone(mut s: Ole32CoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn clip_enum_clone(mut s: Ole32CoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(out_va, 8u64) { return E_INVALIDARG }
     let .Some(eid) = s.clip_enum_by_va.lookup(this_va) else { return E_INVALIDARG }
     let .Some(e) = s.clip_enums.remove(eid) else { return E_INVALIDARG }

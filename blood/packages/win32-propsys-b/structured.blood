@@ -40,7 +40,7 @@ priv fn fs_pin(mut state: PropsysBState, id: u32) -> bool {
 priv fn fs_unpin(
     mut state: PropsysBState,
     id: u32,
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.from_sets.remove(id) else { return }
     if o.pins > 0u32 { o.pins -= 1u32 }
     if o.retired && o.pins == 0u32 {
@@ -71,7 +71,7 @@ priv fn fs_add_ref_id(mut state: PropsysBState, id: u32) -> u32 {
 priv fn fs_release_id(
     mut state: PropsysBState,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.from_sets.remove(id) else { return 0u32 }
     if o.retired {
         state.from_sets.insert(id, move o)
@@ -113,7 +113,7 @@ priv fn fs_enumerator(
     mut state: PropsysBState,
     source_va: u64,
     slot: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 8u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -130,7 +130,7 @@ priv fn fs_enum_next(
     mut state: PropsysBState,
     enum_va: u64,
     stat_va: u64,
-) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let fva = match scratch_alloc(mut state, 4u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -149,7 +149,7 @@ priv fn fs_open_set(
     sets_va: u64,
     fmtid: port_bytes.Guid,
     write: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 24u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -168,7 +168,7 @@ priv fn fs_create_set(
     mut state: PropsysBState,
     sets_va: u64,
     fmtid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 24u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -186,7 +186,7 @@ priv fn fs_create_set(
 priv fn fs_collect_keys(
     mut state: PropsysBState,
     id: u32,
-) -> Result<Vec<PropertyKey>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<Vec<PropertyKey>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(source_va) = fs_get_source(state, id) else { return .Err(E_INVALIDARG) }
     let sets_va = match fs_enumerator(mut state, source_va, 6u64) {
         .Ok(p) => p
@@ -310,7 +310,7 @@ priv fn fs_get_value_impl(
     id: u32,
     key: PropertyKey,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     pv_init(out_va)
     let pending_cell: u32 = 0u32
     if state.from_sets.get_view(id) is .Some(o) {
@@ -367,7 +367,7 @@ priv fn fs_commit_set(
     source_va: u64,
     fmtid: port_bytes.Guid,
     snapshot: [PendingProp],
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let write_pids: Vec<u32> = []
     let write_cells: Vec<u32> = []
     let del_pids: Vec<u32> = []
@@ -459,7 +459,7 @@ priv fn fs_commit_set(
 priv fn fs_commit_all(
     mut state: PropsysBState,
     id: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(source_va) = fs_get_source(state, id) else { return E_INVALIDARG }
     let snapshot: Vec<PendingProp> = []
     if state.from_sets.get_view(id) is .Some(o) {
@@ -511,7 +511,7 @@ priv fn fs_qi(
     id: u32,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if out_va == 0u64 || !writable_ptr(out_va, 8u64) { return E_POINTER }
     let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
@@ -529,7 +529,7 @@ priv fn dispatch_from_sets(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(f) = lookup_face(state, this_va, KIND_FROM_SETS) else { return hr_ret(E_INVALIDARG) }
     let id = f.id
     match slot {
@@ -667,7 +667,7 @@ pub fn ps_create_property_store_from_property_set_storage(
     mode: u32,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if out_va == 0u64 || riid_va == 0u64 { return E_POINTER }
     let .Some(source_va) = com_retain(mut state, storage_va) else { return E_POINTER }

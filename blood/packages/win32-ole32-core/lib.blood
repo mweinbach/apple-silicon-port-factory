@@ -81,7 +81,8 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            if !is_valid_guest_span(va, 8u64) { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
         }
     }
 }
@@ -756,7 +757,7 @@ priv fn alloc_obj_id(mut s: Ole32CoreState) -> u32 {
 priv fn alloc_vtable(
     mut s: Ole32CoreState,
     slots: [u32],
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = slots.len() * 8u64
     let .Some(va) = s.arena.alloc(bytes, 8u64) else { return 0u64 }
     for i in 0u64..slots.len() {
@@ -768,7 +769,7 @@ priv fn alloc_vtable(
 priv fn alloc_guest_obj(
     mut s: Ole32CoreState,
     bytes: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.destroyed { return 0u64 }
     let va = (try s.heap.alloc(0u32, bytes)).ok() ?? 0u64
     if va != 0u64 {

@@ -288,6 +288,7 @@ pub fn builder_position(lib: Library, href: Option<u32>) -> Result<u64, i32> {
 pub fn builder_invalidate_revision(mut state: Oleaut32AState, builder_id: u64) needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let old_va: u64 = 0u64
     if state.builders.remove(builder_id) is .Some(b) {
@@ -305,6 +306,7 @@ pub fn builder_invalidate_revision(mut state: Oleaut32AState, builder_id: u64) n
 pub fn builder_ensure_revision(mut state: Oleaut32AState, builder_id: u64) -> Result<(u64, u64), i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let existing = match state.builders.get_view(builder_id) {
         .Some(b) => b.revision_lib_va
@@ -398,7 +400,7 @@ pub fn builder_release(
     builder_id: u64,
     href: Option<u32>,
     is_create: bool,
-) -> u32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let .Some(b) = state.builders.remove(builder_id) else { return 0u32 }
     if href is .Some(h) {
         for i in 0u64..b.type_views.len() {
@@ -451,7 +453,7 @@ pub fn builder_live_comp(
     href: Option<u32>,
     is_create: bool,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let kind: CompKind = match href {
         .None => .LiveLib { builder_id }
@@ -478,7 +480,7 @@ pub fn builder_query_by_guid(
     href: Option<u32>,
     iid: port_bytes.Guid,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let is_lib = href.is_none()
     let fmt = match state.builders.get_view(builder_id) {
         .Some(b) => b.format
@@ -530,7 +532,7 @@ pub fn builder_query(
     href: Option<u32>,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let iid = match query_iid(iid_va, out_va) {
         .Ok(g) => g
         .Err(hr) => return hr
@@ -543,7 +545,7 @@ pub fn builder_live_type(
     builder_id: u64,
     lib_id: u64,
     info_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return 0u64 }
     let .Some(.Info { lib_id: ilib, index, dual }) = state.objects.lookup(info_va) else {
         return info_va
@@ -569,7 +571,7 @@ pub fn builder_nested_comp(
     mut state: Oleaut32AState,
     builder_id: u64,
     href: u32,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let idx_opt: Option<u64> = match state.builders.get_view(builder_id) {
         .Some(b) => lib_local_ref(b.draft.image, href)
         .None => .None
@@ -591,7 +593,7 @@ pub fn builder_bind_type(
     move name: str,
     out_va: u64,
     comp_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let found: Option<(u64, u32)> = match state.builders.get_view(builder_id) {
         .Some(b) => {
             let r: Option<(u64, u32)> = .None
@@ -637,7 +639,7 @@ pub fn builder_bind(
     out_va: u64,
     kind_va: u64,
     binding_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let (rev_id, _) = match builder_ensure_revision(mut state, builder_id) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -691,7 +693,7 @@ priv fn new_builder_library(
     syskind: u32,
     filename_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if filename_va == 0u64 || !writable(out_va, 8u64, 1u64) {
         return E_INVALIDARG
     }
@@ -743,7 +745,7 @@ pub fn create_typelib(
     syskind: u32,
     filename_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     new_builder_library(mut state, .Sltg, syskind, filename_va, out_va)
 }
 
@@ -753,7 +755,7 @@ pub fn create_typelib2(
     syskind: u32,
     filename_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     new_builder_library(mut state, .Msft, syskind, filename_va, out_va)
 }
 
@@ -763,7 +765,7 @@ pub fn builder_add_type(
     name_va: u64,
     kind: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) || name_va == 0u64 || kind > TKIND_UNION {
         return E_INVALIDARG
     }
@@ -895,7 +897,7 @@ pub fn live_lib_dispatch(
     builder_id: u64,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         return .Some(hr_to_rax(builder_query(mut state, builder_id, .None, a.rdx, a.r8)))
     }
@@ -981,7 +983,7 @@ pub fn live_info_dispatch(
     href: u32,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         return .Some(hr_to_rax(builder_query(mut state, builder_id, .Some(href), a.rdx, a.r8)))
     }

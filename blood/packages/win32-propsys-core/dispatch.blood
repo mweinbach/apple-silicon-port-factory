@@ -17,7 +17,7 @@ priv fn dispatch_export_lo(
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => { clear_propvar_array(a.rcx, low_u32(a.rdx)); res_u32(0u32) } // ClearPropVariantArray
         1u32 => { clear_variant_array(a.rcx, low_u32(a.rdx)); res_u32(0u32) } // ClearVariantArray
@@ -83,7 +83,7 @@ priv fn dispatch_export_hi(
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     match id {
         55u32 => res_f64_bits(pv_to_double_default_bits(mut s, a.rcx, xmm.xmm1)) // PropVariantToDoubleWithDefault
         56u32 => res_hr(pv_to_filetime(mut s, a.rcx, low_i32(a.rdx), a.r8)) // PropVariantToFileTime
@@ -155,7 +155,7 @@ priv fn dispatch_vthunk_0(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     match tid {
         VT_STORE_QI | VT_NAMED_QI | VT_CAPS_QI | VT_PERSIST_QI | VT_PSTM_QI | VT_BAG_QI => {
             res_hr(store_qi(mut s, a0, a1, a2))
@@ -205,7 +205,7 @@ priv fn dispatch_vthunk_1(
     a3: u64,
     a4: u64,
     a5: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     match tid {
         VT_DESC_QI => res_hr(desc_qi(mut s, a0, a1, a2))
         VT_DESC_ADDREF => res_u32(desc_add_ref(mut s, a0))
@@ -266,7 +266,7 @@ priv fn dispatch_vthunk_2(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     match tid {
         VT_ELIST_QI => res_hr(elist_qi(mut s, a0, a1, a2))
         VT_ELIST_ADDREF => res_u32(elist_add_ref(mut s, a0))
@@ -333,7 +333,7 @@ priv fn dispatch_vthunk_args(
     a4: u64,
     a5: u64,
     _a6: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if s.destroyed || tid.to_u64() >= VTHUNK_COUNT { return res_hr(E_FAIL) }
     if tid < 44u32 {
         dispatch_vthunk_0(mut s, tid, a0, a1, a2, a3)
@@ -348,13 +348,13 @@ priv fn dispatch_vthunk_args(
 // Public dispatch entry points
 // ---------------------------------------------------------------------------
 
-/// Dispatch export slot `id` (`0..110`) under `PropsysCoreHost` with XMM args.
-pub fn dispatch_by_id_xmm_with_host(
+/// Dispatch export slot `id` (`0..110`) under `PropsysCoreHost` and `GuestIo` with XMM args.
+pub fn dispatch_by_id_xmm_with_host_io(
     mut s: PropsysCoreState,
     id: u32,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if s.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     if id < 55u32 {
         .Some(dispatch_export_lo(mut s, id, a, xmm))
@@ -363,11 +363,23 @@ pub fn dispatch_by_id_xmm_with_host(
     }
 }
 
+/// Dispatch export slot `id` (`0..110`) under `PropsysCoreHost` with XMM args.
+pub fn dispatch_by_id_xmm_with_host(
+    mut s: PropsysCoreState,
+    id: u32,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_xmm_with_host_io(mut s, id, a, xmm)
+    }
+}
+
 priv fn dispatch_repl_by_id(
     mut s: PropsysCoreState,
     rid: u32,
     a: Win64Args,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     match rid {
         0u32 => .Some(res_hr(create_memory_property_store(mut s, a.rcx, a.rdx))) // PSCreateMemoryPropertyStore
         1u32 => .Some(res_hr(ps_get_property_key_from_name(s, a.rcx, a.rdx))) // PSGetPropertyKeyFromName
@@ -377,17 +389,17 @@ priv fn dispatch_repl_by_id(
 }
 
 /// Dispatch any slot `0x5D` export VA, replacement export VA, or internal COM
-/// vtable thunk VA under `PropsysCoreHost` with XMM args. Returns `.None` if
-/// outside this band or destroyed.
-pub fn dispatch_va_xmm_with_host(
+/// vtable thunk VA under `PropsysCoreHost` and `GuestIo` with XMM args.
+/// Returns `.None` if outside this band or destroyed.
+pub fn dispatch_va_xmm_with_host_io(
     mut s: PropsysCoreState,
     va: u64,
     a: Win64Args,
     xmm: Win64XmmArgs,
-) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if s.destroyed { return .None }
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
-        return dispatch_by_id_xmm_with_host(mut s, id, a, xmm)
+        return dispatch_by_id_xmm_with_host_io(mut s, id, a, xmm)
     }
     if propsys_repl_slot_from_va_at(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(rid) {
         return dispatch_repl_by_id(mut s, rid, a)
@@ -399,6 +411,20 @@ pub fn dispatch_va_xmm_with_host(
         ))
     }
     .None
+}
+
+/// Dispatch any slot `0x5D` export VA, replacement export VA, or internal COM
+/// vtable thunk VA under `PropsysCoreHost` with XMM args. Returns `.None` if
+/// outside this band or destroyed.
+pub fn dispatch_va_xmm_with_host(
+    mut s: PropsysCoreState,
+    va: u64,
+    a: Win64Args,
+    xmm: Win64XmmArgs,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_xmm_with_host_io(mut s, va, a, xmm)
+    }
 }
 
 /// Dispatch any slot `0x5D` VA with XMM args under fail-closed `PropsysCoreHost.Unavailable`.
@@ -413,13 +439,24 @@ pub fn dispatch_va_xmm(
     }
 }
 
+/// Dispatch any slot `0x5D` VA under `PropsysCoreHost` and `GuestIo` (integer/pointer args only).
+pub fn dispatch_va_with_host_io(
+    mut s: PropsysCoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
+    dispatch_va_xmm_with_host_io(mut s, va, a, Win64XmmArgs.default())
+}
+
 /// Dispatch any slot `0x5D` VA under `PropsysCoreHost` (integer/pointer args only).
 pub fn dispatch_va_with_host(
     mut s: PropsysCoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
-    dispatch_va_xmm_with_host(mut s, va, a, Win64XmmArgs.default())
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut s, va, a)
+    }
 }
 
 /// Dispatch any slot `0x5D` VA under fail-closed `PropsysCoreHost.Unavailable`.

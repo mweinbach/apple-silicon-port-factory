@@ -86,14 +86,14 @@ priv fn system_time_fields_to_variant_time(
 }
 
 /// `SystemTimeToVariantTime(lpSystemTime, pvtime)` (ordinal 184).
-pub fn system_time_to_variant_time(st_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn system_time_to_variant_time(st_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(st_va, 16u64) || !is_valid_guest_span(out_va, 8u64) { return 0i32 }
-    let ry = port_guest_mem.GuestMemSys.rd_u16(st_va).to_i64()
-    let m = port_guest_mem.GuestMemSys.rd_u16(st_va + 2u64).to_u32()
-    let d = port_guest_mem.GuestMemSys.rd_u16(st_va + 6u64).to_u32()
-    let h = port_guest_mem.GuestMemSys.rd_u16(st_va + 8u64).to_u32()
-    let min = port_guest_mem.GuestMemSys.rd_u16(st_va + 10u64).to_u32()
-    let sec = port_guest_mem.GuestMemSys.rd_u16(st_va + 12u64).to_u32()
+    let ry = rd_u16_raw(st_va).to_i64()
+    let m = rd_u16_raw(st_va + 2u64).to_u32()
+    let d = rd_u16_raw(st_va + 6u64).to_u32()
+    let h = rd_u16_raw(st_va + 8u64).to_u32()
+    let min = rd_u16_raw(st_va + 10u64).to_u32()
+    let sec = rd_u16_raw(st_va + 12u64).to_u32()
     let .Some(vt) = system_time_fields_to_variant_time(ry, m, d, h, min, sec) else { return 0i32 }
     let _ = guest_wr_f64(out_va, vt)
     1i32
@@ -129,18 +129,19 @@ priv fn variant_time_to_st_fields(vt: f64) -> Option<[u16; 8]> {
 }
 
 /// `VariantTimeToSystemTime(vtime, lpSystemTime)` (ordinal 185).
-pub fn variant_time_to_system_time(vt: f64, st_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn variant_time_to_system_time(vt: f64, st_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(st_va, 16u64) { return 0i32 }
     let .Some(f) = variant_time_to_st_fields(vt) else { return 0i32 }
     for i in 0u64..8u64 {
-        port_guest_mem.GuestMemSys.wr_u16(st_va + i * 2u64, f[i])
+        wr_u16_raw(st_va + i * 2u64, f[i])
     }
     1i32
 }
 
 /// `DosDateTimeToVariantTime(wDosDate, wDosTime, pvtime)` (ordinal 14).
 pub fn dos_date_time_to_variant_time(date: u16, time: u16, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let year = 1980u16 + (date >> 9u16)
     let month = (date >> 5u16) & 15u16
@@ -163,31 +164,33 @@ pub fn dos_date_time_to_variant_time(date: u16, time: u16, out_va: u64) -> i32 n
 
 /// `VariantTimeToDosDateTime(vtime, pwDosDate, pwDosTime)` (ordinal 13).
 pub fn variant_time_to_dos_date_time(v: f64, date_va: u64, time_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_guest_span(date_va, 2u64) || !is_valid_guest_span(time_va, 2u64) { return 0i32 }
     let .Some(st) = variant_time_to_st_fields(v) else { return 0i32 }
     if st[0u64] < 1980u16 || st[0u64] > 2099u16 { return 0i32 }
     let d = ((st[0u64] - 1980u16) << 9u16) | (st[1u64] << 5u16) | st[3u64]
     let t = (st[4u64] << 11u16) | (st[5u64] << 5u16) | (st[6u64] >> 1u16)
-    port_guest_mem.GuestMemSys.wr_u16(date_va, d)
-    port_guest_mem.GuestMemSys.wr_u16(time_va, t)
+    wr_u16_raw(date_va, d)
+    wr_u16_raw(time_va, t)
     1i32
 }
 
 /// `VarDateFromUdateEx(pudateIn, lcid, dwFlags, pdateOut)` (ordinal 319).
 pub fn var_date_from_udate_ex(in_va: u64, _lcid: u32, flags: u32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_guest_span(in_va, 18u64) || !is_valid_guest_span(out_va, 8u64) {
         return E_INVALIDARG
     }
-    let f0 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va)).to_i64()
-    let f1 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 2u64)).to_i64()
-    let f3 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 6u64)).to_i64()
-    let f4 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 8u64)).to_i64()
-    let f5 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 10u64)).to_i64()
-    let f6 = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(in_va + 12u64)).to_i64()
+    let f0 = u16_to_i16(rd_u16_raw(in_va)).to_i64()
+    let f1 = u16_to_i16(rd_u16_raw(in_va + 2u64)).to_i64()
+    let f3 = u16_to_i16(rd_u16_raw(in_va + 6u64)).to_i64()
+    let f4 = u16_to_i16(rd_u16_raw(in_va + 8u64)).to_i64()
+    let f5 = u16_to_i16(rd_u16_raw(in_va + 10u64)).to_i64()
+    let f6 = u16_to_i16(rd_u16_raw(in_va + 12u64)).to_i64()
     let year = if f0 >= 0i64 && f0 <= 49i64 {
         f0 + 2000i64
     } else if f0 >= 50i64 && f0 <= 99i64 {
@@ -257,12 +260,13 @@ priv fn unpack_date(value: f64) -> Result<[u16; 9], i32> {
 
 /// `VarUdateFromDate(dateIn, dwFlags, pudateOut)` (ordinal 331).
 pub fn var_udate_from_date(value: f64, _flags: u32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_guest_span(out_va, 18u64) { return E_INVALIDARG }
     let f = match unpack_date(value) { .Ok(v) => v, .Err(hr) => return hr }
     for i in 0u64..9u64 {
-        port_guest_mem.GuestMemSys.wr_u16(out_va + i * 2u64, f[i])
+        wr_u16_raw(out_va + i * 2u64, f[i])
     }
     S_OK
 }
@@ -502,7 +506,7 @@ pub fn var_date_from_str(
     lcid: u32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(out_va, 8u64) || (flags & (VAR_TIMEVALUEONLY | VAR_DATEVALUEONLY)) == 3u32 {
         return E_INVALIDARG
     }
@@ -553,7 +557,7 @@ priv fn format_ole_date(
     value: f64,
     lcid: u32,
     raw_flags: u32,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let loc = match automation_locale(mut state, lcid) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let u = match unpack_date(value) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let st: [u16; 8] = [u[0u64], u[1u64], u[2u64], u[3u64], u[4u64], u[5u64], u[6u64], 0u16]
@@ -604,7 +608,7 @@ pub fn var_bstr_from_date(
     lcid: u32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
     match format_ole_date(mut state, value, lcid, flags) {
         .Ok(text) => automation_text_out(mut state, text, out_va)
@@ -619,7 +623,7 @@ pub fn var_month_name(
     abbreviated: i32,
     _flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if month < 1i32 || month > 12i32 || !is_valid_guest_span(out_va, 8u64) {
         return E_INVALIDARG
     }
@@ -642,7 +646,7 @@ pub fn var_weekday_name(
     first_day: i32,
     _flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if weekday < 1i32 || weekday > 7i32 || first_day < 0i32 || first_day > 7i32
         || !is_valid_guest_span(out_va, 8u64)
     {

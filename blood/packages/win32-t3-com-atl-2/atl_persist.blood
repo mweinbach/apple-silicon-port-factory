@@ -48,7 +48,8 @@ priv struct PropItem {
 }
 
 priv fn persist_check(addr: u64, bytes: u64, write: bool) -> Result<(), i32> needs {
-    Win32T3ComAtl2Host
+    Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if addr == 0u64 || !is_accessible(addr, bytes, write) {
         .Err(E_POINTER)
@@ -81,31 +82,32 @@ priv fn persist_field_size(vt: u16) -> Result<u64, i32> {
 }
 
 priv fn persist_read_entry(version: u32, cursor: u64) -> Result<(PropMapEntry, u64), i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let width: u64 = if version < ATL_VER_100 { 48u64 } else { 56u64 }
     let _ = persist_check(cursor, width, false)?
     let .Some(next) = checked_add64(cursor, width) else { return .Err(E_POINTER) }
     if version < ATL_VER_100 {
         return .Ok((PropMapEntry {
-            name_va: port_guest_mem.GuestMemSys.rd_u64(cursor)
-            dispid: port_guest_mem.GuestMemSys.rd_u32(cursor + 8u64).cast_signed()
-            page_va: port_guest_mem.GuestMemSys.rd_u64(cursor + 16u64)
-            iid_va: port_guest_mem.GuestMemSys.rd_u64(cursor + 24u64)
-            offset: port_guest_mem.GuestMemSys.rd_u32(cursor + 32u64)
-            size: port_guest_mem.GuestMemSys.rd_u32(cursor + 36u64)
-            vt: port_guest_mem.GuestMemSys.rd_u16(cursor + 40u64)
+            name_va: rd_u64_raw(cursor)
+            dispid: rd_u32_raw(cursor + 8u64).cast_signed()
+            page_va: rd_u64_raw(cursor + 16u64)
+            iid_va: rd_u64_raw(cursor + 24u64)
+            offset: rd_u32_raw(cursor + 32u64)
+            size: rd_u32_raw(cursor + 36u64)
+            vt: rd_u16_raw(cursor + 40u64)
         }, next))
     }
-    let name_va = port_guest_mem.GuestMemSys.rd_u64(cursor)
-    let page_va = port_guest_mem.GuestMemSys.rd_u64(cursor + 8u64)
-    let iid_va = port_guest_mem.GuestMemSys.rd_u64(cursor + 16u64)
-    let classes_va = port_guest_mem.GuestMemSys.rd_u64(cursor + 24u64)
-    let class_count = port_guest_mem.GuestMemSys.rd_u32(cursor + 32u64)
-    let dispid = port_guest_mem.GuestMemSys.rd_u32(cursor + 36u64).cast_signed()
-    let offset = port_guest_mem.GuestMemSys.rd_u32(cursor + 40u64)
-    let size = port_guest_mem.GuestMemSys.rd_u32(cursor + 44u64)
-    let vt = port_guest_mem.GuestMemSys.rd_u16(cursor + 48u64)
+    let name_va = rd_u64_raw(cursor)
+    let page_va = rd_u64_raw(cursor + 8u64)
+    let iid_va = rd_u64_raw(cursor + 16u64)
+    let classes_va = rd_u64_raw(cursor + 24u64)
+    let class_count = rd_u32_raw(cursor + 32u64)
+    let dispid = rd_u32_raw(cursor + 36u64).cast_signed()
+    let offset = rd_u32_raw(cursor + 40u64)
+    let size = rd_u32_raw(cursor + 44u64)
+    let vt = rd_u16_raw(cursor + 48u64)
     if name_va != 0u64 && (classes_va != 0u64 || class_count != 0u32) {
         if classes_va == 0u64 || (vt != VT_DISPATCH && vt != VT_UNKNOWN) {
             return .Err(E_INVALIDARG)
@@ -116,7 +118,8 @@ priv fn persist_read_entry(version: u32, cursor: u64) -> Result<(PropMapEntry, u
 }
 
 priv fn persist_member_new(entry: PropMapEntry, this_va: u64, load: bool) -> Result<PropMember, i32> needs {
-    Win32T3ComAtl2Host
+    Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if this_va == 0u64 { return .Err(E_POINTER) }
     let size = entry.size.to_u64()
@@ -133,21 +136,23 @@ priv fn persist_member_new(entry: PropMapEntry, this_va: u64, load: bool) -> Res
 }
 
 priv fn persist_var_alloc(mut st: Win32T3ComAtl2State, vt: u16) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let va = scratch_alloc_zero(mut st, VARIANT_SIZE)
     if va == 0u64 { return .Err(E_OUTOFMEMORY) }
-    port_guest_mem.GuestMemSys.wr_u16(va, vt)
+    wr_u16_raw(va, vt)
     .Ok(va)
 }
 
 priv fn persist_var_drop(mut st: Win32T3ComAtl2State, var_va: u64) needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if var_va == 0u64 { return }
-    let tag = port_guest_mem.GuestMemSys.rd_u16(var_va)
+    let tag = rd_u16_raw(var_va)
     if tag == VT_DISPATCH || tag == VT_UNKNOWN {
-        let obj = port_guest_mem.GuestMemSys.rd_u64(var_va + 8u64)
+        let obj = rd_u64_raw(var_va + 8u64)
         if obj != 0u64 && com_method(obj, 2u64).is_none() {
             scratch_free(mut st, var_va)
             return
@@ -163,8 +168,8 @@ priv fn persist_var_coerce(
     mut st: Win32T3ComAtl2State,
     var_va: u64,
     expected: u16,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
-    let tag = port_guest_mem.GuestMemSys.rd_u16(var_va)
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
+    let tag = rd_u16_raw(var_va)
     if (tag & VT_BYREF) != 0u16 {
         let owned = persist_var_alloc(mut st, VT_EMPTY)?
         let hr = Win32T3ComAtl2Host.variant_copy_ind(owned, var_va) ?? E_NOTIMPL
@@ -181,13 +186,13 @@ priv fn persist_var_coerce(
         guest_copy(var_va, owned, VARIANT_SIZE)
         scratch_free(mut st, owned)
         persist_var_drop(mut st, tmp)
-        tag = port_guest_mem.GuestMemSys.rd_u16(var_va)
+        tag = rd_u16_raw(var_va)
     }
     if tag != VT_EMPTY && tag != VT_NULL && tag != VT_RECORD {
         let _ = persist_field_size(tag)?
     }
     if tag == VT_DISPATCH || tag == VT_UNKNOWN {
-        let obj = port_guest_mem.GuestMemSys.rd_u64(var_va + 8u64)
+        let obj = rd_u64_raw(var_va + 8u64)
         if obj != 0u64 && com_method(obj, 2u64).is_none() { return .Err(E_POINTER) }
     }
     if expected != VT_VARIANT && expected != VT_EMPTY && tag != expected {
@@ -213,10 +218,10 @@ priv fn persist_var_coerce(
 priv fn persist_member_get(
     mut st: Win32T3ComAtl2State,
     m: PropMember,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let _ = persist_check(m.data_va, m.size, false)?
     if m.vt == VT_DISPATCH || m.vt == VT_UNKNOWN {
-        let obj = port_guest_mem.GuestMemSys.rd_u64(m.data_va)
+        let obj = rd_u64_raw(m.data_va)
         if obj != 0u64 {
             if com_method(obj, 1u64).is_none() || com_method(obj, 2u64).is_none() {
                 return .Err(E_POINTER)
@@ -225,16 +230,16 @@ priv fn persist_member_get(
     }
     if m.vt == VT_BOOL && m.size != 2u64 {
         let nonzero = if m.size == 1u64 {
-            port_guest_mem.GuestMemSys.rd_u8(m.data_va) != 0u8
+            rd_u8_raw(m.data_va) != 0u8
         } else {
-            port_guest_mem.GuestMemSys.rd_u32(m.data_va) != 0u32
+            rd_u32_raw(m.data_va) != 0u32
         }
         let val = persist_var_alloc(mut st, VT_BOOL)?
-        if nonzero { port_guest_mem.GuestMemSys.wr_u16(val + 8u64, 0xFFFFu16) }
+        if nonzero { wr_u16_raw(val + 8u64, 0xFFFFu16) }
         return .Ok(val)
     }
     let byref = persist_var_alloc(mut st, VT_BYREF | m.vt)?
-    port_guest_mem.GuestMemSys.wr_u64(byref + 8u64, m.data_va)
+    wr_u64_raw(byref + 8u64, m.data_va)
     let val = match persist_var_alloc(mut st, VT_EMPTY) {
         .Ok(v) => v
         .Err(hr) => {
@@ -255,33 +260,33 @@ priv fn persist_member_put(
     mut st: Win32T3ComAtl2State,
     m: PropMember,
     var_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let _ = persist_check(m.data_va, m.size, true)?
     let payload = var_va + 8u64
     if m.vt == VT_DISPATCH || m.vt == VT_UNKNOWN {
-        let old = port_guest_mem.GuestMemSys.rd_u64(m.data_va)
+        let old = rd_u64_raw(m.data_va)
         if old != 0u64 && com_method(old, 2u64).is_none() { return .Err(E_POINTER) }
-        let nv = port_guest_mem.GuestMemSys.rd_u64(payload)
-        port_guest_mem.GuestMemSys.wr_u64(m.data_va, nv)
-        port_guest_mem.GuestMemSys.zero(var_va, VARIANT_SIZE)
+        let nv = rd_u64_raw(payload)
+        wr_u64_raw(m.data_va, nv)
+        guest_zero(var_va, VARIANT_SIZE)
         if old != 0u64 { let _ = com_release(mut st, old) }
     } else if (m.vt & VT_ARRAY) != 0u16 {
-        let old = port_guest_mem.GuestMemSys.rd_u64(m.data_va)
-        let nv = port_guest_mem.GuestMemSys.rd_u64(payload)
+        let old = rd_u64_raw(m.data_va)
+        let nv = rd_u64_raw(payload)
         if old != 0u64 && old != nv {
             let hr = Win32T3ComAtl2Host.safe_array_destroy(old) ?? E_NOTIMPL
             if hr < 0i32 { return .Err(hr) }
         }
-        port_guest_mem.GuestMemSys.wr_u64(m.data_va, nv)
-        port_guest_mem.GuestMemSys.zero(var_va, VARIANT_SIZE)
+        wr_u64_raw(m.data_va, nv)
+        guest_zero(var_va, VARIANT_SIZE)
     } else if m.vt == VT_BSTR {
-        let old = port_guest_mem.GuestMemSys.rd_u64(m.data_va)
-        let nv = port_guest_mem.GuestMemSys.rd_u64(payload)
-        port_guest_mem.GuestMemSys.wr_u64(m.data_va, nv)
-        port_guest_mem.GuestMemSys.zero(var_va, VARIANT_SIZE)
+        let old = rd_u64_raw(m.data_va)
+        let nv = rd_u64_raw(payload)
+        wr_u64_raw(m.data_va, nv)
+        guest_zero(var_va, VARIANT_SIZE)
         if old != nv { free_bstr(mut st, old) }
     } else if m.vt == VT_VARIANT {
-        let old_vt = port_guest_mem.GuestMemSys.rd_u16(m.data_va)
+        let old_vt = rd_u16_raw(m.data_va)
         if old_vt != VT_EMPTY {
             let hr = Win32T3ComAtl2Host.variant_clear(m.data_va) ?? E_NOTIMPL
             if hr < 0i32 { return .Err(hr) }
@@ -289,16 +294,16 @@ priv fn persist_member_put(
             let _ = Win32T3ComAtl2Host.variant_clear(m.data_va)
         }
         guest_copy(m.data_va, var_va, m.size)
-        port_guest_mem.GuestMemSys.zero(var_va, VARIANT_SIZE)
+        guest_zero(var_va, VARIANT_SIZE)
     } else if m.vt == VT_DECIMAL {
-        port_guest_mem.GuestMemSys.wr_u16(m.data_va, 0u16)
+        wr_u16_raw(m.data_va, 0u16)
         guest_copy(m.data_va + 2u64, var_va + 2u64, 14u64)
     } else if m.vt == VT_BOOL && (m.size == 1u64 || m.size == 4u64) {
-        let enabled = port_guest_mem.GuestMemSys.rd_u16(payload) != 0u16
+        let enabled = rd_u16_raw(payload) != 0u16
         if m.size == 1u64 {
-            port_guest_mem.GuestMemSys.wr_u8(m.data_va, if enabled { 1u8 } else { 0u8 })
+            wr_u8_raw(m.data_va, if enabled { 1u8 } else { 0u8 })
         } else {
-            port_guest_mem.GuestMemSys.wr_u32(m.data_va, if enabled { 1u32 } else { 0u32 })
+            wr_u32_raw(m.data_va, if enabled { 1u32 } else { 0u32 })
         }
     } else {
         guest_copy(m.data_va, payload, m.size)
@@ -310,7 +315,7 @@ priv fn persist_dispatch_qi(
     mut st: Win32T3ComAtl2State,
     unk: u64,
     iid: Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     if com_method(unk, 0u64).is_none() { return .Err(E_POINTER) }
     let (hr, out) = com_qi(mut st, unk, iid)
     if hr < 0i32 { return .Err(hr) }
@@ -325,23 +330,23 @@ priv fn persist_invoke(
     dispid: i32,
     var_va: u64,
     put: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let .Some(inv_fn) = com_method(obj, 6u64) else { return .Err(E_POINTER) }
     let sc = scratch_alloc_zero(mut st, 48u64)
     if sc == 0u64 { return .Err(E_OUTOFMEMORY) }
     let iid_va = sc
     let params_va = sc + 16u64
     let put_id_va = sc + 40u64
-    port_guest_mem.GuestMemSys.wr_u32(put_id_va, DISPID_PROPERTYPUT.cast_unsigned())
+    wr_u32_raw(put_id_va, DISPID_PROPERTYPUT.cast_unsigned())
     let result_va = var_va
     let flags = DISPATCH_PROPERTYGET
     if put {
-        port_guest_mem.GuestMemSys.wr_u64(params_va, var_va)
-        port_guest_mem.GuestMemSys.wr_u64(params_va + 8u64, put_id_va)
-        port_guest_mem.GuestMemSys.wr_u32(params_va + 16u64, 1u32)
-        port_guest_mem.GuestMemSys.wr_u32(params_va + 20u64, 1u32)
+        wr_u64_raw(params_va, var_va)
+        wr_u64_raw(params_va + 8u64, put_id_va)
+        wr_u32_raw(params_va + 16u64, 1u32)
+        wr_u32_raw(params_va + 20u64, 1u32)
         result_va = 0u64
-        let tag = port_guest_mem.GuestMemSys.rd_u16(var_va)
+        let tag = rd_u16_raw(var_va)
         flags = if tag == VT_UNKNOWN || tag == VT_DISPATCH {
             DISPATCH_PROPERTYPUTREF
         } else {
@@ -360,7 +365,8 @@ priv fn persist_invoke(
 }
 
 priv fn persist_property_name(name_va: u64) -> Result<Vec<u16>, i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let out: Vec<u16> = Vec.new()
     while out.len() < DEFAULT_MAX_STR_LEN {
@@ -370,7 +376,7 @@ priv fn persist_property_name(name_va: u64) -> Result<Vec<u16>, i32> needs {
         let count = min_u64(if page_rem == 0u64 { 1u64 } else { page_rem }, cap_rem)
         let _ = persist_check(p, count * 2u64, false)?
         for i in 0u64..count {
-            let unit = port_guest_mem.GuestMemSys.rd_u16(p + i * 2u64)
+            let unit = rd_u16_raw(p + i * 2u64)
             out.push(unit)
             if unit == 0u16 { return .Ok(move out) }
         }
@@ -384,7 +390,7 @@ priv fn persist_properties(
     this_va: u64,
     unk_va: u64,
     load: bool,
-) -> Result<Vec<PropItem>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Result<Vec<PropItem>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let cursor = map_va
     let items: Vec<PropItem> = Vec.new()
     loop {
@@ -423,7 +429,7 @@ priv fn persist_bag_item(
     item_vt: u16,
     loc: PropLocation,
     load: bool,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let disp_obj: u64 = 0u64
     let disp_id: i32 = 0i32
     let is_disp = false
@@ -442,7 +448,7 @@ priv fn persist_bag_item(
         return .Err(E_OUTOFMEMORY)
     }
     for i in 0u64..name_units.len() {
-        port_guest_mem.GuestMemSys.wr_u16(name_va + i * 2u64, name_units[i])
+        wr_u16_raw(name_va + i * 2u64, name_units[i])
     }
     let res: Result<(), i32> = if load {
         let expected = item_vt
@@ -466,7 +472,7 @@ priv fn persist_bag_item(
             match cur_res {
                 .Ok(cur_v) => {
                     match persist_var_coerce(mut st, cur_v, VT_EMPTY) {
-                        .Ok(()) => { expected = port_guest_mem.GuestMemSys.rd_u16(cur_v) }
+                        .Ok(()) => { expected = rd_u16_raw(cur_v) }
                         .Err(hr) => {
                             init_ok = false
                             init_err = hr
@@ -565,7 +571,7 @@ priv fn persist_bag(
     this_va: u64,
     unk_va: u64,
     load: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     if bag_va == 0u64 || map_va == 0u64 { return E_POINTER }
     let items = match persist_properties(version, map_va, this_va, unk_va, load) {
         .Ok(v) => move v
@@ -589,7 +595,7 @@ priv fn atl_persist_bag_load(
     map_va: u64,
     this_va: u64,
     unk_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     persist_bag(mut st, version, bag_va, log_va, map_va, this_va, unk_va, true)
 }
 
@@ -602,7 +608,7 @@ priv fn atl_persist_bag_save(
     map_va: u64,
     this_va: u64,
     unk_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     persist_bag(mut st, version, bag_va, 0u64, map_va, this_va, unk_va, false)
 }
 
@@ -613,7 +619,7 @@ priv fn atl_persist_stream(
     this_va: u64,
     unk_va: u64,
     load: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     if stm_va == 0u64 || map_va == 0u64 { return E_POINTER }
     let slot: u64 = if load { 3u64 } else { 4u64 }
     if com_method(stm_va, slot).is_none() { return E_POINTER }

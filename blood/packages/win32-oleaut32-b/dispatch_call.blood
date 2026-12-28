@@ -17,7 +17,8 @@ priv const CC_CDECL: i32 = 1i32
 priv const CC_STDCALL: i32 = 4i32
 
 priv fn vtable_method_at(obj_va: u64, byte_offset: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     com_method(obj_va, byte_offset / 8u64)
 }
@@ -27,7 +28,7 @@ priv fn default_value(
     obj_va: u64,
     lcid: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     variant_init_internal(out_va)
     let .Some(invoke) = vtable_method_at(obj_va, 6u64 * 8u64) else {
@@ -61,7 +62,7 @@ priv fn convert_default(
     flags: u16,
     vt: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return DISP_E_BADVARTYPE }
     if state.property_depth >= 8u8 { return DISP_E_TYPEMISMATCH }
     let value = alloc_var_buf(mut state)
@@ -85,7 +86,7 @@ priv fn coerce_dispatch(
     flags: u16,
     vt: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if (flags & VARIANT_NOVALUEPROP) != 0u16 { return DISP_E_TYPEMISMATCH }
     let prop_flags: u16 = if vt == VT_BSTR {
         (variant_text_flags(flags) & 0xFFFFu32).to_u16()
@@ -109,7 +110,7 @@ priv fn var_from_disp(
     vt: u16,
     out_va: u64,
     out_size: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return DISP_E_BADVARTYPE }
     if out_va == 0u64 || !is_accessible(out_va, out_size, true) { return E_INVALIDARG }
     let conv = alloc_var_buf(mut state)
@@ -135,7 +136,7 @@ pub fn disp_call_func(
     types_va: u64,
     values_va: u64,
     result_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if (convention != CC_CDECL && convention != CC_STDCALL) || ret_vt == VT_HRESULT || result_va == 0u64 {
         return E_INVALIDARG
     }
@@ -166,8 +167,8 @@ pub fn disp_call_func(
     }
     let uses_xmm = ret_vt == VT_R4 || ret_vt == VT_R8 || ret_vt == VT_DATE
     for i in 0u64..count {
-        let vt = port_guest_mem.GuestMemSys.rd_u16(types_va + i * 2u64)
-        let arg = port_guest_mem.GuestMemSys.rd_u64(values_va + i * 8u64)
+        let vt = rd_u16_raw(types_va + i * 2u64)
+        let arg = rd_u64_raw(values_va + i * 8u64)
         let pos = implicit + i
         if arg == 0u64 || !is_accessible(arg, VARIANT_SIZE, false) { return E_INVALIDARG }
         if pos < 4u64 && (vt == VT_R4 || vt == VT_R8 || vt == VT_DATE) {
@@ -176,9 +177,9 @@ pub fn disp_call_func(
         args[pos] = if vt == VT_VARIANT || vt == VT_DECIMAL {
             arg
         } else if vt == VT_BOOL {
-            u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(arg + 8u64)).to_i64().cast_unsigned()
+            u16_to_i16(rd_u16_raw(arg + 8u64)).to_i64().cast_unsigned()
         } else {
-            port_guest_mem.GuestMemSys.rd_u64(arg + 8u64)
+            rd_u64_raw(arg + 8u64)
         }
     }
     let slots = implicit + count
@@ -204,13 +205,13 @@ pub fn disp_call_func(
     }
     if ret_vt == VT_VARIANT { return S_OK }
     if ret_vt == VT_R4 {
-        port_guest_mem.GuestMemSys.wr_u32(result_va + 8u64, (xmm0 & 0xFFFF_FFFFu64).to_u32())
+        wr_u32_raw(result_va + 8u64, (xmm0 & 0xFFFF_FFFFu64).to_u32())
     } else if ret_vt == VT_R8 || ret_vt == VT_DATE {
-        port_guest_mem.GuestMemSys.wr_u64(result_va + 8u64, xmm0)
+        wr_u64_raw(result_va + 8u64, xmm0)
     } else if ret_vt != VT_DECIMAL {
-        port_guest_mem.GuestMemSys.wr_u64(result_va + 8u64, rax)
+        wr_u64_raw(result_va + 8u64, rax)
     }
-    port_guest_mem.GuestMemSys.wr_u16(result_va, ret_vt)
+    wr_u16_raw(result_va, ret_vt)
     S_OK
 }
 
@@ -221,7 +222,7 @@ pub fn disp_get_ids_of_names(
     names_va: u64,
     count: u32,
     ids_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return E_INVALIDARG }
     let a: [u64; 3] = [names_va, count.to_u64(), ids_va]
     com_call_hr(mut state, info_va, 10u64, a)
@@ -238,7 +239,7 @@ pub fn disp_invoke(
     result_va: u64,
     excep_va: u64,
     arg_err_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if info_va == 0u64 { return E_INVALIDARG }
     let a: [u64; 7] = [
         instance_va
@@ -260,19 +261,19 @@ pub fn disp_get_param(
     target: u16,
     out_va: u64,
     err_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(params_va, 24u64) { return E_INVALIDARG }
-    let args_va = port_guest_mem.GuestMemSys.rd_u64(params_va)
-    let names_va = port_guest_mem.GuestMemSys.rd_u64(params_va + 8u64)
-    let count = port_guest_mem.GuestMemSys.rd_u32(params_va + 16u64)
-    let named = port_guest_mem.GuestMemSys.rd_u32(params_va + 20u64)
+    let args_va = rd_u64_raw(params_va)
+    let names_va = rd_u64_raw(params_va + 8u64)
+    let count = rd_u32_raw(params_va + 16u64)
+    let named = rd_u32_raw(params_va + 20u64)
     let index: u32 = if position < count {
         count - 1u32 - position
     } else {
         if named > count || (named != 0u32 && names_va == 0u64) { return E_INVALIDARG }
         let found: Option<u32> = .None
         for i in 0u32..named {
-            if port_guest_mem.GuestMemSys.rd_u32(names_va + i.to_u64() * 4u64) == position {
+            if rd_u32_raw(names_va + i.to_u64() * 4u64) == position {
                 found = .Some(i)
                 break
             }
@@ -286,7 +287,7 @@ pub fn disp_get_param(
         variant_change_type_ex(mut state, out_va, args_va + index.to_u64() * 24u64, 0u32, 0u16, target)
     }
     if hr < 0i32 && is_valid_guest_span(err_va, 4u64) {
-        port_guest_mem.GuestMemSys.wr_u32(err_va, index)
+        wr_u32_raw(err_va, index)
     }
     hr
 }

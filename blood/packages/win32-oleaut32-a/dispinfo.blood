@@ -17,6 +17,7 @@ priv const PARAMDATA_SIZE: u64 = 16u64
 priv fn copy_disp_name(name_va: u64, mut remaining: u64) -> Result<Option<str>, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if name_va == 0u64 { return .Ok(.None) }
     let bytes: Vec<u8> = []
@@ -51,6 +52,7 @@ priv fn copy_disp_name(name_va: u64, mut remaining: u64) -> Result<Option<str>, 
 priv fn build_disp_library(data_va: u64, lcid: u32) -> Result<Library, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !readable(data_va, 12u64, 1u64) { return .Err(E_INVALIDARG) }
     let methods_va = rd_u64(data_va)
@@ -161,7 +163,7 @@ pub fn create_disp_type_info(
     data_va: u64,
     lcid: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     wr_u64(out_va, 0u64)
     let lib = match build_disp_library(data_va, lcid) {
@@ -189,7 +191,7 @@ pub fn create_std_dispatch(
     instance_va: u64,
     info_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if instance_va == 0u64 || !writable(out_va, 8u64, 1u64) || info_va == 0u64 {
         return E_INVALIDARG
     }
@@ -213,6 +215,7 @@ pub fn create_std_dispatch(
 pub fn std_disp_inner_qi(mut state: Oleaut32AState, id: u64, iid_va: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 8u64, 1u64) { return E_POINTER }
     wr_u64(out_va, 0u64)
@@ -242,6 +245,7 @@ pub fn std_disp_inner_add(mut state: Oleaut32AState, id: u64) -> u32 {
 pub fn std_disp_inner_release(mut state: Oleaut32AState, id: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(obj) = state.std_disps.remove(id) else { return 0u32 }
     if obj.refs > 1u32 {
@@ -260,6 +264,7 @@ pub fn std_disp_inner_release(mut state: Oleaut32AState, id: u64) -> u32 needs {
 pub fn std_disp_qi(mut state: Oleaut32AState, id: u64, iid_va: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(obj) = state.std_disps.lookup(id) else { return E_NOINTERFACE }
     match call_com_raw(mut state, obj.outer_va, 0u64, [iid_va, out_va]) {
@@ -271,6 +276,7 @@ pub fn std_disp_qi(mut state: Oleaut32AState, id: u64, iid_va: u64, out_va: u64)
 pub fn std_disp_add(mut state: Oleaut32AState, id: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(obj) = state.std_disps.lookup(id) else { return 0u32 }
     match call_com_raw(mut state, obj.outer_va, 1u64, []) {
@@ -282,6 +288,7 @@ pub fn std_disp_add(mut state: Oleaut32AState, id: u64) -> u32 needs {
 pub fn std_disp_release(mut state: Oleaut32AState, id: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(obj) = state.std_disps.lookup(id) else { return 0u32 }
     match call_com_raw(mut state, obj.outer_va, 2u64, []) {
@@ -290,7 +297,7 @@ pub fn std_disp_release(mut state: Oleaut32AState, id: u64) -> u32 needs {
     }
 }
 
-pub fn std_disp_type_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+pub fn std_disp_type_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(count_va, 4u64, 1u64) { return E_POINTER }
     wr_u32(count_va, 1u32)
     S_OK
@@ -299,6 +306,7 @@ pub fn std_disp_type_count(count_va: u64) -> i32 needs { port_guest_mem.GuestMem
 pub fn std_disp_type_info(mut state: Oleaut32AState, id: u64, index: u32, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 8u64, 1u64) { return E_POINTER }
     wr_u64(out_va, 0u64)
@@ -316,7 +324,7 @@ pub fn std_disp_ids(
     names_va: u64,
     count: u32,
     ids_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !readable(iid_va, 16u64, 1u64) || rd_guid(iid_va) != GUID_ZERO { return E_INVALIDARG }
     let .Some(obj) = state.std_disps.lookup(id) else { return E_INVALIDARG }
     match call_com_raw(mut state, obj.info_va, 10u64, [names_va, count.to_u64(), ids_va]) {
@@ -335,7 +343,7 @@ pub fn std_disp_invoke(
     result_va: u64,
     exception_va: u64,
     arg_error_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !readable(iid_va, 16u64, 1u64) || rd_guid(iid_va) != GUID_ZERO { return E_INVALIDARG }
     let .Some(obj) = state.std_disps.lookup(id) else { return E_INVALIDARG }
     match call_com_raw(mut state, obj.info_va, 11u64, [

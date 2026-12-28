@@ -14,6 +14,7 @@ namespace win32_oleaut32_a
 pub fn is_owned_com_valid(state: Oleaut32AState, obj_va: u64) -> Option<ComTarget> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(target) = state.objects.lookup(obj_va) else { return .None }
     if state.vtbl_base_va == 0u64 { return .None }
@@ -41,7 +42,7 @@ pub fn call_com_raw(
     obj_va: u64,
     slot: u64,
     args: [u64],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if obj_va == 0u64 || args.len() > 8u64 { return .Err(E_INVALIDARG) }
     if is_owned_com_valid(state, obj_va) is .Some(target) {
         if slot >= com_slot_limit(target) { return .Err(E_POINTER) }
@@ -62,7 +63,7 @@ pub fn call_com_raw(
             r9: if args.len() > 2u64 { args[2] } else { 0u64 }
             stack_args_va: stack_va
         }
-        let res = dispatch_com_slot(mut state, gslot, wa)
+        let res = dispatch_com_slot_io(mut state, gslot, wa)
         if stack_va != 0u64 { heap_free(mut state, stack_va) }
         return match res {
             .Some(v) => .Ok(v)
@@ -88,7 +89,7 @@ pub fn call_com_hr(
     obj_va: u64,
     slot: u64,
     args: [u64],
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let raw = match call_com_raw(mut state, obj_va, slot, args) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -100,6 +101,7 @@ pub fn call_com_hr(
 pub fn validate_com_slot_ok(state: Oleaut32AState, obj_va: u64, slot: u64) -> bool needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if obj_va == 0u64 { return false }
     if is_owned_com_valid(state, obj_va) is .Some(target) {
@@ -111,6 +113,7 @@ pub fn validate_com_slot_ok(state: Oleaut32AState, obj_va: u64, slot: u64) -> bo
 pub fn com_add_ref_raw(mut state: Oleaut32AState, obj_va: u64) needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if obj_va == 0u64 { return }
     let _ = call_com_raw(mut state, obj_va, 1u64, [])
@@ -119,6 +122,7 @@ pub fn com_add_ref_raw(mut state: Oleaut32AState, obj_va: u64) needs {
 pub fn com_release_raw(mut state: Oleaut32AState, obj_va: u64) needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if obj_va == 0u64 { return }
     let _ = call_com_raw(mut state, obj_va, 2u64, [])
@@ -128,6 +132,7 @@ pub fn com_release_raw(mut state: Oleaut32AState, obj_va: u64) needs {
 pub fn metadata_ptr(mut state: Oleaut32AState, obj_va: u64, retain: bool) -> Result<u64, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if obj_va == 0u64 { return .Err(E_FAIL) }
     if !validate_com_slot_ok(state, obj_va, 2u64) { return .Err(E_POINTER) }
@@ -144,6 +149,7 @@ pub fn metadata_ptr(mut state: Oleaut32AState, obj_va: u64, retain: bool) -> Res
 pub fn read_com_lib_attr(mut state: Oleaut32AState, obj_va: u64) -> Result<LibAttr, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(slot_va) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
     let hr = call_com_hr(mut state, obj_va, 7u64, [slot_va])
@@ -162,6 +168,7 @@ pub fn read_com_lib_attr(mut state: Oleaut32AState, obj_va: u64) -> Result<LibAt
 pub fn read_com_type_attr(mut state: Oleaut32AState, obj_va: u64) -> Result<TypeAttr, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(slot_va) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
     let hr = call_com_hr(mut state, obj_va, 3u64, [slot_va])
@@ -181,7 +188,7 @@ pub fn com_lib_documentation(
     mut state: Oleaut32AState,
     obj_va: u64,
     index: i32,
-) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<Option<str>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let .Some(buf) = heap_alloc(mut state, 16u64, true) else { return .Err(E_OUTOFMEMORY) }
     let name_out = buf
     let doc_out = if index < 0i32 { buf + 8u64 } else { 0u64 }

@@ -69,7 +69,7 @@ priv fn bind_key_eq(a: BindEntryKey, b: BindEntryKey) -> bool {
     }
 }
 
-priv fn read_bind_param_key(key_va: u64) -> BindEntryKey needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn read_bind_param_key(key_va: u64) -> BindEntryKey needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if key_va == 0u64 { return .ParamNull }
     match read_wstr_units_bounded(key_va, MAX_WSTR_LEN, E_INVALIDARG) {
         .Ok(u) => .Param(move u)
@@ -99,7 +99,7 @@ priv fn ole_create_bind_ctx(
     mut state: Ole32BState,
     reserved: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !clear_out_ptr(out_va) { return E_INVALIDARG }
     if reserved != 0u32 { return E_INVALIDARG }
     match make_bind_ctx(mut state) {
@@ -116,7 +116,7 @@ priv fn bindctx_register(
     id: u32,
     move key: BindEntryKey,
     obj_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let _ = com_add_ref(mut state, obj_va)
     let .Some(ctx) = state.bind_ctxs.remove(id) else {
         com_release(mut state, obj_va)
@@ -149,7 +149,7 @@ priv fn dispatch_bindctx(
     this_va: u64,
     a1: u64,
     a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_BINDCTX) else { return hr_ret(E_POINTER) }
     let id = face.id
     match slot {
@@ -222,19 +222,19 @@ priv fn dispatch_bindctx(
         }
         6u64 => {
             if !readable_ptr(a1, 4u64) { return hr_ret(E_POINTER) }
-            let sz = port_guest_mem.GuestMemSys.rd_u32(a1).to_u64()
+            let sz = rd_u32_raw(a1).to_u64()
             if sz > BIND_OPTS3_SIZE { return hr_ret(E_INVALIDARG) }
             if sz > 0u64 && !readable_ptr(a1, sz) { return hr_ret(E_POINTER) }
             let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
             for i in 0u64..sz {
-                ctx.options[i] = port_guest_mem.GuestMemSys.rd_u8(a1 + i)
+                ctx.options[i] = rd_u8_raw(a1 + i)
             }
             state.bind_ctxs.insert(id, move ctx)
             hr_ret(S_OK)
         }
         7u64 => {
             if !readable_ptr(a1, 4u64) { return hr_ret(E_POINTER) }
-            let req = port_guest_mem.GuestMemSys.rd_u32(a1).to_u64()
+            let req = rd_u32_raw(a1).to_u64()
             let sz = if req > BIND_OPTS3_SIZE { BIND_OPTS3_SIZE } else { req }
             if !writable_ptr(a1, if sz < 4u64 { 4u64 } else { sz }) { return hr_ret(E_POINTER) }
             let .Some(ctx) = state.bind_ctxs.remove(id) else { return hr_ret(E_POINTER) }
@@ -317,7 +317,7 @@ priv fn make_enum_moniker(
     mut state: Ole32BState,
     move items: Vec<u64>,
     pos: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let .Some(va) = alloc_com_faces(mut state, KIND_ENUM_MK, id, [VT_ENUM_MK_BASE]) else {
         com_release_all(mut state, items)
@@ -334,7 +334,7 @@ priv fn dispatch_enum_mk(
     a1: u64,
     a2: u64,
     a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_ENUM_MK) else { return hr_ret(E_POINTER) }
     let id = face.id
     match slot {
@@ -445,7 +445,7 @@ priv fn dispatch_ctnr_lock(
     this_va: u64,
     a1: u64,
     a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_CTNR_LOCK) else { return hr_ret(E_POINTER) }
     let id = face.id
     let .Some(obj) = state.ctnr_locks.lookup(id) else { return hr_ret(E_POINTER) }
@@ -508,10 +508,10 @@ priv fn mk_display_name(
     mut state: Ole32BState,
     mk_va: u64,
     ctx_va: u64,
-) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let hr = com_call3(mut state, mk_va, 20u64, ctx_va, 0u64, sc)
-    let text_va = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let text_va = rd_u64_raw(sc)
     heap_free_raw(mut state, sc)
     if hr < 0i32 { return .Err(hr) }
     let res = read_wstr_units_bounded(text_va, MAX_WSTR_LEN, MK_E_SYNTAX)
@@ -523,10 +523,10 @@ priv fn rot_reduce(
     mut state: Ole32BState,
     mk_va: u64,
     ctx_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let hr = com_call4(mut state, mk_va, 10u64, ctx_va, 0u64, 0u64, sc)
-    let out = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let out = rd_u64_raw(sc)
     heap_free_raw(mut state, sc)
     if hr < 0i32 { return .Err(hr) }
     if out == 0u64 { return .Err(E_UNEXPECTED) }
@@ -537,7 +537,7 @@ priv fn rot_key(
     mut state: Ole32BState,
     mk_va: u64,
     ctx_va: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if mk_is_objref(state, mk_va) { return .Err(MK_E_NOTBINDABLE) }
     if com_qi(mut state, mk_va, IID_IROTDATA) is .Ok(rot_data) {
         let sc = match scratch_alloc(mut state, ROT_COMPARE_MAX + 8u64) {
@@ -548,7 +548,7 @@ priv fn rot_key(
             }
         }
         let hr = com_call3(mut state, rot_data, 3u64, sc, ROT_COMPARE_MAX, sc + ROT_COMPARE_MAX)
-        let n = port_guest_mem.GuestMemSys.rd_u32(sc + ROT_COMPARE_MAX).to_u64()
+        let n = rd_u32_raw(sc + ROT_COMPARE_MAX).to_u64()
         let bytes_opt: Option<Vec<u8>> = if hr == S_OK && n > 0u64 && n <= ROT_COMPARE_MAX {
             guest_read_vec(sc, n)
         } else {
@@ -576,7 +576,7 @@ priv fn rot_key(
 priv fn rot_find_index(
     mut state: Ole32BState,
     mk_va: u64,
-) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<(u64, u32), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if mk_va == 0u64 { return .Err(E_INVALIDARG) }
     let .Some(owner) = Ole32BHost.current_apartment_id() else { return .Err(CO_E_NOTINITIALIZED) }
     let ctx = match make_bind_ctx(mut state) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -605,7 +605,7 @@ priv fn rot_find_index(
     .Err(MK_E_UNAVAILABLE)
 }
 
-priv fn rot_get(mut state: Ole32BState, mk_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn rot_get(mut state: Ole32BState, mk_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let idx = match rot_find_index(mut state, mk_va) { .Ok((i, _)) => i, .Err(hr) => return .Err(hr) }
     let weak = state.rot_entries[idx].weak
     let target = state.rot_entries[idx].target_va
@@ -622,7 +622,7 @@ priv fn rot_get(mut state: Ole32BState, mk_va: u64) -> Result<u64, i32> needs { 
     }
     let _ = write_guid_checked(sc, IID_IUNKNOWN)
     let hr = com_call2(mut state, target, 3u64, sc, sc + 16u64)
-    let resolved = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let resolved = rd_u64_raw(sc + 16u64)
     heap_free_raw(mut state, sc)
     com_release(mut state, target)
     if hr < 0i32 { return .Err(hr) }
@@ -630,7 +630,7 @@ priv fn rot_get(mut state: Ole32BState, mk_va: u64) -> Result<u64, i32> needs { 
     .Ok(resolved)
 }
 
-priv fn rot_changed(mut state: Ole32BState, mk_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn rot_changed(mut state: Ole32BState, mk_va: u64) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let idx = match rot_find_index(mut state, mk_va) { .Ok((i, _)) => i, .Err(hr) => return .Err(hr) }
     .Ok(state.rot_entries[idx].changed)
 }
@@ -641,7 +641,7 @@ priv fn rot_insert(
     obj_va: u64,
     mk_va: u64,
     cookie_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !writable_ptr(cookie_va, 4u64) { return E_INVALIDARG }
     guest_wr_u32(cookie_va, 0u32)
     if (flags & (ROT_KEEP_ALIVE | ROT_ALLOW_ANY_CLIENT) ^ flags) != 0u32 || obj_va == 0u64 || mk_va == 0u64 {
@@ -665,7 +665,7 @@ priv fn rot_insert(
             }
         }
         let hr = com_call1(mut state, src, 3u64, sc)
-        let w = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let w = rd_u64_raw(sc)
         heap_free_raw(mut state, sc)
         com_release(mut state, src)
         if hr < 0i32 { return hr }
@@ -697,7 +697,7 @@ priv fn rot_insert(
         }
     }
     let ft_hr = com_call3(mut state, red, 16u64, ctx, 0u64, sc)
-    let changed = if ft_hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc) } else { Ole32BHost.filetime_now() }
+    let changed = if ft_hr >= 0i32 { rd_u64_raw(sc) } else { Ole32BHost.filetime_now() }
     heap_free_raw(mut state, sc)
     let key = match rot_key(mut state, red, ctx) {
         .Ok(k) => move k
@@ -751,7 +751,7 @@ priv fn rot_insert(
     if dup { MK_S_MONIKERALREADYREGISTERED } else { S_OK }
 }
 
-priv fn rot_uninitialize(mut state: Ole32BState, apt_id: u64) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn rot_uninitialize(mut state: Ole32BState, apt_id: u64) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let old = std.mem.take(mut state.rot_entries)
     let drop_ptrs: Vec<u64> = []
     let kept: Vec<RotEntry> = []
@@ -775,7 +775,7 @@ priv fn ole_get_running_object_table(
     mut state: Ole32BState,
     reserved: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if reserved != 0u32 { return E_UNEXPECTED }
     if Ole32BHost.current_apartment_id().is_none() { return CO_E_NOTINITIALIZED }
     if !clear_out_ptr(out_va) { return E_POINTER }
@@ -787,7 +787,7 @@ priv fn ole_get_running_object_table(
     S_OK
 }
 
-priv fn ole_destroy_running_object_table(mut state: Ole32BState) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_destroy_running_object_table(mut state: Ole32BState) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let old = std.mem.take(mut state.rot_entries)
     state.rot_created = false
     Ole32BHost.on_rot_changed(false)
@@ -804,7 +804,7 @@ priv fn dispatch_rot(
     slot: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64, a4: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => {
             if !clear_out_ptr(a2) { return hr_ret(E_INVALIDARG) }
@@ -870,7 +870,7 @@ priv fn dispatch_rot(
             let cookie = (a1 & LOW_U32_MASK).to_u32()
             if !readable_ptr(a2, 8u64) { return hr_ret(E_INVALIDARG) }
             let .Some(owner) = Ole32BHost.current_apartment_id() else { return hr_ret(CO_E_NOTINITIALIZED) }
-            let ft = port_guest_mem.GuestMemSys.rd_u64(a2)
+            let ft = rd_u64_raw(a2)
             for i in 0u64..state.rot_entries.len() {
                 if state.rot_entries[i].cookie == cookie && state.rot_entries[i].apartment == owner {
                     state.rot_entries[i].changed = ft

@@ -39,21 +39,21 @@ priv struct OleIo {
     err_hr: i32
 }
 
-priv fn ole_io_new(stream_va: u64, stg_va: u64, is_put: bool) -> Result<OleIo, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_io_new(stream_va: u64, stg_va: u64, is_put: bool) -> Result<OleIo, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if stream_va == 0u64 || !readable_ptr(stream_va, 8u64) { return .Err(E_INVALIDARG) }
     if stg_va == 0u64 || !readable_ptr(stg_va, 8u64) { return .Err(E_POINTER) }
-    let vtbl_stg = port_guest_mem.GuestMemSys.rd_u64(stg_va)
+    let vtbl_stg = rd_u64_raw(stg_va)
     if vtbl_stg == 0u64 || !readable_ptr(vtbl_stg + 32u64, 8u64) { return .Err(E_POINTER) }
     if !is_put && !readable_ptr(vtbl_stg + 24u64, 8u64) { return .Err(E_POINTER) }
     let err_hr = if is_put { CONVERT10_E_OLESTREAM_PUT } else { CONVERT10_E_OLESTREAM_GET }
-    let tbl = port_guest_mem.GuestMemSys.rd_u64(stream_va)
+    let tbl = rd_u64_raw(stream_va)
     if tbl == 0u64 || !readable_ptr(tbl, 16u64) { return .Err(err_hr) }
-    let cb = port_guest_mem.GuestMemSys.rd_u64(tbl + (if is_put { 8u64 } else { 0u64 }))
+    let cb = rd_u64_raw(tbl + (if is_put { 8u64 } else { 0u64 }))
     if cb == 0u64 || (Ole32BHost.is_code_ptr(cb) is .Some(false)) { return .Err(err_hr) }
     .Ok(OleIo { stream_va, cb_va: cb, err_hr })
 }
 
-priv fn ole_io_read(mut state: Ole32BState, io: OleIo, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_io_read(mut state: Ole32BState, io: OleIo, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok([]) }
     if len > MAX_BLOB_LEN { return .Err(CONVERT10_E_OLESTREAM_FMT) }
     let buf_va = match scratch_alloc(mut state, OLE1_CHUNK) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -80,7 +80,7 @@ priv fn ole_io_read(mut state: Ole32BState, io: OleIo, len: u64) -> Result<Vec<u
     .Ok(move out)
 }
 
-priv fn ole_io_write(mut state: Ole32BState, io: OleIo, data: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_io_write(mut state: Ole32BState, io: OleIo, data: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let len = data.len()
     if len == 0u64 { return .Ok(()) }
     let buf_va = match scratch_alloc(mut state, OLE1_CHUNK) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
@@ -102,18 +102,18 @@ priv fn ole_io_write(mut state: Ole32BState, io: OleIo, data: [u8]) -> Result<()
     .Ok(())
 }
 
-priv fn ole_io_get_u32(mut state: Ole32BState, io: OleIo) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_io_get_u32(mut state: Ole32BState, io: OleIo) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let b = match ole_io_read(mut state, io, 4u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     .Ok(rd_u32_le(b, 0u64))
 }
 
-priv fn ole_io_put_u32(mut state: Ole32BState, io: OleIo, v: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_io_put_u32(mut state: Ole32BState, io: OleIo, v: u32) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let b: Vec<u8> = []
     push_u32_le(mut b, v)
     ole_io_write(mut state, io, b)
 }
 
-priv fn ole_io_get_name(mut state: Ole32BState, io: OleIo) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_io_get_name(mut state: Ole32BState, io: OleIo) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let sz = match ole_io_get_u32(mut state, io) { .Ok(v) => v.to_u64(), .Err(hr) => return .Err(hr) }
     if sz > OLE1_MAX_NAME { return .Err(CONVERT10_E_OLESTREAM_FMT) }
     let b = match ole_io_read(mut state, io, sz) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
@@ -126,7 +126,7 @@ priv fn ole_io_get_name(mut state: Ole32BState, io: OleIo) -> Result<Vec<u8>, i3
     .Ok(move b)
 }
 
-priv fn ole_io_put_name(mut state: Ole32BState, io: OleIo, b: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_io_put_name(mut state: Ole32BState, io: OleIo, b: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match ole_io_put_u32(mut state, io, b.len().to_u32()) { .Ok(()) => {}, .Err(hr) => return .Err(hr) }
     ole_io_write(mut state, io, b)
 }
@@ -306,7 +306,7 @@ priv fn cstr_lit_bytes(lit: str) -> Vec<u8> {
     v
 }
 
-priv fn pres_get_from_io(mut state: Ole32BState, io: OleIo) -> Result<Option<Ole1Pres>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pres_get_from_io(mut state: Ole32BState, io: OleIo) -> Result<Option<Ole1Pres>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if ole_io_get_u32(mut state, io) is .Err(hr) { return .Err(hr) }
     let kind = match ole_io_get_u32(mut state, io) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     if kind == 0u32 { return .Ok(.None) }
@@ -336,7 +336,7 @@ priv fn pres_get_from_io(mut state: Ole32BState, io: OleIo) -> Result<Option<Ole
     .Ok(.Some(Ole1Pres { format: fmt, width: w, height: h, bits: move bits }))
 }
 
-priv fn pres_put_to_io(mut state: Ole32BState, io: OleIo, pres: Ole1Pres) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pres_put_to_io(mut state: Ole32BState, io: OleIo, pres: Ole1Pres) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if ole_io_put_u32(mut state, io, OLE1_STATIC) is .Err(hr) { return .Err(hr) }
     let is_mf = pres.format == CF_METAFILEPICT
     let cls = cstr_lit_bytes(if is_mf { "METAFILEPICT" } else { "DIB" })
@@ -362,7 +362,7 @@ priv fn wrap_neg_u32(x: u32) -> u32 {
     0u32 - x
 }
 
-priv fn pres_save_to_stg(mut state: Ole32BState, stg_va: u64, pres: Ole1Pres, device: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pres_save_to_stg(mut state: Ole32BState, stg_va: u64, pres: Ole1Pres, device: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let hdr: Vec<u8> = Vec.with_capacity(36u64 + device.len())
     push_u32_le(mut hdr, 0xFFFF_FFFFu32)
     push_u32_le(mut hdr, pres.format.to_u32())
@@ -386,7 +386,7 @@ priv fn pres_save_to_stg(mut state: Ole32BState, stg_va: u64, pres: Ole1Pres, de
     r
 }
 
-priv fn pres_read_from_stg(mut state: Ole32BState, stg_va: u64) -> Result<Option<Ole1Pres>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pres_read_from_stg(mut state: Ole32BState, stg_va: u64) -> Result<Option<Ole1Pres>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let stm = match stg_open_stream(mut state, stg_va, ole_pres000_name(), STGM_READ, false) {
         .Ok(s) => s
         .Err(err_c) if err_c == STG_E_FILENOTFOUND => return .Ok(.None)
@@ -475,7 +475,7 @@ priv fn starts_with_cfb(b: [u8]) -> bool {
     true
 }
 
-priv fn stg_missing_stream(mut state: Ole32BState, stg_va: u64, name: str) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn stg_missing_stream(mut state: Ole32BState, stg_va: u64, name: str) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match stg_open_stream(mut state, stg_va, name, STGM_READ, false) {
         .Ok(s) => { com_release(mut state, s)
             .Ok(false) }
@@ -484,7 +484,7 @@ priv fn stg_missing_stream(mut state: Ole32BState, stg_va: u64, name: str) -> Re
     }
 }
 
-priv fn ole1_create_comp_obj(mut state: Ole32BState, stg_va: u64, name_a: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole1_create_comp_obj(mut state: Ole32BState, stg_va: u64, name_a: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let clsid = GUID_ZERO
     let label_a: Vec<u8> = []
     if !name_a.is_empty() {
@@ -500,7 +500,7 @@ priv fn ole1_create_comp_obj(mut state: Ole32BState, stg_va: u64, name_a: [u8]) 
             let sc = match scratch_alloc(mut state, 24u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
             let _ = write_guid_checked(sc, clsid)
             if ole_reg_get_user_type(mut state, sc, 1u32, sc + 16u64) == S_OK {
-                let lva = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+                let lva = rd_u64_raw(sc + 16u64)
                 if lva != 0u64 {
                     if read_wstr_units_z_bounded(lva, MAX_WSTR_LEN, E_INVALIDARG) is .Ok(lu) {
                         if units_z_to_ansi(lu) is .Ok(la) { label_a = move la }
@@ -533,7 +533,7 @@ priv struct Ole1Embedded {
     pres: Option<Ole1Pres>
 }
 
-priv fn ole1_read_embedded(mut state: Ole32BState, io: OleIo) -> Result<Ole1Embedded, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole1_read_embedded(mut state: Ole32BState, io: OleIo) -> Result<Ole1Embedded, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let ver = match ole_io_get_u32(mut state, io) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let kind = match ole_io_get_u32(mut state, io) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     if ver != OLE1_VERSION || kind != OLE1_EMBEDDED { return .Err(CONVERT10_E_OLESTREAM_FMT) }
@@ -551,7 +551,7 @@ priv fn ole1_read_embedded(mut state: Ole32BState, io: OleIo) -> Result<Ole1Embe
     }
 }
 
-priv fn ole1_save_embedded(mut state: Ole32BState, emb: Ole1Embedded, stg_va: u64, device_opt: Option<Vec<u8>>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole1_save_embedded(mut state: Ole32BState, emb: Ole1Embedded, stg_va: u64, device_opt: Option<Vec<u8>>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if emb.compound_va != 0u64 {
         let .Some(face) = lookup_face(state, emb.compound_va, KIND_MEM_STG) else { return .Err(E_FAIL) }
         if device_opt.is_none() { remove_olepres_from_mem_stg(mut state, face.id) }
@@ -589,7 +589,7 @@ priv fn ole1_save_embedded(mut state: Ole32BState, emb: Ole1Embedded, stg_va: u6
     .Ok(())
 }
 
-priv fn ole1_program_id(mut state: Ole32BState, stg_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole1_program_id(mut state: Ole32BState, stg_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match read_comp_obj_details(mut state, stg_va, .Some(OLE1_MAX_NAME)) {
         .Ok(rec) => return .Ok(move rec.prog_id_a)
         .Err(hr) => if hr != STG_E_FILENOTFOUND { return .Err(hr) }
@@ -604,7 +604,7 @@ priv fn ole1_program_id(mut state: Ole32BState, stg_va: u64) -> Result<Vec<u8>, 
     .Ok(move enc.bytes)
 }
 
-priv fn ole1_export(mut state: Ole32BState, stg_va: u64, io: OleIo, separate: bool, move sep_pres: Option<Ole1Pres>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole1_export(mut state: Ole32BState, stg_va: u64, io: OleIo, separate: bool, move sep_pres: Option<Ole1Pres>) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let name_a = match ole1_program_id(mut state, stg_va) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     let bytes = match stg_open_stream(mut state, stg_va, ole10_native_name(), STGM_READ, false) {
         .Ok(stm) => {
@@ -642,7 +642,7 @@ priv fn ole_convert_olestream_to_istorage(
     stream_va: u64,
     stg_va: u64,
     target_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if stream_va == 0u64 || stg_va == 0u64 { return E_INVALIDARG }
     let tgt = match copy_target_device(target_va) { .Ok(v) => move v, .Err(_) => return E_INVALIDARG }
     let dev = match encode_target_device(tgt) { .Ok(v) => move v, .Err(_) => return E_INVALIDARG }
@@ -658,7 +658,7 @@ priv fn ole_convert_istorage_to_olestream(
     mut state: Ole32BState,
     stg_va: u64,
     stream_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if stg_va == 0u64 || stream_va == 0u64 { return E_INVALIDARG }
     let io = match ole_io_new(stream_va, stg_va, true) { .Ok(v) => v, .Err(hr) => return hr }
     match ole1_export(mut state, stg_va, io, false, .None) { .Ok(()) => S_OK, .Err(hr) => hr }
@@ -673,7 +673,7 @@ priv fn ole_convert_istorage_to_olestream_ex(
     size: u32,
     medium_va: u64,
     stream_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if stg_va == 0u64 || stream_va == 0u64 { return E_INVALIDARG }
     let io = match ole_io_new(stream_va, stg_va, true) { .Ok(v) => v, .Err(hr) => return hr }
     let pres: Option<Ole1Pres> = if format == 0u16 {
@@ -711,7 +711,7 @@ priv fn ole_convert_olestream_to_istorage_ex(
     h_va: u64,
     sz_va: u64,
     med_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if stg_va == 0u64 || stream_va == 0u64 { return E_INVALIDARG }
     let dst_stm: u64 = 0u64
     if fmt_va != 0u64 {

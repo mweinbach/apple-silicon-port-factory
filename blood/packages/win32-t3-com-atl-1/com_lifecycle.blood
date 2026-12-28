@@ -110,7 +110,7 @@ pub fn qi_obj_guid(
     base: u64,
     iid: port_bytes.Guid,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(hdr) = st.objs.lookup(base) else { return E_INVALIDARG }
@@ -148,7 +148,8 @@ pub fn qi_obj_guid(
 }
 
 pub fn shared_qi(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let ppv = a.r8
     if ppv == 0u64 { return E_POINTER }
@@ -164,7 +165,8 @@ pub fn shared_add_ref(mut st: Win32T3ComAtl1State, a: Win64Args) -> u32 {
 }
 
 priv fn destroy_obj_by_kind(mut st: Win32T3ComAtl1State, base: u64, kind: u8) needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     match kind {
         OKIND_ATL_ERROR_INFO => {
@@ -287,7 +289,8 @@ priv fn destroy_obj_by_kind(mut st: Win32T3ComAtl1State, base: u64, kind: u8) ne
 }
 
 pub fn release_obj_by_base(mut st: Win32T3ComAtl1State, base: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if base == 0u64 { return 0u32 }
     let .Some(hdr) = st.objs.lookup(base) else { return 0u32 }
@@ -307,14 +310,16 @@ pub fn release_obj_by_base(mut st: Win32T3ComAtl1State, base: u64) -> u32 needs 
 }
 
 pub fn shared_release(mut st: Win32T3ComAtl1State, a: Win64Args) -> u32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ent) = st.iface_to_obj.lookup(a.rcx) else { return 0u32 }
     release_obj_by_base(mut st, ent.base)
 }
 
 pub fn shared_cf_create_instance(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(ent) = st.iface_to_obj.lookup(a.rcx) else { return E_POINTER }
     let .Some(clsid) = st.cf_clsids.lookup(ent.base) else { return CLASS_E_CLASSNOTAVAILABLE }
@@ -350,17 +355,17 @@ pub fn shared_cf_lock_server(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 n
     S_OK
 }
 
-pub fn shared_ret_notimpl_out(a: Win64Args, idx: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn shared_ret_notimpl_out(a: Win64Args, idx: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(a.arg(idx))
     E_NOTIMPL
 }
 
-pub fn shared_ret_zero_out1_ok(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn shared_ret_zero_out1_ok(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.rdx != 0u64 { wr_u32(a.rdx, 0u32) }
     S_OK
 }
 
-pub fn shared_disp_get_tic(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn shared_disp_get_tic(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.rdx != 0u64 { wr_u32(a.rdx, 0u32) }
     S_OK
 }

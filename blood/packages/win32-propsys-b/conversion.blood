@@ -26,7 +26,7 @@ priv fn safe_array_finish(
     vt: u16,
     out_va: u64,
     fill_hr: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let unlock = PropsysBHost.safe_array_unaccess_data(psa)
     let hr = if fill_hr >= 0i32 { unlock } else { fill_hr }
     if hr < 0i32 {
@@ -43,7 +43,7 @@ priv fn convert_vector_to_variant(
     value_va: u64,
     out_va: u64,
     depth: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let source = pv_vt(value_va) & VT_TYPEMASK
     let count = guest_rd_u32(value_va + 8u64)
     let data = guest_rd_u64(value_va + 16u64) ?? 0u64
@@ -86,7 +86,7 @@ priv fn convert_vector_items(
     data: u64,
     target: u64,
     depth: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 24u64) {
         .Ok(p) => p
         .Err(hr) => return hr
@@ -141,7 +141,7 @@ priv fn pv_to_variant_inner(
     value_va: u64,
     out_va: u64,
     depth: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 || out_va == 0u64 || value_va == out_va { return E_INVALIDARG }
     if !readable_ptr(value_va, 24u64) || !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
@@ -192,7 +192,7 @@ pub fn prop_variant_to_variant(
     mut state: PropsysBState,
     propvar_va: u64,
     var_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     pv_to_variant_inner(mut state, propvar_va, var_va, 0u32)
 }
 
@@ -200,7 +200,7 @@ pub fn prop_variant_to_variant(
 pub fn variant_to_prop_variant(
     var_va: u64,
     propvar_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 || propvar_va == 0u64 || var_va == propvar_va { return E_INVALIDARG }
     if !readable_ptr(var_va, 24u64) || !writable_ptr(propvar_va, 24u64) { return E_POINTER }
     let vt = pv_vt(var_va)

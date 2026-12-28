@@ -131,24 +131,17 @@ priv fn pkt_pad(mut pkt: std.bytes.Bytes, len: u64) -> Result<(), i32> {
     .Ok(())
 }
 
-priv fn pkt_raw(mut pkt: std.bytes.Bytes, at_va: u64, len: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+priv fn pkt_raw(mut pkt: std.bytes.Bytes, at_va: u64, len: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok(()) }
     if at_va == 0u64 { return .Err(E_INVALIDARG) }
     if !readable_ptr(at_va, len) { return .Err(E_POINTER) }
     if len > U32_MAX_U64 - pkt.len() { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
-    let tmp: [u8; 4096] = [0u8; 4096]
-    let off: u64 = 0u64
-    while off < len {
-        let rem = len - off
-        let n = if rem > 4096u64 { 4096u64 } else { rem }
-        port_guest_mem.GuestMemSys.read_into(at_va + off, mut tmp, n)
-        for i in 0u64..n { pkt.push_byte(tmp[i]) }
-        off += n
-    }
+    let .Some(chunk) = win32_rt_base.read_bytes_io(at_va, len) else { return .Err(E_POINTER) }
+    pkt.push_bytes(chunk.view_of())
     .Ok(())
 }
 
-priv fn pkt_string(mut pkt: std.bytes.Bytes, t: u16, s_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+priv fn pkt_string(mut pkt: std.bytes.Bytes, t: u16, s_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return pkt_dword(mut pkt, 0u32) }
     if t == VT_BSTR {
         let n = bstr_byte_len(s_va).to_u64()
@@ -182,7 +175,7 @@ priv fn pkt_string(mut pkt: std.bytes.Bytes, t: u16, s_va: u64) -> Result<(), i3
     pkt_pad(mut pkt, bytes)
 }
 
-priv fn pkt_clipboard(mut pkt: std.bytes.Bytes, clip_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+priv fn pkt_clipboard(mut pkt: std.bytes.Bytes, clip_va: u64) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if !readable_ptr(clip_va, 16u64) { return .Err(E_POINTER) }
     let sz = guest_rd_u32(clip_va)
     if sz < 4u32 { return .Err(E_INVALIDARG) }
@@ -199,7 +192,7 @@ priv fn pkt_array_items(
     data_va: u64,
     bytes: u64,
     depth: u8,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return .Err(E_INVALIDARG) }
     if t == VT_BSTR {
         let i: u64 = 0u64
@@ -231,7 +224,7 @@ priv fn pkt_array(
     t: u16,
     psa: u64,
     depth: u8,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let w = match ser_array_stride(t) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -276,7 +269,7 @@ priv fn pkt_value(
     mut pkt: std.bytes.Bytes,
     pv_va: u64,
     depth: u8,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if depth > MAX_NESTING || pv_va == 0u64 { return .Err(E_INVALIDARG) }
     if !readable_ptr(pv_va, 24u64) { return .Err(E_POINTER) }
     let vt = pv_vt(pv_va)
@@ -351,7 +344,7 @@ priv fn pkt_value(
 }
 
 /// Cross-slice helper encoding a Win64 `PROPVARIANT` into `[MS-OLEPS]` bytes.
-pub fn encode_property(value_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+pub fn encode_property(value_va: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return .Err(E_POINTER) }
     let pkt = std.bytes.Bytes.new()
     if pkt_value(mut pkt, value_va, 0u8) is .Err(hr) { return .Err(hr) }
@@ -415,7 +408,7 @@ priv fn ser_dup_slice(
     data: [u8],
     start: u64,
     len: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let p = match ser_alloc(mut state, len) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -431,7 +424,7 @@ priv fn cur_string(
     mut state: PropsysBState,
     mut c: PacketCursor,
     t: u16,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let n = match cur_dword(mut c) {
         .Ok(v) => v.to_u64()
         .Err(hr) => return .Err(hr)
@@ -483,7 +476,7 @@ priv fn cur_array_items(
     data_va: u64,
     bytes: u64,
     depth: u8,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if bytes == 0u64 { return .Ok(()) }
     if data_va == 0u64 { return .Err(E_OUTOFMEMORY) }
     if t == VT_BSTR {
@@ -540,7 +533,7 @@ priv fn cur_array(
     t: u16,
     out_va: u64,
     depth: u8,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let elem_vt = match cur_dword(mut c) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -614,7 +607,7 @@ priv fn cur_value(
     mut c: PacketCursor,
     out_va: u64,
     depth: u8,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if depth > MAX_NESTING { return .Err(HRESULT_INVALID_DATA) }
     let vt_u32 = match cur_dword(mut c) {
         .Ok(v) => v
@@ -791,7 +784,7 @@ pub fn decode_property(
     mut state: PropsysBState,
     bytes: [u8],
     out_va: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return .Err(E_POINTER) }
     let copy: Vec<u8> = Vec.with_capacity(bytes.len())
     for i in 0u64..bytes.len() { copy.push(bytes[i]) }
@@ -823,7 +816,7 @@ pub fn stg_serialize_prop_variant(
     value_va: u64,
     out_va: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || count_va == 0u64 { return E_POINTER }
     if !writable_ptr(out_va, 8u64) || !writable_ptr(count_va, 4u64) { return E_POINTER }
     guest_wr_u64(out_va, 0u64)
@@ -848,7 +841,7 @@ pub fn stg_deserialize_prop_variant(
     bytes_va: u64,
     capacity: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
     if bytes_va == 0u64 { return E_POINTER }

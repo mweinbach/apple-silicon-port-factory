@@ -33,7 +33,7 @@ priv fn call_com_raw_unlocked(
     obj_va: u64,
     slot: u64,
     args: [u64],
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease, win32_rt_base.GuestIo } {
     if obj_va == 0u64 || args.len() > 8u64 { return .Err(E_INVALIDARG) }
     let .Some(st) = Oleaut32AStateLease.take() else { return .Err(E_FAIL) }
     if is_owned_com_valid(st, obj_va).is_some() {
@@ -62,7 +62,7 @@ priv fn delegate_dispatch_unlocked(
     result_va: u64,
     exception_va: u64,
     arg_error_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease, win32_rt_base.GuestIo } {
     if instance_va == 0u64 { return E_INVALIDARG }
     let .Some(st) = Oleaut32AStateLease.take() else { return E_FAIL }
     let .Some(buf) = heap_alloc(mut st, 40u64, true) else {
@@ -117,7 +117,7 @@ priv fn release_invoke_target(
     index: u64,
     dual: bool,
     is_live: bool,
-) needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if is_live {
         let _ = lib_release_id(mut state, lib_id)
     } else {
@@ -127,7 +127,7 @@ priv fn release_invoke_target(
 
 priv fn info_invoke_unlocked(
     a: Win64Args,
-) -> Oleaut32AUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
+) -> Oleaut32AUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease, win32_rt_base.GuestIo } {
     let instance_va = a.rdx
     let id = a.i32(2u64)
     let flags = a.u16(3u64)
@@ -351,13 +351,24 @@ priv fn info_invoke_unlocked(
 }
 
 /// Dispatch `ITypeInfo::Invoke` without holding the `Oleaut32AState` slot lease
+/// across `DispCallFunc` or delegated `IDispatch::Invoke` under active `GuestIo`.
+pub fn try_dispatch_unlocked_io(
+    va: u64,
+    a: Win64Args,
+) -> Oleaut32AUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease, win32_rt_base.GuestIo } {
+    if va == DISPATCH_COM_BASE + (INFO_INVOKE_GSLOT * DISPATCH_STRIDE) {
+        return info_invoke_unlocked(a)
+    }
+    .Fallback
+}
+
+/// Dispatch `ITypeInfo::Invoke` without holding the `Oleaut32AState` slot lease
 /// across `DispCallFunc` or delegated `IDispatch::Invoke`.
 pub fn try_dispatch_unlocked(
     va: u64,
     a: Win64Args,
 ) -> Oleaut32AUnlockedResult needs { port_guest_mem.GuestMemSys, Oleaut32AHost, Oleaut32AStateLease } {
-    if va == DISPATCH_COM_BASE + (INFO_INVOKE_GSLOT * DISPATCH_STRIDE) {
-        return info_invoke_unlocked(a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
     }
-    .Fallback
 }

@@ -22,7 +22,7 @@ priv fn olecli_register_client_doc(
     classname: u64,
     docname: u64,
     out_ptr: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_ptr == 0u64 { return OLE_ERROR_ADDRESS }
     if read_ansi_z_opt(classname, DEFAULT_MAX_STR_LEN).is_none() { return OLE_ERROR_NAME }
     let .Some(doc) = read_ansi_z_opt(docname, DEFAULT_MAX_STR_LEN) else { return OLE_ERROR_NAME }
@@ -40,7 +40,7 @@ priv fn olecli_rename_client_doc(
     mut st: Win32T3ComAtl2State,
     h: u64,
     new_name: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(name) = read_ansi_z_opt(new_name, DEFAULT_MAX_STR_LEN) else { return OLE_ERROR_NAME }
     let .Some(e) = st.client_docs.remove(h) else { return OLE_ERROR_HANDLE }
     e.doc_name = move name
@@ -73,7 +73,8 @@ priv fn olecli_query_clip(protocol: u64, fmt_name: str, clipformat: i32) -> i32 
 }
 
 priv fn olecli_null_out_status(pp_obj: u64, status: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     write_null_out(pp_obj)
     status
@@ -83,14 +84,14 @@ priv fn olecli_check_obj(obj: u64, ok_status: i32) -> i32 {
     if obj == 0u64 { OLE_ERROR_OBJECT } else { ok_status }
 }
 
-priv fn olecli_query_type(obj: u64, ptype: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn olecli_query_type(obj: u64, ptype: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if obj == 0u64 { return OLE_ERROR_OBJECT }
     if ptype == 0u64 { return OLE_ERROR_ADDRESS }
     guest_wr_u32(ptype, OT_STATIC.cast_unsigned())
     OLE_OK
 }
 
-priv fn olecli_query_bounds(obj: u64, prect: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn olecli_query_bounds(obj: u64, prect: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if obj == 0u64 { return OLE_ERROR_OBJECT }
     if prect == 0u64 { return OLE_ERROR_ADDRESS }
     guest_zero(prect, 16u64)
@@ -125,20 +126,22 @@ priv fn olecli_set_bounds(obj: u64, prect: u64) -> i32 {
 }
 
 priv fn olecli_get_link_update_options(obj: u64, popt: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return OLE_ERROR_OBJECT }
     if popt != 0u64 { guest_wr_u32(popt, 0u32) }
     OLE_OK
 }
 
-priv fn olecli_get_data(obj: u64, phdata: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn olecli_get_data(obj: u64, phdata: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(phdata)
     if obj == 0u64 { OLE_ERROR_OBJECT } else { OLE_ERROR_FORMAT }
 }
 
 priv fn olecli_enum_objects(st: Win32T3ComAtl2State, h: u64, pp_obj: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if pp_obj == 0u64 { return OLE_ERROR_ADDRESS }
     if !st.client_docs.contains(h) { return OLE_ERROR_HANDLE }
@@ -147,7 +150,8 @@ priv fn olecli_enum_objects(st: Win32T3ComAtl2State, h: u64, pp_obj: u64) -> i32
 }
 
 priv fn olecli_query_name(obj: u64, buf: u64, pcbuf: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return OLE_ERROR_OBJECT }
     let .Some(cap) = guest_rd_u32(pcbuf) else { return OLE_ERROR_ADDRESS }
@@ -159,13 +163,13 @@ priv fn olecli_query_name(obj: u64, buf: u64, pcbuf: u64) -> i32 needs {
     OLE_OK
 }
 
-priv fn olecli_query_size(obj: u64, psize: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn olecli_query_size(obj: u64, psize: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if obj == 0u64 { return OLE_ERROR_OBJECT }
     if psize != 0u64 { guest_wr_u32(psize, 0u32) }
     OLE_OK
 }
 
-priv fn olecli_lock_server(phsrv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn olecli_lock_server(phsrv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(phsrv)
     OLE_ERROR_OBJECT
 }

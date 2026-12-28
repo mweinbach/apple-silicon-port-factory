@@ -35,7 +35,7 @@ priv fn agg_pin(mut state: PropsysBState, id: u32) -> bool {
 priv fn agg_unpin(
     mut state: PropsysBState,
     id: u32,
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.agg_providers.remove(id) else { return }
     if o.pins > 0u32 { o.pins -= 1u32 }
     if o.retired && o.pins == 0u32 {
@@ -65,7 +65,7 @@ priv fn agg_add_ref(mut state: PropsysBState, id: u32) -> u32 {
 priv fn agg_release(
     mut state: PropsysBState,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.agg_providers.remove(id) else { return 0u32 }
     if o.retired {
         state.agg_providers.insert(id, move o)
@@ -107,7 +107,7 @@ priv fn agg_snapshot(state: PropsysBState, id: u32) -> Result<Vec<u64>, i32> {
 priv fn agg_get_or_create_ftm(
     mut state: PropsysBState,
     id: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.agg_providers.get_view(id) else { return .Err(E_INVALIDARG) }
     if o.retired { return .Err(E_INVALIDARG) }
     let base = o.base_va
@@ -142,7 +142,7 @@ priv fn agg_qi_iid(
     id: u32,
     iid: port_bytes.Guid,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if iid == IID_IMARSHAL {
         let ftm_va = match agg_get_or_create_ftm(mut state, id) {
             .Ok(f) => f
@@ -195,7 +195,7 @@ priv fn agg_iunknown(
     this_va: u64,
     a1: u64,
     a2: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         if !p163_writable(a2, 8u64) { return .Some(hr_ret(E_POINTER)) }
         guest_wr_u64(a2, 0u64)
@@ -224,7 +224,7 @@ priv fn agg_read_store_pv(
     store_va: u64,
     key: PropertyKey,
     out_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let kva = match scratch_alloc(mut state, 20u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -248,7 +248,7 @@ priv fn agg_multival_intersection(
     mut state: PropsysBState,
     stores: [u64],
     key: PropertyKey,
-) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<Vec<u32>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 24u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -320,7 +320,7 @@ priv fn agg_compute_value(
     stores: [u64],
     key: PropertyKey,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if stores.is_empty() { return E_UNEXPECTED }
     let dr = PropsysBHost.ps_get_property_description(key, IID_IPROPERTY_DESCRIPTION)
     if dr.hr < 0i32 { return dr.hr }
@@ -371,7 +371,7 @@ priv fn agg_compute_mode(
     key: PropertyKey,
     mode: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     // Scratch: 3 PROPVARIANT slots (0, 24, 48).
     let sc = match scratch_alloc(mut state, 72u64) {
         .Ok(p) => p
@@ -597,7 +597,7 @@ priv fn dispatch_agg_prov(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if agg_iunknown(mut state, slot, 0u32, this_va, a1, a2) is .Some(v) { return v }
     match slot {
         3u64 => {
@@ -688,7 +688,7 @@ priv fn dispatch_agg_aux(
     face: u32,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if agg_iunknown(mut state, slot, face, this_va, a1, a2) is .Some(v) { return v }
     match face {
         1u32 => {
@@ -856,7 +856,7 @@ priv fn agg_init_item_array(
     this_va: u64,
     psia: u64,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, this_va, KIND_AGG_PROVIDER, 4u32) else { return E_INVALIDARG }
     if p163_method_target(state, psia, 7u64).is_none() || p163_method_target(state, psia, 8u64).is_none() {
         return E_INVALIDARG
@@ -983,7 +983,7 @@ priv fn agg_finish_init_fail(
     mut state: PropsysBState,
     id: u32,
     added: [u64],
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if state.agg_providers.remove(id) is .Some(o) {
         o.initializing = false
         state.agg_providers.insert(id, move o)
@@ -998,7 +998,7 @@ pub fn propsys_ordinal_415(
     mut state: PropsysBState,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if !p163_writable(ppv_va, 8u64) { return E_POINTER }
     guest_wr_u64(ppv_va, 0u64)
     let .Some(iid) = read_guid_checked(riid_va) else { return E_INVALIDARG }

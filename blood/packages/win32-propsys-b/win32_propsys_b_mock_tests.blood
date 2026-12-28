@@ -108,7 +108,7 @@ priv const T_FMT_C: port_bytes.Guid = port_bytes.Guid {
     data4: [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8]
 }
 
-priv fn t_bump(cfg_va: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_bump(cfg_va: u64, size: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cur = port_guest_mem.GuestMemSys.rd_u64(cfg_va + CFG_CURSOR)
     let aligned = (cur + 7u64) & (0xFFFF_FFFF_FFFF_FFFFu64 ^ 7u64)
     let req = if size == 0u64 { 8u64 } else { size }
@@ -132,7 +132,7 @@ priv fn t_str_units(s: str) -> Vec<u16> {
     out
 }
 
-priv fn t_alloc_wstr(cfg_va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc_wstr(cfg_va: u64, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = t_str_units(s)
     let p = t_bump(cfg_va, (u.len() + 1u64) * 2u64)
     if p == 0u64 { return 0u64 }
@@ -141,7 +141,7 @@ priv fn t_alloc_wstr(cfg_va: u64, s: str) -> u64 needs { port_guest_mem.GuestMem
     p
 }
 
-priv fn t_alloc_bstr_units(cfg_va: u64, u: [u16]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc_bstr_units(cfg_va: u64, u: [u16]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let p = t_bump(cfg_va, 4u64 + (u.len() + 1u64) * 2u64)
     if p == 0u64 { return 0u64 }
     guest_wr_u32(p, (u.len() * 2u64).to_u32())
@@ -150,7 +150,7 @@ priv fn t_alloc_bstr_units(cfg_va: u64, u: [u16]) -> u64 needs { port_guest_mem.
     p + 4u64
 }
 
-priv fn t_alloc_bstr_len(cfg_va: u64, units_va: u64, len: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_alloc_bstr_len(cfg_va: u64, units_va: u64, len: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n = len.to_u64()
     let p = t_bump(cfg_va, 4u64 + (n + 1u64) * 2u64)
     if p == 0u64 { return 0u64 }
@@ -162,13 +162,13 @@ priv fn t_alloc_bstr_len(cfg_va: u64, units_va: u64, len: u32) -> u64 needs { po
     p + 4u64
 }
 
-priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+priv fn t_wr_wstr(va: u64, s: str) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let u = t_str_units(s)
     for i in 0u64..u.len() { guest_wr_u16(va + i * 2u64, u[i]) }
     guest_wr_u16(va + u.len() * 2u64, 0u16)
 }
 
-priv fn t_rd_str(va: u64) -> str needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_str(va: u64) -> str needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if va == 0u64 { return "" }
     let u: Vec<u16> = []
     let cur = va
@@ -187,7 +187,7 @@ priv fn t_rd_guid(va: u64) -> port_bytes.Guid needs { port_guest_mem.GuestMemSys
     port_bytes.Guid.from_le_bytes(raw)
 }
 
-priv fn t_rd_pkey(va: u64) -> PropertyKey needs { port_guest_mem.GuestMemSys } {
+priv fn t_rd_pkey(va: u64) -> PropertyKey needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     PropertyKey { fmtid: t_rd_guid(va), pid: guest_rd_u32(va + 16u64) }
 }
 
@@ -205,7 +205,7 @@ priv fn t_com(
     obj: u64,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     com_call_slot(mut state, obj, slot, a1, a2, a3, a4, a5)
 }
 
@@ -214,7 +214,7 @@ priv fn t_qi_ok(
     cfg_va: u64,
     obj: u64,
     iid: port_bytes.Guid,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let r = t_qi(mut state, cfg_va, obj, iid)
     assert r.is_ok()
     r.ok() ?? 0u64
@@ -225,7 +225,7 @@ priv fn t_qi(
     cfg_va: u64,
     obj: u64,
     iid: port_bytes.Guid,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let buf = t_bump(cfg_va, 24u64)
     write_guid(buf, iid)
     let hr = com_call_slot(mut state, obj, 0u64, buf, buf + 16u64, 0u64, 0u64, 0u64)
@@ -233,7 +233,7 @@ priv fn t_qi(
     if hr < 0i32 { .Err(hr) } else { .Ok(p) }
 }
 
-priv fn t_new_slab() -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_new_slab() -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cfg = port_guest_mem.GuestMemSys.vm_alloc(0u64, T_SLAB_BYTES, port_guest_mem.PROT_RW, 0i32)
     port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_CURSOR, cfg + T_ARENA_START)
     port_guest_mem.GuestMemSys.wr_u64(cfg + CFG_APT_ID, 1u64)
@@ -328,7 +328,7 @@ priv fn t_free_slab(cfg_va: u64) needs { port_guest_mem.GuestMemSys } {
     let _ = port_guest_mem.GuestMemSys.vm_free(cfg_va, T_SLAB_BYTES)
 }
 
-priv fn t_new_store(cfg_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_new_store(cfg_va: u64, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let s = t_bump(cfg_va, MST_SIZE)
     guest_wr_u64(s, cfg_va + CFG_VTBL_STORE)
     guest_wr_u32(s + 8u64, 1u32)
@@ -347,7 +347,7 @@ priv fn t_new_desc(
     vflags: u32,
     agg: u32,
     vt: u16,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let d = t_bump(cfg_va, 64u64)
     guest_wr_u64(d, cfg_va + CFG_VTBL_DESC)
     guest_wr_u32(d + 8u64, 1u32)
@@ -359,7 +359,7 @@ priv fn t_new_desc(
     d
 }
 
-priv fn t_store_set_raw(store: u64, key: PropertyKey, pv_va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn t_store_set_raw(store: u64, key: PropertyKey, pv_va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cnt = guest_rd_u32(store + 12u64).to_u64()
     let is_empty = pv_vt(pv_va) == VT_EMPTY
     for i in 0u64..cnt {
@@ -384,7 +384,7 @@ priv fn t_store_set_raw(store: u64, key: PropertyKey, pv_va: u64) needs { port_g
     }
 }
 
-priv fn t_store_put_u32(store: u64, key: PropertyKey, val: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn t_store_put_u32(store: u64, key: PropertyKey, val: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cnt = guest_rd_u32(store + 12u64).to_u64()
     for i in 0u64..cnt {
         let e = store + 0x20u64 + i * 48u64
@@ -405,7 +405,7 @@ priv fn t_store_put_u32(store: u64, key: PropertyKey, val: u32) needs { port_gue
     }
 }
 
-priv fn t_store_put_named_u32(cfg_va: u64, store: u64, name: str, val: u32) needs { port_guest_mem.GuestMemSys } {
+priv fn t_store_put_named_u32(cfg_va: u64, store: u64, name: str, val: u32) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let cnt = guest_rd_u32(store + 0x328u64).to_u64()
     if cnt >= 8u64 { return }
     let e = store + 0x330u64 + cnt * 40u64
@@ -417,7 +417,7 @@ priv fn t_store_put_named_u32(cfg_va: u64, store: u64, name: str, val: u32) need
     guest_wr_u32(store + 0x328u64, (cnt + 1u64).to_u32())
 }
 
-priv fn t_store_qi(base: u64, riid: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn t_store_qi(base: u64, riid: u64, out: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let g = t_rd_guid(riid)
     let flags = guest_rd_u32(base + 0x10u64)
     let target: u64 = if g == IID_IUNKNOWN || g == IID_IPROPERTY_STORE || g == IID_IPROPERTY_PROVIDER {
@@ -451,7 +451,7 @@ priv fn t_store_base(fn_va: u64, a0: u64) -> u64 {
     else { a0 }
 }
 
-priv fn t_pv_dup(cfg_va: u64, dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn t_pv_dup(cfg_va: u64, dst: u64, src: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     guest_copy(dst, src, 24u64)
     let vt = pv_vt(src)
     if vt == VT_BSTR {
@@ -500,7 +500,7 @@ priv fn t_sa_elem_size(vt: u16) -> u32 {
     }
 }
 
-priv layer TestPropsysBHost(cfg_va: u64): PropsysBHost needs { port_guest_mem.GuestMemSys } {
+priv layer TestPropsysBHost(cfg_va: u64): PropsysBHost needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     fn probe_memory(addr: u64, _len: u64, _write: bool) -> Option<bool> {
         .Some(addr >= 0x1_0000u64 && addr != 0xDEAD_BEEFu64)
     }

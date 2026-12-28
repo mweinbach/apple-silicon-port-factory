@@ -57,7 +57,8 @@ priv fn ppb_task_alloc_ul(bytes: u64) -> u64 needs {
 }
 
 priv fn ppb_task_alloc_wide_units_ul(units: [u16]) -> u64 needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(total) = checked_mul64(units.len() + 1u64, 2u64) else { return 0u64 }
     let p = ppb_task_alloc_ul(total)
@@ -100,7 +101,8 @@ priv fn ppb_cb_leave_ul() needs { PropsysBStateLease } {
 }
 
 priv fn ppb_validate_pv_ul(pv_va: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = PropsysBStateLease.take() else { return .Err(E_FAIL) }
     let r = validate_propvariant(s, pv_va, 0u32)
@@ -116,15 +118,16 @@ priv fn ppb_is_own_vslot_ul(fn_va: u64) -> Option<u32> needs { PropsysBStateLeas
 }
 
 priv fn ppb_p163_method_target_ul(obj_va: u64, slot: u64) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     if !p163_readable(obj_va, 8u64) { return .None }
-    let vtbl = port_guest_mem.GuestMemSys.rd_u64(obj_va)
+    let .Some(vtbl) = win32_rt_base.rd_u64_io(obj_va) else { return .None }
     if vtbl == 0u64 { return .None }
     let off = checked_mul64(slot, 8u64)?
     let entry = checked_add64(vtbl, off)?
     if !p163_readable(entry, 8u64) { return .None }
-    let fn_va = port_guest_mem.GuestMemSys.rd_u64(entry)
+    let .Some(fn_va) = win32_rt_base.rd_u64_io(entry) else { return .None }
     if fn_va == 0u64 { return .None }
     if ppb_is_own_vslot_ul(fn_va).is_some() { return .Some(fn_va) }
     if PropsysBHost.is_code_ptr(fn_va) is .Some(false) { return .None }
@@ -134,7 +137,7 @@ priv fn ppb_p163_method_target_ul(obj_va: u64, slot: u64) -> Option<u64> needs {
 priv fn ppb_call_fn_raw_ul(
     fn_va: u64,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease, win32_rt_base.GuestIo } {
     if fn_va == 0u64 { return .None }
     let .Some(s) = PropsysBStateLease.take() else { return .None }
     if s.call_depth >= MAX_CALL_DEPTH {
@@ -168,7 +171,7 @@ priv fn ppb_call_fn_raw_ul(
 
 priv fn ppb_p163_call_slot_ul(
     obj_va: u64, slot: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease, win32_rt_base.GuestIo } {
     let .Some(fn_va) = ppb_p163_method_target_ul(obj_va, slot) else { return E_POINTER }
     match ppb_call_fn_raw_ul(fn_va, obj_va, a1, a2, a3, a4, a5) {
         .Some(v) => u32_to_hr(v)
@@ -177,7 +180,8 @@ priv fn ppb_p163_call_slot_ul(
 }
 
 priv fn ppb_safe_release_ul(obj_va: u64) needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     if obj_va <= 0xFFFFu64 { return }
     if ppb_p163_method_target_ul(obj_va, 2u64) is .Some(fn_va) {
@@ -186,7 +190,8 @@ priv fn ppb_safe_release_ul(obj_va: u64) needs {
 }
 
 priv fn ppb_p163_qi_ul(obj_va: u64, iid: port_bytes.Guid) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(qi_fn) = ppb_p163_method_target_ul(obj_va, 0u64) else { return .Err(E_POINTER) }
     let sc = match ppb_scratch_alloc_ul(24u64) { .Ok(p) => p, .Err(hr) => return .Err(hr) }
@@ -203,7 +208,8 @@ priv fn ppb_p163_qi_ul(obj_va: u64, iid: port_bytes.Guid) -> Result<u64, i32> ne
 }
 
 priv fn ppb_safe_pv_clear_va_ul(pv_va: u64) needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let vt = pv_vt(pv_va)
     match vt {
@@ -248,13 +254,15 @@ priv fn ppb_safe_pv_clear_va_ul(pv_va: u64) needs {
 }
 
 priv fn ppb_clear_untrusted_pv_ul(pv_va: u64) needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     if ppb_validate_pv_ul(pv_va).is_ok() { ppb_safe_pv_clear_va_ul(pv_va) } else { pv_init(pv_va) }
 }
 
 priv fn pp_drop_fields_ul(del: u64, cache: u64, ftm: u64, base: u64) needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     if del != 0u64 { ppb_safe_release_ul(del) }
     if cache != 0u64 { ppb_safe_release_ul(cache) }
@@ -263,7 +271,8 @@ priv fn pp_drop_fields_ul(del: u64, cache: u64, ftm: u64, base: u64) needs {
 }
 
 priv fn pp_unpin_ul(id: u32) needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = PropsysBStateLease.take() else { return }
     let .Some(o) = s.prop_providers.remove(id) else {
@@ -281,7 +290,8 @@ priv fn pp_unpin_ul(id: u32) needs {
 }
 
 priv fn pp_release_id_ul(id: u32) -> u32 needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = PropsysBStateLease.take() else { return 0u32 }
     let .Some(o) = s.prop_providers.remove(id) else {
@@ -317,7 +327,8 @@ priv fn pp_release_id_ul(id: u32) -> u32 needs {
 }
 
 priv fn pp_qi_iid_ul(id: u32, iid: port_bytes.Guid, ppv_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     if iid != IID_IMARSHAL {
         let .Some(s) = PropsysBStateLease.take() else { return E_FAIL }
@@ -383,7 +394,8 @@ priv fn pp_qi_iid_ul(id: u32, iid: port_bytes.Guid, ppv_va: u64) -> i32 needs {
 }
 
 priv fn pp_qi_ul(face: u32, this_va: u64, riid_va: u64, ppv_va: u64) -> PropsysBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     if !p163_writable(ppv_va, 8u64) { return .Handled(hr_ret(E_POINTER)) }
     guest_wr_u64(ppv_va, 0u64)
@@ -404,7 +416,8 @@ priv fn pp_qi_ul(face: u32, this_va: u64, riid_va: u64, ppv_va: u64) -> PropsysB
 }
 
 priv fn pp_release_this_ul(face: u32, this_va: u64) -> PropsysBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
     if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
@@ -418,7 +431,7 @@ priv fn pp_release_this_ul(face: u32, this_va: u64) -> PropsysBUnlockedResult ne
 
 priv fn pp_get_value_internal_ul(
     id: u32, key: PropertyKey, pv_out_va: u64, f_append: i32, ppsz_path_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease, win32_rt_base.GuestIo } {
     if !ppb_cb_enter_ul() { return E_FAIL }
     defer ppb_cb_leave_ul()
     let .Some(s) = PropsysBStateLease.take() else { return E_FAIL }
@@ -558,7 +571,8 @@ priv fn pp_get_value_internal_ul(
 }
 
 priv fn pp_get_value_ul(this_va: u64, key_va: u64, pv_va: u64) -> PropsysBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     if !p163_writable(pv_va, 24u64) { return .Handled(hr_ret(E_POINTER)) }
     pv_init(pv_va)
@@ -580,7 +594,7 @@ priv fn pp_get_value_ul(this_va: u64, key_va: u64, pv_va: u64) -> PropsysBUnlock
 
 priv fn pp_get_value_and_path_ul(
     this_va: u64, key_va: u64, pv_va: u64, f_append: u64, ppsz_va: u64,
-) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease, win32_rt_base.GuestIo } {
     if !p163_writable(ppsz_va, 8u64) { return .Handled(hr_ret(E_INVALIDARG)) }
     if !p163_writable(pv_va, 24u64) {
         guest_wr_u64(ppsz_va, 0u64)
@@ -606,7 +620,8 @@ priv fn pp_get_value_and_path_ul(
 }
 
 priv fn pp_init_delegate_ul(this_va: u64, a1: u64) -> PropsysBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
     if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
@@ -667,7 +682,8 @@ priv fn pp_init_delegate_ul(this_va: u64, a1: u64) -> PropsysBUnlockedResult nee
 }
 
 priv fn propsys_ordinal_400_ul(punk_delegate: u64, riid_va: u64, ppv_va: u64) -> PropsysBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     if !p163_writable(ppv_va, 8u64) { return .Handled(hr_ret(E_POINTER)) }
     guest_wr_u64(ppv_va, 0u64)
@@ -716,13 +732,15 @@ priv fn propsys_ordinal_400_ul(punk_delegate: u64, riid_va: u64, ppv_va: u64) ->
 }
 
 priv fn pdl_release_vec_ul(items: [u64]) needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     for i in 0u64..items.len() { ppb_safe_release_ul(items[i]) }
 }
 
 priv fn pdl_unpin_ul(id: u32) needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = PropsysBStateLease.take() else { return }
     let .Some(o) = s.desc_lists.remove(id) else { PropsysBStateLease.put(move s); return }
@@ -740,7 +758,8 @@ priv fn pdl_unpin_ul(id: u32) needs {
 }
 
 priv fn pdl_release_this_ul(face: u32, this_va: u64) -> PropsysBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
     if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
@@ -784,7 +803,8 @@ priv fn pdl_release_this_ul(face: u32, this_va: u64) -> PropsysBUnlockedResult n
 }
 
 priv fn pdl_init_from_keys_ul(this_va: u64, a1: u64) -> PropsysBUnlockedResult needs {
-    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease
+    port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(s) = PropsysBStateLease.take() else { return .StateUnavailable }
     if s.destroyed { PropsysBStateLease.put(move s); return .Fallback }
@@ -862,7 +882,7 @@ priv fn pdl_init_from_keys_ul(this_va: u64, a1: u64) -> PropsysBUnlockedResult n
 
 priv fn dispatch_vslot_ul(
     vslot: u32, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
-) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease, win32_rt_base.GuestIo } {
     let s = vslot.to_u64()
     if s >= VT_PP_PROV_BASE && s < VT_AGG_PROV_BASE {
         let (face, rel) = if s < VT_PP_NAMED_BASE { (0u32, s - VT_PP_PROV_BASE) }
@@ -897,10 +917,10 @@ priv fn dispatch_vslot_ul(
 /// Dispatch `#400` (`PSCreatePropertyProvider`), `CPropertyProvider`, and
 /// `CPropertyDescriptionList` callback-bearing slots without holding the
 /// `PropsysBState` slot lease across outbound COM or FTM calls.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
-) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease, win32_rt_base.GuestIo } {
     if export_id_from_va(va) is .Some(ID_ORDINAL_400) {
         return propsys_ordinal_400_ul(a.rcx, a.rdx, a.r8)
     }
@@ -908,4 +928,16 @@ pub fn try_dispatch_unlocked(
         return dispatch_vslot_ul(vslot, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64))
     }
     .Fallback
+}
+
+/// Dispatch `#400` (`PSCreatePropertyProvider`), `CPropertyProvider`, and
+/// `CPropertyDescriptionList` callback-bearing slots without holding the
+/// `PropsysBState` slot lease across outbound COM or FTM calls.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> PropsysBUnlockedResult needs { port_guest_mem.GuestMemSys, PropsysBHost, PropsysBStateLease } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

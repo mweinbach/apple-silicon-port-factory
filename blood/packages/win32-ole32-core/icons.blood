@@ -175,7 +175,7 @@ priv fn icon_build_metafile(
     label: Option<Vec<u16>>,
     source: Option<Vec<u16>>,
     index: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { Win32Err } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { Win32Err } {
     if !Ole32CoreHost.icon_only_valid(icon) { fail Win32Err { code: ERROR_INVALID_ICON_HANDLE } }
     let cx = Ole32CoreHost.get_system_metrics(11i32)
     let cy = Ole32CoreHost.get_system_metrics(12i32)
@@ -234,7 +234,7 @@ priv fn icon_build_metafile(
     marshal_create_metafile_pict(metrics, bits.view_of()) catch { RpcErr { code: _ } => fail Win32Err { code: ERROR_NOT_ENOUGH_MEMORY } }
 }
 
-priv fn icon_optional_units(ptr: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { Win32Err } {
+priv fn icon_optional_units(ptr: u64) -> Option<Vec<u16>> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { Win32Err } {
     if ptr == 0u64 { return .None }
     if !mem_readable(ptr, 2u64) { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
     let .Some(u) = guest_read_wstr_units(ptr, ICON_MAX_PATH_UNITS) else { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
@@ -291,7 +291,7 @@ pub fn ole_metafile_pict_from_icon_and_label(
     label_va: u64,
     source_va: u64,
     index: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     try {
         if icon == 0u64 { fail Win32Err { code: ERROR_INVALID_ICON_HANDLE } }
         let label = icon_optional_units(label_va)?
@@ -307,7 +307,7 @@ pub fn ole_get_icon_of_class(
     class_va: u64,
     label_va: u64,
     use_type: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     try {
         if !mem_readable(class_va, 16u64) { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
         let .Some(clsid) = guest_read_guid(class_va) else { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
@@ -331,7 +331,7 @@ pub fn ole_get_icon_of_file(
     mut s: Ole32CoreState,
     file_va: u64,
     use_file: i32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     try {
         let .Some(units) = icon_optional_units(file_va)? else { fail Win32Err { code: ERROR_INVALID_PARAMETER } }
         let .Some(name) = units_to_utf8_strict(units.view_of()) else { fail Win32Err { code: ERROR_INVALID_NAME } }

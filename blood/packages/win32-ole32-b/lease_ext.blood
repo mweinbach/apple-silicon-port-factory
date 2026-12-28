@@ -32,7 +32,8 @@ priv const VSLOT_DH_PERSIST_SAVE: u64 = VT_DH_PERSIST_BASE + 7u64
 priv const VSLOT_DH_PERSIST_SAVECOMP: u64 = VT_DH_PERSIST_BASE + 8u64
 
 priv fn dh_inner_qi_unlocked(id: u32, iid_va: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     if !clear_out_ptr(out_va) { return E_INVALIDARG }
     let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
@@ -73,7 +74,8 @@ priv fn dh_inner_qi_unlocked(id: u32, iid_va: u64, out_va: u64) -> i32 needs {
 }
 
 priv fn dh_qi_vslot_unlocked(is_inner: bool, this_va: u64, iid_va: u64, out_va: u64) -> Ole32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
@@ -91,7 +93,8 @@ priv fn dh_qi_vslot_unlocked(is_inner: bool, this_va: u64, iid_va: u64, out_va: 
 }
 
 priv fn dh_holder_unlocked(id: u32, is_data: bool) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Ole32BStateLease.take() else { return .Err(E_FAIL) }
     let existing = match st.handlers.get_view(id) {
@@ -134,7 +137,7 @@ priv fn dh_holder_vslot_unlocked(
     op: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64, a4: u64,
-) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease, win32_rt_base.GuestIo } {
     let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
     let .Some(face) = lookup_face(st, this_va, KIND_DH) else {
@@ -177,7 +180,8 @@ priv fn dh_holder_vslot_unlocked(
 }
 
 priv fn dh_persist_both_unlocked(id: u32, slot: u64, a1: u64, a2: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let hr = dh_cache_call_unlocked(id, IID_IPERSISTSTORAGE, slot, a1, a2, 0u64, 0u64)
     if hr >= 0i32 {
@@ -191,7 +195,8 @@ priv fn dh_persist_both_unlocked(id: u32, slot: u64, a1: u64, a2: u64) -> i32 ne
 }
 
 priv fn dh_attach_storage_unlocked(id: u32, stg_va: u64, slot: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Ole32BStateLease.take() else { return E_FAIL }
     let pre_hr: i32 = if com_method_va(st, stg_va, 1u64).is_err() || com_method_va(st, stg_va, 2u64).is_err() {
@@ -257,7 +262,8 @@ priv fn dh_attach_storage_unlocked(id: u32, stg_va: u64, slot: u64) -> i32 needs
 }
 
 priv fn dh_persist_vslot_unlocked(fslot: u64, this_va: u64, a1: u64, a2: u64) -> Ole32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Ole32BStateLease.take() else { return .StateUnavailable }
     if st.destroyed { Ole32BStateLease.put(move st); return .Fallback }
@@ -301,7 +307,8 @@ priv fn dh_persist_vslot_unlocked(fslot: u64, this_va: u64, a1: u64, a2: u64) ->
 }
 
 priv fn cfb_serialize_any_stg_unlocked(src_va: u64, strip_pres: bool) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = Ole32BStateLease.take() else { return .Err(E_FAIL) }
     if com_method_va(st0, src_va, 7u64) is .Err(hr) {
@@ -336,7 +343,8 @@ priv fn cfb_serialize_any_stg_unlocked(src_va: u64, strip_pres: bool) -> Result<
 }
 
 priv fn ole1_export_unlocked(stg_va: u64, io: OleIo, separate: bool, move sep_pres: Option<Ole1Pres>) -> i32 needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st0) = Ole32BStateLease.take() else { return E_FAIL }
     let name_a = match ole1_program_id(mut st0, stg_va) {
@@ -398,7 +406,8 @@ priv fn ole1_export_unlocked(stg_va: u64, io: OleIo, separate: bool, move sep_pr
 }
 
 priv fn ole_convert_istorage_to_olestream_unlocked(stg_va: u64, stream_va: u64) -> Ole32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     if stg_va == 0u64 || stream_va == 0u64 { return .Handled(hr_ret(E_INVALIDARG)) }
     let io = match ole_io_new(stream_va, stg_va, true) { .Ok(v) => v, .Err(hr) => return .Handled(hr_ret(hr)) }
@@ -406,7 +415,8 @@ priv fn ole_convert_istorage_to_olestream_unlocked(stg_va: u64, stream_va: u64) 
 }
 
 priv fn ole_convert_istorage_to_olestream_ex_unlocked(a: Win64Args) -> Ole32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let stg_va = a.rcx
     let format = (a.rdx & 0xFFFFu64).to_u16()
@@ -450,7 +460,8 @@ priv fn ole_convert_istorage_to_olestream_ex_unlocked(a: Win64Args) -> Ole32BUnl
 }
 
 priv fn lk_apply_rendering_unlocked(ident_va: u64, plan: LinkRendering) -> i32 needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     if plan.reqs.is_empty() { return S_OK }
     let advising = plan.sink_va != 0u64
@@ -471,7 +482,7 @@ priv fn lk_apply_rendering_unlocked(ident_va: u64, plan: LinkRendering) -> i32 n
                 .Ok(v) => v
                 .Err(hr) => { fail_hr = hr; break }
             }
-            port_guest_mem.GuestMemSys.write_from(p, req.fmt.target, req.fmt.target.len())
+            let _ = win32_rt_base.write_bytes_io(p, req.fmt.target.view_of())
             p
         }
         let sc = match o32b_scratch_alloc_unlocked(40u64) {
@@ -486,7 +497,7 @@ priv fn lk_apply_rendering_unlocked(ident_va: u64, plan: LinkRendering) -> i32 n
         } else {
             o32b_com_hr_unlocked(ep, 3u64, sc, req.flags.to_u64(), sc + 32u64, 0u64, 0u64)
         }
-        let ck = port_guest_mem.GuestMemSys.rd_u32(sc + 32u64)
+        let ck = rd_u32_raw(sc + 32u64)
         o32b_scratch_free_unlocked(sc)
         o32b_scratch_free_unlocked(ptd_va)
         if hr < 0i32 { fail_hr = hr; break }
@@ -508,7 +519,8 @@ priv fn lk_apply_rendering_unlocked(ident_va: u64, plan: LinkRendering) -> i32 n
 }
 
 priv fn ole_create_link_ex_unlocked(origin: LinkOrigin, a: Win64Args) -> Ole32BUnlockedResult needs {
-    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease
+    port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease,
+    win32_rt_base.GuestIo
 } {
     let sink = a.arg(7u64)
     if sink == 0u64 { return .Fallback }
@@ -565,7 +577,7 @@ priv fn ole_create_link_ex_unlocked(origin: LinkOrigin, a: Win64Args) -> Ole32BU
 priv fn try_dispatch_ext_vslot_unlocked(
     s: u64,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64,
-) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease } {
+) -> Ole32BUnlockedResult needs { port_guest_mem.GuestMemSys, Ole32BHost, Ole32BStateLease, win32_rt_base.GuestIo } {
     if s == VSLOT_DH_INNER_QI { return dh_qi_vslot_unlocked(true, a0, a1, a2) }
     if s == VSLOT_DH_OLE_QI || s == VSLOT_DH_DATA_QI || s == VSLOT_DH_PERSIST_QI || s == VSLOT_DH_RUN_QI {
         return dh_qi_vslot_unlocked(false, a0, a1, a2)

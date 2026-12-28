@@ -420,7 +420,7 @@ priv fn dispatch_atl_reg(
     mut st: Win32T3ComAtl2State,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let this_va = a.arg(0u64)
     match slot {
         0u64 => {
@@ -480,7 +480,8 @@ priv fn dispatch_atl_reg(
 }
 
 priv fn atl_regcf_qi(iface_va: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -497,7 +498,7 @@ priv fn dispatch_atl_regcf(
     mut st: Win32T3ComAtl2State,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     match slot {
         0u64 => .Some(i32_to_rax(atl_regcf_qi(a.arg(0u64), a.arg(1u64), a.arg(2u64))))
         1u64 => .Some(2u64)
@@ -512,7 +513,7 @@ priv fn dispatch_atl_regcf(
             let sc = scratch_alloc_zero(mut st, 8u64)
             if sc == 0u64 { return .Some(i32_to_rax(E_OUTOFMEMORY)) }
             let hr_c = atl_create_registrar_impl(mut st, sc)
-            let reg = port_guest_mem.GuestMemSys.rd_u64(sc)
+            let reg = rd_u64_raw(sc)
             scratch_free(mut st, sc)
             if hr_c < 0i32 { return .Some(i32_to_rax(hr_c)) }
             let (hr, out) = com_qi_va(mut st, reg, riid_va)
@@ -526,7 +527,8 @@ priv fn dispatch_atl_regcf(
 }
 
 priv fn atl_create_registrar_impl(mut st: Win32T3ComAtl2State, ret_ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ret_ppv == 0u64 { return E_POINTER }
     if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
@@ -544,7 +546,7 @@ priv fn atl_update_registry_from_resource_d_impl(
     b_register: i32,
     p_map_entries: u64,
     p_reg: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let .Some((_, mod_units)) = Win32T3ComAtl2Host.get_module_file_name_w(inst) else {
         return E_FAIL
     }
@@ -556,7 +558,7 @@ priv fn atl_update_registry_from_resource_d_impl(
         let sc = scratch_alloc_zero(mut st, 8u64)
         if sc == 0u64 { return E_OUTOFMEMORY }
         let hr_c = atl_create_registrar_impl(mut st, sc)
-        reg = port_guest_mem.GuestMemSys.rd_u64(sc)
+        reg = rd_u64_raw(sc)
         scratch_free(mut st, sc)
         if hr_c < 0i32 { return hr_c }
         owned_reg = true

@@ -33,7 +33,7 @@ priv const MSG_STRUCT_SIZE: u64 = 48u64
 
 priv fn pf_call(
     mut state: Oleaut32BState, obj: u64, slot: u64, args: [u64]
-) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<i32, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if com_method(obj, slot).is_none() { return .Err(E_NOINTERFACE) }
     let .Some(r) = com_call_raw(mut state, obj, slot, args) else { return .Err(E_NOINTERFACE) }
     let hr = (r & 0xFFFF_FFFFu64).to_u32().cast_signed()
@@ -41,7 +41,8 @@ priv fn pf_call(
 }
 
 priv fn pf_label(va: u64) -> Result<Vec<u16>, i32> needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     if va == 0u64 {
         let z: Vec<u16> = Vec.new()
@@ -53,7 +54,7 @@ priv fn pf_label(va: u64) -> Result<Vec<u16>, i32> needs {
     while i < 32768u64 {
         let .Some(p) = checked_add64(va, i * 2u64) else { return .Err(E_POINTER) }
         if !is_accessible(p, 2u64, false) { return .Err(E_POINTER) }
-        let u = port_guest_mem.GuestMemSys.rd_u16(p)
+        let u = rd_u16_raw(p)
         out.push(u)
         if u == 0u16 { return .Ok(move out) }
         i += 1u64
@@ -66,18 +67,19 @@ priv fn pf_label(va: u64) -> Result<Vec<u16>, i32> needs {
 // ---------------------------------------------------------------------------
 
 priv fn pf_new_site(mut state: Oleaut32BState, lcid: u32) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut state) { return 0u64 }
     let .Ok(obj) = (try state.heap.alloc(0u32, 8u64)) else { return 0u64 }
-    port_guest_mem.GuestMemSys.wr_u64(obj, state.vtables.site)
+    wr_u64_raw(obj, state.vtables.site)
     state.sites.insert(obj, PropPageSiteEntry { refs: 1u32, locale: lcid, status: 0u32, hwnd: 0u64 })
     obj
 }
 
 priv fn dispatch_site(
     mut state: Oleaut32BState, slot: u64, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => {
@@ -173,7 +175,8 @@ priv fn pf_site_clear_dirty(mut state: Oleaut32BState, site: u64) {
 // ---------------------------------------------------------------------------
 
 priv fn pf_page_cleanup(mut state: Oleaut32BState, mut p: PropPageEntry) needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     let _ = pf_page_hide(mut state, mut p).is_ok()
     if p.bound {
@@ -187,7 +190,8 @@ priv fn pf_page_cleanup(mut state: Oleaut32BState, mut p: PropPageEntry) needs {
 }
 
 priv fn pf_page_hide(mut state: Oleaut32BState, mut p: PropPageEntry) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     pf_site_set_hwnd(mut state, p.site_va, 0u64)
     if p.active {
@@ -203,7 +207,7 @@ priv fn pf_page_hide(mut state: Oleaut32BState, mut p: PropPageEntry) -> Result<
 
 priv fn pf_page_new(
     mut state: Oleaut32BState, class_id: Guid, objs_va: u64, n_objs: u64, lcid: u32
-) -> Result<PropPageEntry, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<PropPageEntry, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let .Ok(gbuf) = (try state.heap.alloc(0u32, 32u64)) else { return .Err(E_OUTOFMEMORY) }
     let _ = guest_write_guid(gbuf, class_id)
     let _ = guest_write_guid(gbuf + 16u64, IID_IPROPERTY_PAGE)
@@ -236,13 +240,13 @@ priv fn pf_page_new(
         return .Err(E_OUTOFMEMORY)
     }
     let _ = guest_zero(ibuf, 48u64)
-    port_guest_mem.GuestMemSys.wr_u32(ibuf, 48u32)
+    wr_u32_raw(ibuf, 48u32)
     let ihr = pf_call(mut state, raw, 6u64, [ibuf])
-    let p_title = port_guest_mem.GuestMemSys.rd_u64(ibuf + 8u64)
-    let w = port_guest_mem.GuestMemSys.rd_u32(ibuf + 16u64).cast_signed()
-    let h = port_guest_mem.GuestMemSys.rd_u32(ibuf + 20u64).cast_signed()
-    let p_doc = port_guest_mem.GuestMemSys.rd_u64(ibuf + 24u64)
-    let p_help = port_guest_mem.GuestMemSys.rd_u64(ibuf + 32u64)
+    let p_title = rd_u64_raw(ibuf + 8u64)
+    let w = rd_u32_raw(ibuf + 16u64).cast_signed()
+    let h = rd_u32_raw(ibuf + 20u64).cast_signed()
+    let p_doc = rd_u64_raw(ibuf + 24u64)
+    let p_help = rd_u64_raw(ibuf + 32u64)
     free_scratch(mut state, ibuf)
     let err: Option<i32> = if ihr is .Err(hr) {
         .Some(hr)
@@ -368,7 +372,8 @@ priv fn pf_find_frame_idx_by_id(state: Oleaut32BState, fid: u64) -> Option<u64> 
 }
 
 priv fn pf_frame_hide_selected(mut state: Oleaut32BState, fid: u64) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(fi) = pf_find_frame_idx_by_id(state, fid) else { return .Ok(()) }
     let .Some(sel) = state.frames[fi].selected else { return .Ok(()) }
@@ -390,7 +395,8 @@ priv fn pf_frame_hide_selected(mut state: Oleaut32BState, fid: u64) -> Result<()
 }
 
 priv fn pf_frame_select(mut state: Oleaut32BState, fid: u64, index: u64, initial: i32) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(fi0) = pf_find_frame_idx_by_id(state, fid) else { return .Ok(()) }
     if state.frames[fi0].selected == .Some(index) { return .Ok(()) }
@@ -407,10 +413,10 @@ priv fn pf_frame_select(mut state: Oleaut32BState, fid: u64, index: u64, initial
     let ab = state.frames[fi].area_bottom
     pf_site_set_hwnd(mut state, site, hwnd)
     let .Ok(rbuf) = (try state.heap.alloc(0u32, 16u64)) else { return .Err(E_OUTOFMEMORY) }
-    port_guest_mem.GuestMemSys.wr_u32(rbuf, al.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(rbuf + 4u64, at.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(rbuf + 8u64, ar.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(rbuf + 12u64, ab.cast_unsigned())
+    wr_u32_raw(rbuf, al.cast_unsigned())
+    wr_u32_raw(rbuf + 4u64, at.cast_unsigned())
+    wr_u32_raw(rbuf + 8u64, ar.cast_unsigned())
+    wr_u32_raw(rbuf + 12u64, ab.cast_unsigned())
     let ahr = pf_call(mut state, obj, 4u64, [hwnd, rbuf, 1u64])
     free_scratch(mut state, rbuf)
     if ahr is .Err(hr) { return .Err(hr) }
@@ -434,7 +440,8 @@ priv fn pf_frame_select(mut state: Oleaut32BState, fid: u64, index: u64, initial
 }
 
 priv fn pf_frame_command(mut state: Oleaut32BState, fid: u64, id: u16) -> Result<(), i32> needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     let .Some(fi0) = pf_find_frame_idx_by_id(state, fid) else { return .Ok(()) }
     let n_pages = state.frames[fi0].pages.len()
@@ -477,7 +484,7 @@ priv fn pf_frame_command(mut state: Oleaut32BState, fid: u64, id: u16) -> Result
 
 priv fn dispatch_frame_proc(
     mut state: Oleaut32BState, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let hwnd = a.rcx
     let msg = a.u32(1u64)
     let wp = a.r8
@@ -538,15 +545,15 @@ priv fn dispatch_frame_proc(
             let _ = Oleaut32BHost.end_dialog(hwnd, -1i64)
             return res_u64(1u64)
         }
-        port_guest_mem.GuestMemSys.wr_u32(rbuf, al.cast_unsigned())
-        port_guest_mem.GuestMemSys.wr_u32(rbuf + 4u64, at.cast_unsigned())
-        port_guest_mem.GuestMemSys.wr_u32(rbuf + 8u64, ar.cast_unsigned())
-        port_guest_mem.GuestMemSys.wr_u32(rbuf + 12u64, ab.cast_unsigned())
+        wr_u32_raw(rbuf, al.cast_unsigned())
+        wr_u32_raw(rbuf + 4u64, at.cast_unsigned())
+        wr_u32_raw(rbuf + 8u64, ar.cast_unsigned())
+        wr_u32_raw(rbuf + 12u64, ab.cast_unsigned())
         let mapped = Oleaut32BHost.map_dialog_rect(hwnd, rbuf)
-        let ml = port_guest_mem.GuestMemSys.rd_u32(rbuf).cast_signed()
-        let mt = port_guest_mem.GuestMemSys.rd_u32(rbuf + 4u64).cast_signed()
-        let mr = port_guest_mem.GuestMemSys.rd_u32(rbuf + 8u64).cast_signed()
-        let mb = port_guest_mem.GuestMemSys.rd_u32(rbuf + 12u64).cast_signed()
+        let ml = rd_u32_raw(rbuf).cast_signed()
+        let mt = rd_u32_raw(rbuf + 4u64).cast_signed()
+        let mr = rd_u32_raw(rbuf + 8u64).cast_signed()
+        let mb = rd_u32_raw(rbuf + 12u64).cast_signed()
         free_scratch(mut state, rbuf)
         if !mapped {
             .Err(E_FAIL)
@@ -584,7 +591,7 @@ priv fn pf_run(
     p_pages_va: u64,
     lcid: u32,
     initial: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if p_pages_va == 0u64 || (c_objects > 0u32 && pp_unk_va == 0u64) { return E_POINTER }
     if c_pages == 0u32 { return S_OK }
     let count = c_pages.to_u64()
@@ -606,7 +613,7 @@ priv fn pf_run(
         let .Ok(p) = (try state.heap.alloc(0u32, n * 8u64)) else { return E_OUTOFMEMORY }
         objs_va = p
         for i in 0u64..n {
-            let obj = port_guest_mem.GuestMemSys.rd_u64(pp_unk_va + i * 8u64)
+            let obj = rd_u64_raw(pp_unk_va + i * 8u64)
             if obj == 0u64 {
                 free_scratch(mut state, objs_va)
                 return E_POINTER
@@ -615,7 +622,7 @@ priv fn pf_run(
                 free_scratch(mut state, objs_va)
                 return E_NOINTERFACE
             }
-            port_guest_mem.GuestMemSys.wr_u64(objs_va + i * 8u64, obj)
+            wr_u64_raw(objs_va + i * 8u64, obj)
         }
     }
     let pages: Vec<PropPageEntry> = Vec.with_capacity(count)
@@ -656,7 +663,7 @@ priv fn pf_run(
         return E_OUTOFMEMORY
     }
     for i in 0u64..words.len() {
-        port_guest_mem.GuestMemSys.wr_u16(tpl_va + i * 2u64, words[i])
+        wr_u16_raw(tpl_va + i * 2u64, words[i])
     }
     let fid = state.next_frame_id
     state.next_frame_id += 1u64
@@ -700,28 +707,28 @@ priv fn pf_run(
 
 pub fn ole_create_property_frame_indirect(
     mut state: Oleaut32BState, params_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if params_va == 0u64 || !is_accessible(params_va, 4u64, false) { return E_POINTER }
-    if port_guest_mem.GuestMemSys.rd_u32(params_va).to_u64() != OCPFIPARAMS_SIZE {
+    if rd_u32_raw(params_va).to_u64() != OCPFIPARAMS_SIZE {
         return E_INVALIDARG
     }
     if !is_accessible(params_va, OCPFIPARAMS_SIZE, false) { return E_POINTER }
-    let owner = port_guest_mem.GuestMemSys.rd_u64(params_va + 8u64)
-    let px = port_guest_mem.GuestMemSys.rd_u32(params_va + 16u64).cast_signed()
-    let py = port_guest_mem.GuestMemSys.rd_u32(params_va + 20u64).cast_signed()
-    let cap_va = port_guest_mem.GuestMemSys.rd_u64(params_va + 24u64)
-    let c_objs = port_guest_mem.GuestMemSys.rd_u32(params_va + 32u64)
-    let pp_unk = port_guest_mem.GuestMemSys.rd_u64(params_va + 40u64)
-    let c_pages = port_guest_mem.GuestMemSys.rd_u32(params_va + 48u64)
-    let p_pages = port_guest_mem.GuestMemSys.rd_u64(params_va + 56u64)
-    let lcid = port_guest_mem.GuestMemSys.rd_u32(params_va + 64u64)
-    let initial = port_guest_mem.GuestMemSys.rd_u32(params_va + 68u64).cast_signed()
+    let owner = rd_u64_raw(params_va + 8u64)
+    let px = rd_u32_raw(params_va + 16u64).cast_signed()
+    let py = rd_u32_raw(params_va + 20u64).cast_signed()
+    let cap_va = rd_u64_raw(params_va + 24u64)
+    let c_objs = rd_u32_raw(params_va + 32u64)
+    let pp_unk = rd_u64_raw(params_va + 40u64)
+    let c_pages = rd_u32_raw(params_va + 48u64)
+    let p_pages = rd_u64_raw(params_va + 56u64)
+    let lcid = rd_u32_raw(params_va + 64u64)
+    let initial = rd_u32_raw(params_va + 68u64).cast_signed()
     pf_run(mut state, owner, px, py, cap_va, c_objs, pp_unk, c_pages, p_pages, lcid, initial)
 }
 
 pub fn ole_create_property_frame(
     mut state: Oleaut32BState, a: Win64Args
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     pf_run(
         mut state,
         a.rcx,
@@ -743,7 +750,7 @@ pub fn ole_create_property_frame(
 
 priv fn dispatch_com_vtable(
     mut state: Oleaut32BState, slot: u64, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if slot < VT_FONT_BASE { return dispatch_errinfo(mut state, slot, a) }
     if slot < VT_FONTDISP_BASE { return dispatch_font(mut state, slot - VT_FONT_BASE, a) }
     if slot < VT_PIC_BASE { return dispatch_font_disp(mut state, slot - VT_FONTDISP_BASE, a) }

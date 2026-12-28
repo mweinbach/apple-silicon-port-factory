@@ -37,32 +37,33 @@ priv fn variant_validate_type(vt: u16) -> i32 {
 }
 
 priv fn read_variant_value(src_va: u64, vt: u16) -> Result<CoercedVal, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let p = src_va + 8u64
     match vt {
         0u16 => .Ok(.Empty) // VT_EMPTY
-        16u16 => .Ok(.I64(u8_to_i8(port_guest_mem.GuestMemSys.rd_u8(p)).to_i64())) // VT_I1
-        17u16 => .Ok(.U64(port_guest_mem.GuestMemSys.rd_u8(p).to_u64())) // VT_UI1
-        2u16 => .Ok(.I64(u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(p)).to_i64())) // VT_I2
-        18u16 => .Ok(.U64(port_guest_mem.GuestMemSys.rd_u16(p).to_u64())) // VT_UI2
-        3u16 | 22u16 => .Ok(.I64(port_guest_mem.GuestMemSys.rd_u32(p).cast_signed().to_i64())) // VT_I4 | VT_INT
-        19u16 | 23u16 => .Ok(.U64(port_guest_mem.GuestMemSys.rd_u32(p).to_u64())) // VT_UI4 | VT_UINT
-        20u16 => .Ok(.I64(port_guest_mem.GuestMemSys.rd_u64(p).cast_signed())) // VT_I8
-        21u16 => .Ok(.U64(port_guest_mem.GuestMemSys.rd_u64(p))) // VT_UI8
-        4u16 => .Ok(.Float(std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(p)).to_f64(), .Single)) // VT_R4
-        5u16 => .Ok(.Float(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(p)), .Double)) // VT_R8
-        6u16 => .Ok(.Cy(port_guest_mem.GuestMemSys.rd_u64(p).cast_signed())) // VT_CY
-        7u16 => .Ok(.Date(std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(p)))) // VT_DATE
+        16u16 => .Ok(.I64(u8_to_i8(rd_u8_raw(p)).to_i64())) // VT_I1
+        17u16 => .Ok(.U64(rd_u8_raw(p).to_u64())) // VT_UI1
+        2u16 => .Ok(.I64(u16_to_i16(rd_u16_raw(p)).to_i64())) // VT_I2
+        18u16 => .Ok(.U64(rd_u16_raw(p).to_u64())) // VT_UI2
+        3u16 | 22u16 => .Ok(.I64(rd_u32_raw(p).cast_signed().to_i64())) // VT_I4 | VT_INT
+        19u16 | 23u16 => .Ok(.U64(rd_u32_raw(p).to_u64())) // VT_UI4 | VT_UINT
+        20u16 => .Ok(.I64(rd_u64_raw(p).cast_signed())) // VT_I8
+        21u16 => .Ok(.U64(rd_u64_raw(p))) // VT_UI8
+        4u16 => .Ok(.Float(std.f32.from_bits(rd_u32_raw(p)).to_f64(), .Single)) // VT_R4
+        5u16 => .Ok(.Float(std.f64.from_bits(rd_u64_raw(p)), .Double)) // VT_R8
+        6u16 => .Ok(.Cy(rd_u64_raw(p).cast_signed())) // VT_CY
+        7u16 => .Ok(.Date(std.f64.from_bits(rd_u64_raw(p)))) // VT_DATE
         14u16 => { // VT_DECIMAL
             match dec_read(src_va) {
                 .Ok(d) => .Ok(.Dec(d))
                 .Err(hr) => .Err(hr)
             }
         }
-        11u16 => .Ok(.Bool(u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(p)))) // VT_BOOL
+        11u16 => .Ok(.Bool(u16_to_i16(rd_u16_raw(p)))) // VT_BOOL
         8u16 => { // VT_BSTR
-            let bstr = port_guest_mem.GuestMemSys.rd_u64(p)
+            let bstr = rd_u64_raw(p)
             .Ok(.Str(read_bstr_str(bstr)))
         }
         _ => .Err(DISP_E_TYPEMISMATCH)
@@ -289,7 +290,7 @@ priv fn write_scalar(
     v: CoercedVal,
     vt: u16,
     out_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     match vt {
         16u16 => { // VT_I1
             let n: u8 = match v {
@@ -475,7 +476,7 @@ priv fn var_convert_scalar(
     val: CoercedVal,
     vt: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     match write_scalar(mut state, val, vt, out_va) {
         .Ok(()) => S_OK
@@ -488,7 +489,7 @@ priv fn var_convert_from_dec(
     dec_va: u64,
     vt: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     let d = match dec_read(dec_va) {
         .Ok(v) => v
@@ -678,7 +679,7 @@ priv fn number_from_string(
     flags: u32,
     vt: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if in_va == 0u64 || out_va == 0u64 { return DISP_E_TYPEMISMATCH }
     let .Some(units) = read_wide_z_units(in_va, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
     let text = utf16_units_to_str_lossy(units.view_of())
@@ -747,10 +748,10 @@ priv fn automation_text_out(
     mut state: Oleaut32BState,
     text: str,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
     let res = alloc_bstr_from_str(mut state, text)
-    port_guest_mem.GuestMemSys.wr_u64(out_va, res)
+    wr_u64_raw(out_va, res)
     if res == 0u64 { E_OUTOFMEMORY } else { S_OK }
 }
 
@@ -760,7 +761,7 @@ priv fn number_to_bstr(
     lcid: u32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
     let currency = value is .Cy(_)
     let raw = match value {
@@ -809,7 +810,7 @@ priv fn var_bstr_from_dec(
     lcid: u32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
     let d = match dec_read(dec_va) {
         .Ok(v) => v

@@ -82,6 +82,7 @@ priv fn has_ancestor(anc: [LibIdentity], id: LibIdentity) -> bool {
 priv fn import_file_load(mut state: Oleaut32AState, source_lib_id: u64, file_id: u64) -> Result<u64, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let (imp_id, imp_major, imp_minor, imp_lcid, imp_name, cached_id) = match state.import_files.get_view(file_id) {
         .Some(f) => (f.id, f.major, f.minor, f.lcid, f.name.clone(), f.loaded_lib_id)
@@ -151,6 +152,7 @@ priv fn import_file_load(mut state: Oleaut32AState, source_lib_id: u64, file_id:
 pub fn resolve_href(mut state: Oleaut32AState, entry: TypeEntry, href: u32) -> Result<TypeEntry, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let (local, imp_opt): (Option<u64>, Option<(u64, ImportTarget)>) = match state.libs.get_view(entry.lib_id) {
         .Some(lo) => {
@@ -216,6 +218,7 @@ pub fn entry_base_href(state: Oleaut32AState, entry: TypeEntry) -> Option<u32> {
 pub fn entry_next_base(mut state: Oleaut32AState, entry: TypeEntry) -> Option<TypeEntry> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(href) = entry_base_href(state, entry) else { return .None }
     (resolve_href(mut state, entry, href)).ok()
@@ -224,6 +227,7 @@ pub fn entry_next_base(mut state: Oleaut32AState, entry: TypeEntry) -> Option<Ty
 pub fn collect_hierarchy(mut state: Oleaut32AState, start: TypeEntry) -> Vec<TypeEntry> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let out: Vec<TypeEntry> = []
     let cur: Option<TypeEntry> = .Some(start)
@@ -247,7 +251,7 @@ pub fn alias_layout(
     entry: TypeEntry,
     desc: TypeDesc,
     depth: u8,
-) -> Result<Option<(u32, u16)>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<Option<(u32, u16)>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if depth > 32u8 { return .Err(TYPE_E_CIRCULARTYPE) }
     let vt = desc.vt
     if vt == 16u16 || vt == 17u16 { return .Ok(.Some((1u32, 1u16))) }

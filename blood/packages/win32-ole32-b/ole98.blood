@@ -25,7 +25,7 @@ priv fn ole_dll_get_class_object_wow(
     rclsid_va: u64,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !clear_out_ptr(ppv_va) { return E_INVALIDARG }
     let .Some(clsid) = read_guid_opt(rclsid_va) else { return E_INVALIDARG }
     let .Some(iid) = read_guid_opt(riid_va) else { return E_INVALIDARG }
@@ -50,7 +50,7 @@ priv fn ole_dll_get_class_object_wow(
     S_OK
 }
 
-priv fn ole98_qi_impl(mut state: Ole32BState, id: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole98_qi_impl(mut state: Ole32BState, id: u32, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !clear_out_ptr(ppv_va) { return E_INVALIDARG }
     let .Some(iid) = read_guid_opt(riid_va) else { return E_INVALIDARG }
     let .Some(cf) = state.ole98_cfs.lookup(id) else { return E_POINTER }
@@ -90,7 +90,7 @@ priv fn dispatch_ole98_cf(
     slot: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_OLE98_CF) else { return hr_ret(E_POINTER) }
     match slot {
         0u64 => hr_ret(ole98_qi_impl(mut state, face.id, a1, a2))
@@ -123,7 +123,7 @@ priv fn dispatch_ole98_parse(
     slot: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64, a4: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_OLE98_CF) else { return hr_ret(E_POINTER) }
     match slot {
         0u64 => hr_ret(ole98_qi_impl(mut state, face.id, a1, a2))
@@ -159,7 +159,7 @@ priv fn dispatch_ole98_parse(
                 let prefix_len = cidx + 1u64
                 let sc = match scratch_alloc(mut state, 4u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
                 let hr = ole_mk_parse_display_name(mut state, a1, a2 + prefix_len * 2u64, sc, a4)
-                let tail = port_guest_mem.GuestMemSys.rd_u32(sc)
+                let tail = rd_u32_raw(sc)
                 heap_free_raw(mut state, sc)
                 if hr >= 0i32 {
                     let sum = (try std.u32.checked_add(prefix_len.to_u32(), tail)).ok() ?? 0xFFFF_FFFFu32
@@ -192,7 +192,7 @@ priv fn ole_enable_hook_object(
     mut state: Ole32BState,
     b_enable: i32,
     pb_previous: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if pb_previous != 0u64 && !writable_ptr(pb_previous, 4u64) { return E_POINTER }
     if state.hook_dll.is_none() && b_enable == TRUE && !state.hook_loading {
         state.hook_loading = true
@@ -218,7 +218,7 @@ pub fn ole98_clear_hook_dll(mut state: Ole32BState) {
 priv fn ole_get_hook_interface(
     mut state: Ole32BState,
     pp_hook: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if pp_hook != 0u64 && !writable_ptr(pp_hook, 8u64) { return E_POINTER }
     let .Some(dll) = state.hook_dll else { return E_NOINTERFACE }
     if dll.pfn_get_hook == 0u64 { return E_NOINTERFACE }

@@ -61,7 +61,8 @@ priv fn op_font_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
 }
 
 priv fn op_font_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -83,7 +84,7 @@ priv fn op_font_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u6
     E_NOINTERFACE
 }
 
-priv fn op_disp_tail(slot: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys } {
+priv fn op_disp_tail(slot: u64, a: Win64Args) -> Option<u64> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if slot == 3u64 {
         if a.rdx == 0u64 { return .Some(i32_to_rax(E_POINTER)) }
         guest_wr_u32(a.rdx, 0u32)
@@ -94,7 +95,8 @@ priv fn op_disp_tail(slot: u64, a: Win64Args) -> Option<u64> needs { port_guest_
 }
 
 priv fn dispatch_op_fontdisp(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -132,7 +134,8 @@ priv fn dispatch_op_fontdisp(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Arg
 }
 
 priv fn op_font_is_equal(mut st: Win32T3ComAtl2State, this: u64, other: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if this == 0u64 || other == 0u64 { return E_POINTER }
     let (name, cy_size, weight, charset, italic, underline, strike) = match st.op_fonts.get_view(this) {
@@ -148,13 +151,13 @@ priv fn op_font_is_equal(mut st: Win32T3ComAtl2State, this: u64, other: u64) -> 
     let _ = com_call_hr(mut st, other, 13u64, [sc + 24u64])
     let _ = com_call_hr(mut st, other, 15u64, [sc + 28u64])
     let _ = com_call_hr(mut st, other, 17u64, [sc + 30u64])
-    let o_name_p = port_guest_mem.GuestMemSys.rd_u64(sc)
-    let o_size = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64).cast_signed()
-    let o_italic = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64) != 0u32
-    let o_under = port_guest_mem.GuestMemSys.rd_u32(sc + 20u64) != 0u32
-    let o_strike = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64) != 0u32
-    let o_weight = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc + 28u64))
-    let o_charset = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc + 30u64))
+    let o_name_p = rd_u64_raw(sc)
+    let o_size = rd_u64_raw(sc + 8u64).cast_signed()
+    let o_italic = rd_u32_raw(sc + 16u64) != 0u32
+    let o_under = rd_u32_raw(sc + 20u64) != 0u32
+    let o_strike = rd_u32_raw(sc + 24u64) != 0u32
+    let o_weight = u16_to_i16(rd_u16_raw(sc + 28u64))
+    let o_charset = u16_to_i16(rd_u16_raw(sc + 30u64))
     scratch_free(mut st, sc)
     let o_name: str = if o_name_p == 0u64 {
         ""
@@ -170,7 +173,8 @@ priv fn op_font_is_equal(mut st: Win32T3ComAtl2State, this: u64, other: u64) -> 
 }
 
 priv fn dispatch_op_font(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -307,7 +311,8 @@ priv fn dispatch_op_font(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -
 }
 
 priv fn op_create_font_indirect(mut st: Win32T3ComAtl2State, desc_va: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -440,7 +445,8 @@ priv fn op_pic_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
 }
 
 priv fn op_pic_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -475,21 +481,21 @@ priv fn op_pic_read_stream(
     stm_va: u64,
     max_bytes: u64,
     reject_over: bool,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let buf = scratch_alloc(mut st, 4104u64)
     if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
     let data: Vec<u8> = Vec.new()
     while reject_over || data.len() < max_bytes {
         let want: u64 = if reject_over { 4096u64 } else { min_u64(max_bytes - data.len(), 4096u64) }
-        port_guest_mem.GuestMemSys.wr_u32(buf + 4096u64, 0u32)
+        wr_u32_raw(buf + 4096u64, 0u32)
         let hr = com_call_hr(mut st, stm_va, 3u64, [buf, want, buf + 4096u64])
         if hr < 0i32 {
             scratch_free(mut st, buf)
             return .Err(hr)
         }
-        let got = min_u64(port_guest_mem.GuestMemSys.rd_u32(buf + 4096u64).to_u64(), want)
+        let got = min_u64(rd_u32_raw(buf + 4096u64).to_u64(), want)
         if got == 0u64 { break }
-        for i in 0u64..got { data.push(port_guest_mem.GuestMemSys.rd_u8(buf + i)) }
+        for i in 0u64..got { data.push(rd_u8_raw(buf + i)) }
         if data.len() > PIC_MAX_BYTES {
             scratch_free(mut st, buf)
             return .Err(E_OUTOFMEMORY)
@@ -500,21 +506,23 @@ priv fn op_pic_read_stream(
 }
 
 priv fn op_pic_write_stream(mut st: Win32T3ComAtl2State, stm_va: u64, bytes: [u8]) -> (i32, u32) needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if bytes.is_empty() { return (S_OK, 0u32) }
     let buf = scratch_alloc(mut st, bytes.len() + 8u64)
     if buf == 0u64 { return (E_OUTOFMEMORY, 0u32) }
     guest_write_bytes(buf, bytes)
-    port_guest_mem.GuestMemSys.wr_u32(buf + bytes.len(), 0u32)
+    wr_u32_raw(buf + bytes.len(), 0u32)
     let hr = com_call_hr(mut st, stm_va, 4u64, [buf, bytes.len(), buf + bytes.len()])
-    let written = port_guest_mem.GuestMemSys.rd_u32(buf + bytes.len())
+    let written = rd_u32_raw(buf + bytes.len())
     scratch_free(mut st, buf)
     (hr, written)
 }
 
 priv fn dispatch_op_picdisp(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -552,7 +560,8 @@ priv fn dispatch_op_picdisp(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args
 }
 
 priv fn dispatch_op_picps(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -636,7 +645,8 @@ priv fn dispatch_op_picps(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) 
 }
 
 priv fn dispatch_op_pic(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -732,7 +742,7 @@ priv fn op_create_picture_indirect(
     desc_va: u64,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let ptype = PICTYPE_UNINITIALIZED
@@ -789,7 +799,7 @@ priv fn op_load_picture(
     f_runmode: i32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if stm_va == 0u64 { return E_POINTER }
@@ -818,7 +828,8 @@ priv fn op_icon_to_cursor(hicon: u64) -> u64 needs { Win32T3ComAtl2Host } {
 }
 
 priv fn op_translate_color(clr: u32, hpal: u64, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let hi = ((clr >> 24u32) & 0xFFu32).to_u8()
     let translated: u32 = if hi == 0u8 {
@@ -842,7 +853,8 @@ priv fn op_translate_color(clr: u32, hpal: u64, out_va: u64) -> i32 needs {
 // ---------------------------------------------------------------------------
 
 priv fn op_cf_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -871,7 +883,8 @@ priv fn op_cf_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
 }
 
 priv fn dispatch_op_cf(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => .Some(i32_to_rax(op_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
@@ -911,7 +924,7 @@ pub fn olepro32_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = guest_read_guid(rclsid) else { return E_INVALIDARG }

@@ -320,30 +320,30 @@ priv struct DecVal {
 
 priv const DEC_ZERO: DecVal = DecVal { neg: false, scale: 0u8, mantissa: U128_ZERO }
 
-priv fn dec_read(va: u64) -> Result<DecVal, i32> needs { port_guest_mem.GuestMemSys } {
+priv fn dec_read(va: u64) -> Result<DecVal, i32> needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(va, 16u64) { return .Err(E_INVALIDARG) }
-    let scale = port_guest_mem.GuestMemSys.rd_u8(va + 2u64)
-    let sign = port_guest_mem.GuestMemSys.rd_u8(va + 3u64)
+    let scale = rd_u8_raw(va + 2u64)
+    let sign = rd_u8_raw(va + 3u64)
     if scale > 28u8 || (sign & 0x7Fu8) != 0u8 {
         return .Err(E_INVALIDARG)
     }
-    let hi32 = port_guest_mem.GuestMemSys.rd_u32(va + 4u64).to_u64()
-    let lo64 = port_guest_mem.GuestMemSys.rd_u64(va + 8u64)
+    let hi32 = rd_u32_raw(va + 4u64).to_u64()
+    let lo64 = rd_u64_raw(va + 8u64)
     let mantissa = U128 { hi: hi32, lo: lo64 }
     .Ok(DecVal { neg: (sign & 0x80u8) != 0u8 && !u128_is_zero(mantissa), scale, mantissa })
 }
 
-priv fn dec_write_variant(d: DecVal, va: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn dec_write_variant(d: DecVal, va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(va, 24u64)
-    port_guest_mem.GuestMemSys.wr_u16(va, VT_DECIMAL)
+    wr_u16_raw(va, VT_DECIMAL)
     dec_write_standalone(d, va)
 }
 
-priv fn dec_write_standalone(d: DecVal, va: u64) needs { port_guest_mem.GuestMemSys } {
-    port_guest_mem.GuestMemSys.wr_u8(va + 2u64, d.scale)
-    port_guest_mem.GuestMemSys.wr_u8(va + 3u64, if d.neg && !u128_is_zero(d.mantissa) { 0x80u8 } else { 0u8 })
-    port_guest_mem.GuestMemSys.wr_u32(va + 4u64, (d.mantissa.hi & 0xFFFF_FFFFu64).to_u32())
-    port_guest_mem.GuestMemSys.wr_u64(va + 8u64, d.mantissa.lo)
+priv fn dec_write_standalone(d: DecVal, va: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    wr_u8_raw(va + 2u64, d.scale)
+    wr_u8_raw(va + 3u64, if d.neg && !u128_is_zero(d.mantissa) { 0x80u8 } else { 0u8 })
+    wr_u32_raw(va + 4u64, (d.mantissa.hi & 0xFFFF_FFFFu64).to_u32())
+    wr_u64_raw(va + 8u64, d.mantissa.lo)
 }
 
 priv fn dec_from_i64(n: i64) -> DecVal {
@@ -770,7 +770,7 @@ priv fn dec_divide(a: DecVal, b: DecVal) -> Result<DecVal, i32> {
 // Exported `VarDec*`, `VarCy*`, `VarR8Pow`, `VarR4CmpR8`
 // ---------------------------------------------------------------------------
 
-priv fn write_dec_res(out_va: u64, res: Result<DecVal, i32>) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_dec_res(out_va: u64, res: Result<DecVal, i32>) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(out_va, 16u64) { return E_INVALIDARG }
     match res {
         .Ok(d) => { dec_write_standalone(d, out_va); S_OK }
@@ -779,7 +779,8 @@ priv fn write_dec_res(out_va: u64, res: Result<DecVal, i32>) -> i32 needs { port
 }
 
 priv fn var_dec_bin(left_va: u64, right_va: u64, out_va: u64, kind: u8) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_guest_span(out_va, 16u64) { return E_INVALIDARG }
     let a = match dec_read(left_va) { .Ok(v) => v, .Err(hr) => return hr }
@@ -794,7 +795,8 @@ priv fn var_dec_bin(left_va: u64, right_va: u64, out_va: u64, kind: u8) -> i32 n
 }
 
 priv fn var_dec_sign_change(val_va: u64, out_va: u64, negate: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_guest_span(val_va, 16u64) || !is_valid_guest_span(out_va, 16u64) {
         return E_INVALIDARG
@@ -806,7 +808,8 @@ priv fn var_dec_sign_change(val_va: u64, out_va: u64, negate: bool) -> i32 needs
 }
 
 priv fn var_dec_integer(val_va: u64, out_va: u64, floor: bool) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !is_valid_guest_span(out_va, 16u64) { return E_INVALIDARG }
     let d = match dec_read(val_va) { .Ok(v) => v, .Err(hr) => return hr }
@@ -822,7 +825,8 @@ priv fn var_dec_integer(val_va: u64, out_va: u64, floor: bool) -> i32 needs {
 }
 
 priv fn var_dec_round(val_va: u64, digits: i32, out_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if digits < 0i32 || !is_valid_guest_span(out_va, 16u64) { return E_INVALIDARG }
     let d = match dec_read(val_va) { .Ok(v) => v, .Err(hr) => return hr }
@@ -836,36 +840,36 @@ priv fn var_dec_round(val_va: u64, digits: i32, out_va: u64) -> i32 needs {
     S_OK
 }
 
-priv fn var_dec_cmp(left_va: u64, right_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_dec_cmp(left_va: u64, right_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if left_va == 0u64 || right_va == 0u64 { return 3i32 } // VARCMP_NULL
     let a = match dec_read(left_va) { .Ok(v) => v, .Err(hr) => return hr }
     let b = match dec_read(right_va) { .Ok(v) => v, .Err(hr) => return hr }
     1i32 + dec_compare(a, b)
 }
 
-priv fn var_dec_cmp_r8(left_va: u64, right: f64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_dec_cmp_r8(left_va: u64, right: f64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = match dec_from_float(right, .Double) { .Ok(v) => v, .Err(hr) => return hr }
     if left_va == 0u64 { return 3i32 }
     let a = match dec_read(left_va) { .Ok(v) => v, .Err(hr) => return hr }
     1i32 + dec_compare(a, b)
 }
 
-priv fn write_cy_opt(out_va: u64, val: Option<i64>) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn write_cy_opt(out_va: u64, val: Option<i64>) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
     let .Some(n) = val else { return DISP_E_OVERFLOW }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, n.cast_unsigned())
+    wr_u64_raw(out_va, n.cast_unsigned())
     S_OK
 }
 
-priv fn var_cy_add(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_add(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_cy_opt(out_va, checked_add_i64(a, b))
 }
 
-priv fn var_cy_sub(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_sub(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_cy_opt(out_va, checked_sub_i64(a, b))
 }
 
-priv fn var_cy_mul(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_mul(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let prod = u128_mul_u64(std.i64.unsigned_abs(a), std.i64.unsigned_abs(b))
     let rounded = div_pow10_ties_even(prod, 4u8)
     if rounded.hi != 0u64 { return write_cy_opt(out_va, .None) }
@@ -882,32 +886,32 @@ priv fn var_cy_mul(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.Gu
     write_cy_opt(out_va, val)
 }
 
-priv fn var_cy_mul_i4(a: i64, b: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_mul_i4(a: i64, b: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_cy_opt(out_va, checked_mul_i64(a, b.to_i64()))
 }
 
-priv fn var_cy_mul_i8(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_mul_i8(a: i64, b: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_cy_opt(out_va, checked_mul_i64(a, b))
 }
 
-priv fn var_cy_abs(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_abs(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a == std.i64.MIN { return write_cy_opt(out_va, .None) }
     write_cy_opt(out_va, .Some(if a < 0i64 { -a } else { a }))
 }
 
-priv fn var_cy_neg(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_neg(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_cy_opt(out_va, (try std.i64.checked_neg(a)).ok())
 }
 
-priv fn var_cy_fix(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_fix(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_cy_opt(out_va, .Some((a / 10_000i64) * 10_000i64))
 }
 
-priv fn var_cy_int(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_int(a: i64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_cy_opt(out_va, checked_mul_i64(div_euclid_i64(a, 10_000i64), 10_000i64))
 }
 
-priv fn var_cy_round(a: i64, digits: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_cy_round(a: i64, digits: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if digits < 0i32 { return E_INVALIDARG }
     if digits >= 4i32 { return write_cy_opt(out_va, .Some(a)) }
     let drop = (4i32 - digits).to_u8()
@@ -944,7 +948,7 @@ priv fn f64_to_cy(f: f64) -> Result<i64, i32> {
     .Ok(scaled.to_i64())
 }
 
-priv fn var_r8_pow(a: f64, b: f64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn var_r8_pow(a: f64, b: f64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !is_valid_guest_span(out_va, 8u64) { return E_INVALIDARG }
     let _ = guest_wr_f64(out_va, std.f64.pow(a, b))
     S_OK

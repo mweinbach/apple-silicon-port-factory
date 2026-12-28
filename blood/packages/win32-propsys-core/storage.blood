@@ -41,7 +41,7 @@ priv fn sps_encode_raw(
     mut s: PropsysCoreState,
     entries: [StoredNumProp],
     named: [StoredNamedProp],
-) -> (i32, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let pkt = pkt_new()
     if entries.len() == 0u64 && named.len() == 0u64 {
         return (S_OK, move pkt)
@@ -181,7 +181,7 @@ priv fn sps_parse_entries(data: [u8]) -> (i32, Vec<SpsVisitedEntry>) needs { Pro
     (S_OK, move out)
 }
 
-priv fn sps_decode_value(mut s: PropsysCoreState, data: [u8], sp: ByteSpan) -> (i32, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn sps_decode_value(mut s: PropsysCoreState, data: [u8], sp: ByteSpan) -> (i32, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let cur = sp
     let (hr, rem, raw) = ser_read_value(mut s, data, mut cur, 0u8)
     if hr < 0i32 { return (hr, RawPv.empty()) }
@@ -198,7 +198,7 @@ priv fn ps_get_property_from_storage(
     n: u32,
     key_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some(target) = read_pkey(key_va) else { return E_POINTER }
     if out_va == 0u64 { return E_POINTER }
     pv_init(out_va)
@@ -227,7 +227,7 @@ priv fn ps_get_named_property_from_storage(
     n: u32,
     name_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return E_POINTER }
     let target = read_wide_z_units(name_va)
     if out_va == 0u64 { return E_POINTER }
@@ -265,7 +265,7 @@ priv fn persist_set_flags(mut s: PropsysCoreState, this_va: u64, flags: u32) -> 
     S_OK
 }
 
-priv fn persist_replace_bytes(mut s: PropsysCoreState, this_va: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn persist_replace_bytes(mut s: PropsysCoreState, this_va: u64, data: [u8]) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (hr, visited) = sps_parse_entries(data)
     if hr < 0i32 { return hr }
     let new_entries: Vec<StoredNumProp> = Vec.new()
@@ -302,7 +302,7 @@ priv fn persist_replace_bytes(mut s: PropsysCoreState, this_va: u64, data: [u8])
     S_OK
 }
 
-priv fn persist_set_storage(mut s: PropsysCoreState, this_va: u64, p_va: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn persist_set_storage(mut s: PropsysCoreState, this_va: u64, p_va: u64, n: u32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if n == 0u32 {
         let empty: Vec<u8> = Vec.new()
         return persist_replace_bytes(mut s, this_va, empty.view_of())
@@ -312,7 +312,7 @@ priv fn persist_set_storage(mut s: PropsysCoreState, this_va: u64, p_va: u64, n:
     persist_replace_bytes(mut s, this_va, bytes.view_of())
 }
 
-priv fn persist_snapshot(mut s: PropsysCoreState, this_va: u64) -> (i32, u64, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn persist_snapshot(mut s: PropsysCoreState, this_va: u64) -> (i32, u64, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some(id) = store_id_for_va(s, this_va) else { return (E_INVALIDARG, 0u64, pkt_new()) }
     let entries_copy: Vec<StoredNumProp> = Vec.new()
     let named_copy: Vec<StoredNamedProp> = Vec.new()
@@ -330,7 +330,7 @@ priv fn persist_snapshot(mut s: PropsysCoreState, this_va: u64) -> (i32, u64, Pv
     (hr, rev, move pkt)
 }
 
-priv fn persist_get_storage(mut s: PropsysCoreState, this_va: u64, out_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn persist_get_storage(mut s: PropsysCoreState, this_va: u64, out_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || len_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let _ = guest_wr_u32(len_va, 0u32)
@@ -339,7 +339,7 @@ priv fn persist_get_storage(mut s: PropsysCoreState, this_va: u64, out_va: u64, 
     ser_publish(pkt, out_va, len_va)
 }
 
-priv fn persist_get_storage_size(mut s: PropsysCoreState, this_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn persist_get_storage_size(mut s: PropsysCoreState, this_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if len_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u32(len_va, 0u32)
     let (hr, _rev, pkt) = persist_snapshot(mut s, this_va)
@@ -354,7 +354,7 @@ priv fn persist_get_storage_buffer(
     out_va: u64,
     cap: u32,
     written_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if written_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u32(written_va, 0u32)
     if out_va == 0u64 { return E_POINTER }
@@ -371,7 +371,7 @@ priv fn persist_get_storage_buffer(
 // IPersistStream
 // ---------------------------------------------------------------------------
 
-priv fn stream_read_exact(mut s: PropsysCoreState, stream_va: u64, dst_va: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn stream_read_exact(mut s: PropsysCoreState, stream_va: u64, dst_va: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let n_va = alloc_temp(mut s, 4u64)
     if n_va == 0u64 { return E_OUTOFMEMORY }
     let hr = com_call_hr(mut s, stream_va, 3u64, dst_va, len, n_va, 0u64)
@@ -382,7 +382,7 @@ priv fn stream_read_exact(mut s: PropsysCoreState, stream_va: u64, dst_va: u64, 
     S_OK
 }
 
-priv fn stream_write_exact(mut s: PropsysCoreState, stream_va: u64, src_va: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn stream_write_exact(mut s: PropsysCoreState, stream_va: u64, src_va: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let n_va = alloc_temp(mut s, 4u64)
     if n_va == 0u64 { return E_OUTOFMEMORY }
     let hr = com_call_hr(mut s, stream_va, 4u64, src_va, len, n_va, 0u64)
@@ -393,7 +393,7 @@ priv fn stream_write_exact(mut s: PropsysCoreState, stream_va: u64, src_va: u64,
     S_OK
 }
 
-priv fn pstm_get_class_id(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn pstm_get_class_id(out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_guid(out_va, CLSID_IN_MEMORY_PROPERTY_STORE)
     S_OK
@@ -405,7 +405,7 @@ priv fn pstm_is_dirty(s: PropsysCoreState, this_va: u64) -> i32 {
     if rec.dirty { S_OK } else { S_FALSE }
 }
 
-priv fn pstm_load(mut s: PropsysCoreState, this_va: u64, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn pstm_load(mut s: PropsysCoreState, this_va: u64, stream_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if stream_va == 0u64 { return E_POINTER }
     let pfx_va = alloc_temp(mut s, 4u64)
     if pfx_va == 0u64 { return E_OUTOFMEMORY }
@@ -435,7 +435,7 @@ priv fn pstm_load(mut s: PropsysCoreState, this_va: u64, stream_va: u64) -> i32 
     persist_replace_bytes(mut s, this_va, acc.view_of())
 }
 
-priv fn pstm_packet(mut s: PropsysCoreState, this_va: u64) -> (i32, u64, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn pstm_packet(mut s: PropsysCoreState, this_va: u64) -> (i32, u64, PvPacket) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (hr, rev, pkt) = persist_snapshot(mut s, this_va)
     if hr < 0i32 { return (hr, rev, move pkt) }
     if pkt_len(pkt) == 0u64 {
@@ -445,7 +445,7 @@ priv fn pstm_packet(mut s: PropsysCoreState, this_va: u64) -> (i32, u64, PvPacke
     (S_OK, rev, move pkt)
 }
 
-priv fn pstm_save(mut s: PropsysCoreState, this_va: u64, stream_va: u64, clear: i32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn pstm_save(mut s: PropsysCoreState, this_va: u64, stream_va: u64, clear: i32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if stream_va == 0u64 { return E_POINTER }
     let (hr, rev, pkt) = pstm_packet(mut s, this_va)
     if hr < 0i32 { return hr }
@@ -473,7 +473,7 @@ priv fn pstm_save(mut s: PropsysCoreState, this_va: u64, stream_va: u64, clear: 
     S_OK
 }
 
-priv fn pstm_size_max(mut s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn pstm_size_max(mut s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
     let (hr, _rev, pkt) = pstm_packet(mut s, this_va)
@@ -486,7 +486,7 @@ priv fn pstm_size_max(mut s: PropsysCoreState, this_va: u64, out_va: u64) -> i32
 // IPropertyBag
 // ---------------------------------------------------------------------------
 
-priv fn bag_save_object(mut s: PropsysCoreState, raw_va: u64) -> (i32, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn bag_save_object(mut s: PropsysCoreState, raw_va: u64) -> (i32, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let empty = RawPv.empty()
     if raw_va == 0u64 { return (E_POINTER, empty) }
     let qp = com_qi_guid(mut s, raw_va, IID_IPERSISTSTREAM)
@@ -546,7 +546,7 @@ priv fn bag_save_object(mut s: PropsysCoreState, raw_va: u64) -> (i32, RawPv) ne
     (S_OK, raw)
 }
 
-priv fn bag_load_object(mut s: PropsysCoreState, blob_va: u64, requested: u16, var_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn bag_load_object(mut s: PropsysCoreState, blob_va: u64, requested: u16, var_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (vt, iid) = if requested == VT_EMPTY || requested == VT_UNKNOWN {
         (VT_UNKNOWN, IID_IUNKNOWN)
     } else if requested == VT_DISPATCH {
@@ -576,7 +576,7 @@ priv fn bag_load_object(mut s: PropsysCoreState, blob_va: u64, requested: u16, v
     S_OK
 }
 
-priv fn bag_read(mut s: PropsysCoreState, this_va: u64, name_va: u64, var_va: u64, errors_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn bag_read(mut s: PropsysCoreState, this_va: u64, name_va: u64, var_va: u64, errors_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || var_va == 0u64 { return E_POINTER }
     let requested = pv_vt(var_va)
     let hr = if (requested & (VT_BYREF | VT_VECTOR | VT_RESERVED)) != 0u16 {
@@ -630,7 +630,7 @@ priv fn bag_read(mut s: PropsysCoreState, this_va: u64, name_va: u64, var_va: u6
     hr
 }
 
-priv fn bag_write(mut s: PropsysCoreState, this_va: u64, name_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn bag_write(mut s: PropsysCoreState, this_va: u64, name_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || value_va == 0u64 { return E_POINTER }
     let .Some(id) = store_id_for_va(s, this_va) else { return E_INVALIDARG }
     if s.stores.get_view(id) is .Some(rec) {

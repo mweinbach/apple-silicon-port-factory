@@ -394,7 +394,8 @@ priv fn pm_measure_value(mut m: PropMeasure, buf: [u8], depth: u32) -> Result<()
 }
 
 priv fn measure_prop_len(pprop: u64, cb_prop: u32, code_page: u16) -> Result<u32, u32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if pprop == 0u64 { return .Err(STATUS_INVALID_PARAMETER_U32) }
     if cb_prop < 4u32 || (cb_prop & 3u32) != 0u32 { return .Err(HRESULT_ERROR_INVALID_DATA_U32) }
@@ -408,7 +409,8 @@ priv fn measure_prop_len(pprop: u64, cb_prop: u32, code_page: u16) -> Result<u32
 }
 
 pub fn coml2_ord6_prop_len_as_variant(a: Win64Args) -> u32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     match measure_prop_len(a.rcx, a.u32(1u64), a.u16(2u64)) {
         .Ok(cb) => cb
@@ -424,7 +426,8 @@ pub fn coml2_ord6_prop_len_as_variant(a: Win64Args) -> u32 needs {
 // ---------------------------------------------------------------------------
 
 pub fn coml2_hlb_read_at(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pcb_read = a.arg(4u64)
     if pcb_read != 0u64 {
@@ -459,7 +462,8 @@ pub fn coml2_hlb_read_at(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -
 }
 
 pub fn coml2_hlb_write_at(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pcb_w = a.arg(4u64)
     if pcb_w != 0u64 {
@@ -516,7 +520,8 @@ pub fn coml2_hlb_set_size(st: Win32T3ComAtl1State, base: u64, cb: u64) -> i32 ne
 }
 
 pub fn coml2_hlb_stat(st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pstat = a.rdx
     let flag = a.u32(2u64)
@@ -541,7 +546,8 @@ priv fn validate_open_handle_mode(mode: u32) -> i32 {
 }
 
 pub fn coml2_ord7_open_on_handle(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let h_stream = a.rcx
     let mode = a.u32(1u64)
@@ -651,7 +657,8 @@ priv fn pv_set_u64(mut b: [u8; 24], off: u64, v: u64) {
 }
 
 priv fn deref_byref_pv(src: [u8; 24]) -> Result<[u8; 24], i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let raw_vt = pv_rd_u16(src, 0u64)
     let base = raw_vt & (VT_BYREF ^ 0xFFFFu16)
@@ -678,7 +685,8 @@ priv fn deref_byref_pv(src: [u8; 24]) -> Result<[u8; 24], i32> needs {
 }
 
 priv fn make_byte_safearray(mut st: Win32T3ComAtl1State, data: [u8]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if data.len() > std.u32.MAX.to_u64() { return .Err(E_OUTOFMEMORY) }
     let psa = Win32T3ComAtl1Host.safe_array_create_vector(VT_UI1, 0i32, low_u32(data.len()))
@@ -703,7 +711,8 @@ priv fn make_byte_safearray(mut st: Win32T3ComAtl1State, data: [u8]) -> Result<u
 }
 
 priv fn alloc_bstr_from_units(mut st: Win32T3ComAtl1State, units: [u16]) -> Result<u64, i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let tmp = state_heap_alloc(mut st, (units.len() + 1u64) * 2u64, false)
     if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
@@ -718,7 +727,7 @@ priv fn convert_non_oleaut_pv(
     mut st: Win32T3ComAtl1State,
     src: [u8; 24],
     dst_vt: u16,
-) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> Result<[u8; 24], i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     let src_vt = pv_rd_u16(src, 0u64)
     let out = zero_var24()
     if src_vt == VT_CLSID {
@@ -903,7 +912,8 @@ priv fn is_allowed_src_scalar(vt: u16) -> bool {
 }
 
 pub fn coml2_ord8_pv_change_type(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let dst = a.rcx
     let src = a.rdx
@@ -982,7 +992,8 @@ pub fn coml2_ord8_pv_change_type(mut st: Win32T3ComAtl1State, a: Win64Args) -> i
 // ---------------------------------------------------------------------------
 
 pub fn coml2_ord11_df_get_class(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let h_file = a.rcx
     let pclsid = a.rdx
@@ -1052,7 +1063,8 @@ pub fn coml2_ord11_df_get_class(mut st: Win32T3ComAtl1State, a: Win64Args) -> i3
 // ---------------------------------------------------------------------------
 
 pub fn coml2_ord12_get_doc_bit(mut st: Win32T3ComAtl1State, pstg: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if pstg == 0u64 || com_method_va(st, pstg, 4u64).is_err() { return E_INVALIDARG }
     let tmp = state_heap_alloc(mut st, 32u64, true)

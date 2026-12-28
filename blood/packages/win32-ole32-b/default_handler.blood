@@ -66,7 +66,7 @@ priv fn dh_identity(h: DefaultHandlerObj) -> u64 {
     if h.outer_va == 0u64 { h.base_va } else { h.outer_va }
 }
 
-priv fn dh_drop_session(mut state: Ole32BState, s: DhSession) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_drop_session(mut state: Ole32BState, s: DhSession) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if s.cookie is .Some(ck) {
         let _ = com_call1(mut state, s.object_va, 20u64, ck.to_u64())
     }
@@ -81,7 +81,7 @@ priv fn dh_cache_call(
     iid: port_bytes.Guid,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let cache_va: u64 = match state.handlers.get_view(id) { .Some(h) => h.cache_va, .None => return E_UNEXPECTED }
     if cache_va == 0u64 { return E_UNEXPECTED }
     let iface = match com_qi(mut state, cache_va, iid) { .Ok(v) => v, .Err(hr) => return hr }
@@ -90,7 +90,7 @@ priv fn dh_cache_call(
     hr
 }
 
-priv fn dh_holder(mut state: Ole32BState, id: u32, is_data: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_holder(mut state: Ole32BState, id: u32, is_data: bool) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let existing: u64 = match state.handlers.get_view(id) {
         .Some(h) => if is_data { h.data_holder_va } else { h.ole_holder_va }
         .None => return .Err(E_UNEXPECTED)
@@ -119,7 +119,7 @@ priv fn dh_holder(mut state: Ole32BState, id: u32, is_data: bool) -> Result<u64,
     .Ok(chosen)
 }
 
-priv fn dh_notify_data(mut state: Ole32BState, id: u32, src_va: u64, flags: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_notify_data(mut state: Ole32BState, id: u32, src_va: u64, flags: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let holder: u64 = match state.handlers.get_view(id) { .Some(h) => h.data_holder_va, .None => 0u64 }
     if holder == 0u64 { return }
     let _ = com_add_ref(mut state, holder)
@@ -127,7 +127,7 @@ priv fn dh_notify_data(mut state: Ole32BState, id: u32, src_va: u64, flags: u32)
     com_release(mut state, holder)
 }
 
-priv fn dh_current_session(mut state: Ole32BState, id: u32) -> Option<DhSession> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_current_session(mut state: Ole32BState, id: u32) -> Option<DhSession> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(h) = state.handlers.remove(id) else { return .None }
     let .Some(s) = h.session else { state.handlers.insert(id, move h); return .None }
     if !s.closed {
@@ -144,13 +144,13 @@ priv fn dh_current_session(mut state: Ole32BState, id: u32) -> Option<DhSession>
     .None
 }
 
-priv fn dh_release_snap(mut state: Ole32BState, s: DhSession) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_release_snap(mut state: Ole32BState, s: DhSession) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     com_release(mut state, s.object_va)
     com_release(mut state, s.data_va)
     com_release(mut state, s.persist_va)
 }
 
-priv fn dh_stop_session(mut state: Ole32BState, id: u32, gen: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_stop_session(mut state: Ole32BState, id: u32, gen: u32) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(h) = state.handlers.remove(id) else { return }
     let stale: Option<DhSession> = if h.session is .Some(s) && s.gen == gen {
         h.session = .None
@@ -180,14 +180,14 @@ priv fn dh_call_running(
     id: u32,
     slot: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(s) = dh_current_session(mut state, id) else { return OLE_E_NOTRUNNING }
     let hr = com_call6(mut state, s.object_va, slot, a1, a2, a3, a4, a5, a6)
     dh_release_snap(mut state, s)
     hr
 }
 
-priv fn dh_start(mut state: Ole32BState, id: u32, immediate: bool) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_start(mut state: Ole32BState, id: u32, immediate: bool) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if dh_current_session(mut state, id) is .Some(s) {
         dh_release_snap(mut state, s)
         return S_OK
@@ -263,12 +263,12 @@ priv fn dh_connect(
     stg_va: u64,
     contained: bool,
     immediate: bool,
-) -> Result<DhSession, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<DhSession, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let srv_va: u64 = if inproc && factory != 0u64 {
         let sc = match scratch_alloc(mut state, 24u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
         let _ = write_guid_checked(sc, IID_IOLEOBJECT)
         let hr = com_call3(mut state, factory, 3u64, 0u64, sc, sc + 16u64)
-        let p = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+        let p = rd_u64_raw(sc + 16u64)
         heap_free_raw(mut state, sc)
         if hr < 0i32 { return .Err(hr) }
         if p == 0u64 { return .Err(E_UNEXPECTED) }
@@ -281,9 +281,9 @@ priv fn dh_connect(
         cr.ptr
     }
     if !readable_ptr(srv_va, 8u64) { return .Err(E_POINTER) }
-    let srv_vtbl = port_guest_mem.GuestMemSys.rd_u64(srv_va)
+    let srv_vtbl = rd_u64_raw(srv_va)
     if srv_vtbl == 0u64 || !readable_ptr(srv_vtbl, 24u64) { return .Err(E_POINTER) }
-    let srv_rel = port_guest_mem.GuestMemSys.rd_u64(srv_vtbl + 16u64)
+    let srv_rel = rd_u64_raw(srv_vtbl + 16u64)
     if srv_rel == 0u64 { return .Err(E_NOTIMPL) }
     if com_method_va(state, srv_va, 2u64).is_err() { return .Err(E_POINTER) }
     if srv_va == ident || srv_va == obj_face {
@@ -307,7 +307,7 @@ priv fn dh_connect(
         .Ok(v) => v, .Err(hr) => { com_release(mut state, sink_va); dh_drop_session(mut state, sess); return .Err(hr) }
     }
     let hr_a = com_call2(mut state, srv_va, 19u64, sink_va, sc)
-    let ck = port_guest_mem.GuestMemSys.rd_u32(sc)
+    let ck = rd_u32_raw(sc)
     heap_free_raw(mut state, sc)
     com_release(mut state, sink_va)
     if hr_a < 0i32 { dh_drop_session(mut state, sess); return .Err(hr_a) }
@@ -354,7 +354,7 @@ priv fn dh_inner_qi(
     id: u32,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !clear_out_ptr(out_va) { return E_INVALIDARG }
     let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
     let .Some(h) = state.handlers.get_view(id) else { return E_UNEXPECTED }
@@ -386,7 +386,7 @@ priv fn dh_inner_qi(
     E_NOINTERFACE
 }
 
-priv fn dh_inner_release(mut state: Ole32BState, id: u32) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_inner_release(mut state: Ole32BState, id: u32) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(h) = state.handlers.remove(id) else { return 0u64 }
     if h.refs > 1u32 {
         h.refs -= 1u32
@@ -411,7 +411,7 @@ priv fn dispatch_dh_sink(
     slot: u64,
     this_va: u64,
     a1: u64, _a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_DH_SINK) else { return hr_ret(E_POINTER) }
     let sid = face.id
     let .Some(sk) = state.handler_sinks.lookup(sid) else { return hr_ret(E_POINTER) }
@@ -491,7 +491,7 @@ priv fn dh_cached_data(
     id: u32,
     slot: u64,
     a1: u64, a2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let hr = dh_cache_call(mut state, id, IID_IDATAOBJECT, slot, a1, a2, 0u64, 0u64)
     if hr == S_OK || hr == E_INVALIDARG || hr == E_POINTER { return hr }
     let .Some(s) = dh_current_session(mut state, id) else { return OLE_E_NOTRUNNING }
@@ -508,7 +508,7 @@ priv fn dh_persist_both(
     id: u32,
     slot: u64,
     a1: u64, a2: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let hr = dh_cache_call(mut state, id, IID_IPERSISTSTORAGE, slot, a1, a2, 0u64, 0u64)
     if hr >= 0i32 {
         if dh_current_session(mut state, id) is .Some(s) {
@@ -520,7 +520,7 @@ priv fn dh_persist_both(
     hr
 }
 
-priv fn dh_attach_storage(mut state: Ole32BState, id: u32, stg_va: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_attach_storage(mut state: Ole32BState, id: u32, stg_va: u64, slot: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if com_method_va(state, stg_va, 1u64).is_err() || com_method_va(state, stg_va, 2u64).is_err() {
         return E_INVALIDARG
     }
@@ -569,7 +569,7 @@ priv fn dh_attach_storage(mut state: Ole32BState, id: u32, stg_va: u64, slot: u6
     S_OK
 }
 
-priv fn dh_close(mut state: Ole32BState, id: u32, opt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn dh_close(mut state: Ole32BState, id: u32, opt: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(s) = dh_current_session(mut state, id) else { return S_OK }
     let hr = com_call1(mut state, s.object_va, 6u64, opt & LOW_U32_MASK)
     dh_stop_session(mut state, id, s.gen)
@@ -582,7 +582,7 @@ priv fn dispatch_dh(
     rel: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_DH) else { return hr_ret(E_POINTER) }
     let id = face.id
     if rel < 3u64 {
@@ -984,7 +984,7 @@ priv fn ole_create_embedding_helper(
     factory_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !clear_out_ptr(out_va) { return E_POINTER }
     let .Some(clsid) = read_guid_opt(clsid_va) else { return E_INVALIDARG }
     let .Some(iid) = read_guid_opt(iid_va) else { return E_INVALIDARG }
@@ -1041,6 +1041,6 @@ priv fn ole_create_default_handler(
     outer_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     ole_create_embedding_helper(mut state, clsid_va, outer_va, 0u32, 0u64, iid_va, out_va)
 }

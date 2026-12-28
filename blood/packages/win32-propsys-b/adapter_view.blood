@@ -71,7 +71,7 @@ priv fn adp_enum_new(
     data_id: u32,
     cursor: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_ptr(out_va, 8u64) { return E_POINTER }
     let id = alloc_id(mut state)
     let .Some(base_va) = alloc_com_faces(mut state, KIND_ADAPTER_ENUM, id, [VT_ADP_ENUM_BASE]) else {
@@ -87,7 +87,7 @@ priv fn adp_enum_create_sets(
     mut state: PropsysBState,
     move sets: Vec<[u8; 64]>,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let did = alloc_id(mut state)
     state.adapter_enum_data.insert(did, AdapterEnumData {
         refs: 1u32
@@ -104,7 +104,7 @@ priv fn adp_enum_create_props(
     mut state: PropsysBState,
     move props: Vec<StatPropEntry>,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let did = alloc_id(mut state)
     state.adapter_enum_data.insert(did, AdapterEnumData {
         refs: 1u32
@@ -121,7 +121,7 @@ priv fn dispatch_adp_enum(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(f) = lookup_face(state, this_va, KIND_ADAPTER_ENUM) else { return hr_ret(E_INVALIDARG) }
     let id = f.id
     match slot {
@@ -320,7 +320,7 @@ priv fn adp_sec_assign_name(
     }
 }
 
-priv fn read_propspec(spec_va: u64) -> Result<PropSpec, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+priv fn read_propspec(spec_va: u64) -> Result<PropSpec, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if !readable_ptr(spec_va, 16u64) { return .Err(E_INVALIDARG) }
     let kind = guest_rd_u32(spec_va)
     if kind == 1u32 {
@@ -362,7 +362,7 @@ priv fn adp_view_flush(
     mut state: PropsysBState,
     mid: u32,
     sid: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let unbuf = match state.adapter_sections.get_view(sid) {
         .Some(s) => (s.flags & PROPSETFLAG_UNBUFFERED) != 0u32
         .None => false
@@ -376,7 +376,7 @@ priv fn adp_view_next_id(
     sid: u32,
     fmtid: port_bytes.Guid,
     first: u32,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if !adp_ordinary(first) { return .Err(STG_E_INVALIDPARAMETER) }
     let keys = match adp_model_keys(mut state, mid, .Some(fmtid)) {
         .Ok(k) => move k
@@ -402,7 +402,7 @@ priv fn adp_view_open(
     section_id: u32,
     mode: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let access_id = match adp_sec_acquire(mut state, section_id, mode) {
         .Ok(a) => a
         .Err(hr) => return hr
@@ -441,7 +441,7 @@ priv fn adp_view_write_one(
     spec_va: u64,
     pv_va: u64,
     first: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let spec = match read_propspec(spec_va) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -501,7 +501,7 @@ priv fn dispatch_adp_view(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64, a4: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(f) = lookup_face(state, this_va, KIND_ADAPTER_VIEW) else { return hr_ret(E_INVALIDARG) }
     let vid = f.id
     match slot {
@@ -815,13 +815,13 @@ priv fn dispatch_adp_view(
             }
             if state.adapter_sections.remove(sid) is .Some(s) {
                 if a3 != 0u64 && readable_ptr(a3, 8u64) {
-                    port_guest_mem.GuestMemSys.read_into(a3, mut s.mtime, 8u64)
+                    let _ = win32_rt_base.GuestIo.read_into(a3, mut s.mtime)
                 }
                 if a1 != 0u64 && readable_ptr(a1, 8u64) {
-                    port_guest_mem.GuestMemSys.read_into(a1, mut s.ctime, 8u64)
+                    let _ = win32_rt_base.GuestIo.read_into(a1, mut s.ctime)
                 }
                 if a2 != 0u64 && readable_ptr(a2, 8u64) {
-                    port_guest_mem.GuestMemSys.read_into(a2, mut s.atime, 8u64)
+                    let _ = win32_rt_base.GuestIo.read_into(a2, mut s.atime)
                 }
                 state.adapter_sections.insert(sid, move s)
             }

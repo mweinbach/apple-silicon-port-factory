@@ -145,7 +145,7 @@ priv fn PvPacket.padding(mut p: PvPacket, len: u64) -> i32 {
     S_OK
 }
 
-priv fn PvPacket.raw_guest(mut p: PvPacket, at: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn PvPacket.raw_guest(mut p: PvPacket, at: u64, len: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if len == 0u64 { return S_OK }
     if at == 0u64 { return E_INVALIDARG }
     if len > 0xFFFF_FFFFu64 - p.buf.len() { return HRESULT_ARITHMETIC_OVERFLOW }
@@ -153,7 +153,7 @@ priv fn PvPacket.raw_guest(mut p: PvPacket, at: u64, len: u64) -> i32 needs { po
     p.put(bytes.view_of())
 }
 
-priv fn PvPacket.string_guest(mut p: PvPacket, t: u16, s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn PvPacket.string_guest(mut p: PvPacket, t: u16, s_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if s_va == 0u64 { return p.dword(0u32) }
     if t == VT_LPSTR {
         let raw = read_ansi_z_bytes(s_va)
@@ -185,7 +185,7 @@ priv fn PvPacket.string_guest(mut p: PvPacket, t: u16, s_va: u64) -> i32 needs {
     p.padding(bytes)
 }
 
-priv fn PvPacket.clipboard_guest(mut p: PvPacket, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn PvPacket.clipboard_guest(mut p: PvPacket, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if clip_va == 0u64 { return E_INVALIDARG }
     let sz = guest_rd_u32(clip_va) ?? 0u32
     if sz < 4u32 { return E_INVALIDARG }
@@ -198,7 +198,7 @@ priv fn PvPacket.clipboard_guest(mut p: PvPacket, clip_va: u64) -> i32 needs { p
     p.padding(n)
 }
 
-priv fn PvPacket.array_items_guest(mut p: PvPacket, t: u16, data_va: u64, bytes: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn PvPacket.array_items_guest(mut p: PvPacket, t: u16, data_va: u64, bytes: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if data_va == 0u64 { return E_INVALIDARG }
     if t == VT_BSTR {
         let i = 0u64
@@ -227,7 +227,7 @@ priv fn PvPacket.array_items_guest(mut p: PvPacket, t: u16, data_va: u64, bytes:
     p.padding(bytes)
 }
 
-priv fn PvPacket.array_guest(mut p: PvPacket, t: u16, psa_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn PvPacket.array_guest(mut p: PvPacket, t: u16, psa_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some(w) = ser_array_stride(t) else { return DISP_E_BADVARTYPE }
     if psa_va == 0u64 || PropsysCoreHost.safearray_get_elemsize(psa_va).to_u64() != w { return E_INVALIDARG }
     let actual = PropsysCoreHost.safearray_get_vartype(psa_va)
@@ -260,7 +260,7 @@ priv fn PvPacket.array_guest(mut p: PvPacket, t: u16, psa_va: u64, depth: u8) ->
     if r < 0i32 { r } else { u }
 }
 
-priv fn PvPacket.value_guest(mut p: PvPacket, pv_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn PvPacket.value_guest(mut p: PvPacket, pv_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if depth > SER_MAX_NESTING || pv_va == 0u64 { return E_INVALIDARG }
     let vt = pv_vt(pv_va)
     let thr = ser_check_type(vt)
@@ -346,7 +346,7 @@ priv fn ser_alloc_cotask(n: u64) -> (i32, u64) needs { PropsysCoreHost } {
     if p == 0u64 { (E_OUTOFMEMORY, 0u64) } else { (S_OK, p) }
 }
 
-priv fn ser_dup_cotask(bytes: [u8]) -> (i32, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn ser_dup_cotask(bytes: [u8]) -> (i32, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (hr, p) = ser_alloc_cotask(bytes.len())
     if hr < 0i32 { return (hr, 0u64) }
     if bytes.len() > 0u64 {
@@ -390,7 +390,7 @@ priv fn ser_read_string(
     data: [u8],
     mut sp: ByteSpan,
     t: u16,
-) -> (i32, ByteSpan, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, ByteSpan, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some(n_u32) = sp.dword(data) else { return (SER_INVALID_DATA, sp, 0u64) }
     if n_u32 == 0u32 { return (S_OK, sp, 0u64) }
     let n = n_u32.to_u64()
@@ -430,7 +430,7 @@ priv fn ser_read_array_items(
     out_data_va: u64,
     bytes: u64,
     depth: u8,
-) -> (i32, ByteSpan) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, ByteSpan) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if bytes == 0u64 { return (S_OK, sp) }
     if out_data_va == 0u64 { return (E_OUTOFMEMORY, sp) }
     if t == VT_BSTR {
@@ -473,7 +473,7 @@ priv fn ser_read_array(
     t: u16,
     out_pv_va: u64,
     depth: u8,
-) -> (i32, ByteSpan) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, ByteSpan) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some(hdr_t) = sp.dword(data) else { return (SER_INVALID_DATA, sp) }
     if hdr_t != t.to_u32() { return (SER_INVALID_DATA, sp) }
     let .Some(dims_u32) = sp.dword(data) else { return (SER_INVALID_DATA, sp) }
@@ -544,7 +544,7 @@ priv fn ser_read_value(
     data: [u8],
     mut sp: ByteSpan,
     depth: u8,
-) -> (i32, ByteSpan, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, ByteSpan, RawPv) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let empty = RawPv.empty()
     if depth > SER_MAX_NESTING { return (SER_INVALID_DATA, sp, empty) }
     let .Some(vt_u32) = sp.dword(data) else { return (SER_INVALID_DATA, sp, empty) }
@@ -715,13 +715,13 @@ priv fn pkt_len(p: PvPacket) -> u64 { p.len() }
 priv fn pkt_put(mut p: PvPacket, data: [u8]) -> i32 { p.put(data) }
 priv fn pkt_dword(mut p: PvPacket, n: u32) -> i32 { p.dword(n) }
 priv fn pkt_patch_dword(mut p: PvPacket, start: u64, n: u32) { p.patch_dword(start, n) }
-priv fn pkt_value_guest(mut p: PvPacket, pv_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } { p.value_guest(pv_va, depth) }
-priv fn pkt_clipboard_guest(mut p: PvPacket, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } { p.clipboard_guest(clip_va) }
+priv fn pkt_value_guest(mut p: PvPacket, pv_va: u64, depth: u8) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } { p.value_guest(pv_va, depth) }
+priv fn pkt_clipboard_guest(mut p: PvPacket, clip_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } { p.clipboard_guest(clip_va) }
 priv fn span_rem(sp: ByteSpan) -> u64 { sp.rem() }
 priv fn span_take(mut sp: ByteSpan, n: u64) -> Option<(u64, u64)> { sp.take(n) }
 priv fn span_dword(mut sp: ByteSpan, data: [u8]) -> Option<u32> { sp.dword(data) }
 
-priv fn ser_publish(pkt: PvPacket, out_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn ser_publish(pkt: PvPacket, out_va: u64, len_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let view = pkt.buf.view_of()
     let (hr, p) = ser_dup_cotask(view)
     if hr < 0i32 { return hr }

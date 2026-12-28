@@ -119,7 +119,7 @@ priv fn reg_key_release(mut state: Ole32BState, hk: u64) needs { Ole32BHost } {
     }
 }
 
-priv fn ole_get_auto_convert(old_va: u64, new_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_get_auto_convert(old_va: u64, new_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !writable_ptr(new_va, 16u64) { return E_INVALIDARG }
     let .Some(old) = read_guid_opt(old_va) else { return E_INVALIDARG }
     let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(old)}", KEY_READ, REGDB_E_CLASSNOTREG) {
@@ -145,7 +145,7 @@ priv fn ole_get_auto_convert(old_va: u64, new_va: u64) -> i32 needs { port_guest
     S_OK
 }
 
-priv fn ole_set_auto_convert(old_va: u64, new_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_set_auto_convert(old_va: u64, new_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(old) = read_guid_opt(old_va) else { return E_INVALIDARG }
     let .Some(new_g) = read_guid_opt(new_va) else { return E_INVALIDARG }
     let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(old)}", KEY_READ | KEY_WRITE, REGDB_E_CLASSNOTREG) {
@@ -162,7 +162,7 @@ priv fn ole_reg_get_user_type(
     id_va: u64,
     form: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !clear_out_ptr(out_va) { return E_INVALIDARG }
     let .Some(clsid) = read_guid_opt(id_va) else { return E_INVALIDARG }
     let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(clsid)}", KEY_READ, REGDB_E_CLASSNOTREG) {
@@ -194,7 +194,7 @@ priv fn ole_reg_get_user_type(
     }
 }
 
-priv fn ole_reg_get_misc_status(id_va: u64, aspect: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn ole_reg_get_misc_status(id_va: u64, aspect: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !writable_ptr(out_va, 4u64) { return E_INVALIDARG }
     guest_wr_u32(out_va, 0u32)
     let .Some(clsid) = read_guid_opt(id_va) else { return E_INVALIDARG }
@@ -237,7 +237,7 @@ priv fn ole_reg_enum_verbs(
     mut state: Ole32BState,
     id_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !clear_out_ptr(out_va) { return E_INVALIDARG }
     let .Some(clsid) = read_guid_opt(id_va) else { return E_INVALIDARG }
     let hk = match reg_open_hr(HKEY_CLASSES_ROOT, "CLSID\\${format_guid_braced(clsid)}", KEY_READ, REGDB_E_CLASSNOTREG) {
@@ -271,7 +271,7 @@ priv fn dispatch_enum_verb(
     slot: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_ENUM_VERB) else { return hr_ret(E_POINTER) }
     let id = face.id
     match slot {
@@ -461,7 +461,7 @@ priv fn ole_reg_enum_format_etc(
     id_va: u64,
     direction: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !clear_out_ptr(out_va) { return E_INVALIDARG }
     if direction != 1u32 && direction != 2u32 { return E_INVALIDARG }
     let .Some(clsid) = read_guid_opt(id_va) else { return E_INVALIDARG }
@@ -651,7 +651,7 @@ priv fn ole_get_class_file(
     mut state: Ole32BState,
     filename_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !writable_ptr(out_va, 16u64) { return E_INVALIDARG }
     let units = match read_wstr_units_bounded(filename_va, MAX_WSTR_LEN, MK_E_INVALIDEXTENSION) {
         .Ok(u) => move u
@@ -690,7 +690,7 @@ priv fn ole_do_auto_convert(
     mut state: Ole32BState,
     stg_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !writable_ptr(out_va, 16u64) { return E_INVALIDARG }
     let _ = write_guid_checked(out_va, GUID_ZERO)
     if stg_va == 0u64 { return E_INVALIDARG }
@@ -720,11 +720,11 @@ priv fn ole_do_auto_convert(
         return hr_w
     }
     let hr_rf = ole_read_fmt_user_type_stg(mut state, stg_va, fmt_va, type_va)
-    let old_fmt = if hr_rf >= 0i32 { port_guest_mem.GuestMemSys.rd_u16(fmt_va) } else { 0u16 }
-    let old_type_va = if hr_rf >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(type_va) } else { 0u64 }
+    let old_fmt = if hr_rf >= 0i32 { rd_u16_raw(fmt_va) } else { 0u16 }
+    let old_type_va = if hr_rf >= 0i32 { rd_u64_raw(type_va) } else { 0u64 }
     guest_wr_u64(type_va, 0u64)
     let _ = ole_reg_get_user_type(mut state, new_va, USERCLASSTYPE_FULL, type_va)
-    let new_type_va = port_guest_mem.GuestMemSys.rd_u64(type_va)
+    let new_type_va = rd_u64_raw(type_va)
     let hr = ole_write_fmt_user_type_stg(mut state, stg_va, old_fmt, new_type_va)
     task_free(mut state, new_type_va)
     let changed_fmt = hr >= 0i32

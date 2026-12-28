@@ -72,7 +72,7 @@ pub struct InstalledMenuHooks {
     pub entering_help: bool
 }
 
-priv fn read_menu_desc(handle: u64) -> Option<MenuDescriptor> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn read_menu_desc(handle: u64) -> Option<MenuDescriptor> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if Ole32CoreHost.global_size(handle) != MENU_DESC_SIZE { return .None }
     let ptr = Ole32CoreHost.global_lock(handle)
     if ptr == 0u64 { return .None }
@@ -94,7 +94,7 @@ priv fn read_menu_desc(handle: u64) -> Option<MenuDescriptor> needs { port_guest
     .Some(desc)
 }
 
-priv fn store_menu_desc(handle: u64, d: MenuDescriptor) -> bool needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn store_menu_desc(handle: u64, d: MenuDescriptor) -> bool needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let ptr = Ole32CoreHost.global_lock(handle)
     if ptr == 0u64 { return false }
     let _ = guest_wr_u64(ptr, d.frame)
@@ -114,7 +114,7 @@ pub fn ole_is_accelerator(
     count: i32,
     msg_va: u64,
     cmd_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if table == 0u64 || count <= 0i32 || !mem_readable(msg_va, MSG_SIZE) {
         return FALSE
     }
@@ -157,7 +157,7 @@ pub fn ole_translate_accelerator(
     frame_va: u64,
     info_va: u64,
     msg_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_readable(info_va, 28u64) { return E_INVALIDARG }
     let table = guest_rd_u64(info_va + 16u64) ?? 0u64
     let count = (guest_rd_u32(info_va + 24u64) ?? 0u32).cast_signed()
@@ -175,7 +175,7 @@ pub fn ole_create_menu_descriptor(
     mut s: Ole32CoreState,
     menu: u64,
     widths_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if s.destroyed || menu == 0u64 || !mem_readable(widths_va, 24u64) {
         return 0u64
     }
@@ -196,10 +196,11 @@ pub fn ole_create_menu_descriptor(
     handle
 }
 
-/// Tear down calling thread's OLE menu hooks (invoked on final `OleUninitialize`).
-pub fn menu_uninitialize_thread(
+/// Tear down calling thread's OLE menu hooks (invoked on final `OleUninitialize`)
+/// under active `Ole32CoreHost` and `win32_rt_base.GuestIo`.
+pub fn menu_uninitialize_thread_io(
     mut s: Ole32CoreState,
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if s.destroyed { return }
     let tid = current_tid()
     if s.menu_hooks.remove(tid) is .Some(hooks) {
@@ -207,10 +208,19 @@ pub fn menu_uninitialize_thread(
     }
 }
 
+/// Tear down calling thread's OLE menu hooks (invoked on final `OleUninitialize`).
+pub fn menu_uninitialize_thread(
+    mut s: Ole32CoreState,
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        menu_uninitialize_thread_io(mut s)
+    }
+}
+
 pub fn ole_destroy_menu_descriptor(
     mut s: Ole32CoreState,
     handle: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if handle == 0u64 { return S_OK }
     if !s.menu_descriptors.contains(handle) { return E_INVALIDARG }
     let .Some(desc) = read_menu_desc(handle) else { return E_UNEXPECTED }
@@ -225,7 +235,7 @@ priv fn menu_detach(
     mut s: Ole32CoreState,
     tid: u64,
     hooks: InstalledMenuHooks,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let _ = s.menu_hooks.remove(tid)
     let filter_ok = hooks.filter_hook == 0u64 || Ole32CoreHost.unhook_windows_hook(hooks.filter_hook)
     let get_ok = Ole32CoreHost.unhook_windows_hook(hooks.get_hook)
@@ -249,7 +259,7 @@ priv fn menu_installed(
     s: Ole32CoreState,
     tid: u64,
     frame: u64,
-) -> Option<(InstalledMenuHooks, MenuDescriptor)> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> Option<(InstalledMenuHooks, MenuDescriptor)> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let .Some(h) = s.menu_hooks.get_cloned(tid) else { return .None }
     if h.frame != frame || Ole32CoreHost.get_prop(frame, OLE_MENU_PROP_NAME) != h.descriptor {
         return .None
@@ -297,7 +307,7 @@ priv fn menu_call_hook_fn(
     code: i32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if code == HC_ACTION && mem_readable(lp, 32u64) {
         let msg_lp = guest_rd_u64(lp) ?? 0u64
         let msg_wp = guest_rd_u64(lp + 8u64) ?? 0u64
@@ -365,7 +375,7 @@ priv fn menu_get_hook_fn(
     code: i32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if code == HC_ACTION && mem_readable(lp, MSG_SIZE) {
         let hwnd = guest_rd_u64(lp) ?? 0u64
         let message = guest_rd_u32(lp + 8u64) ?? 0u32
@@ -385,7 +395,7 @@ priv fn menu_help_hook_fn(
     code: i32,
     wp: u64,
     lp: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if code == MSGF_MENU && mem_readable(lp, MSG_SIZE) {
         let message = guest_rd_u32(lp + 8u64) ?? 0u32
         let msg_wp = guest_rd_u64(lp + 16u64) ?? 0u64
@@ -443,7 +453,7 @@ pub fn ole_set_menu_descriptor(
     active: u64,
     frame_iface: u64,
     obj_iface: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if s.destroyed { return E_FAIL }
     if frame == 0u64 || (handle != 0u64 && (active == 0u64 || frame == active)) {
         return E_INVALIDARG

@@ -105,7 +105,7 @@ pub fn query_path_of_reg_typelib(
     minor: u16,
     lcid: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !readable(id_va, 16u64, 1u64) || !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let id = rd_guid(id_va)
     let path = match find_reg_path(id, major, minor, lcid) {
@@ -133,6 +133,7 @@ priv struct Registration {
 priv fn read_registration(mut state: Oleaut32AState, obj_va: u64) -> Result<Registration, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let attr = match read_com_lib_attr(mut state, obj_va) {
         .Ok(a) => a
@@ -272,7 +273,7 @@ pub fn register_typelib_str(
     obj_va: u64,
     path: str,
     help: Option<str>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let reg = match read_registration(mut state, obj_va) {
         .Ok(r) => move r
         .Err(hr) => return hr
@@ -290,7 +291,7 @@ pub fn register_typelib(
     obj_va: u64,
     path_va: u64,
     help_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !readable(obj_va, 8u64, 1u64) || path_va == 0u64 { return E_INVALIDARG }
     let path = match guest_text(path_va) {
         .Ok(s) => move s
@@ -319,7 +320,7 @@ priv fn load_typelib_inner(
     do_reg: bool,
     expect_ver: Option<(u16, u16)>,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let (full_path, lib_id, lib_va) = match acquire_library(mut state, path) {
         .Ok(t) => t
         .Err(hr) => return hr
@@ -351,7 +352,7 @@ pub fn load_typelib_ex(
     path_va: u64,
     kind: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 || !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     wr_u64(out_va, 0u64)
     let path = match guest_text(path_va) {
@@ -371,6 +372,7 @@ pub fn load_typelib_ex(
 pub fn load_typelib(mut state: Oleaut32AState, path_va: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     load_typelib_ex(mut state, path_va, 0u32, out_va)
 }
@@ -383,7 +385,7 @@ pub fn load_reg_typelib(
     minor: u16,
     lcid: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) || !readable(id_va, 16u64, 1u64) { return E_INVALIDARG }
     wr_u64(out_va, 0u64)
     let id = rd_guid(id_va)
@@ -404,7 +406,7 @@ pub fn unregister_typelib(
     minor: u16,
     lcid: u32,
     syskind: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !readable(id_va, 16u64, 1u64) { return E_INVALIDARG }
     let id = rd_guid(id_va)
     let .Some(plat) = platform_name(syskind) else { return E_INVALIDARG }

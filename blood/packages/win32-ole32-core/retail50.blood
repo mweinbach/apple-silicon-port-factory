@@ -42,7 +42,7 @@ priv struct DvtdInfo {
     cch_port_name: u32
 }
 
-priv fn dvtd_check_guest(ptr: u64, len: u64, write: bool) needs { Ole32CoreHost } fails { HrErr } {
+priv fn dvtd_check_guest(ptr: u64, len: u64, write: bool) needs { Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if len == 0u64 || len > MAX_DVTD_BYTES || ptr == 0u64 || !mem_accessible(ptr, len, write) {
         fail HrErr { code: E_INVALIDARG }
     }
@@ -51,7 +51,7 @@ priv fn dvtd_check_guest(ptr: u64, len: u64, write: bool) needs { Ole32CoreHost 
     }
 }
 
-priv fn dvtd_read_buf(ptr: u64) -> (DvtdHeader, Vec<u8>) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn dvtd_read_buf(ptr: u64) -> (DvtdHeader, Vec<u8>) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     dvtd_check_guest(ptr, DVTD_HEADER_SIZE, false)?
     let td_size = (guest_rd_u32(ptr) ?? 0u32).to_u64()
     if td_size < DVTD_HEADER_SIZE || td_size > MAX_DVTD_BYTES { fail HrErr { code: E_INVALIDARG } }
@@ -180,7 +180,7 @@ priv fn dvtd_add_cch(cb: u32, cch: u32) -> u32 fails { HrErr } {
     s
 }
 
-priv fn dvtd_write_info(ptr: u64, info: DvtdInfo) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn dvtd_write_info(ptr: u64, info: DvtdInfo) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     dvtd_check_guest(ptr, DVTDINFO_SIZE, true)?
     let _ = guest_wr_u32(ptr, info.cb_convert_size)
     let _ = guest_wr_u32(ptr + 4u64, info.cch_drv_name)
@@ -188,7 +188,7 @@ priv fn dvtd_write_info(ptr: u64, info: DvtdInfo) needs { port_guest_mem.GuestMe
     let _ = guest_wr_u32(ptr + 12u64, info.cch_port_name)
 }
 
-priv fn dvtd_read_info(ptr: u64) -> DvtdInfo needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+priv fn dvtd_read_info(ptr: u64) -> DvtdInfo needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     dvtd_check_guest(ptr, DVTDINFO_SIZE, false)?
     DvtdInfo {
         cb_convert_size: guest_rd_u32(ptr) ?? 0u32
@@ -198,7 +198,7 @@ priv fn dvtd_read_info(ptr: u64) -> DvtdInfo needs { port_guest_mem.GuestMemSys,
     }
 }
 
-priv fn dvtd_get_info(ptr: u64, out_ptr: u64, is_wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn dvtd_get_info(ptr: u64, out_ptr: u64, is_wide: bool) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     try {
         dvtd_check_guest(out_ptr, DVTDINFO_SIZE, true)?
         let pair = dvtd_read_buf(ptr)?
@@ -231,11 +231,11 @@ priv fn dvtd_get_info(ptr: u64, out_ptr: u64, is_wide: bool) -> i32 needs { port
     } catch { HrErr { code: hr } => hr }
 }
 
-pub fn ole_ut_get_dvtd16_info(pdvtd16: u64, out_info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_ut_get_dvtd16_info(pdvtd16: u64, out_info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     dvtd_get_info(pdvtd16, out_info, false)
 }
 
-pub fn ole_ut_get_dvtd32_info(pdvtd32: u64, out_info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_ut_get_dvtd32_info(pdvtd32: u64, out_info: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     dvtd_get_info(pdvtd32, out_info, true)
 }
 
@@ -303,7 +303,7 @@ pub fn ole_ut_convert_dvtd16_to_32(
     pdvtd16: u64,
     info_va: u64,
     pdvtd32: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     try {
         let pair = dvtd_read_buf(pdvtd16)?
         let hdr = pair.0
@@ -381,7 +381,7 @@ pub fn ole_ut_convert_dvtd32_to_16(
     pdvtd32: u64,
     info_va: u64,
     pdvtd16: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     try {
         let pair = dvtd_read_buf(pdvtd32)?
         let hdr = pair.0

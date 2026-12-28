@@ -27,9 +27,9 @@ pub fn set_var_conversion_locale_setting(mut state: Oleaut32BState, flags: u32) 
 pub fn get_var_conversion_locale_setting(
     state: Oleaut32BState,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 4u64, true) { return E_POINTER }
-    port_guest_mem.GuestMemSys.wr_u32(out_va, state.locale_policy)
+    wr_u32_raw(out_va, state.locale_policy)
     S_OK
 }
 
@@ -346,7 +346,7 @@ priv fn call_host_number_or_currency(
     neg_order: u32,
     pos_order: u32,
     symbol: str,
-) -> Option<str> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Option<str> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     let val_va = alloc_wide_z_str_scratch(mut state, raw)
     let .Ok(buf_va) = (try state.heap.alloc(0u32, 1024u64)) else {
@@ -363,14 +363,14 @@ priv fn call_host_number_or_currency(
         if is_currency { sym_va = alloc_wide_z_str_scratch(mut state, symbol) }
         if (try state.heap.alloc(0u32, 48u64)) is .Ok(fp) {
             let _ = guest_zero(fp, 48u64)
-            port_guest_mem.GuestMemSys.wr_u32(fp, digits)
-            port_guest_mem.GuestMemSys.wr_u32(fp + 4u64, leading)
-            port_guest_mem.GuestMemSys.wr_u32(fp + 8u64, grouping)
-            port_guest_mem.GuestMemSys.wr_u64(fp + 16u64, dec_va)
-            port_guest_mem.GuestMemSys.wr_u64(fp + 24u64, thou_va)
-            port_guest_mem.GuestMemSys.wr_u32(fp + 32u64, neg_order)
-            port_guest_mem.GuestMemSys.wr_u32(fp + 36u64, pos_order)
-            port_guest_mem.GuestMemSys.wr_u64(fp + 40u64, sym_va)
+            wr_u32_raw(fp, digits)
+            wr_u32_raw(fp + 4u64, leading)
+            wr_u32_raw(fp + 8u64, grouping)
+            wr_u64_raw(fp + 16u64, dec_va)
+            wr_u64_raw(fp + 24u64, thou_va)
+            wr_u32_raw(fp + 32u64, neg_order)
+            wr_u32_raw(fp + 36u64, pos_order)
+            wr_u64_raw(fp + 40u64, sym_va)
             fmt_va = fp
         }
     }
@@ -383,7 +383,7 @@ priv fn call_host_number_or_currency(
         .Handled(n) if n > 0i32 => {
             let len = (n - 1i32).to_u64()
             let u: Vec<u16> = Vec.with_capacity(len)
-            for i in 0u64..len { u.push(port_guest_mem.GuestMemSys.rd_u16(buf_va + i * 2u64)) }
+            for i in 0u64..len { u.push(rd_u16_raw(buf_va + i * 2u64)) }
             .Some(utf16_units_to_str_lossy(u.view_of()))
         }
         _ => .None
@@ -412,7 +412,7 @@ priv fn nls_format_number_str(
     neg_order: u32,
     pos_order: u32,
     symbol: str,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if call_host_number_or_currency(
         mut state, loc.lcid, flags, raw, use_fmt, is_currency,
         digits, leading, grouping, dec_sep, thou_sep, neg_order, pos_order, symbol,
@@ -434,7 +434,7 @@ priv fn automation_nls_number(
     lcid: u32,
     flags: u32,
     currency: bool,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let loc = match automation_locale(mut state, lcid) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let neg = raw.starts_with("-")
     let input = if currency && neg { raw[1u64..raw.len()].clone() } else { raw.clone() }
@@ -589,10 +589,10 @@ priv fn nls_format_date_or_time(
     st: [u16; 8],
     picture: str,
     is_date: bool,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !state.destroyed {
         if (try state.heap.alloc(0u32, 16u64)) is .Ok(st_va) {
-            for i in 0u64..8u64 { port_guest_mem.GuestMemSys.wr_u16(st_va + i * 2u64, st[i]) }
+            for i in 0u64..8u64 { wr_u16_raw(st_va + i * 2u64, st[i]) }
             let fmt_va = alloc_wide_z_str_scratch(mut state, picture)
             if (try state.heap.alloc(0u32, 512u64)) is .Ok(buf_va) {
                 let r = if is_date {
@@ -604,7 +604,7 @@ priv fn nls_format_date_or_time(
                     .Handled(n) if n > 0i32 => {
                         let len = (n - 1i32).to_u64()
                         let u: Vec<u16> = Vec.with_capacity(len)
-                        for i in 0u64..len { u.push(port_guest_mem.GuestMemSys.rd_u16(buf_va + i * 2u64)) }
+                        for i in 0u64..len { u.push(rd_u16_raw(buf_va + i * 2u64)) }
                         .Some(.Ok(utf16_units_to_str_lossy(u.view_of())))
                     }
                     .Handled(_) => .Some(.Err(E_INVALIDARG))
@@ -646,7 +646,7 @@ priv fn nls_compare_string_w(
     c1: i32,
     s2_va: u64,
     c2: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if Oleaut32BHost.compare_string_w(lcid, flags, s1_va, c1, s2_va, c2) is .Handled(v) {
         return v
     }
@@ -656,8 +656,8 @@ priv fn nls_compare_string_w(
     let n2 = if c2 > 0i32 { c2.to_u64() } else { 0u64 }
     let common = if n1 < n2 { n1 } else { n2 }
     for i in 0u64..common {
-        let u1 = port_guest_mem.GuestMemSys.rd_u16(s1_va + i * 2u64)
-        let u2 = port_guest_mem.GuestMemSys.rd_u16(s2_va + i * 2u64)
+        let u1 = rd_u16_raw(s1_va + i * 2u64)
+        let u2 = rd_u16_raw(s2_va + i * 2u64)
         if ci {
             if u1 < 128u16 { u1 = ascii_lower_byte(u1.to_u8()).to_u16() }
             if u2 < 128u16 { u2 = ascii_lower_byte(u2.to_u8()).to_u16() }

@@ -42,7 +42,7 @@ priv const VT_VECTOR: u16 = 0x1000u16
 priv const PROP_MAX_DEPTH: u32 = 16u32
 priv const PROP_MAX_LEN: u64 = 0xFFFF_FFFFu64
 
-priv fn prop_span(addr: u64, len: u64, write: bool) -> Result<(), u32> needs { Ole32BHost } {
+priv fn prop_span(addr: u64, len: u64, write: bool) -> Result<(), u32> needs { Ole32BHost, win32_rt_base.GuestIo } {
     if len == 0u64 { return .Ok(()) }
     if addr == 0u64 || len > PROP_MAX_LEN || checked_add64(addr, len).is_none() || !can_access(addr, len, write) {
         return .Err(STATUS_INVALID_PARAMETER)
@@ -98,20 +98,20 @@ priv fn prop_check_bool(bytes: [u8]) -> Result<(), u32> {
     .Ok(())
 }
 
-priv fn prop_encode(pv_va: u64, cp: u32, depth: u32, mut out: Vec<u8>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn prop_encode(pv_va: u64, cp: u32, depth: u32, mut out: Vec<u8>) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if depth > PROP_MAX_DEPTH { return .Err(STATUS_INVALID_PARAMETER) }
     match prop_span(pv_va, 24u64, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(pv_va)
+    let vt = rd_u16_raw(pv_va)
     let is_vec = (vt & VT_VECTOR) != 0u16
     let t = vt & (0xFFFFu16 - VT_VECTOR)
     if (vt & 0xE000u16) != 0u16 && (vt & 0xF000u16) != VT_VECTOR {
         return .Err(STATUS_NOT_SUPPORTED)
     }
-    let count: u64 = if is_vec { port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64).to_u64() } else { 1u64 }
+    let count: u64 = if is_vec { rd_u32_raw(pv_va + 8u64).to_u64() } else { 1u64 }
     let data_va: u64 = if is_vec {
-        port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+        rd_u64_raw(pv_va + 16u64)
     } else if t == VT_CLSID || t == VT_CF {
-        port_guest_mem.GuestMemSys.rd_u64(pv_va + 8u64)
+        rd_u64_raw(pv_va + 8u64)
     } else {
         pv_va + 8u64
     }
@@ -122,8 +122,8 @@ priv fn prop_encode(pv_va: u64, cp: u32, depth: u32, mut out: Vec<u8>) -> Result
     }
     if t == VT_DECIMAL {
         if is_vec { return .Err(STATUS_NOT_SUPPORTED) }
-        let scale = port_guest_mem.GuestMemSys.rd_u8(pv_va + 2u64)
-        let sign = port_guest_mem.GuestMemSys.rd_u8(pv_va + 3u64)
+        let scale = rd_u8_raw(pv_va + 2u64)
+        let sign = rd_u8_raw(pv_va + 3u64)
         if scale > 28u8 || (sign != 0u8 && sign != 128u8) { return .Err(STATUS_INVALID_PARAMETER) }
         push_u32_le(mut out, vt.to_u32())
         push_u16_le(mut out, 0u16)
@@ -133,8 +133,8 @@ priv fn prop_encode(pv_va: u64, cp: u32, depth: u32, mut out: Vec<u8>) -> Result
     }
     if t == VT_BLOB || t == VT_BLOB_OBJECT {
         if is_vec { return .Err(STATUS_NOT_SUPPORTED) }
-        let blen = port_guest_mem.GuestMemSys.rd_u32(pv_va + 8u64).to_u64()
-        let bptr = port_guest_mem.GuestMemSys.rd_u64(pv_va + 16u64)
+        let blen = rd_u32_raw(pv_va + 8u64).to_u64()
+        let bptr = rd_u64_raw(pv_va + 16u64)
         match prop_span(bptr, blen, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
         push_u32_le(mut out, vt.to_u32())
         push_u32_le(mut out, blen.to_u32())
@@ -152,10 +152,10 @@ priv fn prop_encode(pv_va: u64, cp: u32, depth: u32, mut out: Vec<u8>) -> Result
         if is_vec { push_u32_le(mut out, count.to_u32()) }
         for i in 0u64..count {
             let clip_va = data_va + i * 16u64
-            let cb = port_guest_mem.GuestMemSys.rd_u32(clip_va)
+            let cb = rd_u32_raw(clip_va)
             if cb < 4u32 { return .Err(STATUS_INVALID_PARAMETER) }
-            let fmt = port_guest_mem.GuestMemSys.rd_u32(clip_va + 4u64)
-            let pdata = port_guest_mem.GuestMemSys.rd_u64(clip_va + 8u64)
+            let fmt = rd_u32_raw(clip_va + 4u64)
+            let pdata = rd_u64_raw(clip_va + 8u64)
             let plen = (cb - 4u32).to_u64()
             match prop_span(pdata, plen, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
             push_u32_le(mut out, cb)
@@ -181,7 +181,7 @@ priv fn prop_encode(pv_va: u64, cp: u32, depth: u32, mut out: Vec<u8>) -> Result
                 match prop_encode(entry_va, cp, depth + 1u32, mut out) { .Ok(()) => {}, .Err(e) => return .Err(e) }
                 continue
             }
-            let ptr = port_guest_mem.GuestMemSys.rd_u64(entry_va)
+            let ptr = rd_u64_raw(entry_va)
             if ptr == 0u64 {
                 push_u32_le(mut out, 0u32)
                 continue
@@ -189,7 +189,7 @@ priv fn prop_encode(pv_va: u64, cp: u32, depth: u32, mut out: Vec<u8>) -> Result
             let units: Vec<u16> = if t == VT_BSTR {
                 if ptr < 4u64 { return .Err(STATUS_INVALID_PARAMETER) }
                 match prop_span(ptr - 4u64, 4u64, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
-                let blen = port_guest_mem.GuestMemSys.rd_u32(ptr - 4u64).to_u64()
+                let blen = rd_u32_raw(ptr - 4u64).to_u64()
                 if (blen % 2u64) != 0u64 { return .Err(STATUS_INVALID_PARAMETER) }
                 match prop_span(ptr, blen, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
                 let .Some(raw) = guest_read_vec(ptr, blen) else { return .Err(STATUS_INVALID_PARAMETER) }
@@ -243,7 +243,7 @@ priv fn ole_stg_convert_variant_to_property(
     pcb_va: u64,
     _prop_id: u32,
     reserved: u8,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if prop_span(pcb_va, 4u64, true) is .Err(e) {
         raise_ntstatus(mut state, e, va, "StgConvertVariantToProperty")
         return 0u64
@@ -261,7 +261,7 @@ priv fn ole_stg_convert_variant_to_property(
         raise_ntstatus(mut state, STATUS_INVALID_PARAMETER, va, "StgConvertVariantToProperty")
         return 0u64
     }
-    let cap: u64 = if buf_va == 0u64 { 0u64 } else { port_guest_mem.GuestMemSys.rd_u32(pcb_va).to_u64() }
+    let cap: u64 = if buf_va == 0u64 { 0u64 } else { rd_u32_raw(pcb_va).to_u64() }
     guest_wr_u32(pcb_va, encoded.len().to_u32())
     if buf_va == 0u64 || encoded.len() > cap {
         return 0u64
@@ -351,21 +351,21 @@ priv fn pr_inline_node(mut r: PropReader, dst: u32, off: u64, src: u32) {
     }
 }
 
-priv fn pr_check(r: PropReader, n: u64) -> Result<(), u32> needs { Ole32BHost } {
+priv fn pr_check(r: PropReader, n: u64) -> Result<(), u32> needs { Ole32BHost, win32_rt_base.GuestIo } {
     let rem = if r.offset <= r.limit { r.limit - r.offset } else { 0u64 }
     if n > rem { return .Err(STATUS_INVALID_PARAMETER) }
     let .Some(cur) = checked_add64(r.base, r.offset) else { return .Err(STATUS_INVALID_PARAMETER) }
     prop_span(cur, n, false)
 }
 
-priv fn pr_dword(mut r: PropReader) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pr_dword(mut r: PropReader) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match pr_check(r, 4u64) { .Ok(()) => {}, .Err(e) => return .Err(e) }
-    let v = port_guest_mem.GuestMemSys.rd_u32(r.base + r.offset)
+    let v = rd_u32_raw(r.base + r.offset)
     r.offset += 4u64
     .Ok(v)
 }
 
-priv fn pr_payload(mut r: PropReader, n: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pr_payload(mut r: PropReader, n: u64) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if n > MAX_BLOB_LEN { return .Err(STATUS_INVALID_PARAMETER) }
     let padded = (n + 3u64) & (0xFFFF_FFFF_FFFF_FFFCu64)
     match pr_check(r, padded) { .Ok(()) => {}, .Err(e) => return .Err(e) }
@@ -377,7 +377,7 @@ priv fn pr_payload(mut r: PropReader, n: u64) -> Result<Vec<u8>, u32> needs { po
     .Ok(move data)
 }
 
-priv fn pr_string(mut r: PropReader, t: u16, node_idx: u32, off: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pr_string(mut r: PropReader, t: u16, node_idx: u32, off: u64) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let n = match pr_dword(mut r) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
     if n == 0u64 { return .Ok(()) }
     let wide = t == VT_LPWSTR
@@ -405,7 +405,7 @@ priv fn pr_string(mut r: PropReader, t: u16, node_idx: u32, off: u64) -> Result<
     .Ok(())
 }
 
-priv fn pr_value(mut r: PropReader, depth: u32) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pr_value(mut r: PropReader, depth: u32) -> Result<u32, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if depth > PROP_MAX_DEPTH { return .Err(STATUS_INVALID_PARAMETER) }
     let raw_vt = match pr_dword(mut r) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if raw_vt > 0xFFFFu32 { return .Err(STATUS_INVALID_PARAMETER) }
@@ -515,7 +515,7 @@ priv fn pp_overlaps(ranges: [PropRange], start: u64, end: u64) -> bool {
     false
 }
 
-priv fn pp_rollback(mut state: Ole32BState, mut p: PropPub) needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn pp_rollback(mut state: Ole32BState, mut p: PropPub) needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let i = p.pending.len()
     while i > 0u64 {
         i -= 1u64
@@ -533,7 +533,7 @@ priv fn pp_materialize(
     mut p: PropPub,
     nodes: [PropNode],
     idx: u32,
-) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<Vec<u8>, u32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let bytes = vec_slice(nodes[idx.to_u64()].bytes, 0u64, nodes[idx.to_u64()].bytes.len())
     let fcount = nodes[idx.to_u64()].fields.len()
     for i in 0u64..fcount {
@@ -587,7 +587,7 @@ priv fn prop_deserialize(
     cp: u32,
     out_va: u64,
     allocator: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match prop_span(src_va, 4u64, false) { .Ok(()) => {}, .Err(e) => return .Err(e) }
     match prop_span(out_va, 24u64, true) { .Ok(()) => {}, .Err(e) => return .Err(e) }
     let limit = match Ole32BHost.task_extent(src_va) {
@@ -639,7 +639,7 @@ priv fn ole_stg_convert_property_to_variant(
     codepage: u16,
     out_va: u64,
     allocator: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if prop_deserialize(mut state, src_va, codepage.to_u32(), out_va, allocator) is .Err(e) {
         if prop_span(out_va, 24u64, true).is_ok() {
             guest_zero(out_va, 24u64)

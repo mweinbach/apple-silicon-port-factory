@@ -153,12 +153,12 @@ pub fn register_exports_at(
 // Export dispatch
 // ---------------------------------------------------------------------------
 
-/// Dispatch export `id` under the currently active `Oleaut32AHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch export `id` under the currently active `Oleaut32AHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut state: Oleaut32AState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     match id {
         EXP_CREATE_DISP_TYPE_INFO => {
@@ -226,6 +226,17 @@ pub fn dispatch_by_id_with_host(
     }
 }
 
+/// Dispatch export `id` under the currently active `Oleaut32AHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Oleaut32AState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
+}
+
 /// Dispatch export `id` using the fail-closed `Oleaut32AHost.Unavailable` layer.
 pub fn dispatch_by_id(
     mut state: Oleaut32AState,
@@ -250,7 +261,7 @@ pub fn dispatch_info_body(
     dual: bool,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let hr = match slot {
         3u64 => info_get_attr(mut state, lib_id, index, dual, a.rdx)
         4u64 => info_get_comp(mut state, lib_id, index, dual, a.rcx, a.rdx)
@@ -302,7 +313,7 @@ priv fn dispatch_lib_slot(
     lib_id: u64,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => .Some(hr_to_rax(lib_query(mut state, lib_id, a.rcx, a.rdx, a.r8)))
         1u64 => .Some(lib_add_ref_id(mut state, lib_id).to_u64())
@@ -339,7 +350,7 @@ priv fn dispatch_comp_slot(
     comp_id: u64,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => .Some(hr_to_rax(comp_query(mut state, comp_id, a.rdx, a.r8)))
         1u64 => .Some(comp_add_ref(mut state, comp_id).to_u64())
@@ -357,7 +368,7 @@ priv fn dispatch_record_slot(
     rec_id: u64,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     match slot {
         0u64 => .Some(hr_to_rax(record_query(mut state, rec_id, a.rcx, a.rdx, a.r8)))
         1u64 => .Some(record_add_ref(mut state, rec_id).to_u64())
@@ -386,12 +397,13 @@ priv fn dispatch_record_slot(
     }
 }
 
-/// Dispatch an owned COM vtable global slot (`0..COM_METHOD_COUNT`).
-pub fn dispatch_com_slot(
+/// Dispatch an owned COM vtable global slot (`0..COM_METHOD_COUNT`) under active
+/// `Oleaut32AHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_com_slot_io(
     mut state: Oleaut32AState,
     gslot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if state.destroyed || gslot >= COM_METHOD_COUNT { return .None }
     let .Some(target) = is_owned_com_valid(state, a.rcx) else {
         // ReleaseTLibAttr / ReleaseTypeAttr / ReleaseFuncDesc / ReleaseVarDesc allow null `this`.
@@ -446,6 +458,37 @@ pub fn dispatch_com_slot(
     }
 }
 
+/// Dispatch an owned COM vtable global slot (`0..COM_METHOD_COUNT`).
+pub fn dispatch_com_slot(
+    mut state: Oleaut32AState,
+    gslot: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_com_slot_io(mut state, gslot, a)
+    }
+}
+
+/// Dispatch an export registered at `(base, stride)` or an owned COM vtable
+/// token in `[DISPATCH_COM_BASE, DISPATCH_COM_END)` under the active host and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Oleaut32AState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut state, id, a)
+    }
+    if com_slot_from_va(va) is .Some(gslot) {
+        return dispatch_com_slot_io(mut state, gslot, a)
+    }
+    .None
+}
+
 /// Dispatch an export registered at `(base, stride)` or an owned COM vtable
 /// token in `[DISPATCH_COM_BASE, DISPATCH_COM_END)` under the active host.
 pub fn dispatch_va_with_host(
@@ -455,14 +498,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
-    if state.destroyed { return .None }
-    if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, base, stride, va, a)
     }
-    if com_slot_from_va(va) is .Some(gslot) {
-        return dispatch_com_slot(mut state, gslot, a)
-    }
-    .None
 }
 
 /// Dispatch an export registered at `(base, stride)` or an owned COM vtable
@@ -480,13 +518,26 @@ pub fn dispatch_va(
 }
 
 /// Dispatch a token from the default `(DISPATCH_BASE, DISPATCH_STRIDE)` table
+/// (or an owned COM vtable method token) under the active `Oleaut32AHost` and
+/// `win32_rt_base.GuestIo`.
+pub fn dispatch_token_with_host_io(
+    mut state: Oleaut32AState,
+    token: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+}
+
+/// Dispatch a token from the default `(DISPATCH_BASE, DISPATCH_STRIDE)` table
 /// (or an owned COM vtable method token) under the active `Oleaut32AHost`.
 pub fn dispatch_token_with_host(
     mut state: Oleaut32AState,
     token: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
-    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut state, token, a)
+    }
 }
 
 /// Dispatch a token from the default `(DISPATCH_BASE, DISPATCH_STRIDE)` table

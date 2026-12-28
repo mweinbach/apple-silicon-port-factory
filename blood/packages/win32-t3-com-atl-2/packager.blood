@@ -18,7 +18,7 @@ priv fn pkg_qi_common(
     core_id: u32,
     riid_va: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = guest_read_guid(riid_va) else { return E_INVALIDARG }
@@ -52,7 +52,8 @@ priv fn pkg_face_add_ref(mut st: Win32T3ComAtl2State, this: u64) -> u32 {
 }
 
 priv fn pkg_face_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(f) = st.pkg_faces.remove(this) else { return 0u32 }
     if f.refs > 1u32 {
@@ -90,7 +91,8 @@ priv fn pkg_core_id_of(st: Win32T3ComAtl2State, this: u64) -> Option<u32> {
 // ---------------------------------------------------------------------------
 
 priv fn dispatch_pkg_oo(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -272,25 +274,25 @@ priv fn pkg_stream_read_exact(
     mut st: Win32T3ComAtl2State,
     stm: u64,
     want_total: u64,
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     let out = Vec.with_capacity(min_u64(want_total, 4096u64))
     let buf = scratch_alloc(mut st, 4104u64)
     if buf == 0u64 { return .Err(E_OUTOFMEMORY) }
     while out.len() < want_total {
         let want = min_u64(want_total - out.len(), 4096u64)
-        port_guest_mem.GuestMemSys.wr_u32(buf + 4096u64, 0u32)
+        wr_u32_raw(buf + 4096u64, 0u32)
         let hr = com_call_hr(mut st, stm, 3u64, [buf, want, buf + 4096u64])
         if hr < 0i32 {
             scratch_free(mut st, buf)
             return .Err(hr)
         }
-        let got = min_u64(port_guest_mem.GuestMemSys.rd_u32(buf + 4096u64).to_u64(), want)
+        let got = min_u64(rd_u32_raw(buf + 4096u64).to_u64(), want)
         if got == 0u64 {
             scratch_free(mut st, buf)
             return .Err(E_FAIL)
         }
         for i in 0u64..got {
-            out.push(port_guest_mem.GuestMemSys.rd_u8(buf + i))
+            out.push(rd_u8_raw(buf + i))
         }
     }
     scratch_free(mut st, buf)
@@ -298,23 +300,24 @@ priv fn pkg_stream_read_exact(
 }
 
 priv fn pkg_discard_cstr(mut st: Win32T3ComAtl2State, stm: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let buf = scratch_alloc(mut st, 12u64)
     if buf == 0u64 { return E_OUTOFMEMORY }
     for _ in 0u64..4096u64 {
-        port_guest_mem.GuestMemSys.wr_u32(buf + 4u64, 0u32)
+        wr_u32_raw(buf + 4u64, 0u32)
         let hr = com_call_hr(mut st, stm, 3u64, [buf, 1u64, buf + 4u64])
         if hr < 0i32 {
             scratch_free(mut st, buf)
             return hr
         }
-        let got = port_guest_mem.GuestMemSys.rd_u32(buf + 4u64)
+        let got = rd_u32_raw(buf + 4u64)
         if got == 0u32 {
             scratch_free(mut st, buf)
             return E_FAIL
         }
-        if port_guest_mem.GuestMemSys.rd_u8(buf) == 0u8 {
+        if rd_u8_raw(buf) == 0u8 {
             scratch_free(mut st, buf)
             return S_OK
         }
@@ -350,20 +353,21 @@ priv fn pkg_sanitize_name(raw_name: [u8]) -> str {
 }
 
 priv fn pkg_ps_load(mut st: Win32T3ComAtl2State, this: u64, p_stg: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(cid) = pkg_core_id_of(st, this) else { return E_INVALIDARG }
     if p_stg == 0u64 { return E_INVALIDARG }
     let name_units: [u16; 13] = [1u16, 79u16, 108u16, 101u16, 49u16, 48u16, 78u16, 97u16, 116u16, 105u16, 118u16, 101u16, 0u16]
     let sc = scratch_alloc_zero(mut st, 40u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
-    for i in 0u64..13u64 { port_guest_mem.GuestMemSys.wr_u16(sc + i * 2u64, name_units[i]) }
+    for i in 0u64..13u64 { wr_u16_raw(sc + i * 2u64, name_units[i]) }
     let stm_out = sc + 32u64
     let open_hr = match com_call_raw(mut st, p_stg, 4u64, [sc, 0u64, PKG_STGM_SHARE_EXCLUSIVE, 0u64, stm_out]) {
         .Some(r) => low_u32(r).cast_signed()
         .None => E_FAIL
     }
-    let stm = port_guest_mem.GuestMemSys.rd_u64(stm_out)
+    let stm = rd_u64_raw(stm_out)
     scratch_free(mut st, sc)
     if open_hr < 0i32 || stm == 0u64 {
         return if open_hr < 0i32 { open_hr } else { E_FAIL }
@@ -441,7 +445,8 @@ priv fn pkg_ps_load(mut st: Win32T3ComAtl2State, this: u64, p_stg: u64) -> i32 n
 }
 
 priv fn dispatch_pkg_ps(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -496,7 +501,8 @@ priv fn pkg_cf_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
 }
 
 priv fn pkg_cf_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -511,7 +517,8 @@ priv fn pkg_cf_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64
 }
 
 priv fn dispatch_pkg_cf(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => .Some(i32_to_rax(pkg_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
@@ -562,7 +569,7 @@ pub fn packager_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = guest_read_guid(rclsid) else { return E_INVALIDARG }

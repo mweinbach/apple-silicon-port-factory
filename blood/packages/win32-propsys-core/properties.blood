@@ -12,7 +12,7 @@
 /// `PSSetPropertyValue` / `PSFormat*` / `PSEnumeratePropertyDescriptions` APIs.
 namespace win32_propsys_core
 
-priv fn ensure_desc_vtables(mut s: PropsysCoreState) -> bool needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_desc_vtables(mut s: PropsysCoreState) -> bool needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.vtables.desc_base != 0u64 { return true }
     let v_base = alloc_vtable(mut s, [
         VT_DESC_QI, VT_DESC_ADDREF, VT_DESC_RELEASE,
@@ -66,7 +66,7 @@ priv fn ensure_desc_vtables(mut s: PropsysCoreState) -> bool needs { port_guest_
     true
 }
 
-priv fn ensure_sys_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_sys_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.vtables.prop_sys != 0u64 { return s.vtables.prop_sys }
     let v = alloc_vtable(mut s, [
         VT_SYS_QI, VT_SYS_ADDREF, VT_SYS_RELEASE,
@@ -78,14 +78,14 @@ priv fn ensure_sys_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem
     v
 }
 
-priv fn ensure_list_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_list_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.vtables.desc_list != 0u64 { return s.vtables.desc_list }
     let v = alloc_vtable(mut s, [VT_LIST_QI, VT_LIST_ADDREF, VT_LIST_RELEASE, VT_LIST_GET_COUNT, VT_LIST_GET_AT])
     s.vtables.desc_list = v
     v
 }
 
-priv fn ensure_elist_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_elist_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.vtables.enum_list != 0u64 { return s.vtables.enum_list }
     let v = alloc_vtable(mut s, [
         VT_ELIST_QI, VT_ELIST_ADDREF, VT_ELIST_RELEASE,
@@ -95,7 +95,7 @@ priv fn ensure_elist_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_m
     v
 }
 
-priv fn ensure_etype_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_etype_vtable(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.vtables.enum_type != 0u64 { return s.vtables.enum_type }
     let v = alloc_vtable(mut s, [
         VT_ETYPE_QI, VT_ETYPE_ADDREF, VT_ETYPE_RELEASE,
@@ -147,7 +147,7 @@ priv fn desc_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_
     0u32
 }
 
-priv fn desc_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if this_va == 0u64 { return E_INVALIDARG }
@@ -197,7 +197,7 @@ priv fn create_propdesc_with_flags(
     view_flags: u32,
     riid_va: u64,
     ppv_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !ensure_desc_vtables(mut s) { return E_OUTOFMEMORY }
     let va = alloc_guest_obj(mut s, 8u64)
     if va == 0u64 { return E_OUTOFMEMORY }
@@ -210,19 +210,19 @@ priv fn create_propdesc_with_flags(
     hr
 }
 
-priv fn create_propdesc(mut s: PropsysCoreState, move desc: PropDesc, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn create_propdesc(mut s: PropsysCoreState, move desc: PropDesc, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vf = prop_desc_view_flags(desc)
     create_propdesc_with_flags(mut s, move desc, vf, riid_va, ppv_va)
 }
 
-priv fn desc_get_key(s: PropsysCoreState, this_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_get_key(s: PropsysCoreState, this_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if pkey_va == 0u64 { return E_POINTER }
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     write_pkey(pkey_va, PropertyKey { fmtid: d.fmtid, pid: d.pid })
     S_OK
 }
 
-priv fn desc_get_canonical_name(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn desc_get_canonical_name(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let mem = alloc_cotask_wide(d.canonical_name)
@@ -231,44 +231,44 @@ priv fn desc_get_canonical_name(s: PropsysCoreState, this_va: u64, out_va: u64) 
     S_OK
 }
 
-priv fn desc_get_type(s: PropsysCoreState, this_va: u64, vt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_get_type(s: PropsysCoreState, this_va: u64, vt_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if vt_va == 0u64 { return E_POINTER }
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let _ = guest_wr_u16(vt_va, d.vt)
     S_OK
 }
 
-priv fn desc_get_type_flags(s: PropsysCoreState, this_va: u64, mask: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_get_type_flags(s: PropsysCoreState, this_va: u64, mask: u32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let _ = guest_wr_u32(out_va, mask & prop_type_flags(d))
     S_OK
 }
 
-priv fn desc_get_view_flags(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_get_view_flags(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some((_, vf)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let _ = guest_wr_u32(out_va, vf)
     S_OK
 }
 
-priv fn desc_coerce(mut s: PropsysCoreState, this_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn desc_coerce(mut s: PropsysCoreState, this_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     canonical_coerce(mut s, S_OK, .Some(move d), pv_va)
 }
 
-priv fn desc_format_for_display(mut s: PropsysCoreState, this_va: u64, pv_va: u64, flags_in: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn desc_format_for_display(mut s: PropsysCoreState, this_va: u64, pv_va: u64, flags_in: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some((d, vf)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let flags = if (vf & 0x0200u32) != 0u32 { flags_in & (-1i32 ^ 1i32) } else { flags_in }
     display_format_alloc(mut s, .Some(move d), pv_va, flags, out_va)
 }
 
-priv fn desc_is_canonical(mut s: PropsysCoreState, this_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn desc_is_canonical(mut s: PropsysCoreState, this_va: u64, pv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     canonical_check(mut s, d, pv_va)
 }
 
-priv fn desc_image_for_value(mut s: PropsysCoreState, this_va: u64, val_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn desc_image_for_value(mut s: PropsysCoreState, this_va: u64, val_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     if val_va == 0u64 { return E_INVALIDARG }
@@ -284,7 +284,7 @@ priv fn desc_image_for_value(mut s: PropsysCoreState, this_va: u64, val_va: u64,
     S_OK
 }
 
-priv fn desc_by_opt_name(mut s: PropsysCoreState, move name_opt: Option<str>, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_by_opt_name(mut s: PropsysCoreState, move name_opt: Option<str>, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if out_va == 0u64 || riid_va == 0u64 { return E_POINTER }
     let .Some(nm) = name_opt else { return TYPE_E_ELEMENTNOTFOUND }
@@ -292,7 +292,7 @@ priv fn desc_by_opt_name(mut s: PropsysCoreState, move name_opt: Option<str>, ri
     create_propdesc(mut s, move d, riid_va, out_va)
 }
 
-priv fn desc_sort_by_alias(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_sort_by_alias(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let nm: Option<str> = match d.meta {
         .Some(m) => clone_opt_str(m.sort_alias)
@@ -301,7 +301,7 @@ priv fn desc_sort_by_alias(mut s: PropsysCoreState, this_va: u64, riid_va: u64, 
     desc_by_opt_name(mut s, move nm, riid_va, out_va)
 }
 
-priv fn desc_additional_aliases(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_additional_aliases(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if out_va == 0u64 || riid_va == 0u64 { return E_POINTER }
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
@@ -313,7 +313,7 @@ priv fn desc_additional_aliases(mut s: PropsysCoreState, this_va: u64, riid_va: 
     ps_get_desc_list_from_str(mut s, text, riid_va, out_va)
 }
 
-priv fn desc_related_property(mut s: PropsysCoreState, this_va: u64, rel_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_related_property(mut s: PropsysCoreState, this_va: u64, rel_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if rel_va == 0u64 { write_null_out(out_va); return E_POINTER }
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
     let key = to_ascii_lowercase(read_wide_z_str_lossy(rel_va))
@@ -361,7 +361,7 @@ priv fn elist_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port
     0u32
 }
 
-priv fn elist_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn elist_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
@@ -373,7 +373,7 @@ priv fn elist_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u6
     E_NOINTERFACE
 }
 
-priv fn elist_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn elist_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = elist_id_for_va(s, this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.enum_lists.get_view(id) else { return E_INVALIDARG }
@@ -381,7 +381,7 @@ priv fn elist_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 n
     S_OK
 }
 
-priv fn elist_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn elist_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(id) = elist_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -406,7 +406,7 @@ priv fn elist_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u
     hr
 }
 
-priv fn elist_find(mut s: PropsysCoreState, this_va: u64, cmp_va: u64, idx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn elist_find(mut s: PropsysCoreState, this_va: u64, cmp_va: u64, idx_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if idx_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u32(idx_va, 0xFFFF_FFFFu32)
     let .Some(id) = elist_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -421,7 +421,7 @@ priv fn elist_find(mut s: PropsysCoreState, this_va: u64, cmp_va: u64, idx_va: u
     S_OK
 }
 
-priv fn desc_get_enum_types(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn desc_get_enum_types(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some((d, _)) = desc_snapshot(s, this_va) else { return E_INVALIDARG }
@@ -466,7 +466,7 @@ priv fn etype_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port
     0u32
 }
 
-priv fn etype_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn etype_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
@@ -478,7 +478,7 @@ priv fn etype_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u6
     E_NOINTERFACE
 }
 
-priv fn etype_get_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn etype_get_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = etype_id_for_va(s, this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.enum_items.get_view(id) else { return E_INVALIDARG }
@@ -491,7 +491,7 @@ priv fn etype_get_type(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 ne
     S_OK
 }
 
-priv fn etype_publish_scalar(s: PropsysCoreState, this_va: u64, which: u8, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn etype_publish_scalar(s: PropsysCoreState, this_va: u64, which: u8, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     pv_init(out_va)
     let .Some(id) = etype_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -505,7 +505,7 @@ priv fn etype_publish_scalar(s: PropsysCoreState, this_va: u64, which: u8, out_v
     enum_scalar_publish(sc, rec.vt, out_va)
 }
 
-priv fn etype_publish_text(s: PropsysCoreState, this_va: u64, is_image: bool, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn etype_publish_text(s: PropsysCoreState, this_va: u64, is_image: bool, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = etype_id_for_va(s, this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.enum_items.get_view(id) else { return E_INVALIDARG }
@@ -550,7 +550,7 @@ priv fn dlist_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port
     0u32
 }
 
-priv fn dlist_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dlist_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
@@ -562,7 +562,7 @@ priv fn dlist_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u6
     E_NOINTERFACE
 }
 
-priv fn dlist_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dlist_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let .Some(id) = dlist_id_for_va(s, this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.desc_lists.get_view(id) else { return E_INVALIDARG }
@@ -570,7 +570,7 @@ priv fn dlist_get_count(s: PropsysCoreState, this_va: u64, out_va: u64) -> i32 n
     S_OK
 }
 
-priv fn dlist_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn dlist_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(id) = dlist_id_for_va(s, this_va) else { return E_INVALIDARG }
@@ -585,7 +585,7 @@ priv fn dlist_get_at(mut s: PropsysCoreState, this_va: u64, idx: u32, riid_va: u
     create_propdesc_with_flags(mut s, move d, vf, riid_va, out_va)
 }
 
-priv fn create_desc_list(mut s: PropsysCoreState, move items: Vec<(PropDesc, u32)>, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn create_desc_list(mut s: PropsysCoreState, move items: Vec<(PropDesc, u32)>, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ensure_list_vtable(mut s)
     if vtbl == 0u64 { return E_OUTOFMEMORY }
     let va = alloc_guest_obj(mut s, 8u64)
@@ -626,7 +626,7 @@ priv fn sys_release(mut s: PropsysCoreState, this_va: u64) -> u32 needs { port_g
     0u32
 }
 
-priv fn sys_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn sys_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(iid) = read_guid(riid_va) else { return E_INVALIDARG }
@@ -638,7 +638,7 @@ priv fn sys_qi(mut s: PropsysCoreState, this_va: u64, riid_va: u64, out_va: u64)
     E_NOINTERFACE
 }
 
-priv fn create_property_system(mut s: PropsysCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn create_property_system(mut s: PropsysCoreState, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let vtbl = ensure_sys_vtable(mut s)
     if vtbl == 0u64 { return E_OUTOFMEMORY }
     let va = alloc_guest_obj(mut s, 8u64)
@@ -656,7 +656,7 @@ priv fn create_property_system(mut s: PropsysCoreState, riid_va: u64, ppv_va: u6
 // Exported PS* entry points
 // ---------------------------------------------------------------------------
 
-priv fn ps_get_property_description(mut s: PropsysCoreState, pkey_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ps_get_property_description(mut s: PropsysCoreState, pkey_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_INVALIDARG }
     write_null_out(ppv_va)
     let .Some(pk) = read_pkey(pkey_va) else { return E_INVALIDARG }
@@ -664,13 +664,31 @@ priv fn ps_get_property_description(mut s: PropsysCoreState, pkey_va: u64, riid_
     create_propdesc(mut s, move desc, riid_va, ppv_va)
 }
 
-priv fn ps_get_property_description_by_name(mut s: PropsysCoreState, name_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ps_get_property_description_by_name(mut s: PropsysCoreState, name_va: u64, riid_va: u64, ppv_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_INVALIDARG }
     write_null_out(ppv_va)
     if name_va == 0u64 { return E_INVALIDARG }
     let name = read_wide_z_str_lossy(name_va)
     let .Some(desc) = find_prop_by_name(s, name) else { return TYPE_E_ELEMENTNOTFOUND }
     create_propdesc(mut s, move desc, riid_va, ppv_va)
+}
+
+/// Create an `IPropertyDescription` by canonical name with masked `view_flags`
+/// overrides `(base & !mask) | (flags & mask)` for `win32_propsys_b` under `GuestIo`.
+pub fn create_propdesc_by_name_masked_io(
+    mut s: PropsysCoreState,
+    name: str,
+    mask: u32,
+    flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
+    if ppv_va == 0u64 { return E_INVALIDARG }
+    write_null_out(ppv_va)
+    let .Some(desc) = find_prop_by_name(s, name) else { return TYPE_E_ELEMENTNOTFOUND }
+    let base_vf = prop_desc_view_flags(desc)
+    let vf = (base_vf & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
+    create_propdesc_with_flags(mut s, move desc, vf, riid_va, ppv_va)
 }
 
 /// Create an `IPropertyDescription` by canonical name with masked `view_flags`
@@ -683,10 +701,28 @@ pub fn create_propdesc_by_name_masked(
     riid_va: u64,
     ppv_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_propdesc_by_name_masked_io(mut s, name, mask, flags, riid_va, ppv_va)
+    }
+}
+
+/// Create an `IPropertyDescription` by `PROPERTYKEY` with optional base view
+/// flags override and masked `view_flags` update `(base & !mask) | (flags & mask)`
+/// under `GuestIo`.
+pub fn create_propdesc_by_key_masked_io(
+    mut s: PropsysCoreState,
+    pk: PropertyKey,
+    has_cur: bool,
+    cur_flags: u32,
+    mask: u32,
+    flags: u32,
+    riid_va: u64,
+    ppv_va: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_INVALIDARG }
     write_null_out(ppv_va)
-    let .Some(desc) = find_prop_by_name(s, name) else { return TYPE_E_ELEMENTNOTFOUND }
-    let base_vf = prop_desc_view_flags(desc)
+    let .Some(desc) = find_prop_by_key(s, pk) else { return TYPE_E_ELEMENTNOTFOUND }
+    let base_vf = if has_cur { cur_flags } else { prop_desc_view_flags(desc) }
     let vf = (base_vf & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
     create_propdesc_with_flags(mut s, move desc, vf, riid_va, ppv_va)
 }
@@ -703,15 +739,12 @@ pub fn create_propdesc_by_key_masked(
     riid_va: u64,
     ppv_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys } {
-    if ppv_va == 0u64 { return E_INVALIDARG }
-    write_null_out(ppv_va)
-    let .Some(desc) = find_prop_by_key(s, pk) else { return TYPE_E_ELEMENTNOTFOUND }
-    let base_vf = if has_cur { cur_flags } else { prop_desc_view_flags(desc) }
-    let vf = (base_vf & (mask ^ 0xFFFF_FFFFu32)) | (flags & mask)
-    create_propdesc_with_flags(mut s, move desc, vf, riid_va, ppv_va)
+    provide { win32_rt_base.GuestIo.Direct } {
+        create_propdesc_by_key_masked_io(mut s, pk, has_cur, cur_flags, mask, flags, riid_va, ppv_va)
+    }
 }
 
-priv fn ps_get_property_key_from_name(s: PropsysCoreState, name_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ps_get_property_key_from_name(s: PropsysCoreState, name_va: u64, pkey_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if name_va == 0u64 || pkey_va == 0u64 { return E_POINTER }
     let name = read_wide_z_str_lossy(name_va)
     let .Some(desc) = find_prop_by_name(s, name) else { return TYPE_E_ELEMENTNOTFOUND }
@@ -719,7 +752,7 @@ priv fn ps_get_property_key_from_name(s: PropsysCoreState, name_va: u64, pkey_va
     S_OK
 }
 
-priv fn ps_get_name_from_property_key(s: PropsysCoreState, pkey_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn ps_get_name_from_property_key(s: PropsysCoreState, pkey_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if pkey_va == 0u64 || out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let .Some(pk) = read_pkey(pkey_va) else { return E_INVALIDARG }
@@ -766,7 +799,7 @@ priv fn parse_entry_flags(entry: str) -> (i32, str, u32) {
     (S_OK, entry[pos..end].trim(), vf)
 }
 
-priv fn ps_get_desc_list_from_str(mut s: PropsysCoreState, text: str, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn ps_get_desc_list_from_str(mut s: PropsysCoreState, text: str, riid_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if !starts_with_ignore_ascii_case(text, "prop:") { return E_INVALIDARG }
     let sub = text[5u64..text.len()].clone()
     let parts = sub.split(";")
@@ -788,7 +821,7 @@ priv fn ps_get_property_description_list_from_string(
     proplist_va: u64,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if out_va == 0u64 || proplist_va == 0u64 || riid_va == 0u64 { return E_INVALIDARG }
     let text = read_wide_z_str_lossy(proplist_va)
@@ -800,7 +833,7 @@ priv fn ps_enumerate_property_descriptions(
     filter: i32,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if out_va == 0u64 || riid_va == 0u64 || filter < 0i32 || filter > 6i32 { return E_INVALIDARG }
     let all = all_descriptions(s)
@@ -831,7 +864,7 @@ priv fn ps_store_value_helper(
     desc_va: u64,
     slot: u64,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if store_va == 0u64 || desc_va == 0u64 || value_va == 0u64 { return E_POINTER }
     let key_va = alloc_temp(mut s, PROPERTYKEY_SIZE)
     if key_va == 0u64 { return E_OUTOFMEMORY }
@@ -841,12 +874,12 @@ priv fn ps_store_value_helper(
     out_hr
 }
 
-priv fn ps_get_property_value(mut s: PropsysCoreState, store_va: u64, desc_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn ps_get_property_value(mut s: PropsysCoreState, store_va: u64, desc_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     pv_init(value_va)
     ps_store_value_helper(mut s, store_va, desc_va, 5u64, value_va)
 }
 
-priv fn ps_set_property_value(mut s: PropsysCoreState, store_va: u64, desc_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn ps_set_property_value(mut s: PropsysCoreState, store_va: u64, desc_va: u64, value_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     ps_store_value_helper(mut s, store_va, desc_va, 6u64, value_va)
 }
 
@@ -856,7 +889,7 @@ priv fn ps_format_property_value(
     desc_va: u64,
     flags: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let val_va = alloc_temp(mut s, PROPVARIANT_SIZE)
@@ -876,7 +909,7 @@ priv fn ps_format_for_display_alloc(
     value_va: u64,
     flags: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let .Some(pk) = read_pkey(key_va) else {
         write_null_out(out_va)
         return E_POINTER
@@ -892,7 +925,7 @@ priv fn ps_format_for_display(
     flags: i32,
     out_va: u64,
     cap: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || cap == 0u32 { return E_INVALIDARG }
     let _ = guest_wr_u16(out_va, 0u16)
     let ptr_va = alloc_temp(mut s, 8u64)

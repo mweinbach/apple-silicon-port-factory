@@ -41,7 +41,7 @@ priv struct RenderPlan {
 
 priv fn embed_local_filename(
     filename_va: u64,
-) -> Vec<u16> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> Vec<u16> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if !mem_readable(filename_va, 2u64) { fail HrErr { code: E_INVALIDARG } }
     let .Some(units) = guest_read_wstr_units(filename_va, 32768u64) else { fail HrErr { code: E_INVALIDARG } }
     let name = units_to_utf8_lossy(units.view_of())
@@ -59,7 +59,7 @@ priv fn embed_local_filename(
 priv fn embed_file_data(
     mut s: Ole32CoreState,
     filename_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let units = embed_local_filename(filename_va)?
     let name = units_to_utf8_lossy(units.view_of())
     let pva = stage_wstr(mut s, name)
@@ -79,7 +79,7 @@ priv fn embed_file_data(
 priv fn embed_no_format(
     mut s: Ole32CoreState,
     data_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if com_method_va(data_va, 5u64).is_some() {
         let fmt_va = alloc_guest_obj(mut s, FORMATETC_SIZE)
         if fmt_va != 0u64 {
@@ -108,7 +108,7 @@ priv fn embed_copy_storage(
     mut s: Ole32CoreState,
     data_va: u64,
     storage_va: u64,
-) -> u8 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> u8 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let has_here = com_method_va(data_va, 4u64).is_some()
     let has_get = com_method_va(data_va, 3u64).is_some()
     if has_here || has_get {
@@ -199,7 +199,7 @@ priv fn embed_capture_plan(
     connections_va: u64,
     transfer_source: bool,
     single_default_advf: bool,
-) -> RenderPlan needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> RenderPlan needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if extended && render != OLERENDER_FORMAT
         && (count != 0u32 || advisory_va != 0u64 || formats_va != 0u64 || sink_va != 0u64)
     {
@@ -263,7 +263,7 @@ priv fn embed_select_inherited(
     mut s: Ole32CoreState,
     mut plan: RenderPlan,
     loaded_va: u64,
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let cache_va = com_query_owned(mut s, loaded_va, IID_IOLECACHE) catch { HrErr { code: hr } => {
         if hr == E_NOINTERFACE { return }
         fail HrErr { code: hr }
@@ -360,7 +360,7 @@ priv fn embed_apply_plan(
     source_va: u64,
     loaded_va: u64,
     allow_empty: bool,
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if plan.requests.len() == 0u64 { return }
     let advising = plan.sink_va != 0u64
     let ep = com_query_owned(mut s, loaded_va, if advising { IID_IDATAOBJECT } else { IID_IOLECACHE })?
@@ -472,7 +472,7 @@ priv fn embed_run(
     storage_va: u64,
     out_va: u64,
     single_default_advf: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !mem_writable(out_va, 8u64) { return E_POINTER }
     let _ = guest_wr_u64(out_va, 0u64)
@@ -552,7 +552,7 @@ priv fn embed_run(
     } catch { HrErr { code: hr } => hr }
 }
 
-pub fn ole_create_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_create_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     embed_run(
         mut s, true, .NewClass, a.arg(0u64), a.arg(1u64), low_u32(a.arg(2u64)), low_u32(a.arg(3u64)),
         low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
@@ -560,7 +560,7 @@ pub fn ole_create_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_gu
     )
 }
 
-pub fn ole_create_from_file_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_create_from_file_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     embed_run(
         mut s, true, .FromFile, a.arg(1u64), a.arg(2u64), low_u32(a.arg(3u64)), low_u32(a.arg(4u64)),
         low_u32(a.arg(5u64)), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64),
@@ -568,7 +568,7 @@ pub fn ole_create_from_file_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs
     )
 }
 
-pub fn ole_create_from_file(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_create_from_file(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let render = low_u32(a.arg(3u64))
     let fmt = a.arg(4u64)
     let provided = fmt != 0u64 && (render == OLERENDER_DRAW || render == OLERENDER_FORMAT)
@@ -579,7 +579,7 @@ pub fn ole_create_from_file(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { 
     )
 }
 
-pub fn ole_create_from_data_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_create_from_data_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     embed_run(
         mut s, true, .FromData, a.arg(0u64), a.arg(1u64), low_u32(a.arg(2u64)), low_u32(a.arg(3u64)),
         low_u32(a.arg(4u64)), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64),
@@ -587,7 +587,7 @@ pub fn ole_create_from_data_ex(mut s: Ole32CoreState, a: Win64Args) -> i32 needs
     )
 }
 
-pub fn ole_create_from_data(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+pub fn ole_create_from_data(mut s: Ole32CoreState, a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let render = low_u32(a.arg(2u64))
     let fmt = a.arg(3u64)
     let provided = fmt != 0u64 && (render == OLERENDER_DRAW || render == OLERENDER_FORMAT)

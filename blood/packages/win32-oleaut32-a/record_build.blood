@@ -23,7 +23,7 @@ priv fn rec_drop_owned(
     info_va: u64,
     field_nested: Vec<u64>,
     fixed_nested: Vec<u64>,
-) needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     for i in 0u64..field_nested.len() {
         if field_nested[i] != 0u64 {
             com_release_raw(mut state, field_nested[i])
@@ -42,6 +42,7 @@ priv fn rec_drop_owned(
 pub fn rec_collect_and_drop(mut state: Oleaut32AState, move rec: Record) needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let fns: Vec<u64> = []
     for i in 0u64..rec.fields.len() {
@@ -61,6 +62,7 @@ pub fn rec_collect_and_drop(mut state: Oleaut32AState, move rec: Record) needs {
 priv fn rec_install(mut state: Oleaut32AState, move rec: Record) -> Result<u64, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(va) = alloc_com_slot(mut state, VT_RECORD_OFF) else {
         rec_collect_and_drop(mut state, move rec)
@@ -75,6 +77,7 @@ priv fn rec_install(mut state: Oleaut32AState, move rec: Record) -> Result<u64, 
 priv fn rec_referenced(mut state: Oleaut32AState, info_va: u64, href: u32) -> Result<u64, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(slot) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
     let hr = call_com_hr(mut state, info_va, 14u64, [href.to_u64(), slot])
@@ -89,7 +92,7 @@ priv fn rec_read_name(
     mut build: RecBuild,
     info_va: u64,
     id: i32,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let .Some(slot) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
     let hr = call_com_hr(
         mut state,
@@ -124,7 +127,7 @@ priv fn rec_read_name(
 priv fn rec_get_type_kind_and_alias(
     mut state: Oleaut32AState,
     info_va: u64,
-) -> Result<TypeAttr, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<TypeAttr, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let .Some(slot) = heap_alloc(mut state, 8u64, true) else { return .Err(E_OUTOFMEMORY) }
     let hr = call_com_hr(mut state, info_va, 3u64, [slot])
     let ptr = rd_u64(slot)
@@ -141,6 +144,7 @@ priv fn rec_get_type_kind_and_alias(
 priv fn rec_abort_fixed_from(mut state: Oleaut32AState, mut fixed: Vec<FixedArray>, from: u64) needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     while fixed.len() > from {
         let .Some(fx) = fixed.try_pop() else { break }
@@ -157,7 +161,7 @@ priv fn rec_build_fixed(
     info_va: u64,
     ptr: u64,
     depth: u64,
-) -> Result<RecordLayout, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<RecordLayout, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if ptr == 0u64 || !check_access(ptr, 20u64, false) {
         return .Err(TYPE_E_INVDATAREAD)
     }
@@ -246,7 +250,7 @@ priv fn rec_build_layout(
     info_va: u64,
     ty: TypeDesc,
     depth: u64,
-) -> Result<RecordLayout, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<RecordLayout, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if depth > 32u64 {
         return .Err(TYPE_E_INVDATAREAD)
     }
@@ -388,7 +392,7 @@ priv fn rec_abort_fields(
     mut state: Oleaut32AState,
     fields: [RecordField],
     mut fixed_arrays: Vec<FixedArray>,
-) needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     for i in 0u64..fields.len() {
         if fields[i].layout.nested_va != 0u64 {
             com_release_raw(mut state, fields[i].layout.nested_va)
@@ -404,7 +408,7 @@ priv fn rec_build_record_inner(
     alias: Option<port_bytes.Guid>,
     depth: u64,
     desc_ptr: u64,
-) -> Result<Record, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<Record, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let desc = rd_type_attr(desc_ptr)
     let guid = alias ?? desc.guid
     if desc.kind == TKIND_ALIAS {
@@ -535,7 +539,7 @@ priv fn rec_build_record(
     info_va: u64,
     alias: Option<port_bytes.Guid>,
     depth: u64,
-) -> Result<Record, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<Record, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if depth > 32u64 {
         return .Err(TYPE_E_INVDATAREAD)
     }
@@ -567,7 +571,7 @@ pub fn get_record_info_from_type_info(
     mut state: Oleaut32AState,
     info_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) || !readable(info_va, 8u64, 1u64) {
         return E_INVALIDARG
     }
@@ -603,7 +607,7 @@ pub fn get_record_info_from_guids(
     lcid: u32,
     record_guid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !readable(library_va, 16u64, 1u64) || !readable(record_guid_va, 16u64, 1u64) || !writable(out_va, 8u64, 1u64) {
         return E_INVALIDARG
     }

@@ -46,7 +46,8 @@ priv fn lease_heap_free(ptr: u64) needs {
 }
 
 priv fn invoke_fn_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     if fn_va == 0u64 { return .None }
     let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .None }
@@ -60,7 +61,8 @@ priv fn invoke_fn_unlocked(fn_va: u64, args: [u64]) -> Option<u64> needs {
 }
 
 priv fn com_call_raw_unlocked(obj: u64, slot: u64, extra: [u64]) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 || !readable(obj, 8u64) { return .None }
     let vtbl = rd_u64(obj)
@@ -75,7 +77,8 @@ priv fn com_call_raw_unlocked(obj: u64, slot: u64, extra: [u64]) -> Option<u64> 
 }
 
 priv fn com_call_hr_unlocked(obj: u64, slot: u64, extra: [u64]) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     match com_call_raw_unlocked(obj, slot, extra) {
         .Some(v) => low_u32(v).cast_signed()
@@ -84,21 +87,24 @@ priv fn com_call_hr_unlocked(obj: u64, slot: u64, extra: [u64]) -> i32 needs {
 }
 
 priv fn com_add_ref_unlocked(obj: u64) needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return }
     let _ = com_call_raw_unlocked(obj, 1u64, [])
 }
 
 priv fn com_release_unlocked(obj: u64) needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     if obj == 0u64 { return }
     let _ = com_call_raw_unlocked(obj, 2u64, [])
 }
 
 priv fn flush_bytes_to_lb_unlocked(lb_va: u64, bytes: [u8]) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     if lb_va == 0u64 { return STG_E_INVALIDPOINTER }
     if bytes.len() > std.u32.MAX.to_u64() { return STG_E_MEDIUMFULL }
@@ -121,7 +127,8 @@ priv fn flush_bytes_to_lb_unlocked(lb_va: u64, bytes: [u8]) -> i32 needs {
 }
 
 priv fn read_all_lb_unlocked(plkbyt: u64) -> Result<Vec<u8>, i32> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     if plkbyt == 0u64 { return .Err(STG_E_INVALIDPOINTER) }
     let .Some(stat_va) = lease_heap_alloc(80u64, true) else { return .Err(E_FAIL) }
@@ -230,7 +237,8 @@ priv fn restore_lb_and_snapshot(
 }
 
 priv fn release_obj_unlocked(base: u64) needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Win32T3ComAtl1StateLease.take() else { return }
     let deferred_lb: u64 = 0u64
@@ -256,7 +264,8 @@ priv fn release_obj_unlocked(base: u64) needs {
 }
 
 priv fn stg_create_docfile_on_lb_unlocked(a: Win64Args) -> Win32T3ComAtl1UnlockedResult needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     let plkbyt = a.rcx
     let mode = a.u32(1u64)
@@ -298,7 +307,8 @@ priv fn stg_open_storage_on_lb_unlocked(
     reserved: u32,
     ppstg_open: u64,
 ) -> Win32T3ComAtl1UnlockedResult needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     if ppstg_open == 0u64 || plkbyt == 0u64 { return .Handled(i32_to_rax(STG_E_INVALIDPOINTER)) }
     write_null_out(ppstg_open)
@@ -334,7 +344,8 @@ priv fn stg_open_storage_on_lb_unlocked(
 }
 
 priv fn stg_is_storage_lb_unlocked(plkbyt: u64) -> Win32T3ComAtl1UnlockedResult needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     if plkbyt == 0u64 { return .Handled(i32_to_rax(STG_E_INVALIDPOINTER)) }
     let .Some(st0) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
@@ -355,7 +366,8 @@ priv fn stg_is_storage_lb_unlocked(plkbyt: u64) -> Win32T3ComAtl1UnlockedResult 
 }
 
 priv fn shared_release_lb_unlocked(iface_va: u64) -> Win32T3ComAtl1UnlockedResult needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -393,7 +405,8 @@ priv fn shared_release_lb_unlocked(iface_va: u64) -> Win32T3ComAtl1UnlockedResul
 }
 
 priv fn run_lb_flushing_slot(mut st: Win32T3ComAtl1State, slot: u32, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     match slot {
         COM_STM_WRITE => coml2_stm_write(mut st, a)
@@ -416,7 +429,8 @@ priv fn dispatch_lb_flush_slot_unlocked(
     kind: u8,
     a: Win64Args,
 ) -> Win32T3ComAtl1UnlockedResult needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease,
+    win32_rt_base.GuestIo
 } {
     let .Some(st) = Win32T3ComAtl1StateLease.take() else { return .StateUnavailable }
     if st.destroyed {
@@ -468,11 +482,11 @@ priv fn dispatch_lb_flush_slot_unlocked(
 /// Dispatch `ILockBytes`-callback-invoking `win32_t3_com_atl_1` tokens using
 /// `Win32T3ComAtl1StateLease` so wrapper `ILockBytes` objects can re-enter slot
 /// `0xAC` (`HGlobalLockBytes`) without tripping `BUSY re-entrant`.
-pub fn try_dispatch_unlocked(
+pub fn try_dispatch_unlocked_io(
     va: u64,
     a: Win64Args,
 ) -> Win32T3ComAtl1UnlockedResult needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease, win32_rt_base.GuestIo
 } {
     if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
         return match id {
@@ -502,4 +516,17 @@ pub fn try_dispatch_unlocked(
         }
     }
     .Fallback
+}
+
+/// Dispatch `ILockBytes`-callback-invoking `win32_t3_com_atl_1` tokens using
+/// `Win32T3ComAtl1StateLease` under `GuestIo.Direct`.
+pub fn try_dispatch_unlocked(
+    va: u64,
+    a: Win64Args,
+) -> Win32T3ComAtl1UnlockedResult needs {
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease
+} {
+    provide { win32_rt_base.GuestIo.Direct } {
+        try_dispatch_unlocked_io(va, a)
+    }
 }

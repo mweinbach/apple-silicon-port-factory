@@ -208,7 +208,7 @@ priv fn dispatch_export_lo(
     mut s: Ole32CoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => res_hr(ole_clsid_from_prog_id(a.rcx, a.rdx)) // CLSIDFromProgID
         1u32 => res_hr(ole_clsid_from_prog_id(a.rcx, a.rdx)) // CLSIDFromProgIDEx
@@ -271,7 +271,7 @@ priv fn dispatch_export_hi(
     mut s: Ole32CoreState,
     id: u32,
     a: Win64Args,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     match id {
         41u32 => res_hr(ole_destroy_menu_descriptor(mut s, a.rcx))
         42u32 => res_hr(ole_draw(mut s, a.rcx, low_u32(a.rdx), a.r8, a.r9))
@@ -321,17 +321,29 @@ priv fn dispatch_export_hi(
     }
 }
 
+/// Dispatch an exported function by index `0..81` under the active `Ole32CoreHost`
+/// and `win32_rt_base.GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut s: Ole32CoreState,
+    id: u32,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
+    if s.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
+    if id <= 40u32 {
+        .Some(dispatch_export_lo(mut s, id, a))
+    } else {
+        .Some(dispatch_export_hi(mut s, id, a))
+    }
+}
+
 /// Dispatch an exported function by index `0..81` under the active `Ole32CoreHost`.
 pub fn dispatch_by_id_with_host(
     mut s: Ole32CoreState,
     id: u32,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
-    if s.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
-    if id <= 40u32 {
-        .Some(dispatch_export_lo(mut s, id, a))
-    } else {
-        .Some(dispatch_export_hi(mut s, id, a))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut s, id, a)
     }
 }
 
@@ -349,7 +361,7 @@ priv fn dispatch_vthunk_0(
     a4: u64,
     a5: u64,
     a6: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     match tid {
         0u32 => res_hr(ftm_unk_qi(mut s, a0, a1, a2))
         1u32 => res_u32(ftm_unk_add_ref(mut s, a0))
@@ -420,7 +432,7 @@ priv fn dispatch_vthunk_1(
     a2: u64,
     a3: u64,
     a4: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     match tid {
         42u32 => res_hr(clip_snap_get_data(mut s, a0, a1, a2, true))
         43u32 => res_hr(clip_snap_query(a1))
@@ -480,7 +492,7 @@ priv fn dispatch_vthunk_2(
     a7: u64,
     a9: u64,
     a10: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     match tid {
         84u32 => res_hr(dc_on_stop(mut s, a0))
         85u32 => res_hr(dc_draw(mut s, a0, low_u32(a1), low_i32(a2), a6, a7, a9, a10))
@@ -535,10 +547,11 @@ priv fn dispatch_vthunk_2(
     }
 }
 
-/// Dispatch an internal COM vtable/callback thunk by raw 11-argument tuple.
-/// Used both by `dispatch_vthunk_with_host` and internally by `com_call_raw`
+/// Dispatch an internal COM vtable/callback thunk by raw 11-argument tuple
+/// under the active `Ole32CoreHost` and `win32_rt_base.GuestIo`.
+/// Used both by `dispatch_vthunk_with_host_io` and internally by `com_call_raw`
 /// so self-calls on package-owned COM objects never re-enter the host bridge.
-pub fn dispatch_vthunk_args(
+pub fn dispatch_vthunk_args_io(
     mut s: Ole32CoreState,
     tid: u32,
     a0: u64,
@@ -552,7 +565,7 @@ pub fn dispatch_vthunk_args(
     _a8: u64,
     a9: u64,
     a10: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if s.destroyed || tid.to_u64() >= VTHUNK_COUNT { return res_hr(E_FAIL) }
     if tid < 42u32 {
         dispatch_vthunk_0(mut s, tid, a0, a1, a2, a3, a4, a5, a6)
@@ -563,18 +576,69 @@ pub fn dispatch_vthunk_args(
     }
 }
 
+/// Dispatch an internal COM vtable/callback thunk by raw 11-argument tuple.
+pub fn dispatch_vthunk_args(
+    mut s: Ole32CoreState,
+    tid: u32,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+    a10: u64,
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_vthunk_args_io(mut s, tid, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
+    }
+}
+
+/// Dispatch an internal vtable/callback thunk VA from a Win64 argument envelope
+/// under the active `Ole32CoreHost` and `win32_rt_base.GuestIo`.
+pub fn dispatch_vthunk_with_host_io(
+    mut s: Ole32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
+    if s.destroyed || !is_vthunk_va(va) { return .None }
+    let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
+    .Some(dispatch_vthunk_args_io(
+        mut s, tid, a.rcx, a.rdx, a.r8, a.r9,
+        a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64),
+    ))
+}
+
 /// Dispatch an internal vtable/callback thunk VA from a Win64 argument envelope.
 pub fn dispatch_vthunk_with_host(
     mut s: Ole32CoreState,
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
-    if s.destroyed || !is_vthunk_va(va) { return .None }
-    let tid = ((va - VTHUNK_BASE) / DISPATCH_STRIDE).to_u32()
-    .Some(dispatch_vthunk_args(
-        mut s, tid, a.rcx, a.rdx, a.r8, a.r9,
-        a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64), a.arg(9u64), a.arg(10u64),
-    ))
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_vthunk_with_host_io(mut s, va, a)
+    }
+}
+
+/// Dispatch any slot `0x0D` export VA or internal vtable/callback thunk VA under
+/// the active `Ole32CoreHost` and `win32_rt_base.GuestIo`. Returns `.None` if
+/// `va` is outside this package or `s` has been destroyed.
+pub fn dispatch_va_with_host_io(
+    mut s: Ole32CoreState,
+    va: u64,
+    a: Win64Args,
+) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
+    if s.destroyed { return .None }
+    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut s, id, a)
+    }
+    if is_vthunk_va(va) {
+        return dispatch_vthunk_with_host_io(mut s, va, a)
+    }
+    .None
 }
 
 /// Dispatch any slot `0x0D` export VA or internal vtable/callback thunk VA under
@@ -585,14 +649,9 @@ pub fn dispatch_va_with_host(
     va: u64,
     a: Win64Args,
 ) -> Option<DispatchResult> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
-    if s.destroyed { return .None }
-    if export_id_from_va(DISPATCH_BASE, DISPATCH_STRIDE, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut s, id, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut s, va, a)
     }
-    if is_vthunk_va(va) {
-        return dispatch_vthunk_with_host(mut s, va, a)
-    }
-    .None
 }
 
 /// Dispatch any slot `0x0D` VA under the fail-closed `Ole32CoreHost.Unavailable` layer.

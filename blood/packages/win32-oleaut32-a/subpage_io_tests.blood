@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Subpage `win32_rt_base.GuestIo` routing tests for `win32_oleaut32_a`.
+namespace win32_oleaut32_a
+
+priv const SP_LEN_OAA: u64 = 16384u64
+priv const SP_DENY_LO_OAA: u64 = 4096u64
+priv const SP_DENY_HI_OAA: u64 = 8192u64
+
+priv fn sp_xlate_oaa(guest_base: u64, backing: u64, addr: u64, len: u64) -> Option<u64> {
+    if len == 0u64 { return .Some(addr) }
+    let .Ok(end) = try std.u64.checked_add(addr, len) else { return .None }
+    let g_end = guest_base + SP_LEN_OAA
+    if addr >= g_end || end <= guest_base { return .Some(addr) }
+    if addr < guest_base || end > g_end { return .None }
+    let off = addr - guest_base
+    let off_end = end - guest_base
+    if off < SP_DENY_HI_OAA && off_end > SP_DENY_LO_OAA { return .None }
+    .Some(backing + off)
+}
+
+priv layer MockSubpageIoOAA(
+    guest_base: u64,
+    backing: u64,
+    stats_va: u64,
+): win32_rt_base.GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, write: bool) -> bool {
+        let .Some(tva) = sp_xlate_oaa(guest_base, backing, addr, len) else { return false }
+        win32_rt_base.direct_probe_span(tva, len, write)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        if addr >= guest_base && addr < guest_base + SP_LEN_OAA {
+            port_guest_mem.GuestMemSys.wr_u64(stats_va, port_guest_mem.GuestMemSys.rd_u64(stats_va) + 1u64)
+        }
+        let .Some(tva) = sp_xlate_oaa(guest_base, backing, addr, dst.len()) else { return false }
+        win32_rt_base.direct_read_into(tva, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        if addr >= guest_base && addr < guest_base + SP_LEN_OAA {
+            port_guest_mem.GuestMemSys.wr_u64(stats_va + 8u64, port_guest_mem.GuestMemSys.rd_u64(stats_va + 8u64) + 1u64)
+        }
+        let .Some(tva) = sp_xlate_oaa(guest_base, backing, addr, src.len()) else { return false }
+        win32_rt_base.direct_write_from(tva, src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        win32_rt_base.direct_read_cstr_z(addr, unit_bytes, max_units)
+    }
+}
+
+test "oleaut32_a dispatch_token_with_host_io routes caller reads and writes through GuestIo" {
+    provide { port_guest_mem.GuestMemSys } {
+        let span = std.num.max(port_guest_mem.page_size(), SP_LEN_OAA)
+        let guest_base = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_NONE, false)?
+        let backing = port_guest_mem.vm_alloc(0u64, span, port_guest_mem.PROT_RW, false)?
+        let stats = port_guest_mem.vm_alloc(0u64, 4096u64, port_guest_mem.PROT_RW, false)?
+        let st = Oleaut32AState.new()
+        defer {
+            st.destroy()
+            let _ = (try port_guest_mem.vm_free(stats, 4096u64)).is_ok()
+            let _ = (try port_guest_mem.vm_free(backing, span)).is_ok()
+            let _ = (try port_guest_mem.vm_free(guest_base, span)).is_ok()
+        }
+        port_guest_mem.GuestMemSys.zero(backing, span)
+        port_guest_mem.GuestMemSys.fill(backing + SP_DENY_LO_OAA, 0xCCu8, SP_DENY_HI_OAA - SP_DENY_LO_OAA)
+        port_guest_mem.GuestMemSys.zero(stats, 4096u64)
+
+        // UTF-16LE "ab\0" ending cleanly at subpage 0/1 boundary (`4090..4096`).
+        port_guest_mem.GuestMemSys.wr_u16(backing + 4090u64, 97u16)
+        port_guest_mem.GuestMemSys.wr_u16(backing + 4092u64, 98u16)
+        port_guest_mem.GuestMemSys.wr_u16(backing + 4094u64, 0u16)
+
+        let id_hash = export_id_by_name("LHashValOfNameSys") ?? 9999u32
+        let id_disp = export_id_by_name("CreateStdDispatch") ?? 9999u32
+        let tok_hash = DISPATCH_BASE + id_hash.to_u64() * DISPATCH_STRIDE
+        let tok_disp = DISPATCH_BASE + id_disp.to_u64() * DISPATCH_STRIDE
+
+        provide { MockSubpageIoOAA(guest_base, backing, stats), Oleaut32AHost.Unavailable } {
+            let h_ok = dispatch_token_with_host_io(
+                mut st, tok_hash, Win64Args.from_regs(1u64, 0u64, guest_base + 4090u64, 0u64, 0u64),
+            ) ?? 0u64
+            assert h_ok != 0u64
+            assert dispatch_token_with_host_io(
+                mut st, tok_hash, Win64Args.from_regs(1u64, 0u64, guest_base + 4096u64, 0u64, 0u64),
+            ) == .Some(0u64)
+
+            assert dispatch_token_with_host_io(
+                mut st, tok_disp, Win64Args.from_regs(0u64, backing + 512u64, backing + 544u64, guest_base + 128u64, 0u64),
+            ) == .Some(hr_to_rax(S_OK))
+            assert port_guest_mem.GuestMemSys.rd_u64(backing + 128u64) != 0u64
+
+            assert dispatch_token_with_host_io(
+                mut st, tok_disp, Win64Args.from_regs(0u64, backing + 512u64, backing + 544u64, guest_base + 4096u64, 0u64),
+            ) == .Some(hr_to_rax(E_INVALIDARG))
+            assert dispatch_token_with_host_io(
+                mut st, tok_disp, Win64Args.from_regs(0u64, backing + 512u64, backing + 544u64, guest_base + 4092u64, 0u64),
+            ) == .Some(hr_to_rax(E_INVALIDARG))
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 4096u64) == 0xCCu8
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(stats) > 0u64
+        assert port_guest_mem.GuestMemSys.rd_u64(stats + 8u64) > 0u64
+    }
+}

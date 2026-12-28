@@ -45,7 +45,8 @@ priv fn parse_provider_from_init_str(init_str: str) -> Option<str> {
 }
 
 pub fn oledb_di_get_ds(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let outer = a.rdx
     let cls_ctx = a.u32(2u64)
@@ -86,7 +87,8 @@ pub fn oledb_di_get_ds(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn oledb_di_get_init_str(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let p_ds = a.rdx
     let ppwsz = a.r9
@@ -100,7 +102,8 @@ pub fn oledb_di_get_init_str(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 n
 }
 
 pub fn oledb_di_create_inst(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let clsid_va = a.rdx
     let outer = a.r8
@@ -121,7 +124,8 @@ pub fn oledb_di_create_inst(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn oledb_di_create_inst_ex(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let clsid_va = a.rdx
     let outer = a.r8
@@ -141,7 +145,8 @@ pub fn oledb_di_create_inst_ex(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32
 }
 
 pub fn oledb_di_load_str(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pwsz_file = a.rdx
     let ppwsz = a.r8
@@ -187,7 +192,8 @@ pub fn oledb_di_load_str(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs
 }
 
 pub fn oledb_di_write_str(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let .Some(win_path) = read_wstr_opt(a.rdx, DEFAULT_MAX_STR_LEN) else { return E_INVALIDARG }
     let init = read_wstr_opt(a.r8, DEFAULT_MAX_STR_LEN) ?? ""
@@ -215,7 +221,8 @@ pub fn oledb_di_write_str(a: Win64Args) -> i32 needs {
 // ---------------------------------------------------------------------------
 
 pub fn oledb_dl_get_hwnd(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_DATALINKS)
     if base == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
@@ -230,22 +237,22 @@ pub fn oledb_dl_put_hwnd(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
     S_OK
 }
 
-pub fn oledb_dl_prompt_new(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn oledb_dl_prompt_new(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(a.rdx)
     S_OK
 }
 
-pub fn oledb_dl_prompt_edit(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn oledb_dl_prompt_edit(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.r8 != 0u64 { wr_u16(a.r8, 0u16) }
     S_OK
 }
 
-pub fn oledb_dbp_prompt_ds(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn oledb_dbp_prompt_ds(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(a.arg(8u64))
     DB_E_CANCELED
 }
 
-pub fn oledb_dbp_prompt_file(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn oledb_dbp_prompt_file(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(a.arg(5u64))
     DB_E_CANCELED
 }
@@ -299,7 +306,8 @@ priv fn try_parse_u64(s: str) -> Option<u64> {
 }
 
 priv fn read_db_as_string(src_ty: u16, src: u64, src_len: u64, flags: u32) -> Result<str, i32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match src_ty {
         VT_I1 => {
@@ -344,14 +352,15 @@ priv fn read_db_as_string(src_ty: u16, src: u64, src_len: u64, flags: u32) -> Re
 }
 
 priv fn dc_set_out(pcb_dst: u64, pdbs_dst: u64, len: u64, status: u32) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if pcb_dst != 0u64 { wr_u64(pcb_dst, len) }
     if pdbs_dst != 0u64 { wr_u32(pdbs_dst, status) }
 }
 
 /// `IDataConvert::DataConvert` (13 Win64 args: `this` + 12 parameters).
-pub fn oledb_dc_convert(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn oledb_dc_convert(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let src_ty = a.u16(1u64)
     let dst_ty = a.u16(2u64)
     let src_len = a.arg(3u64)
@@ -501,7 +510,7 @@ pub fn oledb_dc_can_convert(a: Win64Args) -> i32 {
     if can_convert_pair(low_u16(a.rdx), low_u16(a.r8)) { S_OK } else { S_FALSE }
 }
 
-pub fn oledb_dc_get_size(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn oledb_dc_get_size(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let src_ty = a.u16(1u64)
     let dst_ty = a.u16(2u64)
     let pcb_src = a.arg(3u64)
@@ -535,7 +544,8 @@ pub fn oledb_dc_get_size(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys
 }
 
 pub fn oledb_dci_get_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let c_info = a.u32(1u64).to_u64()
     let prg_info = a.r9
@@ -559,7 +569,8 @@ pub fn oledb_dci_get_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 need
 }
 
 pub fn oledb_dci_set_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_DATA_CONVERT)
     let c_info = a.u32(1u64)
@@ -589,7 +600,8 @@ pub fn oledb_rp_clear(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
 }
 
 pub fn oledb_rp_get_pos(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ROW_POS)
     if base == 0u64 || a.rdx == 0u64 || a.r8 == 0u64 || a.r9 == 0u64 { return E_INVALIDARG }
@@ -602,7 +614,8 @@ pub fn oledb_rp_get_pos(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn oledb_rp_get_rowset(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let riid = a.rdx
     let pp_rs = a.r8
@@ -616,7 +629,8 @@ pub fn oledb_rp_get_rowset(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 nee
 }
 
 pub fn oledb_rp_init(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ROW_POS)
     let p_rs = a.rdx
@@ -662,7 +676,8 @@ priv fn get_err_rec(st: Win32T3ComAtl1State, base: u64, num: u32) -> Option<Stor
 }
 
 pub fn oledb_er_add(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
     let pei = a.rdx
@@ -687,7 +702,8 @@ pub fn oledb_er_add(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn oledb_er_get_basic(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
     let pei = a.r8
@@ -702,7 +718,8 @@ pub fn oledb_er_get_basic(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn oledb_er_get_custom(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let num = a.u32(1u64)
     let riid = a.r8
@@ -717,7 +734,8 @@ pub fn oledb_er_get_custom(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 nee
 }
 
 pub fn oledb_er_get_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let num = a.u32(1u64)
     let pp_ei = a.r9
@@ -730,7 +748,8 @@ pub fn oledb_er_get_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs
 }
 
 pub fn oledb_er_get_params(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
     if base == 0u64 || a.r8 == 0u64 { return E_INVALIDARG }
@@ -740,7 +759,8 @@ pub fn oledb_er_get_params(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn oledb_er_get_count(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
     if base == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
@@ -750,7 +770,8 @@ pub fn oledb_er_get_count(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn oledb_ei_get_guid(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
     if base == 0u64 || a.rdx == 0u64 { return E_INVALIDARG }
@@ -763,7 +784,8 @@ pub fn oledb_ei_get_guid(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn oledb_ei_get_source(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if a.rdx == 0u64 { return E_INVALIDARG }
     wr_u64(a.rdx, bstr_alloc_str(mut st, "OLE DB"))
@@ -771,7 +793,8 @@ pub fn oledb_ei_get_source(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 nee
 }
 
 pub fn oledb_ei_get_desc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if a.rdx == 0u64 { return E_INVALIDARG }
     let base = resolve_obj_base(st, a.rcx, OKIND_OLEDB_ERR_RECORDS)
@@ -784,13 +807,13 @@ pub fn oledb_ei_get_desc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs
     S_OK
 }
 
-pub fn oledb_ei_get_help_file(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn oledb_ei_get_help_file(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.rdx == 0u64 { return E_INVALIDARG }
     wr_u64(a.rdx, 0u64)
     S_OK
 }
 
-pub fn oledb_ei_get_help_ctx(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn oledb_ei_get_help_ctx(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.rdx == 0u64 { return E_INVALIDARG }
     wr_u32(a.rdx, 0u32)
     S_OK
@@ -806,7 +829,7 @@ pub fn oledb_cf_create_instance(
     outer: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -869,7 +892,7 @@ pub fn oledb_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = rd_guid(rclsid) else { return E_INVALIDARG }

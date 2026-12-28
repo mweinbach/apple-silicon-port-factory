@@ -41,7 +41,7 @@ priv fn mux_pin(mut state: PropsysBState, id: u32) -> bool {
 priv fn mux_unpin(
     mut state: PropsysBState,
     id: u32,
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.multiplexes.remove(id) else { return }
     if o.pins > 0u32 { o.pins -= 1u32 }
     if o.retired && o.pins == 0u32 {
@@ -74,7 +74,7 @@ priv fn mux_add_ref(mut state: PropsysBState, id: u32) -> u32 {
 priv fn mux_release(
     mut state: PropsysBState,
     id: u32,
-) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(o) = state.multiplexes.remove(id) else { return 0u32 }
     if o.retired {
         state.multiplexes.insert(id, move o)
@@ -117,7 +117,7 @@ priv fn mux_resolve_at(
     mut state: PropsysBState,
     id: u32,
     idx: u64,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let fac_va: u64 = 0u64
     let flags: u32 = 0u32
     let src_id: u32 = 0u32
@@ -200,7 +200,7 @@ priv fn mux_get(
     key_va: u64,
     out_va: u64,
     named: bool,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if key_va == 0u64 || out_va == 0u64 || !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
     let sc = match scratch_alloc(mut state, 24u64) {
@@ -253,7 +253,7 @@ priv fn mux_get(
 priv fn mux_keys(
     mut state: PropsysBState,
     id: u32,
-) -> Result<Vec<PropertyKey>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<Vec<PropertyKey>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 24u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -305,7 +305,7 @@ priv fn wupper_u16(c: u16) -> u16 {
 priv fn mux_names(
     mut state: PropsysBState,
     id: u32,
-) -> Result<Vec<Vec<u16>>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<Vec<Vec<u16>>, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let sc = match scratch_alloc(mut state, 8u64) {
         .Ok(p) => p
         .Err(hr) => return .Err(hr)
@@ -377,7 +377,7 @@ priv fn mux_qi(
     id: u32,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !writable_ptr(out_va, 8u64) { return E_POINTER }
     write_null_out(out_va)
     let .Some(iid) = read_guid_opt(riid_va) else { return E_POINTER }
@@ -405,7 +405,7 @@ priv fn dispatch_mux_store(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTIPLEX, 0u32) else {
         return hr_ret(E_INVALIDARG)
     }
@@ -460,7 +460,7 @@ priv fn dispatch_mux_named(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTIPLEX, 1u32) else {
         return hr_ret(E_INVALIDARG)
     }
@@ -527,7 +527,7 @@ priv fn dispatch_mux_caps(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTIPLEX, 2u32) else {
         return hr_ret(E_INVALIDARG)
     }
@@ -573,7 +573,7 @@ priv fn dispatch_mux_prov(
     mut state: PropsysBState,
     slot: u64,
     this_va: u64, a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let .Some(id) = lookup_face_exact(state, this_va, KIND_MULTIPLEX, 3u32) else {
         return hr_ret(E_INVALIDARG)
     }
@@ -626,7 +626,7 @@ priv fn mux_create(
     flags: u32,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let id = alloc_id(mut state)
     let vtbls = [VT_MUX_STORE_BASE, VT_MUX_NAMED_BASE, VT_MUX_CAPS_BASE, VT_MUX_PROV_BASE]
     let .Some(base_va) = alloc_com_faces(mut state, KIND_MULTIPLEX, id, vtbls) else {
@@ -657,7 +657,7 @@ pub fn ps_create_multiplex_property_store(
     count: u32,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if stores_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_POINTER }
     if count == 0u32 || checked_mul32(count, 8u32).is_none() { return E_INVALIDARG }
@@ -686,7 +686,7 @@ pub fn ps_create_delayed_multiplex_property_store(
     count: u32,
     riid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if factory_va == 0u64 || ids_va == 0u64 || riid_va == 0u64 || out_va == 0u64 { return E_POINTER }
     if count == 0u32 || checked_mul32(count, 4u32).is_none()

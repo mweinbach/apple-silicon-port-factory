@@ -202,9 +202,9 @@ pub fn try_free_alloc(mut state: PropsysBState, ptr: u64) -> bool needs { port_g
 /// Release all held external COM pointers and owned `PROPVARIANT` cells using
 /// `PropsysBHost`, then unmap the sealed static vtable page and destroy the
 /// owned `GuestHeap`. Idempotent.
-pub fn PropsysBState.destroy_with_host(
+pub fn PropsysBState.destroy_with_host_io(
     mut state: PropsysBState,
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return }
     let release_ptrs: Vec<u64> = []
     let pv_raws: Vec<[u8; 24]> = []
@@ -271,6 +271,15 @@ pub fn PropsysBState.destroy_with_host(
         safe_release_raw(mut state, release_ptrs[i])
     }
     state.destroy()
+}
+
+/// Idempotent teardown preserving the `GuestIo`-free signature via `GuestIo.Direct`.
+pub fn PropsysBState.destroy_with_host(
+    mut state: PropsysBState,
+) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        state.destroy_with_host_io()
+    }
 }
 
 /// Unmap the sealed static vtable page and owned `GuestHeap`, clearing all
@@ -426,7 +435,7 @@ priv fn pv_cell_bytes(state: PropsysBState, id: u32) -> Option<[u8; 24]> {
 priv fn pv_cell_release(
     mut state: PropsysBState,
     id: u32,
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if id == 0u32 { return }
     let .Some(c) = state.pv_cells.remove(id) else { return }
     if c.refs > 1u32 {
@@ -439,7 +448,7 @@ priv fn pv_cell_release(
 priv fn pv_cell_release_all(
     mut state: PropsysBState,
     ids: [u32],
-) needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     for i in 0u64..ids.len() {
         pv_cell_release(mut state, ids[i])
     }

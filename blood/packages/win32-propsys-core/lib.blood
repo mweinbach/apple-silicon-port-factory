@@ -93,7 +93,8 @@ pub fn Win64Args.arg(a: Win64Args, index: u64) -> u64 needs { port_guest_mem.Gue
             if a.stack_args_va == 0u64 { return 0u64 }
             let .Some(off) = checked_mul64(index - 4u64, 8u64) else { return 0u64 }
             let .Some(va) = checked_add64(a.stack_args_va, off) else { return 0u64 }
-            guest_rd_u64(va) ?? 0u64
+            if !is_valid_guest_span(va, 8u64) { return 0u64 }
+            port_guest_mem.GuestMemSys.rd_u64(va)
         }
     }
 }
@@ -782,9 +783,10 @@ priv fn copy_u32_keys(xs: [u32]) -> Vec<u32> {
     out
 }
 
-/// Release all held `PROPVARIANT` payloads / marshalers via `PropsysCoreHost`,
-/// then destroy mapped guest slabs and clear all object maps. Idempotent.
-pub fn PropsysCoreState.destroy_with_host(mut s: PropsysCoreState) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+/// Release all held `PROPVARIANT` payloads / marshalers via `PropsysCoreHost`
+/// and `win32_rt_base.GuestIo`, then destroy mapped guest slabs and clear all
+/// object maps. Idempotent.
+pub fn PropsysCoreState.destroy_with_host_io(mut s: PropsysCoreState) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if s.destroyed { return }
     let old_stores = std.mem.replace(mut s.stores, Map.new())
     let old_changes = std.mem.replace(mut s.changes, Map.new())
@@ -872,6 +874,14 @@ pub fn PropsysCoreState.destroy_with_host(mut s: PropsysCoreState) needs { port_
     s.arena.destroy()
 }
 
+/// Release all held `PROPVARIANT` payloads / marshalers via `PropsysCoreHost`,
+/// then destroy mapped guest slabs and clear all object maps. Idempotent.
+pub fn PropsysCoreState.destroy_with_host(mut s: PropsysCoreState) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        s.destroy_with_host_io()
+    }
+}
+
 /// Release all mapped guest memory and clear tracked maps (fail-closed host). Idempotent.
 pub fn PropsysCoreState.destroy(mut s: PropsysCoreState) needs { port_guest_mem.GuestMemSys } {
     provide { PropsysCoreHost.Unavailable } {
@@ -892,7 +902,7 @@ priv fn alloc_obj_id(mut s: PropsysCoreState) -> u32 {
     id
 }
 
-priv fn ensure_empty_wstr_va(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_empty_wstr_va(mut s: PropsysCoreState) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.empty_wstr_va != 0u64 { return s.empty_wstr_va }
     if s.destroyed { return 0u64 }
     let .Some(va) = s.arena.alloc(8u64, 8u64) else { return 0u64 }
@@ -901,7 +911,7 @@ priv fn ensure_empty_wstr_va(mut s: PropsysCoreState) -> u64 needs { port_guest_
     va
 }
 
-priv fn alloc_vtable(mut s: PropsysCoreState, slots: [u32]) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_vtable(mut s: PropsysCoreState, slots: [u32]) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let bytes = slots.len() * 8u64
     let .Some(va) = s.arena.alloc(bytes, 8u64) else { return 0u64 }
     for i in 0u64..slots.len() {
@@ -910,7 +920,7 @@ priv fn alloc_vtable(mut s: PropsysCoreState, slots: [u32]) -> u64 needs { port_
     va
 }
 
-priv fn ensure_heap_alloc(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn ensure_heap_alloc(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if s.destroyed { return 0u64 }
     if s.heap.is_none() {
         let .Ok(h) = (try win32_rt_base.GuestHeap.create(0u32, 0u64, 0u64)) else { return 0u64 }
@@ -930,7 +940,7 @@ priv fn ensure_heap_alloc(mut s: PropsysCoreState, bytes: u64) -> u64 needs { po
     va
 }
 
-priv fn alloc_guest_obj(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_guest_obj(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ensure_heap_alloc(mut s, bytes)
 }
 
@@ -942,7 +952,7 @@ priv fn free_guest_obj(mut s: PropsysCoreState, va: u64) needs { port_guest_mem.
     }
 }
 
-priv fn alloc_temp(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn alloc_temp(mut s: PropsysCoreState, bytes: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     ensure_heap_alloc(mut s, bytes)
 }
 
@@ -950,7 +960,7 @@ priv fn free_temp(mut s: PropsysCoreState, va: u64) needs { port_guest_mem.Guest
     free_guest_obj(mut s, va)
 }
 
-priv fn read_raw_vtbl_slot(obj_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn read_raw_vtbl_slot(obj_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if obj_va == 0u64 { return 0u64 }
     let .Some(vtbl) = guest_rd_u64(obj_va) else { return 0u64 }
     if vtbl == 0u64 { return 0u64 }

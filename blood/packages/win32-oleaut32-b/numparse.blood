@@ -122,7 +122,7 @@ priv fn parse_num_inner(
     mut digits: Vec<u8>,
     limit: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if text.len() > i32_max_val().to_u64() { return DISP_E_OVERFLOW }
     let allowed = np.allowed
     let i: u64 = 0u64
@@ -234,7 +234,7 @@ priv fn parse_num_inner(
     if power < -2147483648i64 || power > 2147483647i64 { return DISP_E_OVERFLOW }
     np.power = power.to_i32()
     for k in 0u64..written {
-        port_guest_mem.GuestMemSys.wr_u8(out_va + k, digits[k])
+        wr_u8_raw(out_va + k, digits[k])
     }
     let unclosed = (np.flags & NP_PARENS) != 0u32
     while i < text.len() {
@@ -280,12 +280,12 @@ pub fn var_parse_num_from_str(
     flags: u32,
     info_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_accessible(info_va, 24u64, true) || !is_accessible(info_va, 24u64, false) || out_va == 0u64 {
         return E_INVALIDARG
     }
-    let capacity = port_guest_mem.GuestMemSys.rd_u32(info_va).cast_signed()
-    let np = NumParse { allowed: port_guest_mem.GuestMemSys.rd_u32(info_va + 4u64) }
+    let capacity = rd_u32_raw(info_va).cast_signed()
+    let np = NumParse { allowed: rd_u32_raw(info_va + 4u64) }
     let hr: i32 = if in_va == 0u64 {
         DISP_E_TYPEMISMATCH
     } else if capacity <= 0i32 {
@@ -307,12 +307,12 @@ pub fn var_parse_num_from_str(
             }
         }
     }
-    port_guest_mem.GuestMemSys.wr_u32(info_va, np.count.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(info_va + 4u64, np.allowed)
-    port_guest_mem.GuestMemSys.wr_u32(info_va + 8u64, np.flags)
-    port_guest_mem.GuestMemSys.wr_u32(info_va + 12u64, np.used.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(info_va + 16u64, np.shift.cast_unsigned())
-    port_guest_mem.GuestMemSys.wr_u32(info_va + 20u64, np.power.cast_unsigned())
+    wr_u32_raw(info_va, np.count.cast_unsigned())
+    wr_u32_raw(info_va + 4u64, np.allowed)
+    wr_u32_raw(info_va + 8u64, np.flags)
+    wr_u32_raw(info_va + 12u64, np.used.cast_unsigned())
+    wr_u32_raw(info_va + 16u64, np.shift.cast_unsigned())
+    wr_u32_raw(info_va + 20u64, np.power.cast_unsigned())
     hr
 }
 
@@ -466,12 +466,12 @@ pub fn var_num_from_parse_num(
     in_va: u64,
     types: u32,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_accessible(info_va, 24u64, false) || in_va == 0u64 || !is_accessible(dst_va, VARIANT_SIZE, true) {
         return E_INVALIDARG
     }
-    let count = port_guest_mem.GuestMemSys.rd_u32(info_va).cast_signed()
-    let shift = port_guest_mem.GuestMemSys.rd_u32(info_va + 16u64).cast_signed()
+    let count = rd_u32_raw(info_va).cast_signed()
+    let shift = rd_u32_raw(info_va + 16u64).cast_signed()
     if count <= 0i32 || (shift != 0i32 && shift != 3i32 && shift != 4i32) { return E_INVALIDARG }
     let c64 = count.to_u64()
     if c64 > NP_MAX_DIGITS { return DISP_E_OVERFLOW }
@@ -482,8 +482,8 @@ pub fn var_num_from_parse_num(
         if d >= radix { return E_INVALIDARG }
     }
     let val = if shift == 0i32 {
-        let power = port_guest_mem.GuestMemSys.rd_u32(info_va + 20u64).cast_signed().to_i64()
-        let flags = port_guest_mem.GuestMemSys.rd_u32(info_va + 8u64)
+        let power = rd_u32_raw(info_va + 20u64).cast_signed().to_i64()
+        let flags = rd_u32_raw(info_va + 8u64)
         np_from_decimal(digits.view_of(), power, (flags & NP_NEG) != 0u32, types)
     } else {
         np_from_radix(digits.view_of(), shift, types)
@@ -491,20 +491,20 @@ pub fn var_num_from_parse_num(
     match val {
         .None => DISP_E_OVERFLOW
         .Some(.Decimal(d)) => {
-            port_guest_mem.GuestMemSys.wr_u16(dst_va, VT_DECIMAL)
+            wr_u16_raw(dst_va, VT_DECIMAL)
             dec_write_standalone(d, dst_va)
             S_OK
         }
         .Some(.Scalar(tag, bits)) => {
-            port_guest_mem.GuestMemSys.wr_u16(dst_va, tag)
+            wr_u16_raw(dst_va, tag)
             if tag == VT_I1 || tag == VT_UI1 {
-                port_guest_mem.GuestMemSys.wr_u8(dst_va + 8u64, (bits & 0xFFu64).to_u8())
+                wr_u8_raw(dst_va + 8u64, (bits & 0xFFu64).to_u8())
             } else if tag == VT_I2 || tag == VT_UI2 {
-                port_guest_mem.GuestMemSys.wr_u16(dst_va + 8u64, (bits & 0xFFFFu64).to_u16())
+                wr_u16_raw(dst_va + 8u64, (bits & 0xFFFFu64).to_u16())
             } else if tag == VT_I4 || tag == VT_UI4 || tag == VT_R4 {
-                port_guest_mem.GuestMemSys.wr_u32(dst_va + 8u64, (bits & 0xFFFF_FFFFu64).to_u32())
+                wr_u32_raw(dst_va + 8u64, (bits & 0xFFFF_FFFFu64).to_u32())
             } else {
-                port_guest_mem.GuestMemSys.wr_u64(dst_va + 8u64, bits)
+                wr_u64_raw(dst_va + 8u64, bits)
             }
             S_OK
         }
@@ -512,15 +512,16 @@ pub fn var_num_from_parse_num(
 }
 
 priv fn alloc_month_table(mut state: Oleaut32BState, names: [str; 12]) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if state.destroyed { return 0u64 }
     let .Ok(tbl) = (try state.heap.alloc(0u32, 13u64 * 8u64)) else { return 0u64 }
     for i in 0u64..12u64 {
         let s_va = alloc_wide_z_str_scratch(mut state, names[i])
-        port_guest_mem.GuestMemSys.wr_u64(tbl + i * 8u64, s_va)
+        wr_u64_raw(tbl + i * 8u64, s_va)
     }
-    port_guest_mem.GuestMemSys.wr_u64(tbl + 12u64 * 8u64, 0u64)
+    wr_u64_raw(tbl + 12u64 * 8u64, 0u64)
     tbl
 }
 
@@ -529,7 +530,7 @@ pub fn get_alt_month_names(
     mut state: Oleaut32BState,
     lcid: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
     let lang = lcid & 0x3FFu32
     let tbl: u64 = if lang == 0x01u32 {
@@ -582,6 +583,6 @@ pub fn get_alt_month_names(
     } else {
         0u64
     }
-    port_guest_mem.GuestMemSys.wr_u64(out_va, tbl)
+    wr_u64_raw(out_va, tbl)
     S_OK
 }

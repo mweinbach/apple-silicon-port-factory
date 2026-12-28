@@ -36,7 +36,7 @@ priv fn dc_storage_stream(
     name: str,
     mode: u32,
     create: bool,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if storage_va == 0u64 { fail HrErr { code: E_INVALIDARG } }
     let slot = if create { 3u64 } else { 4u64 }
     if com_method_va(storage_va, slot).is_none() { fail HrErr { code: E_POINTER } }
@@ -66,7 +66,7 @@ priv fn dc_read_stream_exact(
     mut s: Ole32CoreState,
     stm_va: u64,
     count: u64,
-) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> Vec<u8> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if count == 0u64 { return Vec.new() }
     if com_method_va(stm_va, 3u64).is_none() { fail HrErr { code: E_POINTER } }
     if count > std.u32.MAX.to_u64() { fail HrErr { code: E_OUTOFMEMORY } }
@@ -92,7 +92,7 @@ priv fn dc_write_stream_exact(
     mut s: Ole32CoreState,
     stm_va: u64,
     bytes: [u8],
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let count = bytes.len()
     if count == 0u64 { return }
     if com_method_va(stm_va, 4u64).is_none() { fail HrErr { code: E_POINTER } }
@@ -116,7 +116,7 @@ priv fn dc_read_stream(
     mut s: Ole32CoreState,
     storage_va: u64,
     name: str,
-) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> Option<Vec<u8>> needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let stm = dc_storage_stream(mut s, storage_va, name, 0u32, false) catch { HrErr { code: hr } => {
         if hr == STG_E_FILENOTFOUND { return .None }
         fail HrErr { code: hr }
@@ -331,7 +331,7 @@ priv fn dc_parse_presentation(bytes: [u8]) -> DcFrame needs { Ole32CoreHost } fa
 priv fn dc_storage_class(
     mut s: Ole32CoreState,
     storage_va: u64,
-) -> (port_bytes.Guid, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> (port_bytes.Guid, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if com_method_va(storage_va, 1u64).is_none()
         || com_method_va(storage_va, 2u64).is_none()
         || com_method_va(storage_va, 17u64).is_none()
@@ -346,7 +346,7 @@ priv fn dc_storage_class(
     (clsid, storage_va)
 }
 
-priv fn dc_get_class(s: Ole32CoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn dc_get_class(s: Ole32CoreState, this_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if !mem_writable(out_va, 16u64) { return E_POINTER }
     let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
     let .Some(rec) = s.caches.get_view(cid) else { return E_INVALIDARG }
@@ -364,7 +364,7 @@ priv fn dc_init_new(
     mut s: Ole32CoreState,
     this_va: u64,
     storage_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
     if s.caches.get_view(cid) is .Some(rec) && rec.storage_va != 0u64 {
         return CO_E_ALREADYINITIALIZED
@@ -416,7 +416,7 @@ priv fn dc_load_from(
     mut s: Ole32CoreState,
     cid: u32,
     storage_va: u64,
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let rev = 0u64
     let next = 2u32
     if s.caches.get_view(cid) is .Some(rec) {
@@ -512,7 +512,7 @@ priv fn dc_save_to(
     cid: u32,
     storage_va: u64,
     same: bool,
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if storage_va == 0u64 || com_method_va(storage_va, 3u64).is_none() { fail HrErr { code: E_INVALIDARG } }
     let rev = 0u64
     let prev_count = 0u64
@@ -589,7 +589,7 @@ priv fn dc_save_to(
     }
 }
 
-priv fn dc_load(mut s: Ole32CoreState, this_va: u64, storage_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn dc_load(mut s: Ole32CoreState, this_va: u64, storage_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
     try {
         dc_load_from(mut s, cid, storage_va)?
@@ -597,7 +597,7 @@ priv fn dc_load(mut s: Ole32CoreState, this_va: u64, storage_va: u64) -> i32 nee
     } catch { HrErr { code: hr } => hr }
 }
 
-priv fn dc_save(mut s: Ole32CoreState, this_va: u64, storage_va: u64, same: i32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn dc_save(mut s: Ole32CoreState, this_va: u64, storage_va: u64, same: i32) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
     try {
         dc_save_to(mut s, cid, storage_va, same != 0i32)?
@@ -605,11 +605,11 @@ priv fn dc_save(mut s: Ole32CoreState, this_va: u64, storage_va: u64, same: i32)
     } catch { HrErr { code: hr } => hr }
 }
 
-priv fn dc_save_completed(mut s: Ole32CoreState, this_va: u64, storage_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn dc_save_completed(mut s: Ole32CoreState, this_va: u64, storage_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     if storage_va == 0u64 { S_OK } else { dc_load(mut s, this_va, storage_va) }
 }
 
-priv fn dc_hands_off(mut s: Ole32CoreState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+priv fn dc_hands_off(mut s: Ole32CoreState, this_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let .Some(cid) = s.cache_by_va.lookup(this_va) else { return E_INVALIDARG }
     let prev_storage = 0u64
     if s.caches.remove(cid) is .Some(rec) {
@@ -644,7 +644,7 @@ priv fn dc_ole_call(
     a1: u64,
     a2: u64,
     a3: u64,
-) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     if com_method_va(obj_va, slot).is_none() { fail HrErr { code: E_NOINTERFACE } }
     let hr = com_call_hr(mut s, obj_va, slot, a1, a2, a3, 0u64, 0u64, 0u64)
     if hr < 0i32 { fail HrErr { code: hr } }
@@ -657,7 +657,7 @@ priv fn dc_persist_static(
     mut med: OleMedium,
     site_va: u64,
     storage_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { HrErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { HrErr } {
     let fmt = move fmt_in
     let class = if fmt.cf == CF_DIB || fmt.cf == CF_BITMAP {
         CLSID_PICTURE_DIB
@@ -750,7 +750,7 @@ priv fn dc_persist_static(
 pub fn ole_create_static_from_data(
     mut s: Ole32CoreState,
     a: Win64Args,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let source_va = a.arg(0u64)
     let iid_va = a.arg(1u64)
     let render = low_u32(a.arg(2u64))

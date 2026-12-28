@@ -85,6 +85,7 @@ pub fn info_add_ref(mut state: Oleaut32AState, lib_id: u64, index: u64, dual: bo
 pub fn info_release(mut state: Oleaut32AState, lib_id: u64, index: u64, dual: bool) -> u32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(lo) = state.libs.remove(lib_id) else { return 0u32 }
     if index >= lo.views.len() {
@@ -128,6 +129,7 @@ pub fn inspect_rpc_type_info(
 ) -> Option<Result<(TypeAttr, TypeAttr, LibAttr, Vec<u64>), i32>> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(pi) = state.published.lookup(info_va) else { return .None }
     let snap = match state.libs.get_view(pi.lib_id) {
@@ -237,7 +239,7 @@ pub fn info_func_position(
     index: u64,
     dual: bool,
     fidx: u32,
-) -> Option<(TypeEntry, u64)> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<(TypeEntry, u64)> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if info_effective_kind(state, lib_id, index, dual) != TKIND_DISPATCH {
         let .Some(lo) = state.libs.get_view(lib_id) else { return .None }
         if fidx < lo.lib.types[index].attr.funcs.to_u32() {
@@ -267,7 +269,7 @@ priv fn info_href_offset(
     index: u64,
     dual: bool,
     target: TypeEntry,
-) -> u32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> u32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if info_effective_kind(state, lib_id, index, dual) != TKIND_DISPATCH
         || (target.lib_id == lib_id && target.index == index)
     {
@@ -291,7 +293,7 @@ priv fn write_doc(
     desc_va: u64,
     ctx_va: u64,
     file_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !optional_writable(ctx_va, 4u64) { return E_INVALIDARG }
     let hr = write_texts(mut state, [
         (name_va, clone_opt_str(doc.name)),
@@ -321,6 +323,7 @@ pub fn create_comp_obj(mut state: Oleaut32AState, kind: CompKind) -> Result<u64,
 pub fn lib_query(mut state: Oleaut32AState, lib_id: u64, this_va: u64, iid_va: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let iid = match query_iid(iid_va, out_va) {
         .Ok(g) => g
@@ -345,6 +348,7 @@ pub fn lib_count(state: Oleaut32AState, lib_id: u64) -> u32 {
 pub fn lib_get_info(mut state: Oleaut32AState, lib_id: u64, index: u32, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     if index >= lib_count(state, lib_id) { return TYPE_E_ELEMENTNOTFOUND }
@@ -357,6 +361,7 @@ pub fn lib_get_info(mut state: Oleaut32AState, lib_id: u64, index: u32, out_va: 
 pub fn lib_get_kind(state: Oleaut32AState, lib_id: u64, index: u32, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 4u64, 1u64) { return E_INVALIDARG }
     let .Some(lo) = state.libs.get_view(lib_id) else { return E_INVALIDARG }
@@ -369,6 +374,7 @@ pub fn lib_get_kind(state: Oleaut32AState, lib_id: u64, index: u32, out_va: u64)
 pub fn lib_get_guid(mut state: Oleaut32AState, lib_id: u64, id_va: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 8u64, 1u64) || !readable(id_va, 16u64, 1u64) { return E_INVALIDARG }
     let g = rd_guid(id_va)
@@ -389,6 +395,7 @@ pub fn lib_get_guid(mut state: Oleaut32AState, lib_id: u64, id_va: u64, out_va: 
 pub fn lib_get_attr(mut state: Oleaut32AState, lib_id: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let .Some(lo) = state.libs.get_view(lib_id) else { return E_INVALIDARG }
@@ -403,6 +410,7 @@ pub fn lib_get_attr(mut state: Oleaut32AState, lib_id: u64, out_va: u64) -> i32 
 pub fn lib_get_comp(mut state: Oleaut32AState, lib_id: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let _ = lib_add_ref_id(mut state, lib_id)
@@ -420,7 +428,7 @@ pub fn lib_get_doc(
     desc_va: u64,
     ctx_va: u64,
     file_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let snap: Option<(Documentation, Option<str>)> = match state.libs.get_view(lib_id) {
         .Some(lo) => {
             if index < 0i32 {
@@ -443,6 +451,7 @@ pub fn lib_get_doc(
 pub fn lib_is_name(state: Oleaut32AState, lib_id: u64, name_va: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if !writable(out_va, 4u64, 1u64) || name_va == 0u64 { return E_INVALIDARG }
     let name = match guest_text(name_va) {
@@ -478,7 +487,7 @@ pub fn lib_find_name_inner(
     infos_va: u64,
     ids_va: u64,
     found_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !writable(found_va, 2u64, 1u64) || !readable(found_va, 2u64, 1u64) {
         return E_INVALIDARG
     }
@@ -527,7 +536,7 @@ pub fn info_query(
     this_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let iid = match query_iid(iid_va, out_va) {
         .Ok(g) => g
         .Err(hr) => return hr
@@ -547,7 +556,7 @@ pub fn info_get_attr(
     index: u64,
     dual: bool,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let eff = info_effective_kind(state, lib_id, index, dual)
     let snap = match state.libs.get_view(lib_id) {
@@ -606,7 +615,7 @@ pub fn info_get_comp(
     dual: bool,
     info_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let _ = info_add_ref(mut state, lib_id, index, dual)
     match create_comp_obj(mut state, .Info { info_va }) {
@@ -622,7 +631,7 @@ pub fn info_get_func(
     dual: bool,
     fidx: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let .Some((entry, pos)) = info_func_position(mut state, lib_id, index, dual, fidx) else {
         return TYPE_E_ELEMENTNOTFOUND
@@ -652,7 +661,7 @@ pub fn info_get_var(
     index: u64,
     vidx: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let snap = match state.libs.get_view(lib_id) {
         .Some(lo) => {
@@ -679,7 +688,7 @@ priv fn info_find_member_by_id(
     lib_id: u64,
     index: u64,
     id: i32,
-) -> Option<(u64, Member)> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<(u64, Member)> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let chain = collect_hierarchy(mut state, TypeEntry { lib_id, index })
     for ci in 0u64..chain.len() {
         let e = chain[ci]
@@ -703,7 +712,7 @@ pub fn info_get_names(
     names_va: u64,
     limit: u32,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let lim = limit.to_u64()
     if !writable(names_va, 8u64, lim) || !writable(count_va, 4u64, 1u64) { return E_INVALIDARG }
     wr_u32(count_va, 0u32)
@@ -733,7 +742,7 @@ pub fn info_get_ref(
     dual: bool,
     iidx: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 4u64, 1u64) { return E_INVALIDARG }
     let .Some(lo) = state.libs.get_view(lib_id) else { return E_INVALIDARG }
     let ty = lo.lib.types[index]
@@ -758,7 +767,7 @@ pub fn info_get_impl_flags(
     dual: bool,
     iidx: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 4u64, 1u64) { return E_INVALIDARG }
     let .Some(lo) = state.libs.get_view(lib_id) else { return E_INVALIDARG }
     let ty = lo.lib.types[index]
@@ -781,7 +790,7 @@ pub fn info_get_ids(
     names_va: u64,
     count: u32,
     ids_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let cnt = count.to_u64()
     if cnt == 0u64 || !readable(names_va, 8u64, cnt) || !writable(ids_va, 4u64, cnt) {
         return E_INVALIDARG
@@ -847,7 +856,7 @@ pub fn info_get_doc(
     desc_va: u64,
     ctx_va: u64,
     file_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let snap: Option<(Documentation, Option<str>)> = if id == -1i32 {
         match state.libs.get_view(lib_id) {
             .Some(lo) => .Some((clone_doc(lo.lib.types[index].doc), clone_opt_str(lo.lib.help_file)))
@@ -900,7 +909,7 @@ pub fn info_get_dll_entry(
     dll_va: u64,
     name_va: u64,
     ord_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !optional_writable(dll_va, 8u64) || !optional_writable(name_va, 8u64) || !optional_writable(ord_va, 2u64) {
         return E_INVALIDARG
     }
@@ -924,7 +933,7 @@ pub fn info_get_ref_info(
     dual: bool,
     href: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     let eff = info_effective_kind(state, lib_id, index, dual)
     let is_dual_type = match state.libs.get_view(lib_id) {
@@ -970,7 +979,7 @@ pub fn info_address_of_member(
     id: i32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     wr_u64(out_va, 0u64)
     let (dll_opt, entry_opt, ordinal) = match info_find_dll_entry(state, lib_id, index, dual, id, flags) {
@@ -1012,7 +1021,7 @@ pub fn info_create_instance(
     outer_va: u64,
     iid_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) || !readable(iid_va, 16u64, 1u64) { return E_INVALIDARG }
     let iid = rd_guid(iid_va)
     wr_u64(out_va, 0u64)
@@ -1057,7 +1066,7 @@ pub fn info_get_mops(
     index: u64,
     id: i32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !writable(out_va, 8u64, 1u64) { return E_INVALIDARG }
     wr_u64(out_va, 0u64)
     let chain = collect_hierarchy(mut state, TypeEntry { lib_id, index })
@@ -1099,7 +1108,7 @@ pub fn info_get_parent(
     index: u64,
     out_va: u64,
     index_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !optional_writable(out_va, 8u64) || !optional_writable(index_va, 4u64) { return E_INVALIDARG }
     if index_va != 0u64 { wr_u32(index_va, low_u32(index)) }
     if out_va != 0u64 {
@@ -1126,6 +1135,7 @@ pub fn comp_add_ref(mut state: Oleaut32AState, id: u64) -> u32 {
 pub fn comp_release(mut state: Oleaut32AState, id: u64) -> u32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(c) = state.comps.remove(id) else { return 0u32 }
     if c.refs > 1u32 {
@@ -1152,6 +1162,7 @@ pub fn comp_release(mut state: Oleaut32AState, id: u64) -> u32 needs {
 pub fn comp_query(mut state: Oleaut32AState, id: u64, iid_va: u64, out_va: u64) -> i32 needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let iid = match query_iid(iid_va, out_va) {
         .Ok(g) => g
@@ -1183,7 +1194,7 @@ pub fn comp_bind_type(
     name_va: u64,
     out_va: u64,
     comp_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let .Some(c) = state.comps.lookup(id) else { return E_INVALIDARG }
     let lib_scope = match c.kind {
         .Library { .. } | .LiveLib { .. } => true
@@ -1226,6 +1237,7 @@ pub fn comp_bind_type(
 
 priv fn implicit_app_object(mut state: Oleaut32AState, href: u32) -> Result<u64, i32> needs {
     port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo,
 } {
     let db = desc_builder_new(0u32)
     let inner = match desc_builder_block(mut state, mut db, TYPEDESC_SIZE) {
@@ -1258,7 +1270,7 @@ pub fn bind_member(
     name: str,
     flags: u16,
     implicit: bool,
-) -> Result<Option<(u64, u32, u64)>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<Option<(u64, u32, u64)>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let disp = info_effective_kind(state, lib_id, index, dual) == TKIND_DISPATCH
     let chain = collect_hierarchy(mut state, TypeEntry { lib_id, index })
     let found: Option<(TypeEntry, u64, bool)> = .None
@@ -1342,7 +1354,7 @@ pub fn bind_library(
     builder_id: u64,
     name: str,
     flags: u16,
-) -> Result<(u64, u32, u64), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(u64, u32, u64), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let entries: Vec<(u64, u32, u16, u32, Option<str>)> = []
     match state.libs.get_view(lib_id) {
         .Some(lo) => {
@@ -1390,7 +1402,7 @@ pub fn comp_bind(
     out_va: u64,
     kind_va: u64,
     binding_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 || !writable(out_va, 8u64, 1u64) || !writable(kind_va, 4u64, 1u64)
         || !writable(binding_va, 8u64, 1u64)
     {

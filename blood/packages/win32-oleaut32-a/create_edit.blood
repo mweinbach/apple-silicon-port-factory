@@ -12,6 +12,7 @@ namespace win32_oleaut32_a
 pub fn builder_identifier(va: u64) -> Result<str, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let name = match guest_text(va) {
         .Ok(s) => move s
@@ -283,7 +284,7 @@ priv fn builder_set_custom_subj(
     subj: Subject,
     id: port_bytes.Guid,
     variant_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if lib_check_subject(b.draft.image, subj) is .Err(e) { return .Err(e) }
     if subj is .Implemented { ti, .. } {
         if b.draft.image.types[ti].attr.kind != TKIND_COCLASS {
@@ -318,7 +319,7 @@ priv fn finish_builder_edit(
     builder_id: u64,
     move b: BuilderObj,
     res: Result<(), i32>,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let old_rev = b.revision_lib_va
     b.revision_lib_va = 0u64
     state.builders.insert(builder_id, move b)
@@ -338,6 +339,7 @@ priv fn finish_builder_edit(
 priv fn parent_library(mut state: Oleaut32AState, info_va: u64) -> Result<(u64, u32), i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(buf) = heap_alloc(mut state, 16u64, true) else { return .Err(E_OUTOFMEMORY) }
     wr_u32(buf + 8u64, NIL_U32)
@@ -369,7 +371,7 @@ priv fn read_external_import(
     info_va: u64,
     container_va: u64,
     index: u32,
-) -> Result<(ExternalImport, u64), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(ExternalImport, u64), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let attr = match read_com_lib_attr(mut state, container_va) {
         .Ok(a) => a
         .Err(e) => return .Err(e)
@@ -472,7 +474,7 @@ priv fn builder_add_reference(
     href: u32,
     info_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if !readable(info_va, 8u64, 1u64) || !writable(out_va, 4u64, 1u64) {
         return E_INVALIDARG
     }
@@ -589,7 +591,7 @@ priv fn builder_set_type_flags(
     builder_id: u64,
     href: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if (flags & TYPEFLAG_FDUAL.to_u32()) != 0u32 {
         let need_disp = match state.builders.get_view(builder_id) {
             .Some(b) => b.draft.image.dispatch_ref == NIL_U32
@@ -644,7 +646,7 @@ priv fn builder_delete_type(
     mut state: Oleaut32AState,
     builder_id: u64,
     name_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let name = match builder_identifier(name_va) {
         .Ok(s) => move s
         .Err(hr) => return hr
@@ -703,7 +705,7 @@ pub fn create_lib_dispatch(
     builder_id: u64,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if slot == 0u64 {
         return .Some(hr_to_rax(builder_query(mut state, builder_id, .None, a.rdx, a.r8)))
     }
@@ -796,6 +798,7 @@ pub fn create_lib_dispatch(
 priv fn cinfo_edit_set_name(mut lib: Library, i: u64, name_va: u64) -> Result<(), i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let name = match builder_identifier(name_va) {
         .Ok(n) => move n
@@ -830,6 +833,7 @@ priv fn cinfo_edit_set_guid(mut lib: Library, i: u64, id: port_bytes.Guid) -> Re
 priv fn cinfo_edit_add_func(mut lib: Library, i: u64, index: u32, fn_va: u64) -> Result<(), i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let attr = lib.types[i].attr
     if index > attr.funcs.to_u32() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
@@ -851,6 +855,7 @@ priv fn cinfo_edit_add_func(mut lib: Library, i: u64, index: u32, fn_va: u64) ->
 priv fn cinfo_edit_add_var(mut lib: Library, i: u64, index: u32, var_va: u64) -> Result<(), i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let attr = lib.types[i].attr
     if index > attr.vars.to_u32() { return .Err(TYPE_E_ELEMENTNOTFOUND) }
@@ -908,7 +913,7 @@ priv fn cinfo_edit_set_func_names(
     index: u32,
     names_va: u64,
     count: u32,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let idx = index.to_u64()
     if idx >= lib.types[i].attr.funcs.to_u64() || count == 0u32 {
         return .Err(TYPE_E_ELEMENTNOTFOUND)
@@ -971,7 +976,7 @@ priv fn cinfo_edit_set_entry(
     index: u32,
     dll_va: u64,
     proc_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if lib.types[i].attr.kind != TKIND_MODULE { return .Err(TYPE_E_BADMODULEKIND) }
     let dll = match guest_text(dll_va) {
         .Ok(s) => move s
@@ -1009,7 +1014,7 @@ priv fn cinfo_edit_set_mops(
     i: u64,
     index: u32,
     value_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let subj: Subject = .Function { ti: i, fi: index.to_u64() }
     if lib_check_subject(lib, subj) is .Err(e) { return .Err(e) }
     let mops: Option<Vec<u8>> = if value_va == 0u64 {
@@ -1033,7 +1038,7 @@ priv fn cinfo_edit_body(
     i: u64,
     slot: u64,
     a: Win64Args,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     match slot {
         3u64 => cinfo_edit_set_guid(mut b.draft.image, i, rd_guid(a.rdx))
         5u64 => match guest_text(a.rdx) {
@@ -1232,7 +1237,7 @@ pub fn create_info_dispatch(
     href: u32,
     slot: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if slot >= VT_CINFO_COUNT { return .None }
     if slot == 0u64 {
         return .Some(hr_to_rax(builder_query(mut state, builder_id, .Some(href), a.rdx, a.r8)))

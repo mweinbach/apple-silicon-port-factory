@@ -24,11 +24,12 @@ priv const COLOR_MENUBAR: i32 = 30i32
 // ---------------------------------------------------------------------------
 
 priv fn font_alloc_obj(mut state: Oleaut32BState, move entry: FontEntry) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut state) { return 0u64 }
     let .Ok(obj) = (try state.heap.alloc(0u32, 8u64)) else { return 0u64 }
-    port_guest_mem.GuestMemSys.wr_u64(obj, state.vtables.font)
+    wr_u64_raw(obj, state.vtables.font)
     state.fonts.insert(obj, move entry)
     obj
 }
@@ -57,7 +58,7 @@ priv fn font_release(mut state: Oleaut32BState, this: u64) -> u32 needs {
 
 priv fn font_qi(
     mut state: Oleaut32BState, this: u64, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if this == 0u64 || !state.fonts.contains(this) { return E_INVALIDARG }
@@ -70,7 +71,7 @@ priv fn font_qi(
     if iid == IID_IDISPATCH || iid == IID_IFONT_DISP {
         let .Ok(disp) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
         let _ = font_add_ref(mut state, this)
-        port_guest_mem.GuestMemSys.wr_u64(disp, state.vtables.fontdisp)
+        wr_u64_raw(disp, state.vtables.fontdisp)
         state.font_disps.insert(disp, TearOffEntry { refs: 1u32, owner_va: this })
         let _ = guest_wr_u64(ppv_va, disp)
         return S_OK
@@ -79,7 +80,8 @@ priv fn font_qi(
 }
 
 priv fn dispatch_olepro_disp_tail(slot: u64, a: Win64Args) -> Oleaut32BOutcome needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if slot == 3u64 {
         if a.rdx == 0u64 { return res_i32(E_POINTER) }
@@ -94,7 +96,7 @@ priv fn dispatch_olepro_disp_tail(slot: u64, a: Win64Args) -> Oleaut32BOutcome n
 
 priv fn dispatch_font_disp(
     mut state: Oleaut32BState, slot: u64, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => {
@@ -133,7 +135,7 @@ priv fn dispatch_font_disp(
 
 priv fn font_is_equal(
     mut state: Oleaut32BState, this: u64, other: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if this == 0u64 || other == 0u64 { return E_POINTER }
     let .Some(e) = state.fonts.get_cloned(this) else { return E_POINTER }
     let .Ok(sc) = (try state.heap.alloc(0u32, 48u64)) else { return E_OUTOFMEMORY }
@@ -145,13 +147,13 @@ priv fn font_is_equal(
     let _ = com_call_hr(mut state, other, 13u64, [sc + 24u64])
     let _ = com_call_hr(mut state, other, 15u64, [sc + 28u64])
     let _ = com_call_hr(mut state, other, 17u64, [sc + 30u64])
-    let o_name_p = port_guest_mem.GuestMemSys.rd_u64(sc)
-    let o_size = port_guest_mem.GuestMemSys.rd_u64(sc + 8u64).cast_signed()
-    let o_italic = port_guest_mem.GuestMemSys.rd_u32(sc + 16u64) != 0u32
-    let o_under = port_guest_mem.GuestMemSys.rd_u32(sc + 20u64) != 0u32
-    let o_strike = port_guest_mem.GuestMemSys.rd_u32(sc + 24u64) != 0u32
-    let o_weight = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc + 28u64))
-    let o_charset = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(sc + 30u64))
+    let o_name_p = rd_u64_raw(sc)
+    let o_size = rd_u64_raw(sc + 8u64).cast_signed()
+    let o_italic = rd_u32_raw(sc + 16u64) != 0u32
+    let o_under = rd_u32_raw(sc + 20u64) != 0u32
+    let o_strike = rd_u32_raw(sc + 24u64) != 0u32
+    let o_weight = u16_to_i16(rd_u16_raw(sc + 28u64))
+    let o_charset = u16_to_i16(rd_u16_raw(sc + 30u64))
     free_scratch(mut state, sc)
     let o_name = if o_name_p == 0u64 {
         ""
@@ -173,7 +175,7 @@ priv fn font_is_equal(
 
 priv fn dispatch_font(
     mut state: Oleaut32BState, slot: u64, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => res_i32(font_qi(mut state, this, a.rdx, a.r8))
@@ -311,7 +313,7 @@ priv fn dispatch_font(
 
 pub fn ole_create_font_indirect(
     mut state: Oleaut32BState, desc_va: u64, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let entry = if desc_va == 0u64 {
@@ -429,11 +431,12 @@ priv fn parse_image_header(raw: [u8]) -> Option<(i16, i32, i32)> {
 }
 
 priv fn pic_alloc_obj(mut state: Oleaut32BState, move entry: PictureEntry) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if !ensure_vtables(mut state) { return 0u64 }
     let .Ok(obj) = (try state.heap.alloc(0u32, 8u64)) else { return 0u64 }
-    port_guest_mem.GuestMemSys.wr_u64(obj, state.vtables.pic)
+    wr_u64_raw(obj, state.vtables.pic)
     state.pictures.insert(obj, move entry)
     obj
 }
@@ -462,7 +465,7 @@ priv fn pic_release(mut state: Oleaut32BState, this: u64) -> u32 needs {
 
 priv fn pic_qi(
     mut state: Oleaut32BState, this: u64, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if this == 0u64 || !state.pictures.contains(this) { return E_INVALIDARG }
@@ -475,7 +478,7 @@ priv fn pic_qi(
     if iid == IID_IDISPATCH || iid == IID_IPICTURE_DISP {
         let .Ok(disp) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
         let _ = pic_add_ref(mut state, this)
-        port_guest_mem.GuestMemSys.wr_u64(disp, state.vtables.picdisp)
+        wr_u64_raw(disp, state.vtables.picdisp)
         state.pic_disps.insert(disp, TearOffEntry { refs: 1u32, owner_va: this })
         let _ = guest_wr_u64(ppv_va, disp)
         return S_OK
@@ -483,7 +486,7 @@ priv fn pic_qi(
     if iid == IID_IPERSIST || iid == IID_IPERSIST_STREAM {
         let .Ok(ps) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
         let _ = pic_add_ref(mut state, this)
-        port_guest_mem.GuestMemSys.wr_u64(ps, state.vtables.picps)
+        wr_u64_raw(ps, state.vtables.picps)
         state.pic_persists.insert(ps, TearOffEntry { refs: 1u32, owner_va: this })
         let _ = guest_wr_u64(ppv_va, ps)
         return S_OK
@@ -493,7 +496,7 @@ priv fn pic_qi(
 
 priv fn pic_read_stream(
     mut state: Oleaut32BState, stm_va: u64, max_bytes: u64, reject_over: bool
-) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let .Ok(buf) = (try state.heap.alloc(0u32, 4104u64)) else { return .Err(E_OUTOFMEMORY) }
     let data: Vec<u8> = Vec.new()
     while reject_over || data.len() < max_bytes {
@@ -503,17 +506,17 @@ priv fn pic_read_stream(
             let rem = max_bytes - data.len()
             if rem < 4096u64 { rem } else { 4096u64 }
         }
-        port_guest_mem.GuestMemSys.wr_u32(buf + 4096u64, 0u32)
+        wr_u32_raw(buf + 4096u64, 0u32)
         let hr = com_call_hr(mut state, stm_va, 3u64, [buf, want, buf + 4096u64])
         if hr < 0i32 {
             free_scratch(mut state, buf)
             return .Err(hr)
         }
-        let nread = port_guest_mem.GuestMemSys.rd_u32(buf + 4096u64).to_u64()
+        let nread = rd_u32_raw(buf + 4096u64).to_u64()
         let got = if nread < want { nread } else { want }
         if got == 0u64 { break }
         for i in 0u64..got {
-            data.push(port_guest_mem.GuestMemSys.rd_u8(buf + i))
+            data.push(rd_u8_raw(buf + i))
         }
         if data.len() > PIC_MAX_BYTES {
             free_scratch(mut state, buf)
@@ -526,20 +529,20 @@ priv fn pic_read_stream(
 
 priv fn pic_write_stream(
     mut state: Oleaut32BState, stm_va: u64, bytes: [u8]
-) -> (i32, u32) needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> (i32, u32) needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if bytes.is_empty() { return (S_OK, 0u32) }
     let .Ok(buf) = (try state.heap.alloc(0u32, bytes.len() + 8u64)) else { return (E_OUTOFMEMORY, 0u32) }
     let _ = guest_write_slice(buf, bytes)
-    port_guest_mem.GuestMemSys.wr_u32(buf + bytes.len(), 0u32)
+    wr_u32_raw(buf + bytes.len(), 0u32)
     let hr = com_call_hr(mut state, stm_va, 4u64, [buf, bytes.len(), buf + bytes.len()])
-    let written = port_guest_mem.GuestMemSys.rd_u32(buf + bytes.len())
+    let written = rd_u32_raw(buf + bytes.len())
     free_scratch(mut state, buf)
     (hr, written)
 }
 
 priv fn dispatch_pic_disp(
     mut state: Oleaut32BState, slot: u64, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => {
@@ -577,7 +580,7 @@ priv fn dispatch_pic_disp(
 
 priv fn dispatch_pic_ps(
     mut state: Oleaut32BState, slot: u64, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => {
@@ -661,7 +664,7 @@ priv fn dispatch_pic_ps(
 
 priv fn dispatch_pic(
     mut state: Oleaut32BState, slot: u64, a: Win64Args
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let this = a.rcx
     match slot {
         0u64 => res_i32(pic_qi(mut state, this, a.rdx, a.r8))
@@ -755,7 +758,7 @@ priv fn dispatch_pic(
 
 pub fn ole_create_picture_indirect(
     mut state: Oleaut32BState, desc_va: u64, riid_va: u64, _f_own: i32, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     let ptype = PICTYPE_UNINITIALIZED
@@ -807,7 +810,7 @@ pub fn ole_create_picture_indirect(
 
 pub fn ole_load_picture(
     mut state: Oleaut32BState, stm_va: u64, l_size: i32, f_runmode: i32, riid_va: u64, ppv_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if ppv_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u64(ppv_va, 0u64)
     if stm_va == 0u64 { return E_POINTER }
@@ -841,7 +844,7 @@ pub fn ole_icon_to_cursor(_hinst: u64, hicon: u64) -> u64 needs { Oleaut32BHost 
 
 pub fn ole_translate_color(
     clr: u32, hpal: u64, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let hi = ((clr >> 24u32) & 0xFFu32).to_u8()
     let translated: u32 = if hi == 0u8 {
         if hpal != 0u64 { 0x0200_0000u32 | (clr & 0x00FF_FFFFu32) } else { clr }

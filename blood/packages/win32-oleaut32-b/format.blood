@@ -15,7 +15,7 @@ priv fn fmt_convert_to_bstr(
     in_va: u64,
     lcid: u32,
     flags: u16,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let tmp = alloc_var_buf(mut state)
     if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = variant_change_type_ex(mut state, tmp, in_va, lcid, flags, VT_BSTR)
@@ -28,7 +28,7 @@ priv fn fmt_text_input(
     mut state: Oleaut32BState,
     in_va: u64,
     lcid: u32,
-) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let bstr = match fmt_convert_to_bstr(mut state, in_va, lcid, 4u16) {
         .Ok(b) => b
         .Err(hr) => return .Err(hr)
@@ -380,7 +380,7 @@ priv fn fmt_calendar_date(
     loc: ResolvedLocale,
     date: [u16; 9],
     short: bool,
-) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let picture = if short {
         locale_value(loc, 0x1Fu32, "M/d/yyyy")
     } else {
@@ -436,7 +436,7 @@ priv fn fmt_date_input(
     vt: u16,
     lcid: u32,
     flags: u32,
-) -> Result<f64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<f64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let tmp = alloc_var_buf(mut state)
     if tmp == 0u64 { return .Err(E_OUTOFMEMORY) }
     let hr = variant_change_type_ex(mut state, tmp, in_va, lcid, (flags & 8u32).to_u16(), VT_DATE)
@@ -462,7 +462,7 @@ priv fn fmt_render_date(
     serial: f64,
     empty: bool,
     loc: ResolvedLocale,
-) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let want: u64 = if empty { 1u64 } else { 0u64 }
     let .Ok(sidx) = fmt_pick_section_idx(spec, want) else { return .Err(E_INVALIDARG) }
     let date = match unpack_date(serial) {
@@ -575,7 +575,7 @@ priv fn fmt_render(
     spec: FmtSpec,
     flags: u32,
     lcid: u32,
-) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<Vec<u16>, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let loc = match automation_locale(mut state, lcid) {
         .Ok(v) => v
         .Err(hr) => return .Err(hr)
@@ -646,7 +646,7 @@ priv fn fmt_from_tokens(
     flags: u32,
     out_va: u64,
     lcid: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let vt = guest_rd_u16(in_va) ?? 0u16
     if vt == VT_NULL { return S_OK }
     if !fmt_is_general_tokens(tokens) {
@@ -687,14 +687,14 @@ pub fn var_format_from_tokens(
     flags: u32,
     out_va: u64,
     lcid: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     if !readable_scalar_variant(in_va) || tok_va == 0u64 || !is_accessible(tok_va, 1u64, false) {
         return E_INVALIDARG
     }
     if (guest_rd_u16(in_va) ?? 0u16) == VT_NULL { return S_OK }
-    let first = port_guest_mem.GuestMemSys.rd_u8(tok_va).to_u64()
+    let first = rd_u8_raw(tok_va).to_u64()
     let len = if first == 0u64 { 1u64 } else { first }
     if !is_accessible(tok_va, len, false) { return E_INVALIDARG }
     let .Some(bytes) = guest_read_vec(tok_va, len) else { return E_INVALIDARG }
@@ -714,7 +714,7 @@ pub fn var_format(
     first_week: i32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || !is_accessible(out_va, 8u64, true) { return E_INVALIDARG }
     let _ = guest_wr_u64(out_va, 0u64)
     if !readable_scalar_variant(in_va) { return E_INVALIDARG }
@@ -735,7 +735,7 @@ pub fn var_format_date_time(
     which: i32,
     flags: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !readable_scalar_variant(in_va) || out_va == 0u64 || !is_accessible(out_va, 8u64, true) {
         return E_INVALIDARG
     }
@@ -762,7 +762,7 @@ priv fn fmt_nls_numeric(
     grouping: i32,
     out_va: u64,
     style: u8, // 0=Number, 1=Percent, 2=Currency
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !readable_scalar_variant(in_va)
         || out_va == 0u64
         || !is_accessible(out_va, 8u64, true)
@@ -844,18 +844,18 @@ priv fn fmt_nls_numeric(
 
 pub fn var_format_number(
     mut state: Oleaut32BState, in_va: u64, d: i32, l: i32, p: i32, g: i32, _f: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     fmt_nls_numeric(mut state, in_va, d, l, p, g, out_va, 0u8)
 }
 
 pub fn var_format_percent(
     mut state: Oleaut32BState, in_va: u64, d: i32, l: i32, p: i32, g: i32, _f: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     fmt_nls_numeric(mut state, in_va, d, l, p, g, out_va, 1u8)
 }
 
 pub fn var_format_currency(
     mut state: Oleaut32BState, in_va: u64, d: i32, l: i32, p: i32, g: i32, _f: u32, out_va: u64
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     fmt_nls_numeric(mut state, in_va, d, l, p, g, out_va, 2u8)
 }

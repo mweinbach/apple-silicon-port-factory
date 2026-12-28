@@ -35,13 +35,13 @@ priv fn coll_width(vt: u16) -> Result<u64, i32> {
     }
 }
 
-priv fn array_count(psa: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+priv fn array_count(psa: u64) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if psa == 0u64 || PropsysBHost.safe_array_get_dim(psa) != 1u32 { return 0u32 }
     if !readable_ptr(psa + 24u64, 4u64) { return 0u32 }
     guest_rd_u32(psa + 24u64)
 }
 
-priv fn element_count(value_va: u64, form: u32) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+priv fn element_count(value_va: u64, form: u32) -> u32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 || !readable_ptr(value_va, 24u64) { return 0u32 }
     let vt = pv_vt(value_va)
     if vt == VT_EMPTY || vt == VT_NULL { return 0u32 }
@@ -68,7 +68,7 @@ priv fn values_read(
     form: u32,
     expected: u16,
     scalar_allowed: bool,
-) -> Result<ValuesView, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<ValuesView, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return .Err(E_INVALIDARG) }
     if !readable_ptr(value_va, 24u64) { return .Err(E_POINTER) }
     let vt = pv_vt(value_va)
@@ -126,7 +126,7 @@ priv fn values_read(
 priv fn values_at(
     v: ValuesView,
     index: u32,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if index >= v.count { return .Err(E_INVALIDARG) }
     let idx: u64 = if v.vt == VT_BSTR && v.array != 0u64 {
         if !readable_ptr(v.array + 28u64, 4u64) { return .Err(E_POINTER) }
@@ -148,7 +148,7 @@ priv fn unpack_values(
     data_va: u64,
     count: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return S_OK }
     if out_va == 0u64 { return E_INVALIDARG }
     let n = count.to_u64()
@@ -190,7 +190,7 @@ priv fn coll_get_elem(
     vt: u16,
     index: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if vt == VT_LPWSTR || vt == VT_BSTR {
         write_null_out(out_va)
@@ -215,7 +215,7 @@ priv fn coll_extract(
     out_va: u64,
     capacity: u32,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if count_va == 0u64 { return E_INVALIDARG }
     if !writable_ptr(count_va, 4u64) { return E_POINTER }
     guest_wr_u32(count_va, 0u32)
@@ -244,7 +244,7 @@ priv fn coll_extract_alloc(
     out_elem_size: u32,
     out_va: u64,
     count_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     write_null_out(out_va)
     if count_va == 0u64 { return E_INVALIDARG }
     if !writable_ptr(count_va, 4u64) { return E_POINTER }
@@ -283,7 +283,7 @@ pub fn variant_to_buffer(
     value_va: u64,
     out_va: u64,
     bytes: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if bytes != 0u32 && out_va == 0u64 { return E_INVALIDARG }
     let v = match values_read(value_va, FORM_AUTOMATION, VT_UI1, false) {
         .Ok(r) => r
@@ -304,7 +304,7 @@ priv fn scalar_copy(
     vt: u16,
     item_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if vt == VT_VARIANT {
         let inner = pv_vt(item_va)
         if inner == VT_VARIANT || (inner & (VT_BYREF | VT_ARRAY | VT_VECTOR | VT_RESERVED)) != 0u16 {
@@ -339,7 +339,7 @@ priv fn init_element(
     form: u32,
     index: u32,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || value_va == out_va { return E_INVALIDARG }
     if !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
@@ -366,7 +366,7 @@ priv fn init_element_copy(
     form: u32,
     src_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if vt == VT_VARIANT && form == FORM_AUTOMATION {
         return PropsysBHost.variant_copy(out_va, src_va)
     }
@@ -400,7 +400,7 @@ priv fn pack_values(
     count: u32,
     data_va: u64,
     bytes: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if count == 0u32 { return S_OK }
     if data_va == 0u64 { return E_OUTOFMEMORY }
     if src_va == 0u64 {
@@ -459,7 +459,7 @@ priv fn coll_init_array(
     count: u32,
     vt: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
@@ -481,7 +481,7 @@ priv fn coll_init_vector(
     count: u32,
     vt: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
@@ -517,7 +517,7 @@ pub fn init_prop_variant_from_string_as_vector(
     mut state: PropsysBState,
     src_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_INVALIDARG }
     if !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
@@ -571,7 +571,7 @@ pub fn init_prop_variant_vector_from_prop_variant(
     mut state: PropsysBState,
     value_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 || value_va == out_va { return E_INVALIDARG }
     if !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
@@ -607,7 +607,7 @@ pub fn collections_single(
     mut state: PropsysBState,
     value_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     if !readable_ptr(value_va, 24u64) || !writable_ptr(out_va, 24u64) { return E_POINTER }
     pv_init(out_va)
@@ -632,7 +632,7 @@ pub fn collections_change_type(
     flags: i32,
     target: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let source = pv_vt(src_va)
     let source_base = source & VT_TYPEMASK
     let result_base = target & VT_TYPEMASK
@@ -684,7 +684,7 @@ priv fn change_type_body(
     target_form: u16,
     result_base: u16,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let count: u32 = match src_vals {
         .Some(v) => v.count
         .None => 1u32
@@ -775,7 +775,7 @@ pub fn collections_compare(
     right_va: u64,
     unit: i32,
     flags: i32,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let base = pv_vt(left_va) & VT_TYPEMASK
     let .Ok(a) = values_read(left_va, FORM_PROPERTY, base, false) else { return -1i32 }
     let b = match values_read(right_va, FORM_PROPERTY, base, false) {
@@ -830,7 +830,7 @@ pub fn collections_format_collection(
     mut state: PropsysBState,
     value_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let base = pv_vt(value_va) & VT_TYPEMASK
     let v = match values_read(value_va, FORM_PROPERTY, base, false) {
         .Ok(r) => r

@@ -38,6 +38,7 @@ pub fn encode_rollback(mut lib: Library, cp: EncodeCheckpoint) {
 
 pub fn encode_check(addr: u64, elem_size: u64, count: u64) -> Result<(), i32> needs {
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let .Some(bytes) = mul_u64(elem_size, count) else { return .Err(E_INVALIDARG) }
     if addr == 0u64 || !check_access(addr, bytes, false) {
@@ -69,7 +70,7 @@ priv fn encode_descriptor_inner(
     mut lib: Library,
     desc: TypeDesc,
     depth: u32,
-) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if depth > 32u32 { return .Err(TYPE_E_CIRCULARTYPE) }
     let vt = desc.vt.to_u32()
     if vt == 26u32 || vt == 27u32 {
@@ -147,6 +148,7 @@ priv fn encode_descriptor_inner(
 pub fn encode_descriptor_checked(mut lib: Library, desc: TypeDesc) -> Result<u32, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let cp = encode_checkpoint(lib)
     let res = encode_descriptor_inner(mut lib, desc, 0u32)
@@ -165,6 +167,7 @@ priv fn is_inline_int_vt(vt: u16) -> bool {
 priv fn encode_variant_inner(mut lib: Library, value_va: u64) -> Result<u32, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     if encode_check(value_va, 1u64, VARIANT_SIZE) is .Err(e) { return .Err(e) }
     let vt = rd_u16(value_va)
@@ -230,6 +233,7 @@ priv fn encode_variant_inner(mut lib: Library, value_va: u64) -> Result<u32, i32
 pub fn encode_variant_checked(mut lib: Library, value_va: u64) -> Result<u32, i32> needs {
     port_guest_mem.GuestMemSys,
     Oleaut32AHost,
+    win32_rt_base.GuestIo,
 } {
     let cp = encode_checkpoint(lib)
     let res = encode_variant_inner(mut lib, value_va)
@@ -243,7 +247,7 @@ priv fn encode_function_inner(
     mut lib: Library,
     kind: u32,
     source_va: u64,
-) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if encode_check(source_va, FUNCDESC_SIZE, 1u64) is .Err(e) { return .Err(e) }
     let desc = rd_func_desc(source_va)
     let width: u16 = if lib.attr.syskind == SYS_WIN64 { 8u16 } else { 4u16 }
@@ -343,7 +347,7 @@ pub fn encode_function_checked(
     mut lib: Library,
     kind: u32,
     source_va: u64,
-) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let cp = encode_checkpoint(lib)
     let res = encode_function_inner(mut lib, kind, source_va)
     if res.is_err() {
@@ -356,7 +360,7 @@ priv fn encode_variable_inner(
     mut lib: Library,
     kind: u32,
     source_va: u64,
-) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     if encode_check(source_va, VARDESC_SIZE, 1u64) is .Err(e) { return .Err(e) }
     let desc = rd_var_desc(source_va)
     let value: u32 = if ((kind == TKIND_RECORD || kind == TKIND_UNION) && desc.kind == 0u32)
@@ -402,7 +406,7 @@ pub fn encode_variable_checked(
     mut lib: Library,
     kind: u32,
     source_va: u64,
-) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost } {
+) -> Result<(Member, Attached), i32> needs { port_guest_mem.GuestMemSys, Oleaut32AHost, win32_rt_base.GuestIo } {
     let cp = encode_checkpoint(lib)
     let res = encode_variable_inner(mut lib, kind, source_va)
     if res.is_err() {

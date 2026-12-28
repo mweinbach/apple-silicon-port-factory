@@ -255,7 +255,7 @@ priv fn dispatch_id_part0(
     mut state: PropsysBState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => { get_proxy_dll_info(state, a.rcx, a.rdx); .Some(0u64) }
         1u32 => .Some(hr_ret(coll_init_vector(mut state, a.rcx, low_u32(a.rdx), VT_BOOL, a.r8)))
@@ -317,7 +317,7 @@ priv fn dispatch_id_part1(
     mut state: PropsysBState,
     id: u32,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     match id {
         48u32 => .Some(hr_ret(coll_extract_alloc(mut state, a.rcx, FORM_PROPERTY, VT_I4, 4u32, a.rdx, a.r8)))
         49u32 => .Some(hr_ret(coll_extract(mut state, a.rcx, FORM_PROPERTY, VT_I8, a.rdx, low_u32(a.r8), a.r9)))
@@ -370,16 +370,27 @@ priv fn dispatch_id_part1(
     }
 }
 
+/// Dispatch an export slot ID (`0..EXPORT_COUNT`) with active `PropsysBHost` and `GuestIo`.
+pub fn dispatch_by_id_with_host_io(
+    mut state: PropsysBState,
+    id: u32,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    if id < 48u32 { dispatch_id_part0(mut state, id, a) }
+    else if id.to_u64() < EXPORT_COUNT { dispatch_id_part1(mut state, id, a) }
+    else { .None }
+}
+
 /// Dispatch an export slot ID (`0..EXPORT_COUNT`) with active `PropsysBHost`.
 pub fn dispatch_by_id_with_host(
     mut state: PropsysBState,
     id: u32,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
-    if state.destroyed { return .None }
-    if id < 48u32 { dispatch_id_part0(mut state, id, a) }
-    else if id.to_u64() < EXPORT_COUNT { dispatch_id_part1(mut state, id, a) }
-    else { .None }
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +401,7 @@ priv fn dispatch_vtable_slot_args(
     mut state: PropsysBState,
     vslot: u32,
     a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     let s = vslot.to_u64()
     if s < VT_ADP_STORE_BASE { return .Some(dispatch_from_sets(mut state, s - VT_SETS_STORE_BASE, a0, a1, a2)) }
@@ -434,17 +445,17 @@ priv fn dispatch_vtable_slot_args(
 // ---------------------------------------------------------------------------
 
 /// Dispatch an export or synthetic COM vtable VA relative to `(base, stride)`
-/// with active `PropsysBHost`.
-pub fn dispatch_va_at_with_host(
+/// with active `PropsysBHost` and `GuestIo`.
+pub fn dispatch_va_at_with_host_io(
     mut state: PropsysBState,
     base: u64,
     stride: u64,
     va: u64,
     a: Win64Args,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if state.destroyed { return .None }
     if export_id_from_va_at(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a)
+        return dispatch_by_id_with_host_io(mut state, id, a)
     }
     if vtable_slot_from_va_at(base, stride, va) is .Some(vslot) {
         return dispatch_vtable_slot_args(
@@ -463,6 +474,20 @@ pub fn dispatch_va_at_with_host(
     .None
 }
 
+/// Dispatch an export or synthetic COM vtable VA relative to `(base, stride)`
+/// with active `PropsysBHost`.
+pub fn dispatch_va_at_with_host(
+    mut state: PropsysBState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_at_with_host_io(mut state, base, stride, va, a)
+    }
+}
+
 /// Dispatch an export or synthetic COM vtable VA at `(base, stride)` using
 /// fail-closed `PropsysBHost.Unavailable`.
 pub fn dispatch_va_at(
@@ -477,13 +502,24 @@ pub fn dispatch_va_at(
     }
 }
 
+/// Dispatch an export or synthetic COM vtable VA in the default band with active `PropsysBHost` and `GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: PropsysBState,
+    va: u64,
+    a: Win64Args,
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
+    dispatch_va_at_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+}
+
 /// Dispatch an export or synthetic COM vtable VA in the default band with active `PropsysBHost`.
 pub fn dispatch_va_with_host(
     mut state: PropsysBState,
     va: u64,
     a: Win64Args,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
-    dispatch_va_at_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, va, a)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, va, a)
+    }
 }
 
 /// Dispatch an export or synthetic COM vtable VA in the default band using

@@ -123,7 +123,7 @@ priv const STATE_TEXTS: [str; 32] = [
     "has popup"
 ]
 
-priv fn acc_write_text_w(s: str, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn acc_write_text_w(s: str, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let w = win32_rt_base.utf8_to_utf16_units(s)
     if buf == 0u64 { return w.len().to_u32() }
     if cap == 0u32 { return 0u32 }
@@ -133,7 +133,7 @@ priv fn acc_write_text_w(s: str, buf: u64, cap: u32) -> u32 needs { port_guest_m
     n.to_u32()
 }
 
-priv fn acc_write_text_a(s: str, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn acc_write_text_a(s: str, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let b = std.bytes.of_str(s)
     if buf == 0u64 { return b.len().to_u32() }
     if cap == 0u32 { return 0u32 }
@@ -146,7 +146,7 @@ priv fn acc_write_text_a(s: str, buf: u64, cap: u32) -> u32 needs { port_guest_m
     b.len().to_u32()
 }
 
-priv fn acc_get_role_text_w(role: u32, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn acc_get_role_text_w(role: u32, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if role.to_u64() >= 65u64 {
         if buf != 0u64 && cap > 0u32 { guest_wr_u16(buf, 0u16) }
         return 0u32
@@ -154,7 +154,7 @@ priv fn acc_get_role_text_w(role: u32, buf: u64, cap: u32) -> u32 needs { port_g
     acc_write_text_w(ROLE_TEXTS[role.to_u64()], buf, cap)
 }
 
-priv fn acc_get_role_text_a(role: u32, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn acc_get_role_text_a(role: u32, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if role.to_u64() >= 65u64 {
         if buf != 0u64 && cap > 0u32 { guest_wr_u8(buf, 0u8) }
         return 0u32
@@ -173,7 +173,7 @@ priv fn acc_state_idx(bits: u32) -> Option<u64> {
     if idx < 32u64 { .Some(idx) } else { .None }
 }
 
-priv fn acc_get_state_text_w(bits: u32, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn acc_get_state_text_w(bits: u32, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(idx) = acc_state_idx(bits) else {
         if buf != 0u64 && cap > 0u32 { guest_wr_u16(buf, 0u16) }
         return 0u32
@@ -181,7 +181,7 @@ priv fn acc_get_state_text_w(bits: u32, buf: u64, cap: u32) -> u32 needs { port_
     acc_write_text_w(STATE_TEXTS[idx], buf, cap)
 }
 
-priv fn acc_get_state_text_a(bits: u32, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys } {
+priv fn acc_get_state_text_a(bits: u32, buf: u64, cap: u32) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let .Some(idx) = acc_state_idx(bits) else {
         if buf != 0u64 && cap > 0u32 { guest_wr_u8(buf, 0u8) }
         return 0u32
@@ -194,7 +194,8 @@ priv fn acc_get_state_text_a(bits: u32, buf: u64, cap: u32) -> u32 needs { port_
 // ---------------------------------------------------------------------------
 
 priv fn acc_std_qi(mut st: Win32T3ComAtl2State, base: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -238,13 +239,14 @@ priv fn acc_std_release(mut st: Win32T3ComAtl2State, base: u64) -> u32 needs {
     nr
 }
 
-priv fn acc_read_child_id(var_va: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+priv fn acc_read_child_id(var_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if var_va == 0u64 { return 0i32 }
     raw_var_as_i4(rd_raw_variant(var_va)) ?? -1i32
 }
 
 priv fn dispatch_acc_std(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -385,7 +387,8 @@ priv fn dispatch_acc_std(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -
 }
 
 priv fn dispatch_acc_ow(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = if a.rcx >= 8u64 { a.rcx - 8u64 } else { 0u64 }
     match slot {
@@ -404,15 +407,16 @@ priv fn dispatch_acc_ow(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) ->
 }
 
 priv fn acc_create_std(mut st: Win32T3ComAtl2State, hwnd: u64, obj_id: i32, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_INVALIDARG }
     write_null_out(ppv)
     if !ensure_vtables(mut st) { return E_OUTOFMEMORY }
     let base = scratch_alloc(mut st, 16u64)
     if base == 0u64 { return E_OUTOFMEMORY }
-    port_guest_mem.GuestMemSys.wr_u64(base, st.vtables.acc_std)
-    port_guest_mem.GuestMemSys.wr_u64(base + 8u64, st.vtables.acc_ow)
+    wr_u64_raw(base, st.vtables.acc_std)
+    wr_u64_raw(base + 8u64, st.vtables.acc_ow)
     st.acc_stds.insert(base, StdAccEntry { refs: 1u32, hwnd, obj_id })
     let hr = acc_std_qi(mut st, base, riid_va, ppv)
     let _ = acc_std_release(mut st, base)
@@ -424,7 +428,8 @@ priv fn acc_create_std(mut st: Win32T3ComAtl2State, hwnd: u64, obj_id: i32, riid
 // ---------------------------------------------------------------------------
 
 priv fn acc_lresult_from_object(mut st: Win32T3ComAtl2State, riid_va: u64, punk: u64) -> i64 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if punk == 0u64 || riid_va == 0u64 { return E_INVALIDARG.to_i64() }
     let (hr, iface) = com_qi_va(mut st, punk, riid_va)
@@ -437,7 +442,8 @@ priv fn acc_lresult_from_object(mut st: Win32T3ComAtl2State, riid_va: u64, punk:
 }
 
 priv fn acc_object_from_lresult(mut st: Win32T3ComAtl2State, lres: i64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_INVALIDARG }
     write_null_out(ppv)
@@ -450,7 +456,8 @@ priv fn acc_object_from_lresult(mut st: Win32T3ComAtl2State, lres: i64, riid_va:
 }
 
 priv fn acc_create_std_object(mut st: Win32T3ComAtl2State, hwnd: u64, id_obj: i32, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_INVALIDARG }
     write_null_out(ppv)
@@ -462,7 +469,8 @@ priv fn acc_create_std_object(mut st: Win32T3ComAtl2State, hwnd: u64, id_obj: i3
 }
 
 priv fn acc_object_from_window(mut st: Win32T3ComAtl2State, hwnd: u64, obj_id: u32, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_INVALIDARG }
     write_null_out(ppv)
@@ -479,7 +487,8 @@ priv fn acc_variant_clear(var_va: u64) needs { Win32T3ComAtl2Host } {
 }
 
 priv fn acc_object_from_point(mut st: Win32T3ComAtl2State, pt_packed: u64, ppacc: u64, pvar_child: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if ppacc == 0u64 || pvar_child == 0u64 { return E_INVALIDARG }
     write_null_out(ppacc)
@@ -492,9 +501,9 @@ priv fn acc_object_from_point(mut st: Win32T3ComAtl2State, pt_packed: u64, ppacc
     let target = if root == 0u64 { hwnd } else { root }
     let sc = scratch_alloc_zero(mut st, 48u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
-    raw_write_guid(sc, IID_IACCESSIBLE)
+    guest_write_guid(sc, IID_IACCESSIBLE)
     let hr = acc_object_from_window(mut st, target, OBJID_WINDOW.cast_unsigned(), sc, sc + 16u64)
-    let cur = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let cur = rd_u64_raw(sc + 16u64)
     if hr < 0i32 || cur == 0u64 {
         scratch_free(mut st, sc)
         return if hr < 0i32 { hr } else { E_FAIL }
@@ -537,15 +546,15 @@ priv fn acc_object_from_event(
     child_id: u32,
     ppacc: u64,
     pvar_child: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     if ppacc == 0u64 { return E_INVALIDARG }
     write_null_out(ppacc)
     if pvar_child != 0u64 { wr_raw_variant(pvar_child, RawVariant {}) }
     let sc = scratch_alloc_zero(mut st, 56u64)
     if sc == 0u64 { return E_OUTOFMEMORY }
-    raw_write_guid(sc, IID_IACCESSIBLE)
+    guest_write_guid(sc, IID_IACCESSIBLE)
     let hr = acc_object_from_window(mut st, hwnd, obj_id, sc, sc + 16u64)
-    let acc = port_guest_mem.GuestMemSys.rd_u64(sc + 16u64)
+    let acc = rd_u64_raw(sc + 16u64)
     if hr < 0i32 || acc == 0u64 {
         scratch_free(mut st, sc)
         return if hr < 0i32 { hr } else { E_FAIL }
@@ -553,7 +562,7 @@ priv fn acc_object_from_event(
     let cid_var = raw_var_i4(child_id.cast_signed())
     wr_raw_variant(sc + 24u64, cid_var)
     let chr = com_call_hr(mut st, acc, 9u64, [sc + 24u64, sc + 48u64, 0u64])
-    let child_disp = port_guest_mem.GuestMemSys.rd_u64(sc + 48u64)
+    let child_disp = rd_u64_raw(sc + 48u64)
     scratch_free(mut st, sc)
     if chr >= 0i32 && child_disp != 0u64 {
         let _ = com_release(mut st, acc)
@@ -569,7 +578,8 @@ priv fn acc_object_from_event(
 }
 
 priv fn acc_window_from_object(mut st: Win32T3ComAtl2State, pacc: u64, phwnd: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     if phwnd == 0u64 { return E_INVALIDARG }
     write_null_out(phwnd)
@@ -585,9 +595,9 @@ priv fn acc_window_from_object(mut st: Win32T3ComAtl2State, pacc: u64, phwnd: u6
     let cur = pacc
     let _ = com_add_ref(mut st, cur)
     for _ in 0u64..32u64 {
-        port_guest_mem.GuestMemSys.wr_u64(sc, 0u64)
+        wr_u64_raw(sc, 0u64)
         let phr = com_call_hr(mut st, cur, 7u64, [sc, 0u64, 0u64])
-        let parent = port_guest_mem.GuestMemSys.rd_u64(sc)
+        let parent = rd_u64_raw(sc)
         let _ = com_release(mut st, cur)
         if phr < 0i32 || parent == 0u64 {
             scratch_free(mut st, sc)
@@ -621,7 +631,7 @@ priv fn acc_accessible_children(
     count: i32,
     rgvar: u64,
     pc_obtained: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl2Host, win32_rt_base.GuestIo } {
     if container == 0u64 || rgvar == 0u64 || pc_obtained == 0u64 || count < 0i32 || start < 0i32 {
         return E_INVALIDARG
     }
@@ -638,16 +648,16 @@ priv fn acc_accessible_children(
             hr = com_call_hr(mut st, ev, 4u64, [start.to_u64(), 0u64, 0u64])
         }
         if hr >= 0i32 {
-            port_guest_mem.GuestMemSys.wr_u32(sc, 0u32)
+            wr_u32_raw(sc, 0u32)
             hr = com_call_hr(mut st, ev, 3u64, [count.to_u64(), rgvar, sc])
-            guest_wr_u32(pc_obtained, port_guest_mem.GuestMemSys.rd_u32(sc))
+            guest_wr_u32(pc_obtained, rd_u32_raw(sc))
         }
         let _ = com_release(mut st, ev)
         scratch_free(mut st, sc)
         return hr
     }
     let hr = com_call_hr(mut st, container, 8u64, [sc, 0u64, 0u64])
-    let total = port_guest_mem.GuestMemSys.rd_u32(sc).cast_signed()
+    let total = rd_u32_raw(sc).cast_signed()
     if hr < 0i32 {
         scratch_free(mut st, sc)
         return hr
@@ -656,9 +666,9 @@ priv fn acc_accessible_children(
     while i < count && start + i + 1i32 <= total {
         let cid = raw_var_i4(start + i + 1i32)
         wr_raw_variant(sc, cid)
-        port_guest_mem.GuestMemSys.wr_u64(sc + 24u64, 0u64)
+        wr_u64_raw(sc + 24u64, 0u64)
         let chr = com_call_hr(mut st, container, 9u64, [sc, sc + 24u64, 0u64])
-        let disp = port_guest_mem.GuestMemSys.rd_u64(sc + 24u64)
+        let disp = rd_u64_raw(sc + 24u64)
         let out_v = if chr >= 0i32 && disp != 0u64 {
             RawVariant { vt: VT_DISPATCH, r1: 0u16, r2: 0u16, r3: 0u16, val1: disp, val2: 0u64 }
         } else {
@@ -672,7 +682,7 @@ priv fn acc_accessible_children(
     if i == count { S_OK } else { S_FALSE }
 }
 
-priv fn acc_get_version_info(p_ver: u64, p_build: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn acc_get_version_info(p_ver: u64, p_build: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if p_ver != 0u64 { guest_wr_u32(p_ver, 7u32 << 16u32) }
     if p_build != 0u64 { guest_wr_u32(p_build, 0u32) }
 }
@@ -695,7 +705,8 @@ priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
 }
 
 priv fn acc_aps_set_prop_vec(mut st: Win32T3ComAtl2State, this: u64, move key: Vec<u8>, prop_va: u64, var_va: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if prop_va == 0u64 || var_va == 0u64 { return E_INVALIDARG }
     let .Some(g) = guest_read_guid(prop_va) else { return E_INVALIDARG }
@@ -715,7 +726,8 @@ priv fn acc_aps_set_prop_vec(mut st: Win32T3ComAtl2State, this: u64, move key: V
 }
 
 priv fn acc_aps_clear_prop_vec(mut st: Win32T3ComAtl2State, this: u64, key: [u8], props_va: u64, cprops: i32) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if props_va == 0u64 || cprops < 0i32 { return E_INVALIDARG }
     let .Some(e) = st.acc_aps.remove(this) else { return E_INVALIDARG }
@@ -743,7 +755,8 @@ priv fn acc_encode_hwnd_id(hwnd: u64, obj_id: u32, child_id: u32) -> Vec<u8> {
 }
 
 priv fn acc_aps_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -773,7 +786,8 @@ priv fn acc_aps_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
 }
 
 priv fn dispatch_acc_aps(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl2Host,
+    win32_rt_base.GuestIo
 } {
     let this = a.rcx
     match slot {
@@ -865,7 +879,8 @@ priv fn dispatch_acc_aps(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -
 }
 
 priv fn acc_create_prop_services(mut st: Win32T3ComAtl2State, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -879,7 +894,8 @@ priv fn acc_create_prop_services(mut st: Win32T3ComAtl2State, riid_va: u64, ppv:
 }
 
 priv fn acc_cf_qi(mut st: Win32T3ComAtl2State, this: u64, riid_va: u64, ppv: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
@@ -907,7 +923,8 @@ priv fn acc_cf_release(mut st: Win32T3ComAtl2State, this: u64) -> u32 needs {
 }
 
 priv fn dispatch_acc_cf(mut st: Win32T3ComAtl2State, slot: u64, a: Win64Args) -> Option<u64> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     match slot {
         0u64 => .Some(i32_to_rax(acc_cf_qi(mut st, a.rcx, a.rdx, a.r8)))
@@ -936,7 +953,7 @@ pub fn oleacc_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = guest_read_guid(rclsid) else { return E_INVALIDARG }

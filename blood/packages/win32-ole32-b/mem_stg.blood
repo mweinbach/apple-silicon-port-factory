@@ -75,7 +75,7 @@ priv fn make_mem_stream(mut state: Ole32BState, move data: Vec<u8>) -> Option<u6
 priv fn make_external_or_mem_stream(
     mut state: Ole32BState,
     move data: Vec<u8>,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let res = Ole32BHost.create_stream_on_hglobal()
     if res.hr >= 0i32 && res.ptr != 0u64 {
         if !data.is_empty() {
@@ -124,7 +124,7 @@ priv fn write_statstg(
     clsid: port_bytes.Guid,
     state_bits: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !writable_ptr(out_va, STATSTG_SIZE) { return STG_E_INVALIDPOINTER }
     let name_va: u64 = if (flags & STATFLAG_NONAME) != 0u32 { 0u64 } else {
         let u = str_to_units(name)
@@ -160,7 +160,7 @@ priv fn dispatch_mem_stm(
     slot: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64, a4: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_MEM_STM) else { return hr_ret(E_POINTER) }
     let id = face.id
     match slot {
@@ -328,7 +328,7 @@ priv fn dispatch_mem_stm(
                 let buf = match scratch_alloc(mut state, n + 4u64) { .Ok(v) => v, .Err(hr) => return hr_ret(hr) }
                 let _ = guest_write_slice(buf, chunk)
                 let hr = com_call3(mut state, a1, 4u64, buf, n, buf + n)
-                let w = port_guest_mem.GuestMemSys.rd_u32(buf + n).to_u64()
+                let w = rd_u32_raw(buf + n).to_u64()
                 heap_free_raw(mut state, buf)
                 if hr < 0i32 {
                     if a3 != 0u64 { guest_wr_u64(a3, n) }
@@ -396,7 +396,7 @@ priv fn mem_stg_release_id(mut state: Ole32BState, id: u32) -> u64 needs { port_
     r.to_u64()
 }
 
-priv fn read_stg_elem_name(name_va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn read_stg_elem_name(name_va: u64) -> Result<str, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if name_va == 0u64 { return .Err(STG_E_INVALIDNAME) }
     let u = match read_wstr_units_bounded(name_va, 32u64, STG_E_INVALIDNAME) {
         .Ok(v) => move v
@@ -416,7 +416,7 @@ priv fn dispatch_mem_stg(
     slot: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_MEM_STG) else { return hr_ret(E_POINTER) }
     let id = face.id
     match slot {
@@ -663,7 +663,7 @@ priv fn dispatch_mem_enum(
     slot: u64,
     this_va: u64,
     a1: u64, a2: u64, a3: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let .Some(face) = lookup_face(state, this_va, KIND_MEM_ENUM) else { return hr_ret(E_POINTER) }
     let id = face.id
     match slot {
@@ -758,7 +758,7 @@ priv fn stg_open_stream_wide(
     name_units_no_nul: [u16],
     mode: u32,
     create: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if stg_va == 0u64 { return .Err(E_INVALIDARG) }
     let slot: u64 = if create { 3u64 } else { 4u64 }
     match com_method_va(state, stg_va, slot) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
@@ -774,7 +774,7 @@ priv fn stg_open_stream_wide(
     } else {
         com_call5(mut state, stg_va, 4u64, nva, 0u64, eff_mode, 0u64, ova)
     }
-    let out = port_guest_mem.GuestMemSys.rd_u64(ova)
+    let out = rd_u64_raw(ova)
     heap_free_raw(mut state, nva)
     heap_free_raw(mut state, ova)
     if hr < 0i32 { return .Err(hr) }
@@ -789,12 +789,12 @@ priv fn stg_open_stream(
     name: str,
     mode: u32,
     create: bool,
-) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let u = str_to_units(name)
     stg_open_stream_wide(mut state, stg_va, u, mode, create)
 }
 
-priv fn stm_read_exact(mut state: Ole32BState, stm_va: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn stm_read_exact(mut state: Ole32BState, stm_va: u64, len: u64) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if stm_va == 0u64 { return .Err(E_INVALIDARG) }
     if len == 0u64 { return .Ok([]) }
     if len > MAX_BLOB_LEN { return .Err(E_OUTOFMEMORY) }
@@ -812,7 +812,7 @@ priv fn stm_read_exact(mut state: Ole32BState, stm_va: u64, len: u64) -> Result<
             heap_free_raw(mut state, buf_va)
             return .Err(hr)
         }
-        let got = port_guest_mem.GuestMemSys.rd_u32(got_va).to_u64()
+        let got = rd_u32_raw(got_va).to_u64()
         if got != n {
             heap_free_raw(mut state, buf_va)
             return .Err(STG_E_READFAULT)
@@ -828,7 +828,7 @@ priv fn stm_read_exact(mut state: Ole32BState, stm_va: u64, len: u64) -> Result<
     .Ok(move out)
 }
 
-priv fn stm_write_exact(mut state: Ole32BState, stm_va: u64, data: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn stm_write_exact(mut state: Ole32BState, stm_va: u64, data: [u8]) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if stm_va == 0u64 { return .Err(E_INVALIDARG) }
     let len = data.len()
     if len == 0u64 { return .Ok(()) }
@@ -847,7 +847,7 @@ priv fn stm_write_exact(mut state: Ole32BState, stm_va: u64, data: [u8]) -> Resu
             heap_free_raw(mut state, buf_va)
             return .Err(hr)
         }
-        let got = port_guest_mem.GuestMemSys.rd_u32(got_va).to_u64()
+        let got = rd_u32_raw(got_va).to_u64()
         if got != n {
             heap_free_raw(mut state, buf_va)
             return .Err(STG_E_WRITEFAULT)
@@ -858,26 +858,26 @@ priv fn stm_write_exact(mut state: Ole32BState, stm_va: u64, data: [u8]) -> Resu
     .Ok(())
 }
 
-priv fn stm_seek(mut state: Ole32BState, stm_va: u64, delta: i64, origin: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn stm_seek(mut state: Ole32BState, stm_va: u64, delta: i64, origin: u32) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match com_method_va(state, stm_va, 5u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
     let sc = match scratch_alloc(mut state, 8u64) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let hr = com_call3(mut state, stm_va, 5u64, delta.cast_unsigned(), origin.to_u64(), sc)
-    let pos = port_guest_mem.GuestMemSys.rd_u64(sc)
+    let pos = rd_u64_raw(sc)
     heap_free_raw(mut state, sc)
     if hr < 0i32 { .Err(hr) } else { .Ok(pos) }
 }
 
-priv fn stm_read_u32(mut state: Ole32BState, stm_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn stm_read_u32(mut state: Ole32BState, stm_va: u64) -> Result<u32, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let b = match stm_read_exact(mut state, stm_va, 4u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     .Ok(rd_u32_le(b, 0u64))
 }
 
-priv fn stm_read_u16(mut state: Ole32BState, stm_va: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn stm_read_u16(mut state: Ole32BState, stm_va: u64) -> Result<u16, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     let b = match stm_read_exact(mut state, stm_va, 2u64) { .Ok(v) => move v, .Err(hr) => return .Err(hr) }
     .Ok(rd_u16_le(b, 0u64))
 }
 
-priv fn stg_read_class(mut state: Ole32BState, stg_va: u64) -> Result<port_bytes.Guid, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn stg_read_class(mut state: Ole32BState, stg_va: u64) -> Result<port_bytes.Guid, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match com_method_va(state, stg_va, 17u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
     let sc = match scratch_alloc(mut state, STATSTG_SIZE) { .Ok(v) => v, .Err(hr) => return .Err(hr) }
     let hr = com_call2(mut state, stg_va, 17u64, sc, STATFLAG_NONAME.to_u64())
@@ -886,7 +886,7 @@ priv fn stg_read_class(mut state: Ole32BState, stg_va: u64) -> Result<port_bytes
     if hr < 0i32 { .Err(hr) } else { .Ok(g) }
 }
 
-priv fn stg_write_class(mut state: Ole32BState, stg_va: u64, g: port_bytes.Guid) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn stg_write_class(mut state: Ole32BState, stg_va: u64, g: port_bytes.Guid) -> i32 needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if com_method_va(state, stg_va, 15u64).is_err() { return E_POINTER }
     let sc = match scratch_alloc(mut state, 16u64) { .Ok(v) => v, .Err(hr) => return hr }
     let _ = write_guid_checked(sc, g)
@@ -899,7 +899,7 @@ priv fn transfer_mem_stg_to_any(
     mut state: Ole32BState,
     src_id: u32,
     dst_va: u64,
-) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+) -> Result<(), i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match com_method_va(state, dst_va, 15u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
     let .Some(src) = state.mem_stgs.remove(src_id) else { return .Err(E_POINTER) }
     let clsid = src.clsid
@@ -950,7 +950,7 @@ priv fn transfer_mem_stg_to_any(
         }
         let mode = (STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_READWRITE).to_u64()
         let hr = com_call5(mut state, dst_va, 5u64, nva, mode, 0u64, 0u64, ova)
-        let child_dst = port_guest_mem.GuestMemSys.rd_u64(ova)
+        let child_dst = rd_u64_raw(ova)
         heap_free_raw(mut state, nva)
         heap_free_raw(mut state, ova)
         if hr < 0i32 { return .Err(hr) }
@@ -1175,7 +1175,7 @@ priv fn cfb_load_dir(
     .Ok(())
 }
 
-priv fn cfb_deserialize(mut state: Ole32BState, move bytes: Vec<u8>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn cfb_deserialize(mut state: Ole32BState, move bytes: Vec<u8>) -> Result<u64, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     if !validate_compound(bytes) { return .Err(CONVERT10_E_STG_FMT) }
     let buf = ms_cfb.Buffer.from_vec(move bytes)
     let cf = match (try ms_cfb.CompoundFile.open(move buf)) {
@@ -1287,7 +1287,7 @@ priv fn remove_olepres_from_mem_stg(mut state: Ole32BState, stg_id: u32) {
     state.mem_stgs.insert(stg_id, move stg)
 }
 
-priv fn cfb_serialize_any_stg(mut state: Ole32BState, src_va: u64, strip_pres: bool) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost } {
+priv fn cfb_serialize_any_stg(mut state: Ole32BState, src_va: u64, strip_pres: bool) -> Result<Vec<u8>, i32> needs { port_guest_mem.GuestMemSys, Ole32BHost, win32_rt_base.GuestIo } {
     match com_method_va(state, src_va, 7u64) { .Ok(_) => {}, .Err(hr) => return .Err(hr) }
     let .Some(tmp_va) = make_mem_storage(mut state, "Root Entry", STGM_READWRITE | STGM_SHARE_EXCLUSIVE) else { return .Err(E_OUTOFMEMORY) }
     let hr = com_call4(mut state, src_va, 7u64, 0u64, 0u64, 0u64, tmp_va)

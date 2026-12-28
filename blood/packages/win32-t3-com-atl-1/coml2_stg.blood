@@ -23,7 +23,7 @@ pub fn wr_statstg(
     grf_mode: u32,
     clsid: port_bytes.Guid,
     state_bits: u32,
-) needs { port_guest_mem.GuestMemSys } {
+) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     zero_bytes(dst, 80u64)
     wr_u64(dst, pwcs_name)
     wr_u32(dst + 8u64, ty)
@@ -47,7 +47,8 @@ priv fn resize_u8_vec(mut v: Vec<u8>, new_len: u64) {
 }
 
 priv fn clear_var24_list(mut st: Win32T3ComAtl1State, items: [[u8; 24]]) needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if items.is_empty() { return }
     let tmp = state_heap_alloc(mut st, 24u64, false)
@@ -64,7 +65,8 @@ priv fn clear_var24_list(mut st: Win32T3ComAtl1State, items: [[u8; 24]]) needs {
 // ---------------------------------------------------------------------------
 
 pub fn coml2_lb_read_at(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let hbase = resolve_obj_base(st, this_va, OKIND_COML2_HANDLE_LB)
@@ -88,7 +90,8 @@ pub fn coml2_lb_read_at(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs 
 }
 
 pub fn coml2_lb_write_at(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let hbase = resolve_obj_base(st, this_va, OKIND_COML2_HANDLE_LB)
@@ -156,7 +159,8 @@ pub fn coml2_lb_set_size(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs
 }
 
 pub fn coml2_lb_stat(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let this_va = a.rcx
     let hbase = resolve_obj_base(st, this_va, OKIND_COML2_HANDLE_LB)
@@ -180,7 +184,7 @@ priv fn alloc_stg_stream(
     move name: str,
     pos: u64,
     grf_mode: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = alloc_obj(mut st, OKIND_COML2_STREAM, [VTBL_COML2_STREAM])
     if obj == 0u64 { return 0u64 }
     cfb_add_ref_root(mut st, root_id)
@@ -195,7 +199,8 @@ priv fn alloc_stg_stream(
 }
 
 pub fn coml2_stm_read(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let pv = a.rdx
     let cb = a.u32(2u64)
@@ -231,7 +236,8 @@ pub fn coml2_stm_read(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn coml2_stm_write(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pv = a.rdx
     let cb = a.u32(2u64)
@@ -275,7 +281,8 @@ pub fn coml2_stm_write(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn coml2_stm_seek(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
     if base == 0u64 { return STG_E_INVALIDPOINTER }
@@ -311,7 +318,8 @@ pub fn coml2_stm_seek(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn coml2_stm_set_size(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
     if base == 0u64 { return STG_E_INVALIDPOINTER }
@@ -339,7 +347,8 @@ pub fn coml2_stm_set_size(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 need
 }
 
 pub fn coml2_stm_copy_to(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pstm = a.rdx
     let cb = a.r8
@@ -388,7 +397,8 @@ pub fn coml2_stm_copy_to(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs
 }
 
 pub fn coml2_stm_commit(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
     let .Some(sv) = st.stg_streams.get_view(base) else { return STG_E_INVALIDPOINTER }
@@ -397,7 +407,8 @@ pub fn coml2_stm_commit(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs 
 }
 
 pub fn coml2_stm_stat(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_STREAM)
     let pstat = a.rdx
@@ -436,7 +447,8 @@ pub fn coml2_stm_stat(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn coml2_stm_clone(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let ppstm = a.rdx
     if ppstm == 0u64 { return STG_E_INVALIDPOINTER }
@@ -459,7 +471,8 @@ pub fn coml2_stm_clone(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 // ---------------------------------------------------------------------------
 
 pub fn coml2_estat_next(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let celt = a.u32(1u64)
     let rgelt = a.r8
@@ -514,7 +527,8 @@ pub fn coml2_estat_reset(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
 }
 
 pub fn coml2_estat_clone(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let ppenum = a.rdx
     if ppenum == 0u64 { return STG_E_INVALIDPOINTER }
@@ -560,7 +574,8 @@ priv enum ResolvedPropSpec {
 }
 
 priv fn read_prop_specs(cpspec: u32, rgpspec: u64) -> Vec<ResolvedPropSpec> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let n = cpspec.to_u64()
     let out: Vec<ResolvedPropSpec> = Vec.with_capacity(min_u64(n, 4096u64))
@@ -595,7 +610,7 @@ priv fn create_prop_stg_obj(
     fmtid: port_bytes.Guid,
     clsid: port_bytes.Guid,
     grf_flags: u32,
-) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     let now = Win32T3ComAtl1Host.now_filetime()
     let obj = alloc_obj(mut st, OKIND_COML2_PROP_STG, [VTBL_COML2_PROP_STG])
     if obj == 0u64 { return 0u64 }
@@ -616,7 +631,7 @@ pub fn coml2_create_propset_stg_obj(
     mut st: Win32T3ComAtl1State,
     root_id: u64,
     move path: Vec<str>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let obj = alloc_obj(mut st, OKIND_COML2_PROPSET_STG, [VTBL_COML2_PROPSET_STG])
     if obj == 0u64 { return 0u64 }
     cfb_add_ref_root(mut st, root_id)
@@ -629,7 +644,8 @@ pub fn coml2_create_propset_stg_obj(
 }
 
 pub fn coml2_pstg_read_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     if base == 0u64 { return E_INVALIDARG }
@@ -675,7 +691,8 @@ pub fn coml2_pstg_read_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn coml2_pstg_write_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     if base == 0u64 { return E_INVALIDARG }
@@ -755,7 +772,8 @@ pub fn coml2_pstg_write_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 n
 }
 
 pub fn coml2_pstg_del_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     if base == 0u64 { return E_INVALIDARG }
@@ -782,7 +800,8 @@ pub fn coml2_pstg_del_mult(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 nee
 }
 
 pub fn coml2_pstg_read_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     let cnt = a.u32(1u64).to_u64()
@@ -803,7 +822,8 @@ pub fn coml2_pstg_read_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 n
 }
 
 pub fn coml2_pstg_write_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     let cnt = a.u32(1u64).to_u64()
@@ -819,7 +839,8 @@ pub fn coml2_pstg_write_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 
 }
 
 pub fn coml2_pstg_del_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     let cnt = a.u32(1u64).to_u64()
@@ -831,7 +852,8 @@ pub fn coml2_pstg_del_names(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn coml2_pstg_set_times(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     if base == 0u64 { return E_INVALIDARG }
@@ -844,7 +866,8 @@ pub fn coml2_pstg_set_times(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn coml2_pstg_set_class(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     let .Some(g) = rd_guid(a.rdx) else { return E_INVALIDARG }
@@ -855,7 +878,8 @@ pub fn coml2_pstg_set_class(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn coml2_pstg_stat(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROP_STG)
     let dst = a.rdx
@@ -872,7 +896,8 @@ pub fn coml2_pstg_stat(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn coml2_psstg_create(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pp = a.arg(5u64)
     if pp == 0u64 { return E_INVALIDARG }
@@ -918,7 +943,8 @@ pub fn coml2_psstg_create(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 need
 }
 
 pub fn coml2_psstg_open(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let pp = a.r9
     if pp == 0u64 { return E_INVALIDARG }
@@ -936,7 +962,8 @@ pub fn coml2_psstg_open(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs 
 }
 
 pub fn coml2_psstg_delete(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COML2_PROPSET_STG)
     let .Some(fmtid) = rd_guid(a.rdx) else { return E_INVALIDARG }

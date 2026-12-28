@@ -17,7 +17,8 @@ namespace win32_t3_com_atl_1
 // ===========================================================================
 
 priv fn validate_oleui_dialog(ptr: u64, min_cb: u32) -> Result<(), u32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if ptr == 0u64 { return .Err(OLEUI_ERR_STRUCTURENULL) }
     let cb = rd_u32(ptr)
@@ -25,7 +26,7 @@ priv fn validate_oleui_dialog(ptr: u64, min_cb: u32) -> Result<(), u32> needs {
     .Ok(())
 }
 
-pub fn oleui_dialog_cancel(ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys } {
+pub fn oleui_dialog_cancel(ptr: u64) -> u32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     match validate_oleui_dialog(ptr, 16u32) {
         .Ok(_) => OLEUI_CANCEL
         .Err(e) => e
@@ -39,7 +40,7 @@ priv fn oleui_add_verb_menu_impl(
     u_pos: u32,
     u_id_verb_min: u32,
     lph_menu: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if lph_menu != 0u64 { wr_u64(lph_menu, 0u64) }
     if h_menu == 0u64 { return WIN32_FALSE }
     let label = match short_type {
@@ -69,7 +70,8 @@ priv fn oleui_add_verb_menu_impl(
 }
 
 pub fn oleui_add_verb_menu_w(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let short_type = read_wstr_opt(a.arg(1u64), DEFAULT_MAX_STR_LEN)
     oleui_add_verb_menu_impl(
@@ -83,7 +85,8 @@ pub fn oleui_add_verb_menu_w(a: Win64Args) -> i32 needs {
 }
 
 pub fn oleui_add_verb_menu_a(a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let short_type = read_cstr_opt(a.arg(1u64), DEFAULT_MAX_STR_LEN)
     oleui_add_verb_menu_impl(
@@ -97,7 +100,8 @@ pub fn oleui_add_verb_menu_a(a: Win64Args) -> i32 needs {
 }
 
 pub fn oleui_can_convert_or_activate_as(rclsid: u64) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let _ = rd_guid(rclsid)
     WIN32_FALSE
@@ -178,7 +182,7 @@ pub fn xole_create_tx_mgr(
     mut st: Win32T3ComAtl1State,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = rd_guid(riid) else { return E_INVALIDARG }
@@ -197,7 +201,7 @@ pub fn xole_dtc_get_tx_mgr_a(
     psz_host: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     write_null_out(ppv)
     let host = read_cstr_opt(psz_host, DEFAULT_MAX_STR_LEN)
     if !is_local_dtc_host(host) { return E_NOTIMPL }
@@ -209,20 +213,21 @@ pub fn xole_dtc_get_tx_mgr_w(
     pwsz_host: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     write_null_out(ppv)
     let host = read_wstr_opt(pwsz_host, DEFAULT_MAX_STR_LEN)
     if !is_local_dtc_host(host) { return E_NOTIMPL }
     xole_create_tx_mgr(mut st, riid, ppv)
 }
 
-pub fn xole_rm_enlist(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn xole_rm_enlist(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(a.arg(5u64))
     E_NOTIMPL
 }
 
 pub fn xole_rm_get_dtc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     xole_create_tx_mgr(mut st, a.arg(1u64), a.arg(2u64))
 }
@@ -237,7 +242,8 @@ priv fn zero_desc40() -> [u8; 40] {
 }
 
 pub fn xole_txopt_set(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.arg(0u64), OKIND_XOLEHLP_TX_OPTS)
     let p_opts = a.arg(1u64)
@@ -251,7 +257,8 @@ pub fn xole_txopt_set(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn xole_txopt_get(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.arg(0u64), OKIND_XOLEHLP_TX_OPTS)
     let p_opts = a.arg(1u64)
@@ -307,7 +314,8 @@ pub fn xole_tx_abort(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn xole_tx_get_info(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.arg(0u64), OKIND_XOLEHLP_TX)
     let pinfo = a.arg(1u64)
@@ -324,7 +332,8 @@ pub fn xole_tx_get_info(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn xole_disp_get_opts(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let pp = a.arg(1u64)
     if pp == 0u64 { return E_INVALIDARG }
@@ -337,7 +346,8 @@ pub fn xole_disp_get_opts(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 need
 }
 
 pub fn xole_disp_begin_tx(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let pp = a.arg(5u64)
     if pp == 0u64 { return E_INVALIDARG }
@@ -360,7 +370,8 @@ pub fn xole_disp_begin_tx(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 need
 }
 
 pub fn xole_rmf_create(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let pp = a.arg(4u64)
     if pp == 0u64 { return E_INVALIDARG }
@@ -372,7 +383,8 @@ pub fn xole_rmf_create(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn xole_rmf_create_ex(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let riid = a.arg(4u64)
     let ppv = a.arg(5u64)
@@ -387,7 +399,8 @@ pub fn xole_rmf_create_ex(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 need
 }
 
 pub fn xole_wb_get_size(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.arg(0u64), OKIND_XOLEHLP_TX_MGR)
     let pcb = a.arg(1u64)
@@ -398,7 +411,8 @@ pub fn xole_wb_get_size(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn xole_wb_get_whereabouts(st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.arg(0u64), OKIND_XOLEHLP_TX_MGR)
     let cb = a.u32(1u64).to_u64()
@@ -412,7 +426,7 @@ pub fn xole_wb_get_whereabouts(st: Win32T3ComAtl1State, a: Win64Args) -> i32 nee
     S_OK
 }
 
-pub fn xole_imp_import(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn xole_imp_import(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let ppv = a.arg(4u64)
     write_null_out(ppv)
     if a.arg(2u64) == 0u64 || a.arg(3u64) == 0u64 || ppv == 0u64 { return E_INVALIDARG }

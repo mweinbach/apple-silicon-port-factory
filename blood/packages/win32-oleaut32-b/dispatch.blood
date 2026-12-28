@@ -11,7 +11,7 @@ namespace win32_oleaut32_b
 
 priv fn dispatch_band_0(
     mut state: Oleaut32BState, id: u32, a: Win64Args, x: Win64XmmArgs
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     match id {
         0u32 => bstr_user_free(mut state, a.rcx, a.rdx) // BSTR_UserFree
         1u32 => bstr_user_marshal(a.rcx, a.rdx, a.r8) // BSTR_UserMarshal
@@ -125,7 +125,7 @@ priv fn dispatch_band_0(
 
 priv fn dispatch_band_1(
     mut state: Oleaut32BState, id: u32, a: Win64Args, x: Win64XmmArgs
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     match id {
         100u32 => res_i32(var_bstr_cmp(a.rcx, a.rdx, a.u32(2u64), a.u32(3u64))) // VarBstrCmp
         101u32 => res_i32(number_to_bstr(mut state, CoercedVal.Bool(a.i16(0u64)), a.u32(1u64), a.u32(2u64), a.r9)) // VarBstrFromBool
@@ -233,7 +233,7 @@ priv fn dispatch_band_1(
 
 priv fn dispatch_band_2(
     mut state: Oleaut32BState, id: u32, a: Win64Args, x: Win64XmmArgs
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     match id {
         200u32 => res_i32(var_convert_from_dec(mut state, a.rcx, VT_I1, a.rdx)) // VarI1FromDec
         201u32 => res_i32(var_from_disp(mut state, a.rcx, a.u32(1u64), 0u16, VT_I1, a.r8, 1u64)) // VarI1FromDisp
@@ -341,7 +341,7 @@ priv fn dispatch_band_2(
 
 priv fn dispatch_band_3(
     mut state: Oleaut32BState, id: u32, a: Win64Args, x: Win64XmmArgs
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     match id {
         300u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Bool(a.i16(0u64)), VT_UI1, a.rdx)) // VarUI1FromBool
         301u32 => res_i32(var_convert_scalar(mut state, CoercedVal.Cy(a.rcx.cast_signed()), VT_UI1, a.rdx)) // VarUI1FromCy
@@ -412,13 +412,13 @@ priv fn dispatch_band_3(
     }
 }
 
-/// Dispatch a primary export by dense ID (`0..365`) with active `Oleaut32BHost`.
-pub fn dispatch_by_id_with_host(
+/// Dispatch a primary export by dense ID (`0..365`) with active `Oleaut32BHost` and `GuestIo`.
+pub fn dispatch_by_id_with_host_io(
     mut state: Oleaut32BState,
     id: u32,
     a: Win64Args,
     x: Win64XmmArgs,
-) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if state.destroyed || id.to_u64() >= EXPORT_COUNT { return .None }
     let out = if id < 100u32 {
         dispatch_band_0(mut state, id, a, x)
@@ -430,6 +430,18 @@ pub fn dispatch_by_id_with_host(
         dispatch_band_3(mut state, id, a, x)
     }
     .Some(out)
+}
+
+/// Dispatch a primary export by dense ID (`0..365`) with active `Oleaut32BHost`.
+pub fn dispatch_by_id_with_host(
+    mut state: Oleaut32BState,
+    id: u32,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_by_id_with_host_io(mut state, id, a, x)
+    }
 }
 
 /// Dispatch a primary export by dense ID (`0..365`) with `Oleaut32BHost.Unavailable`.
@@ -444,6 +456,26 @@ pub fn dispatch_by_id(
     }
 }
 
+/// Dispatch a primary export VA or internal COM vtable token with active `Oleaut32BHost` and `GuestIo`.
+pub fn dispatch_va_with_host_io(
+    mut state: Oleaut32BState,
+    base: u64,
+    stride: u64,
+    va: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
+    if state.destroyed { return .None }
+    if export_id_from_va(base, stride, va) is .Some(id) {
+        return dispatch_by_id_with_host_io(mut state, id, a, x)
+    }
+    if is_com_vtable_va(va) {
+        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
+        return .Some(dispatch_com_vtable(mut state, slot, a))
+    }
+    .None
+}
+
 /// Dispatch a primary export VA or internal COM vtable token with active `Oleaut32BHost`.
 pub fn dispatch_va_with_host(
     mut state: Oleaut32BState,
@@ -453,15 +485,9 @@ pub fn dispatch_va_with_host(
     a: Win64Args,
     x: Win64XmmArgs,
 ) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
-    if state.destroyed { return .None }
-    if export_id_from_va(base, stride, va) is .Some(id) {
-        return dispatch_by_id_with_host(mut state, id, a, x)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_va_with_host_io(mut state, base, stride, va, a, x)
     }
-    if is_com_vtable_va(va) {
-        let slot = (va - COM_VTABLE_BASE) / DISPATCH_STRIDE
-        return .Some(dispatch_com_vtable(mut state, slot, a))
-    }
-    .None
 }
 
 /// Dispatch a primary export VA or internal COM vtable token with `Oleaut32BHost.Unavailable`.
@@ -488,6 +514,16 @@ pub fn dispatch_token(
     dispatch_va(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a, x)
 }
 
+/// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `Oleaut32BHost` and `GuestIo`.
+pub fn dispatch_token_with_host_io(
+    mut state: Oleaut32BState,
+    token: u64,
+    a: Win64Args,
+    x: Win64XmmArgs,
+) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
+    dispatch_va_with_host_io(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a, x)
+}
+
 /// Dispatch using default `(DISPATCH_BASE, DISPATCH_STRIDE)` and active `Oleaut32BHost`.
 pub fn dispatch_token_with_host(
     mut state: Oleaut32BState,
@@ -495,7 +531,9 @@ pub fn dispatch_token_with_host(
     a: Win64Args,
     x: Win64XmmArgs,
 ) -> Option<Oleaut32BOutcome> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
-    dispatch_va_with_host(mut state, DISPATCH_BASE, DISPATCH_STRIDE, token, a, x)
+    provide { win32_rt_base.GuestIo.Direct } {
+        dispatch_token_with_host_io(mut state, token, a, x)
+    }
 }
 
 /// Dispatch an export by exact case-sensitive symbol name with `Oleaut32BHost.Unavailable`.

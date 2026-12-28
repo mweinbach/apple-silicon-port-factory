@@ -14,7 +14,8 @@ namespace win32_t3_com_atl_1
 // ---------------------------------------------------------------------------
 
 pub fn comsvcs_holder_alloc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_HOLDER)
     let typeid = a.rdx
@@ -94,7 +95,8 @@ pub fn comsvcs_holder_alloc(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn comsvcs_holder_free(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_HOLDER)
     if base == 0u64 { return E_POINTER }
@@ -143,7 +145,7 @@ priv fn holder_untrack_impl(
     resid: u64,
     destroy: i32,
     slot: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     let base = resolve_obj_base(st, this_va, OKIND_COMSVCS_HOLDER)
     if base == 0u64 { return E_POINTER }
     let driver: u64 = 0u64
@@ -164,19 +166,22 @@ priv fn holder_untrack_impl(
 }
 
 pub fn comsvcs_holder_untrack(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     holder_untrack_impl(mut st, a.rcx, a.rdx, a.i32(2u64), 7u64) // DestroyResource
 }
 
 pub fn comsvcs_holder_untrack_s(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     holder_untrack_impl(mut st, a.rcx, a.rdx, a.i32(2u64), 8u64) // DestroyResourceS
 }
 
 pub fn comsvcs_holder_close(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_HOLDER)
     if base == 0u64 { return E_POINTER }
@@ -200,7 +205,8 @@ pub fn comsvcs_holder_close(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn comsvcs_holder_req_destroy(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     holder_untrack_impl(mut st, a.rcx, a.rdx, WIN32_TRUE, 7u64)
 }
@@ -210,7 +216,8 @@ pub fn comsvcs_holder_req_destroy(mut st: Win32T3ComAtl1State, a: Win64Args) -> 
 // ---------------------------------------------------------------------------
 
 pub fn comsvcs_dm_register(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let driver = a.rdx
     let pp_holder = a.r9
@@ -236,7 +243,7 @@ pub fn comsvcs_disp_man_get_context(
     mut st: Win32T3ComAtl1State,
     inst_id: u64,
     trans_id: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys } {
+) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if inst_id != 0u64 {
         let cur = st.comsvcs_next_inst
         st.comsvcs_next_inst = wrap_add64(cur, 1u64)
@@ -246,11 +253,11 @@ pub fn comsvcs_disp_man_get_context(
     S_OK
 }
 
-pub fn comsvcs_create_dispenser_manager(
+pub fn comsvcs_create_dispenser_manager_io(
     mut st: Win32T3ComAtl1State,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(iid) = rd_guid(riid) else { return E_INVALIDARG }
@@ -261,12 +268,23 @@ pub fn comsvcs_create_dispenser_manager(
     hr
 }
 
+pub fn comsvcs_create_dispenser_manager(
+    mut st: Win32T3ComAtl1State,
+    riid: u64,
+    ppv: u64,
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+    provide { win32_rt_base.GuestIo.Direct } {
+        comsvcs_create_dispenser_manager_io(mut st, riid, ppv)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // SharedProperty / SharedPropertyGroup / SharedPropertyGroupManager
 // ---------------------------------------------------------------------------
 
 priv fn alloc_shared_prop_wrapper(mut st: Win32T3ComAtl1State, prop_id: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let obj = alloc_obj(mut st, OKIND_COMSVCS_SHARED_PROP, [VTBL_COMSVCS_SHARED_PROP])
     if obj != 0u64 { st.comsvcs_prop_objs.insert(obj, prop_id) }
@@ -281,7 +299,8 @@ priv fn alloc_new_shared_prop_id(mut st: Win32T3ComAtl1State) -> u64 {
 }
 
 pub fn comsvcs_sp_get_value(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_SHARED_PROP)
     let pval = a.rdx
@@ -298,7 +317,8 @@ pub fn comsvcs_sp_get_value(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn comsvcs_sp_put_value(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_SHARED_PROP)
     let val = a.rdx
@@ -333,7 +353,8 @@ priv fn group_name_for_obj(st: Win32T3ComAtl1State, iface: u64) -> Option<str> {
 }
 
 pub fn comsvcs_sg_create_pos(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let index = a.i32(1u64)
     let f_exists = a.r8
@@ -360,7 +381,8 @@ pub fn comsvcs_sg_create_pos(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 n
 }
 
 pub fn comsvcs_sg_get_pos(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let index = a.i32(1u64)
     let pp_prop = a.r8
@@ -379,7 +401,8 @@ pub fn comsvcs_sg_get_pos(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 need
 }
 
 pub fn comsvcs_sg_create_name(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let name_va = a.rdx
     let f_exists = a.r8
@@ -408,7 +431,8 @@ pub fn comsvcs_sg_create_name(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 
 }
 
 pub fn comsvcs_sg_get_name(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let name_va = a.rdx
     let pp_prop = a.r8
@@ -429,7 +453,8 @@ pub fn comsvcs_sg_get_name(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 nee
 }
 
 pub fn comsvcs_gm_create(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let name_va = a.rdx
     let f_exists = a.arg(4u64)
@@ -454,7 +479,8 @@ pub fn comsvcs_gm_create(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs
 }
 
 pub fn comsvcs_gm_get(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let name_va = a.rdx
     let pp_group = a.r8
@@ -474,19 +500,20 @@ pub fn comsvcs_gm_get(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 // NewMoniker & NewMonikerParser
 // ---------------------------------------------------------------------------
 
-pub fn comsvcs_nm_get_clsid(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn comsvcs_nm_get_clsid(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.rdx == 0u64 { return E_POINTER }
     wr_guid(a.rdx, CLSID_NEWMONIKER)
     S_OK
 }
 
-pub fn comsvcs_nm_get_size_max(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn comsvcs_nm_get_size_max(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.rdx != 0u64 { wr_u64(a.rdx, 16u64) }
     S_OK
 }
 
 pub fn comsvcs_nm_bind(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_COMSVCS_NEW_MONIKER)
     let riid = a.r9
@@ -503,7 +530,8 @@ pub fn comsvcs_nm_bind(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
 }
 
 pub fn comsvcs_nmp_parse(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let psz_name = a.r8
     let pch_eaten = a.r9
@@ -552,12 +580,12 @@ pub fn comsvcs_cf_create_instance(
     outer: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     if outer != 0u64 { return CLASS_E_NOAGGREGATION }
     if clsid == CLSID_DISPENSERMANAGER {
-        return comsvcs_create_dispenser_manager(mut st, riid, ppv)
+        return comsvcs_create_dispenser_manager_io(mut st, riid, ppv)
     }
     let .Some(iid) = rd_guid(riid) else { return E_INVALIDARG }
     if clsid == CLSID_SHAREDPROPERTYGROUPMANAGER {
@@ -582,7 +610,7 @@ pub fn comsvcs_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     if ppv == 0u64 { return E_POINTER }
     write_null_out(ppv)
     let .Some(clsid) = rd_guid(rclsid) else { return E_INVALIDARG }
@@ -605,18 +633,19 @@ pub fn comsvcs_dll_can_unload_now(st: Win32T3ComAtl1State) -> i32 {
     if st.comsvcs_active == 0u32 && st.comsvcs_locks == 0u32 { S_OK } else { S_FALSE }
 }
 
-pub fn comsvcs_no_context(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn comsvcs_no_context(ppv: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     write_null_out(ppv)
     CONTEXT_E_NOCONTEXT
 }
 
-pub fn comsvcs_get_managed_extensions(dw_exts: u64) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn comsvcs_get_managed_extensions(dw_exts: u64) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if dw_exts != 0u64 { wr_u32(dw_exts, 0u32) }
     S_OK
 }
 
 pub fn comsvcs_safe_ref(mut st: Win32T3ComAtl1State, rid: u64, p_unk: u64) -> u64 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     if rid == 0u64 || p_unk == 0u64 { return 0u64 }
     let out_va = state_heap_alloc(mut st, 8u64, true)

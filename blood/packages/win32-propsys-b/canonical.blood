@@ -70,7 +70,7 @@ priv fn canon_has_slash_child(field: [u16], all: [Vec<u16>]) -> bool {
     false
 }
 
-priv fn canon_absent(value_va: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+priv fn canon_absent(value_va: u64) -> Result<bool, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let vt = pv_vt(value_va)
     if vt == VT_EMPTY || vt == VT_NULL { return .Ok(true) }
     if vt == VT_FILETIME {
@@ -106,7 +106,7 @@ priv fn canon_string_vector(
     mut state: PropsysBState,
     desc: CanonicalDesc,
     value_va: u64,
-) -> Result<CanonChange, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<CanonChange, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let count = element_count(value_va, FORM_PROPERTY).to_u64()
     let data = guest_rd_u64(value_va + 16u64) ?? 0u64
     if count > U32_MAX_U64 / 8u64 { return .Err(HRESULT_ARITHMETIC_OVERFLOW) }
@@ -194,7 +194,7 @@ priv fn canon_numeric_vector(
     mut state: PropsysBState,
     desc: CanonicalDesc,
     value_va: u64,
-) -> Result<CanonChange, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<CanonChange, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let vt = desc.vt & VT_TYPEMASK
     let allowed = vt == VT_UI1 || vt == VT_I2 || vt == VT_UI2 || vt == VT_BOOL
         || vt == VT_I4 || vt == VT_UI4 || vt == VT_I8 || vt == VT_UI8 || vt == VT_R8
@@ -262,7 +262,7 @@ priv fn canon_normalized(
     mut state: PropsysBState,
     desc: CanonicalDesc,
     value_va: u64,
-) -> Result<CanonChange, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<CanonChange, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let vt = pv_vt(value_va)
     if vt == VT_EMPTY { return .Ok(.Keep) }
     if vt == VT_LPWSTR {
@@ -313,7 +313,7 @@ priv fn canon_plan(
     mut state: PropsysBState,
     desc: CanonicalDesc,
     source_va: u64,
-) -> Result<CanonChange, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> Result<CanonChange, i32> needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     let vt = pv_vt(source_va)
     if vt == VT_EMPTY { return .Ok(.Keep) }
     match canon_absent(source_va) {
@@ -394,7 +394,7 @@ pub fn canonical_check(
     mut state: PropsysBState,
     desc: CanonicalDesc,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return E_INVALIDARG }
     if !readable_ptr(value_va, 24u64) { return E_POINTER }
     let vt = pv_vt(value_va)
@@ -415,7 +415,7 @@ pub fn canonical_coerce(
     mut state: PropsysBState,
     desc: Result<CanonicalDesc, i32>,
     value_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysBHost, win32_rt_base.GuestIo } {
     if value_va == 0u64 { return E_INVALIDARG }
     if !writable_ptr(value_va, 24u64) { return E_POINTER }
     let plan: Result<CanonChange, i32> = match desc {

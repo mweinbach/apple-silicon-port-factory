@@ -10,7 +10,7 @@
 /// `win32_oleaut32_a`.
 namespace win32_oleaut32_a
 
-priv fn p_wstr(mut st: Oleaut32AState, s: str) -> u64 needs { port_guest_mem.GuestMemSys } {
+priv fn p_wstr(mut st: Oleaut32AState, s: str) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let raw = win32_rt_base.utf8_to_utf16le_z(s)
     let .Some(va) = heap_alloc(mut st, raw.len(), false) else {
         assert false
@@ -28,7 +28,7 @@ priv fn p_libid() -> port_bytes.Guid {
 }
 
 test "registration, fixed ordinals, band bounds, destroy, and unavailable host" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         assert EXPORT_COUNT == 17u64
         assert DATA_EXPORT_COUNT == 0u64
         assert DISPATCH_BASE == 0xFFFF_4000_0A00_0000u64
@@ -125,7 +125,7 @@ test "registration, fixed ordinals, band bounds, destroy, and unavailable host" 
 }
 
 test "LHashValOfNameSys Wine vectors and odd-aligned wide strings" {
-    provide { port_guest_mem.GuestMemSys } {
+    provide { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo.Direct } {
         let st = Oleaut32AState.new()
         defer st.destroy()
         let .Some(buf) = heap_alloc(mut st, 64u64, true) else { assert false; return }

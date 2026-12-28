@@ -37,12 +37,12 @@ pub enum NdrStorageKind {
     Metafile(MetafileKind)
 }
 
-priv fn wire_check(ptr: u64, bytes: u64, write: bool) needs { Ole32CoreHost } fails { RpcErr } {
+priv fn wire_check(ptr: u64, bytes: u64, write: bool) needs { Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if bytes == 0u64 { return }
     if ptr == 0u64 || !mem_accessible(ptr, bytes, write) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
 }
 
-priv fn wire_bounded(ptr: u64, bytes: u64, available: u64, write: bool) needs { Ole32CoreHost } fails { RpcErr } {
+priv fn wire_bounded(ptr: u64, bytes: u64, available: u64, write: bool) needs { Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if bytes > available { fail RpcErr { code: RPC_S_INVALID_BOUND } }
     wire_check(ptr, bytes, write)?
 }
@@ -54,7 +54,7 @@ priv fn wire_sized(start: u32, bytes: u64) -> u32 fails { RpcErr } {
     total
 }
 
-priv fn wire_context(flags_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn wire_context(flags_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_check(flags_va, 4u64, false)?
     guest_rd_u32(flags_va) ?? 0u32
 }
@@ -64,7 +64,7 @@ priv fn wire_window(
     buffer_va: u64,
     limit: u64,
     write: bool,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if limit == 0u64 || buffer_va == 0u64 { fail RpcErr { code: RPC_S_INVALID_BOUND } }
     let _ = wire_context(flags_va)?
     let cap = limit
@@ -132,7 +132,7 @@ priv fn validated_emf_len(bits: [u8]) -> Option<u64> {
 // SNB user marshaling
 // ---------------------------------------------------------------------------
 
-priv fn snb_name_units(name_va: u64, max_units: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn snb_name_units(name_va: u64, max_units: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if name_va == 0u64 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
     let ext_units = (Ole32CoreHost.task_mem_extent(name_va) ?? WIRE_LIMIT) / 2u64
     let cap = if max_units < ext_units { max_units } else { ext_units }
@@ -153,7 +153,7 @@ priv fn snb_name_units(name_va: u64, max_units: u64) -> u64 needs { port_guest_m
     fail RpcErr { code: RPC_S_INVALID_BOUND }
 }
 
-priv fn snb_encode(slot_va: u64, copy: bool) -> (u64, Vec<u8>) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn snb_encode(slot_va: u64, copy: bool) -> (u64, Vec<u8>) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_check(slot_va, 8u64, false)?
     let list_va = guest_rd_u64(slot_va) ?? 0u64
     let bytes = 12u64
@@ -196,7 +196,7 @@ priv struct StubAlloc {
     stub_msg_va: u64
 }
 
-priv fn stub_alloc_get(flags_va: u64, allocating: bool) -> StubAlloc needs { Ole32CoreHost } fails { RpcErr } {
+priv fn stub_alloc_get(flags_va: u64, allocating: bool) -> StubAlloc needs { Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_check(flags_va, 32u64, false)?
     let .Some(info) = Ole32CoreHost.ndr_user_marshal_info(flags_va) else { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
     let na = info.alloc_fn != 0u64 && Ole32CoreHost.is_builtin_task_alloc(info.alloc_fn)
@@ -210,7 +210,7 @@ priv fn stub_alloc_get(flags_va: u64, allocating: bool) -> StubAlloc needs { Ole
     StubAlloc { alloc_fn: info.alloc_fn, free_fn: info.free_fn, native_alloc: na, native_free: nf, stub_msg_va: info.stub_msg_va }
 }
 
-priv fn stub_can_free(a: StubAlloc, block: u64) needs { Ole32CoreHost } fails { RpcErr } {
+priv fn stub_can_free(a: StubAlloc, block: u64) needs { Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if a.native_free && !(Ole32CoreHost.task_mem_owns(block) ?? false) { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
     wire_check(block, 8u64, false)?
 }
@@ -230,7 +230,7 @@ priv fn spans_overlap(a: u64, alen: u64, b: u64, blen: u64) -> bool {
     a < bend && b < aend
 }
 
-priv fn snb_free(flags_va: u64, slot_va: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn snb_free(flags_va: u64, slot_va: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_check(slot_va, 8u64, true)?
     let old = guest_rd_u64(slot_va) ?? 0u64
     if old != 0u64 {
@@ -246,7 +246,7 @@ priv fn snb_unmarshal(
     buffer_va: u64,
     limit: u64,
     slot_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_check(slot_va, 8u64, true)?
     let win = wire_window(flags_va, buffer_va, limit, false)?
     let p = win.0
@@ -325,7 +325,7 @@ priv fn wire_global_size(flags: u32, value: u64) -> u64 needs { Ole32CoreHost } 
     total
 }
 
-priv fn wire_global_marshal(flags: u32, buf_va: u64, limit: u64, value: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn wire_global_marshal(flags: u32, buf_va: u64, limit: u64, value: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     let bytes = wire_global_size(flags, value)?
     wire_bounded(buf_va, bytes, limit, true)?
     if (flags & 0xFFFFu32).to_u16() == MSHCTX_INPROC {
@@ -342,8 +342,7 @@ priv fn wire_global_marshal(flags: u32, buf_va: u64, limit: u64, value: u64) -> 
     if len != 0u64 {
         let src = Ole32CoreHost.global_lock(value)
         if src == 0u64 { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
-        let ok = mem_readable(src, len)
-        if ok { port_guest_mem.GuestMemSys.move_bytes(buf_va + 20u64, src, len) }
+        let ok = mem_readable(src, len) && guest_copy(buf_va + 20u64, src, len)
         Ole32CoreHost.global_unlock(value)
         if !ok { fail RpcErr { code: RPC_X_BAD_STUB_DATA } }
     }
@@ -357,7 +356,7 @@ priv fn wire_global_marshal(flags: u32, buf_va: u64, limit: u64, value: u64) -> 
     bytes
 }
 
-priv fn wire_global_unmarshal(flags: u32, buf_va: u64, limit: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn wire_global_unmarshal(flags: u32, buf_va: u64, limit: u64) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_bounded(buf_va, 8u64, limit, false)?
     let disc = guest_rd_u32(buf_va) ?? 0u32
     let id = guest_rd_u32(buf_va + 4u64) ?? 0u32
@@ -399,7 +398,7 @@ priv fn wire_global_free(flags: u32, value: u64) needs { Ole32CoreHost } fails {
     }
 }
 
-priv fn marshal_read_metafile_pict(value: u64) -> ([i32; 3], u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn marshal_read_metafile_pict(value: u64) -> ([i32; 3], u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if !Ole32CoreHost.is_global_handle(value) || Ole32CoreHost.global_size(value) < PICT_SIZE {
         fail RpcErr { code: RPC_X_BAD_STUB_DATA }
     }
@@ -426,7 +425,7 @@ priv fn marshal_create_wmf(bits: [u8]) -> u64 needs { port_guest_mem.GuestMemSys
     fail RpcErr { code: RPC_X_BAD_STUB_DATA }
 }
 
-priv fn marshal_create_metafile_pict(metrics: [i32; 3], bits: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn marshal_create_metafile_pict(metrics: [i32; 3], bits: [u8]) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     let file = if bits.len() == 0u64 { 0u64 } else { marshal_create_wmf(bits)? }
     let h = Ole32CoreHost.global_alloc(GMEM_MOVEABLE, PICT_SIZE)
     if h != 0u64 {
@@ -446,7 +445,7 @@ priv fn marshal_create_metafile_pict(metrics: [i32; 3], bits: [u8]) -> u64 needs
     fail RpcErr { code: RPC_S_OUT_OF_MEMORY }
 }
 
-priv fn marshal_free_metafile_pict(value: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn marshal_free_metafile_pict(value: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if value == 0u64 { return }
     let pair = marshal_read_metafile_pict(value)?
     if Ole32CoreHost.global_free(value) != 0u64 || (pair.1 != 0u64 && !Ole32CoreHost.delete_metafile(pair.1)) {
@@ -460,7 +459,7 @@ priv fn wire_encode_metafile(
     dst_va: u64,
     limit: u64,
     value: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     let has_metrics = false
     let metrics: [i32; 3] = [0i32; 3]
     let file = value
@@ -527,7 +526,7 @@ priv fn wire_unmarshal_metafile(
     flags: u32,
     buf_va: u64,
     limit: u64,
-) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+) -> (u64, u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_bounded(buf_va, 8u64, limit, false)?
     let disc = guest_rd_u32(buf_va) ?? 0u32
     let id = guest_rd_u32(buf_va + 4u64) ?? 0u32
@@ -589,7 +588,7 @@ priv fn wire_unmarshal_metafile(
     (total, h)
 }
 
-priv fn wire_free_metafile(kind: MetafileKind, flags: u32, value: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn wire_free_metafile(kind: MetafileKind, flags: u32, value: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if value == 0u64 || (flags & 0xFFFFu32).to_u16() == MSHCTX_INPROC { return }
     match kind {
         .Picture => marshal_free_metafile_pict(value)?
@@ -617,7 +616,7 @@ priv fn stg_iface_iid(tymed: u32) -> Option<port_bytes.Guid> {
     .None
 }
 
-priv fn stg_read_wire(med_va: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn stg_read_wire(med_va: u64) -> OleMedium needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_check(med_va, STGMEDIUM_SIZE, false)?
     let tymed = guest_rd_u32(med_va) ?? 0u32
     let _ = stg_header_size(tymed)?
@@ -628,7 +627,7 @@ priv fn stg_read_wire(med_va: u64) -> OleMedium needs { port_guest_mem.GuestMemS
     }
 }
 
-priv fn stg_payload_bytes(m: OleMedium, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn stg_payload_bytes(m: OleMedium, flags: u32) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     let is_handle = m.tymed == TYMED_HGLOBAL || m.tymed == TYMED_GDI || m.tymed == TYMED_MFPICT || m.tymed == TYMED_ENHMF
     if m.release != 0u64 && m.data != 0u64 && is_handle && (flags & 0xFFFFu32).to_u16() != MSHCTX_INPROC {
         fail RpcErr { code: RPC_S_CANNOT_SUPPORT }
@@ -644,7 +643,7 @@ priv fn stg_payload_bytes(m: OleMedium, flags: u32) -> u64 needs { port_guest_me
     }
 }
 
-priv fn stg_release_handle(m: OleMedium, flags: u32) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn stg_release_handle(m: OleMedium, flags: u32) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     if m.data == 0u64 { return }
     let is_handle = m.tymed == TYMED_HGLOBAL || m.tymed == TYMED_GDI || m.tymed == TYMED_MFPICT || m.tymed == TYMED_ENHMF
     if is_handle && m.release != 0u64 { return }
@@ -657,7 +656,7 @@ priv fn stg_release_handle(m: OleMedium, flags: u32) needs { port_guest_mem.Gues
     }
 }
 
-priv fn stg_size(flags_va: u64, start: u32, med_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn stg_size(flags_va: u64, start: u32, med_va: u64) -> u32 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     let src = stg_read_wire(med_va)?
     let flags = wire_context(flags_va)?
     let hdr = stg_header_size(src.tymed)?
@@ -676,7 +675,7 @@ priv fn stg_size(flags_va: u64, start: u32, med_va: u64) -> u32 needs { port_gue
     wire_sized(start, total)?
 }
 
-priv fn stg_marshal(flags_va: u64, buf_va: u64, limit: u64, med_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn stg_marshal(flags_va: u64, buf_va: u64, limit: u64, med_va: u64) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     let win = wire_window(flags_va, buf_va, limit, true)?
     let p = win.0
     let avail = win.1
@@ -723,7 +722,7 @@ priv fn stg_unmarshal(
     buf_va: u64,
     limit: u64,
     med_va: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+) -> u64 needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_check(med_va, STGMEDIUM_SIZE, true)?
     let win = wire_window(flags_va, buf_va, limit, false)?
     let p = win.0
@@ -788,7 +787,7 @@ priv fn stg_unmarshal(
     p + total
 }
 
-priv fn stg_free(mut s: Ole32CoreState, flags_va: u64, med_va: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost } fails { RpcErr } {
+priv fn stg_free(mut s: Ole32CoreState, flags_va: u64, med_va: u64) needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } fails { RpcErr } {
     wire_check(med_va, STGMEDIUM_SIZE, true)?
     let old = stg_read_wire(med_va)?
     let flags = wire_context(flags_va)?
@@ -812,7 +811,7 @@ priv fn ole_ndr_user_marshal(
     flags_va: u64,
     start: u64,
     value_va: u64,
-) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost } {
+) -> DispatchResult needs { port_guest_mem.GuestMemSys, Ole32CoreHost, win32_rt_base.GuestIo } {
     let limit = WIRE_LIMIT
     let r: Result<u64, RpcErr> = try {
         if op == 0u32 {

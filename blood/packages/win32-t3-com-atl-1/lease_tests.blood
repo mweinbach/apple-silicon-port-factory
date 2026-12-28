@@ -50,7 +50,7 @@ priv layer Atl1LtLease(
 
 priv layer Atl1LtProbeHost(
     move probe: std.sync.Shared<std.sync.Mutex<Atl1LtProbe>>,
-): Win32T3ComAtl1Host needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1StateLease } {
+): Win32T3ComAtl1Host needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1StateLease, win32_rt_base.GuestIo } {
     fn is_accessible(addr: u64, len: u64, write: bool) -> bool {
         probe_guest_span(addr, len, write)
     }
@@ -243,7 +243,7 @@ priv fn atl1_lt_call_com(
     slot: u64,
     extra: [u64],
     stack_va: u64,
-) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease } {
+) -> Option<u64> needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, Win32T3ComAtl1StateLease, win32_rt_base.GuestIo } {
     let vtbl = rd_u64(obj)
     let fn_va = rd_u64(vtbl + slot * 8u64)
     let a1 = if extra.len() > 0u64 { extra[0u64] } else { 0u64 }
@@ -259,7 +259,7 @@ priv fn atl1_lt_call_com(
 }
 
 test "lease re-entrant wrapper ILockBytes docfile lifecycle" {
-    provide { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host.Unavailable } {
+    provide { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host.Unavailable, win32_rt_base.GuestIo.Direct } {
         let .Ok(st) = try Win32T3ComAtl1State.new() else { assert(false); return }
         let sc = state_heap_alloc(mut st, 4096u64, true)
         assert(sc != 0u64)

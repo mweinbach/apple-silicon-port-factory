@@ -23,7 +23,7 @@ priv fn marshal_check(
     ptr: u64,
     len: u64,
     write: bool,
-) -> Result<(), u32> needs { Oleaut32BHost } {
+) -> Result<(), u32> needs { Oleaut32BHost, win32_rt_base.GuestIo } {
     if len > NDR_LIMIT { return .Err(RPC_X_INVALID_BOUND) }
     if ptr == 0u64 || !is_accessible(ptr, len, write) {
         return .Err(RPC_X_BAD_STUB_DATA)
@@ -37,9 +37,9 @@ priv fn marshal_check(
 priv fn marshal_slot_value(
     state: Oleaut32BState,
     slot_va: u64,
-) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<u64, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if marshal_check(state, slot_va, 8u64, false) is .Err(c) { return .Err(c) }
-    .Ok(port_guest_mem.GuestMemSys.rd_u64(slot_va))
+    .Ok(rd_u64_raw(slot_va))
 }
 
 priv fn marshal_depth_ok(depth: u64) -> Result<(), u32> {
@@ -51,7 +51,8 @@ priv fn marshal_hr(status: i32) -> Result<(), u32> {
 }
 
 priv fn marshal_validate_release(obj_va: u64) -> Result<(), u32> needs {
-    port_guest_mem.GuestMemSys, Oleaut32BHost
+    port_guest_mem.GuestMemSys, Oleaut32BHost,
+    win32_rt_base.GuestIo
 } {
     if obj_va == 0u64 { return .Ok(()) }
     if com_method(obj_va, 2u64).is_none() {
@@ -65,7 +66,7 @@ priv fn marshal_buffer_limit(
     flags_va: u64,
     buf_va: u64,
     write: bool,
-) -> Result<u64, u32> needs { Oleaut32BHost } {
+) -> Result<u64, u32> needs { Oleaut32BHost, win32_rt_base.GuestIo } {
     if marshal_check(state, buf_va, 1u64, write) is .Err(c) { return .Err(c) }
     let limit = task_extent(state, buf_va) ?? NDR_LIMIT
     if limit > NDR_LIMIT { limit = NDR_LIMIT }
@@ -115,12 +116,12 @@ priv fn ndr_cursor_take(mut cur: NdrCursor, align: u64, len: u64) -> Result<u64,
     .Ok(at)
 }
 
-priv fn guest_swap_bytes(a: u64, b: u64, len: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn guest_swap_bytes(a: u64, b: u64, len: u64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     for i in 0u64..len {
-        let va = port_guest_mem.GuestMemSys.rd_u8(a + i)
-        let vb = port_guest_mem.GuestMemSys.rd_u8(b + i)
-        port_guest_mem.GuestMemSys.wr_u8(a + i, vb)
-        port_guest_mem.GuestMemSys.wr_u8(b + i, va)
+        let va = rd_u8_raw(a + i)
+        let vb = rd_u8_raw(b + i)
+        wr_u8_raw(a + i, vb)
+        wr_u8_raw(b + i, va)
     }
 }
 
@@ -137,11 +138,11 @@ pub fn bstr_user_size(
     _flags_va: u64,
     start: u32,
     val_va: u64,
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if val_va == 0u64 {
         return .RaiseException { code: RPC_X_BAD_STUB_DATA, fallback_rax: start.to_u64() }
     }
-    let bytes = sys_string_byte_len(port_guest_mem.GuestMemSys.rd_u64(val_va)).to_u64()
+    let bytes = sys_string_byte_len(rd_u64_raw(val_va)).to_u64()
     let aligned = ((start.to_u64() + 3u64) & ~3u64)
     let end = aligned + 12u64 + bytes + (bytes & 1u64)
     if end > std.u32.MAX.to_u64() {
@@ -154,23 +155,23 @@ pub fn bstr_user_marshal(
     _flags_va: u64,
     buf_va: u64,
     val_va: u64,
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || val_va == 0u64 {
         return .RaiseException { code: RPC_X_BAD_STUB_DATA, fallback_rax: buf_va }
     }
     let .Some(wire) = align_up_4(buf_va) else {
         return .RaiseException { code: RPC_X_INVALID_BOUND, fallback_rax: buf_va }
     }
-    let bstr = port_guest_mem.GuestMemSys.rd_u64(val_va)
+    let bstr = rd_u64_raw(val_va)
     let bytes = sys_string_byte_len(bstr)
     let units = div_ceil_u32(bytes, 2u32)
     let total = 12u64 + units.to_u64() * 2u64
     if total > std.u32.MAX.to_u64() || !is_accessible(wire, total, true) {
         return .RaiseException { code: RPC_X_INVALID_BOUND, fallback_rax: buf_va }
     }
-    port_guest_mem.GuestMemSys.wr_u32(wire, units)
-    port_guest_mem.GuestMemSys.wr_u32(wire + 4u64, if bstr == 0u64 { std.u32.MAX } else { bytes })
-    port_guest_mem.GuestMemSys.wr_u32(wire + 8u64, units)
+    wr_u32_raw(wire, units)
+    wr_u32_raw(wire + 4u64, if bstr == 0u64 { std.u32.MAX } else { bytes })
+    wr_u32_raw(wire + 8u64, units)
     if units != 0u32 {
         let _ = guest_move(wire + 12u64, bstr, units.to_u64() * 2u64)
     }
@@ -181,11 +182,11 @@ pub fn bstr_user_free(
     mut state: Oleaut32BState,
     _flags_va: u64,
     val_va: u64,
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if val_va != 0u64 {
-        let old = port_guest_mem.GuestMemSys.rd_u64(val_va)
+        let old = rd_u64_raw(val_va)
         free_bstr(mut state, old)
-        port_guest_mem.GuestMemSys.wr_u64(val_va, 0u64)
+        wr_u64_raw(val_va, 0u64)
     }
     res_u32(0u32)
 }
@@ -195,7 +196,7 @@ pub fn bstr_user_unmarshal(
     flags_va: u64,
     buf_va: u64,
     val_va: u64,
-) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Oleaut32BOutcome needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if buf_va == 0u64 || val_va == 0u64 {
         return .RaiseException { code: RPC_X_BAD_STUB_DATA, fallback_rax: buf_va }
     }
@@ -205,9 +206,9 @@ pub fn bstr_user_unmarshal(
     if wire == 0u64 || !is_accessible(wire, 12u64, false) {
         return .RaiseException { code: RPC_X_BAD_STUB_DATA, fallback_rax: buf_va }
     }
-    let units = port_guest_mem.GuestMemSys.rd_u32(wire)
-    let bytes = port_guest_mem.GuestMemSys.rd_u32(wire + 4u64)
-    let copy_u = port_guest_mem.GuestMemSys.rd_u32(wire + 8u64)
+    let units = rd_u32_raw(wire)
+    let bytes = rd_u32_raw(wire + 4u64)
+    let copy_u = rd_u32_raw(wire + 8u64)
     let total = 12u64 + units.to_u64() * 2u64
     if units != copy_u
         || (bytes == std.u32.MAX && units != 0u32)
@@ -354,7 +355,7 @@ priv fn ndr_cell_explicit_iid(
     features: u16,
     hint_va: u64,
     reading: bool,
-) -> Result<NdrCell, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<NdrCell, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let .Interface(declared) = cell else { return .Ok(cell) }
     if hint_va == 0u64 { return .Ok(cell) }
     if marshal_check(state, hint_va, 16u64, false).is_err() {
@@ -408,12 +409,13 @@ priv fn ndr_cell_wire(cell: NdrCell) -> u64 {
 }
 
 priv fn ndr_count_cells(bounds_va: u64, dims: u64) -> Result<u64, u32> needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if dims == 0u64 || dims > 65535u64 { return .Err(RPC_X_INVALID_BOUND) }
     let count: u64 = 1u64
     for i in 0u64..dims {
-        let n = port_guest_mem.GuestMemSys.rd_u32(bounds_va + 8u64 * i).to_u64()
+        let n = rd_u32_raw(bounds_va + 8u64 * i).to_u64()
         let .Some(next) = checked_mul64(count, n) else { return .Err(RPC_X_INVALID_BOUND) }
         count = next
     }
@@ -443,17 +445,17 @@ priv fn ndr_array_view_read(
     state: Oleaut32BState,
     arr_va: u64,
     write: bool,
-) -> Result<NdrArrayView, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<NdrArrayView, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if marshal_check(state, arr_va, 24u64, write) is .Err(c) { return .Err(c) }
     let prefix = arr_va.wrapping_sub(SAFEARRAY_HIDDEN_SIZE)
     let ext = task_extent(state, prefix)
     if ext is .Some(n) {
         if n < SAFEARRAY_HIDDEN_SIZE + 24u64 { return .Err(RPC_X_INVALID_BOUND) }
     }
-    let dims = port_guest_mem.GuestMemSys.rd_u16(arr_va).to_u64()
-    let features = port_guest_mem.GuestMemSys.rd_u16(arr_va + 2u64)
-    let width = port_guest_mem.GuestMemSys.rd_u32(arr_va + 4u64).to_u64()
-    let data = port_guest_mem.GuestMemSys.rd_u64(arr_va + 16u64)
+    let dims = rd_u16_raw(arr_va).to_u64()
+    let features = rd_u16_raw(arr_va + 2u64)
+    let width = rd_u32_raw(arr_va + 4u64).to_u64()
+    let data = rd_u64_raw(arr_va + 16u64)
     if marshal_check(state, arr_va, 24u64 + 8u64 * dims, write) is .Err(c) { return .Err(c) }
     if ext is .Some(n) {
         if n < SAFEARRAY_HIDDEN_SIZE + 24u64 + 8u64 * dims { return .Err(RPC_X_INVALID_BOUND) }
@@ -502,7 +504,7 @@ priv struct SourceLockPin {
 priv fn source_lock_acquire(
     state: Oleaut32BState,
     arr_va: u64,
-) -> Result<SourceLockPin, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<SourceLockPin, u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if arr_va == 0u64 { return .Ok(SourceLockPin { array: 0u64, prior: 0u16 }) }
     if ndr_array_view_read(state, arr_va, false) is .Err(code) {
         let mapped = if code == RPC_X_BAD_STUB_DATA || code == RPC_X_INVALID_BOUND {
@@ -515,7 +517,7 @@ priv fn source_lock_acquire(
     if marshal_check(state, arr_va + 8u64, 4u64, true).is_err() {
         return .Err(NDR_ARRAY_UNAVAILABLE)
     }
-    let prior = port_guest_mem.GuestMemSys.rd_u32(arr_va + 8u64)
+    let prior = rd_u32_raw(arr_va + 8u64)
     if prior >= 65535u32 || sa_lock(arr_va) < 0i32 {
         return .Err(NDR_ARRAY_UNAVAILABLE)
     }
@@ -525,14 +527,14 @@ priv fn source_lock_acquire(
 priv fn source_lock_release(
     state: Oleaut32BState,
     mut pin: SourceLockPin,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let arr = pin.array
     pin.array = 0u64
     if arr != 0u64 {
         if marshal_check(state, arr, 12u64, true).is_err() {
             return .Err(NDR_ARRAY_UNAVAILABLE)
         }
-        let cur = port_guest_mem.GuestMemSys.rd_u32(arr + 8u64)
+        let cur = rd_u32_raw(arr + 8u64)
         if cur <= pin.prior.to_u32() || sa_unlock(arr) < 0i32 {
             return .Err(NDR_ARRAY_UNAVAILABLE)
         }
@@ -565,7 +567,7 @@ priv fn ndr_writer_new(start: u64, limit: u64, releasing: bool) -> NdrWriter {
 priv fn ndr_writer_cleanup(
     state: Oleaut32BState,
     mut w: NdrWriter,
-) needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if w.batch_token is .Some(tok) {
         w.batch_token = .None
         Oleaut32BHost.wdtp_discard(tok)
@@ -595,7 +597,7 @@ priv fn ndr_writer_prepare(
     state: Oleaut32BState,
     mut w: NdrWriter,
     flags_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if !w.reqs.is_empty() {
         match Oleaut32BHost.wdtp_prepare(flags_va, w.reqs.view_of()) {
             .Ok { token, packets } => {
@@ -634,11 +636,11 @@ priv fn ndr_writer_interface(
     src_va: u64,
     iid: Guid,
     in_array: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
-    let obj = port_guest_mem.GuestMemSys.rd_u64(src_va)
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
+    let obj = rd_u64_raw(src_va)
     if w.releasing { return marshal_validate_release(obj) }
     if field_va != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(field_va, if obj != 0u64 { 1u32 } else { 0u32 })
+        wr_u32_raw(field_va, if obj != 0u64 { 1u32 } else { 0u32 })
     }
     if obj != 0u64 {
         let dst = match ndr_writer_take(mut w, 4u64, WDTP_BYTES) {
@@ -655,7 +657,7 @@ priv fn ndr_writer_bstr(
     state: Oleaut32BState,
     mut w: NdrWriter,
     bstr: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let byte_len: u32 = if bstr == 0u64 {
         0u32
     } else {
@@ -678,9 +680,9 @@ priv fn ndr_writer_bstr(
         .Err(c) => return .Err(c)
     }
     if hdr != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(hdr, units)
-        port_guest_mem.GuestMemSys.wr_u32(hdr + 4u64, if bstr == 0u64 { std.u32.MAX } else { byte_len })
-        port_guest_mem.GuestMemSys.wr_u32(hdr + 8u64, units)
+        wr_u32_raw(hdr, units)
+        wr_u32_raw(hdr + 4u64, if bstr == 0u64 { std.u32.MAX } else { byte_len })
+        wr_u32_raw(hdr + 8u64, units)
         if bytes != 0u64 {
             let _ = guest_copy(hdr + 12u64, bstr, bytes)
         }
@@ -694,17 +696,17 @@ priv fn ndr_writer_variant(
     var_va: u64,
     depth: u64,
     in_array: bool,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if marshal_depth_ok(depth) is .Err(c) { return .Err(c) }
     if marshal_check(state, var_va, 24u64, w.releasing) is .Err(c) { return .Err(c) }
-    let vt = port_guest_mem.GuestMemSys.rd_u16(var_va)
+    let vt = rd_u16_raw(var_va)
     let val = match ndr_value_for_vt(vt, in_array) {
         .Ok(v) => v
         .Err(c) => return .Err(c)
     }
     let byref = (vt & VT_BYREF) != 0u16
     let payload: u64 = if byref {
-        let p = port_guest_mem.GuestMemSys.rd_u64(var_va + 8u64)
+        let p = rd_u64_raw(var_va + 8u64)
         if w.releasing && p == 0u64 { return .Ok(()) }
         if marshal_check(state, p, ndr_value_memory(val), w.releasing) is .Err(c) { return .Err(c) }
         p
@@ -719,9 +721,9 @@ priv fn ndr_writer_variant(
     }
     let start = w.cursor.pos - 20u64
     if hdr != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(hdr + 4u64, 0u32)
+        wr_u32_raw(hdr + 4u64, 0u32)
         let _ = guest_copy(hdr + 8u64, var_va, 8u64)
-        port_guest_mem.GuestMemSys.wr_u32(hdr + 16u64, ndr_variant_switch(vt))
+        wr_u32_raw(hdr + 16u64, ndr_variant_switch(vt))
     }
     if byref {
         let sz_va = match ndr_writer_take(mut w, 4u64, 4u64) {
@@ -729,7 +731,7 @@ priv fn ndr_writer_variant(
             .Err(c) => return .Err(c)
         }
         if sz_va != 0u64 {
-            port_guest_mem.GuestMemSys.wr_u32(sz_va, ndr_value_ref_size(val))
+            wr_u32_raw(sz_va, ndr_value_ref_size(val))
         }
     }
     let wlen = ndr_value_wire(val)
@@ -739,22 +741,22 @@ priv fn ndr_writer_variant(
     }
     if f_va != 0u64 {
         if byref && (vt & VT_TYPEMASK) == VT_VARIANT {
-            port_guest_mem.GuestMemSys.wr_u32(f_va, USER_TAG)
+            wr_u32_raw(f_va, USER_TAG)
         } else if val is .Bstr || val is .Array {
-            let p = port_guest_mem.GuestMemSys.rd_u64(payload)
-            port_guest_mem.GuestMemSys.wr_u32(f_va, if p != 0u64 { 1u32 } else { 0u32 })
+            let p = rd_u64_raw(payload)
+            wr_u32_raw(f_va, if p != 0u64 { 1u32 } else { 0u32 })
         } else if val is .Scalar(nb) {
             if nb > 0u64 { let _ = guest_copy(f_va, payload, nb) }
         }
     }
     match val {
         .Bstr => {
-            if ndr_writer_bstr(state, mut w, port_guest_mem.GuestMemSys.rd_u64(payload)) is .Err(c) {
+            if ndr_writer_bstr(state, mut w, rd_u64_raw(payload)) is .Err(c) {
                 return .Err(c)
             }
         }
         .Array => {
-            let arr = port_guest_mem.GuestMemSys.rd_u64(payload)
+            let arr = rd_u64_raw(payload)
             if ndr_writer_array(state, mut w, arr, depth + 1u64, 0u64, .None) is .Err(c) {
                 return .Err(c)
             }
@@ -772,7 +774,7 @@ priv fn ndr_writer_variant(
         .Scalar(_) => {}
     }
     if hdr != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(hdr, div_ceil_u64(w.cursor.pos - start, 8u64).to_u32())
+        wr_u32_raw(hdr, div_ceil_u64(w.cursor.pos - start, 8u64).to_u32())
     }
     .Ok(())
 }
@@ -784,14 +786,14 @@ priv fn ndr_writer_array(
     depth: u64,
     iid_va: u64,
     prior_in: Option<u16>,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if marshal_depth_ok(depth) is .Err(c) { return .Err(c) }
     let marker = match ndr_writer_take(mut w, 4u64, 4u64) {
         .Ok(p) => p
         .Err(c) => return .Err(c)
     }
     if marker != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(marker, if arr_va != 0u64 { 1u32 } else { 0u32 })
+        wr_u32_raw(marker, if arr_va != 0u64 { 1u32 } else { 0u32 })
     }
     if arr_va == 0u64 { return .Ok(()) }
     let view = match ndr_array_view_read(state, arr_va, w.releasing) {
@@ -811,7 +813,7 @@ priv fn ndr_writer_array(
         .Err(e) => return .Err(e)
     }
     view.cell = cell
-    if w.releasing && port_guest_mem.GuestMemSys.rd_u32(arr_va + 8u64) != 0u32 {
+    if w.releasing && rd_u32_raw(arr_va + 8u64) != 0u32 {
         return .Err(DISP_E_ARRAYISLOCKED.cast_unsigned())
     }
     let iid_sz: u64 = if (view.features & FADF_HAVEIID) != 0u16 { 16u64 } else { 0u64 }
@@ -820,15 +822,15 @@ priv fn ndr_writer_array(
         .Err(c) => return .Err(c)
     }
     if hdr != 0u64 {
-        port_guest_mem.GuestMemSys.wr_u32(hdr, view.dims.to_u32())
+        wr_u32_raw(hdr, view.dims.to_u32())
         let _ = guest_copy(hdr + 4u64, arr_va, 4u64)
-        port_guest_mem.GuestMemSys.wr_u32(hdr + 8u64, ndr_cell_wire(view.cell).to_u32())
-        let locks_u16 = prior ?? port_guest_mem.GuestMemSys.rd_u16(arr_va + 8u64)
-        port_guest_mem.GuestMemSys.wr_u16(hdr + 12u64, locks_u16)
-        port_guest_mem.GuestMemSys.wr_u16(hdr + 14u64, view.vt)
-        port_guest_mem.GuestMemSys.wr_u32(hdr + 16u64, ndr_cell_tag(view.cell, view.features))
-        port_guest_mem.GuestMemSys.wr_u32(hdr + 20u64, view.count.to_u32())
-        port_guest_mem.GuestMemSys.wr_u32(hdr + 24u64, if view.data == 0u64 { 0u32 } else { 2u32 })
+        wr_u32_raw(hdr + 8u64, ndr_cell_wire(view.cell).to_u32())
+        let locks_u16 = prior ?? rd_u16_raw(arr_va + 8u64)
+        wr_u16_raw(hdr + 12u64, locks_u16)
+        wr_u16_raw(hdr + 14u64, view.vt)
+        wr_u32_raw(hdr + 16u64, ndr_cell_tag(view.cell, view.features))
+        wr_u32_raw(hdr + 20u64, view.count.to_u32())
+        wr_u32_raw(hdr + 24u64, if view.data == 0u64 { 0u32 } else { 2u32 })
         if view.cell is .Interface(g) {
             if iid_sz != 0u64 { let _ = guest_write_guid(hdr + 28u64, g) }
         }
@@ -836,7 +838,7 @@ priv fn ndr_writer_array(
         for i in 0u64..view.dims {
             let _ = guest_copy(bounds + 8u64 * i, arr_va + 24u64 + 8u64 * (view.dims - 1u64 - i), 8u64)
         }
-        port_guest_mem.GuestMemSys.wr_u32(bounds + 8u64 * view.dims, view.count.to_u32())
+        wr_u32_raw(bounds + 8u64 * view.dims, view.count.to_u32())
     }
     if view.data != 0u64 {
         match view.cell {
@@ -862,7 +864,7 @@ priv fn ndr_writer_array(
             }
             .Bstr => {
                 for i in 0u64..view.count {
-                    let b = port_guest_mem.GuestMemSys.rd_u64(view.data + i * 8u64)
+                    let b = rd_u64_raw(view.data + i * 8u64)
                     if ndr_writer_bstr(state, mut w, b) is .Err(c) { return .Err(c) }
                 }
             }
@@ -895,7 +897,7 @@ priv fn ndr_encode(
     state: Oleaut32BState,
     mut w: NdrWriter,
     spec: NdrEncodeSpec,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     match spec {
         .Variant(va) => ndr_writer_variant(state, mut w, va, 0u64, false)
         .Array(arr, iid, prior) => ndr_writer_array(state, mut w, arr, 0u64, iid, prior)
@@ -905,7 +907,7 @@ priv fn ndr_encode(
 priv fn ndr_validate_release_variant(
     state: Oleaut32BState,
     var_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let w = ndr_writer_new(0u64, NDR_LIMIT, true)
     let r = ndr_writer_variant(state, mut w, var_va, 0u64, false)
     ndr_writer_cleanup(state, mut w)
@@ -915,7 +917,7 @@ priv fn ndr_validate_release_variant(
 priv fn ndr_validate_release_array(
     state: Oleaut32BState,
     arr_va: u64,
-) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(), u32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let w = ndr_writer_new(0u64, NDR_LIMIT, true)
     let r = ndr_writer_array(state, mut w, arr_va, 0u64, 0u64, .None)
     ndr_writer_cleanup(state, mut w)

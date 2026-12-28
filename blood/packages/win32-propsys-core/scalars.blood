@@ -27,7 +27,7 @@ priv fn init_resource_string(
     id: u32,
     out_va: u64,
     vt: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     pv_init(out_va)
     let .Some(raw_units) = PropsysCoreHost.load_string_w(instance, id) else { return E_NOTIMPL }
@@ -55,7 +55,7 @@ priv fn var_change_scalar(
     mut s: PropsysCoreState,
     var_va: u64,
     vt: u16,
-) -> (i32, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+) -> (i32, u64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
     if tmp == 0u64 { return (E_OUTOFMEMORY, 0u64) }
     let hr = PropsysCoreHost.variant_change_type_ex(tmp, var_va, LOCALE_USER_DEFAULT, 0u16, vt)
@@ -64,32 +64,32 @@ priv fn var_change_scalar(
     (hr, payload)
 }
 
-priv fn var_to_u16_vt(mut s: PropsysCoreState, var_va: u64, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_u16_vt(mut s: PropsysCoreState, var_va: u64, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let (hr, payload) = var_change_scalar(mut s, var_va, vt)
     let _ = guest_wr_u16(out_va, low_u16(payload))
     hr
 }
 
-priv fn var_to_u32_vt(mut s: PropsysCoreState, var_va: u64, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_u32_vt(mut s: PropsysCoreState, var_va: u64, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let (hr, payload) = var_change_scalar(mut s, var_va, vt)
     let _ = guest_wr_u32(out_va, low_u32(payload))
     hr
 }
 
-priv fn var_to_u64_vt(mut s: PropsysCoreState, var_va: u64, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_u64_vt(mut s: PropsysCoreState, var_va: u64, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let (hr, payload) = var_change_scalar(mut s, var_va, vt)
     let _ = guest_wr_u64(out_va, payload)
     hr
 }
 
-priv fn var_to_double(mut s: PropsysCoreState, var_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_double(mut s: PropsysCoreState, var_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     var_to_u64_vt(mut s, var_va, VT_R8, out_va)
 }
 
-priv fn var_to_boolean(mut s: PropsysCoreState, var_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_boolean(mut s: PropsysCoreState, var_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let (hr, payload) = var_change_scalar(mut s, var_va, VT_BOOL)
     let b = low_i16(payload) != 0i16
@@ -97,31 +97,31 @@ priv fn var_to_boolean(mut s: PropsysCoreState, var_va: u64, out_va: u64) -> i32
     hr
 }
 
-priv fn var_to_default_u16(mut s: PropsysCoreState, var_va: u64, vt: u16, def: u16) -> u16 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_default_u16(mut s: PropsysCoreState, var_va: u64, vt: u16, def: u16) -> u16 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 || pv_vt(var_va) == VT_EMPTY { return def }
     let (hr, payload) = var_change_scalar(mut s, var_va, vt)
     if hr >= 0i32 { low_u16(payload) } else { def }
 }
 
-priv fn var_to_default_u32(mut s: PropsysCoreState, var_va: u64, vt: u16, def: u32) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_default_u32(mut s: PropsysCoreState, var_va: u64, vt: u16, def: u32) -> u32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 || pv_vt(var_va) == VT_EMPTY { return def }
     let (hr, payload) = var_change_scalar(mut s, var_va, vt)
     if hr >= 0i32 { low_u32(payload) } else { def }
 }
 
-priv fn var_to_default_u64(mut s: PropsysCoreState, var_va: u64, vt: u16, def: u64) -> u64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_default_u64(mut s: PropsysCoreState, var_va: u64, vt: u16, def: u64) -> u64 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 || pv_vt(var_va) == VT_EMPTY { return def }
     let (hr, payload) = var_change_scalar(mut s, var_va, vt)
     if hr >= 0i32 { payload } else { def }
 }
 
-priv fn var_to_boolean_default(mut s: PropsysCoreState, var_va: u64, def: i32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_boolean_default(mut s: PropsysCoreState, var_va: u64, def: i32) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if var_va == 0u64 || pv_vt(var_va) == VT_EMPTY { return def }
     let (hr, payload) = var_change_scalar(mut s, var_va, VT_BOOL)
     if hr >= 0i32 { if low_i16(payload) != 0i16 { TRUE_BOOL } else { FALSE_BOOL } } else { def }
 }
 
-priv fn var_to_string_alloc(mut s: PropsysCoreState, var_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_string_alloc(mut s: PropsysCoreState, var_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     write_null_out(out_va)
     let tmp = alloc_temp(mut s, PROPVARIANT_SIZE)
@@ -141,7 +141,7 @@ priv fn var_to_string_alloc(mut s: PropsysCoreState, var_va: u64, out_va: u64) -
     S_OK
 }
 
-priv fn init_pv_from_strret(src_va: u64, pidl_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn init_pv_from_strret(src_va: u64, pidl_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     pv_init(out_va)
     if src_va == 0u64 { return E_INVALIDARG }
@@ -150,7 +150,7 @@ priv fn init_pv_from_strret(src_va: u64, pidl_va: u64, out_va: u64) -> i32 needs
     hr
 }
 
-priv fn init_var_from_strret(mut s: PropsysCoreState, src_va: u64, pidl_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn init_var_from_strret(mut s: PropsysCoreState, src_va: u64, pidl_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     pv_init(out_va)
     if src_va == 0u64 { return E_INVALIDARG }
@@ -170,7 +170,7 @@ priv fn init_var_from_strret(mut s: PropsysCoreState, src_va: u64, pidl_va: u64,
     hr
 }
 
-priv fn pv_to_strret(mut s: PropsysCoreState, value_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn pv_to_strret(mut s: PropsysCoreState, value_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let _ = guest_wr_u32(out_va, 0u32) // STRRET_WSTR
     let field_va = out_va + 8u64
@@ -183,7 +183,7 @@ priv fn pv_to_strret(mut s: PropsysCoreState, value_va: u64, out_va: u64) -> i32
     hr
 }
 
-priv fn var_to_strret(mut s: PropsysCoreState, value_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_strret(mut s: PropsysCoreState, value_va: u64, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     if value_va == 0u64 || pv_vt(value_va) != VT_BSTR {
         write_null_out(out_va + 8u64)
@@ -192,13 +192,13 @@ priv fn var_to_strret(mut s: PropsysCoreState, value_va: u64, out_va: u64) -> i3
     pv_to_strret(mut s, value_va, out_va)
 }
 
-priv fn automation_date(mut s: PropsysCoreState, value_va: u64) -> (i32, f64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn automation_date(mut s: PropsysCoreState, value_va: u64) -> (i32, f64) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (hr, bits) = var_change_scalar(mut s, value_va, VT_DATE)
     if hr < 0i32 { return (hr, 0.0f64) }
     (S_OK, std.f64.from_bits(bits))
 }
 
-priv fn var_to_dos_datetime(mut s: PropsysCoreState, value_va: u64, date_va: u64, time_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_dos_datetime(mut s: PropsysCoreState, value_va: u64, date_va: u64, time_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if date_va == 0u64 || time_va == 0u64 { return E_POINTER }
     let (hr, d) = automation_date(mut s, value_va)
     if hr < 0i32 { return hr }
@@ -208,7 +208,7 @@ priv fn var_to_dos_datetime(mut s: PropsysCoreState, value_va: u64, date_va: u64
     S_OK
 }
 
-priv fn var_to_filetime(mut s: PropsysCoreState, value_va: u64, flags: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn var_to_filetime(mut s: PropsysCoreState, value_va: u64, flags: i32, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if out_va == 0u64 { return E_POINTER }
     let (hr, d) = automation_date(mut s, value_va)
     if hr < 0i32 { return hr }

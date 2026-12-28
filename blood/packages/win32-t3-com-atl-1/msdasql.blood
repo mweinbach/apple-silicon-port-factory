@@ -28,7 +28,7 @@ pub fn msdasql_create_rowset(
     mut st: Win32T3ComAtl1State,
     move columns: Vec<str>,
     move rows: Vec<Vec<Option<str>>>,
-) -> u64 needs { port_guest_mem.GuestMemSys } {
+) -> u64 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let n_rows = rows.len()
     let row_refs: Vec<u32> = Vec.with_capacity(n_rows)
     for _ in 0u64..n_rows { row_refs.push(0u32) }
@@ -48,7 +48,8 @@ pub fn msdasql_create_rowset(
 }
 
 pub fn msdasql_row_add_ref_rows(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let c_rows = a.rdx
     let rgh_rows = a.r8
@@ -88,7 +89,8 @@ pub fn msdasql_row_get_data(st: Win32T3ComAtl1State, a: Win64Args) -> i32 {
 }
 
 pub fn msdasql_row_get_next_rows(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let l_offset = a.i64(2u64)
     let c_rows = a.i64(3u64)
@@ -145,7 +147,8 @@ pub fn msdasql_row_get_next_rows(mut st: Win32T3ComAtl1State, a: Win64Args) -> i
 }
 
 pub fn msdasql_row_release_rows(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let c_rows = a.rdx
     let rgh_rows = a.r8
@@ -179,7 +182,8 @@ pub fn msdasql_row_restart_pos(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32
 }
 
 pub fn msdasql_col_get_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pc_cols = a.rdx
     let prg_info = a.r8
@@ -233,7 +237,7 @@ pub fn msdasql_col_get_info(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
     S_OK
 }
 
-pub fn msdasql_col_map_ids(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn msdasql_col_map_ids(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let c_ids = a.rdx
     let rg_cols = a.r9
     if c_ids > 0u64 && rg_cols == 0u64 { return E_INVALIDARG }
@@ -242,7 +246,8 @@ pub fn msdasql_col_map_ids(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemS
 }
 
 pub fn msdasql_acc_add_ref(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(rs) = st.msdasql_rowsets.remove(base) else { return E_INVALIDARG }
     let hr = acc_add_ref_list(mut rs.accessors, a.rdx, a.r8)
@@ -251,7 +256,8 @@ pub fn msdasql_acc_add_ref(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args)
 }
 
 pub fn msdasql_acc_create(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(rs) = st.msdasql_rowsets.remove(base) else { return E_INVALIDARG }
     let hr = acc_create_list(mut rs.accessors, mut rs.next_accessor, a.u32(1u64), a.arg(5u64))
@@ -260,14 +266,16 @@ pub fn msdasql_acc_create(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) 
 }
 
 pub fn msdasql_acc_get_bindings(st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(rsv) = st.msdasql_rowsets.get_view(base) else { return E_INVALIDARG }
     acc_get_bindings_list(rsv.accessors.view_of(), a.rdx, a.r8, a.r9, a.arg(4u64))
 }
 
 pub fn msdasql_acc_release(mut st: Win32T3ComAtl1State, base: u64, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let .Some(rs) = st.msdasql_rowsets.remove(base) else { return E_INVALIDARG }
     let hr = acc_release_list(mut rs.accessors, a.rdx, a.r8)
@@ -324,7 +332,8 @@ priv fn exec_odbc_query(hdbc: u64, sql: str) -> Result<OdbcQueryOut, i32> needs 
 }
 
 pub fn msdasql_cmd_execute(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let outer = a.rdx
     let riid = a.r8
@@ -367,7 +376,8 @@ pub fn msdasql_cmd_execute(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 nee
 }
 
 pub fn msdasql_cmd_get_session(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let riid = a.rdx
     let pp_sess = a.r8
@@ -381,7 +391,8 @@ pub fn msdasql_cmd_get_session(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32
 }
 
 pub fn msdasql_cmd_get_text(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let pguid = a.rdx
     let ppwsz = a.r8
@@ -406,7 +417,8 @@ pub fn msdasql_cmd_get_text(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn msdasql_cmd_set_text(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let base = resolve_obj_base(st, a.rcx, OKIND_MSDASQL_COMMAND)
     let .Some(cmd) = st.msdasql_commands.remove(base) else { return E_INVALIDARG }
@@ -417,7 +429,8 @@ pub fn msdasql_cmd_set_text(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 ne
 }
 
 pub fn msdasql_sess_open_rowset(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let outer = a.rdx
     let p_table = a.r8
@@ -451,7 +464,8 @@ pub fn msdasql_sess_open_rowset(mut st: Win32T3ComAtl1State, a: Win64Args) -> i3
 }
 
 pub fn msdasql_sess_create_cmd(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let outer = a.rdx
     let riid = a.r8
@@ -475,7 +489,7 @@ pub fn msdasql_sess_create_cmd(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32
     hr
 }
 
-pub fn msdasql_props_get_empty(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn msdasql_props_get_empty(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let pc = a.r9
     let prg = a.arg(4u64)
     if pc != 0u64 { wr_u32(pc, 0u32) }
@@ -484,7 +498,8 @@ pub fn msdasql_props_get_empty(a: Win64Args) -> i32 needs { port_guest_mem.Guest
 }
 
 pub fn msdasql_sess_get_ds(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let riid = a.rdx
     let pp_ds = a.r8
@@ -530,7 +545,7 @@ pub fn msdasql_prov_uninit(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 nee
     S_OK
 }
 
-pub fn msdasql_prov_get_prop_info(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn msdasql_prov_get_prop_info(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.r9 != 0u64 { wr_u32(a.r9, 0u32) }
     write_null_out(a.arg(4u64))
     write_null_out(a.arg(5u64))
@@ -538,7 +553,8 @@ pub fn msdasql_prov_get_prop_info(a: Win64Args) -> i32 needs { port_guest_mem.Gu
 }
 
 pub fn msdasql_prov_set_props(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     let c_sets = a.u32(1u64).to_u64()
     let rg_sets = a.r8
@@ -575,7 +591,8 @@ pub fn msdasql_prov_set_props(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 
 }
 
 pub fn msdasql_prov_create_sess(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let outer = a.rdx
     let riid = a.r8
@@ -633,14 +650,15 @@ pub fn msdasql_prov_create_sess(mut st: Win32T3ComAtl1State, a: Win64Args) -> i3
     hr
 }
 
-pub fn msdasql_prov_get_clsid(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys } {
+pub fn msdasql_prov_get_clsid(a: Win64Args) -> i32 needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     if a.rdx == 0u64 { return E_POINTER }
     wr_guid(a.rdx, CLSID_MSDASQL)
     S_OK
 }
 
 pub fn msdasql_enum_get_sources(mut st: Win32T3ComAtl1State, a: Win64Args) -> i32 needs {
-    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host
+    port_guest_mem.GuestMemSys, Win32T3ComAtl1Host,
+    win32_rt_base.GuestIo
 } {
     let outer = a.rdx
     let riid = a.r8
@@ -676,7 +694,7 @@ pub fn msdasql_cf_create_instance(
     outer: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     write_null_out(ppv)
     if ppv == 0u64 || riid == 0u64 { return E_POINTER }
     if outer != 0u64 { return CLASS_E_NOAGGREGATION }
@@ -715,7 +733,7 @@ pub fn msdasql_dll_get_class_object(
     rclsid: u64,
     riid: u64,
     ppv: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Win32T3ComAtl1Host, win32_rt_base.GuestIo } {
     write_null_out(ppv)
     if rclsid == 0u64 || riid == 0u64 || ppv == 0u64 { return E_POINTER }
     let .Some(clsid) = rd_guid(rclsid) else { return E_POINTER }

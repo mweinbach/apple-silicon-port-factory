@@ -40,11 +40,11 @@ priv fn unary_value(
     in_va: u64,
     op: UnaryOp,
     dest_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
-    let vt = port_guest_mem.GuestMemSys.rd_u16(in_va)
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
+    let vt = rd_u16_raw(in_va)
     let payload = dest_va + 8u64
     if vt == VT_NULL {
-        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_NULL)
+        wr_u16_raw(dest_va, VT_NULL)
         return S_OK
     }
     let is_abs = op is .Abs
@@ -68,17 +68,17 @@ priv fn unary_value(
     }
     if is_abs && (vt == VT_VARIANT || (vt & VT_BYREF) != 0u16) { return DISP_E_BADVARTYPE }
     let value: CoercedVal = if vt == VT_BSTR {
-        let bstr = port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64)
+        let bstr = rd_u64_raw(in_va + 8u64)
         let .Ok(tmp) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
         let st = number_from_string(mut state, bstr, LOCALE_USER_DEFAULT, 0u32, VT_R8, tmp)
         if st >= 0i32 {
-            let f = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(tmp))
+            let f = std.f64.from_bits(rd_u64_raw(tmp))
             free_scratch(mut state, tmp)
             vt = VT_R8
             .Float(f, .Double)
         } else if is_not {
             let hr = number_from_string(mut state, bstr, LOCALE_USER_DEFAULT, VAR_LOCALBOOL, VT_BOOL, tmp)
-            let b = u16_to_i16(port_guest_mem.GuestMemSys.rd_u16(tmp))
+            let b = u16_to_i16(rd_u16_raw(tmp))
             free_scratch(mut state, tmp)
             if hr < 0i32 { return hr }
             vt = VT_BOOL
@@ -99,23 +99,23 @@ priv fn unary_value(
                 .Ok(k) => k
                 .Err(hr) => return hr
             }
-            port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_UI1)
-            port_guest_mem.GuestMemSys.wr_u8(payload, ~((u & 0xFFu64).to_u8()))
+            wr_u16_raw(dest_va, VT_UI1)
+            wr_u8_raw(payload, ~((u & 0xFFu64).to_u8()))
         } else if vt == VT_I2 || vt == VT_BOOL || vt == VT_EMPTY {
             let k = match coerced_to_i64(value) {
                 .Ok(x) => x
                 .Err(hr) => return hr
             }
-            port_guest_mem.GuestMemSys.wr_u16(dest_va, if vt == VT_BOOL { VT_BOOL } else { VT_I2 })
+            wr_u16_raw(dest_va, if vt == VT_BOOL { VT_BOOL } else { VT_I2 })
             let raw = (k.cast_unsigned() & 0xFFFFu64).to_u16()
-            port_guest_mem.GuestMemSys.wr_u16(payload, ~raw)
+            wr_u16_raw(payload, ~raw)
         } else if vt == VT_I8 {
             let k = match coerced_to_i64(value) {
                 .Ok(x) => x
                 .Err(hr) => return hr
             }
-            port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_I8)
-            port_guest_mem.GuestMemSys.wr_u64(payload, ~k.cast_unsigned())
+            wr_u16_raw(dest_va, VT_I8)
+            wr_u64_raw(payload, ~k.cast_unsigned())
         } else {
             let n: u32 = match value {
                 .U64(u) => (u & 0xFFFF_FFFFu64).to_u32()
@@ -128,8 +128,8 @@ priv fn unary_value(
                     k.to_i32().cast_unsigned()
                 }
             }
-            port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_I4)
-            port_guest_mem.GuestMemSys.wr_u32(payload, ~n)
+            wr_u16_raw(dest_va, VT_I4)
+            wr_u32_raw(payload, ~n)
         }
         return S_OK
     }
@@ -150,7 +150,7 @@ priv fn unary_value(
             .Not => E_UNEXPECTED
         }
         if hr < 0i32 { return hr }
-        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_DECIMAL)
+        wr_u16_raw(dest_va, VT_DECIMAL)
         return S_OK
     }
     if value is .Cy(cy) {
@@ -171,13 +171,13 @@ priv fn unary_value(
                 } else {
                     trunc.lo
                 }
-                port_guest_mem.GuestMemSys.wr_u64(payload, signed_u)
+                wr_u64_raw(payload, signed_u)
                 S_OK
             }
             .Not => E_UNEXPECTED
         }
         if hr < 0i32 { return hr }
-        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_CY)
+        wr_u16_raw(dest_va, VT_CY)
         return S_OK
     }
     if vt == VT_R4 || vt == VT_R8 || vt == VT_DATE {
@@ -196,7 +196,7 @@ priv fn unary_value(
             }
             .Not => n
         }
-        port_guest_mem.GuestMemSys.wr_u16(dest_va, vt)
+        wr_u16_raw(dest_va, vt)
         if vt == VT_R4 {
             let _ = guest_wr_f32(payload, result.to_f32())
         } else {
@@ -209,7 +209,7 @@ priv fn unary_value(
     }
     if is_abs {
         if value is .U64(_) {
-            port_guest_mem.GuestMemSys.wr_u16(dest_va, vt)
+            wr_u16_raw(dest_va, vt)
             return match write_scalar(mut state, value, vt, payload) {
                 .Ok(()) => S_OK
                 .Err(hr) => hr
@@ -224,7 +224,7 @@ priv fn unary_value(
         if vt == VT_I2 && n == -32768i64 {
             vt = VT_I4
         } else if (vt == VT_I4 && n == -2147483648i64) || n == std.i64.MIN {
-            port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_R8)
+            wr_u16_raw(dest_va, VT_R8)
             let _ = guest_wr_f64(payload, -n.to_f64())
             return S_OK
         }
@@ -238,7 +238,7 @@ priv fn unary_value(
     } else {
         n
     }
-    port_guest_mem.GuestMemSys.wr_u16(dest_va, vt)
+    wr_u16_raw(dest_va, vt)
     match write_scalar(mut state, .I64(result), vt, payload) {
         .Ok(()) => S_OK
         .Err(hr) => hr
@@ -250,13 +250,13 @@ priv fn unary_variant(
     in_va: u64,
     out_va: u64,
     op: UnaryOp,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if in_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     let temp = alloc_var_buf(mut state)
     if temp == 0u64 { return E_OUTOFMEMORY }
-    let input_type = port_guest_mem.GuestMemSys.rd_u16(in_va)
+    let input_type = rd_u16_raw(in_va)
     let status: i32 = if input_type == VT_DISPATCH {
-        let obj = port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64)
+        let obj = rd_u64_raw(in_va + 8u64)
         let fetched = alloc_var_buf(mut state)
         if fetched == 0u64 {
             free_scratch(mut state, temp)
@@ -281,30 +281,30 @@ priv fn unary_variant(
         free_scratch(mut state, temp)
         let is_abs = op is .Abs
         if in_va != out_va && !is_abs {
-            port_guest_mem.GuestMemSys.wr_u16(out_va, VT_EMPTY)
+            wr_u16_raw(out_va, VT_EMPTY)
         }
         status
     }
 }
 
-priv fn write_bits_var(dst_va: u64, vt: u16, value: i64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_bits_var(dst_va: u64, vt: u16, value: i64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(dst_va, VARIANT_SIZE)
-    port_guest_mem.GuestMemSys.wr_u16(dst_va, vt)
+    wr_u16_raw(dst_va, vt)
     let u = value.cast_unsigned()
     if vt == VT_UI1 {
-        port_guest_mem.GuestMemSys.wr_u8(dst_va + 8u64, (u & 0xFFu64).to_u8())
+        wr_u8_raw(dst_va + 8u64, (u & 0xFFu64).to_u8())
     } else if vt == VT_I2 || vt == VT_BOOL {
-        port_guest_mem.GuestMemSys.wr_u16(dst_va + 8u64, (u & 0xFFFFu64).to_u16())
+        wr_u16_raw(dst_va + 8u64, (u & 0xFFFFu64).to_u16())
     } else if vt == VT_I4 {
-        port_guest_mem.GuestMemSys.wr_u32(dst_va + 8u64, (u & 0xFFFF_FFFFu64).to_u32())
+        wr_u32_raw(dst_va + 8u64, (u & 0xFFFF_FFFFu64).to_u32())
     } else {
-        port_guest_mem.GuestMemSys.wr_u64(dst_va + 8u64, u)
+        wr_u64_raw(dst_va + 8u64, u)
     }
 }
 
-priv fn write_real_var(dst_va: u64, vt: u16, value: f64) needs { port_guest_mem.GuestMemSys } {
+priv fn write_real_var(dst_va: u64, vt: u16, value: f64) needs { port_guest_mem.GuestMemSys, win32_rt_base.GuestIo } {
     let _ = guest_zero(dst_va, VARIANT_SIZE)
-    port_guest_mem.GuestMemSys.wr_u16(dst_va, vt)
+    wr_u16_raw(dst_va, vt)
     if vt == VT_R4 {
         let _ = guest_wr_f32(dst_va + 8u64, value.to_f32())
     } else {
@@ -382,7 +382,8 @@ priv fn arith_type(op: BinOp, l: u16, r: u16) -> Result<u16, i32> {
 }
 
 priv fn integer_math(op: BinOp, init_vt: u16, a: i64, b: i64, dst_va: u64) needs {
-    port_guest_mem.GuestMemSys
+    port_guest_mem.GuestMemSys,
+    win32_rt_base.GuestIo
 } {
     if op is .Sub {
         write_bits_var(dst_va, init_vt, std.i64.wrapping_sub(a, b))
@@ -408,7 +409,7 @@ priv fn read_arith_operand(
     mut state: Oleaut32BState,
     in_va: u64,
     vt: u16,
-) -> Result<CoercedVal, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<CoercedVal, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     match read_variant_value(in_va, vt) {
         .Ok(.Str(s)) => automation_string_value(mut state, s, LOCALE_USER_DEFAULT, 0u32, VT_R8)
         other => other
@@ -423,14 +424,14 @@ priv fn eval_arithmetic(
     l_va: u64,
     r_va: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let vt = match arith_type(op, lt, rt) {
         .Ok(v) => v
         .Err(hr) => return hr
     }
     if vt == VT_NULL {
         let _ = guest_zero(dst_va, VARIANT_SIZE)
-        port_guest_mem.GuestMemSys.wr_u16(dst_va, VT_NULL)
+        wr_u16_raw(dst_va, VT_NULL)
         return S_OK
     }
     if vt == VT_BSTR {
@@ -484,7 +485,7 @@ priv fn eval_arithmetic(
             .Mul => var_cy_mul(x, y, tmp)
             _ => DISP_E_BADVARTYPE
         }
-        let val = port_guest_mem.GuestMemSys.rd_u64(tmp).cast_signed()
+        let val = rd_u64_raw(tmp).cast_signed()
         free_scratch(mut state, tmp)
         if hr < 0i32 { return hr }
         write_bits_var(dst_va, VT_CY, val)
@@ -587,12 +588,12 @@ priv fn logic_operand(
     t1: u16,
     i: u32,
     in_va: u64,
-) -> Result<(u16, CoercedVal), i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<(u16, CoercedVal), i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let vt = if i == 0u32 { t0 } else { t1 }
     let peer = if i == 0u32 { t1 } else { t0 }
     if vt == VT_NULL { return .Ok((VT_NULL, .Empty)) }
     if vt == VT_BSTR && (op is .Or) && (peer == VT_EMPTY || peer == VT_NULL) {
-        if port_guest_mem.GuestMemSys.rd_u64(in_va + 8u64) == 0u64 {
+        if rd_u64_raw(in_va + 8u64) == 0u64 {
             return .Err(DISP_E_BADVARTYPE)
         }
     }
@@ -631,7 +632,7 @@ priv fn logic_word(
     vt: u16,
     source: u16,
     val: CoercedVal,
-) -> Result<i64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> Result<i64, i32> needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if vt == VT_BOOL {
         if val is .Bool(b) { return .Ok(b.to_i64()) }
     }
@@ -642,9 +643,9 @@ priv fn logic_word(
         if val is .U64(n) { return .Ok(n.cast_signed()) }
     }
     let .Ok(tmp) = (try state.heap.alloc(0u32, 8u64)) else { return .Err(E_OUTOFMEMORY) }
-    port_guest_mem.GuestMemSys.wr_u64(tmp, 0u64)
+    wr_u64_raw(tmp, 0u64)
     let r = write_scalar(mut state, val, vt, tmp)
-    let word = port_guest_mem.GuestMemSys.rd_u64(tmp).cast_signed()
+    let word = rd_u64_raw(tmp).cast_signed()
     free_scratch(mut state, tmp)
     match r {
         .Ok(()) => .Ok(word)
@@ -678,10 +679,10 @@ priv fn eval_logic(
     l_va: u64,
     r_va: u64,
     dst_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if (t0 == VT_NULL && t1 == VT_NULL) || (pair_has(t0, t1, VT_NULL) && ((op is .Xor) || (op is .Eqv))) {
         let _ = guest_zero(dst_va, VARIANT_SIZE)
-        port_guest_mem.GuestMemSys.wr_u16(dst_va, VT_NULL)
+        wr_u16_raw(dst_va, VT_NULL)
         return S_OK
     }
     let (l, a) = match logic_operand(mut state, op, t0, t1, 0u32, l_va) {
@@ -732,7 +733,7 @@ priv fn eval_logic(
             }
         }
         let _ = guest_zero(dst_va, VARIANT_SIZE)
-        port_guest_mem.GuestMemSys.wr_u16(dst_va, VT_NULL)
+        wr_u16_raw(dst_va, VT_NULL)
         return S_OK
     }
     let x = match logic_word(mut state, vt, l, a) {
@@ -761,7 +762,7 @@ priv fn binary_op_export(
     left_va: u64,
     right_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if left_va == 0u64 || right_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     let res_buf = alloc_var_buf(mut state)
     let f0 = alloc_var_buf(mut state)
@@ -774,31 +775,31 @@ priv fn binary_op_export(
     }
     let in0 = left_va
     let in1 = right_va
-    let t0 = port_guest_mem.GuestMemSys.rd_u16(in0)
-    let t1 = port_guest_mem.GuestMemSys.rd_u16(in1)
+    let t0 = rd_u16_raw(in0)
+    let t1 = rd_u16_raw(in1)
     let status = validate_bin_op(op, t0, t1)
     if status == S_OK && pair_has(t0, t1, VT_NULL) && ((op is .Add) || (op is .Sub) || (op is .Xor) || (op is .Eqv)) {
-        port_guest_mem.GuestMemSys.wr_u16(res_buf, VT_NULL)
+        wr_u16_raw(res_buf, VT_NULL)
     } else if status == S_OK {
         if t0 == VT_DISPATCH {
-            let obj = port_guest_mem.GuestMemSys.rd_u64(in0 + 8u64)
+            let obj = rd_u64_raw(in0 + 8u64)
             let hr = default_value(mut state, obj, LOCALE_USER_DEFAULT, f0)
             if hr < 0i32 {
                 status = hr
             } else {
                 in0 = f0
-                t0 = port_guest_mem.GuestMemSys.rd_u16(in0)
+                t0 = rd_u16_raw(in0)
                 status = if t0 == VT_DISPATCH { DISP_E_TYPEMISMATCH } else { validate_bin_op(op, t0, t1) }
             }
         }
         if status == S_OK && t1 == VT_DISPATCH {
-            let obj = port_guest_mem.GuestMemSys.rd_u64(in1 + 8u64)
+            let obj = rd_u64_raw(in1 + 8u64)
             let hr = default_value(mut state, obj, LOCALE_USER_DEFAULT, f1)
             if hr < 0i32 {
                 status = hr
             } else {
                 in1 = f1
-                t1 = port_guest_mem.GuestMemSys.rd_u16(in1)
+                t1 = rd_u16_raw(in1)
                 status = if t1 == VT_DISPATCH { DISP_E_TYPEMISMATCH } else { validate_bin_op(op, t0, t1) }
             }
         }
@@ -809,23 +810,23 @@ priv fn binary_op_export(
             }
         }
     }
-    if port_guest_mem.GuestMemSys.rd_u16(f0) != 0u16 { let _ = variant_clear_internal(mut state, f0) }
-    if port_guest_mem.GuestMemSys.rd_u16(f1) != 0u16 { let _ = variant_clear_internal(mut state, f1) }
+    if rd_u16_raw(f0) != 0u16 { let _ = variant_clear_internal(mut state, f0) }
+    if rd_u16_raw(f1) != 0u16 { let _ = variant_clear_internal(mut state, f1) }
     free_scratch(mut state, f0)
     free_scratch(mut state, f1)
     let alias = left_va == out_va || right_va == out_va
     if status == S_OK {
         if alias {
-            let ovt = port_guest_mem.GuestMemSys.rd_u16(out_va)
+            let ovt = rd_u16_raw(out_va)
             if ovt == VT_BSTR || ovt == VT_DISPATCH { let _ = variant_clear_internal(mut state, out_va) }
         }
         let _ = guest_copy(out_va, res_buf, VARIANT_SIZE)
     } else if !alias {
         if (op is .Add) || (op is .Mul) {
-            port_guest_mem.GuestMemSys.wr_u16(out_va, VT_EMPTY)
-            port_guest_mem.GuestMemSys.wr_u32(out_va + 8u64, 0u32)
+            wr_u16_raw(out_va, VT_EMPTY)
+            wr_u32_raw(out_va + 8u64, 0u32)
         } else if (op is .Div) && (status == DISP_E_DIVBYZERO || status == DISP_E_OVERFLOW) {
-            port_guest_mem.GuestMemSys.wr_u16(out_va, VT_EMPTY)
+            wr_u16_raw(out_va, VT_EMPTY)
         }
     }
     free_scratch(mut state, res_buf)
@@ -837,11 +838,11 @@ priv fn variant_cat_inner(
     l_va: u64,
     r_va: u64,
     out_va: u64,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
-    let t0 = port_guest_mem.GuestMemSys.rd_u16(l_va)
-    let t1 = port_guest_mem.GuestMemSys.rd_u16(r_va)
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
+    let t0 = rd_u16_raw(l_va)
+    let t1 = rd_u16_raw(r_va)
     if t0 == VT_NULL && t1 == VT_NULL {
-        port_guest_mem.GuestMemSys.wr_u16(out_va, VT_NULL)
+        wr_u16_raw(out_va, VT_NULL)
         return S_OK
     }
     let s0: u64 = 0u64
@@ -855,7 +856,7 @@ priv fn variant_cat_inner(
         if vt == VT_NULL || vt == VT_EMPTY { continue }
         let bstr: u64 = 0u64
         if vt == VT_BSTR {
-            bstr = port_guest_mem.GuestMemSys.rd_u64(ptr + 8u64)
+            bstr = rd_u64_raw(ptr + 8u64)
         } else if vt == VT_ERROR || vt == VT_VARIANT || vt == VT_DISPATCH {
             hr = DISP_E_TYPEMISMATCH
             break
@@ -869,7 +870,7 @@ priv fn variant_cat_inner(
                 break
             }
             let nhr = number_to_bstr(mut state, val, 0u32, VAR_LOCALBOOL, slot)
-            bstr = port_guest_mem.GuestMemSys.rd_u64(slot)
+            bstr = rd_u64_raw(slot)
             free_scratch(mut state, slot)
             if nhr < 0i32 {
                 hr = nhr
@@ -885,11 +886,11 @@ priv fn variant_cat_inner(
             return E_OUTOFMEMORY
         }
         hr = var_bstr_cat(mut state, s0, s1, slot)
-        let combined = port_guest_mem.GuestMemSys.rd_u64(slot)
+        let combined = rd_u64_raw(slot)
         free_scratch(mut state, slot)
         if hr >= 0i32 {
-            port_guest_mem.GuestMemSys.wr_u16(out_va, VT_BSTR)
-            port_guest_mem.GuestMemSys.wr_u64(out_va + 8u64, combined)
+            wr_u16_raw(out_va, VT_BSTR)
+            wr_u64_raw(out_va + 8u64, combined)
         }
     }
     if t0 != VT_BSTR { free_bstr(mut state, s0) }
@@ -903,12 +904,12 @@ priv fn variant_idiv_mod_pow(
     r_va: u64,
     dest_va: u64,
     kind: u8, // 0=Idiv, 1=Mod, 2=Pow
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
-    let l = port_guest_mem.GuestMemSys.rd_u16(l_va)
-    let r = port_guest_mem.GuestMemSys.rd_u16(r_va)
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
+    let l = rd_u16_raw(l_va)
+    let r = rd_u16_raw(r_va)
     if ((l | r) & ~VT_TYPEMASK) != 0u16 { return DISP_E_BADVARTYPE }
     if l == VT_NULL || r == VT_NULL {
-        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_NULL)
+        wr_u16_raw(dest_va, VT_NULL)
         return S_OK
     }
     if l == VT_DISPATCH || r == VT_DISPATCH { return DISP_E_TYPEMISMATCH }
@@ -931,15 +932,15 @@ priv fn variant_idiv_mod_pow(
             free_scratch(mut state, t)
             return E_FAIL
         }
-        let a = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(t + 8u64))
+        let a = std.f64.from_bits(rd_u64_raw(t + 8u64))
         let _ = variant_clear_internal(mut state, t)
         if variant_change_type_ex(mut state, t, r_va, 0u32, 0u16, VT_R8) < 0i32 {
             free_scratch(mut state, t)
             return E_FAIL
         }
-        let b = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(t + 8u64))
+        let b = std.f64.from_bits(rd_u64_raw(t + 8u64))
         free_scratch(mut state, t)
-        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_R8)
+        wr_u16_raw(dest_va, VT_R8)
         let _ = guest_wr_f64(payload, std.f64.pow(a, b))
         return S_OK
     }
@@ -948,8 +949,8 @@ priv fn variant_idiv_mod_pow(
     }
     if kind == 0u8 && r == VT_EMPTY { return DISP_E_BADVARTYPE }
     if kind == 1u8 && l == VT_EMPTY && r != VT_BSTR && r != VT_DATE && r != VT_EMPTY && r != VT_DECIMAL {
-        port_guest_mem.GuestMemSys.wr_u16(dest_va, VT_I4)
-        port_guest_mem.GuestMemSys.wr_u32(payload, 0u32)
+        wr_u16_raw(dest_va, VT_I4)
+        wr_u32_raw(payload, 0u32)
         return S_OK
     }
     let l_small = l == VT_EMPTY || l == VT_I2 || l == VT_UI1 || l == VT_BOOL
@@ -1015,7 +1016,7 @@ priv fn variant_idiv_mod_pow(
     }
     match write_scalar(mut state, .I64(result), target, payload) {
         .Ok(()) => {
-            port_guest_mem.GuestMemSys.wr_u16(dest_va, target)
+            wr_u16_raw(dest_va, target)
             S_OK
         }
         .Err(hr) => hr
@@ -1028,7 +1029,7 @@ priv fn binary_with_disp(
     right_va: u64,
     out_va: u64,
     mode: u8, // 0=Idiv, 1=Mod, 2=Pow, 3=Cat
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if left_va == 0u64 || right_va == 0u64 || out_va == 0u64 { return E_INVALIDARG }
     let alias = left_va == out_va || right_va == out_va
     let f0 = alloc_var_buf(mut state)
@@ -1043,12 +1044,12 @@ priv fn binary_with_disp(
     let in0 = left_va
     let in1 = right_va
     let status: i32 = S_OK
-    if port_guest_mem.GuestMemSys.rd_u16(in0) == VT_DISPATCH {
-        let hr = default_value(mut state, port_guest_mem.GuestMemSys.rd_u64(in0 + 8u64), LOCALE_USER_DEFAULT, f0)
+    if rd_u16_raw(in0) == VT_DISPATCH {
+        let hr = default_value(mut state, rd_u64_raw(in0 + 8u64), LOCALE_USER_DEFAULT, f0)
         if hr < 0i32 { status = hr } else { in0 = f0 }
     }
-    if status == S_OK && port_guest_mem.GuestMemSys.rd_u16(in1) == VT_DISPATCH {
-        let hr = default_value(mut state, port_guest_mem.GuestMemSys.rd_u64(in1 + 8u64), LOCALE_USER_DEFAULT, f1)
+    if status == S_OK && rd_u16_raw(in1) == VT_DISPATCH {
+        let hr = default_value(mut state, rd_u64_raw(in1 + 8u64), LOCALE_USER_DEFAULT, f1)
         if hr < 0i32 { status = hr } else { in1 = f1 }
     }
     if status == S_OK {
@@ -1064,12 +1065,12 @@ priv fn binary_with_disp(
     free_scratch(mut state, f1)
     if status >= 0i32 {
         if alias {
-            let ovt = port_guest_mem.GuestMemSys.rd_u16(out_va)
+            let ovt = rd_u16_raw(out_va)
             if ovt == VT_BSTR || ovt == VT_DISPATCH { let _ = variant_clear_internal(mut state, out_va) }
         }
         let _ = guest_copy(out_va, res, VARIANT_SIZE)
     } else if !alias {
-        port_guest_mem.GuestMemSys.wr_u16(out_va, VT_EMPTY)
+        wr_u16_raw(out_va, VT_EMPTY)
     }
     free_scratch(mut state, res)
     status
@@ -1083,7 +1084,7 @@ priv fn var_cmp_as(
     r: u16,
     lcid: u32,
     vt: u16,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     let a = alloc_var_buf(mut state)
     let b = alloc_var_buf(mut state)
     let inp = alloc_var_buf(mut state)
@@ -1094,7 +1095,7 @@ priv fn var_cmp_as(
         return E_OUTOFMEMORY
     }
     let _ = guest_copy(inp, left_va, VARIANT_SIZE)
-    port_guest_mem.GuestMemSys.wr_u16(inp, l)
+    wr_u16_raw(inp, l)
     let ha = variant_change_type_ex(mut state, a, inp, lcid, 0u16, vt)
     if ha < 0i32 {
         free_scratch(mut state, a)
@@ -1103,7 +1104,7 @@ priv fn var_cmp_as(
         return ha
     }
     let _ = guest_copy(inp, right_va, VARIANT_SIZE)
-    port_guest_mem.GuestMemSys.wr_u16(inp, r)
+    wr_u16_raw(inp, r)
     let hb = variant_change_type_ex(mut state, b, inp, lcid, 0u16, vt)
     free_scratch(mut state, inp)
     if hb < 0i32 {
@@ -1115,20 +1116,20 @@ priv fn var_cmp_as(
         var_dec_cmp(a, b)
     } else if vt == VT_CY {
         var_cy_cmp(
-            port_guest_mem.GuestMemSys.rd_u64(a + 8u64).cast_signed(),
-            port_guest_mem.GuestMemSys.rd_u64(b + 8u64).cast_signed(),
+            rd_u64_raw(a + 8u64).cast_signed(),
+            rd_u64_raw(b + 8u64).cast_signed(),
         )
     } else if vt == VT_I8 {
-        let x = port_guest_mem.GuestMemSys.rd_u64(a + 8u64).cast_signed()
-        let y = port_guest_mem.GuestMemSys.rd_u64(b + 8u64).cast_signed()
+        let x = rd_u64_raw(a + 8u64).cast_signed()
+        let y = rd_u64_raw(b + 8u64).cast_signed()
         if x == y { 1i32 } else if x < y { 0i32 } else { 2i32 }
     } else if vt == VT_R4 {
-        let x = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(a + 8u64))
-        let y = std.f32.from_bits(port_guest_mem.GuestMemSys.rd_u32(b + 8u64))
+        let x = std.f32.from_bits(rd_u32_raw(a + 8u64))
+        let y = std.f32.from_bits(rd_u32_raw(b + 8u64))
         if x == y { 1i32 } else if x < y { 0i32 } else { 2i32 }
     } else {
-        let x = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(a + 8u64))
-        let y = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(b + 8u64))
+        let x = std.f64.from_bits(rd_u64_raw(a + 8u64))
+        let y = std.f64.from_bits(rd_u64_raw(b + 8u64))
         if x == y { 1i32 } else if x < y { 0i32 } else { 2i32 }
     }
     free_scratch(mut state, a)
@@ -1143,10 +1144,10 @@ pub fn var_cmp(
     right_va: u64,
     lcid: u32,
     flags: u32,
-) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost } {
+) -> i32 needs { port_guest_mem.GuestMemSys, Oleaut32BHost, win32_rt_base.GuestIo } {
     if left_va == 0u64 || right_va == 0u64 { return E_INVALIDARG }
-    let lt = port_guest_mem.GuestMemSys.rd_u16(left_va)
-    let rt = port_guest_mem.GuestMemSys.rd_u16(right_va)
+    let lt = rd_u16_raw(left_va)
+    let rt = rd_u16_raw(right_va)
     let l = lt & VT_TYPEMASK
     let r = rt & VT_TYPEMASK
     if ((lt | rt) & ~(VT_TYPEMASK | VT_RESERVED)) != 0u16 || l > VT_INT || r > VT_I8 {
@@ -1166,18 +1167,18 @@ pub fn var_cmp(
     if pair_has(l, r, VT_NULL) { return 3i32 }
     if l == VT_BSTR && r == VT_BSTR {
         return var_bstr_cmp(
-            port_guest_mem.GuestMemSys.rd_u64(left_va + 8u64),
-            port_guest_mem.GuestMemSys.rd_u64(right_va + 8u64),
+            rd_u64_raw(left_va + 8u64),
+            rd_u64_raw(right_va + 8u64),
             lcid,
             flags,
         )
     }
     if pair_has(l, r, VT_BSTR) {
-        let string = port_guest_mem.GuestMemSys.rd_u64((if l == VT_BSTR { left_va } else { right_va }) + 8u64)
+        let string = rd_u64_raw((if l == VT_BSTR { left_va } else { right_va }) + 8u64)
         let other = if l == VT_BSTR { right_va } else { left_va }
         let svt = if l == VT_BSTR { lt } else { rt }
         let ovt = if l == VT_BSTR { rt } else { lt }
-        let empty = string == 0u64 || port_guest_mem.GuestMemSys.rd_u16(string) == 0u16
+        let empty = string == 0u64 || rd_u16_raw(string) == 0u16
         let s_res = (svt & VT_RESERVED) != 0u16
         let o_res = (ovt & VT_RESERVED) != 0u16
         let order: i32 = if (ovt & VT_TYPEMASK) == VT_EMPTY {
@@ -1192,14 +1193,14 @@ pub fn var_cmp(
                 free_scratch(mut state, conv)
                 return hr
             }
-            let cmp = var_bstr_cmp(string, port_guest_mem.GuestMemSys.rd_u64(conv + 8u64), lcid, flags)
+            let cmp = var_bstr_cmp(string, rd_u64_raw(conv + 8u64), lcid, flags)
             let _ = variant_clear_internal(mut state, conv)
             free_scratch(mut state, conv)
             cmp
         } else {
             let .Ok(nva) = (try state.heap.alloc(0u32, 8u64)) else { return E_OUTOFMEMORY }
             let nhr = if empty { -1i32 } else { number_from_string(mut state, string, lcid, 0u32, VT_R8, nva) }
-            let n = std.f64.from_bits(port_guest_mem.GuestMemSys.rd_u64(nva))
+            let n = std.f64.from_bits(rd_u64_raw(nva))
             free_scratch(mut state, nva)
             if nhr < 0i32 {
                 2i32

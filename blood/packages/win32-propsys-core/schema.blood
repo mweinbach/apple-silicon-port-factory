@@ -345,7 +345,7 @@ priv fn enum_scalar_less(a: EnumScalar, b: EnumScalar) -> bool {
     }
 }
 
-priv fn enum_scalar_read(mut s: PropsysCoreState, vt: u16, value_va: u64) -> (i32, EnumScalar) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn enum_scalar_read(mut s: PropsysCoreState, vt: u16, value_va: u64) -> (i32, EnumScalar) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let dummy: EnumScalar = .Number(SignedMag.default())
     if value_va == 0u64 { return (E_INVALIDARG, move dummy) }
     let svt = pv_vt(value_va)
@@ -390,7 +390,7 @@ priv fn enum_scalar_read(mut s: PropsysCoreState, vt: u16, value_va: u64) -> (i3
     (rhr, move res)
 }
 
-priv fn enum_scalar_publish(sc: EnumScalar, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn enum_scalar_publish(sc: EnumScalar, vt: u16, out_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let dst = out_va + 8u64
     match sc {
         .Text(t) => {
@@ -430,7 +430,7 @@ priv fn prop_enum_find_text(rules: PropEnum, text: [u16]) -> Option<u64> needs {
     .None
 }
 
-priv fn prop_enum_find(mut s: PropsysCoreState, rules: PropEnum, value_va: u64) -> (i32, Option<u64>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn prop_enum_find(mut s: PropsysCoreState, rules: PropEnum, value_va: u64) -> (i32, Option<u64>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (hr, val) = enum_scalar_read(mut s, rules.vt, value_va)
     if hr < 0i32 { return (hr, .None) }
     if val is .Text(t) {
@@ -454,7 +454,7 @@ priv fn prop_enum_find(mut s: PropsysCoreState, rules: PropEnum, value_va: u64) 
     (S_OK, range)
 }
 
-priv fn prop_enum_display(mut s: PropsysCoreState, rules: PropEnum, value_va: u64) -> (i32, Option<str>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn prop_enum_display(mut s: PropsysCoreState, rules: PropEnum, value_va: u64) -> (i32, Option<str>) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (hr, idx_opt) = prop_enum_find(mut s, rules, value_va)
     if hr < 0i32 { return (hr, .None) }
     if idx_opt is .Some(i) {
@@ -612,7 +612,7 @@ priv fn all_descriptions(s: PropsysCoreState) -> Vec<PropDesc> {
     out
 }
 
-priv fn schema_path_name(path_va: u64) -> (i32, str) needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn schema_path_name(path_va: u64) -> (i32, str) needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     if path_va == 0u64 || (guest_rd_u16(path_va) ?? 0u16) == 0u16 {
         return (E_INVALIDARG, "")
     }
@@ -727,7 +727,7 @@ priv fn schema_insert_file(
     if partial { INPLACE_S_TRUNCATED } else { S_OK }
 }
 
-priv fn ps_register_property_schema(mut s: PropsysCoreState, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn ps_register_property_schema(mut s: PropsysCoreState, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (phr, path) = schema_path_name(path_va)
     if phr < 0i32 { return phr }
     let (lhr, entries, partial) = schema_load(path)
@@ -737,7 +737,7 @@ priv fn ps_register_property_schema(mut s: PropsysCoreState, path_va: u64) -> i3
     ihr
 }
 
-priv fn ps_unregister_property_schema(mut s: PropsysCoreState, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost } {
+priv fn ps_unregister_property_schema(mut s: PropsysCoreState, path_va: u64) -> i32 needs { port_guest_mem.GuestMemSys, PropsysCoreHost, win32_rt_base.GuestIo } {
     let (phr, path) = schema_path_name(path_va)
     if phr < 0i32 { return phr }
     let id_key = folded_key_str(str_to_wide_units(path).view_of())
