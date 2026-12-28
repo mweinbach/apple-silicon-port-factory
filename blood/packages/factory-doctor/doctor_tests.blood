@@ -192,7 +192,7 @@ test "doctor verifies live repository catalogs with zero drift" {
             && !ic.blocking
             && ic.detail.contains("942/942 Arm64 mnemonics verified (907 inline, 35 trampoline)")
             && ic.detail.contains("7999 forms valid")
-            && ic.message.contains("cargo opsdb -- isa-coverage --sync")
+            && ic.message.contains("frozen from legacy-rust")
         assert report.passed_count() == 11
         assert report.skipped_count() == 0
         assert report.failed_count() == 0
@@ -212,7 +212,7 @@ test "isa_coverage check verifies live db and rejects synthetic defects" {
         assert live.detail.contains("919 excluded")
         assert live.detail.contains("56 ops_db families")
         assert live.detail.contains("1868 uncataloged")
-        assert live.message.contains("cargo opsdb -- isa-coverage --sync")
+        assert live.message.contains("frozen from legacy-rust")
         live_raw = std.sys.Fs.read_text("../db/isa_coverage.tsv")?
     }
 
@@ -287,5 +287,83 @@ test "isa_coverage check verifies live db and rejects synthetic defects" {
         write_txt("/isa/trunc.tsv", "$ISA_COVERAGE_HDR\nAdd_r64_r64\treg\tadd\tLegacy\tX64\tGP_ALU_ADD_SUB\tArm64\t1\t\nPfadd_mm\texcluded\tpfadd\t\t\t\tExcluded\t0\td3now\n")?
         let r_trunc = check_isa_coverage_tsv("/isa/trunc.tsv", ops)
         assert r_trunc.status is .Failed && r_trunc.message.contains("expected >= 7000")
+    }
+}
+
+test "doctor validates Blood-only workspace without crates or Cargo.toml" {
+    provide { std.sys.MemFs } {
+        let ws = "/blood-ws"
+        write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        let win_hdr = factory_catalogs.win32_db.WIN32_TSV_HEADER
+        let win_tsv = "$win_hdr\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::kernel32::CloseHandle\tcrates/win32-rt/src/kernel32/file.rs\nkernel32.dll\tCreateFileW\t1\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tdb/wine12_exports.tsv\nkernel32.dll\tCreateFileW\t2\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tdb/wine12_exports.tsv\n"
+        write_txt("$ws/db/win32_apis.tsv", win_tsv)?
+        write_txt("$ws/db/wine12_exports.tsv", "dll\tsymbol\n")?
+        write_txt("$ws/db/compatibility.tsv", "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
+        write_txt("$ws/db/a64_emitter_matches.tsv", "word\n0x1\n")?
+        write_txt("$ws/db/a64_encodings.tsv", "enc\nADD\n")?
+        write_txt("$ws/docs/STATUS.md", "before\n$COUNTS_START\nstale\n$COUNTS_END\nafter\n")?
+
+        let stub_hdr = factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER
+        let five_stubs = "$stub_hdr\nsteam_api64.dll\tA\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t10\t\"a\"\nsteam_api64.dll\tB\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t20\t\"b\"\nsteam_api64.dll\tC\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t30\t\"c\"\nsteam_api64.dll\tD\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t40\t\"d\"\nsteam_api64.dll\tE\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t50\t\"e\"\n"
+        write_txt("$ws/db/stub_inventory.tsv", five_stubs)?
+
+        // 1. Seed generated files via apply_fixes; win32_apis.tsv and stub_inventory.tsv are never overwritten.
+        let r0 = check_workspace_catalogs(ws)?
+        assert !r0.has_blocking_errors()
+        assert r0.find_check("source_links") is .Some(sl) && sl.status is .Ok && sl.message.contains("legacy-rust")
+        assert r0.find_check("win32_apis.tsv") is .Some(wc) && wc.status is .Ok && wc.message.contains("legacy-rust")
+        assert r0.find_check("stub_inventory.tsv") is .Some(sc) && sc.status is .Ok && sc.message.contains("legacy-rust")
+        assert r0.find_check("stub_policy") is .Some(sp) && sp.status is .Ok && sp.message.contains("legacy-rust")
+        let written = apply_fixes(r0)?
+        assert written.len() == 5
+        assert std.sys.Fs.read_text("$ws/db/win32_apis.tsv")? == win_tsv
+        assert std.sys.Fs.read_text("$ws/db/stub_inventory.tsv")? == five_stubs
+
+        // 2. 5-row stub_inventory.tsv passes with 0 failures without crates/ or Cargo.toml.
+        let r5 = check_workspace_catalogs(ws)?
+        assert !r5.has_drift() && r5.failed_count() == 0 && r5.passed_count() == 10 && r5.skipped_count() == 1
+        assert !std.sys.Fs.exists("$ws/crates")? && !std.sys.Fs.exists("$ws/Cargo.toml")?
+        assert std.sys.Fs.read_text("$ws/docs/STATUS.md")?.contains("Stub inventory — 5 sites across 1 DLLs.")
+
+        // 3. Missing non-crates referenced source file still fails source_links.
+        std.sys.Fs.remove("$ws/db/wine12_exports.tsv")?
+        let r_nolink = check_workspace_catalogs(ws)?
+        assert r_nolink.find_check("source_links") is .Some(sl2)
+            && sl2.status is .Failed
+            && sl2.message.contains("db/wine12_exports.tsv")
+        write_txt("$ws/db/wine12_exports.tsv", "dll\tsymbol\n")?
+
+        // 4. 0-row (header-only) stub_inventory.tsv also passes cleanly after docs refresh.
+        let zero_stubs = "$stub_hdr\n"
+        write_txt("$ws/db/stub_inventory.tsv", zero_stubs)?
+        let r_z0 = check_workspace_catalogs(ws)?
+        assert r_z0.find_check("stub_inventory.tsv") is .Some(scz) && scz.status is .Ok
+        assert r_z0.find_check("stub_policy") is .Some(spz) && spz.status is .Ok
+        let _ = apply_fixes(r_z0)?
+        assert std.sys.Fs.read_text("$ws/db/stub_inventory.tsv")? == zero_stubs
+        let r_z1 = check_workspace_catalogs(ws)?
+        assert !r_z1.has_drift() && r_z1.failed_count() == 0 && r_z1.passed_count() == 10
+
+        // 5. Invalid stub_inventory.tsv fails stub_inventory.tsv and stub_policy as blocking.
+        write_txt("$ws/db/stub_inventory.tsv", "wrong\theader\n")?
+        let r_bs = check_workspace_catalogs(ws)?
+        assert r_bs.find_check("stub_inventory.tsv") is .Some(bs) && bs.status is .Failed && bs.blocking
+        assert r_bs.find_check("stub_policy") is .Some(bp) && bp.status is .Failed && bp.blocking
+        write_txt("$ws/db/stub_inventory.tsv", zero_stubs)?
+
+        // 6. Duplicate (dll, symbol, ordinal) and duplicate (dll, ordinal) in win32_apis.tsv fail.
+        write_txt(
+            "$ws/db/win32_apis.tsv",
+            "$win_hdr\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::k::CloseHandle\tcrates/a.rs\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::k::CloseHandle\tcrates/a.rs\n",
+        )?
+        let r_dupsym = check_workspace_catalogs(ws)?
+        assert r_dupsym.find_check("win32_apis.tsv") is .Some(ds) && ds.status is .Failed && ds.blocking
+
+        write_txt(
+            "$ws/db/win32_apis.tsv",
+            "$win_hdr\nkernel32.dll\tA\t7\tCORE_OS\treal\twin32_rt::k::A\tcrates/a.rs\nkernel32.dll\tB\t7\tCORE_OS\treal\twin32_rt::k::B\tcrates/a.rs\n",
+        )?
+        let r_dupord = check_workspace_catalogs(ws)?
+        assert r_dupord.find_check("win32_apis.tsv") is .Some(do_c) && do_c.status is .Failed && do_c.blocking
     }
 }

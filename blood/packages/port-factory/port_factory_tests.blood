@@ -424,7 +424,14 @@ test "live repo compatibility stats status and check commands succeed" {
 
         // Read-only --check commands against the live repository.
         let ss = run_args(["stub-sync", "--check", "--repo", ".."])
-        std.r#test.assert_msg(ss.exit_code == 0, "stub-sync --check failed: ${ss.stdout}\n${ss.stderr}")
+        if factory_catalogs.stub_inventory.has_crates_dir("..") {
+            std.r#test.assert_msg(ss.exit_code == 0, "stub-sync --check failed: ${ss.stdout}\n${ss.stderr}")
+        } else {
+            std.r#test.assert_msg(
+                ss.exit_code == factory_json.exit_codes.RUNTIME_ERROR && ss.stderr.contains("legacy-rust"),
+                "expected legacy-rust error from stub-sync without crates/: ${ss.stdout}\n${ss.stderr}",
+            )
+        }
 
         let sb = run_args(["stub-backlog", "--check", "--repo", ".."])
         std.r#test.assert_msg(sb.exit_code == 0, "stub-backlog --check failed: ${sb.stdout}\n${sb.stderr}")
@@ -489,6 +496,58 @@ test "sync check commands detect drift and reject new stubs without writing" {
         // compatibility rejects malformed TSV cleanly.
         write_txt("$ws/db/compatibility.tsv", "corrupt\n")?
         assert run_args(["compatibility", "--repo", ws]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+    }
+}
+
+test "Blood-only workspace without crates or Cargo.toml runs doctor and preserves TSVs" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
+        let ws = "/bws"
+        write_txt("$ws/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        let win_tsv = "${factory_catalogs.win32_db.WIN32_TSV_HEADER}\nkernel32.dll\tCloseHandle\t-\tCORE_OS\treal\twin32_rt::kernel32::CloseHandle\tcrates/win32-rt/src/kernel32/file.rs\nkernel32.dll\tCreateFileW\t-\tCORE_OS\treal\twin32_rt::kernel32::CreateFileW\tdb/wine12_exports.tsv\n"
+        let stub_tsv = "${factory_catalogs.stub_inventory.STUB_INVENTORY_HEADER}\nsteam_api64.dll\tDemo\tstub\tcrates/win32-rt/src/misc/steam_api64.rs\t10\t\"d\"\n"
+        write_txt("$ws/db/win32_apis.tsv", win_tsv)?
+        write_txt("$ws/db/wine12_exports.tsv", "dll\tsymbol\n")?
+        write_txt("$ws/db/stub_inventory.tsv", stub_tsv)?
+        write_txt("$ws/db/compatibility.tsv", "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
+        write_txt("$ws/db/a64_emitter_matches.tsv", "word\n0x1\n")?
+        write_txt("$ws/db/a64_encodings.tsv", "enc\nADD\n")?
+        write_txt("$ws/docs/STATUS.md", "before\n${factory_doctor.doctor.COUNTS_START}\nstale\n${factory_doctor.doctor.COUNTS_END}\nafter\n")?
+
+        // Canonical root and status report Blood-only workspace cleanly without Cargo.toml.
+        assert has_blood_workspace(ws) && is_canonical_repo_root(ws)
+        let st = run_args(["status", "--repo", ws.clone(), "--json"])
+        std.r#test.assert_msg(st.exit_code == 0, "status failed: ${st.stderr}")
+        let st_env = factory_json.parse_envelope(st.stdout)?
+        assert st_env.data.get("workspace") is .Some(w)
+            && w.get("has_blood_workspace") is .Some(hb) && hb.as_bool() == .Some(true)
+            && w.get("has_cargo_toml") is .Some(hc) && hc.as_bool() == .Some(false)
+            && w.get("has_win32_rt_src") is .Some(hw) && hw.as_bool() == .Some(false)
+        assert run_args(["status", "--repo", ws.clone()]).stdout.contains("present (blood/workspace.blood)")
+
+        // Invalid --repo error mentions blood/workspace.blood.
+        std.sys.Fs.make_dir_all("/empty_dir")?
+        let bad_repo = run_args(["status", "--repo", "/empty_dir"])
+        assert bad_repo.exit_code == factory_json.exit_codes.USAGE_ERROR && bad_repo.stderr.contains("blood/workspace.blood")
+
+        // win32-sync and stub-sync fail honestly without mutating existing TSVs.
+        let wsync = run_args(["win32-sync", "--repo", ws.clone()])
+        assert wsync.exit_code == factory_json.exit_codes.RUNTIME_ERROR && wsync.stderr.contains("legacy-rust")
+        assert std.sys.Fs.read_text("$ws/db/win32_apis.tsv")? == win_tsv
+
+        let ssync = run_args(["stub-sync", "--repo", ws.clone()])
+        assert ssync.exit_code == factory_json.exit_codes.RUNTIME_ERROR && ssync.stderr.contains("legacy-rust")
+        assert std.sys.Fs.read_text("$ws/db/stub_inventory.tsv")? == stub_tsv
+
+        let sdiff = run_args(["stub-diff", "--repo", ws.clone(), "--check"])
+        assert sdiff.exit_code == factory_json.exit_codes.RUNTIME_ERROR && sdiff.stderr.contains("legacy-rust")
+
+        // doctor --fix writes generated TSVs/docs and leaves win32_apis.tsv & stub_inventory.tsv untouched.
+        let dfix = run_args(["doctor", "--fix", "--repo", ws.clone()])
+        std.r#test.assert_msg(dfix.exit_code == 0, "doctor --fix failed: ${dfix.stdout}\n${dfix.stderr}")
+        assert std.sys.Fs.read_text("$ws/db/win32_apis.tsv")? == win_tsv
+        assert std.sys.Fs.read_text("$ws/db/stub_inventory.tsv")? == stub_tsv
+        assert run_args(["doctor", "--repo", ws.clone()]).exit_code == 0
+        assert run_args(["stub-backlog", "--check", "--repo", ws]).exit_code == 0
     }
 }
 
@@ -1329,7 +1388,11 @@ test "live repo catalog commands win32-stats list explain game-profiles and stub
         assert gp_env.data.get("manifests_count") is .Some(v) && (v.as_u64() ?? 0) >= 1
 
         let sd = run_args(["stub-diff", "--repo", "..", "--check", "--json"])
-        assert sd.exit_code == 0
+        if factory_catalogs.stub_inventory.has_crates_dir("..") {
+            assert sd.exit_code == 0
+        } else {
+            assert sd.exit_code == factory_json.exit_codes.RUNTIME_ERROR && sd.stdout.contains("legacy-rust")
+        }
     }
 }
 
@@ -2332,6 +2395,20 @@ priv layer MockFactoryProcess: std.sys.Process needs { std.sys.Fs } {
                     return std.sys.Output { status: .Code { code: 0 }, stdout: "/SDKs/iPhoneOS.sdk\n", stderr: "" }
                 }
             }
+            if args.len() >= 3 && args[0] == "--sdk" && args[1] == "macosx" && (std.sys.Fs.exists("/mock_toolchain/metal") ?? false) {
+                if args[2] == "--show-sdk-version" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "27.0\n", stderr: "" }
+                }
+                if args[2] == "--show-sdk-build-version" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "26A1\n", stderr: "" }
+                }
+                if args.len() >= 4 && args[2] == "--find" && args[3] == "metal" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "/mock_toolchain/metal\n", stderr: "" }
+                }
+                if args.len() >= 4 && args[2] == "--find" && args[3] == "metallib" {
+                    return std.sys.Output { status: .Code { code: 0 }, stdout: "/mock_toolchain/metallib\n", stderr: "" }
+                }
+            }
             if args.len() >= 2 && args[0] == "clang" && args[1] == "--version" {
                 return std.sys.Output { status: .Code { code: 0 }, stdout: "Apple clang version 17.0.0\nTarget: arm64-apple-darwin\n", stderr: "" }
             }
@@ -2370,6 +2447,15 @@ priv layer MockFactoryProcess: std.sys.Process needs { std.sys.Fs } {
                 let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>AppIDName</key><string>Sample App</string>\n  <key>CreationDate</key><date>2026-01-01T00:00:00Z</date>\n  <key>DeveloperCertificates</key><array><data>AAAA</data></array>\n  <key>Entitlements</key>\n  <dict>\n    <key>application-identifier</key><string>TEAM000001.com.example.*</string>\n    <key>com.apple.developer.team-identifier</key><string>TEAM000001</string>\n  </dict>\n  <key>ExpirationDate</key><date>2027-06-15T00:00:00Z</date>\n  <key>Name</key><string>Sample Dev Profile</string>\n  <key>ProvisionedDevices</key><array><string>00008140-TEST0001</string></array>\n  <key>TeamIdentifier</key><array><string>TEAM000001</string></array>\n  <key>TeamName</key><string>Example Team</string>\n  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>\n</dict>\n</plist>"
                 return std.sys.Output { status: .Code { code: 0 }, stdout: xml, stderr: "" }
             }
+        }
+        if prog == "/mock_toolchain/metal" {
+            if args.len() >= 1 && args[0] == "--version" {
+                return std.sys.Output { status: .Code { code: 0 }, stdout: "Apple metal version 32023.0\n", stderr: "" }
+            }
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "target triple = \"air64_v29-apple-macosx27.0.0\"\n", stderr: "" }
+        }
+        if prog == "/mock_toolchain/metallib" {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "Apple metallib version 32023.0\n", stderr: "" }
         }
         if prog == "/usr/bin/lipo" {
             return std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
@@ -2646,7 +2732,13 @@ test "debug python wrappers and nan-trace forward args env and exit codes" {
     }
 }
 
-priv fn seed_temp_sdk(root: str, compiler_id: str, tools_hex: str) needs { std.sys.Fs } fails { std.sys.IoError, shader_types.ShaderError } {
+priv fn seed_temp_sdk_with(
+    root: str,
+    compiler_id: str,
+    tools_hex: str,
+    targets: [str],
+    extra_paths: [str],
+) needs { std.sys.Fs } fails { std.sys.IoError, shader_types.ShaderError } {
     let tools = shader_types.Hash128.from_hex(tools_hex)?
     let ns = shader_types.recorded_native_namespace(compiler_id, tools)
     let files_b = std.text.Builder.new()
@@ -2654,7 +2746,7 @@ priv fn seed_temp_sdk(root: str, compiler_id: str, tools_hex: str) needs { std.s
     let all_paths: Vec<str> = []
     for req in SDK_REQUIRED_FILES { all_paths.push(req.clone()) }
     all_paths.push("games/test/game.toml")
-    all_paths.push("lib/macos/libport_loader.a")
+    for ep in extra_paths { all_paths.push(ep.clone()) }
     for name in all_paths {
         let full = std.path.join(root, name)
         if name.starts_with("bin/") {
@@ -2665,8 +2757,12 @@ priv fn seed_temp_sdk(root: str, compiler_id: str, tools_hex: str) needs { std.s
                 for b in mb { img.push(b) }
             }
             write_bin(full, move img)?
-        } else if name == "lib/macos/libport_loader.a" {
-            write_txt(full, "!<arch>\naspf-shader-v1:$compiler_id aspf-loader-aot7:macos\n")?
+        } else if name == "lib/ios/libport_ios_host_ios.a" {
+            write_txt(full, "!<arch>\naspf-shader-v1:$compiler_id aspf-loader-aot7:ios-device\n")?
+        } else if name == "lib/ios-sim/libport_ios_host_ios_sim.a" {
+            write_txt(full, "!<arch>\naspf-shader-v1:$compiler_id aspf-loader-aot7:ios-sim\n")?
+        } else if name.ends_with("/libaspf_cryptokit.a") {
+            write_txt(full, "!<arch>\n")?
         } else if name == "db/compatibility.tsv" {
             write_txt(full, "${factory_catalogs.compatibility.COMPATIBILITY_TSV_HEADER}\n")?
         } else {
@@ -2676,9 +2772,18 @@ priv fn seed_temp_sdk(root: str, compiler_id: str, tools_hex: str) needs { std.s
         first = false
         files_b.push_str("\"$name\":{\"size\":0,\"sha256\":\"\"}")
     }
+    let tgt_b = std.text.Builder.new()
+    for i in 0u64..targets.len() {
+        if i > 0u64 { tgt_b.push_str(",") }
+        tgt_b.push_str("\"${targets[i]}\"")
+    }
     let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    let manifest = "{\"schema_version\":1,\"sdk_version\":\"0.2.0\",\"git_commit\":\"$commit\",\"shader_namespace\":\"$ns\",\"native_compiler_id\":\"$compiler_id\",\"metal_toolchain_id\":\"$tools_hex\",\"min_macos\":\"27.0\",\"min_ios\":\"26.0\",\"targets\":[\"macos\"],\"files\":{${files_b.finish()}}}\n"
+    let manifest = "{\"schema_version\":1,\"sdk_version\":\"0.2.0\",\"git_commit\":\"$commit\",\"shader_namespace\":\"$ns\",\"native_compiler_id\":\"$compiler_id\",\"metal_toolchain_id\":\"$tools_hex\",\"min_macos\":\"27.0\",\"min_ios\":\"26.0\",\"targets\":[${tgt_b.finish()}],\"files\":{${files_b.finish()}}}\n"
     write_txt(std.path.join(root, SDK_MANIFEST_FILE), manifest)?
+}
+
+priv fn seed_temp_sdk(root: str, compiler_id: str, tools_hex: str) needs { std.sys.Fs } fails { std.sys.IoError, shader_types.ShaderError } {
+    seed_temp_sdk_with(root, compiler_id, tools_hex, ["macos"], [])?
 }
 
 test "sdk-info sdk-verify sdk-refresh-manifest setup-check ios commands and steam-postinstall" {
@@ -2702,15 +2807,42 @@ test "sdk-info sdk-verify sdk-refresh-manifest setup-check ios commands and stea
         let sr = run_args(["sdk-refresh-manifest", sdk.clone(), "--json"])
         std.r#test.assert_msg(sr.exit_code == 0, "sdk-refresh-manifest failed: ${sr.stdout}\n${sr.stderr}")
         let sr_env = factory_json.parse_envelope(sr.stdout)?
-        assert sr_env.data.get("files") is .Some(v) && v.as_u64() == .Some(35u64)
+        assert SDK_REQUIRED_FILES.len() == 24u64
+        assert sr_env.data.get("files") is .Some(v) && v.as_u64() == .Some(25u64)
 
         let sv_ok = run_args(["sdk-verify", sdk.clone(), "--json"])
         std.r#test.assert_msg(sv_ok.exit_code == 0, "sdk-verify failed: ${sv_ok.stdout}\n${sv_ok.stderr}")
         let si_sdk = run_args(["--runtime-sdk", sdk.clone(), "sdk-info", "--json"])
         std.r#test.assert_msg(si_sdk.exit_code == 0, "sdk-info sdk failed: ${si_sdk.stdout}\n${si_sdk.stderr}")
         let si_env = factory_json.parse_sdk_info_envelope(si_sdk.stdout)?
-        assert si_env.data is .Some(sd) && sd.mode == "sdk" && sd.verified && sd.files == .Present { value: 35u64 }
+        assert si_env.data is .Some(sd) && sd.mode == "sdk" && sd.verified && sd.files == .Present { value: 25u64 }
         assert run_args(["--runtime-sdk", sdk.clone(), "sdk-info"]).stdout.contains("mode               : sdk")
+
+        // iOS target requires both libport_ios_host_ios.a and libaspf_cryptokit.a (latter needs no ABI marker).
+        let sdk_ios_missing = "/tmp/RuntimeIosMissing"
+        seed_temp_sdk_with(sdk_ios_missing, "blood-test-build", "1", ["macos", "ios"], ["lib/ios/libport_ios_host_ios.a"])?
+        assert run_args(["sdk-refresh-manifest", sdk_ios_missing]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+
+        let sdk_sim_missing = "/tmp/RuntimeSimMissing"
+        seed_temp_sdk_with(sdk_sim_missing, "blood-test-build", "1", ["macos", "ios-sim"], ["lib/ios-sim/libaspf_cryptokit.a"])?
+        assert run_args(["sdk-refresh-manifest", sdk_sim_missing]).exit_code == factory_json.exit_codes.VERIFICATION_FAILED
+
+        let sdk_ios_ok = "/tmp/RuntimeIosOk"
+        seed_temp_sdk_with(
+            sdk_ios_ok,
+            "blood-test-build",
+            "1",
+            ["macos", "ios", "ios-sim"],
+            [
+                "lib/ios/libport_ios_host_ios.a",
+                "lib/ios/libaspf_cryptokit.a",
+                "lib/ios-sim/libport_ios_host_ios_sim.a",
+                "lib/ios-sim/libaspf_cryptokit.a",
+            ],
+        )?
+        let sr_ios = run_args(["sdk-refresh-manifest", sdk_ios_ok.clone(), "--json"])
+        std.r#test.assert_msg(sr_ios.exit_code == 0, "sdk-refresh ios failed: ${sr_ios.stdout}\n${sr_ios.stderr}")
+        assert run_args(["sdk-verify", sdk_ios_ok]).exit_code == 0
 
         // Mutation invalidates sdk-verify with exit 4; re-refresh repairs it.
         write_txt("$sdk/db/game_profiles.tsv", "modified\n")?
@@ -2725,12 +2857,58 @@ test "sdk-info sdk-verify sdk-refresh-manifest setup-check ios commands and stea
         assert run_args(["sdk-verify", sdk.clone()]).stderr.contains("Metal Shader Converter")
         std.sys.Fs.remove("$sdk/libmetalirconverter.dylib")?
 
-        // Workspace-mode sdk-info.
+        // Workspace-mode sdk-info: null when Metal toolchain is absent, populated when discovered.
         write_txt("/ws/db/win32_apis.tsv", "dll\tname\n")?
         let si_ws = run_args(["sdk-info", "--repo", "/ws", "--json"])
         assert si_ws.exit_code == 0
         let si_ws_env = factory_json.parse_sdk_info_envelope(si_ws.stdout)?
-        assert si_ws_env.data is .Some(wd) && wd.mode == "workspace" && !wd.verified
+        assert si_ws_env.data is .Some(wd)
+            && wd.mode == "workspace"
+            && !wd.verified
+            && wd.shader_namespace.is_none()
+            && wd.metal_toolchain_id == .Null
+
+        let mb = std.bytes.Bytes.with_capacity(80)
+        port_bytes.append_u32_le(mut mb, factory_bundle.MH_MAGIC_64)
+        port_bytes.append_u32_le(mut mb, factory_bundle.CPU_TYPE_ARM64)
+        port_bytes.append_u32_le(mut mb, factory_bundle.CPU_SUBTYPE_ARM64_ALL)
+        port_bytes.append_u32_le(mut mb, factory_bundle.MH_EXECUTE)
+        port_bytes.append_u32_le(mut mb, 2u32)
+        port_bytes.append_u32_le(mut mb, 48u32)
+        port_bytes.append_u32_le(mut mb, 0u32)
+        port_bytes.append_u32_le(mut mb, 0u32)
+        port_bytes.append_u32_le(mut mb, factory_bundle.LC_BUILD_VERSION)
+        port_bytes.append_u32_le(mut mb, 24u32)
+        port_bytes.append_u32_le(mut mb, factory_bundle.PLATFORM_MACOS)
+        port_bytes.append_u32_le(mut mb, 27u32 << 16)
+        port_bytes.append_u32_le(mut mb, 27u32 << 16)
+        port_bytes.append_u32_le(mut mb, 0u32)
+        port_bytes.append_u32_le(mut mb, 0x1Bu32)
+        port_bytes.append_u32_le(mut mb, 24u32)
+        for ub in 0u8..16u8 { mb.push_byte(ub + 1u8) }
+        let tool_img = std.bytes.Bytes.into_vec(move mb)
+        write_bin("/mock_toolchain/metal", tool_img.clone())?
+        write_bin("/mock_toolchain/metallib", move tool_img)?
+        std.sys.Env.Test.set("PORT_SHADER_BUILD", "blood-sdk-test")
+        let si_ws2 = run_args(["sdk-info", "--workspace", "/ws", "--json"])
+        std.r#test.assert_msg(si_ws2.exit_code == 0, "sdk-info workspace failed: ${si_ws2.stderr}")
+        let si_ws2_env = factory_json.parse_sdk_info_envelope(si_ws2.stdout)?
+        let expected_ident = "metal-offline/v1 sdk=macosx 27.0 (26A1) target=air64_v29-apple-macosx27.0.0 compiler=Apple metal version 32023.0 (0102030405060708090a0b0c0d0e0f10) linker=Apple metallib version 32023.0 (0102030405060708090a0b0c0d0e0f10) flags=-std=metal4.1 -O2 -Wno-unused-variable -mtargetos=macosx27.0 -fno-fast-math -ffp-contract=off -Werror=date-time"
+        let expected_id_bytes: [u8] = expected_ident
+        let expected_hash = shader_types.hash128(expected_id_bytes)
+        let expected_ns = shader_types.recorded_native_namespace("blood-sdk-test", expected_hash)
+        std.r#test.assert_msg(
+            si_ws2_env.data is .Some(wd2)
+                && wd2.mode == "workspace"
+                && !wd2.verified
+                && wd2.native_compiler_id == "blood-sdk-test"
+                && wd2.metal_toolchain_id == .Present { value: expected_hash.to_hex() }
+                && wd2.shader_namespace == .Some(expected_ns),
+            "unexpected workspace sdk-info: ${si_ws2.stdout}",
+        )
+        std.sys.Fs.remove("/mock_toolchain/metal")?
+        std.sys.Fs.remove("/mock_toolchain/metallib")?
+        std.sys.Env.Test.set("PORT_SHADER_BUILD", "")
 
         // 2. setup-check JSON & text structure.
         let sc_j = run_args(["--runtime-sdk", sdk.clone(), "setup-check", "--json"])

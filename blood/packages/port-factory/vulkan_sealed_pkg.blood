@@ -697,34 +697,8 @@ priv struct VulkanLauncherSpec {
     scratch: str
 }
 
-priv fn install_vulkan_launcher(spec: VulkanLauncherSpec, kit_opt: Option<ShaderKit>) needs { std.sys.Fs, std.sys.Process, win32_bcrypt.BcryptAppleFfi } fails { CmdError } {
+priv fn install_vulkan_launcher(spec: VulkanLauncherSpec) needs { std.sys.Fs, std.sys.Process } fails { CmdError } {
     let launcher_dst = std.path.join(spec.macos_dir, spec.exec_ident)
-    if kit_opt is .Some(kit) && kit.hashes.contains("port-game-launcher") {
-        let src = shader_kit_copy_verified(kit, "port-game-launcher", true)?
-        let _ = run_tool_checked("/bin/cp", [src, launcher_dst.clone()], "copy port-game-launcher")?
-        let _ = run_tool_checked("/bin/chmod", ["0755", launcher_dst], "chmod launcher")?
-        let meta = factory_json.JsonObj.with_capacity(14)
-        meta.str("title", spec.display_name)
-        meta.str("store", "custom")
-        meta.str("app_id", port_manifest.to_ascii_lower(spec.exec_ident))
-        meta.str("steam_id", "")
-        meta.str("exe_rel", spec.exe_rel)
-        meta.str("cache_key", port_manifest.to_ascii_lower(spec.exec_ident))
-        meta.u64("image_base", 0u64)
-        meta.u64("size_of_image", 0u64)
-        meta.u64("static_modules", 0u64)
-        meta.u64("aot_count", 0u64)
-        meta.str("aot_dylib", "")
-        meta.str_array("extra_dylibs", [])
-        meta.str("namespace", "")
-        meta.str("compiler", "native")
-        meta.str("profile", "")
-        meta.str("vulkan", spec.pkg_id)
-        let ljson = std.path.join(spec.res_dir, "launcher.json")
-        try { std.sys.write_text(ljson, "${meta.build().to_json()}\n")? } catch { e => fail runtime_error("write launcher.json: ${e.kind}") }
-        let _ = run_tool_checked("/bin/chmod", ["0644", ljson], "chmod launcher.json")?
-        return
-    }
     let esc_title = pf_c_escape(spec.display_name)
     let esc_exe = pf_c_escape(spec.exe_rel)
     let esc_pkg = pf_c_escape(spec.pkg_id)
@@ -1243,7 +1217,7 @@ priv fn cmd_bundle_app_vulkan(
     install_vulkan_launcher(VulkanLauncherSpec {
         macos_dir: macos_dir.clone(), res_dir: res_dir.clone(), exec_ident: exec_ident.clone(),
         display_name: display_name.clone(), exe_rel: exe_rel.clone(), pkg_id: pkg.id.clone(), scratch: launcher_scratch,
-    }, kit_opt)?
+    })?
 
     if check_sealed_vulkan_extras(out_norm, shader_dst) is .Err(e) {
         fail verify_error(e)

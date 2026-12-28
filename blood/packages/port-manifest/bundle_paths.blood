@@ -2,16 +2,17 @@
 /// Only the read-only fallbacks may point into `Resources`.
 namespace port_manifest.bundle_paths
 
-/// Locate `<repo>/out` when `exe_path` lies under a Cargo `target` directory
-/// whose parent contains `Cargo.toml`.
+/// Locate `<repo>/out` when `exe_path` lies under a `target` directory
+/// whose parent contains `blood/workspace.blood` or `Cargo.toml`.
 pub fn development_output_for_exe(exe_path: str) -> Option<str> needs { std.sys.Fs } {
     let cur = exe_path.clone()
     loop {
         if std.path.file_name_view(cur) is .Some(name) && name == "target" {
             let .Some(root_view) = std.path.parent_view(cur) else { return .None }
             let root = root_view.to_owned()
+            let blood_ws = std.path.join(root, "blood/workspace.blood")
             let cargo = std.path.join(root, "Cargo.toml")
-            if port_manifest.is_regular_file(cargo) {
+            if port_manifest.is_regular_file(blood_ws) || port_manifest.is_regular_file(cargo) {
                 return .Some(std.path.join(root, "out"))
             }
             return .None

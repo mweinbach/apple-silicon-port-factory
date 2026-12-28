@@ -529,7 +529,14 @@ pub fn generate_op_scaffold(mnemonic: str, category: str, arm64_pattern: str) ->
     b.finish()
 }
 
-priv fn cmd_scaffold_op(opts: GlobalOptions, args: ScaffoldOpArgs) -> CliOutput needs { std.sys.Fs } fails { CmdError } {
+priv fn cmd_scaffold_op(opts: GlobalOptions, args: ScaffoldOpArgs) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
+    let has_crates = match find_repo_root(opts.repo)? {
+        .Some(root) => factory_catalogs.stub_inventory.has_crates_dir(root)
+        .None => false
+    }
+    if !has_crates {
+        fail runtime_error("scaffold-op requires crates/, which is absent (legacy Rust crates/ tree is archived on the legacy-rust branch)")
+    }
     if args.from_pe is .Some(pe_path) {
         let bytes = sc_read_pe_checked(pe_path)?
         let missing = find_missing_ops_in_pe_bytes(pe_path, bytes.view_of())?
@@ -829,7 +836,7 @@ priv fn register_misc_dll_module(
     match factory_doctor.lstat_kind(misc_dir) {
         .Some(.Symlink) => fail usage_error("refusing to traverse symlink directory: $misc_dir")
         .Some(.Dir) => {}
-        _ => fail runtime_error("missing directory $misc_dir")
+        _ => fail runtime_error("missing directory $misc_dir (legacy Rust crates/ tree is archived on the legacy-rust branch)")
     }
     let target_rs = std.path.join(misc_dir, "$stem.rs")
     let src_bytes = std.bytes.of_str(src)
@@ -897,16 +904,11 @@ priv fn cmd_scaffold_dll(
     let _ = sc_validate_dll_name(args.dll_name)?
     let root = require_repo_root(opts.repo)?
     let src_dir = std.path.join(root, "crates/win32-rt/src")
-    let db = if port_manifest.is_directory(src_dir) {
-        try { factory_catalogs.win32_db.Win32Database.from_workspace_src(root)? } catch {
-            e => fail map_catalog(e)
-        }
-    } else if !args.write && port_manifest.is_regular_file(std.path.join(root, "db/win32_apis.tsv")) {
-        try { factory_catalogs.win32_db.Win32Database.runtime(root)? } catch {
-            e => fail map_catalog(e)
-        }
-    } else {
-        fail runtime_error("missing Win32 source directory $src_dir")
+    if !port_manifest.is_directory(src_dir) {
+        fail runtime_error("scaffold-dll requires $src_dir, which is absent (legacy Rust crates/ tree is archived on the legacy-rust branch)")
+    }
+    let db = try { factory_catalogs.win32_db.Win32Database.from_workspace_src(root)? } catch {
+        e => fail map_catalog(e)
     }
 
     let res = generate_dll_scaffold(args.dll_name, args.pe_files.view_of(), db)?

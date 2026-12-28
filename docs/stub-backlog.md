@@ -3,9 +3,9 @@
 This index is generated from the checked-in static inventory [`db/stub_inventory.tsv`](../db/stub_inventory.tsv)
 and indexes every per-thread backlog file placed in [`docs/stub-backlog.d/`](stub-backlog.d/).
 
-> **Zero-stub policy:** Do not add new `stub!()`, `failing!()`, or `win64_stubs!()` sites anywhere in `crates/`.
-> Both `cargo opsdb -- doctor` and `scripts/audit_repo_hygiene.sh` fail when a new site appears.
-> Regenerate this file and `db/stub_inventory.tsv` after eliminating stubs with `cargo opsdb -- stub-sync`.
+> **Zero-stub policy:** Do not add new `stub!()`, `failing!()`, or `win64_stubs!()` sites in legacy `crates/` (archived on `legacy-rust`).
+> Both `port-factory doctor` and `scripts/audit_repo_hygiene.sh` validate this policy.
+> Regenerate this index with `port-factory stub-backlog --write` (or `port-factory stub-sync` while `crates/` is present).
 
 ## Summary
 

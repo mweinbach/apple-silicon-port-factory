@@ -192,8 +192,10 @@ priv fn named_import(name: str) -> pe_image.ImportName {
 test "win32 missing source and standalone tsv errors" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/ws")?
-        assert (try Win32Database.from_workspace_src("/ws")).is_err()
+        assert !has_win32_workspace_src("/ws")
+        assert (try Win32Database.from_workspace_src("/ws")) is .Err(e) && e.message.contains("legacy-rust")
         std.sys.Fs.make_dir_all("/ws/crates/win32-rt/src")?
+        assert has_win32_workspace_src("/ws")
         assert (try Win32Database.from_workspace_src("/ws")).is_err()
         assert (try Win32Database.runtime("/ws")).is_err()
         assert (try Win32Database.from_tsv("$WIN32_TSV_HEADER\n")).is_err()
@@ -549,9 +551,16 @@ test "win32 tsv round trips checked in win32_apis tsv byte for byte" {
 test "win32 workspace scanner matches checked in win32_apis tsv" {
     provide { std.sys.SystemFs } {
         let expected = std.sys.Fs.read_text("../db/win32_apis.tsv")?
-        let db = Win32Database.from_workspace_src("..")?
-        let formatted = db.format_tsv()
-        assert_tsv_equal_with_first_diff("win32_apis.tsv scanner parity", formatted, expected)
+        let db = if has_win32_workspace_src("..") {
+            let scanned = Win32Database.from_workspace_src("..")?
+            assert_tsv_equal_with_first_diff("win32_apis.tsv scanner parity", scanned.format_tsv(), expected)
+            move scanned
+        } else {
+            assert (try Win32Database.from_workspace_src("..")) is .Err(e) && e.message.contains("legacy-rust")
+            let loaded = Win32Database.runtime("..")?
+            assert_tsv_equal_with_first_diff("win32_apis.tsv runtime parity", loaded.format_tsv(), expected)
+            move loaded
+        }
 
         // Key live workspace resolution invariants from win32_db.rs tests.
         assert db.resolve("kernel32.dll", named_import("CreateFileW")) is .Some(e) && e.impl_kind == .Real

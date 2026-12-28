@@ -73,7 +73,14 @@ test "stub scanner finds stubs and expands failing macros" {
 
         let tsv = format_inventory_tsv(entries)
         assert parse_inventory_tsv(tsv) == entries
+        assert parse_inventory_tsv_strict(tsv)? == entries
         assert parse_inventory_tsv(format_inventory_tsv([])).is_empty()
+        assert parse_inventory_tsv_strict(format_inventory_tsv([]))?.is_empty()
+        assert (try parse_inventory_tsv_strict("")).is_err()
+        assert (try parse_inventory_tsv_strict("bad\theader\n")).is_err()
+        assert (try parse_inventory_tsv_strict("$STUB_INVENTORY_HEADER\na\tb\n")).is_err()
+        assert (try parse_inventory_tsv_strict("$STUB_INVENTORY_HEADER\na.dll\tFn\tbogus\tf.rs\t1\td\n")).is_err()
+        assert (try parse_inventory_tsv_strict("$STUB_INVENTORY_HEADER\na.dll\tFn\tstub\tf.rs\t0\td\n")).is_err()
     }
 }
 
@@ -160,6 +167,8 @@ test "render stub backlog md links notes without inlining" {
             detail: "\"demo\""
         }]
         let md = render_stub_backlog_md("/ws", entries)?
+        assert md.contains("`port-factory doctor`")
+        assert !md.contains("cargo opsdb")
         assert md.contains("`scripts/audit_repo_hygiene.sh`")
         assert !md.contains(".agents/skills/audit-repo-hygiene/scripts/audit_repo_hygiene.sh")
         assert md.contains("| Total remaining stub sites | **1** |")
@@ -192,13 +201,21 @@ test "stub scanner and backlog match checked in repo files byte for byte" {
     provide { std.sys.SystemFs } {
         let expected_tsv = std.sys.Fs.read_text("../db/stub_inventory.tsv")?
         let expected_md = std.sys.Fs.read_text("../docs/stub-backlog.md")?
-        let scanned = scan_workspace_stubs("..")?
-        assert scanned.len() == 5
-        let formatted_tsv = format_inventory_tsv(scanned)
-        std.r#test.assert_eq_str("stub_inventory.tsv byte parity", formatted_tsv, expected_tsv)
-        assert parse_inventory_tsv(expected_tsv) == scanned
+        let entries = if has_crates_dir("..") {
+            let scanned = scan_workspace_stubs("..")?
+            assert scanned.len() == 5
+            let formatted_tsv = format_inventory_tsv(scanned)
+            std.r#test.assert_eq_str("stub_inventory.tsv byte parity", formatted_tsv, expected_tsv)
+            assert parse_inventory_tsv(expected_tsv) == scanned
+            assert parse_inventory_tsv_strict(expected_tsv)? == scanned
+            move scanned
+        } else {
+            let parsed = parse_inventory_tsv_strict(expected_tsv)?
+            std.r#test.assert_eq_str("stub_inventory.tsv round-trip", format_inventory_tsv(parsed), expected_tsv)
+            move parsed
+        }
 
-        let rendered_md = render_stub_backlog_md("..", scanned)?
+        let rendered_md = render_stub_backlog_md("..", entries)?
         std.r#test.assert_eq_str("stub-backlog.md byte parity", rendered_md, expected_md)
     }
 }

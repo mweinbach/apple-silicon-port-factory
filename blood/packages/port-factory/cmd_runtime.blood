@@ -14,20 +14,11 @@ priv const MAX_SDK_FILE_BYTES: u64 = 1024u64 << 20
 priv const MAX_VDF_INSTALLSCRIPT_BYTES: u64 = 16u64 << 20
 priv const MAX_DEVICECTL_JSON_BYTES: u64 = 32u64 << 20
 
-/// Required Runtime SDK entries matching Rust `runtime_sdk.rs::REQUIRED`.
-priv const SDK_REQUIRED_FILES: [str; 33] = [
+/// Required Blood Runtime SDK entries matching `scripts/build_runtime_sdk.sh`.
+priv const SDK_REQUIRED_FILES: [str; 24] = [
     "bin/d3d12-replay",
-    "bin/vulkan-program",
-    "bin/vulkan-store",
-    "bin/native-coverage",
-    "bin/standalone-coverage",
-    "bin/vulkan-coverage",
-    "bin/portable_selection",
-    "bin/shader_inputs",
     "bin/port-factory",
     "bin/port-runner",
-    "bin/port-game-launcher",
-    "bin/dxil-metald",
     "db/win32_apis.tsv",
     "db/ops_x86_to_arm64.tsv",
     "db/isa_coverage.tsv",
@@ -303,11 +294,9 @@ priv fn resolve_any_runner_binary(
         }
     }
     if repo_root is .Some(root) {
-        let rels: [str; 4] = [
-            "target/aarch64-apple-darwin/release/port-runner",
-            "target/release/port-runner",
-            "target/aarch64-apple-darwin/debug/port-runner",
-            "target/debug/port-runner",
+        let rels: [str; 2] = [
+            "out/bin/port-runner",
+            "out/port-runner",
         ]
         for rel in rels {
             let cand = std.path.join(root, rel)
@@ -316,7 +305,10 @@ priv fn resolve_any_runner_binary(
             }
         }
     }
-    fail runtime_error("nan-trace: could not locate port-runner binary; pass --runner <path>, set PORT_RUNNER, or build port-runner")
+    if std.sys.which("port-runner", .BinaryOnly) is .Some(found) && is_executable_file(found) {
+        return resolve_or_norm(found)
+    }
+    fail runtime_error("nan-trace: could not locate port-runner binary; pass --runner <path>, set PORT_RUNNER, or build with scripts/build_port_runner.sh")
 }
 
 // ---------------------------------------------------------------------------
@@ -1342,10 +1334,24 @@ priv fn validate_sdk_dir(
     }
     let has_macos = false
     for t in m.targets {
-        if t == "macos" { has_macos = true }
-        let valid_t = t == "macos" || t == "ios" || t == "ios-sim"
-        let lib_key = "lib/$t/libport_loader.a"
-        if !valid_t || !m.files.contains(lib_key) {
+        if t == "macos" {
+            has_macos = true
+            if !m.files.contains("bin/port-runner") {
+                fail verify_error("invalid or missing SDK target macos (missing bin/port-runner)")
+            }
+        } else if t == "ios" {
+            if !m.files.contains("lib/ios/libport_ios_host_ios.a")
+                || !m.files.contains("lib/ios/libaspf_cryptokit.a")
+            {
+                fail verify_error("invalid or missing SDK target ios (requires lib/ios/libport_ios_host_ios.a and lib/ios/libaspf_cryptokit.a)")
+            }
+        } else if t == "ios-sim" {
+            if !m.files.contains("lib/ios-sim/libport_ios_host_ios_sim.a")
+                || !m.files.contains("lib/ios-sim/libaspf_cryptokit.a")
+            {
+                fail verify_error("invalid or missing SDK target ios-sim (requires lib/ios-sim/libport_ios_host_ios_sim.a and lib/ios-sim/libaspf_cryptokit.a)")
+            }
+        } else {
             fail verify_error("invalid or missing SDK target $t")
         }
     }
@@ -1439,8 +1445,11 @@ priv fn validate_sdk_dir(
             if !m.targets.contains(target) {
                 fail verify_error("undeclared target $target")
             }
-            let tag = if target == "ios" { "ios-device" } else { target.clone() }
-            check_sdk_abi_markers(file, m.native_compiler_id, tag)?
+            if name == "lib/ios/libport_ios_host_ios.a" {
+                check_sdk_abi_markers(file, m.native_compiler_id, "ios-device")?
+            } else if name == "lib/ios-sim/libport_ios_host_ios_sim.a" {
+                check_sdk_abi_markers(file, m.native_compiler_id, "ios-sim")?
+            }
         }
         updated_files.insert(name.clone(), move rec)
     }
@@ -1499,17 +1508,30 @@ priv fn cmd_sdk_info(
             .Ok(o) if output_exit_code(o) == 0i32 => first_non_empty_line(o.stdout)
             _ => .None
         }
+        let tools_opt: Option<shader_types.Hash128> = match (try resolve_vulkan_metal_toolchain(shader_types.MetalTarget.macos(27u16, 0u16))) {
+            .Ok(tc) => {
+                let id_bytes: [u8] = tc.identity
+                .Some(shader_types.hash128(id_bytes))
+            }
+            .Err(_) => .None
+        }
         factory_json.SdkInfoReport {
             mode: "workspace"
             path: root.clone()
             verified: false
             sdk_version: CLI_VERSION
             git_commit: move commit
-            shader_namespace: .None
+            shader_namespace: match tools_opt {
+                .Some(h) => .Some(shader_types.recorded_native_namespace(compiler_id, h))
+                .None => .None
+            }
             native_compiler_id: move compiler_id
             targets: []
             files: .Absent
-            metal_toolchain_id: .Null
+            metal_toolchain_id: match tools_opt {
+                .Some(h) => .Present { value: h.to_hex() }
+                .None => .Null
+            }
         }
     }
     if opts.json {
@@ -1831,7 +1853,7 @@ priv fn cmd_setup_check(
     let (_, cargo_row) = probe_path_tool(
         PathToolSpec {
             id: "cargo", name: "cargo", binary: "cargo", ver_arg: "--version",
-            remedy: "Optional: install Rust/Cargo via rustup for development builds", optional: true,
+            remedy: "Optional: install Rust/Cargo only if compiling archived legacy-rust or aot-crate output", optional: true,
             fallback_path: .None,
         },
         ["rust_dev"],

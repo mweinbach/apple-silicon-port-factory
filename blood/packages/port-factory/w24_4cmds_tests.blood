@@ -156,7 +156,13 @@ test "w24 scaffold-op template parity, categories, --from-pe, json, and error ca
     assert generate_op_scaffold("x", "UNKNOWN_CAT", "p").contains("OpCategory::GpAlu")
 
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
-        let jout = run_args(["scaffold-op", "my_op", "--category", "SIMD", "--arm64", "fadd", "--json"])
+        // Without crates/, scaffold-op returns an honest error pointing at legacy-rust.
+        write_txt("/blood_only/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        let no_crates = run_args(["scaffold-op", "my_op", "--repo", "/blood_only"])
+        assert no_crates.exit_code == factory_json.exit_codes.RUNTIME_ERROR && no_crates.stderr.contains("legacy-rust")
+
+        w24_seed_repo_with_misc("/ws")?
+        let jout = run_args(["scaffold-op", "my_op", "--category", "SIMD", "--arm64", "fadd", "--repo", "/ws", "--json"])
         std.r#test.assert_msg(jout.exit_code == 0, "scaffold-op json failed: ${jout.stderr}\n${jout.stdout}")
         let jenv = factory_json.parse_envelope(jout.stdout)?
         assert jenv.data.get("mnemonic") is .Some(v) && v.as_str() == .Some("my_op")
@@ -166,27 +172,27 @@ test "w24 scaffold-op template parity, categories, --from-pe, json, and error ca
         // --from-pe on a fully covered PE (mov eax, 42; ret).
         let pe_ok = make_test_pe_with_sections(b"\xB8\x2A\x00\x00\x00\xC3", b"")?
         write_bin("/pe/covered.exe", move pe_ok)?
-        let cov = run_args(["scaffold-op", "--from-pe", "/pe/covered.exe"])
+        let cov = run_args(["scaffold-op", "--from-pe", "/pe/covered.exe", "--repo", "/ws"])
         std.r#test.assert_msg(cov.exit_code == 0, "scaffold-op --from-pe failed: ${cov.stderr}")
         assert cov.stdout == "100.00% of instructions in /pe/covered.exe are already covered!\n"
 
         // --from-pe on a PE containing unmapped instructions (2x swapgs, 1x rdpkru, 1x ret).
         let pe_miss = make_test_pe_with_sections(b"\x0F\x01\xF8\x0F\x01\xF8\x0F\x01\xEE\xC3", b"")?
         write_bin("/pe/missing_ops.exe", move pe_miss)?
-        let miss = run_args(["scaffold-op", "--from-pe", "/pe/missing_ops.exe", "--category", "SYSTEM"])
+        let miss = run_args(["scaffold-op", "--from-pe", "/pe/missing_ops.exe", "--category", "SYSTEM", "--repo", "/ws"])
         std.r#test.assert_msg(miss.exit_code == 0, "scaffold-op --from-pe missing ops failed: ${miss.stderr}")
         assert miss.stdout.contains("=== Untranslated / Non-JIT Ops in /pe/missing_ops.exe (2 mnemonics) ===")
         assert miss.stdout.contains("swapgs") && miss.stdout.contains("count=2")
         assert miss.stdout.contains("rdpkru") && miss.stdout.contains("count=1")
         assert miss.stdout.contains("Mnemonic::Swapgs =>")
         assert miss.stdout.contains("Mnemonic::Rdpkru =>")
-        let miss_j = run_args(["scaffold-op", "--from-pe", "/pe/missing_ops.exe", "--json"])
+        let miss_j = run_args(["scaffold-op", "--from-pe", "/pe/missing_ops.exe", "--repo", "/ws", "--json"])
         assert miss_j.exit_code == 0
         let mj_env = factory_json.parse_envelope(miss_j.stdout)?
         assert mj_env.data.get("missing_count") is .Some(v) && v.as_u64() == .Some(2u64)
 
         // --from-pe JSON on missing file fails with USAGE_ERROR.
-        assert run_args(["scaffold-op", "--from-pe", "/pe/missing.exe"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+        assert run_args(["scaffold-op", "--from-pe", "/pe/missing.exe", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["scaffold-op", "--bogus"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["scaffold-op", "a", "b"]).exit_code == factory_json.exit_codes.USAGE_ERROR
     }
@@ -263,6 +269,13 @@ test "w24 scaffold-dll preview, exports, imports, --write idempotency, and safet
         assert run_args(["scaffold-dll", "a/b.dll", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["scaffold-dll", ".dll", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
         assert run_args(["scaffold-dll", "ok.dll", "--nope", "--repo", "/ws"]).exit_code == factory_json.exit_codes.USAGE_ERROR
+
+        // Without crates/, both preview and --write return an honest legacy-rust error.
+        write_txt("/blood_only/blood/workspace.blood", "Workspace { members: [\"packages/*\"] }\n")?
+        let sd_nc = run_args(["scaffold-dll", "my-cool.dll", "--repo", "/blood_only"])
+        assert sd_nc.exit_code == factory_json.exit_codes.RUNTIME_ERROR && sd_nc.stderr.contains("legacy-rust")
+        let sd_ncw = run_args(["scaffold-dll", "my-cool.dll", "--write", "--repo", "/blood_only"])
+        assert sd_ncw.exit_code == factory_json.exit_codes.RUNTIME_ERROR && sd_ncw.stderr.contains("legacy-rust")
     }
 }
 

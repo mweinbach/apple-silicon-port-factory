@@ -41,30 +41,35 @@ priv fn map_json(e: factory_json.JsonError) -> CmdError {
     runtime_error("JSON error: ${e.format()}")
 }
 
+priv fn has_blood_workspace(dir: str) -> bool needs { std.sys.Fs } {
+    port_manifest.is_regular_file(std.path.join(dir, "blood/workspace.blood"))
+}
+
 priv fn is_canonical_repo_root(dir: str) -> bool needs { std.sys.Fs } {
     if !port_manifest.is_regular_file(std.path.join(dir, "db/win32_apis.tsv")) {
         return false
     }
-    port_manifest.is_regular_file(std.path.join(dir, "Cargo.toml"))
-        || port_manifest.is_regular_file(std.path.join(dir, "blood/workspace.blood"))
+    has_blood_workspace(dir)
+        || port_manifest.is_regular_file(std.path.join(dir, "Cargo.toml"))
 }
 
 priv fn is_explicit_repo_root(dir: str) -> bool needs { std.sys.Fs } {
     is_canonical_repo_root(dir)
-        || port_manifest.is_directory(std.path.join(dir, "crates/win32-rt"))
+        || has_blood_workspace(dir)
         || port_manifest.is_directory(std.path.join(dir, "db"))
+        || port_manifest.is_directory(std.path.join(dir, "crates/win32-rt"))
 }
 
 /// Resolve the repository root from explicit `--repo` or by walking ancestors
 /// from the current working directory looking for `db/win32_apis.tsv` alongside
-/// `Cargo.toml` or `blood/workspace.blood`.
+/// `blood/workspace.blood` or `Cargo.toml`.
 priv fn find_repo_root(explicit: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
     if explicit is .Some(raw) {
         if raw.is_empty() || !port_manifest.is_directory(raw) {
             fail usage_error("invalid --repo '$raw': directory does not exist")
         }
         if !is_explicit_repo_root(raw) {
-            fail usage_error("invalid --repo '$raw': expected db/win32_apis.tsv, db/, or crates/win32-rt")
+            fail usage_error("invalid --repo '$raw': expected blood/workspace.blood, db/win32_apis.tsv, or db/")
         }
         return .Some(raw.clone())
     }
@@ -88,7 +93,7 @@ priv fn require_repo_root(explicit: Option<str>) -> str needs { std.sys.Fs, std.
     if find_repo_root(explicit)? is .Some(root) {
         return root
     }
-    fail usage_error("could not locate repository root (expected db/win32_apis.tsv and Cargo.toml or blood/workspace.blood); pass --repo <path>")
+    fail usage_error("could not locate repository root (expected db/win32_apis.tsv and blood/workspace.blood or Cargo.toml); pass --repo <path>")
 }
 
 /// Parse and dispatch raw CLI arguments (excluding argv[0]), returning a
@@ -635,6 +640,9 @@ priv fn cmd_win32_sync(
 ) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
     let root = require_repo_root(opts.repo)?
     let path = tsv_path ?? std.path.join(root, "db/win32_apis.tsv")
+    if !factory_catalogs.win32_db.has_win32_workspace_src(root) {
+        fail runtime_error("win32-sync requires crates/win32-rt/src, which is absent (legacy Rust crates/ tree is archived on the legacy-rust branch); $path was left untouched")
+    }
     let db = try {
         factory_catalogs.win32_db.Win32Database.from_workspace_src(root)?
     } catch {
@@ -915,6 +923,9 @@ priv fn cmd_stub_sync(
 ) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
     let root = require_repo_root(opts.repo)?
     let path = tsv_path ?? std.path.join(root, "db/stub_inventory.tsv")
+    if !factory_catalogs.stub_inventory.has_crates_dir(root) {
+        fail runtime_error("stub-sync requires crates/, which is absent (legacy Rust crates/ tree is archived on the legacy-rust branch); $path was left untouched")
+    }
     let entries = try {
         factory_catalogs.stub_inventory.scan_workspace_stubs(root)?
     } catch {
@@ -985,10 +996,20 @@ priv fn cmd_stub_backlog(
 ) -> CliOutput needs { std.sys.Fs, std.sys.Env } fails { CmdError } {
     let root = require_repo_root(opts.repo)?
     let path = out_path ?? std.path.join(root, "docs/stub-backlog.md")
-    let entries = try {
-        factory_catalogs.stub_inventory.scan_workspace_stubs(root)?
-    } catch {
-        e => fail map_catalog(e)
+    let entries = if factory_catalogs.stub_inventory.has_crates_dir(root) {
+        try {
+            factory_catalogs.stub_inventory.scan_workspace_stubs(root)?
+        } catch {
+            e => fail map_catalog(e)
+        }
+    } else {
+        let stub_tsv = std.path.join(root, "db/stub_inventory.tsv")
+        let raw = try { factory_doctor.read_text_file(stub_tsv)? } catch { e => fail map_doctor(e) }
+        try {
+            factory_catalogs.stub_inventory.parse_inventory_tsv_strict(raw)?
+        } catch {
+            e => fail map_catalog(e)
+        }
     }
     let md = try {
         factory_catalogs.stub_inventory.render_stub_backlog_md(root, entries)?
@@ -2356,9 +2377,9 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
             .Some(root) => {
                 ws_obj.bool("found", true)
                 ws_obj.str("root", root)
+                ws_obj.bool("has_blood_workspace", has_blood_workspace(root))
                 ws_obj.bool("has_cargo_toml", port_manifest.is_regular_file(std.path.join(root, "Cargo.toml")))
-                ws_obj.bool("has_blood_workspace", port_manifest.is_regular_file(std.path.join(root, "blood/workspace.blood")))
-                ws_obj.bool("has_win32_rt_src", port_manifest.is_directory(std.path.join(root, "crates/win32-rt/src")))
+                ws_obj.bool("has_win32_rt_src", factory_catalogs.win32_db.has_win32_workspace_src(root))
                 let cats: Vec<factory_json.JsonValue> = Vec.with_capacity(file_statuses.len())
                 for fs in file_statuses {
                     let co = factory_json.JsonObj.with_capacity(3)
@@ -2413,6 +2434,8 @@ priv fn cmd_status(opts: GlobalOptions) -> CliOutput needs { std.sys.Fs, std.sys
     match root_opt {
         .Some(root) => {
             b.push_line("  Repository root : $root")
+            let ws_state = if has_blood_workspace(root) { "present (blood/workspace.blood)" } else { "absent" }
+            b.push_line("  Blood workspace : $ws_state")
             for fs in file_statuses {
                 match fs.line_count {
                     .Some(n) => b.push_line("  [OK]      ${fs.rel_path} ($n lines)")

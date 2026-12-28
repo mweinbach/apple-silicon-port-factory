@@ -629,6 +629,11 @@ priv fn cmp_entry(a: StubInventoryEntry, b: StubInventoryEntry) -> Ordering {
     factory_catalogs.cmp_u64(a.line, b.line)
 }
 
+/// Return `true` when the legacy Rust `crates/` directory exists under `workspace_root`.
+pub fn has_crates_dir(workspace_root: str) -> bool needs { std.sys.Fs } {
+    port_manifest.is_directory(std.path.join(workspace_root, "crates"))
+}
+
 /// Scan every non-test `.rs` file under `crates/*/src/` for live `stub!`, `failing!`,
 /// and `win64_stubs!` invocations.
 pub fn scan_workspace_stubs(
@@ -682,6 +687,61 @@ pub fn format_inventory_tsv(entries: [StubInventoryEntry]) -> str {
         b.push_byte('\n')
     }
     b.finish()
+}
+
+/// Strictly parse and validate a `db/stub_inventory.tsv` payload (accepting 0 or more data rows).
+pub fn parse_inventory_tsv_strict(
+    content: str,
+) -> Vec<StubInventoryEntry> fails { factory_catalogs.CatalogError } {
+    let n = content.len()
+    if n == 0 {
+        fail factory_catalogs.catalog_err("invalid stub_inventory.tsv header (empty file)")
+    }
+    let first_nl = std.text.find_byte_in(content, 0, n, '\n')
+    let first_end = if first_nl > 0 && content.byte(first_nl - 1) == '\r' { first_nl - 1 } else { first_nl }
+    let header: view str = content[0..first_end]
+    if header != STUB_INVENTORY_HEADER {
+        fail factory_catalogs.catalog_err("invalid stub_inventory.tsv header")
+    }
+    let entries: Vec<StubInventoryEntry> = []
+    let pos = if first_nl < n { first_nl + 1 } else { n }
+    let row_no: u64 = 2
+    while pos < n {
+        let nl = std.text.find_byte_in(content, pos, n, '\n')
+        let end = if nl > pos && content.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line: view str = content[pos..end]
+        let cols = factory_catalogs.split_tabs(line)
+        if cols.len() != 6 {
+            fail factory_catalogs.catalog_err("invalid stub_inventory.tsv row $row_no: expected 6 columns, got ${cols.len()}")
+        }
+        let dll = cols[0].clone()
+        let api = cols[1].clone()
+        let kind = cols[2].clone()
+        let file = cols[3].clone()
+        if dll.is_empty() || api.is_empty() || file.is_empty() {
+            fail factory_catalogs.catalog_err("invalid stub_inventory.tsv row $row_no: empty required column")
+        }
+        if kind != "stub" && kind != "failing" && kind != "middleware_stub" {
+            fail factory_catalogs.catalog_err("invalid stub_inventory.tsv row $row_no: unknown kind '$kind'")
+        }
+        let .Some(line_no) = port_manifest.parse_u64_strict(cols[4]) else {
+            fail factory_catalogs.catalog_err("invalid stub_inventory.tsv row $row_no: invalid line number")
+        }
+        if line_no == 0 {
+            fail factory_catalogs.catalog_err("invalid stub_inventory.tsv row $row_no: line number must be >= 1")
+        }
+        entries.push(StubInventoryEntry {
+            dll
+            api
+            kind
+            file
+            line: line_no
+            detail: cols[5].clone()
+        })
+        pos = if nl < n { nl + 1 } else { n }
+        row_no += 1
+    }
+    entries
 }
 
 /// Parse an existing `db/stub_inventory.tsv`.
@@ -933,9 +993,9 @@ pub fn render_stub_backlog_md(
     b.push_line("This index is generated from the checked-in static inventory [`db/stub_inventory.tsv`](../db/stub_inventory.tsv)")
     b.push_line("and indexes every per-thread backlog file placed in [`docs/stub-backlog.d/`](stub-backlog.d/).")
     b.push_byte('\n')
-    b.push_line("> **Zero-stub policy:** Do not add new `stub!()`, `failing!()`, or `win64_stubs!()` sites anywhere in `crates/`.")
-    b.push_line("> Both `cargo opsdb -- doctor` and `scripts/audit_repo_hygiene.sh` fail when a new site appears.")
-    b.push_line("> Regenerate this file and `db/stub_inventory.tsv` after eliminating stubs with `cargo opsdb -- stub-sync`.")
+    b.push_line("> **Zero-stub policy:** Do not add new `stub!()`, `failing!()`, or `win64_stubs!()` sites in legacy `crates/` (archived on `legacy-rust`).")
+    b.push_line("> Both `port-factory doctor` and `scripts/audit_repo_hygiene.sh` validate this policy.")
+    b.push_line("> Regenerate this index with `port-factory stub-backlog --write` (or `port-factory stub-sync` while `crates/` is present).")
     b.push_byte('\n')
 
     b.push_line("## Summary")
@@ -983,7 +1043,7 @@ pub fn render_stub_backlog_md(
     b.push_line("## Per-Thread Backlog Notes (`docs/stub-backlog.d/`)")
     b.push_byte('\n')
     if thread_names.is_empty() {
-        b.push_line("_No per-thread backlog files present yet. Parallel threads should add `docs/stub-backlog.d/<thread-or-topic>.md` (see [`docs/stub-backlog.d/README.md`](stub-backlog.d/README.md)) and run `cargo opsdb -- stub-backlog --write`._")
+        b.push_line("_No per-thread backlog files present yet. Parallel threads should add `docs/stub-backlog.d/<thread-or-topic>.md` (see [`docs/stub-backlog.d/README.md`](stub-backlog.d/README.md)) and run `port-factory stub-backlog --write`._")
         b.push_byte('\n')
     } else {
         b.push_line("| File | Summary |")
