@@ -228,14 +228,16 @@ priv layer WaveWinstorageDHost(
 
     // 4. Sibling windows_storage (0x72)
     fn explorer_server_mode() -> bool {
-        sh.with { tbl =>
-            match tbl.try_claim<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A) {
-                .Claimed { lease, value } => {
-                    let mode = if value.is_empty() { false } else { win32_winstorage_a.explorer_server_mode(value[0]) }
-                    tbl.release<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A, move lease, move value)
-                    mode
+        provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.try_claim<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A) {
+                    .Claimed { lease, value } => {
+                        let mode = if value.is_empty() { false } else { win32_winstorage_a.explorer_server_mode_io(value[0]) }
+                        tbl.release<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A, move lease, move value)
+                        mode
+                    }
+                    .Reentrant | .Contended | .Invalid => false
                 }
-                .Reentrant | .Contended | .Invalid => false
             }
         }
     }
@@ -250,7 +252,7 @@ priv layer WaveWinstorageDHost(
         defer { ws_scratch_free(iva); ws_scratch_free(ova) }
         if iva == 0u64 || ova == 0u64 { return .Err(WS_E_OUTOFMEMORY) }
         ws_wr_u64(ova, 0u64)
-        let hr = provide { WaveWinstorageAHost(sh) } {
+        let hr = provide { WaveWinstorageAHost(sh), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
                 match tbl.try_claim<Vec<win32_winstorage_a.WinstorageAState>>(SLOT_WINSTORAGE_A) {
                     .Claimed { lease, value } => {
@@ -262,7 +264,7 @@ priv layer WaveWinstorageDHost(
                         let r = if value.is_empty() {
                             WS_E_OUTOFMEMORY
                         } else {
-                            win32_winstorage_a.create_storage_item_from_path_full_trust(
+                            win32_winstorage_a.create_storage_item_from_path_full_trust_io(
                                 mut value[0], path_va, flags, iva, ova,
                             )
                         }

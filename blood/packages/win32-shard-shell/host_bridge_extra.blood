@@ -732,12 +732,12 @@ priv fn wb_s32b_create_shell_link(
         defer wb_scratch_free(sc)
         for i in 0u64..16u64 { port_guest_mem.GuestMemSys.wr_u8(sc.va + i, ib[i]) }
         port_guest_mem.GuestMemSys.wr_u64(sc.va + 16u64, 0u64)
-        return provide { WaveShell32CoreHost } {
+        return provide { WaveShell32CoreHost, port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, 0u64) {
                     .Claimed { lease, value } => {
                         if value.is_empty() { value.push(win32_shell32_core.Shell32CoreState.new()) }
-                        let hr = win32_shell32_core.create_shell_item_for_pidl(mut value[0u64], [], "", sc.va, sc.va + 16u64)
+                        let hr = win32_shell32_core.create_shell_item_for_pidl_io(mut value[0u64], [], "", sc.va, sc.va + 16u64)
                         let ptr = port_guest_mem.GuestMemSys.rd_u64(sc.va + 16u64)
                         tbl.release<Vec<win32_shell32_core.Shell32CoreState>>(SLOT_SHELL32_CORE, move lease, move value)
                         .Some((hr, ptr))
@@ -749,12 +749,12 @@ priv fn wb_s32b_create_shell_link(
     }
     let .Some(sc) = wb_scratch_alloc(8u64) else { return .Some((WB_E_OUTOFMEMORY, 0u64)) }
     defer wb_scratch_free(sc)
-    provide { WaveShell32CHost } {
+    provide { WaveShell32CHost, port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_shell32_c.Shell32CState>>(SLOT_SHELL32_C, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_shell32_c.Shell32CState.new()) }
-                    let out: Option<(i32, u64)> = match win32_shell32_c.create_shell_link_instance(mut value[0u64], cb, ib, outer_va, sc.va) {
+                    let out: Option<(i32, u64)> = match win32_shell32_c.create_shell_link_instance_io(mut value[0u64], cb, ib, outer_va, sc.va) {
                         .Some(hr) => .Some((hr, port_guest_mem.GuestMemSys.rd_u64(sc.va)))
                         .None => .None
                     }

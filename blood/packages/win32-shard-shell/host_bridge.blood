@@ -14,6 +14,7 @@ priv fn bridge_shlwapi_a(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveShlwapiAHost } {
         dispatch_body_shlwapi_a(mut st, req)
@@ -26,11 +27,12 @@ priv fn try_bridge_unlocked_shlwapi_b(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_shlwapi_b.ShlwapiBStateLease,
 } {
     let a = win32_shlwapi_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveShlwapiBHost } {
-        win32_shlwapi_b.try_dispatch_unlocked(req.va, a)
+        win32_shlwapi_b.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -46,6 +48,7 @@ priv fn bridge_shlwapi_b(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveShlwapiBHost } {
         dispatch_body_shlwapi_b(mut st, req)
@@ -58,11 +61,12 @@ priv fn try_bridge_unlocked_shell32_core(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_shell32_core.Shell32CoreStateLease,
 } {
     let a = win32_shell32_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveShell32CoreHost } {
-        win32_shell32_core.try_dispatch_unlocked(req.va, a)
+        win32_shell32_core.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -78,6 +82,7 @@ priv fn bridge_shell32_core(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveShell32CoreHost } {
         dispatch_body_shell32_core(mut st, req)
@@ -90,11 +95,12 @@ priv fn try_bridge_unlocked_shell32_b(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_shell32_b.Shell32BStateLease,
 } {
     let a = win32_shell32_b.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveShell32BHost(sh.share()) } {
-        win32_shell32_b.try_dispatch_unlocked(req.va, a)
+        win32_shell32_b.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -110,6 +116,7 @@ priv fn bridge_shell32_b(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveShell32BHost(sh.share()) } {
         dispatch_body_shell32_b(mut st, req)
@@ -139,6 +146,7 @@ priv fn try_bridge_unlocked_shell32_c(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_shell32_c.Shell32CStateLease,
 } {
     if win32_shell32_c.is_internal_host_va(req.va) {
@@ -161,7 +169,7 @@ priv fn try_bridge_unlocked_shell32_c(
             }
             let sys_shell = wb_shell_sys_dll()
             let r = provide { WaveShell32CHost } {
-                win32_shell32_c.file_info_icons_u(path_str, win_attrs, flags, req.r8, size, wide, sys_shell)
+                win32_shell32_c.file_info_icons_u_io(path_str, win_attrs, flags, req.r8, size, wide, sys_shell)
             }
             return match r {
                 .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -171,10 +179,10 @@ priv fn try_bridge_unlocked_shell32_c(
         }
         let rv: u64 = provide { WaveShell32CHost } {
             match op {
-                1u64 => win32_shell32_c.extract_icon_ex_w(req.rcx, wb_u32(req.rdx).cast_signed(), req.r8, req.r9, wb_u32(req.rdx >> 32u32)).to_u64()
-                2u64 => win32_shell32_c.extract_icon_ex_a(req.rcx, wb_u32(req.rdx).cast_signed(), req.r8, req.r9, wb_u32(req.rdx >> 32u32)).to_u64()
-                3u64 => win32_shell32_c.extract_icon_w(req.rcx, wb_u32(req.rdx))
-                4u64 => win32_shell32_c.extract_icon_a(req.rcx, wb_u32(req.rdx))
+                1u64 => win32_shell32_c.extract_icon_ex_w_io(req.rcx, wb_u32(req.rdx).cast_signed(), req.r8, req.r9, wb_u32(req.rdx >> 32u32)).to_u64()
+                2u64 => win32_shell32_c.extract_icon_ex_a_io(req.rcx, wb_u32(req.rdx).cast_signed(), req.r8, req.r9, wb_u32(req.rdx >> 32u32)).to_u64()
+                3u64 => win32_shell32_c.extract_icon_w_io(req.rcx, wb_u32(req.rdx))
+                4u64 => win32_shell32_c.extract_icon_a_io(req.rcx, wb_u32(req.rdx))
                 _ => 0u64
             }
         }
@@ -186,7 +194,7 @@ priv fn try_bridge_unlocked_shell32_c(
     if req.va == fext_w_loc || req.va == fext_a_loc {
         let sys_shell = wb_shell_sys_dll()
         let r = provide { WaveShell32CHost } {
-            win32_shell32_c.file_ext_get_location_u(
+            win32_shell32_c.file_ext_get_location_u_io(
                 req.va == fext_w_loc, a.rcx, a.rdx, a.r8, a.r9, a.arg(4u64), a.arg(5u64), sys_shell,
             )
         }
@@ -197,7 +205,7 @@ priv fn try_bridge_unlocked_shell32_c(
         }
     }
     let res = provide { WaveShell32CHost } {
-        win32_shell32_c.try_dispatch_unlocked(req.va, a)
+        win32_shell32_c.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -213,6 +221,7 @@ priv fn bridge_shell32_c(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveShell32CHost } {
         dispatch_body_shell32_c(mut st, req)
@@ -225,11 +234,12 @@ priv fn try_bridge_unlocked_shcore_ext(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_shcore_ext.ShcoreExtStateLease,
 } {
     let a = win32_shcore_ext.Win64Args.from_host_call_xmm(req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo)
     let res = provide { WaveShcoreExtHost } {
-        win32_shcore_ext.try_dispatch_unlocked(req.va, a)
+        win32_shcore_ext.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -245,6 +255,7 @@ priv fn bridge_shcore_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveShcoreExtHost } {
         dispatch_body_shcore_ext(mut st, req)
@@ -257,11 +268,12 @@ priv fn try_bridge_unlocked_shdocvw_core(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_shdocvw_core.ShdocvwCoreStateLease,
 } {
     let a = win32_shdocvw_core.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveShdocvwCoreHost } {
-        win32_shdocvw_core.try_dispatch_unlocked(req.va, a)
+        win32_shdocvw_core.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -277,6 +289,7 @@ priv fn bridge_shdocvw_core(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveShdocvwCoreHost } {
         dispatch_body_shdocvw_core(mut st, req)
@@ -289,12 +302,13 @@ priv fn try_bridge_unlocked_shdocvw_ext(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_shdocvw_ext.ShdocvwExtStateLease,
 } {
     let a = win32_shdocvw_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveShdocvwCoreHost } {
         provide { WaveShdocvwExtHost(sh.share()) } {
-            win32_shdocvw_ext.try_dispatch_unlocked(req.va, a)
+            win32_shdocvw_ext.try_dispatch_unlocked_io(req.va, a)
         }
     }
     match res {
@@ -311,6 +325,7 @@ priv fn bridge_shdocvw_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveShdocvwCoreHost } {
         provide { WaveShdocvwExtHost(_sh.share()) } {
@@ -326,6 +341,7 @@ priv fn bridge_apphelp_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveApphelpExtHost } {
         dispatch_body_apphelp_ext(mut st, req)
@@ -338,11 +354,12 @@ priv fn try_bridge_unlocked_urlmon_hlink_ext(
 ) -> UnlockedDispatchOutcome needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_urlmon_hlink_ext.UrlmonHlinkStateLease,
 } {
     let a = win32_urlmon_hlink_ext.Win64Args.from_host_call(req.rcx, req.rdx, req.r8, req.r9, req.rsp)
     let res = provide { WaveUrlmonHlinkHost } {
-        win32_urlmon_hlink_ext.try_dispatch_unlocked(req.va, a)
+        win32_urlmon_hlink_ext.try_dispatch_unlocked_io(req.va, a)
     }
     match res {
         .Handled(v) => .Replied(port_wave_abi.WaveCallReply.continue_rax(v))
@@ -358,6 +375,7 @@ priv fn bridge_urlmon_hlink_ext(
 ) -> port_wave_abi.WaveCallReply needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
 } {
     provide { WaveUrlmonHlinkHost } {
         dispatch_body_urlmon_hlink_ext(mut st, req)

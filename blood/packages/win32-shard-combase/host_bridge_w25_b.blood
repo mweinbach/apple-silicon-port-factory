@@ -578,7 +578,7 @@ priv fn wb_w25_buf_queue_release(cb_id: u64) needs {
 priv fn wb_w25_buf_drain_releases(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_combase_b.CombaseBState,
-) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_rt_base.GuestIo } {
     let .Some((_, _, ex)) = wb_w25_shared_lookup(WB_KIND_W25_BUF_REPLICA, 0u64, WB_W25_MAX_SHARED_EXTRA) else {
         return
     }
@@ -589,7 +589,7 @@ priv fn wb_w25_buf_drain_releases(
         for i in 0u64..cnt {
             let cb_id = wb_rd_u64_le(ex.view_of(), i * 8u64)
             if cb_id != 0u64 {
-                win32_combase_b.buffer_copy_back_release(mut st, cb_id)
+                win32_combase_b.buffer_copy_back_release_io(mut st, cb_id)
             }
         }
     }
@@ -600,8 +600,8 @@ priv fn wb_w25_buf_call_release(
     mut st: win32_combase_b.CombaseBState,
     cb_id: u64,
 ) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveCombaseBHost(sh.share()) } {
-        win32_combase_b.buffer_copy_back_release(mut st, cb_id)
+    provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
+        win32_combase_b.buffer_copy_back_release_io(mut st, cb_id)
     }
 }
 
@@ -612,8 +612,8 @@ priv fn wb_w25_buf_call_publish(
     src_va: u64,
     new_len: u32,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
-    provide { WaveCombaseBHost(sh.share()) } {
-        win32_combase_b.buffer_copy_back_publish(mut st, cb_id, src_va, new_len)
+    provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
+        win32_combase_b.buffer_copy_back_publish_io(mut st, cb_id, src_va, new_len)
     }
 }
 

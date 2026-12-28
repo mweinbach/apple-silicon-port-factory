@@ -195,21 +195,23 @@ priv layer WaveMfCoreHost(
         if vt != 13u16 { return .Invalid }
         let .Some(punk_va) = wmf_read_guest_u64(pv_va + 8u64) else { return .Invalid }
         if punk_va == 0u64 { return .Invalid }
-        sh.with { tbl =>
-            match tbl.claim<Vec<win32_mf_d.MfDState>>(SLOT_MF_D, 0u64) {
-                .Claimed { lease, value } => {
-                    let res: win32_mf_core.HostSegOffsetResult = if value.is_empty() {
-                        .Invalid
-                    } else {
-                        match value[0].read_segment_offset(punk_va) {
-                            .Some((id, ticks)) => .Found { id, ticks }
-                            .None => .Invalid
+        provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_mf_d.MfDState>>(SLOT_MF_D, 0u64) {
+                    .Claimed { lease, value } => {
+                        let res: win32_mf_core.HostSegOffsetResult = if value.is_empty() {
+                            .Invalid
+                        } else {
+                            match value[0].read_segment_offset_io(punk_va) {
+                                .Some((id, ticks)) => .Found { id, ticks }
+                                .None => .Invalid
+                            }
                         }
+                        tbl.release<Vec<win32_mf_d.MfDState>>(SLOT_MF_D, move lease, move value)
+                        res
                     }
-                    tbl.release<Vec<win32_mf_d.MfDState>>(SLOT_MF_D, move lease, move value)
-                    res
+                    .Reentrant | .Contended | .Invalid => .Unavailable
                 }
-                .Reentrant | .Contended | .Invalid => .Unavailable
             }
         }
     }
@@ -252,8 +254,8 @@ priv fn wmf_c_collect_sp(
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let ch = sh.share()
-    provide { WaveMfCHost(move ch, false) } {
-        win32_mf_c.collect_session_service_providers(mut st, pmp_server_va, providers, svc, iid, out_va)
+    provide { WaveMfCHost(move ch, false), port_wave_abi.WaveGuestIo } {
+        win32_mf_c.collect_session_service_providers_io(mut st, pmp_server_va, providers, svc, iid, out_va)
     }
 }
 
@@ -264,8 +266,8 @@ priv fn wmf_c_wrap_sp(
     out_va: u64,
 ) -> i32 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let ch = sh.share()
-    provide { WaveMfCHost(move ch, false) } {
-        win32_mf_c.wrap_single_service_provider(mut st, obj_va, out_va)
+    provide { WaveMfCHost(move ch, false), port_wave_abi.WaveGuestIo } {
+        win32_mf_c.wrap_single_service_provider_io(mut st, obj_va, out_va)
     }
 }
 

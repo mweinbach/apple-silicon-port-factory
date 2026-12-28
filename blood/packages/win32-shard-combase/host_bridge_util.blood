@@ -1117,7 +1117,7 @@ priv fn wb_rpc_core_call(
     }
     defer wb_scratch_free(sc)
     let timeout = wb_claim_timeout(caller_slot, SLOT_RPCRT4_CORE)
-    provide { WaveRpcrt4CoreHost(sh.share(), false) } {
+    provide { WaveRpcrt4CoreHost(sh.share(), false), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
                 .Claimed { lease, value } => {
@@ -1131,7 +1131,7 @@ priv fn wb_rpc_core_call(
                     let prev_name = value[0u64].last_exception_name.clone()
                     value[0u64].clear_last_exception()
                     let wa = win32_rpcrt4_core.Win64Args.from_host_call(rcx, rdx, r8, r9, sc.0)
-                    let res = win32_rpcrt4_core.dispatch_by_id_with_host(mut value[0u64], id, wa)
+                    let res = win32_rpcrt4_core.dispatch_by_id_with_host_io(mut value[0u64], id, wa)
                     let raised = value[0u64].has_last_exception
                     let raised_code = value[0u64].last_exception_code.cast_signed()
                     value[0u64].has_last_exception = prev_has
@@ -1174,7 +1174,7 @@ priv fn wb_rpc_b_call(
     }
     defer wb_scratch_free(sc)
     let timeout = wb_claim_timeout(caller_slot, SLOT_RPCRT4_B)
-    provide { WaveRpcrt4BHost(sh.share(), false) } {
+    provide { WaveRpcrt4BHost(sh.share(), false), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
                 .Claimed { lease, value } => {
@@ -1182,7 +1182,7 @@ priv fn wb_rpc_b_call(
                     wb_patch_ndr_tables(mut value[0u64])
                     value[0u64].clear_last_exception()
                     let wa = win32_rpcrt4_b.Win64Args.from_host_call(rcx, rdx, r8, r9, sc.0)
-                    let res = win32_rpcrt4_b.dispatch_by_id_with_host(mut value[0u64], id, wa)
+                    let res = win32_rpcrt4_b.dispatch_by_id_with_host_io(mut value[0u64], id, wa)
                     let raised = value[0u64].last_exception()
                     value[0u64].clear_last_exception()
                     tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
@@ -1222,13 +1222,13 @@ priv fn wb_combase_core_call(
     }
     defer wb_scratch_free(sc)
     let timeout = wb_claim_timeout(caller_slot, SLOT_COMBASE_CORE)
-    provide { WaveCombaseCoreHost(sh.share()) } {
+    provide { WaveCombaseCoreHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, timeout) {
                 .Claimed { lease, value } => {
                     let out: Option<u64> = if wb_ensure_combase_core_ready(mut value) {
                         let wa = win32_combase_core.Win64Args.from_host_call(rcx, rdx, r8, r9, sc.0)
-                        let oc = win32_combase_core.dispatch_by_id_with_host(mut value[0u64], id, wa)
+                        let oc = win32_combase_core.dispatch_by_id_with_host_io(mut value[0u64], id, wa)
                         if oc is .Some(o) { o.to_rax() } else { .None }
                     } else {
                         .None
@@ -1299,12 +1299,12 @@ priv fn wb_core_default_ctx_token(
     tid: u32,
 ) -> Option<u64> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let timeout = wb_claim_timeout(caller_slot, SLOT_COMBASE_CORE)
-    provide { WaveCombaseCoreHost(sh.share()) } {
+    provide { WaveCombaseCoreHost(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, timeout) {
                 .Claimed { lease, value } => {
                     let res = if !value.is_empty() {
-                        win32_combase_core.default_apartment_context_token(mut value[0u64], tid)
+                        win32_combase_core.default_apartment_context_token_io(mut value[0u64], tid)
                     } else {
                         .None
                     }
@@ -1326,8 +1326,8 @@ priv fn wb_winrt2_report_unhandled(
     let timeout = wb_claim_timeout(caller_slot, SLOT_T3_WINRT_2)
     let meta = new_lease_meta()
     let ctx = LeaseCtx_t3_winrt_2 { sh: sh.share(), meta: meta.share(), timeout_ns: timeout }
-    let out = provide { WaveWinrt2Host(sh.share()), SlotLease_t3_winrt_2(move ctx) } {
-        win32_t3_winrt_2.report_unhandled_error_unlocked(info_va, hr)
+    let out = provide { WaveWinrt2Host(sh.share()), SlotLease_t3_winrt_2(move ctx), port_wave_abi.WaveGuestIo } {
+        win32_t3_winrt_2.report_unhandled_error_unlocked_io(info_va, hr)
     }
     std.sync.Shared.release(move meta)
     out

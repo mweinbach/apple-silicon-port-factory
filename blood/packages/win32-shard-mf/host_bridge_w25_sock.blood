@@ -456,7 +456,7 @@ priv fn wmf_run_socket_worker_entry(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     op_id: u64,
     has_headroom: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_mfplat_b.MfplatBStateLease } {
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_mfplat_b.MfplatBStateLease, win32_rt_base.GuestIo } {
     if has_headroom == 0u64 {
         // Fresh `TrySubmitThreadpoolCallback` workers enter with `active_rsp`
         // near `stack_base`, where `ws2_32` dispatch eagerly reads stack args
@@ -476,7 +476,7 @@ priv fn wmf_run_socket_worker_entry(
 priv fn wmf_run_socket_worker(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     op_id: u64,
-) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_mfplat_b.MfplatBStateLease } {
+) -> u64 needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_mfplat_b.MfplatBStateLease, win32_rt_base.GuestIo } {
     let .Some((pkt, _)) = wmf_shared_remove(WMF_KIND_SOCKET_OP, op_id) else { return 0u64 }
     if pkt == 0u64 { return 0u64 }
     let sock = port_guest_mem.GuestMemSys.rd_u64(pkt + 0x08u64)
@@ -521,9 +521,9 @@ priv fn wmf_run_socket_worker(
         let h = sh.share()
         let res = provide { WaveMfplatBHost(move h) } {
             if is_accept {
-                win32_mfplat_b.complete_accept_op_unlocked(op_id, acc_sock, status)
+                win32_mfplat_b.complete_accept_op_unlocked_io(op_id, acc_sock, status)
             } else {
-                win32_mfplat_b.complete_socket_op_unlocked(op_id, status, bytes)
+                win32_mfplat_b.complete_socket_op_unlocked_io(op_id, status, bytes)
             }
         }
         if res is .StateUnavailable {

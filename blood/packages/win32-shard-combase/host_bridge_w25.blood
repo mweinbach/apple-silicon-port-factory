@@ -476,6 +476,7 @@ priv fn wb_w25_at_host_translate_surrogate(
 ) -> bool needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_combase_core.CombaseCoreStateLease,
 } {
     if msg_va == 0u64 || !wb_probe_span(msg_va, 48u64, false) { return false }
@@ -511,7 +512,7 @@ priv fn wb_w25_at_host_translate_surrogate(
             let .Some(hr_u) = hr_opt else { continue }
             if wb_i32_lo(hr_u) != 0i32 || h == 0u64 || wb_w25_hwnd_tid(h) != wtid { continue }
             if win32_combase_core.CombaseCoreStateLease.take() is .Some(st2) {
-                win32_combase_core.surrogate_cache_hwnd(mut st2, wtid, node, h)
+                win32_combase_core.surrogate_cache_hwnd_io(mut st2, wtid, node, h)
                 win32_combase_core.CombaseCoreStateLease.put(move st2)
             }
             parent = h
@@ -552,6 +553,7 @@ priv fn wb_w25_try_at_host_unlocked_core(
 ) -> Option<u32> needs {
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
+    win32_rt_base.GuestIo,
     win32_combase_core.CombaseCoreStateLease,
 } {
     let base = win32_combase_core.DISPATCH_BASE
@@ -939,7 +941,7 @@ priv fn wb_w25_join_dq_worker(queue_id: u32) needs {
 priv fn wb_w25_dq_drain_if_worker(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_t3_winrt_2.Win32T3Winrt2State,
-) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+) -> bool needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_rt_base.GuestIo } {
     let tid = wb_current_tid()
     if tid == 0u32 { return false }
     let .Some((qid, ctx_va, _, _)) = wb_shared_lookup_8(WB_KIND_W25_DQ_BY_TID, tid.to_u64()) else {
@@ -951,7 +953,7 @@ priv fn wb_w25_dq_drain_if_worker(
         }
     }
     provide { WaveWinrt2Host(sh.share()) } {
-        let _ = win32_t3_winrt_2.drain_dispatcher_queue(mut st, wb_u32_lo(qid))
+        let _ = win32_t3_winrt_2.drain_dispatcher_queue_io(mut st, wb_u32_lo(qid))
     }
     true
 }
@@ -1125,7 +1127,7 @@ priv fn wb_w25_spawn_async_action(
 priv fn wb_w25_async_drain_done(
     sh: std.sync.Shared<port_wave_abi.ShardPkgTable>,
     mut st: win32_t3_winrt_3.Winrt3State,
-) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
+) needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys, win32_rt_base.GuestIo } {
     let list = wb_w25_async_read_list()
     if list.is_empty() { return }
     let pending: Vec<u64> = []
@@ -1145,7 +1147,7 @@ priv fn wb_w25_async_drain_done(
     let heap = wb_w25_process_heap()
     provide { WaveWinrt3Host(sh.share()) } {
         for item in move done {
-            let _ = win32_t3_winrt_3.complete_async_action(mut st, item.0, item.1)
+            let _ = win32_t3_winrt_3.complete_async_action_io(mut st, item.0, item.1)
             wb_w25_raw_heap_free(heap, item.2)
         }
     }

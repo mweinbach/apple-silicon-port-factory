@@ -185,21 +185,23 @@ priv layer WaveCombaseCHost(
     fn default_context_identity() -> Option<(u64, win32_combase_c.Guid)> {
         let tid = wb_current_tid()
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_CORE)
-        sh.with { tbl =>
-            match tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, timeout) {
-                .Claimed { lease, value } => {
-                    let r: Option<(u64, win32_combase_c.Guid)> = if !value.is_empty() {
-                        match win32_combase_core.default_apartment_context_identity(mut value[0u64], tid) {
-                            .Some((tok, g)) => .Some((tok, wb_bytes_to_c_guid(wb_guid_to_bytes(g.d1, g.d2, g.d3, g.d4))))
-                            .None => .None
+        provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, timeout) {
+                    .Claimed { lease, value } => {
+                        let r: Option<(u64, win32_combase_c.Guid)> = if !value.is_empty() {
+                            match win32_combase_core.default_apartment_context_identity_io(mut value[0u64], tid) {
+                                .Some((tok, g)) => .Some((tok, wb_bytes_to_c_guid(wb_guid_to_bytes(g.d1, g.d2, g.d3, g.d4))))
+                                .None => .None
+                            }
+                        } else {
+                            .None
                         }
-                    } else {
-                        .None
+                        tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
+                        r
                     }
-                    tbl.release<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, move lease, move value)
-                    r
+                    .Reentrant | .Contended | .Invalid => .None
                 }
-                .Reentrant | .Contended | .Invalid => .None
             }
         }
     }
@@ -209,12 +211,12 @@ priv layer WaveCombaseCHost(
         defer wb_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_B)
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) {
                 .Claimed { lease, value } => {
                     let r: (i32, u64) = if wb_ensure_combase_b_ready(mut value) {
-                        let hr = win32_combase_b.internal_tls_alloc_data(mut value[0u64], sc.0)
+                        let hr = win32_combase_b.internal_tls_alloc_data_io(mut value[0u64], sc.0)
                         (hr, port_guest_mem.GuestMemSys.rd_u64(sc.0))
                     } else {
                         (WB_E_NOTIMPL, 0u64)
@@ -230,11 +232,11 @@ priv layer WaveCombaseCHost(
 
     fn tls_refresh() {
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_B)
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) is .Claimed { lease, value } {
                 if !value.is_empty() {
-                    win32_combase_b.ole_tls_refresh(value[0u64])
+                    win32_combase_b.ole_tls_refresh_io(value[0u64])
                 }
                 tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
             }
@@ -244,12 +246,12 @@ priv layer WaveCombaseCHost(
 
     fn tls_read_call_ctrl() -> win32_combase_c.CallCtrlSlot {
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_B)
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) {
                 .Claimed { lease, value } => {
                     let r: win32_combase_c.CallCtrlSlot = if !value.is_empty() {
-                        match win32_combase_b.ole_tls_read_call_ctrl(value[0u64]) {
+                        match win32_combase_b.ole_tls_read_call_ctrl_io(value[0u64]) {
                             .Uninstalled => .Uninstalled
                             .Inaccessible => .Inaccessible
                             .Value(v) => .Value(v)
@@ -268,11 +270,11 @@ priv layer WaveCombaseCHost(
 
     fn tls_set_call_ctrl(addr: u64) -> bool {
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_B)
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) {
                 .Claimed { lease, value } => {
-                    let r = !value.is_empty() && win32_combase_b.ole_tls_set_call_ctrl(value[0u64], addr)
+                    let r = !value.is_empty() && win32_combase_b.ole_tls_set_call_ctrl_io(value[0u64], addr)
                     tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
                     r
                 }
@@ -284,11 +286,11 @@ priv layer WaveCombaseCHost(
 
     fn tls_clear_call_ctrl(expected: u64) {
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_B)
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) is .Claimed { lease, value } {
                 if !value.is_empty() {
-                    win32_combase_b.ole_tls_clear_call_ctrl(value[0u64], expected)
+                    win32_combase_b.ole_tls_clear_call_ctrl_io(value[0u64], expected)
                 }
                 tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
             }
@@ -368,12 +370,12 @@ priv layer WaveCombaseCHost(
         }
         port_guest_mem.GuestMemSys.wr_u64(sc.0 + 16u64, 0u64)
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_B)
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) {
                 .Claimed { lease, value } => {
                     let r: (i32, u64) = if wb_ensure_combase_b_ready(mut value) {
-                        let hr = win32_combase_b.internal_co_std_marshal_object(mut value[0u64], sc.0, dest_ctx, pv_dest_ctx, sc.0 + 16u64)
+                        let hr = win32_combase_b.internal_co_std_marshal_object_io(mut value[0u64], sc.0, dest_ctx, pv_dest_ctx, sc.0 + 16u64)
                         (hr, port_guest_mem.GuestMemSys.rd_u64(sc.0 + 16u64))
                     } else {
                         (WB_E_NOTIMPL, 0u64)
@@ -463,12 +465,12 @@ priv layer WaveCombaseCHost(
 
     fn create_restricted_error_info(hr: i32) -> u64 {
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_COMBASE_CORE)
-        provide { WaveCombaseCoreHost(sh.share()) } {
+        provide { WaveCombaseCoreHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_core.CombaseCoreState>>(SLOT_COMBASE_CORE, timeout) {
                 .Claimed { lease, value } => {
                     let p = if wb_ensure_combase_core_ready(mut value) {
-                        win32_combase_core.create_restricted_error_info(mut value[0u64], hr, [], 0u64)
+                        win32_combase_core.create_restricted_error_info_io(mut value[0u64], hr, [], 0u64)
                     } else {
                         0u64
                     }
@@ -499,13 +501,13 @@ priv layer WaveCombaseCHost(
 
     fn rpc_registered_stubless_call(index: u32, args: [u64; 8]) -> Option<i64> {
         let timeout = wb_claim_timeout(SLOT_COMBASE_C, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share(), false) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), false), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
                 .Claimed { lease, value } => {
                     let r: Option<i64> = if !value.is_empty() {
                         let v = {
-                            win32_rpcrt4_core.registered_stubless_call(
+                            win32_rpcrt4_core.registered_stubless_call_io(
                                 mut value[0u64], index.to_u64(),
                                 args[0u64], args[1u64], args[2u64], args[3u64],
                                 args[4u64], args[5u64], args[6u64], args[7u64],

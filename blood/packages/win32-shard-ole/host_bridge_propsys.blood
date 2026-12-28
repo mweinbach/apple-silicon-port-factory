@@ -779,17 +779,19 @@ priv layer WavePropsysBHost(
         defer wole_scratch_free(sc)
         wole_wr_pb_guid(sc, iid)
         port_guest_mem.GuestMemSys.wr_u64(sc + 16u64, 0u64)
-        let hr = sh.with { tbl =>
-            match tbl.claim<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, WOLE_SIBLING_TIMEOUT_NS) {
-                .Claimed { lease, value } => {
-                    if value.is_empty() { value.push(win32_propsys_core.PropsysCoreState.new()) }
-                    let r = win32_propsys_core.create_propdesc_by_name_masked(
-                        mut value[0], name, mask, flags, sc, sc + 16u64,
-                    )
-                    tbl.release<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, move lease, move value)
-                    r
+        let hr = provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, WOLE_SIBLING_TIMEOUT_NS) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_propsys_core.PropsysCoreState.new()) }
+                        let r = win32_propsys_core.create_propdesc_by_name_masked_io(
+                            mut value[0], name, mask, flags, sc, sc + 16u64,
+                        )
+                        tbl.release<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, move lease, move value)
+                        r
+                    }
+                    .Reentrant | .Contended | .Invalid => WOLE_E_NOTIMPL
                 }
-                .Reentrant | .Contended | .Invalid => WOLE_E_NOTIMPL
             }
         }
         let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }
@@ -815,17 +817,19 @@ priv layer WavePropsysBHost(
             .None => (false, 0u32)
         }
         let pk = win32_propsys_core.PropertyKey { fmtid: key.fmtid, pid: key.pid }
-        let hr = sh.with { tbl =>
-            match tbl.claim<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, WOLE_SIBLING_TIMEOUT_NS) {
-                .Claimed { lease, value } => {
-                    if value.is_empty() { value.push(win32_propsys_core.PropsysCoreState.new()) }
-                    let r = win32_propsys_core.create_propdesc_by_key_masked(
-                        mut value[0], pk, has_cur, cur_flags, mask, flags, sc, sc + 16u64,
-                    )
-                    tbl.release<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, move lease, move value)
-                    r
+        let hr = provide { port_wave_abi.WaveGuestIo } {
+            sh.with { tbl =>
+                match tbl.claim<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, WOLE_SIBLING_TIMEOUT_NS) {
+                    .Claimed { lease, value } => {
+                        if value.is_empty() { value.push(win32_propsys_core.PropsysCoreState.new()) }
+                        let r = win32_propsys_core.create_propdesc_by_key_masked_io(
+                            mut value[0], pk, has_cur, cur_flags, mask, flags, sc, sc + 16u64,
+                        )
+                        tbl.release<Vec<win32_propsys_core.PropsysCoreState>>(SLOT_PROPSYS_CORE, move lease, move value)
+                        r
+                    }
+                    .Reentrant | .Contended | .Invalid => WOLE_E_NOTIMPL
                 }
-                .Reentrant | .Contended | .Invalid => WOLE_E_NOTIMPL
             }
         }
         let ptr = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc + 16u64) } else { 0u64 }

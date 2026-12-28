@@ -321,10 +321,10 @@ priv fn gd_w3c_dispose_image_pre(
         let rec_id = if gd_shared_lookup(GD_SHK_MF_REC_ID, h) is .Some(p) { gd_lo32(p.0) } else { 0u32 }
         if rec_id != 0u32 {
             let sh_core = sh.share()
-            provide { WaveGdiplusCoreHost(move sh_core) } {
+            provide { WaveGdiplusCoreHost(move sh_core), port_wave_abi.WaveGuestIo } {
                 sh.with { tbl =>
                     if tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) is .Claimed { lease, value } {
-                        if !value.is_empty() { win32_gdiplus_core.recording_abandon(mut value[0u64], rec_id) }
+                        if !value.is_empty() { win32_gdiplus_core.recording_abandon_io(mut value[0u64], rec_id) }
                         tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
                     }
                 }
@@ -388,10 +388,10 @@ priv fn gd_w3c_dispose_image_pre(
     if busy { return .Some(4u32) }
     // Run `dispose_image_resources` (DDraw Release + deferred save commit) before bitmap removal.
     let sh_core = sh.share()
-    provide { WaveGdiplusCoreHost(move sh_core) } {
+    provide { WaveGdiplusCoreHost(move sh_core), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             if tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) is .Claimed { lease, value } {
-                if !value.is_empty() { win32_gdiplus_core.dispose_image_resources(mut value[0u64], h) }
+                if !value.is_empty() { win32_gdiplus_core.dispose_image_resources_io(mut value[0u64], h) }
                 tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
             }
         }
@@ -459,12 +459,12 @@ priv fn gd_w3c_delete_gfx_pre(
         let rid = gd_lo32(rid_u)
         let rc = if rid != 0u32 {
             let sh_core = sh.share()
-            provide { WaveGdiplusCoreHost(move sh_core) } {
+            provide { WaveGdiplusCoreHost(move sh_core), port_wave_abi.WaveGuestIo } {
                 sh.with { tbl =>
                     match tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) {
                         .Claimed { lease, value } => {
                             let r = if !value.is_empty() {
-                                win32_gdiplus_core.recording_finish(mut value[0u64], rid)
+                                win32_gdiplus_core.recording_finish_io(mut value[0u64], rid)
                             } else { 0u32 }
                             tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
                             r
@@ -616,15 +616,15 @@ priv fn gd_w3c_fill_rect_pre(
         port_guest_mem.GuestMemSys.wr_u32(sc.addr + 12u64, std.f32.to_bits(a.f32_arg(5u64)))
     }
     let sh_c = sh.share()
-    let rc = provide { WaveGdiplusCHost(move sh_c) } {
+    let rc = provide { WaveGdiplusCHost(move sh_c), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C) {
                 .Claimed { lease, value } => {
                     let r = if !value.is_empty() {
                         if is_int {
-                            win32_gdiplus_c.gdip_fill_rectangles_i(value[0u64], gh, bh, sc.addr, 1i32)
+                            win32_gdiplus_c.gdip_fill_rectangles_i_io(value[0u64], gh, bh, sc.addr, 1i32)
                         } else {
-                            win32_gdiplus_c.gdip_fill_rectangles(value[0u64], gh, bh, sc.addr, 1i32)
+                            win32_gdiplus_c.gdip_fill_rectangles_io(value[0u64], gh, bh, sc.addr, 1i32)
                         }
                     } else { 2u32 }
                     tbl.release<Vec<win32_gdiplus_c.GdiplusCState>>(SLOT_GDIPLUS_C, move lease, move value)
@@ -713,12 +713,12 @@ priv fn gd_w3c_draw_image_pre(
         if gh != 0u64 { gd_shared_reg(GD_W3C_SHK_GFX_BUSY, gh, 1u64, 0u64) }
     }
     let sh_b = sh.share()
-    let rc = provide { WaveGdiplusBHost(move sh_b) } {
+    let rc = provide { WaveGdiplusBHost(move sh_b), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_gdiplus_b.GdiplusBState.new()) }
-                    let r = win32_gdiplus_b.draw_image_with_abort(
+                    let r = win32_gdiplus_b.draw_image_with_abort_io(
                         mut value[0u64], gh, img, pts, src, unit, attrs, cb, ctx,
                     )
                     tbl.release<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B, move lease, move value)
@@ -766,29 +766,29 @@ priv fn gd_w3c_font_pre(
     req: port_wave_abi.WaveCallReq,
 ) -> Option<u32> needs { port_guest_mem.GuestMemSys, port_wave_abi.WaveHostSys } {
     let sh_b = sh.share()
-    provide { WaveGdiplusBHost(move sh_b) } {
+    provide { WaveGdiplusBHost(move sh_b), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.try_claim<Vec<win32_gdiplus_b.GdiplusBState>>(SLOT_GDIPLUS_B) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_gdiplus_b.GdiplusBState.new()) }
                     let r: Option<u32> = match id {
-                        167u64 => .Some(win32_gdiplus_b.create_font_family_from_name_ext(mut value[0u64], req.rcx, req.rdx, req.r8))
+                        167u64 => .Some(win32_gdiplus_b.create_font_family_from_name_ext_io(mut value[0u64], req.rcx, req.rdx, req.r8))
                         168u64 => win32_gdiplus_b.delete_font_family_ext(mut value[0u64], req.rcx)
-                        169u64 => win32_gdiplus_b.clone_font_family_ext(mut value[0u64], req.rcx, req.rdx)
-                        170u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext(mut value[0u64], 0u32, req.rcx))
-                        171u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext(mut value[0u64], 1u32, req.rcx))
-                        172u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext(mut value[0u64], 2u32, req.rcx))
-                        173u64 => win32_gdiplus_b.get_family_name_ext(value[0u64], req.rcx, req.rdx, (req.r8 & 0xFFFFu64).to_u16())
-                        174u64 => win32_gdiplus_b.get_family_metric_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), 0u32, req.r8)
-                        175u64 => win32_gdiplus_b.get_family_metric_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), 1u32, req.r8)
-                        176u64 => win32_gdiplus_b.get_family_metric_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), 2u32, req.r8)
-                        177u64 => win32_gdiplus_b.get_family_metric_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), 3u32, req.r8)
-                        178u64 => win32_gdiplus_b.is_style_available_ext(value[0u64], req.rcx, gd_lo_i32(req.rdx), req.r8)
+                        169u64 => win32_gdiplus_b.clone_font_family_ext_io(mut value[0u64], req.rcx, req.rdx)
+                        170u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext_io(mut value[0u64], 0u32, req.rcx))
+                        171u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext_io(mut value[0u64], 1u32, req.rcx))
+                        172u64 => .Some(win32_gdiplus_b.get_generic_font_family_ext_io(mut value[0u64], 2u32, req.rcx))
+                        173u64 => win32_gdiplus_b.get_family_name_ext_io(value[0u64], req.rcx, req.rdx, (req.r8 & 0xFFFFu64).to_u16())
+                        174u64 => win32_gdiplus_b.get_family_metric_ext_io(value[0u64], req.rcx, gd_lo_i32(req.rdx), 0u32, req.r8)
+                        175u64 => win32_gdiplus_b.get_family_metric_ext_io(value[0u64], req.rcx, gd_lo_i32(req.rdx), 1u32, req.r8)
+                        176u64 => win32_gdiplus_b.get_family_metric_ext_io(value[0u64], req.rcx, gd_lo_i32(req.rdx), 2u32, req.r8)
+                        177u64 => win32_gdiplus_b.get_family_metric_ext_io(value[0u64], req.rcx, gd_lo_i32(req.rdx), 3u32, req.r8)
+                        178u64 => win32_gdiplus_b.is_style_available_ext_io(value[0u64], req.rcx, gd_lo_i32(req.rdx), req.r8)
                         179u64 => {
                             let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
                                 req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
                             )
-                            win32_gdiplus_b.create_font_from_family_ext(
+                            win32_gdiplus_b.create_font_from_family_ext_io(
                                 mut value[0u64], req.rcx, a.f32_arg(1u64), a.i32_arg(2u64), a.u32_arg(3u64), a.arg(4u64),
                             )
                         }
@@ -797,20 +797,20 @@ priv fn gd_w3c_font_pre(
                             gd_v3_font_clear_meta(req.rcx)
                             .None
                         }
-                        181u64 => win32_gdiplus_b.clone_font_ext(mut value[0u64], req.rcx, req.rdx)
-                        185u64 => win32_gdiplus_b.get_font_height_ext(value[0u64], req.rcx, req.rdx, req.r8)
+                        181u64 => win32_gdiplus_b.clone_font_ext_io(mut value[0u64], req.rcx, req.rdx)
+                        185u64 => win32_gdiplus_b.get_font_height_ext_io(value[0u64], req.rcx, req.rdx, req.r8)
                         186u64 => {
                             let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
                                 req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
                             )
-                            win32_gdiplus_b.get_font_height_given_dpi_ext(value[0u64], req.rcx, a.f32_arg(1u64), req.r8)
+                            win32_gdiplus_b.get_font_height_given_dpi_ext_io(value[0u64], req.rcx, a.f32_arg(1u64), req.r8)
                         }
-                        187u64 => win32_gdiplus_b.get_family_from_font_ext(mut value[0u64], req.rcx, req.rdx)
+                        187u64 => win32_gdiplus_b.get_family_from_font_ext_io(mut value[0u64], req.rcx, req.rdx)
                         188u64 => {
                             let a = win32_gdiplus_b.Win64Args.from_regs_xmm(
                                 req.rcx, req.rdx, req.r8, req.r9, req.rsp, req.xmm0_lo, req.xmm1_lo, req.xmm2_lo, req.xmm3_lo,
                             )
-                            .Some(win32_gdiplus_b.measure_string_ext(
+                            .Some(win32_gdiplus_b.measure_string_ext_io(
                                 value[0u64], req.rcx, req.rdx, a.i32_arg(2u64), req.r9,
                                 a.arg(4u64), a.arg(5u64), a.arg(6u64), a.arg(7u64), a.arg(8u64),
                             ))
@@ -853,10 +853,10 @@ priv fn gd_w3c_pre(
     match id {
         1u64 => { // GdiplusShutdown
             let sh_core = sh.share()
-            provide { WaveGdiplusCoreHost(move sh_core) } {
+            provide { WaveGdiplusCoreHost(move sh_core), port_wave_abi.WaveGuestIo } {
                 sh.with { tbl =>
                     if tbl.try_claim<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE) is .Claimed { lease, value } {
-                        if !value.is_empty() { win32_gdiplus_core.clear_all_resources(mut value[0u64]) }
+                        if !value.is_empty() { win32_gdiplus_core.clear_all_resources_io(mut value[0u64]) }
                         tbl.release<Vec<win32_gdiplus_core.GdipCoreState>>(SLOT_GDIPLUS_CORE, move lease, move value)
                     }
                 }

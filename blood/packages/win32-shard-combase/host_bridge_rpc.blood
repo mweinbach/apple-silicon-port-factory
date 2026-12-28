@@ -504,12 +504,12 @@ priv layer WaveRpcrt4CoreHost(
 
     // Sibling managers, NDR, ss, async & transport bridge
     fn managers_interfaces() -> Result<Vec<win32_rpcrt4_core.IfIdKey>, i32> {
-        let raw_res: Result<Vec<[u8; 20]>, i32> = provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
+        let raw_res: Result<Vec<[u8; 20]>, i32> = provide { WaveRpcrt4BHost(sh.share(), emit_raise), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                     .Claimed { lease, value } => {
                         let r: Result<Vec<[u8; 20]>, i32> = if !value.is_empty() {
-                            win32_rpcrt4_b.managers_interfaces(mut value[0u64])
+                            win32_rpcrt4_b.managers_interfaces_io(mut value[0u64])
                         } else {
                             Result.Ok([])
                         }
@@ -534,12 +534,12 @@ priv layer WaveRpcrt4CoreHost(
         let if_b = wb_ifid_to_bytes(iface)
         let obj_b = wb_lohi_to_bytes(obj.lo, obj.hi)
         let timeout = wb_claim_timeout(SLOT_RPCRT4_CORE, SLOT_RPCRT4_B)
-        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
                 match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, timeout) {
                     .Claimed { lease, value } => {
                         let r: Result<u64, i32> = if !value.is_empty() {
-                            win32_rpcrt4_b.managers_method_by_key(mut value[0u64], if_b, obj_b, op)
+                            win32_rpcrt4_b.managers_method_by_key_io(mut value[0u64], if_b, obj_b, op)
                         } else {
                             .Err(WB_RPC_UNKNOWN_IF)
                         }
@@ -659,12 +659,12 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn async_begin(state_va: u64, signal_id: u64) -> Result<(), i32> {
-        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_rpcrt4_b.Rpcrt4BState.new()) }
-                    let r = win32_rpcrt4_b.async_begin_client(mut value[0u64], state_va, signal_id)
+                    let r = win32_rpcrt4_b.async_begin_client_io(mut value[0u64], state_va, signal_id)
                     tbl.release<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, move lease, move value)
                     r
                 }
@@ -675,12 +675,12 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn async_deliver_ok(state_va: u64, reply_id: u64) -> Result<(), i32> {
-        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                 .Claimed { lease, value } => {
                     let r = if !value.is_empty() {
-                        win32_rpcrt4_b.async_deliver_client(mut value[0u64], state_va, WB_RPC_OK, reply_id)
+                        win32_rpcrt4_b.async_deliver_client_io(mut value[0u64], state_va, WB_RPC_OK, reply_id)
                     } else {
                         .Err(WB_RPC_CANNOT_SUPPORT)
                     }
@@ -694,12 +694,12 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn async_deliver_err(state_va: u64, code: i32) -> Result<(), i32> {
-        provide { WaveRpcrt4BHost(sh.share(), emit_raise) } {
+        provide { WaveRpcrt4BHost(sh.share(), emit_raise), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_b.Rpcrt4BState>>(SLOT_RPCRT4_B, 0u64) {
                 .Claimed { lease, value } => {
                     let r = if !value.is_empty() {
-                        win32_rpcrt4_b.async_deliver_client(mut value[0u64], state_va, code, 0u64)
+                        win32_rpcrt4_b.async_deliver_client_io(mut value[0u64], state_va, code, 0u64)
                     } else {
                         .Err(WB_RPC_CANNOT_SUPPORT)
                     }
@@ -753,12 +753,12 @@ priv layer WaveRpcrt4CoreHost(
         defer wb_scratch_free(sc)
         if !wb_stage_bytes(sc.0 + 8u64, wb_lohi_to_bytes(iid.lo, iid.hi)) { return .Err(WB_E_FAIL) }
         port_guest_mem.GuestMemSys.wr_u32(sc.0, 0u32)
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
                 .Claimed { lease, value } => {
                     let r: Result<u32, i32> = if wb_ensure_combase_b_ready(mut value) {
-                        let hr = win32_combase_b.co_get_marshal_size_max(mut value[0u64], sc.0, sc.0 + 8u64, obj, ctx, 0u64, 0u32)
+                        let hr = win32_combase_b.co_get_marshal_size_max_io(mut value[0u64], sc.0, sc.0 + 8u64, obj, ctx, 0u64, 0u32)
                         if hr >= 0i32 { .Ok(port_guest_mem.GuestMemSys.rd_u32(sc.0)) } else { .Err(hr) }
                     } else {
                         .Err(WB_RPC_CANNOT_SUPPORT)
@@ -783,12 +783,12 @@ priv layer WaveRpcrt4CoreHost(
             size_only: false
         }
         let reqs: [win32_combase_b.WdtpOutRequest; 1] = [req]
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
                 .Claimed { lease, value } => {
                     let r: Result<(u64, Vec<u8>), i32> = if wb_ensure_combase_b_ready(mut value) {
-                        match win32_combase_b.wdtp_prepare(mut value[0u64], sc.0, reqs) {
+                        match win32_combase_b.wdtp_prepare_io(mut value[0u64], sc.0, reqs) {
                             .Ok { token, packets } => .Ok((token, move packets))
                             .Err(e) => .Err(e.cast_signed())
                         }
@@ -805,13 +805,13 @@ priv layer WaveRpcrt4CoreHost(
     }
 
     fn com_publish_wdtp(token: u64) -> Result<(), i32> {
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
                 .Claimed { lease, value } => {
                     let r: Result<(), i32> = if !value.is_empty() {
-                        if win32_combase_b.wdtp_publish(mut value[0u64], token) is .Some(err) {
-                            win32_combase_b.wdtp_discard(mut value[0u64], token)
+                        if win32_combase_b.wdtp_publish_io(mut value[0u64], token) is .Some(err) {
+                            win32_combase_b.wdtp_discard_io(mut value[0u64], token)
                             .Err(err.cast_signed())
                         } else {
                             .Ok(())
@@ -830,11 +830,11 @@ priv layer WaveRpcrt4CoreHost(
 
     fn com_discard_wdtp(token: u64) {
         if token == 0u64 { return }
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             if tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) is .Claimed { lease, value } {
                 if !value.is_empty() {
-                    win32_combase_b.wdtp_discard(mut value[0u64], token)
+                    win32_combase_b.wdtp_discard_io(mut value[0u64], token)
                 }
                 tbl.release<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, move lease, move value)
             }
@@ -849,19 +849,19 @@ priv layer WaveRpcrt4CoreHost(
         port_guest_mem.GuestMemSys.wr_u32(sc.0, ctx)
         if !wb_stage_bytes(sc.0 + 32u64, wdtp_bytes) { return .Err(WB_RPC_BAD_STUB_DATA) }
         let b_iid = wb_bytes_to_b_guid(wb_lohi_to_bytes(iid.lo, iid.hi))
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, 0u64) {
                 .Claimed { lease, value } => {
                     let r: Result<u64, i32> = if wb_ensure_combase_b_ready(mut value) {
-                        match win32_combase_b.wdtp_receive(mut value[0u64], sc.0, sc.0 + 32u64, b_iid) {
+                        match win32_combase_b.wdtp_receive_io(mut value[0u64], sc.0, sc.0 + 32u64, b_iid) {
                             .Ok { claim_id, object_va } => {
                                 let claims: [u64; 1] = [claim_id]
                                 if win32_combase_b.wdtp_validate_claims(value[0u64], claims) is .Some(err) {
                                     win32_combase_b.wdtp_rollback_claims(mut value[0u64], claims)
                                     .Err(err.cast_signed())
                                 } else {
-                                    win32_combase_b.wdtp_commit_claims(mut value[0u64], claims)
+                                    win32_combase_b.wdtp_commit_claims_io(mut value[0u64], claims)
                                     .Ok(object_va)
                                 }
                             }
@@ -1377,12 +1377,12 @@ priv layer WaveRpcrt4BHost(
 
     fn complete_async_client_reply(reply_id: u64, reply_va: u64) -> i32 {
         let timeout = wb_claim_timeout(SLOT_RPCRT4_B, SLOT_RPCRT4_CORE)
-        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise) } {
+        provide { WaveRpcrt4CoreHost(sh.share(), emit_raise), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_rpcrt4_core.Rpcrt4CoreState>>(SLOT_RPCRT4_CORE, timeout) {
                 .Claimed { lease, value } => {
                     let r: i32 = if !value.is_empty() {
-                        let cr = win32_rpcrt4_core.complete_async_reply(mut value[0u64], reply_id, reply_va)
+                        let cr = win32_rpcrt4_core.complete_async_reply_io(mut value[0u64], reply_id, reply_va)
                         match cr {
                             .Ok(()) => WB_RPC_OK
                             .Err(e) => e

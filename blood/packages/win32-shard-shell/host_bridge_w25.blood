@@ -799,12 +799,12 @@ priv fn wb3a_shell_pidl_extractor(
     defer wb_scratch_free(sc)
     wb_stage_guid16(sc.va, ib)
     port_guest_mem.GuestMemSys.wr_u64(sc.va + 16u64, 0u64)
-    provide { WaveShell32CHost } {
+    provide { WaveShell32CHost, port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_shell32_c.Shell32CState>>(SLOT_SHELL32_C, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_shell32_c.Shell32CState.new()) }
-                    let hr = win32_shell32_c.pidl_extractor(mut value[0u64], abs_pidl, sc.va, sc.va + 16u64)
+                    let hr = win32_shell32_c.pidl_extractor_io(mut value[0u64], abs_pidl, sc.va, sc.va + 16u64)
                     let out = if hr >= 0i32 { port_guest_mem.GuestMemSys.rd_u64(sc.va + 16u64) } else { 0u64 }
                     tbl.release<Vec<win32_shell32_c.Shell32CState>>(SLOT_SHELL32_C, move lease, move value)
                     (hr, out)
@@ -825,12 +825,12 @@ priv fn wb3a_shell_print_help(
     port_guest_mem.GuestMemSys,
     port_wave_abi.WaveHostSys,
 } {
-    provide { WaveShell32CHost } {
+    provide { WaveShell32CHost, port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
             match tbl.claim<Vec<win32_shell32_c.Shell32CState>>(SLOT_SHELL32_C, 0u64) {
                 .Claimed { lease, value } => {
                     if value.is_empty() { value.push(win32_shell32_c.Shell32CState.new()) }
-                    let rc = win32_shell32_c.printer_help(mut value[0u64], owner, line_va, wide, show)
+                    let rc = win32_shell32_c.printer_help_io(mut value[0u64], owner, line_va, wide, show)
                     tbl.release<Vec<win32_shell32_c.Shell32CState>>(SLOT_SHELL32_C, move lease, move value)
                     rc
                 }

@@ -138,12 +138,12 @@ priv fn wb_winrt3_factory(
     let .Some(sc) = wb_scratch_alloc(8u64) else { return .None }
     defer wb_scratch_free(sc)
     port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
-    let hr_opt: Option<i32> = provide { WaveWinrt3Host(sh.share()) } {
+    let hr_opt: Option<i32> = provide { WaveWinrt3Host(sh.share()), port_wave_abi.WaveGuestIo } {
         sh.with { tbl =>
         match tbl.claim<Vec<win32_t3_winrt_3.Winrt3State>>(SLOT_T3_WINRT_3, 0u64) {
             .Claimed { lease, value } => {
                 let r = if wb_ensure_winrt3_ready(mut value) {
-                    win32_t3_winrt_3.try_get_activation_factory(mut value[0u64], class_name, iid, sc.0)
+                    win32_t3_winrt_3.try_get_activation_factory_io(mut value[0u64], class_name, iid, sc.0)
                 } else {
                     .None
                 }
@@ -320,12 +320,12 @@ priv layer WaveWinrt1Host(
 
     fn read_buffer(buffer_va: u64) -> win32_t3_winrt_1.HostResult<Result<Vec<u8>, i32>> {
         let timeout = wb_claim_timeout(SLOT_T3_WINRT_1, SLOT_COMBASE_B)
-        provide { WaveCombaseBHost(sh.share()) } {
+        provide { WaveCombaseBHost(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_combase_b.CombaseBState>>(SLOT_COMBASE_B, timeout) {
                 .Claimed { lease, value } => {
                     let r: win32_t3_winrt_1.HostResult<Result<Vec<u8>, i32>> = if !value.is_empty() {
-                        .Handled(win32_combase_b.buffer_read(mut value[0u64], buffer_va))
+                        .Handled(win32_combase_b.buffer_read_io(mut value[0u64], buffer_va))
                     } else {
                         .Unavailable
                     }
@@ -556,12 +556,12 @@ priv layer WaveWinrt3Host(
 
     fn create_smtc() -> Option<u64> {
         let timeout = wb_claim_timeout(SLOT_T3_WINRT_3, SLOT_T3_WINRT_2)
-        provide { WaveWinrt2Host(sh.share()) } {
+        provide { WaveWinrt2Host(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_t3_winrt_2.Win32T3Winrt2State>>(SLOT_T3_WINRT_2, timeout) {
                 .Claimed { lease, value } => {
                     let r: Option<u64> = if wb_ensure_winrt2_ready(mut value) {
-                        let p = win32_t3_winrt_2.create_smtc(mut value[0u64])
+                        let p = win32_t3_winrt_2.create_smtc_io(mut value[0u64])
                         if p != 0u64 { .Some(p) } else { .None }
                     } else {
                         .None
@@ -592,13 +592,13 @@ priv layer WaveWinrt3Host(
         defer wb_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
         let timeout = wb_claim_timeout(SLOT_T3_WINRT_3, SLOT_T3_WINRT_1)
-        let r1: Option<i32> = provide { WaveWinrt1Host(sh.share()) } {
+        let r1: Option<i32> = provide { WaveWinrt1Host(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_t3_winrt_1.Winrt1State>>(SLOT_T3_WINRT_1, timeout) {
                 .Claimed { lease, value } => {
                     let res = if wb_ensure_winrt1_ready(mut value) {
                         let wa = win32_t3_winrt_1.Win64Args.from_host_call(hs, sc.0, 0u64, 0u64, 0u64)
-                        let rv = win32_t3_winrt_1.hn_dll_get_activation_factory(mut value[0u64], wa)
+                        let rv = win32_t3_winrt_1.hn_dll_get_activation_factory_io(mut value[0u64], wa)
                         .Some(wb_i32_lo(rv))
                     } else {
                         .None
@@ -642,13 +642,13 @@ priv layer WaveWinrt3Host(
         defer wb_scratch_free(sc)
         port_guest_mem.GuestMemSys.wr_u64(sc.0, 0u64)
         let timeout = wb_claim_timeout(SLOT_T3_WINRT_3, SLOT_T3_WINRT_1)
-        let r1: Option<i32> = provide { WaveWinrt1Host(sh.share()) } {
+        let r1: Option<i32> = provide { WaveWinrt1Host(sh.share()), port_wave_abi.WaveGuestIo } {
             sh.with { tbl =>
             match tbl.claim<Vec<win32_t3_winrt_1.Winrt1State>>(SLOT_T3_WINRT_1, timeout) {
                 .Claimed { lease, value } => {
                     let res = if wb_ensure_winrt1_ready(mut value) {
                         let wa = win32_t3_winrt_1.Win64Args.from_host_call(hs, sc.0, 0u64, 0u64, 0u64)
-                        let rv = win32_t3_winrt_1.hn_create_from_string(mut value[0u64], wa)
+                        let rv = win32_t3_winrt_1.hn_create_from_string_io(mut value[0u64], wa)
                         .Some(wb_i32_lo(rv))
                     } else {
                         .None
