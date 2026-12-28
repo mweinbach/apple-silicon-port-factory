@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 29 (`W29-S1`) unit tests for FXC `hs_5_0` decoding:
+/// - `D3D10_SB_OPERAND_0_COMPONENT` (`.None` select) on `vPrim`,
+///   `vOutputControlPointID`, `vForkInstanceID`, and `vJoinInstanceID`;
+/// - `dcl_input v[N][r]` declarations and `.Vertex`/`.IndexedVertex` reads
+///   normalized to `.InputControlPoint` in `hs_control_point_phase`;
+/// - plain `dcl_output o0.xyzw` for `SV_POSITION` in `hs_control_point_phase`;
+/// - `D3D10_SB_NAME` `11..22` normalization in `dcl_output_siv` (`0x67`) plus
+///   rejection of mismatched system values.
+namespace native_dxbc
+
+priv fn w29_tess_opts() -> shader_types.CompileOptions {
+    let opts = shader_types.CompileOptions.default()
+    opts.geometry_tessellation_emulation = true
+    opts
+}
+
+priv fn w29_quad_pcsg() -> [SigRow; 6] {
+    [
+        SigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 1u32, sys: 11u32, ty: 3u32, reg: 1u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 2u32, sys: 11u32, ty: 3u32, reg: 2u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 3u32, sys: 11u32, ty: 3u32, reg: 3u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_InsideTessFactor", idx: 0u32, sys: 12u32, ty: 3u32, reg: 4u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_InsideTessFactor", idx: 1u32, sys: 12u32, ty: 3u32, reg: 5u32, mask: 1u8, rw: 0u8 },
+    ]
+}
+
+priv fn w29_push_hs_decls(mut b: Vec<u32>, cps: u32, domain: u32, topology: u32) {
+    b.push(0x0100_0071u32) // hs_decls
+    b.push(0x0100_0093u32 | (cps << 11)) // dcl_input_control_point_count
+    b.push(0x0100_0094u32 | (cps << 11)) // dcl_output_control_point_count
+    b.push(0x0100_0095u32 | (domain << 11)) // dcl_tessellator_domain
+    b.push(0x0100_0896u32) // dcl_tessellator_partitioning integer
+    b.push(0x0100_0097u32 | (topology << 11)) // dcl_tessellator_output_primitive
+    push_words(mut b, [0x0200_0098u32, 0x4080_0000u32]) // dcl_hs_max_tessfactor 4.0
+}
+
+priv fn w29_push_quad_const_fork(mut b: Vec<u32>) {
+    b.push(0x0100_0073u32) // hs_fork_phase
+    for i in 0u32..4u32 {
+        push_words(mut b, [0x0400_0067u32, 0x0010_2012u32, i, 11u32 + i])
+    }
+    push_words(mut b, [0x0400_0067u32, 0x0010_2012u32, 4u32, 15u32])
+    push_words(mut b, [0x0400_0067u32, 0x0010_2012u32, 5u32, 16u32])
+    for i in 0u32..6u32 {
+        push_words(mut b, [0x0500_0036u32, 0x0010_2012u32, i, 0x0000_4001u32, 0x4000_0000u32])
+    }
+    b.push(0x0100_003eu32) // ret
+}
+
+priv fn w29_assert_invalid(bytes: Vec<u8>) needs { std.test.Asserts } {
+    let .Err(e) = try decode_register_program(CompileRequest.new(bytes, .None, w29_tess_opts())) else {
+        assert false
+        return
+    }
+    assert !e.is_unsupported()
+}
+
+priv fn w29_assert_hs_decodes_and_defers(bytes: Vec<u8>) -> RegisterProgram needs { std.test.Asserts } fails { DxbcLowerError } {
+    let opts = w29_tess_opts()
+    let prog = decode_register_program(CompileRequest.new(bytes.clone(), .None, opts.clone()))?
+    assert prog.stage() == .Hull
+    let .Err(e) = try translate(CompileRequest.new(bytes, .None, opts)) else {
+        assert false
+        return prog
+    }
+    assert e.is_unsupported() && e.message().contains("native_dxil::tessellation::legacy_hull")
+    prog
+}
+
+priv fn w29_pos_out() -> SigRow {
+    SigRow { name: "POSITION", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 }
+}
+
+priv fn w29_hs_with_cp_decl(decl: [u32]) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    w29_push_hs_decls(mut b, 4u32, 3u32, 3u32)
+    b.push(0x0100_0072u32) // hs_control_point_phase
+    push_words(mut b, decl)
+    push_words(mut b, [0x0400_005fu32, 0x0021_90f2u32, 4u32, 0u32]) // dcl_input vicp[4][0].xyzw
+    push_words(mut b, [0x0300_0065u32, 0x0010_20f2u32, 0u32]) // dcl_output o0.xyzw
+    push_words(mut b, [0x0600_0036u32, 0x0010_20f2u32, 0u32, 0x0021_9e46u32, 0u32, 0u32])
+    b.push(0x0100_003eu32)
+    w29_push_quad_const_fork(mut b)
+    make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), b.view_of())?
+}
+
+test "hs_5_0 accepts zero-component system id declarations and rejects masked ones" {
+    let b: Vec<u32> = []
+    w29_push_hs_decls(mut b, 4u32, 3u32, 3u32)
+    // Control-point phase: vPrim (0x0000_b000) and vOutputControlPointID (0x0001_6000).
+    b.push(0x0100_0072u32)
+    push_words(mut b, [0x0200_005fu32, 0x0000_b000u32])
+    push_words(mut b, [0x0200_005fu32, 0x0001_6000u32])
+    push_words(mut b, [0x0400_005fu32, 0x0021_90f2u32, 4u32, 0u32])
+    push_words(mut b, [0x0300_0065u32, 0x0010_20f2u32, 0u32])
+    // mov o0.xyzw, vicp[vOutputControlPointID][0].xyzw
+    push_words(mut b, [0x0600_0036u32, 0x0010_20f2u32, 0u32, 0x00a1_9e46u32, 0x0001_6000u32, 0u32])
+    b.push(0x0100_003eu32)
+    // Fork phase: vForkInstanceID (0x0001_7000) and vPrim (0x0000_b000).
+    b.push(0x0100_0073u32)
+    push_words(mut b, [0x0200_0099u32, 4u32])
+    push_words(mut b, [0x0200_005fu32, 0x0000_b000u32])
+    push_words(mut b, [0x0200_005fu32, 0x0001_7000u32])
+    for i in 0u32..4u32 {
+        push_words(mut b, [0x0400_0067u32, 0x0010_2012u32, i, 11u32 + i])
+    }
+    push_words(mut b, [0x0400_005bu32, 0x0010_2012u32, 0u32, 4u32])
+    push_words(mut b, [0x0500_0036u32, 0x0090_2012u32, 0x0001_7000u32, 0x0000_4001u32, 0x4000_0000u32])
+    b.push(0x0100_003eu32)
+    // Join phase: vJoinInstanceID (0x0001_8000).
+    b.push(0x0100_0074u32)
+    push_words(mut b, [0x0200_009au32, 2u32])
+    push_words(mut b, [0x0200_005fu32, 0x0001_8000u32])
+    push_words(mut b, [0x0400_0067u32, 0x0010_2012u32, 4u32, 15u32])
+    push_words(mut b, [0x0400_0067u32, 0x0010_2012u32, 5u32, 16u32])
+    push_words(mut b, [0x0400_005bu32, 0x0010_2012u32, 4u32, 2u32])
+    push_words(mut b, [0x0600_0036u32, 0x00d0_2012u32, 4u32, 0x0001_8000u32, 0x0000_4001u32, 0x3f80_0000u32])
+    b.push(0x0100_003eu32)
+
+    let bytes = make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), b.view_of())?
+    let prog = w29_assert_hs_decodes_and_defers(bytes)?
+    assert prog.phase_count() == 3
+    assert prog.emit_phase(0, "", "return;", false)?.body.contains("pointID")
+    assert prog.emit_phase(1, "", "return;", true)?.body.contains("forkInstanceID")
+    assert prog.emit_phase(2, "", "return;", true)?.body.contains("joinInstanceID")
+
+    // Domain shader also accepts 0-component vPrim.
+    let ds = make_shader_pcsg(
+        0x0004_0050u32,
+        [row_pos()],
+        [row_clip()],
+        [SigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 }],
+        [
+            0x0100_2093u32, 0x0100_1895u32,
+            0x0200_005fu32, 0x0000_b000u32,
+            0x0400_005fu32, 0x0021_90f2u32, 4u32, 0u32,
+            0x0400_0067u32, 0x0010_20f2u32, 0u32, 1u32,
+            0x0600_0036u32, 0x0010_20f2u32, 0u32, 0x0021_9e46u32, 0u32, 0u32,
+            0x0100_003eu32,
+        ],
+    )?
+    assert decode_register_program(CompileRequest.new(ds, .None, w29_tess_opts()))?.stage() == .Domain
+
+    // Masked select and non-dcl_input opcodes stay rejected.
+    w29_assert_invalid(w29_hs_with_cp_decl([0x0200_005fu32, 0x0000_b012u32])?)
+    w29_assert_invalid(w29_hs_with_cp_decl([0x0200_005fu32, 0x0001_6012u32])?)
+    w29_assert_invalid(w29_hs_with_cp_decl([0x0300_0060u32, 0x0001_6000u32, 0u32])?)
+
+    let bf: Vec<u32> = []
+    w29_push_hs_decls(mut bf, 4u32, 3u32, 3u32)
+    bf.push(0x0100_0073u32)
+    push_words(mut bf, [0x0200_005fu32, 0x0001_7012u32])
+    bf.push(0x0100_003eu32)
+    w29_assert_invalid(make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), bf.view_of())?)
+
+    let bj: Vec<u32> = []
+    w29_push_hs_decls(mut bj, 4u32, 3u32, 3u32)
+    bj.push(0x0100_0074u32)
+    push_words(mut bj, [0x0200_005fu32, 0x0001_8012u32])
+    bj.push(0x0100_003eu32)
+    w29_assert_invalid(make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), bj.view_of())?)
+}
+
+test "hs_5_0 control point phase accepts v[N][r] decls and normalizes reads to vicp" {
+    let b: Vec<u32> = []
+    w29_push_hs_decls(mut b, 4u32, 3u32, 3u32)
+    b.push(0x0100_0072u32) // hs_control_point_phase
+    push_words(mut b, [0x0200_005fu32, 0x0001_6000u32]) // dcl_input vOutputControlPointID
+    push_words(mut b, [0x0400_005fu32, 0x0020_10f2u32, 4u32, 0u32]) // dcl_input v[4][0].xyzw
+    push_words(mut b, [0x0300_0065u32, 0x0010_20f2u32, 0u32]) // dcl_output o0.xyzw
+    push_words(mut b, [0x0200_0068u32, 1u32]) // dcl_temps 1
+    // mov r0.xyzw, v[0][0].xyzw (static .Local(.Vertex))
+    push_words(mut b, [0x0600_0036u32, 0x0010_00f2u32, 0u32, 0x0020_1e46u32, 0u32, 0u32])
+    // add o0.xyzw, r0.xyzw, v[vOutputControlPointID][0].xyzw (dynamic .Local(.IndexedVertex))
+    push_inst(mut b, 0u32, [0x0010_20f2u32, 0u32, 0x0010_0e46u32, 0u32, 0x00a0_1e46u32, 0x0001_6000u32, 0u32])
+    b.push(0x0100_003eu32)
+    w29_push_quad_const_fork(mut b)
+
+    let bytes = make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), b.view_of())?
+    let prog = w29_assert_hs_decodes_and_defers(bytes)?
+    let body = prog.emit_phase(0, "", "return;", false)?.body
+    assert body.contains("pf_vicp(pf_icp, 0u, 0u)")
+    assert body.contains("pf_vicp(pf_icp, (0u + pointID), 0u)")
+    assert !body.contains("pf_xload")
+    assert !body.contains("v0[0]")
+
+    // Mismatched v[3][0] count vs dcl_input_control_point_count 4 is rejected.
+    let bad_cnt: Vec<u32> = []
+    w29_push_hs_decls(mut bad_cnt, 4u32, 3u32, 3u32)
+    bad_cnt.push(0x0100_0072u32)
+    push_words(mut bad_cnt, [0x0400_005fu32, 0x0020_10f2u32, 3u32, 0u32])
+    push_words(mut bad_cnt, [0x0300_0065u32, 0x0010_20f2u32, 0u32])
+    push_words(mut bad_cnt, [0x0600_0036u32, 0x0010_20f2u32, 0u32, 0x0020_1e46u32, 0u32, 0u32])
+    bad_cnt.push(0x0100_003eu32)
+    w29_assert_invalid(make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), bad_cnt.view_of())?)
+
+    // Out-of-bounds static v[4][0] read is rejected.
+    let oob: Vec<u32> = []
+    w29_push_hs_decls(mut oob, 4u32, 3u32, 3u32)
+    oob.push(0x0100_0072u32)
+    push_words(mut oob, [0x0400_005fu32, 0x0020_10f2u32, 4u32, 0u32])
+    push_words(mut oob, [0x0300_0065u32, 0x0010_20f2u32, 0u32])
+    push_words(mut oob, [0x0600_0036u32, 0x0010_20f2u32, 0u32, 0x0020_1e46u32, 4u32, 0u32])
+    oob.push(0x0100_003eu32)
+    w29_assert_invalid(make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), oob.view_of())?)
+
+    // v[N][r] declaration and read remain rejected outside ControlPoint (e.g. Fork).
+    let fork_dcl: Vec<u32> = []
+    w29_push_hs_decls(mut fork_dcl, 4u32, 3u32, 3u32)
+    fork_dcl.push(0x0100_0073u32)
+    push_words(mut fork_dcl, [0x0400_005fu32, 0x0020_10f2u32, 4u32, 0u32])
+    fork_dcl.push(0x0100_003eu32)
+    w29_assert_invalid(make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), fork_dcl.view_of())?)
+
+    let fork_rd: Vec<u32> = []
+    w29_push_hs_decls(mut fork_rd, 4u32, 3u32, 3u32)
+    fork_rd.push(0x0100_0073u32)
+    push_words(mut fork_rd, [0x0400_005fu32, 0x0021_90f2u32, 4u32, 0u32])
+    push_words(mut fork_rd, [0x0200_0068u32, 1u32])
+    push_words(mut fork_rd, [0x0600_0036u32, 0x0010_00f2u32, 0u32, 0x0020_1e46u32, 0u32, 0u32])
+    fork_rd.push(0x0100_003eu32)
+    w29_assert_invalid(make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], w29_quad_pcsg(), fork_rd.view_of())?)
+}
+
+priv fn w29_hs_cp_output_shader(o0_decl: [u32], o1_decl: [u32], dup_o0: bool) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let osgn: [SigRow; 2] = [
+        SigRow { name: "SV_POSITION", idx: 0u32, sys: 1u32, ty: 3u32, reg: 0u32, mask: 15u8, rw: 0u8 },
+        SigRow { name: "TEXCOORD", idx: 0u32, sys: 0u32, ty: 3u32, reg: 1u32, mask: 3u8, rw: 0u8 },
+    ]
+    let b: Vec<u32> = []
+    w29_push_hs_decls(mut b, 4u32, 3u32, 3u32)
+    b.push(0x0100_0072u32)
+    push_words(mut b, [0x0400_005fu32, 0x0020_10f2u32, 4u32, 0u32])
+    push_words(mut b, o0_decl)
+    if dup_o0 {
+        push_words(mut b, o0_decl)
+    }
+    push_words(mut b, o1_decl)
+    push_words(mut b, [0x0600_0036u32, 0x0010_20f2u32, 0u32, 0x0020_1e46u32, 0u32, 0u32])
+    push_words(mut b, [0x0600_0036u32, 0x0010_2032u32, 1u32, 0x0020_1e46u32, 0u32, 0u32])
+    b.push(0x0100_003eu32)
+    w29_push_quad_const_fork(mut b)
+    make_shader_pcsg(0x0003_0050u32, [row_pos()], osgn, w29_quad_pcsg(), b.view_of())?
+}
+
+test "hs_5_0 control point phase accepts plain dcl_output for SV_POSITION and rejects conflicts" {
+    let ok = w29_hs_cp_output_shader([0x0300_0065u32, 0x0010_20f2u32, 0u32], [0x0300_0065u32, 0x0010_2032u32, 1u32], false)?
+    let prog = w29_assert_hs_decodes_and_defers(ok)?
+    assert prog.outputs()[0].system_value == 1u32 && prog.outputs()[0].declared_mask == 15u8
+    assert prog.outputs()[1].system_value == 0u32 && prog.outputs()[1].declared_mask == 3u8
+
+    // Mismatched system values and duplicate CP output declarations remain rejected.
+    w29_assert_invalid(w29_hs_cp_output_shader([0x0400_0067u32, 0x0010_20f2u32, 0u32, 2u32], [0x0300_0065u32, 0x0010_2032u32, 1u32], false)?)
+    w29_assert_invalid(w29_hs_cp_output_shader([0x0300_0065u32, 0x0010_20f2u32, 0u32], [0x0400_0067u32, 0x0010_2032u32, 1u32, 1u32], false)?)
+    w29_assert_invalid(w29_hs_cp_output_shader([0x0300_0065u32, 0x0010_20f2u32, 0u32], [0x0300_0065u32, 0x0010_2032u32, 1u32], true)?)
+
+    // Domain shader still requires dcl_output_siv for SV_Position.
+    let ds_plain = make_shader_pcsg(
+        0x0004_0050u32,
+        [row_pos()],
+        [row_clip()],
+        [SigRow { name: "SV_TessFactor", idx: 0u32, sys: 11u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 }],
+        [
+            0x0100_2093u32, 0x0100_1895u32,
+            0x0400_005fu32, 0x0021_90f2u32, 4u32, 0u32,
+            0x0300_0065u32, 0x0010_20f2u32, 0u32,
+            0x0600_0036u32, 0x0010_20f2u32, 0u32, 0x0021_9e46u32, 0u32, 0u32,
+            0x0100_003eu32,
+        ],
+    )?
+    w29_assert_invalid(ds_plain)
+}
+
+priv fn w29_hs_patch_siv(
+    cps: u32,
+    domain: u32,
+    topology: u32,
+    pcsg: [SigRow],
+    opcodes: [u32],
+    sb_names: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    w29_push_hs_decls(mut b, cps, domain, topology)
+    b.push(0x0100_0073u32) // hs_fork_phase
+    for i in 0u64..pcsg.len() {
+        let op = opcodes[i]
+        let reg = i.to_u32()
+        if op == 101u32 {
+            push_inst(mut b, op, [0x0010_2012u32, reg])
+        } else {
+            push_inst(mut b, op, [0x0010_2012u32, reg, sb_names[i]])
+        }
+    }
+    for i in 0u64..pcsg.len() {
+        push_words(mut b, [0x0500_0036u32, 0x0010_2012u32, i.to_u32(), 0x0000_4001u32, 0x4000_0000u32])
+    }
+    b.push(0x0100_003eu32)
+    make_shader_pcsg(0x0003_0050u32, [row_pos()], [w29_pos_out()], pcsg, b.view_of())?
+}
+
+test "hs_5_0 normalizes D3D10_SB_NAME 11..22 in dcl_output_siv and rejects mismatches" {
+    // Quad: 11..14 -> 11, 15..16 -> 12.
+    let quad_ops: [u32; 6] = [103u32; 6]
+    let quad = w29_hs_patch_siv(4u32, 3u32, 3u32, w29_quad_pcsg(), quad_ops, [11u32, 12u32, 13u32, 14u32, 15u32, 16u32])?
+    let _ = w29_assert_hs_decodes_and_defers(quad)?
+
+    // Tri: 17..19 -> 13, 20 -> 14.
+    let tri_pcsg: [SigRow; 4] = [
+        SigRow { name: "SV_TessFactor", idx: 0u32, sys: 13u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 1u32, sys: 13u32, ty: 3u32, reg: 1u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 2u32, sys: 13u32, ty: 3u32, reg: 2u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_InsideTessFactor", idx: 0u32, sys: 14u32, ty: 3u32, reg: 3u32, mask: 1u8, rw: 0u8 },
+    ]
+    let tri_ops: [u32; 4] = [103u32; 4]
+    let tri = w29_hs_patch_siv(3u32, 2u32, 3u32, tri_pcsg, tri_ops, [17u32, 18u32, 19u32, 20u32])?
+    let _ = w29_assert_hs_decodes_and_defers(tri)?
+
+    // Isoline: 21 -> 15 (detail, idx 1), 22 -> 16 (density, idx 0).
+    let iso_pcsg: [SigRow; 2] = [
+        SigRow { name: "SV_TessFactor", idx: 0u32, sys: 16u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 },
+        SigRow { name: "SV_TessFactor", idx: 1u32, sys: 15u32, ty: 3u32, reg: 1u32, mask: 1u8, rw: 0u8 },
+    ]
+    let iso = w29_hs_patch_siv(2u32, 1u32, 2u32, iso_pcsg, [103u32, 103u32], [22u32, 21u32])?
+    let _ = w29_assert_hs_decodes_and_defers(iso)?
+
+    // Mismatched tess-factor outputs reject.
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, w29_quad_pcsg(), quad_ops, [15u32, 12u32, 13u32, 14u32, 15u32, 16u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, w29_quad_pcsg(), quad_ops, [17u32, 12u32, 13u32, 14u32, 15u32, 16u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, w29_quad_pcsg(), quad_ops, [11u32, 12u32, 13u32, 14u32, 13u32, 16u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(3u32, 2u32, 3u32, tri_pcsg, tri_ops, [20u32, 18u32, 19u32, 20u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(2u32, 1u32, 2u32, iso_pcsg, [103u32, 103u32], [21u32, 21u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(2u32, 1u32, 2u32, iso_pcsg, [103u32, 103u32], [22u32, 22u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, w29_quad_pcsg(), quad_ops, [1u32, 12u32, 13u32, 14u32, 15u32, 16u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, w29_quad_pcsg(), quad_ops, [23u32, 12u32, 13u32, 14u32, 15u32, 16u32])?)
+
+    // Only dcl_output_siv (0x67) normalizes; dcl_output_sgv (0x66) and plain dcl_output (0x65) reject.
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, w29_quad_pcsg(), [103u32, 102u32, 103u32, 103u32, 103u32, 103u32], [11u32, 12u32, 13u32, 14u32, 15u32, 16u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, w29_quad_pcsg(), [101u32, 103u32, 103u32, 103u32, 103u32, 103u32], [0u32, 12u32, 13u32, 14u32, 15u32, 16u32])?)
+
+    // Mismatched system value on a non-tess-factor patch constant rejects.
+    let custom_pcsg: [SigRow; 1] = [
+        SigRow { name: "TEXCOORD", idx: 0u32, sys: 0u32, ty: 3u32, reg: 0u32, mask: 1u8, rw: 0u8 },
+    ]
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, custom_pcsg, [103u32], [11u32])?)
+    w29_assert_invalid(w29_hs_patch_siv(4u32, 3u32, 3u32, custom_pcsg, [103u32], [1u32])?)
+}

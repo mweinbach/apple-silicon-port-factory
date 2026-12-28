@@ -766,6 +766,71 @@ priv fn declare_tess_sig(
     }
 }
 
+priv fn normalize_tess_sb_name(system: u32) -> u32 {
+    if system >= 11u32 && system <= 14u32 {
+        11u32
+    } else if system == 15u32 || system == 16u32 {
+        12u32
+    } else if system >= 17u32 && system <= 19u32 {
+        13u32
+    } else if system == 20u32 {
+        14u32
+    } else if system == 21u32 {
+        15u32
+    } else if system == 22u32 {
+        16u32
+    } else {
+        system
+    }
+}
+
+priv fn resolve_tess_output_sysval(
+    rows: [SignatureElement],
+    reg: u32,
+    mask: u8,
+    op: u32,
+    system: u32,
+) -> u32 {
+    if op != 103u32 || system < 11u32 || system > 22u32 {
+        return system
+    }
+    // Preserve collapsed D3D_NAME values (11..16) when every covered signature
+    // row already stores that exact value; otherwise collapse per-edge
+    // D3D10_SB_NAME (11..22) from FXC `dcl_output_siv` to D3D_NAME (11..16).
+    if system <= 16u32 {
+        let saw = false
+        let all_exact = true
+        for i in 0u64..rows.len() {
+            if rows[i].register == reg && (rows[i].mask & mask) != 0u8 {
+                saw = true
+                if rows[i].system_value != system {
+                    all_exact = false
+                }
+            }
+        }
+        if saw && all_exact {
+            return system
+        }
+    }
+    normalize_tess_sb_name(system)
+}
+
+priv fn declare_vicp(
+    mut p: ProgramIr,
+    count: u32,
+    reg: u32,
+    mask: u8,
+    system: u32,
+) fails { DxbcLowerError } {
+    let conflict = p.phase_vicp_count is .Some(old) && old != count
+    if count < 1u32 || count > 32u32 || conflict {
+        fail .Invalid("invalid or conflicting vicp count $count")
+    }
+    p.phase_vicp_count = .Some(count)
+    declare_tess_sig(mut p.inputs, reg, mask, system, true)?
+    p.phase_vicp[reg.to_u64()] |= mask
+}
+
 priv fn is_hull_global_decl(op: u32) -> bool {
     (op >= 88u32 && op <= 90u32)
         || op == 106u32
@@ -850,7 +915,7 @@ priv fn program_declare(
         if input {
             match a.reg {
                 .Local(.PrimitiveId) => {
-                    if op != 95u32 || a.select != .Scalar {
+                    if op != 95u32 || !(a.select is .Scalar | .None) {
                         fail .Invalid("invalid vPrim declaration")
                     }
                     p.locals.insert(.PrimitiveId, 1u8)
@@ -862,19 +927,19 @@ priv fn program_declare(
                     }
                 }
                 .Local(.OutputControlPointId) if p.stage == .Hull && p.phase == .ControlPoint => {
-                    if op != 95u32 || a.select != .Scalar {
+                    if op != 95u32 || !(a.select is .Scalar | .None) {
                         fail .Invalid("invalid vOutputControlPointID declaration")
                     }
                     p.locals.insert(.OutputControlPointId, 1u8)
                 }
                 .Local(.ForkInstanceId) if p.stage == .Hull && p.phase == .Fork => {
-                    if op != 95u32 || a.select != .Scalar {
+                    if op != 95u32 || !(a.select is .Scalar | .None) {
                         fail .Invalid("invalid vForkInstanceID declaration")
                     }
                     p.locals.insert(.ForkInstanceId, 1u8)
                 }
                 .Local(.JoinInstanceId) if p.stage == .Hull && p.phase == .Join => {
-                    if op != 95u32 || a.select != .Scalar {
+                    if op != 95u32 || !(a.select is .Scalar | .None) {
                         fail .Invalid("invalid vJoinInstanceID declaration")
                     }
                     p.locals.insert(.JoinInstanceId, 1u8)
@@ -886,14 +951,10 @@ priv fn program_declare(
                     p.locals.insert(.DomainLocation, mask)
                 }
                 .InputControlPoint(idx, reg) if idx.relative.is_none() && reg < 32u32 => {
-                    let count = idx.base
-                    let conflict = p.phase_vicp_count is .Some(old) && old != count
-                    if count < 1u32 || count > 32u32 || conflict {
-                        fail .Invalid("invalid or conflicting vicp count $count")
-                    }
-                    p.phase_vicp_count = .Some(count)
-                    declare_tess_sig(mut p.inputs, reg, mask, system, true)?
-                    p.phase_vicp[reg.to_u64()] |= mask
+                    declare_vicp(mut p, idx.base, reg, mask, system)?
+                }
+                .Local(.Vertex(count, reg)) if p.stage == .Hull && p.phase == .ControlPoint && reg < 32u32 => {
+                    declare_vicp(mut p, count, reg, mask, system)?
                 }
                 .OutputControlPoint(idx, reg)
                     if idx.relative.is_none()
@@ -927,7 +988,14 @@ priv fn program_declare(
                 fail .Invalid("tessellation output o$reg out of range")
             }
             if p.stage == .Hull && (p.phase is .Fork | .Join) {
-                declare_signature(mut p.patch_constants, false, .Output(reg), mask, system, 0u32)?
+                let norm_sys = resolve_tess_output_sysval(p.patch_constants.view_of(), reg, mask, op, system)
+                declare_signature(mut p.patch_constants, false, .Output(reg), mask, norm_sys, 0u32)?
+            } else if p.stage == .Hull && p.phase == .ControlPoint {
+                if (p.phase_out[reg.to_u64()] & mask) != 0u8 {
+                    fail .Invalid("duplicate tessellation output o$reg mask ${fmt_hex(mask.to_u64())}")
+                }
+                let norm_sys = if op == 103u32 { normalize_tess_sb_name(system) } else { system }
+                declare_tess_sig(mut p.outputs, reg, mask, norm_sys, true)?
             } else {
                 declare_signature(mut p.outputs, false, .Output(reg), mask, system, 0u32)?
             }
@@ -1245,6 +1313,16 @@ priv fn program_operand(mut p: ProgramIr, mut r: WordReader, words: [u32]) -> Op
         .Sm51Constant { id, register, index } => {
             let key = program_resolve_sm51(mut p, .Cbv, id, register)?
             Operand { reg: .Constant(key.space, key.register, index), select: a.select, modifier: a.modifier }
+        }
+        .Local(.Vertex(cp, reg)) if p.stage == .Hull && p.phase == .ControlPoint => {
+            Operand {
+                reg: .InputControlPoint(RegIndex { base: cp, relative: .None }, reg)
+                select: a.select
+                modifier: a.modifier
+            }
+        }
+        .Local(.IndexedVertex(idx, reg)) if p.stage == .Hull && p.phase == .ControlPoint => {
+            Operand { reg: .InputControlPoint(idx, reg), select: a.select, modifier: a.modifier }
         }
         _ => a
     }
