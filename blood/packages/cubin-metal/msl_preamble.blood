@@ -509,6 +509,144 @@ static inline float ptx_uf10_to_f32(uint32_t v) {
     return as_type<float>(((e + 112u) << 23u) | (m << 18u));
 }
 
+static inline uint32_t ptx_pack_unorm8(float v) {
+    return uint32_t(metal::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f) & 0xffu;
+}
+static inline uint32_t ptx_pack_snorm8(float v) {
+    return uint32_t(int32_t(metal::rint(metal::clamp(v, -1.0f, 1.0f) * 127.0f))) & 0xffu;
+}
+static inline uint32_t ptx_pack_unorm16(float v) {
+    return uint32_t(metal::clamp(v, 0.0f, 1.0f) * 65535.0f + 0.5f) & 0xffffu;
+}
+static inline uint32_t ptx_pack_snorm16(float v) {
+    return uint32_t(int32_t(metal::rint(metal::clamp(v, -1.0f, 1.0f) * 32767.0f))) & 0xffffu;
+}
+static inline uint32_t ptx_f32_to_uf(float f, uint32_t mbits) {
+    uint32_t u = as_type<uint32_t>(f);
+    uint32_t exp = (u >> 23u) & 0xffu;
+    uint32_t mant = u & 0x7fffffu;
+    if (exp == 0xffu) return (mant != 0u) ? ((0x1fu << mbits) | 1u) : ((u >> 31u) ? 0u : (0x1fu << mbits));
+    if ((u >> 31u) != 0u || exp < 102u) return 0u;
+    if (exp < 113u) {
+        uint32_t full = 0x800000u | mant;
+        uint32_t sh = (113u - exp) + (23u - mbits);
+        return sh >= 32u ? 0u : ((full + (1u << (sh - 1u))) >> sh);
+    }
+    if (exp > 142u) return (0x1eu << mbits) | ((1u << mbits) - 1u);
+    uint32_t e = exp - 112u;
+    uint32_t sh = 23u - mbits;
+    uint32_t m = (mant + (1u << (sh - 1u))) >> sh;
+    if (m >= (1u << mbits)) { m = 0u; e += 1u; if (e >= 31u) return (0x1eu << mbits) | ((1u << mbits) - 1u); }
+    return (e << mbits) | m;
+}
+
+static inline uint32_t ptx_dxgi_bpt_shift(uint32_t fmt) {
+    switch (fmt) {
+        case 61u: case 62u: case 63u: case 64u: case 65u: return 0u;
+        case 49u: case 50u: case 51u: case 52u: case 54u: case 56u: case 57u: case 58u: case 59u: return 1u;
+        case 24u: case 25u: case 26u: case 27u: case 28u: case 29u: case 30u: case 31u: case 32u:
+        case 34u: case 35u: case 36u: case 37u: case 38u: case 41u: case 42u: case 43u:
+        case 87u: case 90u: case 91u: return 2u;
+        case 10u: case 11u: case 12u: case 13u: case 14u: case 16u: case 17u: case 18u: return 3u;
+        case 2u: case 3u: case 4u: return 4u;
+        default: return 255u;
+    }
+}
+
+static inline uint4 ptx_surf_pack_texel(device const CudaSurfSlot& s, uint32_t fmt, uint2 coord) {
+    if (ptx_is_int_dxgi_fmt(fmt)) {
+        uint4 u = s.urw.read(coord);
+        switch (fmt) {
+            case 62u: case 64u: return uint4(u.x & 0xffu, 0u, 0u, 0u);
+            case 50u: case 52u: return uint4((u.x & 0xffu) | ((u.y & 0xffu) << 8u), 0u, 0u, 0u);
+            case 57u: case 59u: return uint4(u.x & 0xffffu, 0u, 0u, 0u);
+            case 30u: case 32u: return uint4((u.x & 0xffu) | ((u.y & 0xffu) << 8u) | ((u.z & 0xffu) << 16u) | ((u.w & 0xffu) << 24u), 0u, 0u, 0u);
+            case 36u: case 38u: return uint4((u.x & 0xffffu) | ((u.y & 0xffffu) << 16u), 0u, 0u, 0u);
+            case 25u: return uint4((u.x & 0x3ffu) | ((u.y & 0x3ffu) << 10u) | ((u.z & 0x3ffu) << 20u) | ((u.w & 3u) << 30u), 0u, 0u, 0u);
+            case 42u: case 43u: return uint4(u.x, 0u, 0u, 0u);
+            case 12u: case 14u: return uint4((u.x & 0xffffu) | ((u.y & 0xffffu) << 16u), (u.z & 0xffffu) | ((u.w & 0xffffu) << 16u), 0u, 0u);
+            case 17u: case 18u: return uint4(u.x, u.y, 0u, 0u);
+            case 3u: case 4u: return u;
+            default: return u;
+        }
+    }
+    float4 v = s.rw.read(coord);
+    switch (fmt) {
+        case 61u: return uint4(ptx_pack_unorm8(v.x), 0u, 0u, 0u);
+        case 63u: return uint4(ptx_pack_snorm8(v.x), 0u, 0u, 0u);
+        case 65u: return uint4(ptx_pack_unorm8(v.w), 0u, 0u, 0u);
+        case 49u: return uint4(ptx_pack_unorm8(v.x) | (ptx_pack_unorm8(v.y) << 8u), 0u, 0u, 0u);
+        case 51u: return uint4(ptx_pack_snorm8(v.x) | (ptx_pack_snorm8(v.y) << 8u), 0u, 0u, 0u);
+        case 54u: return uint4(uint32_t(as_type<uint16_t>(half(v.x))), 0u, 0u, 0u);
+        case 56u: return uint4(ptx_pack_unorm16(v.x), 0u, 0u, 0u);
+        case 58u: return uint4(ptx_pack_snorm16(v.x), 0u, 0u, 0u);
+        case 27u: case 28u: case 29u:
+            return uint4(ptx_pack_unorm8(v.x) | (ptx_pack_unorm8(v.y) << 8u) | (ptx_pack_unorm8(v.z) << 16u) | (ptx_pack_unorm8(v.w) << 24u), 0u, 0u, 0u);
+        case 31u:
+            return uint4(ptx_pack_snorm8(v.x) | (ptx_pack_snorm8(v.y) << 8u) | (ptx_pack_snorm8(v.z) << 16u) | (ptx_pack_snorm8(v.w) << 24u), 0u, 0u, 0u);
+        case 87u: case 90u: case 91u:
+            return uint4(ptx_pack_unorm8(v.z) | (ptx_pack_unorm8(v.y) << 8u) | (ptx_pack_unorm8(v.x) << 16u) | (ptx_pack_unorm8(v.w) << 24u), 0u, 0u, 0u);
+        case 24u:
+            return uint4((uint32_t(metal::clamp(v.x, 0.0f, 1.0f) * 1023.0f + 0.5f) & 0x3ffu)
+                | ((uint32_t(metal::clamp(v.y, 0.0f, 1.0f) * 1023.0f + 0.5f) & 0x3ffu) << 10u)
+                | ((uint32_t(metal::clamp(v.z, 0.0f, 1.0f) * 1023.0f + 0.5f) & 0x3ffu) << 20u)
+                | ((uint32_t(metal::clamp(v.w, 0.0f, 1.0f) * 3.0f + 0.5f) & 3u) << 30u), 0u, 0u, 0u);
+        case 26u:
+            return uint4(ptx_f32_to_uf(v.x, 6u) | (ptx_f32_to_uf(v.y, 6u) << 11u) | (ptx_f32_to_uf(v.z, 5u) << 22u), 0u, 0u, 0u);
+        case 34u: return uint4(as_type<uint32_t>(half2(v.x, v.y)), 0u, 0u, 0u);
+        case 35u: return uint4(ptx_pack_unorm16(v.x) | (ptx_pack_unorm16(v.y) << 16u), 0u, 0u, 0u);
+        case 37u: return uint4(ptx_pack_snorm16(v.x) | (ptx_pack_snorm16(v.y) << 16u), 0u, 0u, 0u);
+        case 41u: return uint4(as_type<uint32_t>(v.x), 0u, 0u, 0u);
+        case 10u: return uint4(as_type<uint32_t>(half2(v.x, v.y)), as_type<uint32_t>(half2(v.z, v.w)), 0u, 0u);
+        case 11u: return uint4(ptx_pack_unorm16(v.x) | (ptx_pack_unorm16(v.y) << 16u), ptx_pack_unorm16(v.z) | (ptx_pack_unorm16(v.w) << 16u), 0u, 0u);
+        case 13u: return uint4(ptx_pack_snorm16(v.x) | (ptx_pack_snorm16(v.y) << 16u), ptx_pack_snorm16(v.z) | (ptx_pack_snorm16(v.w) << 16u), 0u, 0u);
+        case 16u: return uint4(as_type<uint32_t>(v.x), as_type<uint32_t>(v.y), 0u, 0u);
+        case 2u: return as_type<uint4>(v);
+        default: return as_type<uint4>(v);
+    }
+}
+
+static inline uint4 ptx_suld_bytes_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint32_t nbytes, uint32_t fallback_fmt, bool clamp) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.surf_cap) return uint4(0u);
+    device const CudaSurfSlot& s = objs.surf[idx];
+    if (s.valid == 0u) return uint4(0u);
+    uint32_t fmt = (s.fmt != 0u) ? s.fmt : fallback_fmt;
+    uint32_t shift = ptx_dxgi_bpt_shift(fmt);
+    if (shift == 255u) return uint4(0u);
+    bool is_int = ptx_is_int_dxgi_fmt(fmt);
+    int32_t w = int32_t(is_int ? s.urw.get_width() : s.rw.get_width());
+    int32_t hh = int32_t(is_int ? s.urw.get_height() : s.rw.get_height());
+    if (w <= 0 || hh <= 0) return uint4(0u);
+    if (y < 0 || y >= hh) {
+        if (!clamp) return uint4(0u);
+        y = metal::clamp(y, 0, hh - 1);
+    }
+    int64_t row_bytes = int64_t(w) << shift;
+    if (!clamp && (int64_t(bx) < 0 || int64_t(bx) >= row_bytes)) return uint4(0u);
+    uint32_t bmask = (1u << shift) - 1u;
+    uint32_t out[4] = { 0u, 0u, 0u, 0u };
+    int32_t cached_tx = -1;
+    uint4 cached_val = uint4(0u);
+    for (uint32_t i = 0u; i < nbytes; ++i) {
+        int64_t px = int64_t(bx) + int64_t(i);
+        int32_t tx = int32_t(px >> shift);
+        uint32_t bo = uint32_t(px) & bmask;
+        if (tx < 0 || tx >= w) {
+            if (!clamp) continue;
+            tx = metal::clamp(tx, 0, w - 1);
+        }
+        if (tx != cached_tx) {
+            cached_val = ptx_surf_pack_texel(s, fmt, uint2(uint32_t(tx), uint32_t(y)));
+            cached_tx = tx;
+        }
+        uint32_t word = (bo < 4u) ? cached_val.x : ((bo < 8u) ? cached_val.y : ((bo < 12u) ? cached_val.z : cached_val.w));
+        uint32_t bv = (word >> ((bo & 3u) * 8u)) & 0xffu;
+        out[i >> 2u] |= bv << ((i & 3u) * 8u);
+    }
+    return uint4(out[0], out[1], out[2], out[3]);
+}
+
 static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint32_t bits) {
     uint32_t idx = uint32_t(h);
     if (idx == 0u || idx >= objs.surf_cap) return true;
@@ -598,6 +736,69 @@ static inline bool ptx_sust_b32_2d(constant CudaObjTable& objs, uint64_t h, int3
         s.rw.write(val, uint2(x, y));
     }
     return true;
+}
+
+static inline bool ptx_sust_b64_2d(constant CudaObjTable& objs, uint64_t h, int32_t bx, int32_t y, uint64_t bits) {
+    uint32_t idx = uint32_t(h);
+    if (idx == 0u || idx >= objs.surf_cap) return true;
+    device const CudaSurfSlot& s = objs.surf[idx];
+    if (s.valid == 0u) return true;
+    uint32_t lo = uint32_t(bits);
+    uint32_t hi = uint32_t(bits >> 32u);
+    uint32_t shift = (s.fmt != 0u) ? ptx_dxgi_bpt_shift(s.fmt) : 3u;
+    if (shift <= 2u) {
+        bool ok0 = ptx_sust_b32_2d(objs, h, bx, y, lo);
+        bool ok1 = ptx_sust_b32_2d(objs, h, bx + 4, y, hi);
+        return ok0 && ok1;
+    }
+    bool is_int = ptx_is_int_dxgi_fmt(s.fmt);
+    uint32_t w = is_int ? s.urw.get_width() : s.rw.get_width();
+    uint32_t hh = is_int ? s.urw.get_height() : s.rw.get_height();
+    if (bx < 0 || y < 0 || uint32_t(y) >= hh) return false;
+    if (shift == 4u) {
+        uint32_t tx = uint32_t(bx) >> 4u;
+        if (tx >= w) return false;
+        bool upper = (uint32_t(bx) & 8u) != 0u;
+        if (is_int) {
+            uint4 cur = s.urw.read(uint2(tx, uint32_t(y)));
+            if (upper) { cur.z = lo; cur.w = hi; } else { cur.x = lo; cur.y = hi; }
+            s.urw.write(cur, uint2(tx, uint32_t(y)));
+        } else {
+            float4 cur = s.rw.read(uint2(tx, uint32_t(y)));
+            if (upper) { cur.z = as_type<float>(lo); cur.w = as_type<float>(hi); } else { cur.x = as_type<float>(lo); cur.y = as_type<float>(hi); }
+            s.rw.write(cur, uint2(tx, uint32_t(y)));
+        }
+        return true;
+    }
+    uint32_t tx = uint32_t(bx) >> 3u;
+    if (tx >= w) return false;
+    switch (s.fmt) {
+        case 12u: case 14u:
+            s.urw.write(uint4(lo & 0xffffu, lo >> 16u, hi & 0xffffu, hi >> 16u), uint2(tx, uint32_t(y)));
+            return true;
+        case 17u: case 18u:
+            s.urw.write(uint4(lo, hi, 0u, 0u), uint2(tx, uint32_t(y)));
+            return true;
+        case 10u: {
+            half2 h0 = as_type<half2>(lo);
+            half2 h1 = as_type<half2>(hi);
+            s.rw.write(float4(float(h0.x), float(h0.y), float(h1.x), float(h1.y)), uint2(tx, uint32_t(y)));
+            return true;
+        }
+        case 11u:
+            s.rw.write(float4(float(lo & 0xffffu), float(lo >> 16u), float(hi & 0xffffu), float(hi >> 16u)) * (1.0f / 65535.0f), uint2(tx, uint32_t(y)));
+            return true;
+        case 13u:
+            s.rw.write(float4(
+                metal::clamp(float(int16_t(lo & 0xffffu)) / 32767.0f, -1.0f, 1.0f),
+                metal::clamp(float(int16_t(lo >> 16u)) / 32767.0f, -1.0f, 1.0f),
+                metal::clamp(float(int16_t(hi & 0xffffu)) / 32767.0f, -1.0f, 1.0f),
+                metal::clamp(float(int16_t(hi >> 16u)) / 32767.0f, -1.0f, 1.0f)), uint2(tx, uint32_t(y)));
+            return true;
+        default:
+            s.rw.write(float4(as_type<float>(lo), as_type<float>(hi), 0.0f, 1.0f), uint2(tx, uint32_t(y)));
+            return true;
+    }
 }
 
 static inline float4 ptx_tld4_2d(constant CudaObjTable& objs, uint64_t h, float u, float v, uint32_t comp) {

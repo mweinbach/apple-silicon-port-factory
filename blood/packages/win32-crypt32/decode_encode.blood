@@ -276,8 +276,76 @@ priv fn resolve_struct_type(lpsz_struct_type: u64) -> Option<u64> needs { port_g
     resolve_extra_struct_oid(s)
 }
 
+/// Decode an RFC 8017 §A.1.1 DER `RSAPublicKey` (`SEQUENCE { modulus INTEGER,
+/// publicExponent INTEGER }`) into a Windows `BCRYPT_RSAKEY_BLOB` (24-byte
+/// little-endian header with `BCRYPT_RSAPUBLIC_MAGIC = "RSA1"`, followed by
+/// big-endian `PublicExponent` and big-endian `Modulus` with DER leading-zero
+/// sign-padding bytes stripped).
+priv fn decode_cng_rsa_public_key_blob(der: [u8]) -> Result<Vec<u8>, u32> {
+    let .Some(seq) = der_read_tlv(der, 0u64, der.len()) else {
+        if !der.is_empty() && der[0] != TAG_SEQUENCE {
+            return .Err(CRYPT_E_ASN1_BADTAG)
+        }
+        return .Err(CRYPT_E_ASN1_EOD)
+    }
+    if seq.tag != TAG_SEQUENCE {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    let .Some(mod_tlv) = der_read_tlv(der, seq.val_start, seq.val_end) else {
+        if seq.val_start < seq.val_end && der[seq.val_start] != TAG_INTEGER {
+            return .Err(CRYPT_E_ASN1_BADTAG)
+        }
+        return .Err(CRYPT_E_ASN1_EOD)
+    }
+    if mod_tlv.tag != TAG_INTEGER {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    let .Some(exp_tlv) = der_read_tlv(der, mod_tlv.val_end, seq.val_end) else {
+        if mod_tlv.val_end < seq.val_end && der[mod_tlv.val_end] != TAG_INTEGER {
+            return .Err(CRYPT_E_ASN1_BADTAG)
+        }
+        return .Err(CRYPT_E_ASN1_EOD)
+    }
+    if exp_tlv.tag != TAG_INTEGER || exp_tlv.val_end != seq.val_end {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    if mod_tlv.val_end <= mod_tlv.val_start || exp_tlv.val_end <= exp_tlv.val_start {
+        return .Err(CRYPT_E_ASN1_EOD)
+    }
+    if (der[mod_tlv.val_start] & 0x80u8) != 0u8 || (der[exp_tlv.val_start] & 0x80u8) != 0u8 {
+        return .Err(CRYPT_E_ASN1_BADTAG)
+    }
+    let m_start = mod_tlv.val_start
+    while m_start + 1u64 < mod_tlv.val_end && der[m_start] == 0u8 {
+        m_start += 1u64
+    }
+    let e_start = exp_tlv.val_start
+    while e_start + 1u64 < exp_tlv.val_end && der[e_start] == 0u8 {
+        e_start += 1u64
+    }
+    let mod_be = der[m_start..mod_tlv.val_end]
+    let exp_be = der[e_start..exp_tlv.val_end]
+    let .Ok(bit_len_u64) = (try port_bytes.checked_mul_u64(mod_be.len(), 8u64)) else {
+        return .Err(CRYPT_E_ASN1_LARGE)
+    }
+    if bit_len_u64 > std.u32.MAX.to_u64() || exp_be.len() > std.u32.MAX.to_u64() {
+        return .Err(CRYPT_E_ASN1_LARGE)
+    }
+    let out = std.bytes.Bytes.with_capacity(24u64 + exp_be.len() + mod_be.len())
+    out.push_u32_le(win32_bcrypt.BCRYPT_RSAPUBLIC_MAGIC)
+    out.push_u32_le(bit_len_u64.to_u32())
+    out.push_u32_le(exp_be.len().to_u32())
+    out.push_u32_le(mod_be.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(exp_be)
+    out.push_bytes(mod_be)
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
 priv fn decode_struct_for_base(kind: u64, der: [u8], base: u64, src_va: u64, nocopy: bool) -> Result<Vec<u8>, u32> {
     match kind {
+        CNG_RSA_PUBLIC_KEY_BLOB => decode_cng_rsa_public_key_blob(der)
         X509_OCTET_STRING => {
             let .Some(tlv) = der_read_tlv(der, 0, der.len()) else { return .Err(CRYPT_E_ASN1_BADTAG) }
             if tlv.tag != TAG_OCTET_STRING { return .Err(CRYPT_E_ASN1_BADTAG) }

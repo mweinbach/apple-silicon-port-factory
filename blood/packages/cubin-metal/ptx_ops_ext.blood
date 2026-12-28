@@ -753,33 +753,83 @@ priv fn lower_tld4(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], o
 }
 
 priv fn lower_suld(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
-    let allow: [str; 8] = ["b", "p", "2d", "v4", "b32", "f32", "zero", "clamp"]
+    let allow: [str; 12] = ["b", "p", "2d", "v2", "v4", "b8", "b16", "b32", "b64", "f32", "zero", "clamp"]
     check_mods_list(op, mods, false, allow)?
     let is_byte = has_mod(mods, "b")
     let is_fmt = has_mod(mods, "p")
-    if !has_mod(mods, "2d") || !has_mod(mods, "v4")
-        || (is_byte == is_fmt)
-        || (is_byte && !has_mod(mods, "b32"))
-        || (is_fmt && !has_mod(mods, "f32"))
-    {
+    let zero = has_mod(mods, "zero")
+    let clamp = has_mod(mods, "clamp")
+    let has_v2 = has_mod(mods, "v2")
+    let has_v4 = has_mod(mods, "v4")
+    if !has_mod(mods, "2d") || (is_byte == is_fmt) || (zero == clamp) || (has_v2 && has_v4) {
         fail err_unsup("unsupported suld form $op")
     }
-    let ds = parse_vec_operands(arg_at(args, 0u64, op)?)?
+    let vec_n: u64 = if has_v4 { 4u64 } else if has_v2 { 2u64 } else { 1u64 }
+    let is_b8 = has_mod(mods, "b8")
+    let is_b16 = has_mod(mods, "b16")
+    let is_b32 = has_mod(mods, "b32")
+    let is_b64 = has_mod(mods, "b64")
+    let is_f32 = has_mod(mods, "f32")
+    let ty_cnt: u32 = (if is_b8 { 1u32 } else { 0u32 })
+        + (if is_b16 { 1u32 } else { 0u32 })
+        + (if is_b32 { 1u32 } else { 0u32 })
+        + (if is_b64 { 1u32 } else { 0u32 })
+        + (if is_f32 { 1u32 } else { 0u32 })
+    if ty_cnt != 1u32 || (is_fmt && (vec_n != 4u64 || !is_f32)) || (is_byte && is_f32) {
+        fail err_unsup("unsupported suld form $op")
+    }
+    let dst_op = arg_at(args, 0u64, op)?.trim()
+    let ds: Vec<str> = if dst_op.starts_with("{") { parse_vec_operands(dst_op)? } else { [dst_op] }
     let (handle_op, coord_op) = split_tex_bracket(arg_at(args, 1u64, op)?)?
     let coords = parse_vec_operands(coord_op)?
-    if ds.len() != 4u64 || coords.len() != 2u64 {
-        fail err_malformed("$op: expected 4 destinations and 2 coordinates")
+    if ds.len() != vec_n || coords.len() != 2u64 {
+        fail err_malformed("$op: expected $vec_n destination(s) and 2 coordinates")
     }
     let h = read_val(mut ctx, env, handle_op, .U64)?
     let bx = read_val(mut ctx, env, coords[0u64], .S32)?
     let y = read_val(mut ctx, env, coords[1u64], .S32)?
     let tv = ctx_next_tmp(mut ctx, "sl")
-    let px = if is_byte { "(($bx) >> 4)" } else { move bx }
-    let clamp = has_mod(mods, "clamp")
-    let out = "float4 $tv = ptx_suld_2d(_objs, $h, $px, $y, ${bool_msl(clamp)}); "
     let comps: [str; 4] = ["x", "y", "z", "w"]
-    for k in 0u64..4u64 {
-        out.push(write_val(mut ctx, ds[k], .F32, "$tv.${comps[k]}")?)
+    if is_fmt || (vec_n == 4u64 && is_b32) {
+        let px = if is_byte { "(($bx) >> 4)" } else { move bx }
+        let out = "float4 $tv = ptx_suld_2d(_objs, $h, $px, $y, ${bool_msl(clamp)}); "
+        for k in 0u64..4u64 {
+            out.push(write_val(mut ctx, ds[k], .F32, "$tv.${comps[k]}")?)
+            out.push(" ")
+        }
+        return out
+    }
+    let elem_bytes: u64 = if is_b8 { 1u64 } else if is_b16 { 2u64 } else if is_b32 { 4u64 } else { 8u64 }
+    let nbytes = vec_n * elem_bytes
+    if nbytes > 16u64 {
+        fail err_unsup("unsupported suld form $op")
+    }
+    let fallback_fmt: u32 = if is_b8 {
+        if vec_n == 4u64 { 28u32 } else if vec_n == 2u64 { 49u32 } else { 61u32 }
+    } else if is_b16 {
+        if vec_n == 4u64 { 10u32 } else if vec_n == 2u64 { 34u32 } else { 54u32 }
+    } else if is_b32 {
+        if vec_n == 2u64 { 16u32 } else { 41u32 }
+    } else if vec_n == 2u64 {
+        2u32
+    } else {
+        16u32
+    }
+    let out = "uint4 $tv = ptx_suld_bytes_2d(_objs, $h, $bx, $y, ${nbytes}u, ${fallback_fmt}u, ${bool_msl(clamp)}); "
+    for k in 0u64..vec_n {
+        if is_b8 {
+            out.push(write_val(mut ctx, ds[k], .U8, "uint8_t(($tv.x >> ${k * 8u64}u) & 0xffu)")?)
+        } else if is_b16 {
+            let wc = if k < 2u64 { "x" } else { "y" }
+            let sh = (k % 2u64) * 16u64
+            out.push(write_val(mut ctx, ds[k], .U16, "uint16_t(($tv.$wc >> ${sh}u) & 0xffffu)")?)
+        } else if is_b32 {
+            out.push(write_val(mut ctx, ds[k], .U32, "$tv.${comps[k]}")?)
+        } else {
+            let lo_c = comps[k * 2u64]
+            let hi_c = comps[k * 2u64 + 1u64]
+            out.push(write_val(mut ctx, ds[k], .U64, "(uint64_t($tv.$lo_c) | (uint64_t($tv.$hi_c) << 32u))")?)
+        }
         out.push(" ")
     }
     out
@@ -795,8 +845,8 @@ priv fn emit_sust_call(call: str, is_trap: bool, kernel_uses_func_exit: bool) ->
 }
 
 priv fn lower_sust(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], op: str) -> str fails { CubinError } {
-    let allow: [str; 17] = [
-        "b", "p", "2d", "v2", "v4", "b8", "b16", "b32", "f32", "zero", "clamp",
+    let allow: [str; 18] = [
+        "b", "p", "2d", "v2", "v4", "b8", "b16", "b32", "b64", "f32", "zero", "clamp",
         "trap", "wb", "cg", "cs", "wt", "weak"
     ]
     check_mods_list(op, mods, false, allow)?
@@ -823,6 +873,7 @@ priv fn lower_sust(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], o
     let is_byte = has_mod(mods, "b")
     let is_b8 = has_mod(mods, "b8")
     let is_b16 = has_mod(mods, "b16")
+    let is_b64 = has_mod(mods, "b64")
     let (handle_op, coord_op) = split_tex_bracket(arg_at(args, 0u64, op)?)?
     let coords = parse_vec_operands(coord_op)?
     if coords.len() != 2u64 {
@@ -837,6 +888,13 @@ priv fn lower_sust(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str], o
     let x = read_val(mut ctx, env, coords[0u64], .S32)?
     let y = read_val(mut ctx, env, coords[1u64], .S32)?
     let fe = env.kernel_uses_func_exit
+    if is_b64 {
+        if !is_byte || vec_n != 1u64 || is_b8 || is_b16 || has_mod(mods, "b32") || has_mod(mods, "f32") || clamp {
+            fail err_unsup("unsupported sust.b64 form $op")
+        }
+        let bits = read_val(mut ctx, env, vs[0u64], .U64)?
+        return emit_sust_call("ptx_sust_b64_2d(_objs, $h, $x, $y, $bits)", is_trap, fe)
+    }
     if is_byte && vec_n == 1u64 && !is_b8 && !is_b16 {
         if clamp {
             fail err_unsup("unsupported sust.b.2d.b32.clamp form $op")

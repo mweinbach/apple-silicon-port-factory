@@ -573,6 +573,7 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
     let reach = discover_reachable(ast.view_of(), raw_funcs)?
 
     let shared_layout = shared_layout_empty()
+    let local_layout = local_layout_empty()
     for sd in mod_shared {
         shared_layout_add_module(mut shared_layout, sd)
     }
@@ -583,6 +584,8 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
             for d in decls {
                 if d.is_shared {
                     shared_layout_add_func(mut shared_layout, fname, d)
+                } else {
+                    local_layout_add_func(mut local_layout, fname, d)
                 }
             }
         }
@@ -592,6 +595,8 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
     for d in entry_mem {
         if d.is_shared {
             shared_layout_add_entry(mut shared_layout, d)
+        } else {
+            local_layout_add_entry(mut local_layout, d)
         }
     }
     shared_layout_finalize(mut shared_layout)
@@ -688,7 +693,30 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
             }
         }
     }
-    let kernel_uses_func_exit = any_func_exit || any_recursive_scc
+    let any_builtin_trap = for bname in reach.builtins {
+        if lookup_libdevice(bname) is .Some(bi) {
+            if bi.is_trap {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    let kernel_uses_func_exit = any_func_exit || any_recursive_scc || any_builtin_trap
+    let kernel_uses_local_cvta = ast_has_local_cvta(ast.view_of())
+    if !kernel_uses_local_cvta {
+        for fname in reach.order {
+            if reach.parsed.get_view(fname) is .Some(pf) {
+                if ast_has_local_cvta(pf.ast.view_of()) {
+                    kernel_uses_local_cvta = true
+                    break
+                }
+            }
+        }
+    }
+    if kernel_uses_local_cvta && any_recursive_scc {
+        fail err_unsup("cvta.local/cvta.to.local is not supported in kernels with recursive .func calls")
+    }
 
     let (const_offsets, const_bytes): (Map<str, u64>, Vec<u8>) = if mod_consts.is_empty() {
         (Map.new(), [])
@@ -732,6 +760,7 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
     let env = KernelEnv {
         shared_in_device
         kernel_has_shared
+        kernel_uses_shared_lmem: kernel_uses_local_cvta
         kernel_uses_dyn_smem_size: uses_dyn_smem_size
         kernel_uses_func_exit
         use_nax_mma: active_nax_mma
@@ -776,7 +805,12 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
             let .Some(pf) = reach.parsed.get_cloned(fname) else { continue }
             let .Some(sig) = func_sigs.get_cloned(fname) else { continue }
             let protos = func_protos.get_cloned(fname) ?? Map.new()
-            let (code, tg) = lower_func(pf, sig, shared_layout_map_for_func(shared_layout, fname), shared_layout, protos, env)?
+            let lmap: Map<str, u64> = if kernel_uses_local_cvta {
+                local_layout_map_for_func(local_layout, fname)
+            } else {
+                Map.new()
+            }
+            let (code, tg) = lower_func(pf, sig, shared_layout_map_for_func(shared_layout, fname), lmap, shared_layout, protos, env)?
             if tg > mma_tg_halves { mma_tg_halves = tg }
             helpers_msl.push(code)
             helpers_msl.push("\n")
@@ -784,9 +818,14 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
     }
 
     let ctx = emit_ctx_new(params, shared_layout_map_for_entry(shared_layout), shared_layout, false)
-    for d in entry_mem {
-        if !d.is_shared {
-            ctx_add_local(mut ctx, d)
+    if kernel_uses_local_cvta {
+        ctx.local = local_layout.entry_offsets.clone()
+        ctx.local_bytes = local_layout.total_bytes
+    } else {
+        for d in entry_mem {
+            if !d.is_shared {
+                ctx_add_local(mut ctx, d)
+            }
         }
     }
     let (blocks, entry_decls) = lower_top_level(mut ctx, env, entry_protos, ast.view_of())?
@@ -814,6 +853,9 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
     }
     if kernel_uses_func_exit {
         name_hash ^= 0xBF58_476D_1CE4_E5B9u64
+    }
+    if kernel_uses_local_cvta {
+        name_hash ^= 0xD6E8_FEB8_6659_FD93u64
     }
     if active_nax_mma {
         let fp8_mix: u64 = if use_fp8_nax { 0x369D_EA0F_31A5_3F85u64 } else { 0u64 }
@@ -925,12 +967,15 @@ priv fn translate_entry_impl(ptx: str, opts: TranslateOptions) -> TranslatedKern
     if kernel_uses_func_exit {
         msl.push("    bool _exited = false; (void)_exited;\n")
     }
-    if ctx.local_bytes > 0u64 {
-        let aligned = align_up(ctx.local_bytes, 16u64)
-        msl.push("    thread uchar _lmem[$aligned] __attribute__((aligned(16)));\n")
+    if kernel_uses_local_cvta || ctx.local_bytes > 0u64 {
+        let aligned = if ctx.local_bytes == 0u64 { 16u64 } else { align_up(ctx.local_bytes, 16u64) }
+        msl.push("    thread uchar _lmem[$aligned] __attribute__((aligned(16))); (void)_lmem;\n")
     }
     if ctx.uses_spl {
         msl.push("    uint64_t _spl = 0ull;\n")
+    }
+    if ctx.uses_ptx_sp {
+        msl.push("    uint64_t _ptx_sp = 0ull;\n")
     }
     msl.push(entry_decls)
     msl.push(cfg_code)

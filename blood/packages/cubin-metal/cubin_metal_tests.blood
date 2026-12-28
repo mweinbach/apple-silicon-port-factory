@@ -576,7 +576,9 @@ test "PTX rejects unsupported opcodes, f64 modes, rounding, barriers, cvta, glob
         "mad.wide.sat.s32 %sd0, %s1, %s2, %sd3;",
         "cvta.shared.u64 %rd0, s;",
         "cvta.to.shared.u32 %r0, %rd0;",
-        "cvta.local.u64 %rd0, %rd1;",
+        "cvta.local.u32 %r0, %r1;",
+        "cvta.to.local.u32 %r0, %r1;",
+        "cvta.local.u64 %rd0, s;",
         "cvta.const.u64 %rd0, %rd1;",
         "cvta.param.u64 %rd0, %rd1;",
         "min.xorsign.abs.f32 %f0, %f1, %f2;",
@@ -590,12 +592,16 @@ test "PTX rejects unsupported opcodes, f64 modes, rounding, barriers, cvta, glob
         "setp.eq.ftz.f64 %p0, %fd0, %fd1;",
         "add.ftz.s32 %s0, %s1, %s0;",
         "cvt.ftz.s32.u32 %s0, %r1;",
-        "suld.b.2d.v4.b16.zero {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%s0, %s1}];",
-        "suld.b.2d.v4.b8.zero {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%s0, %s1}];",
+        "suld.b.2d.v4.b64.zero {%rd0, %rd1, %rd0, %rd1}, [%rd0, {%s0, %s1}];",
+        "suld.b.2d.b8.clamp.zero {%rs0}, [%rd0, {%s0, %s1}];",
+        "suld.b.2d.b8.trap {%rs0}, [%rd0, {%s0, %s1}];",
         "suld.b.2d.v4.b32.trap {%r0, %r1, %r2, %r3}, [%rd0, {%s0, %s1}];",
         "suld.p.2d.v4.u32.zero {%r0, %r1, %r2, %r3}, [%rd0, {%s0, %s1}];",
         "sust.p.2d.v4.b32.clamp.zero [%rd0, {%s0, %s1}], {%r0, %r1, %r2, %r3};",
         "sust.b.2d.b32.clamp [%rd0, {%s0, %s1}], %r0;",
+        "sust.b.2d.b64.clamp [%rd0, {%s0, %s1}], %rd1;",
+        "sust.b.2d.v2.b64.zero [%rd0, {%s0, %s1}], {%rd0, %rd1};",
+        "sust.p.2d.b64.zero [%rd0, {%s0, %s1}], %rd1;",
         "tex.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], {1, 0};",
         "tex.level.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], %f0, {1, 0};",
         "tld4.r.2d.v4.f32.f32 {%r0,%r1,%r2,%r3}, [%rd0, {%f0,%f1}], {1, 0};",
@@ -673,4 +679,181 @@ test "NaxMode parsing and audit_and_translate mixed container passes" {
     assert rep_elf.sass_elf_entries == 1u64 && rep_elf.translated_ok == 0u64 && rep_elf.failures.len() == 1u64
     let rep_ptx = audit_and_translate(ptx_raw.view_of(), AuditOptions { nax: .Off })
     assert rep_ptx.translated_ok == 1u64 && rep_ptx.failures.is_empty()
+}
+
+test "PTX lowers cvta.local/to.local, __assertfail, suld byte widths, and sust.b64" {
+    // Cross-function cvta.local.u64 / cvta.to.local.u64 shares _lmem with disjoint offsets,
+    // distinct %SPL/_spl and %SP/_ptx_sp, and generic ld/st tag dispatch.
+    let p_loc = r#"
+.version 7.8
+.target sm_80
+.address_size 64
+.func (.reg .u32 %rv) helper(.param .b64 p_arg) {
+    .local .align 8 .b8 fn_buf[16];
+    .reg .u64 %rd<4>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [p_arg];
+    cvta.to.local.u64 %rd1, %rd0;
+    ld.local.u32 %r0, [%rd1+4];
+    ld.u32 %r1, [%rd0];
+    st.local.u32 [fn_buf], %r0;
+    add.u32 %rv, %r0, %r1;
+    ret;
+}
+.visible .entry e_loc(.param .u64 out_p) {
+    .local .align 16 .b8 depot[32];
+    .reg .b64 %SP;
+    .reg .b64 %SPL;
+    .reg .u64 %rd<3>;
+    .reg .u32 %r0;
+    mov.u64 %SPL, depot;
+    cvta.local.u64 %SP, %SPL;
+    st.local.u32 [%SPL+4], 7;
+    st.u32 [%SP], 3;
+    {
+        .param .b64 param0;
+        st.param.b64 [param0+0], %SP;
+        call.uni (%r0), helper, (param0);
+    }
+    ld.param.u64 %rd0, [out_p];
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+"#
+    let tk_loc = match (try translate_entry(p_loc, .Some("e_loc"))) {
+        .Ok(v) => move v
+        .Err(e) => { std.r#test.fail_msg("p_loc failed: $e"); return }
+    }
+    assert tk_loc.local_bytes == 48u64
+    assert tk_loc.msl.contains("thread uchar* _lmem")
+    assert tk_loc.msl.contains("thread uchar _lmem[48]")
+    assert tk_loc.msl.contains("uint64_t _spl = 0ull;")
+    assert tk_loc.msl.contains("uint64_t _ptx_sp = 0ull;")
+    assert tk_loc.msl.contains("+ 0xff00000000000000ull")
+    assert tk_loc.msl.contains("- 0xff00000000000000ull")
+    assert tk_loc.msl.contains(">> 56u) == 0xffu")
+
+    // Recursive SCC + cvta.local.u64 fails honestly.
+    let p_rec_loc = r#"
+.version 7.8
+.target sm_80
+.address_size 64
+.func rfn(.reg .u32 %n) {
+    .reg .pred %p;
+    setp.eq.u32 %p, %n, 0;
+    @%p bra D;
+    sub.u32 %n, %n, 1;
+    call rfn, (%n);
+D:
+    ret;
+}
+.visible .entry e_rec() {
+    .local .b8 d[8];
+    .reg .u64 %rd<2>;
+    cvta.local.u64 %rd0, d;
+    call rfn, (1);
+    ret;
+}
+"#
+    assert (try translate_entry(p_rec_loc, .Some("e_rec"))) is .Err(.Unsupported { .. })
+
+    // __assertfail lowers to trap exit propagation; wrong arity is rejected.
+    let p_assert = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.extern .func __assertfail(.param .b64 a0, .param .b64 a1, .param .b32 a2, .param .b64 a3, .param .b64 a4);
+.global .align 2 .b8 $str[4] = {48, 0, 0, 0};
+.visible .entry e_assert() {
+    .reg .u64 %rd<2>;
+    mov.u64 %rd0, $str;
+    cvta.global.u64 %rd1, %rd0;
+    call.uni __assertfail, (%rd1, %rd1, 42, 0, 2);
+    ret;
+}
+"#
+    let tk_assert = match (try translate_entry(p_assert, .Some("e_assert"))) {
+        .Ok(v) => move v
+        .Err(e) => { std.r#test.fail_msg("p_assert failed: $e"); return }
+    }
+    assert tk_assert.msl.contains("_exited = true;")
+    assert tk_assert.msl.contains("if (_exited) { return; }")
+    // Block-local .param slots feeding only __assertfail keep $str read-only;
+    // passing the same .global into a regular .func still rejects as writable.
+    let p_assert_param = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.extern .func __assertfail(.param .b64 a0, .param .b64 a1, .param .b32 a2, .param .b64 a3, .param .b64 a4);
+.global .align 2 .b8 $str[4] = {48, 0, 0, 0};
+.visible .entry e_ap() {
+    .reg .u64 %rd<2>;
+    mov.u64 %rd0, $str;
+    cvta.global.u64 %rd1, %rd0;
+    {
+        .param .b64 p0;
+        st.param.b64 [p0+0], %rd1;
+        call.uni __assertfail, (p0, p0, 7, 0, 2);
+    }
+    ret;
+}
+"#
+    assert (try translate_entry(p_assert_param, .Some("e_ap"))) is .Ok(_)
+    let p_assert_escape = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.func touch(.param .b64 a0) { ret; }
+.global .align 2 .b8 $str[4] = {48, 0, 0, 0};
+.visible .entry e_ae() {
+    .reg .u64 %rd<2>;
+    mov.u64 %rd0, $str;
+    cvta.global.u64 %rd1, %rd0;
+    {
+        .param .b64 p0;
+        st.param.b64 [p0+0], %rd1;
+        call.uni touch, (p0);
+    }
+    ret;
+}
+"#
+    assert (try translate_entry(p_assert_escape, .Some("e_ae"))) is .Err(.Unsupported { .. })
+    let p_assert_bad = ".version 8.2\n.target sm_89\n.address_size 64\n.extern .func __assertfail(.param .b64 a0);\n.visible .entry e() { call __assertfail, (0); ret; }\n"
+    assert (try translate_entry(p_assert_bad, .Some("e"))) is .Err(.Malformed { .. })
+
+    // All byte-addressed 2D suld forms (b8/b16/b32/b64) and sust.b.2d.b64.{zero,trap}.
+    let p_surf = r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.visible .entry e_surf(.param .u64 s) {
+    .reg .b16 %rs<4>;
+    .reg .b32 %r<4>;
+    .reg .f32 %f<4>;
+    .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [s];
+    suld.b.2d.b8.zero {%rs0}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b8.zero {%rs0, %rs1}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v4.b8.clamp {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%r0, %r1}];
+    suld.b.2d.b16.clamp %rs0, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b16.zero {%rs0, %rs1}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v4.b16.zero {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%r0, %r1}];
+    suld.b.2d.b32.zero {%r2}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b32.clamp {%f0, %f1}, [%rd0, {%r0, %r1}];
+    suld.b.2d.b64.zero {%rd1}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b64.clamp {%rd2, %rd3}, [%rd0, {%r0, %r1}];
+    sust.b.2d.b64.zero [%rd0, {%r0, %r1}], {%rd2};
+    sust.b.2d.b64.trap [%rd0, {%r0, %r1}], %rd3;
+    ret;
+}
+"#
+    let tk_surf = match (try translate_entry(p_surf, .Some("e_surf"))) {
+        .Ok(v) => move v
+        .Err(e) => { std.r#test.fail_msg("p_surf failed: $e"); return }
+    }
+    assert tk_surf.msl.contains("ptx_suld_bytes_2d(_objs,")
+    assert tk_surf.msl.contains(", 1u, 61u, false)")
+    assert tk_surf.msl.contains(", 8u, 10u, false)")
+    assert tk_surf.msl.contains(", 16u, 2u, true)")
+    assert tk_surf.msl.contains("ptx_sust_b64_2d(_objs,")
 }

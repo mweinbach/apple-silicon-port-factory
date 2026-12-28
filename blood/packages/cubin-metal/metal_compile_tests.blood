@@ -234,6 +234,83 @@ DONE:
 }
 "#))
 
+    cases.push(kcase("suld_bytes_and_sust_b64", r#"
+.version 8.2
+.target sm_89
+.address_size 64
+.visible .entry test_suld_ext(.param .u64 s) {
+    .reg .b16 %rs<4>; .reg .b32 %r<4>; .reg .f32 %f<4>; .reg .u64 %rd<4>;
+    ld.param.u64 %rd0, [s];
+    mov.u32 %r0, %tid.x; mov.u32 %r1, %tid.y;
+    suld.b.2d.b8.zero {%rs0}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b8.zero {%rs0, %rs1}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v4.b8.zero {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v4.b8.clamp {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%r0, %r1}];
+    suld.b.2d.b16.zero {%rs0}, [%rd0, {%r0, %r1}];
+    suld.b.2d.b16.clamp {%rs1}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b16.zero {%rs0, %rs1}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b16.clamp {%rs2, %rs3}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v4.b16.zero {%rs0, %rs1, %rs2, %rs3}, [%rd0, {%r0, %r1}];
+    suld.b.2d.b32.zero {%r2}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b32.clamp {%f0, %f1}, [%rd0, {%r0, %r1}];
+    suld.b.2d.v2.b64.clamp {%rd1, %rd2}, [%rd0, {%r0, %r1}];
+    sust.b.2d.b64.zero [%rd0, {%r0, %r1}], {%rd1};
+    sust.b.2d.b64.trap [%rd0, {%r0, %r1}], %rd2;
+    ret;
+}
+"#))
+
+    cases.push(kcase("cvta_local_and_assertfail", r#"
+.version 7.8
+.target sm_80
+.address_size 64
+.extern .func __assertfail(.param .b64 a0, .param .b64 a1, .param .b32 a2, .param .b64 a3, .param .b64 a4);
+.global .align 2 .b8 $str[4] = {48, 0, 0, 0};
+.func (.reg .u32 %rv) check_and_read(.param .b64 p) {
+    .local .align 4 .b8 scratch[16];
+    .reg .pred %p0;
+    .reg .u64 %rd<3>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [p];
+    setp.eq.u64 %p0, %rd0, 0;
+    @!%p0 bra OK;
+    call.uni __assertfail, (0, 0, 12, 0, 2);
+OK:
+    cvta.to.local.u64 %rd1, %rd0;
+    ld.local.u32 %r0, [%rd1+4];
+    ld.u32 %r1, [%rd0];
+    st.local.u32 [scratch], %r0;
+    add.u32 %rv, %r0, %r1;
+    ret;
+}
+.visible .entry test_loc_assert(.param .u64 out_p) {
+    .local .align 16 .b8 depot[32];
+    .reg .b64 %SP;
+    .reg .b64 %SPL;
+    .reg .pred %pe;
+    .reg .u64 %rd<3>;
+    .reg .u32 %r0;
+    mov.u64 %SPL, depot;
+    cvta.local.u64 %SP, %SPL;
+    st.local.u32 [%SPL+4], 11;
+    st.u32 [%SP], 22;
+    call.uni (%r0), check_and_read, (%SP);
+    setp.eq.u32 %pe, %r0, 33;
+    @%pe bra DONE;
+    mov.u64 %rd1, $str;
+    cvta.global.u64 %rd2, %rd1;
+    {
+        .param .b64 p0;
+        st.param.b64 [p0+0], %rd2;
+        call.uni __assertfail, (p0, p0, 28, 0, 2);
+    }
+DONE:
+    ld.param.u64 %rd0, [out_p];
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+"#))
+
     cases.push(kcase("dyn_smem_aliasing", r#"
 .version 8.3
 .target sm_89
@@ -764,7 +841,7 @@ test "live xcrun metal -std=metal4.0 compiles every translated kernel" {
         }
         let cases = build_live_kernel_cases()
         let total = cases.len()
-        assert total == 25u64
+        assert total == 27u64
         let compiled: u64 = 0u64
         let failures: Vec<str> = []
         for c in cases {

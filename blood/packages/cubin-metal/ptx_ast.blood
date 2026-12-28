@@ -328,11 +328,48 @@ priv fn shared_layout_map_for_func(s: SharedLayout, fname: str) -> Map<str, u64>
     m
 }
 
+priv struct LocalLayout {
+    entry_offsets: Map<str, u64>
+    fn_offsets: Map<str, Map<str, u64>>
+    total_bytes: u64
+}
+
+priv fn local_layout_empty() -> LocalLayout {
+    LocalLayout { entry_offsets: Map.new(), fn_offsets: Map.new(), total_bytes: 0u64 }
+}
+
+priv fn local_layout_add_entry(mut l: LocalLayout, d: MemDecl) {
+    if l.entry_offsets.contains(d.name) {
+        return
+    }
+    let a = if d.align == 0u64 { 1u64 } else { d.align }
+    let off = align_up(l.total_bytes, a)
+    l.entry_offsets.insert(d.name.clone(), off)
+    l.total_bytes = off + d.bytes
+}
+
+priv fn local_layout_add_func(mut l: LocalLayout, fname: str, d: MemDecl) {
+    let fm = l.fn_offsets.get_cloned(fname) ?? Map.new()
+    if fm.contains(d.name) {
+        return
+    }
+    let a = if d.align == 0u64 { 1u64 } else { d.align }
+    let off = align_up(l.total_bytes, a)
+    fm.insert(d.name.clone(), off)
+    l.total_bytes = off + d.bytes
+    l.fn_offsets.insert(fname.clone(), move fm)
+}
+
+priv fn local_layout_map_for_func(l: LocalLayout, fname: str) -> Map<str, u64> {
+    l.fn_offsets.get_cloned(fname) ?? Map.new()
+}
+
 @derive(Eq, Show)
 priv struct LibdeviceBuiltin {
     rets: Vec<ParamSpec>
     args: Vec<ParamSpec>
     body_msl: str
+    is_trap: bool
 }
 
 @derive(Eq, Show)
@@ -347,6 +384,7 @@ priv struct Reachable {
 priv struct KernelEnv {
     shared_in_device: bool
     kernel_has_shared: bool
+    kernel_uses_shared_lmem: bool
     kernel_uses_dyn_smem_size: bool
     kernel_uses_func_exit: bool
     use_nax_mma: bool
@@ -430,6 +468,7 @@ priv struct EmitCtx {
     mma_tg_halves: u64
     func_ret_regs: Vec<str>
     uses_spl: bool
+    uses_ptx_sp: bool
     scopes: Vec<Map<str, RegEntry>>
     param_scopes: Vec<Map<str, LocalParam>>
     tmp_id: u64
@@ -458,6 +497,7 @@ priv fn emit_ctx_new(
         mma_tg_halves: 0u64
         func_ret_regs: []
         uses_spl: false
+        uses_ptx_sp: false
         scopes: move sc
         param_scopes: move psc
         tmp_id: 0u64

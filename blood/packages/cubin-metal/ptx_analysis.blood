@@ -15,7 +15,7 @@ priv fn mk_spec(name: str, ty: ValTy) -> ParamSpec {
 }
 
 priv fn ld_bi1(rt: ValTy, at: ValTy, body: str) -> LibdeviceBuiltin {
-    LibdeviceBuiltin { rets: [mk_spec("r", rt)], args: [mk_spec("a", at)], body_msl: body.clone() }
+    LibdeviceBuiltin { rets: [mk_spec("r", rt)], args: [mk_spec("a", at)], body_msl: body.clone(), is_trap: false }
 }
 
 priv fn ld_bi2(rt: ValTy, a: ValTy, b: ValTy, body: str) -> LibdeviceBuiltin {
@@ -23,6 +23,7 @@ priv fn ld_bi2(rt: ValTy, a: ValTy, b: ValTy, body: str) -> LibdeviceBuiltin {
         rets: [mk_spec("r", rt)]
         args: [mk_spec("a", a), mk_spec("b", b)]
         body_msl: body.clone()
+        is_trap: false
     }
 }
 
@@ -31,6 +32,7 @@ priv fn ld_bi3(rt: ValTy, a: ValTy, b: ValTy, c: ValTy, body: str) -> LibdeviceB
         rets: [mk_spec("r", rt)]
         args: [mk_spec("a", a), mk_spec("b", b), mk_spec("c", c)]
         body_msl: body.clone()
+        is_trap: false
     }
 }
 
@@ -94,6 +96,20 @@ priv fn lookup_libdevice(name: str) -> Option<LibdeviceBuiltin> {
         "__nv_umul24" => ld_bi2(.U32, .U32, .U32, "((a & 0xffffffu) * (b & 0xffffffu))")
         "__nv_sad" => ld_bi3(.U32, .S32, .S32, .U32, "(uint32_t(metal::absdiff(a, b)) + c)")
         "__nv_usad" => ld_bi3(.U32, .U32, .U32, .U32, "(metal::absdiff(a, b) + c)")
+        // CUDA device-side assertion runtime hook: terminates the asserting
+        // thread via the same `_exited = true; return;` path as PTX `trap`.
+        "__assertfail" => LibdeviceBuiltin {
+            rets: []
+            args: [
+                mk_spec("message", .U64),
+                mk_spec("file", .U64),
+                mk_spec("line", .U32),
+                mk_spec("function", .U64),
+                mk_spec("char_size", .U64),
+            ]
+            body_msl: ""
+            is_trap: true
+        }
         _ => return .None
     }
     .Some(move bi)
@@ -355,6 +371,28 @@ priv fn ast_has_exit(stmts: [Stmt]) -> bool {
     false
 }
 
+priv fn ast_has_local_cvta(stmts: [Stmt]) -> bool {
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                if (try split_pred(text)) is .Ok((_, body)) {
+                    let (op, _) = split_opcode(body)
+                    if op.starts_with("cvta.") && op.contains(".local.") {
+                        return true
+                    }
+                }
+            }
+            .Block { items } => {
+                if ast_has_local_cvta(items.view_of()) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 priv struct TarjanState {
     index: u64
     indices: Map<str, u64>
@@ -489,11 +527,152 @@ priv fn pack_referenced_consts(
     (move offsets, move buf)
 }
 
-priv fn collect_flat_instrs(stmts: [Stmt], mut out: Vec<str>) {
+priv fn is_assertfail_call_instr(op: str, args: [str]) -> bool {
+    if op != "call" && !op.starts_with("call.") {
+        return false
+    }
+    if (try parse_call_operands(args)) is .Ok((ret_raw, target, _, _)) {
+        return target == "__assertfail" && ret_raw.trim().is_empty()
+    }
+    false
+}
+
+priv fn st_param_target_sym(op: str, args: [str]) -> Option<str> {
+    if !op.starts_with("st.param.") || args.len() != 2u64 {
+        return .None
+    }
+    let a0 = args[0u64].trim()
+    let .Some(after_l) = strip_prefix_str(a0, "[") else {
+        return .None
+    }
+    let .Some(inner_raw) = strip_suffix_str(after_l, "]") else {
+        return .None
+    }
+    let inner = inner_raw.trim()
+    match split_sym_offset(inner) {
+        .Some((sym, _)) => .Some(move sym)
+        .None => .Some(move inner)
+    }
+}
+
+priv fn stmts_mention_sym(stmts: [Stmt], sym: str, empty: Set<str>) -> bool {
     for st in stmts {
         match st {
-            .Instr { text } => out.push(text.clone())
-            .Block { items } => collect_flat_instrs(items.view_of(), mut out)
+            .Instr { text } => {
+                if expr_mentions_sym_or_taint(text, sym, empty) {
+                    return true
+                }
+            }
+            .Directive { text } => {
+                if expr_mentions_sym_or_taint(text, sym, empty) {
+                    return true
+                }
+            }
+            .Block { items } => {
+                if stmts_mention_sym(items.view_of(), sym, empty) {
+                    return true
+                }
+            }
+            .Label { .. } => {}
+        }
+    }
+    false
+}
+
+/// Flatten instructions for read-only `.global` escape analysis, omitting
+/// calls to the terminating trap builtin `__assertfail` and `st.param` stores
+/// into block-local `.param` slots whose sole consumer is `__assertfail`.
+priv fn collect_ro_check_instrs(stmts: [Stmt], mut out: Vec<str>) {
+    let has_assert = for st in stmts {
+        if st is .Instr { text } {
+            if (try split_pred(text)) is .Ok((_, body)) {
+                let (op, rest) = split_opcode(body)
+                if op == "call" || op.starts_with("call.") {
+                    let args = split_top_level_trimmed(rest, ',')
+                    if is_assertfail_call_instr(op, args.view_of()) {
+                        break true
+                    }
+                }
+            }
+        }
+    } else {
+        false
+    }
+    let assert_only_params: Set<str> = Set.new()
+    if has_assert {
+        let local_params: Vec<str> = []
+        for st in stmts {
+            if st is .Directive { text } {
+                let t = text.trim()
+                if t.starts_with(".param ") || t.starts_with(".param\t") {
+                    if (try parse_single_param(t, false, false, 0u64)) is .Ok(spec) {
+                        if !spec.name.is_empty() && !local_params.contains(spec.name) {
+                            local_params.push(move spec.name)
+                        }
+                    }
+                }
+            }
+        }
+        let empty: Set<str> = Set.new()
+        for p in local_params {
+            let ok = true
+            let used_in_assert = false
+            for st in stmts {
+                match st {
+                    .Block { items } => {
+                        if stmts_mention_sym(items.view_of(), p, empty) {
+                            ok = false
+                            break
+                        }
+                    }
+                    .Instr { text } => {
+                        if !expr_mentions_sym_or_taint(text, p, empty) {
+                            continue
+                        }
+                        let .Ok((_, body)) = (try split_pred(text)) else {
+                            ok = false
+                            break
+                        }
+                        let (op, rest) = split_opcode(body)
+                        let args = split_top_level_trimmed(rest, ',')
+                        if st_param_target_sym(op, args.view_of()) is .Some(sym) {
+                            if sym == p && !expr_mentions_sym_or_taint(args[1u64], p, empty) {
+                                continue
+                            }
+                        }
+                        if is_assertfail_call_instr(op, args.view_of()) {
+                            used_in_assert = true
+                            continue
+                        }
+                        ok = false
+                        break
+                    }
+                    _ => {}
+                }
+            }
+            if ok && used_in_assert {
+                let _ = assert_only_params.insert(p.clone())
+            }
+        }
+    }
+    for st in stmts {
+        match st {
+            .Instr { text } => {
+                if (try split_pred(text)) is .Ok((_, body)) {
+                    let (op, rest) = split_opcode(body)
+                    let args = split_top_level_trimmed(rest, ',')
+                    if is_assertfail_call_instr(op, args.view_of()) {
+                        continue
+                    }
+                    if st_param_target_sym(op, args.view_of()) is .Some(sym) {
+                        if assert_only_params.contains(sym) {
+                            continue
+                        }
+                    }
+                }
+                out.push(text.clone())
+            }
+            .Block { items } => collect_ro_check_instrs(items.view_of(), mut out)
             _ => {}
         }
     }
@@ -559,7 +738,7 @@ priv fn pack_ro_globals(
         }
     }
     let instrs: Vec<str> = []
-    collect_flat_instrs(entry_ast, mut instrs)
+    collect_ro_check_instrs(entry_ast, mut instrs)
 
     let offsets: Map<str, u64> = Map.new()
     let buf: Vec<u8> = []

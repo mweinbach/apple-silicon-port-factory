@@ -149,6 +149,7 @@ priv fn combine_bool_op(bo: str, lhs: str, rhs: str) -> str {
 
 priv struct MemMods {
     space: MemSpace
+    is_generic: bool
     vec_n: u64
     volatile: bool
     fence_scope: Option<str>
@@ -157,6 +158,7 @@ priv struct MemMods {
 
 priv fn parse_mem_mods(mods: [str], op: str) -> MemMods fails { CubinError } {
     let space: MemSpace = .Global
+    let is_generic = true
     let vec_n: u64 = 1u64
     let volatile = false
     let ordered = false
@@ -165,11 +167,11 @@ priv fn parse_mem_mods(mods: [str], op: str) -> MemMods fails { CubinError } {
     let ty_opt: Option<ValTy> = .None
     for m in mods {
         match m {
-            "global" => space = .Global
-            "shared" => space = .Shared
-            "local" => space = .Local
-            "param" => space = .Param
-            "const" => space = .Const
+            "global" => { space = .Global; is_generic = false }
+            "shared" => { space = .Shared; is_generic = false }
+            "local" => { space = .Local; is_generic = false }
+            "param" => { space = .Param; is_generic = false }
+            "const" => { space = .Const; is_generic = false }
             "volatile" => volatile = true
             "v2" => vec_n = 2u64
             "v4" => vec_n = 4u64
@@ -216,7 +218,7 @@ priv fn parse_mem_mods(mods: [str], op: str) -> MemMods fails { CubinError } {
     let .Some(ty) = ty_opt else {
         fail err_malformed("missing memory type in $op.${format_mods(mods)}")
     }
-    MemMods { space, vec_n, volatile, fence_scope: move fence_scope, ty }
+    MemMods { space, is_generic, vec_n, volatile, fence_scope: move fence_scope, ty }
 }
 
 priv fn lower_instr(
@@ -376,19 +378,45 @@ priv fn lower_mov(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) ->
     write_val(mut ctx, dst, ty, sv)?
 }
 
+priv fn is_non_local_sym_op(ctx: EmitCtx, op: str) -> bool {
+    let t = op.trim()
+    let sym = match split_sym_offset(t) {
+        .Some((s, _)) => s
+        .None => t
+    }
+    !ctx.local.contains(sym) && (ctx.shared.contains(sym) || ctx.params.contains(sym))
+}
+
 priv fn lower_cvta(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> str fails { CubinError } {
-    let ok = (mods.len() == 2u64 && mods[0u64] == "global" && (mods[1u64] == "u32" || mods[1u64] == "u64"))
+    let is_global = (mods.len() == 2u64 && mods[0u64] == "global" && (mods[1u64] == "u32" || mods[1u64] == "u64"))
         || (mods.len() == 3u64 && mods[0u64] == "to" && mods[1u64] == "global" && (mods[2u64] == "u32" || mods[2u64] == "u64"))
-    if !ok {
+    let is_local_to_gen = mods.len() == 2u64 && mods[0u64] == "local" && mods[1u64] == "u64"
+    let is_gen_to_local = mods.len() == 3u64 && mods[0u64] == "to" && mods[1u64] == "local" && mods[2u64] == "u64"
+    if !is_global && !is_local_to_gen && !is_gen_to_local {
         fail err_unsup("unsupported cvta address space/modifiers ${format_mods(mods)}")
     }
     let src_op = arg_at(args, 1u64, "cvta")?
     if is_const_sym_op(ctx, env, src_op) {
         fail err_unsup("cvta on module-scope .const variable is not supported")
     }
+    if is_local_to_gen && is_non_local_sym_op(ctx, src_op) {
+        fail err_unsup("cvta.local on non-local symbol is not supported")
+    }
+    if (is_local_to_gen || is_gen_to_local) && !env.kernel_uses_shared_lmem {
+        fail err_unsup("cvta.local requires unified thread-local storage")
+    }
     let ty = last_ty(mods, "cvta")?
     let sv = read_val(mut ctx, env, src_op, ty)?
-    write_val(mut ctx, arg_at(args, 0u64, "cvta")?, ty, sv)?
+    let out = if is_local_to_gen {
+        // Tag 64-bit local offsets with high byte 0xff (disjoint from canonical
+        // Apple Silicon device GPU VAs and NULL) while preserving pointer math.
+        "(uint64_t($sv) + 0xff00000000000000ull)"
+    } else if is_gen_to_local {
+        "(uint64_t($sv) - 0xff00000000000000ull)"
+    } else {
+        move sv
+    }
+    write_val(mut ctx, arg_at(args, 0u64, "cvta")?, ty, out)?
 }
 
 priv fn mods_end_with2(mods: [str], a: str, b: str) -> bool {
@@ -656,6 +684,10 @@ priv fn lower_ld(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> 
         let vt = ctx_next_tmp(mut ctx, "lv")
         let off = k * esz
         let load_expr = match eff_space {
+            .Global if mm.is_generic && env.kernel_uses_shared_lmem => {
+                let dv = if mm.volatile { "volatile device const" } else { "device const" }
+                "((($at + ${off}ull) >> 56u) == 0xffu ? *(thread const $mt*)($lmem + (uint32_t($at) + ${off}u)) : *($dv $mt*)(uintptr_t)($at + ${off}ull))"
+            }
             .Global if mm.volatile => "*(volatile device const $mt*)(uintptr_t)($at + ${off}ull)"
             .Global => "*(device const $mt*)(uintptr_t)($at + ${off}ull)"
             .Shared if mm.volatile => "*(volatile $sm_sp $mt*)(_smem + ($at + ${off}u))"
@@ -724,6 +756,10 @@ priv fn lower_st(mut ctx: EmitCtx, env: KernelEnv, mods: [str], args: [str]) -> 
         let sv = read_val(mut ctx, env, srcs[k], mm.ty)?
         let off = k * esz
         match mm.space {
+            .Global if mm.is_generic && env.kernel_uses_shared_lmem => {
+                let dv = if mm.volatile { "volatile device" } else { "device" }
+                out.push("if ((($at + ${off}ull) >> 56u) == 0xffu) { *(thread $mt*)($lmem + (uint32_t($at) + ${off}u)) = $sv; } else { *($dv $mt*)(uintptr_t)($at + ${off}ull) = $sv; } ")
+            }
             .Global if mm.volatile => out.push("*(volatile device $mt*)(uintptr_t)($at + ${off}ull) = $sv; ")
             .Global => out.push("*(device $mt*)(uintptr_t)($at + ${off}ull) = $sv; ")
             .Shared if mm.volatile => out.push("*(volatile $sm_sp $mt*)(_smem + ($at + ${off}u)) = $sv; ")

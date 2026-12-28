@@ -573,9 +573,14 @@ priv fn read_special(mut ctx: EmitCtx, s: str) -> Option<(str, RegKind)> {
             }
             .Some((move expr, .U32))
         }
-        "%SPL" | "%SP" => {
+        "%SPL" => {
             ctx.uses_spl = true
             let nm = if ctx.cur_scc.is_some() { "_fr._spl" } else { "_spl" }
+            .Some((nm, .U64))
+        }
+        "%SP" => {
+            ctx.uses_ptx_sp = true
+            let nm = if ctx.cur_scc.is_some() { "_fr._ptx_sp" } else { "_ptx_sp" }
             .Some((nm, .U64))
         }
         _ => .None
@@ -649,9 +654,14 @@ priv fn write_val(mut ctx: EmitCtx, raw: str, ty: ValTy, expr: str) -> str fails
     if s == "_" {
         return "(void)($expr);"
     }
-    if s == "%SPL" || s == "%SP" {
+    if s == "%SPL" {
         ctx.uses_spl = true
         let nm = if ctx.cur_scc.is_some() { "_fr._spl" } else { "_spl" }
+        return "$nm = ${cast_val_to_reg(expr, ty, .U64)};"
+    }
+    if s == "%SP" {
+        ctx.uses_ptx_sp = true
+        let nm = if ctx.cur_scc.is_some() { "_fr._ptx_sp" } else { "_ptx_sp" }
         return "$nm = ${cast_val_to_reg(expr, ty, .U64)};"
     }
     let .Some(re) = ctx_lookup_reg(ctx, s) else {

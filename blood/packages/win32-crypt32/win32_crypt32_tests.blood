@@ -1431,3 +1431,130 @@ test "CertCompareIntegerBlob sign extension and additive dispatch slot 48" {
         assert cert_compare_integer_blob(b1, b2) == WIN32_FALSE
     }
 }
+
+test "crypt decode object ex decodes CNG_RSA_PUBLIC_KEY_BLOB (0x48)" {
+    provide { port_guest_mem.GuestMemSys, Crypt32AppleFfi, win32_bcrypt.BcryptAppleFfi, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base = alloc_scratch()
+        assert base != 0
+        let state = Crypt32State.new()
+        defer {
+            state.destroy()
+            free_scratch(base)
+        }
+        assert CNG_RSA_PUBLIC_KEY_BLOB == 0x48u64
+
+        // Synthetic DER RSAPublicKey: modulus with leading 0x00 sign byte (8-byte value), e = 65537.
+        let der_8: [u8; 18] = [
+            0x30u8, 0x10u8,
+            0x02u8, 0x09u8, 0x00u8, 0xC1u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+            0x02u8, 0x03u8, 0x01u8, 0x00u8, 0x01u8,
+        ]
+        let der_va = base + 0x11
+        let cb_va = base + 0x83
+        let out_va = base + 0x103 // intentionally unaligned
+        let rsp = base + 0x400
+        assert guest_write_exact(der_va, der_8)
+        let enc_both: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING
+        assert enc_both == 0x0001_0001u32
+
+        // 1. Size query (pvStructInfo == NULL) -> TRUE, needed = 24 + 3 + 8 = 35.
+        assert guest_write_u32(cb_va, 0u32)
+        assert crypt_decode_object_ex(mut state, enc_both, 0x48u64, der_va, 18u32, 0u32, 0u64, 0u64, cb_va) == WIN32_TRUE
+        assert guest_read_u32(cb_va) == .Some(35u32)
+
+        // 2. Undersized buffer -> FALSE, ERROR_MORE_DATA, required size preserved.
+        assert guest_write_u32(cb_va, 34u32)
+        assert crypt_decode_object_ex(mut state, enc_both, 0x48u64, der_va, 18u32, 0u32, 0u64, out_va, cb_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_MORE_DATA
+        assert guest_read_u32(cb_va) == .Some(35u32)
+
+        // 3. Exact unaligned decode via Win64 CryptDecodeObjectEx dispatch (0x10001, 0x48).
+        assert guest_write_u32(cb_va, 35u32)
+        assert guest_write_u64(rsp + 0x20, 0u64) // dwFlags
+        assert guest_write_u64(rsp + 0x28, 0u64) // pDecodePara
+        assert guest_write_u64(rsp + 0x30, out_va)
+        assert guest_write_u64(rsp + 0x38, cb_va)
+        let dres = dispatch_crypt32_by_name(
+            mut state,
+            "CryptDecodeObjectEx",
+            Win64Args.new(enc_both.to_u64(), 0x48u64, der_va, 18u64, rsp),
+        )
+        assert dres == .Some(1u64)
+        assert guest_read_u32(cb_va) == .Some(35u32)
+        assert guest_read_u32(out_va + 0x00) == .Some(0x3141_5352u32) // "RSA1"
+        assert guest_read_u32(out_va + 0x04) == .Some(64u32)          // BitLength
+        assert guest_read_u32(out_va + 0x08) == .Some(3u32)           // cbPublicExp
+        assert guest_read_u32(out_va + 0x0C) == .Some(8u32)           // cbModulus
+        assert guest_read_u32(out_va + 0x10) == .Some(0u32)           // cbPrime1
+        assert guest_read_u32(out_va + 0x14) == .Some(0u32)           // cbPrime2
+        let tail = Vec.zeroed_u8(11)
+        assert guest_read_exact(out_va + 0x18, mut tail.view_of_mut())
+        let want_tail: [u8; 11] = [0x01u8, 0x00u8, 0x01u8, 0xC1u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+        assert tail == make_vec(want_tail)
+
+        // 4. CRYPT_DECODE_ALLOC_FLAG allocates via Crypt32State heap and frees cleanly.
+        let pp_va = base + 0x203
+        assert guest_write_u32(cb_va, 0u32)
+        assert crypt_decode_object_ex(mut state, enc_both, CNG_RSA_PUBLIC_KEY_BLOB, der_va, 18u32, CRYPT_DECODE_ALLOC_FLAG, 0u64, pp_va, cb_va) == WIN32_TRUE
+        let alloc_va = guest_read_u64(pp_va) ?? 0u64
+        assert alloc_va != 0u64 && state.is_local_buffer(alloc_va)
+        assert guest_read_u32(cb_va) == .Some(35u32)
+        assert guest_read_u32(alloc_va) == .Some(0x3141_5352u32)
+        assert guest_read_u8(alloc_va + 0x18) == .Some(0x01u8)
+        assert guest_read_u8(alloc_va + 0x1B) == .Some(0xC1u8)
+        assert state.local_free(alloc_va)
+
+        // 5. Realistic 3072-bit (384-byte) modulus with long-form DER lengths (matching authenticode certs) + >4-byte exponent.
+        let big_m = std.bytes.Bytes.with_capacity(385)
+        big_m.push_byte(0x00u8)
+        for i in 0u64..384u64 {
+            big_m.push_byte(if i == 0u64 { 0x9Au8 } else { ((i * 37u64) & 0xFFu64).to_u8() })
+        }
+        let big_e: [u8; 5] = [0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+        let big_body = std.bytes.Bytes.new()
+        let m_tlv = der_wrap(TAG_INTEGER, big_m.view_of())
+        let e_tlv = der_wrap(TAG_INTEGER, big_e)
+        big_body.push_bytes(m_tlv.view_of())
+        big_body.push_bytes(e_tlv.view_of())
+        let big_der = der_wrap(TAG_SEQUENCE, big_body.view_of())
+        let big_va = base + 0x500
+        let big_out = base + 0x800
+        assert guest_write_exact(big_va, big_der.view_of())
+        assert guest_write_u32(cb_va, 512u32)
+        assert crypt_decode_object(mut state, enc_both, CNG_RSA_PUBLIC_KEY_BLOB, big_va, big_der.len().to_u32(), 0u32, big_out, cb_va) == WIN32_TRUE
+        assert guest_read_u32(cb_va) == .Some(413u32) // 24 + 5 + 384
+        assert guest_read_u32(big_out + 0x04) == .Some(3072u32)
+        assert guest_read_u32(big_out + 0x08) == .Some(5u32)
+        assert guest_read_u32(big_out + 0x0C) == .Some(384u32)
+        assert guest_read_u8(big_out + 24u64 + 5u64) == .Some(0x9Au8)
+
+        // 6. Malformed DER inputs fail honestly without faking success.
+        let bad_tag: [u8; 4] = [0x04u8, 0x02u8, 0x01u8, 0x02u8]
+        let neg_mod: [u8; 8] = [0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x80u8, 0x02u8, 0x01u8, 0x03u8]
+        let neg_exp: [u8; 8] = [0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x7Fu8, 0x02u8, 0x01u8, 0x81u8]
+        let extra_field: [u8; 11] = [0x30u8, 0x09u8, 0x02u8, 0x01u8, 0x03u8, 0x02u8, 0x01u8, 0x05u8, 0x02u8, 0x01u8, 0x07u8]
+        let empty_int: [u8; 7] = [0x30u8, 0x05u8, 0x02u8, 0x00u8, 0x02u8, 0x01u8, 0x03u8]
+        let trunc: [u8; 6] = [0x30u8, 0x10u8, 0x02u8, 0x09u8, 0x00u8, 0xC1u8]
+        let bad_va = base + 0xB00
+        assert guest_write_exact(bad_va, bad_tag)
+        assert crypt_decode_object_ex(mut state, enc_both, 0x48u64, bad_va, 4u32, 0u32, 0u64, 0u64, cb_va) == WIN32_FALSE
+        assert get_last_error() == CRYPT_E_ASN1_BADTAG
+        assert guest_write_exact(bad_va, neg_mod)
+        assert crypt_decode_object_ex(mut state, enc_both, 0x48u64, bad_va, 8u32, 0u32, 0u64, 0u64, cb_va) == WIN32_FALSE
+        assert get_last_error() == CRYPT_E_ASN1_BADTAG
+        assert guest_write_exact(bad_va, neg_exp)
+        assert crypt_decode_object_ex(mut state, enc_both, 0x48u64, bad_va, 8u32, 0u32, 0u64, 0u64, cb_va) == WIN32_FALSE
+        assert get_last_error() == CRYPT_E_ASN1_BADTAG
+        assert guest_write_exact(bad_va, extra_field)
+        assert crypt_decode_object_ex(mut state, enc_both, 0x48u64, bad_va, 11u32, 0u32, 0u64, 0u64, cb_va) == WIN32_FALSE
+        assert get_last_error() == CRYPT_E_ASN1_BADTAG
+        assert guest_write_exact(bad_va, empty_int)
+        assert crypt_decode_object_ex(mut state, enc_both, 0x48u64, bad_va, 7u32, 0u32, 0u64, 0u64, cb_va) == WIN32_FALSE
+        assert get_last_error() == CRYPT_E_ASN1_EOD
+        assert guest_write_exact(bad_va, trunc)
+        assert crypt_decode_object_ex(mut state, enc_both, 0x48u64, bad_va, 6u32, 0u32, 0u64, 0u64, cb_va) == WIN32_FALSE
+        assert get_last_error() == CRYPT_E_ASN1_EOD
+        assert crypt_decode_object(mut state, enc_both, 0x48u64, der_va, 18u32, CRYPT_DECODE_ALLOC_FLAG, pp_va, cb_va) == WIN32_FALSE
+        assert get_last_error() == ERROR_INVALID_PARAMETER
+    }
+}

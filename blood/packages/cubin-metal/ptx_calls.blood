@@ -8,6 +8,9 @@ priv fn append_env_sig_params(mut out: str, env: KernelEnv) {
         let sp = if env.shared_in_device { "device" } else { "threadgroup" }
         out.push(",\n    $sp uchar* _smem")
     }
+    if env.kernel_uses_shared_lmem {
+        out.push(",\n    thread uchar* _lmem")
+    }
     if env.kernel_uses_dyn_smem_size {
         out.push(",\n    uint32_t _dyn_smem_size")
     }
@@ -23,6 +26,9 @@ priv fn append_env_sig_params(mut out: str, env: KernelEnv) {
 priv fn append_env_call_args(mut out: str, env: KernelEnv) {
     if env.kernel_has_shared {
         out.push(", _smem")
+    }
+    if env.kernel_uses_shared_lmem {
+        out.push(", _lmem")
     }
     if env.kernel_uses_dyn_smem_size {
         out.push(", _dyn_smem_size")
@@ -50,9 +56,20 @@ priv fn emit_libdevice_helper(bi: LibdeviceBuiltin, sig: FuncSig, env: KernelEnv
     }
     out.push("\n) {\n    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n")
     if env.kernel_has_shared { out.push("    (void)_smem;\n") }
+    if env.kernel_uses_shared_lmem { out.push("    (void)_lmem;\n") }
     if env.kernel_uses_dyn_smem_size { out.push("    (void)_dyn_smem_size;\n") }
     if env.kernel_uses_func_exit { out.push("    (void)_exited;\n") }
     if env.use_nax_mma { out.push("    (void)_mma_tg;\n") }
+    if bi.is_trap {
+        for k in 0u64..total {
+            out.push("    (void)_fp_$k;\n")
+        }
+        if env.kernel_uses_func_exit {
+            out.push("    _exited = true;\n")
+        }
+        out.push("    return;\n}\n")
+        return out
+    }
     let arg_names: [str; 3] = ["a", "b", "c"]
     for j in 0u64..bi.args.len() {
         let mt = val_ty_msl_type(bi.args[j].elem_ty)
@@ -71,16 +88,21 @@ priv fn lower_func(
     pf: ParsedFunc,
     sig: FuncSig,
     shared_map: Map<str, u64>,
+    local_map: Map<str, u64>,
     layout: SharedLayout,
     protos: Map<str, CallProto>,
     env: KernelEnv,
 ) -> (str, u64) fails { CubinError } {
     let ctx = emit_ctx_new(Map.new(), shared_map, layout, true)
-    let decls: Vec<MemDecl> = []
-    scan_mem_decls(pf.ast.view_of(), mut decls)?
-    for d in decls {
-        if !d.is_shared {
-            ctx_add_local(mut ctx, d)
+    if env.kernel_uses_shared_lmem {
+        ctx.local = local_map.clone()
+    } else {
+        let decls: Vec<MemDecl> = []
+        scan_mem_decls(pf.ast.view_of(), mut decls)?
+        for d in decls {
+            if !d.is_shared {
+                ctx_add_local(mut ctx, d)
+            }
         }
     }
     let reg_inits = ""
@@ -124,18 +146,22 @@ priv fn lower_func(
     out.push(sig_params)
     out.push("\n) {\n    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp;\n")
     if env.kernel_has_shared { out.push("    (void)_smem;\n") }
+    if env.kernel_uses_shared_lmem { out.push("    (void)_lmem;\n") }
     if env.kernel_uses_dyn_smem_size { out.push("    (void)_dyn_smem_size;\n") }
     if env.kernel_uses_func_exit { out.push("    (void)_exited;\n") }
     if env.use_nax_mma { out.push("    (void)_mma_tg;\n") }
     for k in 0u64..slot {
         out.push("    (void)_fp_$k;\n")
     }
-    if ctx.local_bytes > 0u64 {
+    if !env.kernel_uses_shared_lmem && ctx.local_bytes > 0u64 {
         let aligned = align_up(ctx.local_bytes, 16u64)
         out.push("    thread uchar _lmem[$aligned] __attribute__((aligned(16)));\n")
     }
     if ctx.uses_spl {
         out.push("    uint64_t _spl = 0ull;\n")
+    }
+    if ctx.uses_ptx_sp {
+        out.push("    uint64_t _ptx_sp = 0ull;\n")
     }
     out.push(reg_inits)
     out.push(fn_decls)
@@ -255,6 +281,10 @@ priv fn lower_recursive_scc(
             hdr_fields.push("    uint64_t _spl;\n")
             est += 8u64
         }
+        if ctx.uses_ptx_sp {
+            hdr_fields.push("    uint64_t _ptx_sp;\n")
+            est += 8u64
+        }
         est = align_up(est + ctx.frame_bytes_est, 16u64)
         if est < 16u64 { est = 16u64 }
         if est > max_frame_est { max_frame_est = est }
@@ -301,6 +331,7 @@ priv fn lower_recursive_scc(
     out.push(",\n    thread uchar* _scc_out,\n    thread uchar* _scc_in\n) {\n")
     out.push("    (void)_objs; (void)_tid; (void)_ntid; (void)_ctaid; (void)_nctaid; (void)_lane; (void)_warp; (void)_nwarp; (void)_scc_out; (void)_scc_in;\n")
     if env.kernel_has_shared { out.push("    (void)_smem;\n") }
+    if env.kernel_uses_shared_lmem { out.push("    (void)_lmem;\n") }
     if env.kernel_uses_dyn_smem_size { out.push("    (void)_dyn_smem_size;\n") }
     if env.kernel_uses_func_exit { out.push("    (void)_exited;\n") }
     if env.use_nax_mma { out.push("    (void)_mma_tg;\n") }
