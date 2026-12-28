@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 29 Slice S4 tests for `translate_dxbc_legacy_linked`,
+/// `ShaderRequest.allow_linked_or_library`, precompile routing of linked DXBC
+/// stages / pre-tessellation VS / DXIL `lib_6_*` libraries, and honest empty
+/// `lib_6_6` (`C5c`) classification vs genuinely corrupt libraries.
+namespace shader_hub
+
+priv fn w29_push_inst(mut b: Vec<u32>, op_flags: u32, args: [u32]) {
+    let len = (args.len() + 1u64).to_u32()
+    b.push(op_flags | (len << 24u32))
+    for i in 0u64..args.len() {
+        b.push(args[i])
+    }
+}
+
+priv fn w29_row(name: str, idx: u32, sys: u32, ty: u32, reg: u32, mask: u8, rw: u8) -> SigRow {
+    SigRow { name: name.clone(), idx, sys, ty, reg, mask, rw }
+}
+
+priv fn w29_build_dxbc(
+    profile: u32,
+    inputs: [SigRow],
+    outputs: [SigRow],
+    patch: Option<[SigRow]>,
+    body: [u32],
+) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let code = make_shex(profile, body)
+    let isgn = make_signature(inputs)
+    let osgn = make_signature(outputs)
+    let part = if (profile & 0xFFu32) < 0x50u32 { dxbc_core.FOURCC_SHDR } else { dxbc_core.FOURCC_SHEX }
+    let b = dxbc_core.ContainerBuilder.new()
+    b.push(dxbc_core.FOURCC_ISGN, isgn)?
+    b.push(dxbc_core.FOURCC_OSGN, osgn)?
+    if patch is .Some(pc) {
+        b.push(dxbc_core.FOURCC_PCSG, make_signature(pc))?
+    }
+    b.push(part, code)?
+    b.finish()?
+}
+
+priv fn w29_dxbc_vs_no_svpos(with_uav: bool) -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    if with_uav {
+        w29_push_inst(mut b, 156u32 | (1u32 << 11u32), [0x0011_E000u32, 0u32, 0x5555u32])
+    }
+    w29_push_inst(mut b, 95u32, [0x0010_10F2u32, 0u32])
+    w29_push_inst(mut b, 101u32, [0x0010_20F2u32, 0u32])
+    if with_uav {
+        w29_push_inst(mut b, 164u32, [0x0011_E0F2u32, 0u32, 0x0000_4001u32, 0u32, 0x0000_4001u32, 0u32])
+    }
+    w29_push_inst(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0010_1E46u32, 0u32])
+    w29_push_inst(mut b, 62u32, [])
+    w29_build_dxbc(
+        0x0001_0050u32,
+        [w29_row("POSITION", 0u32, 0u32, 3u32, 0u32, 15u8, 15u8)],
+        [w29_row("POSITION", 0u32, 0u32, 3u32, 0u32, 15u8, 0u8)],
+        .None,
+        b.view_of(),
+    )?
+}
+
+priv fn w29_dxbc_vs_empty_outputs() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    w29_build_dxbc(0x0001_0050u32, [], [], .None, [0x0100_003Eu32])?
+}
+
+priv fn w29_dxbc_gs_point() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    w29_push_inst(mut b, 93u32 | (1u32 << 11u32), [])
+    w29_push_inst(mut b, 92u32 | (1u32 << 11u32), [])
+    w29_push_inst(mut b, 95u32, [0x0020_10F2u32, 1u32, 0u32])
+    w29_push_inst(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    w29_push_inst(mut b, 94u32, [1u32])
+    w29_push_inst(mut b, 54u32, [0x0010_20F2u32, 0u32, 0x0020_1E46u32, 0u32, 0u32])
+    w29_push_inst(mut b, 19u32, [])
+    w29_push_inst(mut b, 62u32, [])
+    w29_build_dxbc(
+        0x0002_0050u32,
+        [w29_row("POSITION", 0u32, 0u32, 3u32, 0u32, 15u8, 15u8)],
+        [w29_row("SV_Position", 0u32, 1u32, 3u32, 0u32, 15u8, 0u8)],
+        .None,
+        b.view_of(),
+    )?
+}
+
+priv fn w29_dxbc_hs_quad() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let pcsg: [SigRow; 6] = [
+        w29_row("SV_TessFactor", 0u32, 11u32, 3u32, 0u32, 1u8, 0u8),
+        w29_row("SV_TessFactor", 1u32, 11u32, 3u32, 1u32, 1u8, 0u8),
+        w29_row("SV_TessFactor", 2u32, 11u32, 3u32, 2u32, 1u8, 0u8),
+        w29_row("SV_TessFactor", 3u32, 11u32, 3u32, 3u32, 1u8, 0u8),
+        w29_row("SV_InsideTessFactor", 0u32, 12u32, 3u32, 4u32, 1u8, 0u8),
+        w29_row("SV_InsideTessFactor", 1u32, 12u32, 3u32, 5u32, 1u8, 0u8),
+    ]
+    w29_build_dxbc(
+        0x0003_0050u32,
+        [w29_row("POSITION", 0u32, 0u32, 3u32, 0u32, 15u8, 15u8)],
+        [w29_row("POSITION", 0u32, 0u32, 3u32, 0u32, 15u8, 0u8)],
+        .Some(pcsg),
+        [
+            0x0100_0071u32, 0x0100_2093u32, 0x0100_2094u32, 0x0100_1895u32, 0x0100_0896u32, 0x0100_1897u32,
+            0x0200_0098u32, 0x4080_0000u32,
+            0x0100_0073u32, 0x0200_0099u32, 4u32, 0x0200_005Fu32, 0x0001_7000u32,
+            0x0400_0067u32, 0x0010_2012u32, 0u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 1u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 2u32, 11u32,
+            0x0400_0067u32, 0x0010_2012u32, 3u32, 11u32,
+            0x0400_005Bu32, 0x0010_2012u32, 0u32, 4u32,
+            0x0500_0036u32, 0x0090_2012u32, 0x0001_7000u32, 0x0000_4001u32, 0x4000_0000u32,
+            0x0100_003Eu32,
+            0x0100_0074u32, 0x0300_005Fu32, 0x0011_B012u32, 0u32,
+            0x0400_0067u32, 0x0010_2012u32, 4u32, 12u32,
+            0x0400_0067u32, 0x0010_2012u32, 5u32, 12u32,
+            0x0500_0036u32, 0x0010_2012u32, 4u32, 0x0011_B00Au32, 0u32,
+            0x0500_0036u32, 0x0010_2012u32, 5u32, 0x0011_B00Au32, 0u32,
+            0x0100_003Eu32,
+        ],
+    )?
+}
+
+priv fn w29_dxbc_ds_quad() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let b: Vec<u32> = []
+    b.push(0x0100_2093u32)
+    b.push(0x0100_1895u32)
+    w29_push_inst(mut b, 95u32, [0x0001_C032u32])
+    w29_push_inst(mut b, 95u32, [0x0021_90F2u32, 4u32, 0u32])
+    w29_push_inst(mut b, 103u32, [0x0010_20F2u32, 0u32, 1u32])
+    w29_push_inst(mut b, 50u32, [
+        0x0010_2032u32, 0u32,
+        0x0001_C046u32,
+        0x0000_4002u32, 0x4000_0000u32, 0xC000_0000u32, 0u32, 0u32,
+        0x0021_9E46u32, 0u32, 0u32,
+    ])
+    w29_push_inst(mut b, 54u32, [0x0010_20C2u32, 0u32, 0x0000_4002u32, 0u32, 0u32, 0u32, 0x3F80_0000u32])
+    w29_push_inst(mut b, 62u32, [])
+    let pc: [SigRow; 1] = [w29_row("SV_TessFactor", 0u32, 11u32, 3u32, 0u32, 1u8, 0u8)]
+    w29_build_dxbc(
+        0x0004_0050u32,
+        [w29_row("POSITION", 0u32, 0u32, 3u32, 0u32, 15u8, 15u8)],
+        [w29_row("SV_Position", 0u32, 1u32, 3u32, 0u32, 15u8, 0u8)],
+        .Some(pc),
+        b.view_of(),
+    )?
+}
+
+priv fn w29_str_words(s: str) -> Vec<u64> {
+    let raw: [u8] = s
+    let out: Vec<u64> = Vec.with_capacity(raw.len())
+    for b in raw {
+        out.push(b.to_u64())
+    }
+    out
+}
+
+priv fn w29_build_dxil_lib(
+    rdat_opt: Option<[u8]>,
+    with_paq: bool,
+    with_func_decl: bool,
+    with_global: bool,
+) -> Vec<u8> fails { HubError } {
+    let w = llvm_bitcode.W.with_magic()
+    let bc_res = try {
+        let m = w.enter(2u32, llvm_bitcode.MODULE_BLOCK, 3u32)?
+        w.unabbrev(3u32, 1u64, [1u64])? // MODULE_CODE_VERSION = 1
+        let tb = w.enter(3u32, llvm_bitcode.TYPE_BLOCK_NEW, 4u32)?
+        w.unabbrev(4u32, 1u64, [1u64])? // NUMENTRY = 1
+        w.unabbrev(4u32, 2u64, [])?     // void
+        w.end(4u32, tb)?
+        if with_global {
+            w.unabbrev(3u32, 7u64, [0u64, 0u64, 0u64, 0u64])?
+        }
+        if with_func_decl {
+            w.unabbrev(3u32, 8u64, [0u64, 0u64, 0u64, 0u64])?
+        }
+        if with_paq {
+            let mb = w.enter(3u32, llvm_bitcode.METADATA_BLOCK, 4u32)?
+            w.unabbrev(4u32, 3u64, [])?
+            w.unabbrev(4u32, 4u64, w29_str_words("dx.dxrPayloadAnnotations"))?
+            w.unabbrev(4u32, 10u64, [0u64])?
+            w.end(4u32, mb)?
+        }
+        w.end(3u32, m)?
+    }
+    if bc_res is .Err(_) {
+        fail .InvalidInput { message: "failed to encode synthetic bitcode" }
+    }
+    let bc = w.out
+    while (bc.len() & 3u64) != 0u64 {
+        bc.push(0u8)
+    }
+    let dxil = std.bytes.Bytes.with_capacity(24u64 + bc.len())
+    dxil.push_u32_le(0x0006_0066u32) // ProgramKind.Library (6), SM 6.6
+    dxil.push_u32_le(((24u64 + bc.len()) / 4u64).to_u32())
+    dxil.push_bytes(b"DXIL")
+    dxil.push_u32_le(0x0000_0106u32) // DXIL 1.6
+    dxil.push_u32_le(16u32)
+    dxil.push_u32_le(bc.len().to_u32())
+    dxil.push_bytes(bc.view_of())
+    let dxil_vec = std.bytes.Bytes.into_vec(move dxil)
+    let sfi0: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    try {
+        let cb = dxbc_core.ContainerBuilder.new()
+        cb.push(dxbc_core.FOURCC_SFI0, sfi0)?
+        if rdat_opt is .Some(rdat) {
+            cb.push(dxbc_core.FOURCC_RDAT, rdat)?
+        }
+        cb.push(dxbc_core.FOURCC_DXIL, dxil_vec.view_of())?
+        cb.finish()?
+    } catch {
+        e => fail .InvalidInput { message: e.message() }
+    }
+}
+
+priv fn w29_empty_rdat_24b() -> [u8; 24] {
+    [
+        0x10u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0Cu8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x04u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+priv fn w29_strip_rdat_part4(container_bytes: [u8]) -> Vec<u8> fails { HubError } {
+    let c = try { dxbc_core.Container.parse(container_bytes)? } catch {
+        e => fail .InvalidInput { message: e.message() }
+    }
+    let empty_rdat = w29_empty_rdat_24b()
+    try {
+        let cb = dxbc_core.ContainerBuilder.new()
+        for entry in c.parts {
+            if entry.fourcc == dxbc_core.FOURCC_RDAT {
+                cb.push(dxbc_core.FOURCC_RDAT, empty_rdat)?
+            } else {
+                cb.push(entry.fourcc, c.part_data(entry))?
+            }
+        }
+        cb.finish()?
+    } catch {
+        e => fail .InvalidInput { message: e.message() }
+    }
+}
+
+test "translate_dxbc_legacy_linked covers GS, HS, DS, VS and rejects mismatches" {
+    let gs = w29_dxbc_gs_point()?
+    let gs_tr = translate_dxbc_legacy_linked(ShaderRequest.new(gs))?
+    assert gs_tr.stage == .Geometry
+    assert gs_tr.producer == .NativeDxbc
+    assert gs_tr.format == .DxbcSm45
+    assert gs_tr.entry_point == dxil_stages.GEOMETRY_MESH_ENTRY
+    assert gs_tr.warnings.len() == 1u64
+
+    let gs_tess_req = ShaderRequest.new(gs)
+    gs_tess_req.compile_options.input_topology = .Some(.Patch)
+    let gs_tess_tr = translate_dxbc_legacy_linked(gs_tess_req)?
+    assert gs_tess_tr.entry_point == dxil_stages.TESSELLATION_GEOMETRY_ENTRY
+
+    let hs = w29_dxbc_hs_quad()?
+    let hs_tr = translate_dxbc_legacy_linked(ShaderRequest.new(hs))?
+    assert hs_tr.stage == .Hull
+    assert hs_tr.entry_point == dxil_stages.TESS_OBJECT_ENTRY
+    assert hs_tr.warnings.len() == 1u64
+
+    let ds = w29_dxbc_ds_quad()?
+    let ds_tr = translate_dxbc_legacy_linked(ShaderRequest.new(ds))?
+    assert ds_tr.stage == .Domain
+    assert ds_tr.entry_point == dxil_stages.TESS_DOMAIN_ENTRY
+    assert ds_tr.warnings.len() == 1u64
+
+    let vs = w29_dxbc_vs_no_svpos(false)?
+    let vs_req = ShaderRequest.new(vs)
+    vs_req.expected_stage = .Some(.Vertex)
+    let vs_tr = translate_dxbc_legacy_linked(vs_req)?
+    assert vs_tr.stage == .Vertex
+    assert vs_tr.entry_point == dxil_stages.TESS_VERTEX_ENTRY
+    assert vs_tr.warnings.len() == 1u64
+
+    let vs_gs_req = ShaderRequest.new(vs)
+    vs_gs_req.expected_stage = .Some(.Vertex)
+    vs_gs_req.compile_options.input_topology = .Some(.Triangle)
+    let vs_gs_tr = translate_dxbc_legacy_linked(vs_gs_req)?
+    assert vs_gs_tr.entry_point == dxil_stages.GEOMETRY_OBJECT_ENTRY
+
+    // Reject non-DXBC input, PS/CS stages, stage mismatch, and entry-name mismatch.
+    assert (try translate_dxbc_legacy_linked(ShaderRequest.new(sample_spirv_compute())))
+        is .Err(.InvalidInput { .. })
+    assert (try translate_dxbc_legacy_linked(ShaderRequest.new(sample_dxbc_ps5()?)))
+        is .Err(.UnsupportedShader { producer: .NativeDxbc, .. })
+    assert (try translate_dxbc_legacy_linked(ShaderRequest.new(sample_dxbc_cs5()?)))
+        is .Err(.UnsupportedShader { producer: .NativeDxbc, .. })
+
+    let bad_stage = ShaderRequest.new(hs)
+    bad_stage.expected_stage = .Some(.Domain)
+    assert (try translate_dxbc_legacy_linked(bad_stage)) is .Err(.InvalidInput { .. })
+
+    let bad_name = ShaderRequest.new(ds)
+    bad_name.compile_options.metal_function_name = .Some("wrong_entry")
+    assert (try translate_dxbc_legacy_linked(bad_name))
+        is .Err(.UnsupportedShader { producer: .NativeDxbc, .. })
+
+    let bad_smask = ShaderRequest.new(gs)
+    bad_smask.compile_options.sample_mask = .Some(1u32)
+    assert (try translate_dxbc_legacy_linked(bad_smask))
+        is .Err(.UnsupportedShader { producer: .NativeDxbc, .. })
+}
+
+test "allow_linked_or_library defaults false, isolates keys, and routes linked DXBC and DXIL" {
+    let vs = w29_dxbc_vs_no_svpos(false)?
+    let vs_uav = w29_dxbc_vs_no_svpos(true)?
+    let vs_empty = w29_dxbc_vs_empty_outputs()?
+    let gs = w29_dxbc_gs_point()?
+    let hs = w29_dxbc_hs_quad()?
+    let ds = w29_dxbc_ds_quad()?
+
+    let default_req = ShaderRequest.new(vs)
+    assert !default_req.allow_linked_or_library
+
+    // Cache keys stay distinct between strict (false) and precompile-routed (true) for DXBC/DXIL.
+    let fp = "metal=32023.928|metallib=32023.928"
+    let routed_req = default_req.clone()
+    routed_req.allow_linked_or_library = true
+    assert cache_key_for_producer(default_req, .NativeDxbc, fp)?
+        != cache_key_for_producer(routed_req, .NativeDxbc, fp)?
+    assert cache_key_for_producer(default_req, .NativeDxil, fp)?
+        != cache_key_for_producer(routed_req, .NativeDxil, fp)?
+    // Non-Direct3D producers are unaffected.
+    assert cache_key_for_producer(default_req, .SpirvMsl, fp)?
+        == cache_key_for_producer(routed_req, .SpirvMsl, fp)?
+
+    // Default `allow_linked_or_library = false` rejects HS/DS/GS and pre-tess VS.
+    for blob in [gs.view_of(), hs.view_of(), ds.view_of(), vs.view_of()] {
+        assert (try translate(ShaderRequest.new(blob))) is .Err(.UnsupportedShader { producer: .NativeDxbc, .. })
+        assert (try translate_for_precompile(ShaderRequest.new(blob))) is .Err(.UnsupportedShader { producer: .NativeDxbc, .. })
+    }
+
+    // Opt-in `allow_linked_or_library = true` routes GS/HS/DS and pre-tess VS.
+    let r_gs = ShaderRequest.new(gs)
+    r_gs.allow_linked_or_library = true
+    assert translate_for_precompile(r_gs)?.entry_point == dxil_stages.GEOMETRY_MESH_ENTRY
+    let r_hs = ShaderRequest.new(hs)
+    r_hs.allow_linked_or_library = true
+    assert translate_for_precompile(r_hs)?.entry_point == dxil_stages.TESS_OBJECT_ENTRY
+    let r_ds = ShaderRequest.new(ds)
+    r_ds.allow_linked_or_library = true
+    assert translate_for_precompile(r_ds)?.entry_point == dxil_stages.TESS_DOMAIN_ENTRY
+    let r_vs = ShaderRequest.new(vs)
+    r_vs.allow_linked_or_library = true
+    let tr_vs = translate_for_precompile(r_vs)?
+    assert tr_vs.stage == .Vertex
+    assert tr_vs.entry_point == dxil_stages.TESS_VERTEX_ENTRY
+    assert tr_vs.warnings.len() == 1u64
+
+    // DXBC VS with UAV or 0 outputs remains strictly rejected even when routed.
+    let r_uav = ShaderRequest.new(vs_uav)
+    r_uav.allow_linked_or_library = true
+    assert (try translate_for_precompile(r_uav)) is .Err(.UnsupportedShader { producer: .NativeDxbc, .. })
+    let r_empty = ShaderRequest.new(vs_empty)
+    r_empty.allow_linked_or_library = true
+    assert (try translate_for_precompile(r_empty)) is .Err(.UnsupportedShader { producer: .NativeDxbc, .. })
+
+    provide { std.sys.SystemFs } {
+        // `ray_paq.dxil` stays rejected on default `allow_linked_or_library = false`.
+        let paq = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
+        assert (try translate(ShaderRequest.new(paq))) is .Err(.UnsupportedShader { producer: .NativeDxil, .. })
+        assert (try translate_for_precompile(ShaderRequest.new(paq))) is .Err(.UnsupportedShader { producer: .NativeDxil, .. })
+
+        // `allow_linked_or_library = true` accepts `ray_paq.dxil` with derived RDAT limits.
+        let paq_c = dxbc_core.Container.parse(paq)?
+        let (paq_pay, paq_attr) = library_rdat_limits(paq_c)
+        assert paq_pay == 4u32 && paq_attr == 0u32
+        let r_paq = ShaderRequest.new(paq)
+        r_paq.allow_linked_or_library = true
+        let tr_paq = translate_for_precompile(r_paq)?
+        assert tr_paq.producer == .NativeDxil
+        assert tr_paq.format == .DxilSm6
+        assert tr_paq.stage == .RayGeneration
+        assert tr_paq.entry_point == "pf_dispatch_rays"
+        assert is_dxil_library_reflection(tr_paq.reflection.raw)
+        assert tr_paq.msl.contains("pf_dispatch_rays")
+        let has_rt_warn = for w in tr_paq.warnings {
+            if w.contains("create_raytracing_pipeline is still NotImplemented")
+                && w.contains("max_payload=4 B")
+                && w.contains("max_attr=0 B")
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        assert has_rt_warn
+
+        // Expected stage mismatch rejects DXIL library honestly.
+        let r_paq_bad = ShaderRequest.new(paq)
+        r_paq_bad.allow_linked_or_library = true
+        r_paq_bad.expected_stage = .Some(.Vertex)
+        assert (try translate_for_precompile(r_paq_bad)) is .Err(.InvalidInput { .. })
+
+        // DXIL pre-tessellation VS (`comparison.vs.dxil`) is rejected by default, routed on opt-in.
+        let pre_vs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/tessellation/comparison.vs.dxil")?
+        assert (try translate_for_precompile(ShaderRequest.new(pre_vs)))
+            is .Err(.UnsupportedShader { producer: .NativeDxil, .. })
+        let r_pre_vs = ShaderRequest.new(pre_vs)
+        r_pre_vs.allow_linked_or_library = true
+        let tr_pre_vs = translate_for_precompile(r_pre_vs)?
+        assert tr_pre_vs.stage == .Vertex
+        assert tr_pre_vs.entry_point == dxil_stages.TESS_VERTEX_ENTRY
+        let has_vs_warn = for w in tr_pre_vs.warnings {
+            if w.contains("pre-tessellation Vertex") { break true }
+        } else {
+            false
+        }
+        assert has_vs_warn
+
+        // UAV-writing pre-GS VS (`HeapWrite.dxil`) stays strictly rejected!
+        let heap_write = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/geometry/HeapWrite.dxil")?
+        let r_hw = ShaderRequest.new(heap_write)
+        r_hw.allow_linked_or_library = true
+        assert (try translate_for_precompile(r_hw))
+            is .Err(.UnsupportedShader { producer: .NativeDxil, .. })
+
+        // Non-empty library stripped of RDAT part 4 is genuinely corrupt -> stays InvalidInput.
+        let corrupt_paq = w29_strip_rdat_part4(paq.view_of())?
+        let r_corrupt = ShaderRequest.new(corrupt_paq)
+        r_corrupt.allow_linked_or_library = true
+        assert (try translate_for_precompile(r_corrupt)) is .Err(.InvalidInput { .. })
+    }
+}
+
+test "empty DXIL lib_6_6 maps to exact UnsupportedShader while corrupt libraries stay rejected" {
+    // `parse_ray_record_exceeds` strictly parses caller-local TraceRay/ReportHit limits.
+    assert parse_ray_record_exceeds("block 14 instruction 38: TraceRay payload 24 exceeds 0", "TraceRay payload ", 0u32, 65536u32) == .Some(24u32)
+    assert parse_ray_record_exceeds("ReportHit attributes 8 exceeds 0", "ReportHit attributes ", 0u32, 32u32) == .Some(8u32)
+    assert parse_ray_record_exceeds("ReportHit attributes 36 exceeds 0", "ReportHit attributes ", 0u32, 32u32).is_none()
+    assert parse_ray_record_exceeds("TraceRay payload 24 exceeds 24", "TraceRay payload ", 24u32, 65536u32).is_none()
+    assert parse_ray_record_exceeds("TraceRay payload 24 exceeds 4", "TraceRay payload ", 0u32, 65536u32).is_none()
+    assert parse_ray_record_exceeds("unrelated error", "TraceRay payload ", 0u32, 65536u32).is_none()
+    let empty_rdat = w29_empty_rdat_24b()
+
+    // Case 1: C5c-shaped empty lib_6_6 (without PAQ -> missing RDAT part 4).
+    let empty_lib = w29_build_dxil_lib(.Some(empty_rdat), false, false, false)?
+    let r_empty = ShaderRequest.new(empty_lib)
+    r_empty.allow_linked_or_library = true
+    match (try translate_for_precompile(r_empty)) {
+        .Err(.UnsupportedShader { producer, message }) => {
+            assert producer == .NativeDxil
+            assert message == "empty DXIL library (0 functions, no RDAT function table)"
+        }
+        _ => std.r#test.fail_msg("expected UnsupportedShader with exact empty DXIL library message")
+    }
+
+    // Case 2: C5c-shaped empty lib_6_6 retaining PAQ metadata (hits missing VST block 14).
+    let empty_paq = w29_build_dxil_lib(.Some(empty_rdat), true, false, false)?
+    let r_empty_paq = ShaderRequest.new(empty_paq)
+    r_empty_paq.allow_linked_or_library = true
+    match (try translate_for_precompile(r_empty_paq)) {
+        .Err(.UnsupportedShader { producer, message }) => {
+            assert producer == .NativeDxil
+            assert message == EMPTY_DXIL_LIBRARY_MESSAGE
+        }
+        _ => std.r#test.fail_msg("expected UnsupportedShader for empty lib_6_6 with PAQ")
+    }
+
+    // Case 3: Non-zero string table byte in 24-byte RDAT -> stays InvalidInput.
+    let bad_rdat = w29_empty_rdat_24b()
+    bad_rdat[20] = 0x41u8
+    let non_empty_str = w29_build_dxil_lib(.Some(bad_rdat), false, false, false)?
+    let r_bad_rdat = ShaderRequest.new(non_empty_str)
+    r_bad_rdat.allow_linked_or_library = true
+    assert (try translate_for_precompile(r_bad_rdat)) is .Err(.InvalidInput { .. })
+
+    // Case 4: Extra trailing bytes on 24-byte RDAT -> stays InvalidInput.
+    let long_rdat: Vec<u8> = []
+    for b in empty_rdat {
+        long_rdat.push(b)
+    }
+    for _ in 0u64..4u64 {
+        long_rdat.push(0u8)
+    }
+    let r_long = ShaderRequest.new(w29_build_dxil_lib(.Some(long_rdat.view_of()), false, false, false)?)
+    r_long.allow_linked_or_library = true
+    assert (try translate_for_precompile(r_long)) is .Err(.InvalidInput { .. })
+
+    // Case 5: Missing RDAT part completely -> stays generic unsupported (not empty library).
+    let r_no_rdat = ShaderRequest.new(w29_build_dxil_lib(.None, false, false, false)?)
+    r_no_rdat.allow_linked_or_library = true
+    assert (try translate_for_precompile(r_no_rdat)) is .Err(.UnsupportedShader { message, .. })
+        && message != EMPTY_DXIL_LIBRARY_MESSAGE
+
+    // Case 6: Module carrying a FUNCTION record (8) or GLOBALVAR record (7) -> stays InvalidInput.
+    let r_fn = ShaderRequest.new(w29_build_dxil_lib(.Some(empty_rdat), false, true, false)?)
+    r_fn.allow_linked_or_library = true
+    assert (try translate_for_precompile(r_fn)) is .Err(.InvalidInput { .. })
+
+    let r_gv = ShaderRequest.new(w29_build_dxil_lib(.Some(empty_rdat), false, false, true)?)
+    r_gv.allow_linked_or_library = true
+    assert (try translate_for_precompile(r_gv)) is .Err(.InvalidInput { .. })
+}
+
+test "live metal4 precompile compiles ray_paq and linked DXBC/DXIL stages to metallib" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let require_metal = std.sys.Env.var_non_empty("DXIL_REQUIRE_METAL") is .Some(v) && v != "0"
+        let tc = match (try discover_toolchain()) {
+            .Ok(t) => t
+            .Err(_) => {
+                if require_metal {
+                    std.r#test.fail_msg("DXIL_REQUIRE_METAL=1 but Metal toolchain unavailable")
+                }
+                return
+            }
+        }
+        let tmp = std.r#test.TempDir.with_prefix("w29-s4-hub-")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let cache = make_disk_cache(tmp.path(), "w29-s4")?
+        let paq = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?
+        let pre_vs = std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/tessellation/comparison.vs.dxil")?
+        let hs = w29_dxbc_hs_quad()?
+        let ds = w29_dxbc_ds_quad()?
+        let gs = w29_dxbc_gs_point()?
+        let vs = w29_dxbc_vs_no_svpos(false)?
+
+        let reqs: Vec<ShaderRequest> = []
+        for pair in [
+            ("paq", paq.view_of()),
+            ("dxil-vs", pre_vs.view_of()),
+            ("dxbc-hs", hs.view_of()),
+            ("dxbc-ds", ds.view_of()),
+            ("dxbc-gs", gs.view_of()),
+            ("dxbc-vs", vs.view_of()),
+        ] {
+            let r = ShaderRequest.new(pair.1)
+            r.label = pair.0.clone()
+            r.allow_linked_or_library = true
+            reqs.push(move r)
+        }
+        let sum = batch_compile_for_precompile(reqs.view_of(), tc, mut cache)
+        for it in sum.items {
+            if it.result is .Err(e) {
+                std.r#test.fail_msg("failed to compile ${it.label}: ${e.message()}")
+            }
+        }
+        assert sum.counts.ok == 6u64
+        assert sum.counts.failed == 0u64
+
+        // Re-running hits cache on all 6 entries.
+        let sum2 = batch_compile_for_precompile(reqs.view_of(), tc, mut cache)
+        assert sum2.counts.ok == 6u64
+        assert sum2.counts.cache_hits == 6u64
+    }
+}

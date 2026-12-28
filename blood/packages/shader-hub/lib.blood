@@ -428,6 +428,11 @@ pub struct ShaderRequest {
     /// Optional Direct3D compiler policy (`.None` defaults to `CompilerPolicy.Native`).
     /// `CompilerPolicy.Msc` fails honestly with `ToolchainUnavailable` (`is_unsupported_backend`).
     pub policy: Option<shader_types.CompilerPolicy> = .None
+    /// Opt in to precompile routing for legacy DXBC `Hull`/`Domain`/`Geometry` stages,
+    /// non-`SV_Position` pre-tessellation `Vertex` stages, and DXIL `lib_6_*` libraries
+    /// (honored by `translate_for_precompile` / `compile_to_metallib_for_precompile*` and
+    /// their batch helpers; default `false` leaves single-stage `translate` unchanged).
+    pub allow_linked_or_library: bool = false
 }
 
 /// Construct a `ShaderRequest` by copying `bytes` into an owned buffer with strict defaults.
@@ -1111,6 +1116,9 @@ pub fn cache_key_for_producer_with_build(
     k.hash128(input_hash)
     k.str(toolchain_fingerprint)
     hash_request_options_into(req, producer, min_os, mut k)?
+    if req.allow_linked_or_library && (producer == .NativeDxbc || producer == .NativeDxil) {
+        k.u32(1u32)
+    }
     k.finish()
 }
 

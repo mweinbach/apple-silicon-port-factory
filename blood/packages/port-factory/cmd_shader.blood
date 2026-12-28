@@ -541,6 +541,7 @@ priv fn cmd_precompile_shaders(
                 req.profile = profile
                 req.sdk = target_sdk
                 req.msl_std = target_std
+                req.allow_linked_or_library = true
                 requests.push(move req)
             }
         }
@@ -592,22 +593,30 @@ priv fn cmd_precompile_shaders(
     }
 
     if a.translate_only {
-        let sum = shader_hub.batch_translate(requests.view_of())
+        let sum = shader_hub.batch_translate_for_precompile(requests.view_of())
         let c = sum.counts
         if opts.json {
             let items_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(sum.items.len())
             for it in sum.items {
-                let io = factory_json.JsonObj.with_capacity(8)
+                let io = factory_json.JsonObj.with_capacity(9)
                 io.u64("index", it.index)
                 io.str("label", it.label)
                 match it.result {
                     .Ok(tr) => {
+                        let stage_str = if shader_hub.is_dxil_library_reflection(tr.reflection.raw) {
+                            "Library"
+                        } else {
+                            tr.stage.as_str()
+                        }
                         io.str("status", "ok")
                         io.str("format", tr.format.as_str())
                         io.str("producer", tr.producer.as_str())
-                        io.str("stage", tr.stage.as_str())
+                        io.str("stage", stage_str)
                         io.str("entry_point", tr.entry_point)
                         io.u64("msl_bytes", tr.msl.len())
+                        if !tr.warnings.is_empty() {
+                            io.str_array("warnings", tr.warnings)
+                        }
                     }
                     .Err(err) => {
                         let st = if err.is_unsupported() {
@@ -657,7 +666,7 @@ priv fn cmd_precompile_shaders(
     let cache = try { shader_cache.ShaderCache.new(cache_cfg, a.namespace_name)? } catch {
         e => fail map_shader_cache(e)
     }
-    let sum = shader_hub.batch_compile(requests.view_of(), tc, mut cache)
+    let sum = shader_hub.batch_compile_for_precompile(requests.view_of(), tc, mut cache)
     for it in sum.items {
         if it.result is .Err(.ToolchainUnavailable { message }) {
             fail runtime_error("ToolchainUnavailable: $message")
@@ -677,18 +686,26 @@ priv fn cmd_precompile_shaders(
     if opts.json {
         let items_arr: Vec<factory_json.JsonValue> = Vec.with_capacity(sum.items.len())
         for it in sum.items {
-            let io = factory_json.JsonObj.with_capacity(9)
+            let io = factory_json.JsonObj.with_capacity(10)
             io.u64("index", it.index)
             io.str("label", it.label)
             match it.result {
                 .Ok(art) => {
+                    let stage_str = if shader_hub.is_dxil_library_reflection(art.reflection) {
+                        "Library"
+                    } else {
+                        art.stage.as_str()
+                    }
                     io.str("status", "ok")
                     io.bool("cache_hit", art.cache_hit)
                     io.str("format", art.format.as_str())
                     io.str("producer", art.producer.as_str())
-                    io.str("stage", art.stage.as_str())
+                    io.str("stage", stage_str)
                     io.str("key", art.key.to_hex())
                     io.u64("metallib_bytes", art.metallib.len())
+                    if !art.warnings.is_empty() {
+                        io.str_array("warnings", art.warnings)
+                    }
                 }
                 .Err(err) => {
                     let st = if err.is_unsupported() {

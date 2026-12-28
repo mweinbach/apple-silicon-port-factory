@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 29 Slice S4 tests for `port-factory precompile-shaders` routing:
+/// - Enables `allow_linked_or_library = true` for `precompile-shaders` (routing
+///   `ray_paq.dxil`, pre-tessellation DXIL VS, and legacy DXBC GS) while keeping
+///   single-shader `shader-convert` strict.
+/// - Emits `unsupported` with `"empty DXIL library (0 functions, no RDAT function table)"`
+///   for a `C5c`-shaped empty `lib_6_6` container.
+/// - Keeps negative controls `split_sync.dxil`, `include_helpers.dxil`, and
+///   UAV-writing `HeapWrite.dxil` strictly rejected.
+/// - Preserves `strict == compat` semantics.
+namespace port_factory
+
+priv struct W29BitWriter {
+    out: Vec<u8>
+    bit: u64
+}
+
+priv fn w29_bw_put(mut w: W29BitWriter, v: u64, n: u32) {
+    let got: u32 = 0u32
+    while got < n {
+        let bit_off = (w.bit % 8u64).to_u32()
+        if bit_off == 0u32 {
+            w.out.push(0u8)
+        }
+        let take = std.num.min(8u32 - bit_off, n - got)
+        let mask = (1u64 << take) - 1u64
+        let chunk = ((v >> got) & mask).to_u8()
+        let last = w.out.len() - 1u64
+        w.out[last] = w.out[last] | ((chunk.to_u32() << bit_off).to_u8())
+        got += take
+        w.bit += take.to_u64()
+    }
+}
+
+priv fn w29_bw_vbr(mut w: W29BitWriter, v: u64, n: u32) {
+    let hi = 1u64 << (n - 1u32)
+    let lo_mask = hi - 1u64
+    let cur = v
+    loop {
+        if cur < hi {
+            w29_bw_put(mut w, cur, n)
+            return
+        }
+        w29_bw_put(mut w, (cur & lo_mask) | hi, n)
+        cur = cur >> (n - 1u32)
+    }
+}
+
+priv fn w29_bw_align(mut w: W29BitWriter) {
+    let rem = w.bit % 32u64
+    if rem != 0u64 {
+        w29_bw_put(mut w, 0u64, (32u64 - rem).to_u32())
+    }
+}
+
+priv fn w29_bw_enter(mut w: W29BitWriter, width: u32, id: u64, new_width: u32) -> u64 {
+    w29_bw_put(mut w, 1u64, width)
+    w29_bw_vbr(mut w, id, 8u32)
+    w29_bw_vbr(mut w, new_width.to_u64(), 4u32)
+    w29_bw_align(mut w)
+    let at = w.out.len()
+    w29_bw_put(mut w, 0u64, 32u32)
+    at
+}
+
+priv fn w29_bw_end(mut w: W29BitWriter, width: u32, len_at: u64) {
+    w29_bw_put(mut w, 0u64, width)
+    w29_bw_align(mut w)
+    let words = ((w.out.len() - (len_at + 4u64)) / 4u64).to_u32()
+    w.out[len_at] = (words & 0xFFu32).to_u8()
+    w.out[len_at + 1u64] = ((words >> 8u32) & 0xFFu32).to_u8()
+    w.out[len_at + 2u64] = ((words >> 16u32) & 0xFFu32).to_u8()
+    w.out[len_at + 3u64] = ((words >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn w29_bw_unabbrev(mut w: W29BitWriter, width: u32, code: u64, ops: [u64]) {
+    w29_bw_put(mut w, 3u64, width)
+    w29_bw_vbr(mut w, code, 6u32)
+    w29_bw_vbr(mut w, ops.len(), 6u32)
+    for o in ops {
+        w29_bw_vbr(mut w, o, 6u32)
+    }
+}
+
+priv fn w29_pf_empty_lib_6_6() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let w = W29BitWriter { out: [0x42u8, 0x43u8, 0xC0u8, 0xDEu8], bit: 32u64 }
+    let m = w29_bw_enter(mut w, 2u32, 8u64, 3u32)
+    w29_bw_unabbrev(mut w, 3u32, 1u64, [1u64])
+    let tb = w29_bw_enter(mut w, 3u32, 17u64, 4u32)
+    w29_bw_unabbrev(mut w, 4u32, 1u64, [1u64])
+    w29_bw_unabbrev(mut w, 4u32, 2u64, [])
+    w29_bw_end(mut w, 4u32, tb)
+    w29_bw_end(mut w, 3u32, m)
+    while (w.out.len() & 3u64) != 0u64 {
+        w.out.push(0u8)
+    }
+    let dxil = std.bytes.Bytes.with_capacity(24u64 + w.out.len())
+    dxil.push_u32_le(0x0006_0066u32)
+    dxil.push_u32_le(((24u64 + w.out.len()) / 4u64).to_u32())
+    dxil.push_bytes(b"DXIL")
+    dxil.push_u32_le(0x0000_0106u32)
+    dxil.push_u32_le(16u32)
+    dxil.push_u32_le(w.out.len().to_u32())
+    dxil.push_bytes(w.out.view_of())
+    let dxil_vec = std.bytes.Bytes.into_vec(move dxil)
+    let rdat: [u8; 24] = [
+        0x10u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0Cu8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x04u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let sfi0: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    dxbc_core.build_container([
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SFI0, data: sfi0 }
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_RDAT, data: rdat }
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_DXIL, data: dxil_vec.view_of() }
+    ])?
+}
+
+priv fn w29_pf_make_sig(name: str, sys: u32, rw: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(1u32)
+    out.push_u32_le(8u32)
+    out.push_u32_le(32u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(sys)
+    out.push_u32_le(3u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(15u32 | (rw.to_u32() << 8u32))
+    out.push_str(name)
+    out.push_byte(0u8)
+    while (out.len() & 3u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn w29_pf_dxbc_gs_point() -> Vec<u8> fails { dxbc_core.DxbcError } {
+    let shex = std.bytes.Bytes.with_capacity(88u64)
+    shex.push_u32_le(0x0002_0050u32)
+    shex.push_u32_le(22u32)
+    shex.push_u32_le(93u32 | (1u32 << 11u32) | (1u32 << 24u32))
+    shex.push_u32_le(92u32 | (1u32 << 11u32) | (1u32 << 24u32))
+    shex.push_u32_le(95u32 | (4u32 << 24u32))
+    shex.push_u32_le(0x0020_10F2u32)
+    shex.push_u32_le(1u32)
+    shex.push_u32_le(0u32)
+    shex.push_u32_le(103u32 | (4u32 << 24u32))
+    shex.push_u32_le(0x0010_20F2u32)
+    shex.push_u32_le(0u32)
+    shex.push_u32_le(1u32)
+    shex.push_u32_le(94u32 | (2u32 << 24u32))
+    shex.push_u32_le(1u32)
+    shex.push_u32_le(54u32 | (6u32 << 24u32))
+    shex.push_u32_le(0x0010_20F2u32)
+    shex.push_u32_le(0u32)
+    shex.push_u32_le(0x0020_1E46u32)
+    shex.push_u32_le(0u32)
+    shex.push_u32_le(0u32)
+    shex.push_u32_le(19u32 | (1u32 << 24u32))
+    shex.push_u32_le(62u32 | (1u32 << 24u32))
+    let isgn = w29_pf_make_sig("POSITION", 0u32, 15u8)
+    let osgn = w29_pf_make_sig("SV_Position", 1u32, 0u8)
+    let shex_vec = std.bytes.Bytes.into_vec(move shex)
+    dxbc_core.build_container([
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_ISGN, data: isgn.view_of() }
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_OSGN, data: osgn.view_of() }
+        dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SHEX, data: shex_vec.view_of() }
+    ])?
+}
+
+priv fn w29_append_aligned(mut buf: std.bytes.Bytes, blob: [u8]) {
+    while (buf.len() & 15u64) != 0u64 {
+        buf.push_byte(0u8)
+    }
+    buf.push_bytes(blob)
+    while (buf.len() & 15u64) != 0u64 {
+        buf.push_byte(0u8)
+    }
+}
+
+priv fn w29_json_str(v: factory_json.JsonValue, key: str) -> str {
+    if v.get(key) is .Some(x) {
+        if x.as_str() is .Some(s) {
+            return s.to_owned()
+        }
+    }
+    ""
+}
+
+test "precompile-shaders routes linked DXBC, pre-tess VS, DXIL libs, and reports empty C5c honestly" {
+    let (paq, pre_vs, heap_write, split_sync, include_helpers): (
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+    ) = provide { std.sys.SystemFs } {
+        (
+            std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/ray_paq.dxil")?,
+            std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/tessellation/comparison.vs.dxil")?,
+            std.sys.Fs.read("../crates/dxil-metal/tests/fixtures/geometry/HeapWrite.dxil")?,
+            std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/split_sync.dxil")?,
+            std.sys.Fs.read("../crates/dxil-metal/src/native_dxil/fixtures/include_helpers.dxil")?,
+        )
+    }
+    let empty_lib = w29_pf_empty_lib_6_6()?
+    let gs_pt = w29_pf_dxbc_gs_point()?
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.tasks.PoolTasks, port_guest_mem.GuestMemSys, port_metal4.Metal4Ffi, bink2_vt.VideoToolbox, win32_bcrypt.BcryptAppleFfi, std.sys.Net.Live } {
+        std.sys.Env.Test.set("PORT_METAL_BIN", "/missing/metal")
+        std.sys.Env.Test.set("PORT_METALLIB_BIN", "/missing/metallib")
+
+        // Single-shader `shader-convert` remains strict on `ray_paq.dxil`.
+        write_bin("/sh/ray_paq.dxil", paq.clone())?
+        let sc_paq = run_args(["shader-convert", "/sh/ray_paq.dxil", "--msl-only", "--json"])
+        assert sc_paq.exit_code != 0
+
+        let rdata = std.bytes.Bytes.new()
+        w29_append_aligned(mut rdata, paq.view_of())
+        w29_append_aligned(mut rdata, pre_vs.view_of())
+        w29_append_aligned(mut rdata, gs_pt.view_of())
+        w29_append_aligned(mut rdata, empty_lib.view_of())
+        w29_append_aligned(mut rdata, heap_write.view_of())
+        w29_append_aligned(mut rdata, split_sync.view_of())
+        w29_append_aligned(mut rdata, include_helpers.view_of())
+        let rdata_vec = std.bytes.Bytes.into_vec(move rdata)
+        write_bin("/bin/w29_shaders.exe", make_test_pe_with_sections(b"\xC3", rdata_vec.view_of())?)?
+
+        let strict_out = run_args(["precompile-shaders", "/bin/w29_shaders.exe", "--translate-only", "--profile", "strict", "--json"])
+        std.r#test.assert_msg(strict_out.exit_code == 0, "strict precompile failed: ${strict_out.stdout}\n${strict_out.stderr}")
+        let strict_env = factory_json.parse_envelope(strict_out.stdout)?
+        let .Some(counts) = strict_env.data.get("counts") else {
+            std.r#test.fail_msg("missing counts in strict output")
+            return
+        }
+        assert counts.get("total") is .Some(v) && v.as_u64() == .Some(7u64)
+        assert counts.get("ok") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert counts.get("unsupported") is .Some(v) && v.as_u64() == .Some(4u64)
+        assert counts.get("invalid") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert counts.get("failed") is .Some(v) && v.as_u64() == .Some(0u64)
+
+        let saw_lib = false
+        let saw_tess_vs = false
+        let saw_gs = false
+        let saw_c5c = false
+        let saw_uav_reject = false
+        let saw_sync_reject = false
+        let saw_helper_reject = false
+        if strict_env.data.get("items") is .Some(.Array { items }) {
+            assert items.len() == 7u64
+            for it in items {
+                let st = w29_json_str(it, "status")
+                if st == "ok" {
+                    let stage = w29_json_str(it, "stage")
+                    let ep = w29_json_str(it, "entry_point")
+                    if stage == "Library" && ep == "pf_dispatch_rays" {
+                        saw_lib = true
+                    } else if stage == "Vertex" && ep == "pf_tess_vertex_v2" {
+                        saw_tess_vs = true
+                    } else if stage == "Geometry" && ep == "pf_geometry_mesh" {
+                        saw_gs = true
+                    }
+                } else {
+                    assert st == "unsupported"
+                    let err = w29_json_str(it, "error")
+                    if err.contains("empty DXIL library (0 functions, no RDAT function table)") {
+                        saw_c5c = true
+                    } else if err.contains("UAV") {
+                        saw_uav_reject = true
+                    } else if err.contains("nonuniform control flow") {
+                        saw_sync_reject = true
+                    } else if err.contains("HelperLanes") || err.contains("helper") || err.contains("WaveOps") || err.contains("flag") {
+                        saw_helper_reject = true
+                    }
+                }
+            }
+        } else {
+            std.r#test.fail_msg("missing items array")
+        }
+        assert saw_lib
+        assert saw_tess_vs
+        assert saw_gs
+        assert saw_c5c
+        assert saw_uav_reject
+        assert saw_sync_reject
+        assert saw_helper_reject
+
+        // `compat` matches `strict` counts identically.
+        let compat_out = run_args(["precompile-shaders", "/bin/w29_shaders.exe", "--translate-only", "--profile", "compat", "--json"])
+        std.r#test.assert_msg(compat_out.exit_code == 0, "compat precompile failed: ${compat_out.stdout}\n${compat_out.stderr}")
+        let compat_env = factory_json.parse_envelope(compat_out.stdout)?
+        let .Some(cc) = compat_env.data.get("counts") else {
+            std.r#test.fail_msg("missing counts in compat output")
+            return
+        }
+        assert cc.get("ok") is .Some(v) && v.as_u64() == .Some(3u64)
+        assert cc.get("unsupported") is .Some(v) && v.as_u64() == .Some(4u64)
+        assert cc.get("invalid") is .Some(v) && v.as_u64() == .Some(0u64)
+        assert cc.get("failed") is .Some(v) && v.as_u64() == .Some(0u64)
+    }
+}

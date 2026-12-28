@@ -1,0 +1,565 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Opt-in precompile routing (`ShaderRequest.allow_linked_or_library = true`) for:
+/// 1. Legacy SM 4/5 DXBC `Hull`, `Domain`, and `Geometry` stages via
+///    `translate_dxbc_legacy_linked`.
+/// 2. Pre-tessellation `Vertex` stages lacking `SV_Position` (DXBC and DXIL)
+///    when primary raster lowering fails on missing `SV_Position` and the output
+///    signature contains at least one non-`SV_Position` element (UAV-writing
+///    repeatable stages remain strictly rejected).
+/// 3. DXIL `lib_6_*` ray-tracing libraries via `native_dxil.translate_library`,
+///    deriving `max_payload_bytes` and `max_attribute_bytes` from `RDAT` function
+///    records, and mapping verified empty metadata-only libraries (0 functions,
+///    0 globals, 0 VST/entry points, empty 24-byte `RDAT` lacking part 4) to an
+///    honest `HubError.UnsupportedShader` diagnostic.
+///
+/// Default single-stage `translate` and `compile_to_metallib*` remain untouched.
+/// When `req.allow_linked_or_library` is `false`, all helpers here delegate
+/// directly to their strict single-stage counterparts.
+namespace shader_hub
+
+/// Exact diagnostic message attached to `HubError.UnsupportedShader` for empty,
+/// metadata-only DXIL `lib_6_*` containers with zero functions and no `RDAT` part 4.
+pub const EMPTY_DXIL_LIBRARY_MESSAGE: str = "empty DXIL library (0 functions, no RDAT function table)"
+
+/// Prefix written to `ShaderReflection.json` for combined DXIL `lib_6_*` outputs
+/// because `shader_types.ShaderStage` mirrors `IRShaderStage` and has no `Library`
+/// variant. Callers can check `is_dxil_library_reflection` to report `"Library"`.
+pub const DXIL_LIBRARY_REFLECTION_PREFIX: str = "{\"dxil_library\":true"
+
+/// Return `true` iff `refl` describes a combined DXIL `lib_6_*` library artifact.
+pub fn is_dxil_library_reflection(refl: shader_types.ShaderReflection) -> bool {
+    refl.json.starts_with(DXIL_LIBRARY_REFLECTION_PREFIX)
+}
+
+priv fn has_only_non_sv_position_outputs(c: dxbc_core.Container) -> bool {
+    let .Ok(params) = try dxbc_core.read_signature(c, .Output) else {
+        return false
+    }
+    let count: u64 = 0u64
+    for p in params {
+        if p.system_value_type == 1u32
+            || std.text.eq_ignore_ascii_case(p.semantic_name, "SV_Position")
+        {
+            return false
+        }
+        count += 1u64
+    }
+    count >= 1u64
+}
+
+priv fn is_vertex_with_non_sv_position_output(bytes: [u8]) -> bool {
+    let .Ok(c) = try dxbc_core.Container.parse(bytes) else {
+        return false
+    }
+    let .Some(prog) = c.program() else {
+        return false
+    }
+    prog.kind == .Vertex && has_only_non_sv_position_outputs(c)
+}
+
+priv fn is_legacy_linked_dxbc_stage(bytes: [u8]) -> bool {
+    let .Ok(c) = try dxbc_core.Container.parse(bytes) else {
+        return false
+    }
+    let .Some(prog) = c.program() else {
+        return false
+    }
+    prog.kind is .Hull | .Domain | .Geometry
+}
+
+priv fn rdat_is_empty_24b_without_part4(rdat: [u8]) -> bool {
+    if rdat.len() != 24u64 {
+        return false
+    }
+    let ver = (try port_bytes.read_u32_le(rdat, 0u64)).ok() ?? 0u32
+    let count = (try port_bytes.read_u32_le(rdat, 4u64)).ok() ?? 0u32
+    let off = (try port_bytes.read_u32_le(rdat, 8u64)).ok() ?? 0u32
+    let kind = (try port_bytes.read_u32_le(rdat, 12u64)).ok() ?? 0u32
+    let sz = (try port_bytes.read_u32_le(rdat, 16u64)).ok() ?? 0u32
+    if ver != 0x10u32 || count != 1u32 || off != 12u32 || kind != 1u32 || sz != 4u32 {
+        return false
+    }
+    rdat[20] == 0u8 && rdat[21] == 0u8 && rdat[22] == 0u8 && rdat[23] == 0u8
+}
+
+priv fn check_empty_module_bitcode(bc: [u8]) -> bool fails { llvm_bitcode.BitcodeError } {
+    if !llvm_bitcode.has_bitcode_magic(bc) {
+        return false
+    }
+    let r = llvm_bitcode.Reader.new(bc, 32u64)
+    let top: Vec<llvm_bitcode.Abbrev> = []
+    let saw_module = false
+    while !r.b.at_end() {
+        match r.next(2u32, mut top)? {
+            .Block(id) if id == llvm_bitcode.BLOCKINFO => r.blockinfo_block()?
+            .Block(id) if id == llvm_bitcode.MODULE_BLOCK => {
+                if saw_module {
+                    return false
+                }
+                saw_module = true
+                let hdr = r.block_header()?
+                let abbrevs = r.blockinfo.get_cloned(llvm_bitcode.MODULE_BLOCK) ?? []
+                let saw_end = false
+                while r.b.pos < hdr.end_bit {
+                    match r.next(hdr.abbrev_width, mut abbrevs)? {
+                        .End => {
+                            if r.b.pos > hdr.end_bit {
+                                return false
+                            }
+                            saw_end = true
+                            break
+                        }
+                        .Block(sbid) if sbid == llvm_bitcode.BLOCKINFO => {
+                            r.blockinfo_block()?
+                            abbrevs = r.blockinfo.get_cloned(llvm_bitcode.MODULE_BLOCK) ?? []
+                        }
+                        .Block(sbid) => {
+                            if sbid == llvm_bitcode.FUNCTION_BLOCK
+                                || sbid == llvm_bitcode.VALUE_SYMTAB_BLOCK
+                            {
+                                return false
+                            }
+                            let sub = r.block_header()?
+                            if sub.end_bit > hdr.end_bit {
+                                return false
+                            }
+                            r.b.pos = sub.end_bit
+                        }
+                        .Record(code, _) => {
+                            if r.b.pos > hdr.end_bit {
+                                return false
+                            }
+                            // Reject MODULE_CODE_GLOBALVAR (7), FUNCTION (8),
+                            // ALIAS_OLD (9), and ALIAS (14).
+                            if code == 7u64 || code == 8u64 || code == 9u64 || code == 14u64 {
+                                return false
+                            }
+                        }
+                    }
+                }
+                if !saw_end {
+                    return false
+                }
+            }
+            .Block(_) => r.skip_block()?
+            .End | .Record(_, _) => return false
+        }
+    }
+    if !saw_module {
+        return false
+    }
+    let eps = llvm_bitcode.entry_points(bc)?
+    eps.is_none()
+}
+
+priv fn is_empty_dxil_library(c: dxbc_core.Container) -> bool {
+    let .Some(prog) = c.program() else {
+        return false
+    }
+    if prog.kind != .Library {
+        return false
+    }
+    if c.count_parts(dxbc_core.FOURCC_RDAT) != 1u64 {
+        return false
+    }
+    let .Some(rdat) = c.part(dxbc_core.FOURCC_RDAT) else {
+        return false
+    }
+    if !rdat_is_empty_24b_without_part4(rdat) {
+        return false
+    }
+    let .Some(dxil_part) = c.part(dxbc_core.FOURCC_DXIL) else {
+        return false
+    }
+    let .Ok(bc) = try llvm_bitcode.dxil_part_bitcode(dxil_part) else {
+        return false
+    }
+    (try check_empty_module_bitcode(bc)).ok() ?? false
+}
+
+/// D3D12 `D3D12_RAYTRACING_MAX_ATTRIBUTE_SIZE_IN_BYTES`.
+priv const DXR_MAX_ATTRIBUTE_BYTES: u32 = 32u32
+
+/// Upper bound when raising `max_payload_bytes` for `raygen`-only libraries whose
+/// `RDAT` rows carry `0` because `TraceRay` payload structs are caller-local.
+priv const DXR_MAX_DERIVED_PAYLOAD_BYTES: u32 = 65536u32
+
+priv const DXR_LIMIT_RETRY_CAP: u64 = 16u64
+
+priv fn library_rdat_limits(c: dxbc_core.Container) -> (u32, u32) {
+    let max_payload: u32 = 0u32
+    let max_attr: u32 = 0u32
+    for f in c.library_functions() {
+        if f.payload_size > max_payload {
+            max_payload = f.payload_size
+        }
+        if f.attribute_size > max_attr {
+            max_attr = f.attribute_size
+        }
+    }
+    (max_payload, max_attr)
+}
+
+priv fn parse_ray_record_exceeds(msg: str, marker: str, current: u32, cap: u32) -> Option<u32> {
+    let .Ok(idx) = try msg.find(marker) else {
+        return .None
+    }
+    let tail = msg[idx + marker.len()..msg.len()]
+    let .Ok(sp) = try tail.find(" exceeds ") else {
+        return .None
+    }
+    let needed = (try std.num.parse_u64(tail[0..sp])).ok()?
+    let saw_cur = (try std.num.parse_u64(tail[sp + 9u64..tail.len()])).ok()?
+    if saw_cur != current.to_u64() || needed <= current.to_u64() || needed > cap.to_u64() {
+        return .None
+    }
+    .Some(needed.to_u32())
+}
+
+priv fn library_primary_stage(stages: [shader_types.ShaderStage]) -> shader_types.ShaderStage {
+    for st in stages {
+        if st == .RayGeneration {
+            return .RayGeneration
+        }
+    }
+    if !stages.is_empty() {
+        return stages[0]
+    }
+    .Invalid
+}
+
+priv fn translate_dxbc_for_precompile(
+    req: ShaderRequest,
+    input_hash: shader_types.Hash128,
+) -> TranslatedShader fails { HubError } {
+    if is_legacy_linked_dxbc_stage(req.bytes) {
+        return translate_dxbc_legacy_linked(req)?
+    }
+    match (try translate_dxbc(req, input_hash)) {
+        .Ok(tr) => move tr
+        .Err(err) => {
+            let missing_pos = err is .UnsupportedShader { producer: .NativeDxbc, message }
+                && message.contains("raster vertex stage requires a float4 SV_Position output")
+            if missing_pos && is_vertex_with_non_sv_position_output(req.bytes) {
+                let retry = req.clone()
+                retry.compile_options.geometry_tessellation_emulation = true
+                retry.compile_options.stage_in_mode = .SeparateFunction
+                retry.compile_options.input_topology = .Some(.Patch)
+                return translate_dxbc_legacy_linked(retry)?
+            }
+            fail err
+        }
+    }
+}
+
+priv fn translate_dxil_library_for_precompile(
+    req: ShaderRequest,
+    input_hash: shader_types.Hash128,
+) -> TranslatedShader fails { HubError } {
+    let container = try { dxbc_core.Container.parse(req.bytes)? } catch {
+        e => fail .InvalidInput { message: "invalid DXIL container: ${e.message()}" }
+    }
+    let (max_payload, max_attr) = library_rdat_limits(container)
+    let attempts: u64 = 0u64
+    let lib: native_dxil.LibraryTranslation = loop {
+        let lib_res: Result<native_dxil.LibraryTranslation, native_dxil.Error> = match req.entry_point {
+            .Some(ep) => {
+                let sel: [str; 1] = [ep.clone()]
+                try native_dxil.translate_library_exports(
+                    req.bytes,
+                    sel,
+                    req.root_signature,
+                    .None,
+                    max_payload,
+                    max_attr,
+                )
+            }
+            .None => try native_dxil.translate_library(
+                req.bytes,
+                req.root_signature,
+                .None,
+                max_payload,
+                max_attr,
+            )
+        }
+        match lib_res {
+            .Ok(t) => break move t
+            .Err(lib_err) => {
+                if attempts < DXR_LIMIT_RETRY_CAP && lib_err is .Invalid(lmsg) {
+                    if parse_ray_record_exceeds(lmsg, "TraceRay payload ", max_payload, DXR_MAX_DERIVED_PAYLOAD_BYTES) is .Some(next_p) {
+                        max_payload = next_p
+                        attempts += 1u64
+                        continue
+                    }
+                    if parse_ray_record_exceeds(lmsg, "ReportHit attributes ", max_attr, DXR_MAX_ATTRIBUTE_BYTES) is .Some(next_a) {
+                        max_attr = next_a
+                        attempts += 1u64
+                        continue
+                    }
+                }
+                let is_empty_err = lib_err is .Invalid(lmsg)
+                    && (lmsg == "missing RDAT part 4" || lmsg == "expected one bitcode block 14")
+                if is_empty_err && is_empty_dxil_library(container) {
+                    fail .UnsupportedShader {
+                        producer: .NativeDxil
+                        message: EMPTY_DXIL_LIBRARY_MESSAGE
+                    }
+                }
+                fail map_dxil_err(lib_err)
+            }
+        }
+    }
+    let entry_point = lib.dispatch_entry.clone()
+    if req.compile_options.metal_function_name is .Some(want) && want != entry_point {
+        fail .UnsupportedShader {
+            producer: .NativeDxil
+            message: "unsupported native DXIL: library dispatch entry \"$entry_point\" does not match requested \"$want\""
+        }
+    }
+    let stage = library_primary_stage(lib.export_stages.view_of())
+    if req.expected_stage is .Some(want)
+        && (want == .Invalid || (want != stage && !lib.export_stages.contains(want)))
+    {
+        fail .InvalidInput {
+            message: "expected ${want.as_str()} shader, got DXIL library (${stage.as_str()})"
+        }
+    }
+    let export_count = lib.entry_names.len()
+    let refl_json = "$DXIL_LIBRARY_REFLECTION_PREFIX,\"export_count\":$export_count,\"dispatch_entry\":\"$entry_point\",\"max_payload_bytes\":$max_payload,\"max_attribute_bytes\":$max_attr}"
+    let raw = make_empty_raw_reflection(stage, entry_point, refl_json)
+    let reflection = reflection_summary_from_raw(raw)
+    let warnings = lib.warnings
+    warnings.push(
+        "DXIL lib_6_* translated for offline compilation only ($export_count export(s), dispatch entry $entry_point, max_payload=$max_payload B, max_attr=$max_attr B); DispatchRays runtime create_raytracing_pipeline is still NotImplemented",
+    )
+    TranslatedShader {
+        msl: lib.msl
+        entry_point
+        stage
+        format: .DxilSm6
+        producer: .NativeDxil
+        reflection
+        warnings
+        input_hash
+    }
+}
+
+priv fn translate_dxil_for_precompile(
+    req: ShaderRequest,
+    input_hash: shader_types.Hash128,
+) -> TranslatedShader fails { HubError } {
+    match (try translate_dxil(req, input_hash)) {
+        .Ok(tr) => move tr
+        .Err(err) => {
+            let is_lib = err is .UnsupportedShader { producer: .NativeDxil, message }
+                && message.contains("ProgramKind.Library")
+            if is_lib {
+                return translate_dxil_library_for_precompile(req, input_hash)?
+            }
+            let missing_pos = err is .UnsupportedShader { producer: .NativeDxil, message }
+                && message.contains("raster vertex entry needs SV_Position")
+            if missing_pos && is_vertex_with_non_sv_position_output(req.bytes) {
+                let retry = req.clone()
+                retry.compile_options.geometry_tessellation_emulation = true
+                retry.compile_options.pre_gs_vertex_prepass = false
+                retry.compile_options.stage_in_mode = .SeparateFunction
+                retry.compile_options.input_topology = .Some(.Patch)
+                let tr = translate_dxil(retry, input_hash)?
+                tr.warnings.push(
+                    "linked emulated DXIL pre-tessellation Vertex stage (${tr.entry_point}; requires static linking into a paired hull stage at pipeline creation)",
+                )
+                return tr
+            }
+            fail err
+        }
+    }
+}
+
+/// Translate `req` into MSL source, honoring `req.allow_linked_or_library` for
+/// precompile routing (legacy DXBC `Hull`/`Domain`/`Geometry`, non-`SV_Position`
+/// pre-tessellation `Vertex`, and DXIL `lib_6_*` libraries). When
+/// `req.allow_linked_or_library` is `false`, delegates directly to `translate`.
+/// Pure (zero filesystem, environment, or process effects).
+pub fn translate_for_precompile(req: ShaderRequest) -> TranslatedShader fails { HubError } {
+    if !req.allow_linked_or_library {
+        return translate(req)?
+    }
+    let (_, producer) = resolve_format_and_producer(req)?
+    if producer is .NativeSm13 | .NativeDxbc | .NativeDxil {
+        check_compiler_policy(req.policy ?? .Native)?
+    }
+    let input_hash = shader_types.hash128(req.bytes)
+    match producer {
+        .NativeDxbc => translate_dxbc_for_precompile(req, input_hash)?
+        .NativeDxil => translate_dxil_for_precompile(req, input_hash)?
+        _ => translate(req)?
+    }
+}
+
+/// Translate every request in `requests` independently via `translate_for_precompile`,
+/// returning exact outcome counts and per-item results in input order.
+pub fn batch_translate_for_precompile(requests: [ShaderRequest]) -> BatchTranslateSummary {
+    let counts = BatchCounts {}
+    let items: Vec<BatchTranslateItem> = Vec.with_capacity(requests.len())
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        let label = req.label.clone()
+        let res = try translate_for_precompile(req)
+        match res {
+            .Ok(_) => counts.ok += 1u64
+            .Err(err) => record_batch_error(mut counts, err)
+        }
+        items.push(BatchTranslateItem { index: i, label, result: res })
+    }
+    BatchTranslateSummary { counts, items }
+}
+
+/// Compile `req` to a validated `.metallib` using an explicit `toolchain_fingerprint`,
+/// honoring `req.allow_linked_or_library` when translating `NativeDxbc`/`NativeDxil`
+/// misses and isolating their cache keys from strict single-stage requests.
+pub fn compile_to_metallib_for_precompile_with_fingerprint(
+    req: ShaderRequest,
+    toolchain: Option<shader_tools.MetalToolchain>,
+    toolchain_fingerprint: str,
+    mut cache: shader_cache.ShaderCache,
+) -> CompiledArtifact needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { HubError } {
+    if !req.allow_linked_or_library {
+        return compile_to_metallib_with_fingerprint(req, toolchain, toolchain_fingerprint, mut cache)?
+    }
+    let (fmt, producer) = resolve_format_and_producer(req)?
+    if !(producer is .NativeDxbc | .NativeDxil) {
+        return compile_to_metallib_with_fingerprint(req, toolchain, toolchain_fingerprint, mut cache)?
+    }
+    check_compiler_policy(req.policy ?? .Native)?
+    let input_hash = shader_types.hash128(req.bytes)
+    let build_id = resolve_shader_build(req)
+    let key = cache_key_for_producer_with_build(req, producer, toolchain_fingerprint, build_id)?
+
+    let cached_opt = try { cache.load(key)? } catch {
+        e => fail map_cache_err(e)
+    }
+    if cached_opt is .Some(cached) {
+        validate_cached_entry(cached, key, producer)?
+        return CompiledArtifact {
+            key
+            input_hash
+            format: fmt
+            producer
+            stage: cached.stage
+            entry_point: cached.function_name
+            metallib: cached.metallib
+            msl: .None
+            reflection: cached.reflection
+            warnings: []
+            cache_hit: true
+            toolchain_fingerprint: toolchain_fingerprint.clone()
+        }
+    }
+
+    let .Some(tc) = toolchain else {
+        fail .ToolchainUnavailable {
+            message: "no Metal toolchain available to compile '${producer.as_str()}' shader"
+        }
+    }
+    let tool_opts = build_tool_compile_options(req)?
+    let temp_dir = resolve_temp_dir(req.temp_dir)?
+    let translated = translate_for_precompile(req)?
+    let msl_bytes: [u8] = translated.msl
+    let metallib = try {
+        shader_tools.compile_msl_to_metallib(tc, msl_bytes, tool_opts, temp_dir)?
+    } catch {
+        e => fail map_tool_err(e)
+    }
+    let info = try { shader_tools.parse_metallib(metallib)? } catch {
+        e => fail .CompileFailed {
+            tool: "metallib"
+            exit_code: 0i32
+            stderr: "invalid MTLB output: ${e.message()}"
+        }
+    }
+    if info.find_function(translated.entry_point).is_none() {
+        fail .CompileFailed {
+            tool: "metallib"
+            exit_code: 0i32
+            stderr: "compiled MTLB missing expected function '${translated.entry_point}'"
+        }
+    }
+    let compiled = shader_types.CompiledShader {
+        producer: producer.to_shader_producer()
+        native_bindings: .None
+        metallib: metallib.clone()
+        function_name: translated.entry_point.clone()
+        stage: translated.stage
+        reflection: translated.reflection.raw.clone()
+        key
+    }
+    let _ = try { shader_types.verify_shader_library(compiled)? } catch {
+        e => fail map_shader_err(producer, e)
+    }
+    try { cache.store(move compiled)? } catch {
+        e => fail map_cache_err(e)
+    }
+    CompiledArtifact {
+        key
+        input_hash
+        format: fmt
+        producer
+        stage: translated.stage
+        entry_point: translated.entry_point
+        metallib
+        msl: .Some(translated.msl)
+        reflection: translated.reflection.raw
+        warnings: translated.warnings
+        cache_hit: false
+        toolchain_fingerprint: toolchain_fingerprint.clone()
+    }
+}
+
+/// Compile every request in `requests` independently against `cache` via
+/// `compile_to_metallib_for_precompile_with_fingerprint`, probing `toolchain`'s
+/// version fingerprint at most once across the batch.
+pub fn batch_compile_for_precompile(
+    requests: [ShaderRequest],
+    toolchain: shader_tools.MetalToolchain,
+    mut cache: shader_cache.ShaderCache,
+) -> BatchCompileSummary needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let cached_fp: Option<Result<str, HubError>> = .None
+    let tc_opt: Option<shader_tools.MetalToolchain> = .Some(toolchain.clone())
+    let counts = BatchCounts {}
+    let items: Vec<BatchCompileItem> = Vec.with_capacity(requests.len())
+    for i in 0u64..requests.len() {
+        let req = requests[i]
+        let label = req.label.clone()
+        let res: Result<CompiledArtifact, HubError> = try {
+            let (_, producer) = resolve_format_and_producer(req)?
+            let fp = if producer == .PassthroughMtlb {
+                PASSTHROUGH_MTLB_FINGERPRINT
+            } else {
+                let probed = match cached_fp {
+                    .Some(prev) => prev.clone()
+                    .None => {
+                        let r = try probe_toolchain_fingerprint(toolchain)
+                        cached_fp = .Some(r.clone())
+                        r
+                    }
+                }
+                match probed {
+                    .Ok(s) => s
+                    .Err(e) => fail e
+                }
+            }
+            compile_to_metallib_for_precompile_with_fingerprint(req, tc_opt, fp, mut cache)?
+        }
+        match res {
+            .Ok(art) => {
+                counts.ok += 1u64
+                if art.cache_hit {
+                    counts.cache_hits += 1u64
+                }
+            }
+            .Err(err) => record_batch_error(mut counts, err)
+        }
+        items.push(BatchCompileItem { index: i, label, result: res })
+    }
+    BatchCompileSummary { counts, items }
+}
