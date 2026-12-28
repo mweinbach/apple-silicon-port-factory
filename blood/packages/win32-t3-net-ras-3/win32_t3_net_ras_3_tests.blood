@@ -23,6 +23,7 @@ priv const SC_SRV_ON: u64 = 44u64         // u32
 priv const SC_PCAP_LIVE_MOCK: u64 = 48u64 // u32
 priv const SC_PCAP_LEASE_HELD: u64 = 52u64 // u32
 priv const SC_PCAP_READ_OK: u64 = 56u64   // u32
+priv const SC_WLAN_ON: u64 = 60u64        // u32
 priv const SC_CURL_BUF: u64 = 64u64       // 128 B
 priv const SC_PCAP_FILE: u64 = 256u64     // 256 B
 
@@ -195,7 +196,14 @@ priv layer MockNetRas3Host(sc: u64): NetRas3Host needs { port_guest_mem.GuestMem
         if rd_u32(sc + SC_SRV_ON) != 0u32 { .Running { start_secs: 42u32, perm_errors: 3u32 } } else { .Unavailable }
     }
 
-    fn wlan_enum_interfaces() -> Option<Vec<WlanIfaceDesc>> { .None }
+    fn wlan_enum_interfaces() -> Option<Vec<WlanIfaceDesc>> {
+        if rd_u32(sc + SC_WLAN_ON) == 0u32 { return .None }
+        .Some([WlanIfaceDesc {
+            guid: Guid { lo: 0x1251_3456_789A_BCDEu64, hi: 0x0102_0304_0506_0789u64 }
+            description: "IEEE 802.11 Wireless Interface"
+            state: 1u32
+        }])
+    }
     fn wlan_eval_sddl(_sddl: str) -> SddlCheckResult {
         if rd_u32(sc + SC_SDDL_ON) == 0u32 { return .Unavailable }
         .Granted(rd_u32(sc + SC_SDDL_MASK))
@@ -776,5 +784,118 @@ test "w27_pcap_live_read_unlocked_releases_lease" {
         let popped = std.sync.Shared.with_mutex(shared) { mut slot => std.mem.take(mut slot) }
         w27_ras3_release(move shared)
         if popped is .Some(st1) { st1.destroy() }
+    }
+}
+
+priv fn t_disp_stk(
+    mut st: Win32T3NetRas3State,
+    name: str,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    stk: u64,
+) -> u64 needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    let .Some(r) = dispatch_by_name_with_host(mut st, "wlanapi.dll", name, Win64Args.from_host_call(rcx, rdx, r8, r9, stk)) else {
+        assert false
+        return 0u64
+    }
+    r
+}
+
+priv fn check_wlan_9_siblings(
+    mut st: Win32T3NetRas3State,
+    wh: u64,
+    guid_va: u64,
+    conn_va: u64,
+    prof_va: u64,
+    out_ptr: u64,
+    out_sz: u64,
+    stk: u64,
+    expected: u64,
+) needs { port_guest_mem.GuestMemSys, NetRas3Host } {
+    // 1-3. wlan_simple_not_found: WlanConnect (74), WlanDisconnect (76), WlanScan (99)
+    assert t_disp_stk(mut st, "WlanConnect", wh, guid_va, conn_va, 0u64, stk) == expected
+    assert t_disp_stk(mut st, "WlanDisconnect", wh, guid_va, 0u64, 0u64, stk) == expected
+    wr_u64(stk + 0x20u64, 0u64)
+    assert t_disp_stk(mut st, "WlanScan", wh, guid_va, 0u64, 0u64, stk) == expected
+
+    // 4-7. wlan_query_list_not_found: WlanGetAvailableNetworkList (80), WlanGetInterfaceCapability (82),
+    //      WlanGetNetworkBssList (83), WlanGetProfileList (86)
+    wr_u64(out_ptr, 0xDEAD_BEEFu64)
+    wr_u64(stk + 0x20u64, out_ptr)
+    assert t_disp_stk(mut st, "WlanGetAvailableNetworkList", wh, guid_va, 0u64, 0u64, stk) == expected
+    assert rd_u64(out_ptr) == 0u64
+
+    wr_u64(out_ptr, 0xDEAD_BEEFu64)
+    assert t_disp_stk(mut st, "WlanGetInterfaceCapability", wh, guid_va, 0u64, out_ptr, stk) == expected
+    assert rd_u64(out_ptr) == 0u64
+
+    wr_u64(out_ptr, 0xDEAD_BEEFu64)
+    wr_u64(stk + 0x20u64, 0u64)
+    wr_u64(stk + 0x28u64, 0u64)
+    wr_u64(stk + 0x30u64, out_ptr)
+    assert t_disp_stk(mut st, "WlanGetNetworkBssList", wh, guid_va, 0u64, 0u64, stk) == expected
+    assert rd_u64(out_ptr) == 0u64
+
+    wr_u64(out_ptr, 0xDEAD_BEEFu64)
+    assert t_disp_stk(mut st, "WlanGetProfileList", wh, guid_va, 0u64, out_ptr, stk) == expected
+    assert rd_u64(out_ptr) == 0u64
+
+    // 8. wlan_get_profile: WlanGetProfile (84)
+    wr_u64(out_ptr, 0xDEAD_BEEFu64)
+    wr_u64(stk + 0x20u64, out_ptr)
+    assert t_disp_stk(mut st, "WlanGetProfile", wh, guid_va, prof_va, 0u64, stk) == expected
+    assert rd_u64(out_ptr) == 0u64
+
+    // 9. wlan_query_interface: WlanQueryInterface (94)
+    wr_u32(out_sz, 0x1234u32)
+    wr_u64(out_ptr, 0xDEAD_BEEFu64)
+    wr_u64(stk + 0x20u64, out_sz)
+    wr_u64(stk + 0x28u64, out_ptr)
+    assert t_disp_stk(mut st, "WlanQueryInterface", wh, guid_va, 6u64, 0u64, stk) == expected
+    assert rd_u32(out_sz) == 0u32
+    assert rd_u64(out_ptr) == 0u64
+}
+
+test "net_ras_3_wlanapi_enumerated_adapter_siblings" {
+    provide { port_guest_mem.GuestMemSys } {
+        let .Ok(st) = (try new()) else { assert false; return }
+        let sc = state_heap_alloc(mut st, 1024u64, true)
+        wr_u32(sc + SC_WLAN_ON, 1u32)
+        provide { MockNetRas3Host(sc) } {
+            let neg = state_heap_alloc(mut st, 4u64, true)
+            let hv = state_heap_alloc(mut st, 8u64, true)
+            assert t_disp(mut st, "wlanapi.dll", "WlanOpenHandle", 2u64, 0u64, neg, hv) == 0u64
+            let wh = rd_u64(hv)
+
+            let lv = state_heap_alloc(mut st, 8u64, true)
+            assert t_disp(mut st, "wlanapi.dll", "WlanEnumInterfaces", wh, 0u64, lv, 0u64) == 0u64
+            let il = rd_u64(lv)
+            assert rd_u32(il) == 1u32
+            let known_guid = Guid { lo: 0x1251_3456_789A_BCDEu64, hi: 0x0102_0304_0506_0789u64 }
+            assert rd_guid(il + 8u64) == known_guid
+            assert read_wide_z(il + 24u64, 256u64) == "IEEE 802.11 Wireless Interface"
+            assert rd_u32(il + 536u64) == 1u32
+            let _ = t_disp(mut st, "wlanapi.dll", "WlanFreeMemory", il, 0u64, 0u64, 0u64)
+
+            let known_va = state_heap_alloc(mut st, 16u64, true)
+            let unk_va = state_heap_alloc(mut st, 16u64, true)
+            wr_guid(known_va, known_guid)
+            wr_guid(unk_va, Guid { lo: 0xAAAA_BBBB_CCCC_DDDDu64, hi: 0x1111_2222_3333_4444u64 })
+            let conn_va = state_heap_alloc(mut st, 64u64, true)
+            let prof_va = t_wstr(mut st, "HomeNet")
+            let out_ptr = state_heap_alloc(mut st, 8u64, true)
+            let out_sz = state_heap_alloc(mut st, 4u64, true)
+            let stk = state_heap_alloc(mut st, 128u64, true)
+
+            check_wlan_9_siblings(mut st, wh, known_va, conn_va, prof_va, out_ptr, out_sz, stk, ret_u32(ERROR_NOT_SUPPORTED))
+            check_wlan_9_siblings(mut st, wh, unk_va, conn_va, prof_va, out_ptr, out_sz, stk, ret_u32(ERROR_NOT_FOUND))
+
+            // Null GUID still fails parameter validation before touching host.
+            assert t_disp_stk(mut st, "WlanDisconnect", wh, 0u64, 0u64, 0u64, stk) == ret_u32(ERROR_INVALID_PARAMETER)
+            assert t_disp(mut st, "wlanapi.dll", "WlanCloseHandle", wh, 0u64, 0u64, 0u64) == 0u64
+        }
+        st.destroy()
     }
 }

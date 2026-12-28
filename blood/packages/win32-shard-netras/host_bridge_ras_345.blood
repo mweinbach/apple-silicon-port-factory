@@ -223,7 +223,37 @@ priv layer WaveNetRas3Host: win32_t3_net_ras_3.NetRas3Host needs {
     }
     fn server_stats_query() -> win32_t3_net_ras_3.ServerStatsResult { wb_server_stats_query() }
 
-    fn wlan_enum_interfaces() -> Option<Vec<win32_t3_net_ras_3.WlanIfaceDesc>> { .None }
+    fn wlan_enum_interfaces() -> Option<Vec<win32_t3_net_ras_3.WlanIfaceDesc>> {
+        let ea: [u64; 0] = []
+        let ei: [u8; 0] = []
+        let .Some((_, raw)) = wb_op_buf(port_wave_abi.WAVE_OP_NET_MIB_OP, 43u64, ea, ei, 256u64, 16384u64) else {
+            return .None
+        }
+        let rv = raw.view_of()
+        if rv.len() < 4u64 { return .None }
+        let count = r3_pcap_rd_u32_le(rv, 0u64).to_u64()
+        let out: Vec<win32_t3_net_ras_3.WlanIfaceDesc> = Vec.with_capacity(std.num.min(count, 32u64))
+        let pos: u64 = 4u64
+        for _ in 0u64..count {
+            if pos + 24u64 > rv.len() { return .None }
+            let lo = r3_pcap_rd_u32_le(rv, pos).to_u64()
+                | (r3_pcap_rd_u32_le(rv, pos + 4u64).to_u64() << 32u32)
+            let hi = r3_pcap_rd_u32_le(rv, pos + 8u64).to_u64()
+                | (r3_pcap_rd_u32_le(rv, pos + 12u64).to_u64() << 32u32)
+            let state = r3_pcap_rd_u32_le(rv, pos + 16u64)
+            let dlen = r3_pcap_rd_u32_le(rv, pos + 20u64).to_u64()
+            let dstart = pos + 24u64
+            if dlen > rv.len() || dstart + dlen > rv.len() { return .None }
+            let desc = std.text.from_utf8_lossy(rv[dstart..dstart + dlen])
+            out.push(win32_t3_net_ras_3.WlanIfaceDesc {
+                guid: win32_t3_net_ras_3.Guid { lo, hi }
+                description: move desc
+                state
+            })
+            pos = dstart + dlen
+        }
+        .Some(move out)
+    }
     fn wlan_eval_sddl(sddl: str) -> win32_t3_net_ras_3.SddlCheckResult { wb_wlan_eval_sddl(sddl) }
     fn hmac_sha256_empty_key(data: [u8]) -> Option<[u8; 32]> {
         let b = std.bytes.Bytes.with_capacity(4u64 + data.len())

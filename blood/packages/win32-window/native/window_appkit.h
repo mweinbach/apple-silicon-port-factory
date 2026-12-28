@@ -374,6 +374,25 @@ int32_t  aspf_win_dialog_present_task(uint32_t flags, uint64_t session_id,
 int32_t  aspf_win_dialog_update_task(uint32_t flags, uint64_t session_id,
                                      const uint8_t *payload, uint32_t payload_len);
 
+/* Shutdown confirmation outcomes (`*out_outcome`). */
+#define ASPF_WIN_SHUTDOWN_SENT             0
+#define ASPF_WIN_SHUTDOWN_CANCELLED        1
+#define ASPF_WIN_SHUTDOWN_BUSY             2
+#define ASPF_WIN_SHUTDOWN_DENIED_TCC       3
+#define ASPF_WIN_SHUTDOWN_NO_GUI           4
+#define ASPF_WIN_SHUTDOWN_UNSUPPORTED      5
+
+/* Prompt the user before asking `com.apple.loginwindow` to show its restart or
+ * shutdown confirmation dialog (never issues an unprompted restart/shutdown).
+ * On iOS, dispatches a non-blocking informative `UIAlertController` when a host
+ * surface is attached and immediately returns `ASPF_WIN_ERR_UNSUPPORTED`
+ * (`*out_outcome = ASPF_WIN_SHUTDOWN_UNSUPPORTED`). Fails closed immediately
+ * with `ASPF_WIN_ERR_NO_GUI` in headless mode or when no GUI is available. */
+int32_t  aspf_win_dialog_confirm_shutdown(uint32_t flags, uint32_t reboot,
+                                          uint32_t force, uint32_t reason,
+                                          int32_t *out_outcome,
+                                          int32_t *out_osstatus);
+
 #ifdef __cplusplus
 }
 #endif

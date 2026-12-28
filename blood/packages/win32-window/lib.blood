@@ -769,6 +769,52 @@ pub fn dialog_update_task(
     check_rc(WindowAppkitFfi.dialog_update_task(flags, session_id, ps, payload.len().to_u32()))?
 }
 
+/// Shutdown confirmation outcomes returned by `dialog_confirm_shutdown`.
+pub const WIN_SHUTDOWN_SENT: i32 = 0i32
+pub const WIN_SHUTDOWN_CANCELLED: i32 = 1i32
+pub const WIN_SHUTDOWN_BUSY: i32 = 2i32
+pub const WIN_SHUTDOWN_DENIED_TCC: i32 = 3i32
+pub const WIN_SHUTDOWN_NO_GUI: i32 = 4i32
+pub const WIN_SHUTDOWN_UNSUPPORTED: i32 = 5i32
+
+/// Request passed to `dialog_confirm_shutdown`.
+@derive(Copy, Eq, Show)
+pub struct ShutdownConfirmRequest {
+    pub reboot: bool
+    pub force: bool
+    pub reason: u32
+}
+
+/// Outcome returned by `dialog_confirm_shutdown`.
+@derive(Copy, Eq, Show)
+pub struct ShutdownConfirmOutcome {
+    pub outcome: i32
+    pub osstatus: i32
+}
+
+/// Prompt the user via an `NSAlert` (`Cancel` default) before asking
+/// `com.apple.loginwindow` to display its restart/shutdown confirmation sheet
+/// (never triggers an unprompted restart/shutdown). On iOS, dispatches a
+/// non-blocking informative `UIAlertController` when a host surface is attached
+/// and fails with `.Unsupported`. Fails immediately with `.NoGuiSession` when
+/// headless or when no GUI is available.
+pub fn dialog_confirm_shutdown(
+    flags: u32,
+    req: ShutdownConfirmRequest,
+) -> ShutdownConfirmOutcome needs { WindowAppkitFfi } fails { WindowError } {
+    let outcome: i32 = WIN_SHUTDOWN_NO_GUI
+    let osstatus: i32 = 0i32
+    check_rc(WindowAppkitFfi.dialog_confirm_shutdown(
+        flags,
+        if req.reboot { 1u32 } else { 0u32 },
+        if req.force { 1u32 } else { 0u32 },
+        req.reason,
+        mut outcome,
+        mut osstatus,
+    ))?
+    ShutdownConfirmOutcome { outcome, osstatus }
+}
+
 /// Play the macOS system alert sound via `NSBeep` (requires GUI session; never
 /// calls `dispatch_sync`). Returns `.Unsupported` on iOS / non-Apple hosts.
 pub fn beep() needs { WindowAppkitFfi } fails { WindowError } {

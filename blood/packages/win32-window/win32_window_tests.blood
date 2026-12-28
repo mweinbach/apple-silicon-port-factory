@@ -1013,3 +1013,30 @@ test "modal dialogs fail closed immediately when headless or invalid" {
         }
     }
 }
+
+test "shutdown confirmation dialog fails closed immediately when headless" {
+    provide { WindowAppkitFfi } {
+        let req_off = ShutdownConfirmRequest { reboot: false, force: false, reason: 0u32 }
+        let req_reb = ShutdownConfirmRequest { reboot: true, force: true, reason: 0x8004_0001u32 }
+        assert_werr(try dialog_confirm_shutdown(WIN_DLG_FLAG_HEADLESS, req_off), .NoGuiSession)
+        assert_werr(try dialog_confirm_shutdown(WIN_DLG_FLAG_HEADLESS, req_reb), .NoGuiSession)
+
+        let outcome: i32 = -1i32
+        let osstatus: i32 = 99i32
+        let rc = WindowAppkitFfi.dialog_confirm_shutdown(
+            WIN_DLG_FLAG_HEADLESS,
+            1u32,
+            0u32,
+            0u32,
+            mut outcome,
+            mut osstatus,
+        )
+        assert rc == WIN_ERR_NO_GUI
+        assert outcome == WIN_SHUTDOWN_NO_GUI
+        assert osstatus == 0i32
+
+        if !dialog_is_available(0u32) && !host_surface_state().attached {
+            assert_werr(try dialog_confirm_shutdown(0u32, req_off), .NoGuiSession)
+        }
+    }
+}

@@ -7,6 +7,8 @@
  *   - `aspf_win_dialog_present_task` (`NSAlert` + accessory `NSStackView`)
  *   - `aspf_win_dialog_update_task` (live update via `CFRunLoopSource` in
  *     `kCFRunLoopCommonModes` + `NSModalPanelRunLoopMode`)
+ *   - `aspf_win_dialog_confirm_shutdown` (macOS `NSAlert` -> `loginwindow`
+ *     confirmation dialog; iOS fire-and-forget informative `UIAlertController`)
  *
  * Threading & headless safety:
  *   - NEVER calls `dispatch_sync(dispatch_get_main_queue(), ...)`.
@@ -32,6 +34,25 @@
 #include <TargetConditionals.h>
 #endif
 
+#if defined(__APPLE__) && (TARGET_OS_OSX || TARGET_OS_IPHONE)
+#include <stdatomic.h>
+#include <strings.h>
+
+static _Atomic int32_t g_shutdown_prompt_active = 0;
+
+static int32_t aspf_dlg_env_headless(void) {
+    const char *v = getenv("PORT_HEADLESS");
+    if (v == NULL || v[0] == '\0') {
+        return 0;
+    }
+    if (strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 ||
+        strcasecmp(v, "no") == 0 || strcasecmp(v, "off") == 0) {
+        return 0;
+    }
+    return 1;
+}
+#endif
+
 #if defined(__APPLE__) && TARGET_OS_OSX
 
 #import <AppKit/AppKit.h>
@@ -39,8 +60,6 @@
 #import <Foundation/Foundation.h>
 
 #include <pthread.h>
-#include <stdatomic.h>
-#include <strings.h>
 
 enum {
     ASPF_DLG_MAX_BUTTONS = 16,
@@ -81,18 +100,6 @@ typedef struct {
 
 static AspfDlgQueue g_dlg_present_q = { PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL };
 static AspfDlgQueue g_dlg_update_q = { PTHREAD_MUTEX_INITIALIZER, NULL, NULL, NULL };
-
-static int32_t aspf_dlg_env_headless(void) {
-    const char *v = getenv("PORT_HEADLESS");
-    if (v == NULL || v[0] == '\0') {
-        return 0;
-    }
-    if (strcmp(v, "0") == 0 || strcasecmp(v, "false") == 0 ||
-        strcasecmp(v, "no") == 0 || strcasecmp(v, "off") == 0) {
-        return 0;
-    }
-    return 1;
-}
 
 static int32_t aspf_dlg_can_present(uint32_t flags) {
     if ((flags & ASPF_WIN_DLG_FLAG_HEADLESS) != 0u) {
@@ -1030,6 +1037,187 @@ int32_t aspf_win_dialog_is_available(uint32_t flags) {
     return aspf_dlg_can_present(flags);
 }
 
+/* ------------------------------------------------------------------------- */
+/* 5. Shutdown / restart confirmation prompt (`NSAlert` -> `loginwindow`)    */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    uint32_t reboot;
+    uint32_t force;
+    uint32_t reason;
+    int32_t confirmed;
+    int32_t rc;
+} AspfShutdownPromptCtx;
+
+static void aspf_dlg_shutdown_main(void *raw) {
+    AspfShutdownPromptCtx *c = (AspfShutdownPromptCtx *)raw;
+    c->confirmed = 0;
+    c->rc = ASPF_WIN_ERR_OBJC;
+    NSAlert *alert = nil;
+    NSString *msg = nil;
+    NSMutableString *info = nil;
+    NSButton *cancel_btn = nil;
+    NSButton *action_btn = nil;
+    NSString *action_title = nil;
+    @try {
+        dlg_activate_app();
+        alert = [[NSAlert alloc] init];
+        const int is_reboot = (c->reboot != 0u);
+        const int is_force = (c->force != 0u);
+        msg = is_reboot ? @"Restart This Mac?" : @"Shut Down This Mac?";
+        info = [NSMutableString stringWithString:
+            is_reboot
+                ? @"A Windows application requested to restart this Mac."
+                : @"A Windows application requested to shut down this Mac."];
+        if (is_force) {
+            [info appendString:@" It requested that open applications be forced to close."];
+        }
+        if (c->reason != 0u) {
+            [info appendFormat:@" (Reason: 0x%08X)", c->reason];
+        }
+        [alert setMessageText:msg];
+        [alert setInformativeText:info];
+        [alert setAlertStyle:is_force ? NSAlertStyleCritical : NSAlertStyleWarning];
+        /* Button 0 is the Return-key default so pressing Return safely cancels. */
+        cancel_btn = [alert addButtonWithTitle:@"Cancel"];
+        [cancel_btn setKeyEquivalent:@"\r"];
+        action_title = is_reboot ? @"Restart\u2026" : @"Shut Down\u2026";
+        action_btn = [alert addButtonWithTitle:action_title];
+        [action_btn setKeyEquivalent:@""];
+        if (@available(macOS 11.0, *)) {
+            [action_btn setHasDestructiveAction:YES];
+        }
+        NSModalResponse resp = [alert runModal];
+        if (resp == NSAlertSecondButtonReturn) {
+            c->confirmed = 1;
+        }
+        c->rc = ASPF_WIN_OK;
+    } @catch (NSException *ex) {
+        (void)ex;
+        c->confirmed = 0;
+        c->rc = ASPF_WIN_ERR_OBJC;
+    }
+}
+
+static int32_t aspf_dlg_map_ae_status(int32_t code) {
+    if (code == 0) {
+        return ASPF_WIN_SHUTDOWN_SENT;
+    }
+    if (code == -1743) { /* errAEEventNotPermitted */
+        return ASPF_WIN_SHUTDOWN_DENIED_TCC;
+    }
+    if (code == -128) { /* userCanceledErr */
+        return ASPF_WIN_SHUTDOWN_CANCELLED;
+    }
+    return ASPF_WIN_SHUTDOWN_UNSUPPORTED;
+}
+
+int32_t aspf_win_dialog_confirm_shutdown(
+    uint32_t flags,
+    uint32_t reboot,
+    uint32_t force,
+    uint32_t reason,
+    int32_t *out_outcome,
+    int32_t *out_osstatus
+) {
+    if (out_outcome != NULL) { *out_outcome = ASPF_WIN_SHUTDOWN_NO_GUI; }
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
+    if (out_outcome == NULL || out_osstatus == NULL) {
+        return ASPF_WIN_ERR_INVALID;
+    }
+    if (!aspf_dlg_can_present(flags)) {
+        *out_outcome = ASPF_WIN_SHUTDOWN_NO_GUI;
+        return ASPF_WIN_ERR_NO_GUI;
+    }
+    int32_t expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &g_shutdown_prompt_active, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        *out_outcome = ASPF_WIN_SHUTDOWN_BUSY;
+        return ASPF_WIN_OK;
+    }
+    AspfShutdownPromptCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.reboot = reboot;
+    ctx.force = force;
+    ctx.reason = reason;
+    if (aspf_dlg_run_on_main_present(aspf_dlg_shutdown_main, &ctx) == 0) {
+        atomic_store_explicit(&g_shutdown_prompt_active, 0, memory_order_release);
+        *out_outcome = ASPF_WIN_SHUTDOWN_UNSUPPORTED;
+        return ASPF_WIN_ERR_OOM;
+    }
+    if (ctx.rc != ASPF_WIN_OK) {
+        atomic_store_explicit(&g_shutdown_prompt_active, 0, memory_order_release);
+        *out_outcome = ASPF_WIN_SHUTDOWN_UNSUPPORTED;
+        return ctx.rc;
+    }
+    if (ctx.confirmed == 0) {
+        atomic_store_explicit(&g_shutdown_prompt_active, 0, memory_order_release);
+        *out_outcome = ASPF_WIN_SHUTDOWN_CANCELLED;
+        return ASPF_WIN_OK;
+    }
+
+    /* Request only loginwindow's interactive confirmation sheet ('rrst'/'rsdn'). */
+    const AEEventClass ev_class = (AEEventClass)'aevt';
+    const AEEventID ev_id = (reboot != 0u) ? (AEEventID)'rrst' : (AEEventID)'rsdn';
+    const int on_main = pthread_main_np() != 0;
+    const NSAppleEventSendOptions send_opts = on_main
+        ? (NSAppleEventSendNoReply | NSAppleEventSendCanInteract)
+        : (NSAppleEventSendWaitForReply | NSAppleEventSendCanInteract);
+    const NSTimeInterval send_timeout = on_main ? 2.0 : 5.0;
+
+    int32_t outcome = ASPF_WIN_SHUTDOWN_UNSUPPORTED;
+    int32_t osstatus = 0;
+    @autoreleasepool {
+        NSAppleEventDescriptor *target = nil;
+        NSAppleEventDescriptor *event = nil;
+        NSAppleEventDescriptor *reply = nil;
+        NSAppleEventDescriptor *err_desc = nil;
+        NSError *send_err = nil;
+        @try {
+            target = [NSAppleEventDescriptor descriptorWithBundleIdentifier:@"com.apple.loginwindow"];
+            if (target != nil) {
+                event = [NSAppleEventDescriptor appleEventWithEventClass:ev_class
+                                                                 eventID:ev_id
+                                                        targetDescriptor:target
+                                                                returnID:(AEReturnID)kAutoGenerateReturnID
+                                                           transactionID:(AETransactionID)kAnyTransactionID];
+            }
+            if (event != nil) {
+                reply = [event sendEventWithOptions:send_opts timeout:send_timeout error:&send_err];
+                if (send_err == nil) {
+                    int32_t reply_err = 0;
+                    if (!on_main && reply != nil) {
+                        err_desc = [reply paramDescriptorForKeyword:(AEKeyword)'errn'];
+                        if (err_desc != nil) {
+                            reply_err = [err_desc int32Value];
+                        }
+                    }
+                    osstatus = reply_err;
+                    outcome = aspf_dlg_map_ae_status(reply_err);
+                } else {
+                    NSInteger code = [send_err code];
+                    if (code < (NSInteger)INT32_MIN) {
+                        osstatus = INT32_MIN;
+                    } else if (code > (NSInteger)INT32_MAX) {
+                        osstatus = INT32_MAX;
+                    } else {
+                        osstatus = (int32_t)code;
+                    }
+                    outcome = aspf_dlg_map_ae_status(osstatus);
+                }
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+            outcome = ASPF_WIN_SHUTDOWN_UNSUPPORTED;
+        }
+    }
+    atomic_store_explicit(&g_shutdown_prompt_active, 0, memory_order_release);
+    *out_outcome = outcome;
+    *out_osstatus = osstatus;
+    return ASPF_WIN_OK;
+}
+
 #else /* !(__APPLE__ && TARGET_OS_OSX) */
 
 ASPF_WIN_INTERNAL void aspf_win_priv_dialogs_init_main(void) {}
@@ -1095,5 +1283,137 @@ int32_t aspf_win_dialog_is_available(uint32_t flags) {
     (void)flags;
     return 0;
 }
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+int32_t aspf_win_dialog_confirm_shutdown(
+    uint32_t flags,
+    uint32_t reboot,
+    uint32_t force,
+    uint32_t reason,
+    int32_t *out_outcome,
+    int32_t *out_osstatus
+) {
+    (void)force;
+    (void)reason;
+    if (out_outcome != NULL) { *out_outcome = ASPF_WIN_SHUTDOWN_NO_GUI; }
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
+    if (out_outcome == NULL || out_osstatus == NULL) {
+        return ASPF_WIN_ERR_INVALID;
+    }
+    if ((flags & ASPF_WIN_DLG_FLAG_HEADLESS) != 0u ||
+        aspf_dlg_env_headless() != 0 ||
+        aspf_win_priv_host_is_attached() == 0) {
+        *out_outcome = ASPF_WIN_SHUTDOWN_NO_GUI;
+        return ASPF_WIN_ERR_NO_GUI;
+    }
+    *out_outcome = ASPF_WIN_SHUTDOWN_UNSUPPORTED;
+    int32_t expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_shutdown_prompt_active, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        const int is_reboot = (reboot != 0u);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSArray<UIScene *> *scene_arr = nil;
+            UIScene *scene = nil;
+            UIWindowScene *active_scene = nil;
+            NSArray<UIWindow *> *win_arr = nil;
+            UIWindow *win = nil;
+            UIWindow *key_win = nil;
+            UIViewController *top_vc = nil;
+            NSString *title = nil;
+            UIAlertController *alert = nil;
+            UIAlertAction *ok_action = nil;
+            int presented = 0;
+            @try {
+                scene_arr = [[[UIApplication sharedApplication] connectedScenes] allObjects];
+                for (NSUInteger i = 0u; i < [scene_arr count]; ++i) {
+                    scene = [scene_arr objectAtIndex:i];
+                    if ([scene isKindOfClass:[UIWindowScene class]] &&
+                        [scene activationState] == UISceneActivationStateForegroundActive) {
+                        active_scene = (UIWindowScene *)scene;
+                        break;
+                    }
+                }
+                if (active_scene != nil) {
+                    if (@available(iOS 15.0, *)) {
+                        key_win = [active_scene keyWindow];
+                    }
+                    if (key_win == nil) {
+                        win_arr = [active_scene windows];
+                        for (NSUInteger i = 0u; i < [win_arr count]; ++i) {
+                            win = [win_arr objectAtIndex:i];
+                            if ([win isKeyWindow]) {
+                                key_win = win;
+                                break;
+                            }
+                        }
+                        if (key_win == nil) {
+                            key_win = [win_arr firstObject];
+                        }
+                    }
+                }
+                top_vc = [key_win rootViewController];
+                while (top_vc != nil && [top_vc presentedViewController] != nil) {
+                    top_vc = [top_vc presentedViewController];
+                }
+                if (top_vc != nil &&
+                    ![top_vc isKindOfClass:[UIAlertController class]] &&
+                    ![top_vc isBeingDismissed] &&
+                    ![top_vc isBeingPresented]) {
+                    title = is_reboot ? @"Restart Requested" : @"Shut Down Requested";
+                    alert = [UIAlertController
+                        alertControllerWithTitle:title
+                                         message:@"Apps cannot restart or shut down this device on iOS or iPadOS."
+                                  preferredStyle:UIAlertControllerStyleAlert];
+                    ok_action = [UIAlertAction actionWithTitle:@"OK"
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(UIAlertAction *action) {
+                        (void)action;
+                        atomic_store_explicit(&g_shutdown_prompt_active, 0, memory_order_release);
+                    }];
+                    [alert addAction:ok_action];
+                    [top_vc presentViewController:alert animated:YES completion:nil];
+                    presented = 1;
+                }
+            } @catch (NSException *ex) {
+                (void)ex;
+                presented = 0;
+            }
+            if (presented == 0) {
+                atomic_store_explicit(&g_shutdown_prompt_active, 0, memory_order_release);
+            }
+        });
+    }
+    return ASPF_WIN_ERR_UNSUPPORTED;
+}
+
+#else
+
+int32_t aspf_win_dialog_confirm_shutdown(
+    uint32_t flags,
+    uint32_t reboot,
+    uint32_t force,
+    uint32_t reason,
+    int32_t *out_outcome,
+    int32_t *out_osstatus
+) {
+    (void)reboot; (void)force; (void)reason;
+    if (out_outcome != NULL) { *out_outcome = ASPF_WIN_SHUTDOWN_UNSUPPORTED; }
+    if (out_osstatus != NULL) { *out_osstatus = 0; }
+    if (out_outcome == NULL || out_osstatus == NULL) {
+        return ASPF_WIN_ERR_INVALID;
+    }
+    if ((flags & ASPF_WIN_DLG_FLAG_HEADLESS) != 0u) {
+        *out_outcome = ASPF_WIN_SHUTDOWN_NO_GUI;
+        return ASPF_WIN_ERR_NO_GUI;
+    }
+    return ASPF_WIN_ERR_UNSUPPORTED;
+}
+
+#endif
 
 #endif

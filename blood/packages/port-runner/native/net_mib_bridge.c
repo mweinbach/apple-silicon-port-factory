@@ -54,6 +54,15 @@
 #define ASPF_HAS_RESOLV 0
 #endif
 
+#if defined(__APPLE__) && !(defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE) && \
+    __has_include(<net/if_media.h>) && __has_include(<CommonCrypto/CommonDigest.h>)
+#include <CommonCrypto/CommonDigest.h>
+#include <net/if_media.h>
+#define ASPF_HAS_IF_MEDIA 1
+#else
+#define ASPF_HAS_IF_MEDIA 0
+#endif
+
 // Portable Darwin routing/sysctl constants (avoids private/missing iOS SDK headers).
 #define D_WIN_AF_UNSPEC 0u
 #define D_WIN_AF_INET 2u
@@ -2029,6 +2038,145 @@ static int32_t op_posix_user_info(uint8_t *out_buf, uint32_t out_cap, uint64_t *
 }
 
 // ---------------------------------------------------------------------------
+// Subop 43: Privacy-safe WLAN interface enumeration (`SIOCGIFMEDIA`)
+// ---------------------------------------------------------------------------
+
+#define D_MAX_WLAN_IFACES 32u
+
+static int wlan_enum_is_disabled(void) {
+    const char *v = getenv("PORT_WLAN_ENUM");
+    if (v == NULL || v[0] == '\0') {
+        return 0;
+    }
+    size_t n = strlen(v);
+    char low[8];
+    if (n >= sizeof(low)) {
+        return 0;
+    }
+    for (size_t i = 0u; i < n; i++) {
+        unsigned char ch = (unsigned char)v[i];
+        if (ch >= (unsigned char)'A' && ch <= (unsigned char)'Z') {
+            ch = (unsigned char)(ch - (unsigned char)'A' + (unsigned char)'a');
+        }
+        low[i] = (char)ch;
+    }
+    low[n] = '\0';
+    return strcmp(low, "0") == 0 || strcmp(low, "false") == 0 ||
+           strcmp(low, "no") == 0 || strcmp(low, "off") == 0;
+}
+
+#if ASPF_HAS_IF_MEDIA
+typedef struct {
+    char name[IFNAMSIZ];
+    uint32_t state;
+} WlanEntry;
+#endif
+
+static int32_t op_wlan_enum_interfaces(uint8_t *out_buf, uint32_t out_cap, uint64_t *rep) {
+    ByteBuf b = {0};
+    if (wlan_enum_is_disabled()) {
+        bb_u32(&b, 0u);
+        rep[0] = 0u;
+        int32_t rc = finish_buf(&b, out_buf, out_cap, rep);
+        bb_free(&b);
+        return rc;
+    }
+#if ASPF_HAS_IF_MEDIA
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) {
+        rep[5] = errno_to_win32(errno);
+        return ASPF_NET_MIB_NOT_SUPPORTED;
+    }
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        int e = errno;
+        freeifaddrs(list);
+        rep[5] = errno_to_win32(e);
+        return ASPF_NET_MIB_NOT_SUPPORTED;
+    }
+    set_cloexec_nosigpipe(fd);
+
+    WlanEntry entries[D_MAX_WLAN_IFACES];
+    uint32_t count = 0u;
+    for (struct ifaddrs *ifa = list; ifa != NULL && count < D_MAX_WLAN_IFACES; ifa = ifa->ifa_next) {
+        if (ifa->ifa_name == NULL || ifa->ifa_name[0] == '\0') {
+            continue;
+        }
+        if ((ifa->ifa_flags & IFF_LOOPBACK) != 0u) {
+            continue;
+        }
+        int dup = 0;
+        for (struct ifaddrs *p = list; p != ifa; p = p->ifa_next) {
+            if (p->ifa_name != NULL && strcmp(p->ifa_name, ifa->ifa_name) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        struct ifmediareq ifmr;
+        memset(&ifmr, 0, sizeof(ifmr));
+        snprintf(ifmr.ifm_name, sizeof(ifmr.ifm_name), "%s", ifa->ifa_name);
+        ifmr.ifm_count = 0;
+        if (ioctl(fd, SIOCGIFMEDIA, &ifmr) != 0) {
+            continue;
+        }
+        if (IFM_TYPE(ifmr.ifm_current) != IFM_IEEE80211) {
+            continue;
+        }
+        uint32_t state = 4u; // disconnected
+        if ((ifa->ifa_flags & IFF_UP) == 0u) {
+            state = 0u; // not_ready
+        } else if ((ifa->ifa_flags & IFF_RUNNING) != 0u &&
+                   (ifmr.ifm_status & IFM_AVALID) != 0 &&
+                   (ifmr.ifm_status & IFM_ACTIVE) != 0) {
+            state = 1u; // connected
+        }
+        memset(&entries[count], 0, sizeof(entries[count]));
+        snprintf(entries[count].name, sizeof(entries[count].name), "%s", ifa->ifa_name);
+        entries[count].state = state;
+        count++;
+    }
+    close(fd);
+    freeifaddrs(list);
+
+    bb_u32(&b, count);
+    static const char k_prefix[] = "aspf-wlan-if-v1:";
+    for (uint32_t i = 0u; i < count; i++) {
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_CTX sha;
+        CC_SHA256_Init(&sha);
+        CC_SHA256_Update(&sha, k_prefix, (CC_LONG)(sizeof(k_prefix) - 1u));
+        CC_SHA256_Update(&sha, entries[i].name, (CC_LONG)strlen(entries[i].name));
+        CC_SHA256_Final(digest, &sha);
+        // Stamp RFC-4122 version 5 and variant 1 (zero SSID/BSSID/MAC exposure).
+        digest[6] = (uint8_t)((digest[6] & 0x0Fu) | 0x50u);
+        digest[8] = (uint8_t)((digest[8] & 0x3Fu) | 0x80u);
+        char desc[128];
+        int dlen = (count == 1u)
+            ? snprintf(desc, sizeof(desc), "IEEE 802.11 Wireless Interface")
+            : snprintf(desc, sizeof(desc), "IEEE 802.11 Wireless Interface (%s)", entries[i].name);
+        if (dlen < 0) dlen = 0;
+        size_t dn = (size_t)dlen >= sizeof(desc) ? (sizeof(desc) - 1u) : (size_t)dlen;
+        bb_push(&b, digest, 16u);
+        bb_u32(&b, entries[i].state);
+        bb_lp32(&b, desc, dn);
+    }
+    rep[0] = (uint64_t)count;
+    int32_t rc = finish_buf(&b, out_buf, out_cap, rep);
+    bb_free(&b);
+    return rc;
+#else
+    bb_u32(&b, 0u);
+    rep[0] = 0u;
+    int32_t rc = finish_buf(&b, out_buf, out_cap, rep);
+    bb_free(&b);
+    return rc;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Subops 60..=64: Non-blocking POSIX TCP HTTP.sys listener & conn bridge
 // ---------------------------------------------------------------------------
 
@@ -2658,6 +2806,7 @@ int32_t aspf_runner_net_mib_dispatch(
         }
         case 41u: return op_resolv_v6(out_buf, out_cap, rep);
         case 42u: return op_posix_user_info(out_buf, out_cap, rep);
+        case 43u: return op_wlan_enum_interfaces(out_buf, out_cap, rep);
         case 60u: return op_http_bind(a0, a1, a7, in_buf, in_len, rep);
         case 61u: return op_http_unbind(a7, in_buf, in_len, rep);
         case 62u: return op_http_accept(a0, a1, a7, out_buf, out_cap, rep);

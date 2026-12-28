@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 /// Generic middleware observer hook dispatcher (`WAVE_OP_STEAM_EOS_OP` `100..=104`),
-/// native AppKit modal dialog dispatcher (`WAVE_OP_USER32_DESKTOP_SESSION` `30..=33`),
+/// native AppKit modal dialog dispatcher (`WAVE_OP_USER32_DESKTOP_SESSION` `30..=34`),
 /// and Apple `libpcap` bridge (`WAVE_OP_NET_MIB_OP` `100..=108`).
 ///
 /// 100% game-agnostic; works on macOS and iOS (dialogs and `libpcap` fail closed
@@ -122,7 +122,7 @@ priv fn wave_op_mw_observer(
 }
 
 // ---------------------------------------------------------------------------
-// AppKit modal dialogs (`WAVE_OP_USER32_DESKTOP_SESSION` `30..=33`)
+// AppKit modal dialogs (`WAVE_OP_USER32_DESKTOP_SESSION` `30..=34`)
 // ---------------------------------------------------------------------------
 
 priv fn wave_dlg_base_flags(h: RunnerHandle) -> u32 {
@@ -153,16 +153,63 @@ priv fn wave_dlg_rd_lp32(buf: [u8], pos: u64) -> Option<(u64, u64, u64)> {
     .Some((start, n, start + n))
 }
 
-/// Dispatch `WAVE_OP_USER32_DESKTOP_SESSION` subops `30..=33`:
+/// Dispatch `WAVE_OP_USER32_DESKTOP_SESSION` subop `34` (`initiate_system_shutdown`):
+/// `a0=reboot (0|1)`, `a1=force (0|1)`, `a2=reason (u32)`, `in_len=0`.
+/// Allows an attached external host surface (`host_surface_state().attached`) when
+/// `windowed` and not headless so iOS can present its informative `UIAlertController`.
+priv fn wave_op_confirm_shutdown(
+    ctx: WaveHostCtx,
+    req: port_wave_abi.WaveHostReq,
+    mut rep: port_wave_abi.WaveHostRep,
+) -> i32 needs { win32_window.WindowAppkitFfi } {
+    if req.in_len != 0u32 {
+        return port_wave_abi.WAVE_HOST_INVALID_ARG
+    }
+    let req_flags = req.flags.to_u32() & win32_window.WIN_DLG_FLAG_HEADLESS
+    if req_flags != 0u32 {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    let h = ctx.h
+    let windowed = with_meta(h) { mut m => m.windowed }
+    if !windowed {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    let base_flags = wave_dlg_base_flags(h)
+    if base_flags != 0u32 && !win32_window.host_surface_state().attached {
+        return port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+    match (try win32_window.dialog_confirm_shutdown(
+        req_flags,
+        win32_window.ShutdownConfirmRequest {
+            reboot: req.a0 != 0u64
+            force: req.a1 != 0u64
+            reason: u32_lo(req.a2)
+        },
+    )) {
+        .Ok(out) => {
+            rep.r0 = out.outcome.cast_unsigned().to_u64()
+            rep.r1 = out.osstatus.to_i64().cast_unsigned()
+            port_wave_abi.WAVE_HOST_OK
+        }
+        .Err(.InvalidArgument) => port_wave_abi.WAVE_HOST_INVALID_ARG
+        .Err(_) => port_wave_abi.WAVE_HOST_UNAVAILABLE
+    }
+}
+
+/// Dispatch `WAVE_OP_USER32_DESKTOP_SESSION` subops `30..=34`:
 ///   - `30`: `sh_browse_for_folder` (`a0=owner`, `a1=bif_flags`, `in=title utf8`, `out=win_path utf8`)
 ///   - `31`: `platform_alert` (`a0=is_error`, `in=lp32(caption)+lp32(text)+buttons_lp32`)
 ///   - `32`: `present_task_dialog` (`a0=session_id`, `in=v1 task payload`)
 ///   - `33`: `task_dialog_live_update` (`a0=session_id`, `in=v1 update payload`)
+///   - `34`: `initiate_system_shutdown` (`a0=reboot`, `a1=force`, `a2=reason`, `in_len=0`)
 priv fn wave_op_ui_dialog(
     ctx: WaveHostCtx,
     req: port_wave_abi.WaveHostReq,
     mut rep: port_wave_abi.WaveHostRep,
 ) -> i32 needs { port_guest_mem.GuestMemSys, win32_window.WindowAppkitFfi } {
+    if req.subop == 34u64 {
+        return wave_op_confirm_shutdown(ctx, req, mut rep)
+    }
     let h = ctx.h
     let in_len = req.in_len.to_u64()
     if in_len > WAVE_DLG_MAX_IO_LEN || (in_len > 0u64 && req.in_ptr == 0u64) {
