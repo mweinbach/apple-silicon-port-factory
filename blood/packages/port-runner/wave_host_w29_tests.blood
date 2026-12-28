@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Headless-safe unit tests for Wave 29 `port-runner` spine wiring:
+///   - `0x0C0C:34` (`initiate_system_shutdown` confirm prompt; never presents a
+///     modal `NSAlert` or dispatches a `loginwindow` event here)
+///   - `0x1109:43` (`wlan_enum_interfaces` via `SIOCGIFMEDIA`, `PORT_WLAN_ENUM`)
+///   - `0x1503:40..=43, 49` (opt-in `PORT_WINUSB=1` IOKit WinUSB bridge and
+///     `w29_usb_try_open` / `w29_usb_close` / `runner_winusb_cleanup_owner`)
+namespace port_runner
+
+priv const W29_WLAN_ENV: str = "PORT_WLAN_ENUM"
+priv const W29_USB_ENV: str = "PORT_WINUSB"
+priv const W29_USB_MISSING_PATH: str = "\\\\?\\usb#vid_0000&pid_0000#0#{dee824ef-729b-4a0e-9c14-b7117d33a817}"
+
+priv fn w29_rd_u16_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64() | (buf[off + 1u64].to_u64() << 8u32)
+}
+
+priv fn w29_rd_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn w29_write_cstr_a(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 1u64)
+    b.push_bytes(raw.view_of())
+    b.push_byte(0u8)
+    let _ = (try port_guest_mem.write_from(va, b.view_of())).is_ok()
+}
+
+priv fn w29_write_cstr_w(va: u64, s: str) needs { port_guest_mem.GuestMemSys } {
+    let raw = std.bytes.of_str(s)
+    let b = std.bytes.Bytes.with_capacity((raw.len() + 1u64) * 2u64)
+    for i in 0u64..raw.len() {
+        b.push_byte(raw[i])
+        b.push_byte(0u8)
+    }
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    let _ = (try port_guest_mem.write_from(va, b.view_of())).is_ok()
+}
+
+priv fn w29_assert_wlan_empty(sentinel: u32) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let mib = port_wave_abi.WAVE_OP_NET_MIB_OP
+    let empty_in: [u8; 0] = []
+    let out: [u8; 4] = [0xFFu8; 4]
+    win32_rt_base.tls_set_last_error(sentinel)
+    let (rc, rep) = wave_test_call_bufs(mib, 43u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut out)
+    assert rc == port_wave_abi.WAVE_HOST_OK
+    assert rep.r0 == 0u64 && rep.out_len == 4u32 && rep.ntstatus == 0i32
+    assert w29_rd_u32_le(out, 0u64) == 0u32
+    assert rep.win32_err == sentinel && win32_rt_base.tls_get_last_error() == sentinel
+}
+
+priv fn w29_run_shutdown_checks(h: RunnerHandle) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let ds = port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION
+    let unavail = port_wave_abi.WAVE_HOST_UNAVAILABLE
+    let headless_flag = win32_window.WIN_DLG_FLAG_HEADLESS.to_u16()
+    assert wave_op_preserves_last_error(ds, 34u64)
+    assert !wave_op_preserves_last_error(ds, 35u64)
+    assert with_meta(h) { mut m => !m.windowed }
+
+    let sentinel: u32 = 0x2901u32
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    win32_rt_base.tls_set_last_error(sentinel)
+
+    // Default headless (`windowed == false`): immediate `WAVE_HOST_UNAVAILABLE`.
+    let (r0, rep0) = wave_test_call_op(ds, 34u64, 0u64, 0u64, 0u64, 0u64)
+    assert r0 == unavail && rep0.win32_err == sentinel
+    let (r1, rep1) = wave_test_call_op(ds, 34u64, 1u64, 1u64, 0x8004_0001u64, 0u64)
+    assert r1 == unavail && rep1.win32_err == sentinel
+
+    // Explicit `WIN_DLG_FLAG_HEADLESS`: immediate `WAVE_HOST_UNAVAILABLE`.
+    let (r2, rep2) = wave_test_call_bufs(ds, 34u64, headless_flag, 0u64, 0u64, 0u64, 0u64, empty_in, mut empty_out)
+    assert r2 == unavail && rep2.win32_err == sentinel
+    let (r3, rep3) = wave_test_call_bufs(ds, 34u64, headless_flag, 1u64, 1u64, 0x8004_0001u64, 0u64, empty_in, mut empty_out)
+    assert r3 == unavail && rep3.win32_err == sentinel
+
+    // Non-empty input payload is rejected without changing `LastError`.
+    let bad_in: [u8; 1] = [1u8]
+    let (r4, rep4) = wave_test_call_bufs(ds, 34u64, headless_flag, 0u64, 0u64, 0u64, 0u64, bad_in, mut empty_out)
+    assert r4 == port_wave_abi.WAVE_HOST_INVALID_ARG && rep4.win32_err == sentinel
+    assert win32_rt_base.tls_get_last_error() == sentinel
+}
+
+priv fn w29_run_wlan_checks() needs {
+    std.sys.Env,
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+    win32_vulkan.MoltenVkSys,
+} {
+    let mib = port_wave_abi.WAVE_OP_NET_MIB_OP
+    assert wave_op_preserves_last_error(mib, 43u64)
+
+    let orig_wlan = std.sys.Env.var(W29_WLAN_ENV)
+    defer w28_restore_env(W29_WLAN_ENV, orig_wlan)
+
+    if orig_wlan is .Some(v) && v == "0" {
+        w29_assert_wlan_empty(0x2910u32)
+    }
+
+    assert win32_vulkan.mvk_unset_process_env(W29_WLAN_ENV)
+    let sentinel: u32 = 0x2911u32
+    let empty_in: [u8; 0] = []
+    let tiny: [u8; 2] = [0u8; 2]
+    win32_rt_base.tls_set_last_error(sentinel)
+
+    // Buffer-too-small probe reports exact required byte length and preserves `LastError`.
+    let (rt, rept) = wave_test_call_bufs(mib, 43u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut tiny)
+    assert rt == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    assert rept.out_len >= 4u32 && rept.win32_err == sentinel
+    let need = rept.out_len.to_u64()
+
+    if need > 4u64 {
+        let short_buf = Vec.zeroed_u8(need - 1u64)
+        let (rs, reps) = wave_test_call_bufs(mib, 43u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut short_buf.view_of_mut())
+        assert rs == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && reps.out_len.to_u64() == need
+    }
+
+    let buf = Vec.zeroed_u8(need)
+    let (rc, rep) = wave_test_call_bufs(mib, 43u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut buf.view_of_mut())
+    assert rc == port_wave_abi.WAVE_HOST_OK && rep.out_len.to_u64() == need && rep.ntstatus == 0i32
+    assert rep.win32_err == sentinel && win32_rt_base.tls_get_last_error() == sentinel
+
+    let raw = buf.view_of()
+    let cnt = w29_rd_u32_le(raw, 0u64).to_u64()
+    assert cnt == rep.r0 && cnt <= 32u64
+    let pos: u64 = 4u64
+    for _ in 0u64..cnt {
+        assert need - pos >= 24u64
+        // RFC-4122 version 5 and variant 1 (name-derived SHA-256, zero SSID/BSSID/MAC).
+        assert (raw[pos + 6u64] & 0xF0u8) == 0x50u8
+        assert (raw[pos + 8u64] & 0xC0u8) == 0x80u8
+        let state = w29_rd_u32_le(raw, pos + 16u64)
+        assert state == 0u32 || state == 1u32 || state == 4u32
+        let dlen = w29_rd_u32_le(raw, pos + 20u64).to_u64()
+        assert dlen > 0u64 && need - (pos + 24u64) >= dlen
+        let .Ok(desc) = try std.text.from_utf8_slice(raw[pos + 24u64..pos + 24u64 + dlen]) else {
+            assert false
+            return
+        }
+        assert desc.starts_with("IEEE 802.11 Wireless Interface")
+        assert !desc.contains(":")
+        if cnt == 1u64 {
+            assert desc == "IEEE 802.11 Wireless Interface"
+        } else {
+            assert desc.starts_with("IEEE 802.11 Wireless Interface (") && desc.ends_with(")")
+        }
+        pos += 24u64 + dlen
+    }
+    assert pos == need
+
+    if cnt > 0u64 {
+        let buf2 = Vec.zeroed_u8(need)
+        let (rc2, rep2) = wave_test_call_bufs(mib, 43u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut buf2.view_of_mut())
+        assert rc2 == port_wave_abi.WAVE_HOST_OK && rep2.r0 == cnt && rep2.out_len.to_u64() == need
+        for i in 0u64..16u64 {
+            assert buf2[4u64 + i] == raw[4u64 + i]
+        }
+    }
+
+    for off_val in ["0", "false", "no", "off"] {
+        assert win32_vulkan.mvk_set_process_env(W29_WLAN_ENV, off_val)
+        w29_assert_wlan_empty(sentinel)
+    }
+}
+
+priv fn w29_assert_winusb_unavailable(sentinel: u32) needs {
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let sa = port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP
+    let unavail = port_wave_abi.WAVE_HOST_UNAVAILABLE
+    win32_rt_base.tls_set_last_error(sentinel)
+    for sub in [40u64, 41u64, 42u64, 43u64, 49u64] {
+        let (rc, rep) = wave_test_call_op(sa, sub, 0u64, 0u64, 0u64, 0u64)
+        assert rc == unavail && rep.win32_err == sentinel
+        assert win32_rt_base.tls_get_last_error() == sentinel
+    }
+}
+
+priv fn w29_run_winusb_checks(
+    tl: ThreadLocalHandle,
+    ctx_h: u64,
+    scope: u64,
+    scratch: u64,
+) needs {
+    std.sys.Env,
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+    RunnerSyms,
+    RunnerWinUsbFfi,
+    win32_vulkan.MoltenVkSys,
+} {
+    let sa = port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP
+    let ok = port_wave_abi.WAVE_HOST_OK
+    for sub in 40u64..=43u64 {
+        assert wave_op_preserves_last_error(sa, sub)
+    }
+    assert wave_op_preserves_last_error(sa, 49u64)
+    assert !wave_op_preserves_last_error(sa, 39u64)
+    assert !wave_op_preserves_last_error(sa, 44u64)
+    assert !wave_op_preserves_last_error(sa, 48u64)
+    assert !wave_op_preserves_last_error(sa, 50u64)
+
+    assert w29_usb_is_handle(W29_PFX_USB | 1u64)
+    assert !w29_usb_is_handle(0u64)
+    assert !w29_usb_is_handle(std.u64.MAX)
+    assert !w29_usb_is_handle(0x4800_0000_0000_0001u64)
+    assert !w29_usb_is_handle(0x0026_0003_0000_0001u64)
+
+    let orig_usb = std.sys.Env.var(W29_USB_ENV)
+    defer w28_restore_env(W29_USB_ENV, orig_usb)
+
+    let empty_in: [u8; 0] = []
+    let empty_out: [u8; 0] = []
+    let tiny: [u8; 2] = [0u8; 2]
+
+    if orig_usb is .Some(v) && v == "1" {
+        let (ri, repi) = wave_test_call_bufs(sa, 40u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut tiny)
+        assert ri == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL && repi.out_len >= 4u32
+    }
+
+    // Unset / falsy -> fail closed with `WAVE_HOST_UNAVAILABLE`.
+    assert win32_vulkan.mvk_unset_process_env(W29_USB_ENV)
+    let sentinel: u32 = 0x2920u32
+    w29_assert_winusb_unavailable(sentinel)
+    assert win32_vulkan.mvk_set_process_env(W29_USB_ENV, "0")
+    w29_assert_winusb_unavailable(sentinel)
+
+    // `w29_usb_try_open` returns `.None` cleanly for both USB and non-USB paths when disabled.
+    thread_local_set_wave_ctx(tl, ctx_h)
+    defer thread_local_set_wave_ctx(tl, 0u64)
+    provide { RunnerThreadLocalLive(share_thread_local(tl)) } {
+        w29_write_cstr_a(scratch, "C:\\Windows\\notepad.exe")
+        assert w29_usb_try_open(scratch, false).is_none()
+        assert w29_usb_rt_try_open(scratch, false).is_none()
+        w29_write_cstr_a(scratch, W29_USB_MISSING_PATH)
+        assert w29_usb_try_open(scratch, false).is_none()
+        assert w29_usb_rt_try_open(scratch, false).is_none()
+        assert !w29_usb_close(W29_PFX_USB | 0x100u64)
+        assert !w29_usb_rt_close(W29_PFX_USB | 0x100u64)
+    }
+
+    // Enabled (`PORT_WINUSB=1`): enum, missing/invalid open, bogus close/init, cleanup.
+    assert win32_vulkan.mvk_set_process_env(W29_USB_ENV, "1")
+    win32_rt_base.tls_set_last_error(sentinel)
+
+    let (ret, repet) = wave_test_call_bufs(sa, 40u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut tiny)
+    assert ret == port_wave_abi.WAVE_HOST_BUFFER_TOO_SMALL
+    assert repet.out_len >= 4u32 && repet.win32_err == sentinel
+    let eneed = repet.out_len.to_u64()
+    let ebuf = Vec.zeroed_u8(eneed)
+    let (re, repe) = wave_test_call_bufs(sa, 40u64, 0u16, 0u64, 0u64, 0u64, 0u64, empty_in, mut ebuf.view_of_mut())
+    assert re == ok && repe.ntstatus == 0i32 && repe.out_len.to_u64() == eneed
+    assert repe.win32_err == sentinel
+    let eraw = ebuf.view_of()
+    let ecnt = w29_rd_u32_le(eraw, 0u64).to_u64()
+    assert ecnt == repe.r0 && ecnt <= 64u64
+    let epos: u64 = 4u64
+    for _ in 0u64..ecnt {
+        assert eneed - epos >= 16u64
+        assert eraw[epos + 10u64] != 0x09u8 // hubs excluded
+        let plen = w29_rd_u16_le(eraw, epos + 14u64)
+        assert plen > 0u64 && eneed - (epos + 16u64) >= plen
+        epos += 16u64 + plen
+    }
+    assert epos == eneed
+
+    // Subop 41: missing -> `2` (`ERROR_FILE_NOT_FOUND`); invalid -> `87`.
+    let miss_bytes = std.bytes.of_str(W29_USB_MISSING_PATH)
+    let (rm, repm) = wave_test_call_bufs(sa, 41u64, 0u16, 0u64, 0u64, 0u64, 0u64, miss_bytes.view_of(), mut empty_out)
+    assert rm == ok && repm.r0 == 0u64 && repm.ntstatus == 2i32 && repm.win32_err == sentinel
+
+    for bad_path in ["not-a-usb-path", "\\\\?\\usb#bad", ""] {
+        let bp = std.bytes.of_str(bad_path)
+        let (rb, repb) = wave_test_call_bufs(sa, 41u64, 0u16, 0u64, 0u64, 0u64, 0u64, bp.view_of(), mut empty_out)
+        assert rb == ok && repb.r0 == 0u64 && repb.ntstatus == 87i32 && repb.win32_err == sentinel
+    }
+
+    // Subops 42 / 43: bogus handles rejected safely with `6` (`ERROR_INVALID_HANDLE`).
+    for bogus in [0u64, 1u64, 0xDEAD_BEEFu64, W29_PFX_USB | 0x100u64] {
+        let (rc_c, rep_c) = wave_test_call_op(sa, 42u64, bogus, 0u64, 0u64, 0u64)
+        assert rc_c == ok && rep_c.r0 == 0u64 && rep_c.ntstatus == 6i32 && rep_c.win32_err == sentinel
+        let (rc_i, rep_i) = wave_test_call_op(sa, 43u64, bogus, 0u64, 0u64, 0u64)
+        assert rc_i == ok && rep_i.r0 == 0u64 && rep_i.ntstatus == 6i32 && rep_i.win32_err == sentinel
+    }
+
+    // Subop 49: cleanup owner succeeds cleanly.
+    let (rcl, repcl) = wave_test_call_op(sa, 49u64, 0u64, 0u64, 0u64, 0u64)
+    assert rcl == ok && repcl.r0 == 0u64 && repcl.ntstatus == 0i32 && repcl.win32_err == sentinel
+    assert win32_rt_base.tls_get_last_error() == sentinel
+
+    // `CreateFile{A,W}` / `CloseHandle` helpers with `PORT_WINUSB=1`.
+    provide { RunnerThreadLocalLive(share_thread_local(tl)) } {
+        w29_write_cstr_a(scratch, "C:\\Windows\\notepad.exe")
+        assert w29_usb_try_open(scratch, false).is_none()
+
+        w29_write_cstr_a(scratch, W29_USB_MISSING_PATH)
+        assert w29_usb_try_open(scratch, false) == .Some(std.u64.MAX)
+        assert win32_rt_base.tls_get_last_error() == 2u32
+        win32_rt_base.tls_set_last_error(0u32)
+        assert w29_usb_rt_try_open(scratch, false) == .Some(std.u64.MAX)
+        assert win32_rt_base.tls_get_last_error() == 2u32
+
+        win32_rt_base.tls_set_last_error(0u32)
+        w29_write_cstr_w(scratch, W29_USB_MISSING_PATH)
+        assert w29_usb_try_open(scratch, true) == .Some(std.u64.MAX)
+        assert win32_rt_base.tls_get_last_error() == 2u32
+        win32_rt_base.tls_set_last_error(0u32)
+        assert w29_usb_rt_try_open(scratch, true) == .Some(std.u64.MAX)
+        assert win32_rt_base.tls_get_last_error() == 2u32
+
+        win32_rt_base.tls_set_last_error(0u32)
+        w29_write_cstr_a(scratch, "\\\\?\\usb#bad")
+        assert w29_usb_try_open(scratch, false) == .Some(std.u64.MAX)
+        assert win32_rt_base.tls_get_last_error() == 87u32
+        win32_rt_base.tls_set_last_error(0u32)
+        assert w29_usb_rt_try_open(scratch, false) == .Some(std.u64.MAX)
+        assert win32_rt_base.tls_get_last_error() == 87u32
+
+        assert !w29_usb_close(W29_PFX_USB | 0x100u64)
+        assert !w29_usb_close(0u64)
+        assert !w29_usb_rt_close(W29_PFX_USB | 0x100u64)
+        assert !w29_usb_rt_close(0u64)
+    }
+
+    runner_winusb_cleanup_owner(0u64)
+    runner_winusb_cleanup_owner(scope)
+}
+
+test "wave_host_w29_shutdown_wlan_winusb" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        RunnerWinUsbFfi,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        assert port_wave_abi.WAVE_OP_COUNT == 184u32
+
+        let tmp = std.r#test.TempDir.with_prefix("port-runner-w29-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let scope = shard_table_direct_handle(shards)
+        let .Ok(scratch) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(scratch, 16384u64)).is_ok() }
+        let tl = new_thread_local_state(0u64, scratch, scratch + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_obj = make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        )
+        let ctx_h = wave_host_ctx_create(move ctx_obj)
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+
+        port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+        let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+        let prev_err = win32_rt_base.tls_get_last_error()
+        defer {
+            win32_rt_base.tls_set_last_error(prev_err)
+            let _ = port_wave_abi.host_swap_ctx(prev_ctx)
+            port_wave_abi.host_set_cb_cfn(.None)
+        }
+
+        w29_run_shutdown_checks(h)
+        w29_run_wlan_checks()
+        w29_run_winusb_checks(tl, ctx_h, scope, scratch)
+    }
+}

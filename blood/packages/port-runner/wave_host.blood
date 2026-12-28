@@ -490,7 +490,7 @@ priv fn wave_host_ctx_clone(ctx_h: u64) -> Option<WaveHostCtx> {
     .None
 }
 
-priv fn wave_host_ctx_destroy(ctx_h: u64) needs { port_guest_mem.GuestMemSys } {
+priv fn wave_host_ctx_destroy(ctx_h: u64) needs { port_guest_mem.GuestMemSys, RunnerSyms } {
     if ctx_h == 0u64 { return }
     let tries: u64 = 0u64
     while tries < WAVE_HOST_CTX_CLONE_TRIES {
@@ -499,6 +499,9 @@ priv fn wave_host_ctx_destroy(ctx_h: u64) needs { port_guest_mem.GuestMemSys } {
             if wave_w25_ctx_ref_dec_was_last(dh) {
                 wave_w25_sys_drop_state(ctx)
                 wave_w25_state_drop_state(ctx)
+                if dh != 0u64 {
+                    RunnerSyms.winusb_clear_scope(dh)
+                }
             }
             close_wave_host_ctx(move ctx)
             return
@@ -506,6 +509,93 @@ priv fn wave_host_ctx_destroy(ctx_h: u64) needs { port_guest_mem.GuestMemSys } {
         wave_host_wait_brief()
         tries += 1u64
     }
+}
+
+/// Invoke `WAVE_OP_SETUPAPI_DEV_OP` (`0x1503`) through the installed
+/// `aspf_runner_wave_host` callback (matching `w1_icu_call` in
+/// `w1_crt_bridge.blood`) so `runtime.blood` hooks reach `runner_winusb_op`
+/// without widening `RunnerHostServices` or touching `port-ios-host`.
+priv fn w29_usb_wave_call(
+    subop: u64,
+    a0: u64,
+    in_data: [u8],
+) -> (i32, port_wave_abi.WaveHostRep) needs {
+    RunnerSyms,
+    RunnerThreadLocal,
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let ctx_h = RunnerThreadLocal.get_wave_ctx()
+    if ctx_h == 0u64 {
+        return (port_wave_abi.WAVE_HOST_UNAVAILABLE, port_wave_abi.WaveHostRep.zero())
+    }
+    let saved_le = win32_rt_base.tls_get_last_error()
+    defer win32_rt_base.tls_set_last_error(saved_le)
+    port_wave_abi.host_set_cb_cfn(.Some(RunnerSyms.wave_host()))
+    let prev_ctx = port_wave_abi.host_swap_ctx(ctx_h)
+    defer { let _ = port_wave_abi.host_swap_ctx(prev_ctx) }
+    let req = port_wave_abi.WaveHostReq.for_op(port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP)
+    req.subop = subop
+    req.a0 = a0
+    req.tls3 = saved_le.to_u64()
+    let rep = port_wave_abi.WaveHostRep.zero()
+    let empty_out: [u8; 0] = []
+    let rc = port_wave_abi.host_call_bufs(mut req, mut rep, in_data, mut empty_out)
+    (rc, rep)
+}
+
+/// `CreateFile{A,W}` interception helper routing `\\?\usb#...` and
+/// `\\.\usb#...` through `0x1503:41` via `w29_usb_wave_call`.
+priv fn w29_usb_rt_try_open(
+    name_va: u64,
+    wide: bool,
+) -> Option<u64> needs {
+    RunnerSyms,
+    RunnerThreadLocal,
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    let .Some(name) = w26_read_guest_str(name_va, wide, 512u64) else {
+        return .None
+    }
+    let is_usb = w26_strip_prefix_ci(name, "\\\\?\\usb#").is_some()
+        || w26_strip_prefix_ci(name, "\\\\.\\usb#").is_some()
+    if !is_usb {
+        return .None
+    }
+    let raw = std.bytes.of_str(name)
+    let (rc, rep) = w29_usb_wave_call(41u64, 0u64, raw.view_of())
+    if rc == port_wave_abi.WAVE_HOST_UNAVAILABLE {
+        return .None
+    }
+    let err = rep.ntstatus.cast_unsigned()
+    if rc == port_wave_abi.WAVE_HOST_OK && err == 0u32 && rep.r0 != 0u64 {
+        return .Some(W29_PFX_USB | (rep.r0 & 0xFFFF_FFFFu64))
+    }
+    win32_rt_base.tls_set_last_error(if err != 0u32 { err } else { 50u32 })
+    .Some(std.u64.MAX)
+}
+
+/// `CloseHandle` / `NtClose` interception helper routing `W29_PFX_USB`
+/// handles through `0x1503:42` via `w29_usb_wave_call`.
+priv fn w29_usb_rt_close(
+    handle: u64,
+) -> bool needs {
+    RunnerSyms,
+    RunnerThreadLocal,
+    port_wave_abi.WaveHostSys,
+    port_guest_mem.GuestMemSys,
+} {
+    if !w29_usb_is_handle(handle) {
+        return false
+    }
+    let gen_id = handle & 0xFFFF_FFFFu64
+    if gen_id == 0u64 {
+        return false
+    }
+    let empty_in: [u8; 0] = []
+    let (rc, rep) = w29_usb_wave_call(42u64, gen_id, empty_in)
+    rc == port_wave_abi.WAVE_HOST_OK && rep.r0 != 0u64
 }
 
 /// Output sink writing into a shared `OutputCapture` and raising `has_output`
@@ -660,7 +750,9 @@ priv fn wave_op_preserves_last_error(op: u32, subop: u64) -> bool {
         port_wave_abi.WAVE_OP_SEC_DESCRIPTOR_OP => subop == 30u64 || subop == 33u64
         port_wave_abi.WAVE_OP_SYS_INFO => subop >= 10u64 && subop <= 13u64
         port_wave_abi.WAVE_OP_SCM_OP => subop == 22u64 || subop == 25u64 || subop == 30u64 || subop == 31u64
-        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP => subop >= 20u64 && subop <= 33u64
+        port_wave_abi.WAVE_OP_SETUPAPI_DEV_OP => (subop >= 20u64 && subop <= 33u64)
+            || (subop >= 40u64 && subop <= 43u64)
+            || subop == 49u64
         port_wave_abi.WAVE_OP_WMI_PDH_OP => subop == 20u64 || subop == 30u64 || subop == 31u64
         port_wave_abi.WAVE_OP_GPU_KMT_OP => subop == 0u64
             || subop == 1u64
@@ -676,7 +768,7 @@ priv fn wave_op_preserves_last_error(op: u32, subop: u64) -> bool {
             || (subop >= 70u64 && subop <= 79u64)
         port_wave_abi.WAVE_OP_STEAM_EOS_OP => (subop >= 100u64 && subop <= 104u64)
             || (subop >= 110u64 && subop <= 112u64)
-        port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION => subop >= 30u64 && subop <= 33u64
+        port_wave_abi.WAVE_OP_USER32_DESKTOP_SESSION => subop >= 30u64 && subop <= 34u64
         port_wave_abi.WAVE_OP_SHARD_PEER_CALL => subop == 0u64
             || subop == 1u64
             || subop == 3u64
@@ -710,6 +802,7 @@ priv fn wave_host_entry_inner(
     RunnerMwPcapFfi,
     RunnerFfmpegFfi,
     RunnerDotnetFfi,
+    RunnerWinUsbFfi,
     WaveShardFfi,
     win32_ws2.Ws2Sys,
     win32_bcrypt.BcryptAppleFfi,
@@ -855,6 +948,7 @@ priv fn runner_wave_host_callback(
         RunnerMwPcapFfi,
         RunnerFfmpegFfi,
         RunnerDotnetFfi,
+        RunnerWinUsbFfi,
         WaveShardFfi,
         win32_ws2.Ws2Sys,
         win32_bcrypt.BcryptAppleFfi,

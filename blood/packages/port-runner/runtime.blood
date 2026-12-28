@@ -124,6 +124,7 @@ pub shareable extern service RunnerSyms {
     @c_symbol("aspf_runner_sys_helper") fn sys_helper() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
     @c_symbol("aspf_runner_avx512_helper") fn avx512_helper() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> u64>
     fn set_layer_size(layer_raw: u64, width_px: f64, height_px: f64) = "aspf_runner_set_layer_size"
+    fn winusb_clear_scope(owner_scope: u64) = "aspf_runner_winusb_clear_scope"
 }
 
 /// Acyclic base host services required throughout `port-runner` execution.
@@ -7370,6 +7371,10 @@ priv fn dispatch_ntdll_call(
         let closed = w26_mm_close(h, args.arg(0u64))
         return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
     }
+    if id == win32_ntdll.EXP_NT_CLOSE && w29_usb_is_handle(args.arg(0u64)) {
+        let closed = w29_usb_rt_close(args.arg(0u64))
+        return .Continue { rax: win32_ntdll.status_to_u32(if closed { CP_ST_SUCCESS } else { CP_ST_INVALID_HANDLE }).to_u64() }
+    }
     if id == win32_ntdll.EXP_NT_DUPLICATE_OBJECT && w26_is_mountmgr_handle(args.arg(1u64)) {
         let same_proc = with_nt_slot(h) { mut slot =>
             if slot is .Some(nt) {
@@ -8960,6 +8965,11 @@ priv fn dispatch_kernel32_call_body(
         if !closed { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE) }
         return .Continue { rax: if closed { 1u64 } else { 0u64 } }
     }
+    if id == win32_kernel32.EXP_CLOSE_HANDLE && w29_usb_is_handle(args.arg(0u64)) {
+        let closed = w29_usb_rt_close(args.arg(0u64))
+        if !closed { win32_rt_base.tls_set_last_error(win32_abi_core.ERROR_INVALID_HANDLE) }
+        return .Continue { rax: if closed { 1u64 } else { 0u64 } }
+    }
     if id == win32_kernel32.EXP_DEVICE_IO_CONTROL && w26_is_mountmgr_handle(args.arg(0u64)) {
         let rv = w26_mm_ioctl(
             h, args.arg(0u64), args.u32(1u64), args.arg(2u64), args.u32(3u64),
@@ -8971,6 +8981,9 @@ priv fn dispatch_kernel32_call_body(
         let is_w = id == win32_kernel32.EXP_CREATE_FILE_W
         if w26_mm_try_open(h, args.arg(0u64), is_w, args.u32(1u64), args.u32(4u64)) is .Some(mh) {
             return .Continue { rax: mh }
+        }
+        if w29_usb_rt_try_open(args.arg(0u64), is_w) is .Some(uh) {
+            return .Continue { rax: uh }
         }
         w26_break_oplocks_for_create(h, args.arg(0u64), is_w, args.u32(1u64), args.u32(2u64))
     }
