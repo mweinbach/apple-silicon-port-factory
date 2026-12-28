@@ -1,0 +1,724 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+namespace dxil_opt
+
+// Pure unit tests for Wave 29 Slice W29-S5 sound single-wave convergence:
+// 1. `dx.op.117` (`WaveReadLaneAt`) with constant lane `c < n` in a single-wave
+//    group stage (tainted when inside a divergent block).
+// 2. Staged single-wave `OptHints.broadcast_loads` for non-coherent,
+//    non-raster-ordered, non-nonuniform uniform-address `bufferLoad`/`rawBufferLoad`
+//    in `optimize_default` (while `check_convergence` and `optimize_none` stay strict).
+// 3. Barrier-bracketed single-lane TGSM broadcast on multi-word TGSM arrays with
+//    non-constant values (rejecting intervening writes, dynamic GEPs, loop
+//    backedge writes bypassing the post-barrier, missing pre-barriers, and
+//    divergent guard blocks).
+
+priv fn compute_sm6(tx: u32, ty: u32, tz: u32, minor: u8, wave_size: Option<(u32, u32)>) -> dxil_parse.Shader {
+    let sh = base_compute(tx, ty, tz)
+    sh.wave = dxil_parse.WaveContext {
+        profile: .Some(dxbc_core.ProgramInfo {
+            kind: .Compute
+            major: 6u8
+            minor
+            dxil_version: 0x100u32 + minor.to_u32()
+        })
+        size: wave_size
+        declared: wave_size.is_some()
+    }
+    sh
+}
+
+priv fn build_wave_read_lane_at_shader(
+    tx: u32,
+    const_lane: Option<u32>,
+    divergent_block: bool,
+) -> dxil_parse.Shader {
+    let sh = compute_sm6(tx, 1u32, 1u32, 0u8, .None)
+    sh.shader_flags = 1u64 << 19
+    let fn_tid = add_fn(mut sh, "dx.op.threadIdInGroup.i32")
+    let fn_wrl = add_fn(mut sh, "dx.op.waveReadLaneAt.i32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let c0 = add_u32(mut sh, 0u32)
+    let c16 = add_u32(mut sh, 16u32)
+    let c9 = add_u32(mut sh, 9u32)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let lane_val: u64 = match const_lane {
+        .Some(c) => add_u32(mut sh, c)
+        .None => tid
+    }
+    let bcast = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+    if divergent_block {
+        let dcond = add_res(mut sh, dxil_parse.BOOL)
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0])
+                mk_inst(0u64, 1u64, .Some(dcond), .Compare { predicate: 40u32, flags: 0u32 }, [tid, c16])
+            ]
+            exit: .Branch { cond: dcond, yes: 1u64, no: 3u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(1u64, 0u64, .Some(bcast), .Dx { opcode: 117u32, callee: fn_wrl }, [tid, lane_val])
+                mk_inst(1u64, 1u64, .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [bcast, c0])
+            ]
+            exit: .Branch { cond, yes: 2u64, no: 3u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(2u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(2u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            ]
+            exit: .Jump(3u64)
+        })
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    } else {
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0])
+                mk_inst(0u64, 1u64, .Some(bcast), .Dx { opcode: 117u32, callee: fn_wrl }, [tid, lane_val])
+                mk_inst(0u64, 2u64, .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [bcast, c0])
+            ]
+            exit: .Branch { cond, yes: 1u64, no: 2u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(1u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            ]
+            exit: .Jump(2u64)
+        })
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    }
+    sh
+}
+
+test "wave_read_lane_at convergence accepts constant in-range single-wave and rejects invalid" {
+    let ok0 = build_wave_read_lane_at_shader(32u32, .Some(0u32), false)
+    let (p0, rs0, cfg0) = plan_strict(ok0)?
+    assert (try check_convergence(ok0, p0)).is_ok()
+    let r0 = optimize_default(ok0, p0, rs0, cfg0)?
+    assert r0.hints.broadcast_loads.is_empty()
+
+    let ok31 = build_wave_read_lane_at_shader(32u32, .Some(31u32), false)
+    let (p31, _, _) = plan_strict(ok31)?
+    assert (try check_convergence(ok31, p31)).is_ok()
+
+    let ok15 = build_wave_read_lane_at_shader(16u32, .Some(15u32), false)
+    let (p15, _, _) = plan_strict(ok15)?
+    assert (try check_convergence(ok15, p15)).is_ok()
+
+    // Varying lane index -> rejected.
+    let v_lane = build_wave_read_lane_at_shader(32u32, .None, false)
+    let (pv, _, _) = plan_strict(v_lane)?
+    assert (try check_convergence(v_lane, pv)) is .Err(.Unsupported(_))
+
+    // Out-of-range constant lane index -> rejected.
+    let oor32 = build_wave_read_lane_at_shader(32u32, .Some(32u32), false)
+    let (po32, _, _) = plan_strict(oor32)?
+    assert (try check_convergence(oor32, po32)) is .Err(.Unsupported(_))
+
+    let oor16 = build_wave_read_lane_at_shader(16u32, .Some(16u32), false)
+    let (po16, _, _) = plan_strict(oor16)?
+    assert (try check_convergence(oor16, po16)) is .Err(.Unsupported(_))
+
+    // 64x1x1 without WaveSize(64) exceeds effective wave width (32) -> rejected.
+    let w64 = build_wave_read_lane_at_shader(64u32, .Some(0u32), false)
+    let (pw64, _, _) = plan_strict(w64)?
+    assert (try check_convergence(w64, pw64)) is .Err(.Unsupported(_))
+
+    // Divergent enclosing block taints result -> rejected.
+    let div = build_wave_read_lane_at_shader(32u32, .Some(0u32), true)
+    let (pd, _, _) = plan_strict(div)?
+    assert (try check_convergence(div, pd)) is .Err(.Unsupported(_))
+}
+
+priv fn build_broadcast_raw_shader(
+    tx: u32,
+    wave_size: Option<(u32, u32)>,
+    coherent: bool,
+    raster_ordered: bool,
+    nonuniform_handle: bool,
+    dyn_addr: bool,
+    use_residency: bool,
+    with_extra_unused_load: bool,
+) -> (dxil_parse.Shader, u64, Option<u64>) {
+    let sh = compute_sm6(tx, 1u32, 1u32, 6u8, wave_size)
+    if raster_ordered {
+        sh.shader_flags |= 1u64 << 14
+    }
+    sh.resources.push(dxil_parse.Resource {
+        class: .Uav
+        id: 0u32
+        space: 0u32
+        register: 0u32
+        upper: if nonuniform_handle { .Some(1u32) } else { .Some(0u32) }
+        kind: .Raw
+        comparison_sampler: false
+        raster_ordered
+        globally_coherent: coherent
+        counter: false
+        name: "u0"
+    })
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadIdInGroup.i32")
+    let fn_rld = add_fn(mut sh, "dx.op.rawBufferLoad.i32")
+    let fn_rst = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let c0 = add_u32(mut sh, 0u32)
+    let c4 = add_u32(mut sh, 4u32)
+    let c8 = add_u32(mut sh, 8u32)
+    let c9 = add_u32(mut sh, 9u32)
+    let c1 = add_u32(mut sh, 1u32)
+    let m1 = add_u8(mut sh, 1u8)
+    let uu = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let h_idx = add_res(mut sh, dxil_parse.UINT)
+    let addr_shl = add_res(mut sh, dxil_parse.UINT)
+    let ld_guard = add_res(mut sh, .Resource(.U32))
+    let lx = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+
+    let b0: Vec<dxil_parse.Inst> = []
+    b0.push(mk_inst(0u64, b0.len(), .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0]))
+    let hu: u64 = if nonuniform_handle {
+        b0.push(mk_inst(0u64, b0.len(), .Some(h_idx), .Binary { code: 10u32, flags: 0u32 }, [tid, c1]))
+        let c_cls = add_u8(mut sh, 1u8)
+        let c_id = add_u32(mut sh, 0u32)
+        let c_nu = add_bool(mut sh, true)
+        let h = add_res(mut sh, .Handle)
+        b0.push(mk_inst(0u64, b0.len(), .Some(h), .Dx { opcode: 57u32, callee: fn_ch }, [c_cls, c_id, h_idx, c_nu]))
+        h
+    } else {
+        emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    }
+    let off = if dyn_addr {
+        let c2 = add_u32(mut sh, 2u32)
+        b0.push(mk_inst(0u64, b0.len(), .Some(addr_shl), .Binary { code: 7u32, flags: 0u32 }, [tid, c2]))
+        addr_shl
+    } else {
+        c4
+    }
+    let extra_opt: Option<u64> = if with_extra_unused_load {
+        let ld_ex = add_res(mut sh, .Resource(.U32))
+        let ex_x = add_res(mut sh, dxil_parse.UINT)
+        b0.push(mk_inst(0u64, b0.len(), .Some(ld_ex), .Dx { opcode: 139u32, callee: fn_rld }, [hu, c8, uu, m1, c4]))
+        b0.push(mk_inst(0u64, b0.len(), .Some(ex_x), .Extract(0u32), [ld_ex]))
+        emit_store_raw_u32(mut sh, mut b0, 0u64, fn_rst, hu, c0, ex_x)
+        .Some(ld_ex)
+    } else {
+        emit_store_raw_u32(mut sh, mut b0, 0u64, fn_rst, hu, c0, c1)
+        .None
+    }
+    b0.push(mk_inst(0u64, b0.len(), .Some(ld_guard), .Dx { opcode: 139u32, callee: fn_rld }, [hu, off, uu, m1, c4]))
+    let ext_lane: u32 = if use_residency { 4u32 } else { 0u32 }
+    b0.push(mk_inst(0u64, b0.len(), .Some(lx), .Extract(ext_lane), [ld_guard]))
+    b0.push(mk_inst(0u64, b0.len(), .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [lx, c0]))
+    sh.blocks.push(dxil_parse.Block { code: move b0, exit: .Branch { cond, yes: 1u64, no: 2u64 } })
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            mk_inst(1u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+        ]
+        exit: .Jump(2u64)
+    })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    (move sh, ld_guard, extra_opt)
+}
+
+test "staged single-wave broadcast_loads marks needed load and stays strict otherwise" {
+    let (sh_ok, ld_guard, extra_opt) = build_broadcast_raw_shader(32u32, .None, false, false, false, false, false, true)
+    let (p_ok, rs_ok, cfg_ok) = plan_strict(sh_ok)?
+    // Pure `check_convergence` and `optimize_none` must remain strictly fail-closed.
+    assert (try check_convergence(sh_ok, p_ok)) is .Err(.Unsupported(_))
+    assert (try optimize_none(sh_ok, p_ok, rs_ok, cfg_ok)) is .Err(.Unsupported(_))
+    // `optimize_default` succeeds and records only the barrier-feeding load.
+    let res = optimize_default(sh_ok, p_ok, rs_ok, cfg_ok)?
+    assert res.hints.broadcast_loads.contains(ld_guard)
+    assert res.plan.hints.broadcast_loads.contains(ld_guard)
+    assert res.hints.broadcast_loads.len() == 1u64
+    if extra_opt is .Some(ld_ex) {
+        assert !res.hints.broadcast_loads.contains(ld_ex)
+    }
+
+    // Globally coherent UAV -> rejected.
+    let (sh_gc, _, _) = build_broadcast_raw_shader(32u32, .None, true, false, false, false, false, false)
+    let (p_gc, rs_gc, cfg_gc) = plan_strict(sh_gc)?
+    assert (try optimize_default(sh_gc, p_gc, rs_gc, cfg_gc)) is .Err(.Unsupported(_))
+
+    // Raster-ordered UAV -> rejected by `dxil-bind` in compute AND by `dxil-opt`'s `raster_ordered` guard.
+    let (sh_ro, _, _) = build_broadcast_raw_shader(32u32, .None, false, true, false, false, false, false)
+    assert (try plan_strict(sh_ro)) is .Err(.Invalid(_))
+    let p_ro = p_ok.clone()
+    p_ro.access[0].raster_ordered = true
+    assert (try optimize_default(sh_ok, p_ro, rs_ok, cfg_ok)) is .Err(.Unsupported(_))
+
+    // Nonuniform indexed handle -> rejected.
+    let (sh_nu, _, _) = build_broadcast_raw_shader(32u32, .None, false, false, true, false, false, false)
+    let (p_nu, rs_nu, cfg_nu) = plan_strict(sh_nu)?
+    assert (try optimize_default(sh_nu, p_nu, rs_nu, cfg_nu)) is .Err(.Unsupported(_))
+
+    // Dynamic address -> rejected.
+    let (sh_da, _, _) = build_broadcast_raw_shader(32u32, .None, false, false, false, true, false, false)
+    let (p_da, rs_da, cfg_da) = plan_strict(sh_da)?
+    assert (try optimize_default(sh_da, p_da, rs_da, cfg_da)) is .Err(.Unsupported(_))
+
+    // Residency-status lane load -> rejected.
+    let (sh_rs, _, _) = build_broadcast_raw_shader(32u32, .None, false, false, false, false, true, false)
+    let (p_rs, rs_rs, cfg_rs) = plan_strict(sh_rs)?
+    assert (try optimize_default(sh_rs, p_rs, rs_rs, cfg_rs)) is .Err(.Unsupported(_))
+
+    // 64x1x1 (both default and WaveSize(64), since hardware simdgroup width is 32) -> rejected.
+    let (sh_64, _, _) = build_broadcast_raw_shader(64u32, .None, false, false, false, false, false, false)
+    let (p_64, rs_64, cfg_64) = plan_strict(sh_64)?
+    assert (try optimize_default(sh_64, p_64, rs_64, cfg_64)) is .Err(.Unsupported(_))
+
+    let (sh_w64, _, _) = build_broadcast_raw_shader(64u32, .Some((64u32, 64u32)), false, false, false, false, false, false)
+    let (p_w64, rs_w64, cfg_w64) = plan_strict(sh_w64)?
+    assert (try optimize_default(sh_w64, p_w64, rs_w64, cfg_w64)) is .Err(.Unsupported(_))
+}
+
+// Hazard codes for `build_tgsm_broadcast_shader`:
+// 0 = clean, 1 = write between pre-barrier and diamond, 2 = dyn write in writer,
+// 3 = write between post-barrier and load, 4 = dyn write between post-barrier and load,
+// 5 = missing pre-barrier, 6 = loop backedge writes G bypassing post-barrier,
+// 7 = non-single-lane guard (`tid < 2`), 8 = divergent enclosing guard block,
+// 9 = separate-phase dyn write before pre-barrier (CLEAN!).
+priv fn build_tgsm_broadcast_shader(byte_off: u32, lane: u32, swap_ne: bool, hazard: u32) -> dxil_parse.Shader {
+    let sh = compute_sm6(32u32, 1u32, 1u32, 0u8, .None)
+    let ptr_ty = dxil_parse.Ty.Pointer { space: 3u32, scalar: .Some(.U32) }
+    let g_id = sh.values.len()
+    sh.values.push(dxil_parse.Value { ty: ptr_ty, data: .Address { base: g_id, bytes: 0u32 } })
+    sh.globals.insert(g_id, dxil_parse.Global { name: "g_tmp1", words: 32u32, initial: .None })
+    let fn_tid = add_fn(mut sh, "dx.op.threadIdInGroup.i32")
+    let fn_gid = add_fn(mut sh, "dx.op.groupId.i32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let c0 = add_u32(mut sh, 0u32)
+    let c2 = add_u32(mut sh, 2u32)
+    let c7 = add_u32(mut sh, 7u32)
+    let c9 = add_u32(mut sh, 9u32)
+    let c16 = add_u32(mut sh, 16u32)
+    let c_lane = add_u32(mut sh, lane)
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let gid = add_res(mut sh, dxil_parse.UINT)
+    let val = add_res(mut sh, dxil_parse.UINT)
+    let p_const = add_val(mut sh, ptr_ty, .Address { base: g_id, bytes: byte_off })
+    let p_other = add_val(mut sh, ptr_ty, .Address { base: g_id, bytes: 12u32 })
+    let p_dyn = add_res(mut sh, ptr_ty)
+    let elect = add_res(mut sh, dxil_parse.BOOL)
+    let loaded = add_res(mut sh, dxil_parse.UINT)
+    let cond = add_res(mut sh, dxil_parse.BOOL)
+
+    if hazard == 8u32 {
+        // Divergent enclosing guard (`tid < 16`).
+        let dcond = add_res(mut sh, dxil_parse.BOOL)
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0])
+                mk_inst(0u64, 1u64, .Some(val), .Binary { code: 0u32, flags: 0u32 }, [tid, c7])
+                mk_inst(0u64, 2u64, .Some(dcond), .Compare { predicate: 40u32, flags: 0u32 }, [tid, c16])
+                mk_inst(0u64, 3u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            ]
+            exit: .Branch { cond: dcond, yes: 1u64, no: 5u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [mk_inst(1u64, 0u64, .Some(elect), .Compare { predicate: 32u32, flags: 0u32 }, [tid, c_lane])]
+            exit: .Branch { cond: elect, yes: 2u64, no: 3u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [mk_inst(2u64, 0u64, .None, .Memory(.Store), [p_const, val])]
+            exit: .Jump(3u64)
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(3u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(3u64, 1u64, .Some(loaded), .Memory(.Load), [p_const])
+                mk_inst(3u64, 2u64, .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [loaded, c0])
+            ]
+            exit: .Branch { cond, yes: 4u64, no: 5u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [mk_inst(4u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])]
+            exit: .Jump(5u64)
+        })
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+        return sh
+    }
+
+    let b0: Vec<dxil_parse.Inst> = [
+        mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0])
+        mk_inst(0u64, 1u64, .Some(gid), .Dx { opcode: 94u32, callee: fn_gid }, [c0])
+        mk_inst(0u64, 2u64, .Some(val), .Binary { code: 0u32, flags: 0u32 }, [tid, c7])
+        mk_inst(0u64, 3u64, .Some(p_dyn), .Memory(.Offset { bytes: 0u32, strides: [4u32] }), [g_id, tid])
+    ]
+    if hazard == 9u32 {
+        b0.push(mk_inst(0u64, b0.len(), .None, .Memory(.Store), [p_dyn, tid]))
+    }
+    if hazard != 5u32 {
+        b0.push(mk_inst(0u64, b0.len(), .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9]))
+    }
+    if hazard == 1u32 {
+        b0.push(mk_inst(0u64, b0.len(), .None, .Memory(.Store), [p_other, c7]))
+    }
+    let pred_code: u32 = if hazard == 7u32 { 40u32 } else if swap_ne { 33u32 } else { 32u32 }
+    let rhs: u64 = if hazard == 7u32 { c2 } else { c_lane }
+    b0.push(mk_inst(0u64, b0.len(), .Some(elect), .Compare { predicate: pred_code, flags: 0u32 }, [tid, rhs]))
+    let (yes_arm, no_arm): (u64, u64) = if swap_ne && hazard != 7u32 { (2u64, 1u64) } else { (1u64, 2u64) }
+    sh.blocks.push(dxil_parse.Block { code: move b0, exit: .Branch { cond: elect, yes: yes_arm, no: no_arm } })
+
+    let b1: Vec<dxil_parse.Inst> = [mk_inst(1u64, 0u64, .None, .Memory(.Store), [p_const, val])]
+    if hazard == 2u32 {
+        b1.push(mk_inst(1u64, 1u64, .None, .Memory(.Store), [p_dyn, c7]))
+    }
+    sh.blocks.push(dxil_parse.Block { code: move b1, exit: .Jump(2u64) })
+
+    if hazard == 6u32 {
+        // Post-barrier in bb2, inner loop bb3 reads G[off] then overwrites G[off] before looping back.
+        let lcond = add_res(mut sh, dxil_parse.BOOL)
+        sh.blocks.push(dxil_parse.Block {
+            code: [mk_inst(2u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])]
+            exit: .Jump(3u64)
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(3u64, 0u64, .Some(loaded), .Memory(.Load), [p_const])
+                mk_inst(3u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(3u64, 2u64, .None, .Memory(.Store), [p_const, tid])
+                mk_inst(3u64, 3u64, .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [loaded, c0])
+            ]
+            exit: .Branch { cond, yes: 4u64, no: 5u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(4u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(4u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(4u64, 2u64, .Some(lcond), .Compare { predicate: 32u32, flags: 0u32 }, [gid, c0])
+            ]
+            exit: .Branch { cond: lcond, yes: 3u64, no: 5u64 }
+        })
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+        return sh
+    }
+
+    let b2: Vec<dxil_parse.Inst> = [mk_inst(2u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])]
+    if hazard == 3u32 {
+        b2.push(mk_inst(2u64, b2.len(), .None, .Memory(.Store), [p_other, c7]))
+    } else if hazard == 4u32 {
+        b2.push(mk_inst(2u64, b2.len(), .None, .Memory(.Store), [p_dyn, tid]))
+    }
+    b2.push(mk_inst(2u64, b2.len(), .Some(loaded), .Memory(.Load), [p_const]))
+    b2.push(mk_inst(2u64, b2.len(), .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9]))
+    b2.push(mk_inst(2u64, b2.len(), .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [loaded, c0]))
+    sh.blocks.push(dxil_parse.Block { code: move b2, exit: .Branch { cond, yes: 3u64, no: 4u64 } })
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(3u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            mk_inst(3u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+        ]
+        exit: .Jump(4u64)
+    })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    sh
+}
+
+test "barrier-bracketed single-lane TGSM broadcast accepts multi-word clean and rejects hazards" {
+    let ok0 = build_tgsm_broadcast_shader(0u32, 0u32, false, 0u32)
+    let (p0, rs0, cfg0) = plan_strict(ok0)?
+    assert (try check_convergence(ok0, p0)).is_ok()
+    let r0 = optimize_default(ok0, p0, rs0, cfg0)?
+    assert r0.hints.serialized_shared.is_empty()
+    assert r0.hints.broadcast_loads.is_empty()
+
+    // Non-zero constant offset (word 4 = byte 16), lane 5, swapped `ne` guard.
+    let ok16 = build_tgsm_broadcast_shader(16u32, 5u32, true, 0u32)
+    let (p16, _, _) = plan_strict(ok16)?
+    assert (try check_convergence(ok16, p16)).is_ok()
+
+    // Separate-phase dynamic write to G strictly before the pre-barrier -> still accepted!
+    let ok_sep = build_tgsm_broadcast_shader(0u32, 0u32, false, 9u32)
+    let (p_sep, _, _) = plan_strict(ok_sep)?
+    assert (try check_convergence(ok_sep, p_sep)).is_ok()
+
+    // All hazard variants 1..=8 must stay strictly rejected.
+    for h in 1u32..9u32 {
+        let bad = build_tgsm_broadcast_shader(0u32, 0u32, false, h)
+        let (pb, rsb, cfgb) = plan_strict(bad)?
+        assert (try check_convergence(bad, pb)) is .Err(.Unsupported(_))
+        assert (try optimize_default(bad, pb, rsb, cfgb)) is .Err(.Unsupported(_))
+    }
+
+    // Out-of-range elected lane (32 in 32x1x1) -> rejected.
+    let bad_lane = build_tgsm_broadcast_shader(0u32, 32u32, false, 0u32)
+    let (pl, _, _) = plan_strict(bad_lane)?
+    assert (try check_convergence(bad_lane, pl)) is .Err(.Unsupported(_))
+}
+
+test "structured bufferLoad broadcast and joint single-wave TGSM plus loop convergence" {
+    // Structured bufferLoad (`dx.op.68`) with uniform index + field offset -> broadcast accepted;
+    // with varying field offset -> rejected.
+    for dyn_field in [false, true] {
+        let sh = compute_sm6(32u32, 1u32, 1u32, 0u8, .None)
+        sh.resources.push(dxil_parse.Resource {
+            class: .Uav
+            id: 0u32
+            space: 0u32
+            register: 0u32
+            upper: .Some(0u32)
+            kind: .Structured { stride: 16u32 }
+            comparison_sampler: false
+            raster_ordered: false
+            globally_coherent: false
+            counter: false
+            name: "u0"
+        })
+        let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+        let fn_tid = add_fn(mut sh, "dx.op.threadIdInGroup.i32")
+        let fn_ld = add_fn(mut sh, "dx.op.bufferLoad.i32")
+        let fn_st = add_fn(mut sh, "dx.op.bufferStore.i32")
+        let fn_bar = add_fn(mut sh, "dx.op.barrier")
+        let c0 = add_u32(mut sh, 0u32)
+        let c1 = add_u32(mut sh, 1u32)
+        let c2 = add_u32(mut sh, 2u32)
+        let c4 = add_u32(mut sh, 4u32)
+        let c9 = add_u32(mut sh, 9u32)
+        let m1 = add_u8(mut sh, 1u8)
+        let uu = add_val(mut sh, dxil_parse.UINT, .Undef)
+        let tid = add_res(mut sh, dxil_parse.UINT)
+        let fo = add_res(mut sh, dxil_parse.UINT)
+        let ld = add_res(mut sh, .Resource(.U32))
+        let lx = add_res(mut sh, dxil_parse.UINT)
+        let cond = add_res(mut sh, dxil_parse.BOOL)
+        let b0: Vec<dxil_parse.Inst> = []
+        let hu = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+        b0.push(mk_inst(0u64, b0.len(), .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0]))
+        let field_arg = if dyn_field {
+            let masked = add_res(mut sh, dxil_parse.UINT)
+            let c3 = add_u32(mut sh, 3u32)
+            b0.push(mk_inst(0u64, b0.len(), .Some(masked), .Binary { code: 10u32, flags: 0u32 }, [tid, c3]))
+            b0.push(mk_inst(0u64, b0.len(), .Some(fo), .Binary { code: 7u32, flags: 0u32 }, [masked, c2]))
+            fo
+        } else {
+            c4
+        }
+        b0.push(mk_inst(0u64, b0.len(), .None, .Dx { opcode: 69u32, callee: fn_st }, [hu, c0, c0, c1, uu, uu, uu, m1]))
+        b0.push(mk_inst(0u64, b0.len(), .Some(ld), .Dx { opcode: 68u32, callee: fn_ld }, [hu, c0, field_arg]))
+        b0.push(mk_inst(0u64, b0.len(), .Some(lx), .Extract(0u32), [ld]))
+        b0.push(mk_inst(0u64, b0.len(), .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [lx, c0]))
+        sh.blocks.push(dxil_parse.Block { code: move b0, exit: .Branch { cond, yes: 1u64, no: 2u64 } })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(1u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            ]
+            exit: .Jump(2u64)
+        })
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+        let (p, rs, cfg) = plan_strict(sh)?
+        if dyn_field {
+            assert (try optimize_default(sh, p, rs, cfg)) is .Err(.Unsupported(_))
+        } else {
+            assert (try check_convergence(sh, p)) is .Err(.Unsupported(_))
+            let r = optimize_default(sh, p, rs, cfg)?
+            assert r.hints.broadcast_loads.contains(ld)
+        }
+    }
+
+    // Joint loop-carried staged convergence: `rawBufferLoad` on writable UAV +
+    // `barrier(9) -> if (tid == 0) g_tmp1[0] = v -> barrier(9) -> x = g_tmp1[0]` +
+    // `dx.op.117` guarding loop backedge and inner barriers.
+    let sh = compute_sm6(32u32, 1u32, 1u32, 0u8, .None)
+    sh.shader_flags = 1u64 << 19
+    add_raw_uav(mut sh, 0u32, 0u32)
+    let ptr_ty = dxil_parse.Ty.Pointer { space: 3u32, scalar: .Some(.U32) }
+    let g_id = sh.values.len()
+    sh.values.push(dxil_parse.Value { ty: ptr_ty, data: .Address { base: g_id, bytes: 0u32 } })
+    sh.globals.insert(g_id, dxil_parse.Global { name: "g_tmp1", words: 32u32, initial: .None })
+    let fn_ch = add_fn(mut sh, "dx.op.createHandle")
+    let fn_tid = add_fn(mut sh, "dx.op.threadIdInGroup.i32")
+    let fn_rld = add_fn(mut sh, "dx.op.rawBufferLoad.i32")
+    let fn_rst = add_fn(mut sh, "dx.op.rawBufferStore.i32")
+    let fn_wrl = add_fn(mut sh, "dx.op.waveReadLaneAt.i32")
+    let fn_bar = add_fn(mut sh, "dx.op.barrier")
+    let c0 = add_u32(mut sh, 0u32)
+    let c4 = add_u32(mut sh, 4u32)
+    let c9 = add_u32(mut sh, 9u32)
+    let m1 = add_u8(mut sh, 1u8)
+    let uu = add_val(mut sh, dxil_parse.UINT, .Undef)
+    let p0 = add_val(mut sh, ptr_ty, .Address { base: g_id, bytes: 0u32 })
+    let tid = add_res(mut sh, dxil_parse.UINT)
+    let elect = add_res(mut sh, dxil_parse.BOOL)
+    let gval = add_res(mut sh, dxil_parse.UINT)
+    let off = add_res(mut sh, dxil_parse.UINT)
+    let rld = add_res(mut sh, .Resource(.U32))
+    let rx = add_res(mut sh, dxil_parse.UINT)
+    let wlane = add_res(mut sh, dxil_parse.UINT)
+    let both = add_res(mut sh, dxil_parse.UINT)
+    let lcond = add_res(mut sh, dxil_parse.BOOL)
+
+    let b0: Vec<dxil_parse.Inst> = []
+    let hu = emit_create_handle(mut sh, mut b0, 0u64, fn_ch, 1u8, 0u32, 0u32)
+    b0.push(mk_inst(0u64, b0.len(), .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0]))
+    emit_store_raw_u32(mut sh, mut b0, 0u64, fn_rst, hu, c0, tid)
+    sh.blocks.push(dxil_parse.Block { code: move b0, exit: .Jump(1u64) })
+    // bb1 (loop header): pre-barrier, single-lane elect
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            mk_inst(1u64, 1u64, .Some(elect), .Compare { predicate: 32u32, flags: 0u32 }, [tid, c0])
+        ]
+        exit: .Branch { cond: elect, yes: 2u64, no: 3u64 }
+    })
+    // bb2: single-lane write g_tmp1[0] = tid
+    sh.blocks.push(dxil_parse.Block {
+        code: [mk_inst(2u64, 0u64, .None, .Memory(.Store), [p0, tid])]
+        exit: .Jump(3u64)
+    })
+    // bb3: post-barrier, load g_tmp1[0], use it to index rawBufferLoad(u0, off), mix with waveReadLaneAt(tid, 0), loop!
+    sh.blocks.push(dxil_parse.Block {
+        code: [
+            mk_inst(3u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            mk_inst(3u64, 1u64, .Some(gval), .Memory(.Load), [p0])
+            mk_inst(3u64, 2u64, .Some(off), .Binary { code: 0u32, flags: 0u32 }, [gval, c4])
+            mk_inst(3u64, 3u64, .Some(rld), .Dx { opcode: 139u32, callee: fn_rld }, [hu, off, uu, m1, c4])
+            mk_inst(3u64, 4u64, .Some(rx), .Extract(0u32), [rld])
+            mk_inst(3u64, 5u64, .Some(wlane), .Dx { opcode: 117u32, callee: fn_wrl }, [tid, c0])
+            mk_inst(3u64, 6u64, .Some(both), .Binary { code: 11u32, flags: 0u32 }, [rx, wlane])
+            mk_inst(3u64, 7u64, .Some(lcond), .Compare { predicate: 33u32, flags: 0u32 }, [both, c0])
+        ]
+        exit: .Branch { cond: lcond, yes: 1u64, no: 4u64 }
+    })
+    sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+    let (p, rs, cfg) = plan_strict(sh)?
+    assert (try check_convergence(sh, p)) is .Err(.Unsupported(_))
+    let res = optimize_default(sh, p, rs, cfg)?
+    assert res.hints.broadcast_loads.contains(rld)
+    assert res.hints.broadcast_loads.len() == 1u64
+}
+
+test "uniform-value lane-bucketed TGSM publish and WAR-barrier staged TGSM broadcast" {
+    // 1. All-lane `G[tid >> 3] = uniform_val` (`WaveActiveBallot` lane 0) bracketed by barriers:
+    //    - word 3 (`<= 31 >> 3`) with uniform value -> accepted, promotes G to `serialized_shared`.
+    //    - word 4 (`> 31 >> 3`, uncovered) -> rejected.
+    //    - varying stored value (`tid`) -> rejected.
+    for mode in [0u32, 1u32, 2u32] {
+        let sh = compute_sm6(32u32, 1u32, 1u32, 0u8, .None)
+        sh.shader_flags = 1u64 << 19
+        let ptr_ty = dxil_parse.Ty.Pointer { space: 3u32, scalar: .Some(.U32) }
+        let g_id = sh.values.len()
+        sh.values.push(dxil_parse.Value { ty: ptr_ty, data: .Address { base: g_id, bytes: 0u32 } })
+        sh.globals.insert(g_id, dxil_parse.Global { name: "g_tmp1", words: 32u32, initial: .None })
+        let fn_tid = add_fn(mut sh, "dx.op.threadIdInGroup.i32")
+        let fn_bal = add_fn(mut sh, "dx.op.waveActiveBallot")
+        let fn_bar = add_fn(mut sh, "dx.op.barrier")
+        let c0 = add_u32(mut sh, 0u32)
+        let c3 = add_u32(mut sh, 3u32)
+        let c9 = add_u32(mut sh, 9u32)
+        let tid = add_res(mut sh, dxil_parse.UINT)
+        let pred_b = add_res(mut sh, dxil_parse.BOOL)
+        let mask_v = add_res(mut sh, .Mask)
+        let bal_x = add_res(mut sh, dxil_parse.UINT)
+        let bucket = add_res(mut sh, dxil_parse.UINT)
+        let p_bkt = add_res(mut sh, ptr_ty)
+        let load_bytes: u32 = if mode == 1u32 { 16u32 } else { 12u32 }
+        let p_ld = add_val(mut sh, ptr_ty, .Address { base: g_id, bytes: load_bytes })
+        let ld = add_res(mut sh, dxil_parse.UINT)
+        let cond = add_res(mut sh, dxil_parse.BOOL)
+        let store_val: u64 = if mode == 2u32 { tid } else { bal_x }
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0])
+                mk_inst(0u64, 1u64, .Some(pred_b), .Compare { predicate: 33u32, flags: 0u32 }, [tid, c0])
+                mk_inst(0u64, 2u64, .Some(mask_v), .Dx { opcode: 116u32, callee: fn_bal }, [pred_b])
+                mk_inst(0u64, 3u64, .Some(bal_x), .Extract(0u32), [mask_v])
+                mk_inst(0u64, 4u64, .Some(bucket), .Binary { code: 8u32, flags: 0u32 }, [tid, c3])
+                mk_inst(0u64, 5u64, .Some(p_bkt), .Memory(.Offset { bytes: 0u32, strides: [4u32] }), [g_id, bucket])
+                mk_inst(0u64, 6u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(0u64, 7u64, .None, .Memory(.Store), [p_bkt, store_val])
+                mk_inst(0u64, 8u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(0u64, 9u64, .Some(ld), .Memory(.Load), [p_ld])
+                mk_inst(0u64, 10u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(0u64, 11u64, .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [ld, c0])
+            ]
+            exit: .Branch { cond, yes: 1u64, no: 2u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(1u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(1u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            ]
+            exit: .Jump(2u64)
+        })
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+        let (p, rs, cfg) = plan_strict(sh)?
+        if mode == 0u32 {
+            let r = optimize_default(sh, p, rs, cfg)?
+            assert r.hints.serialized_shared.contains(g_id)
+            assert r.hints.broadcast_loads.is_empty()
+        } else {
+            assert (try check_convergence(sh, p)) is .Err(.Unsupported(_))
+            assert (try optimize_default(sh, p, rs, cfg)) is .Err(.Unsupported(_))
+        }
+    }
+
+    // 2. Single-lane TGSM broadcast with post-load WAR overwrite (no trailing barrier
+    //    between `Load G[0]` and `Store G[tid]`): rejected by strict `check_convergence`
+    //    and `optimize_none`, accepted by `optimize_default` on 32x1x1 with `load_id`
+    //    recorded in `broadcast_loads` (so `dxil-emit` appends a WAR `threadgroup_barrier`),
+    //    and rejected on 64x1x1 even under `optimize_default`.
+    for tx in [32u32, 64u32] {
+        let sh = compute_sm6(tx, 1u32, 1u32, 0u8, .None)
+        let ptr_ty = dxil_parse.Ty.Pointer { space: 3u32, scalar: .Some(.U32) }
+        let g_id = sh.values.len()
+        sh.values.push(dxil_parse.Value { ty: ptr_ty, data: .Address { base: g_id, bytes: 0u32 } })
+        sh.globals.insert(g_id, dxil_parse.Global { name: "g_tmp1", words: 64u32, initial: .None })
+        let fn_tid = add_fn(mut sh, "dx.op.threadIdInGroup.i32")
+        let fn_bar = add_fn(mut sh, "dx.op.barrier")
+        let c0 = add_u32(mut sh, 0u32)
+        let c9 = add_u32(mut sh, 9u32)
+        let tid = add_res(mut sh, dxil_parse.UINT)
+        let p0 = add_val(mut sh, ptr_ty, .Address { base: g_id, bytes: 0u32 })
+        let p_tid = add_res(mut sh, ptr_ty)
+        let elect = add_res(mut sh, dxil_parse.BOOL)
+        let ld = add_res(mut sh, dxil_parse.UINT)
+        let cond = add_res(mut sh, dxil_parse.BOOL)
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(0u64, 0u64, .Some(tid), .Dx { opcode: 95u32, callee: fn_tid }, [c0])
+                mk_inst(0u64, 1u64, .Some(p_tid), .Memory(.Offset { bytes: 0u32, strides: [4u32] }), [g_id, tid])
+                mk_inst(0u64, 2u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(0u64, 3u64, .Some(elect), .Compare { predicate: 32u32, flags: 0u32 }, [tid, c0])
+            ]
+            exit: .Branch { cond: elect, yes: 1u64, no: 2u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [mk_inst(1u64, 0u64, .None, .Memory(.Store), [p0, tid])]
+            exit: .Jump(2u64)
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(2u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(2u64, 1u64, .Some(ld), .Memory(.Load), [p0])
+                mk_inst(2u64, 2u64, .None, .Memory(.Store), [p_tid, tid])
+                mk_inst(2u64, 3u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(2u64, 4u64, .Some(cond), .Compare { predicate: 33u32, flags: 0u32 }, [ld, c0])
+            ]
+            exit: .Branch { cond, yes: 3u64, no: 4u64 }
+        })
+        sh.blocks.push(dxil_parse.Block {
+            code: [
+                mk_inst(3u64, 0u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+                mk_inst(3u64, 1u64, .None, .Dx { opcode: 80u32, callee: fn_bar }, [c9])
+            ]
+            exit: .Jump(4u64)
+        })
+        sh.blocks.push(dxil_parse.Block { code: [], exit: .Return })
+        let (p, rs, cfg) = plan_strict(sh)?
+        assert (try check_convergence(sh, p)) is .Err(.Unsupported(_))
+        assert (try optimize_none(sh, p, rs, cfg)) is .Err(.Unsupported(_))
+        if tx == 32u32 {
+            let r = optimize_default(sh, p, rs, cfg)?
+            assert r.hints.broadcast_loads.contains(ld)
+        } else {
+            assert (try optimize_default(sh, p, rs, cfg)) is .Err(.Unsupported(_))
+        }
+    }
+}

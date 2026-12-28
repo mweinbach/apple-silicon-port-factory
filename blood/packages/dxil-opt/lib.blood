@@ -621,6 +621,7 @@ priv fn verify_after_pass(
     root_sig: Option<dxbc_core.RootSignatureDesc>,
     cfg: dxil_bind.StageEmitConfig,
     refined_map: Map<u64, dxil_bind.PhiRefinement>,
+    allow_broadcast: bool,
     mut hints: dxil_bind.OptHints,
 ) -> dxil_bind.BindingPlan fails { OptError } {
     let rflags = effective_root_flags(root_sig, cfg)
@@ -643,7 +644,7 @@ priv fn verify_after_pass(
         .Ok(_) => sync_unobserved_hints(shader, refined_map, mut hints)
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
-    match (try check_convergence_impl(shader, next_plan)) {
+    match (try check_convergence_impl(shader, next_plan, allow_broadcast)) {
         .Ok(cr) => apply_convergence(mut hints, mut next_plan, move cr)
         .Err(e) => fail OptError.Invalid("verification after $pass_name: ${e.message()}")
     }
@@ -686,13 +687,14 @@ pub fn optimize_shader(
     }
 
     // 3. Mandatory inline root-constant bounds validation and convergence checks.
+    let run_opt = !cur_shader.disable_optimizations
+    let allow_broadcast = run_opt && !passes.is_none()
     let scratch_hints = dxil_bind.OptHints.empty()
     let scratch_stats = OptStats.zero()
     run_select_lanes(cur_shader, cur_plan, false, mut scratch_hints, mut scratch_stats)?
-    apply_convergence(mut hints, mut cur_plan, check_convergence_impl(cur_shader, cur_plan)?)
+    apply_convergence(mut hints, mut cur_plan, check_convergence_impl(cur_shader, cur_plan, allow_broadcast)?)
 
     // 4. Bounded 4-round fixed-point rewrite loop (skipped if disabled).
-    let run_opt = !cur_shader.disable_optimizations
     let allow_fast_math = run_opt && cfg.fast_math && !cur_shader.disable_math_refactoring
     let last_live: Option<Vec<bool>> = .None
 
@@ -719,6 +721,7 @@ pub fn optimize_shader(
                         root_sig,
                         cfg,
                         refined_map,
+                        allow_broadcast,
                         mut hints,
                     )?
                 }
@@ -739,6 +742,7 @@ pub fn optimize_shader(
                         root_sig,
                         cfg,
                         refined_map,
+                        allow_broadcast,
                         mut hints,
                     )?
                 }
@@ -759,6 +763,7 @@ pub fn optimize_shader(
                         root_sig,
                         cfg,
                         refined_map,
+                        allow_broadcast,
                         mut hints,
                     )?
                 }
@@ -779,6 +784,7 @@ pub fn optimize_shader(
                         root_sig,
                         cfg,
                         refined_map,
+                        allow_broadcast,
                         mut hints,
                     )?
                 }
@@ -867,7 +873,7 @@ pub fn analyze_hints(
             hints.record_refinement(c.choice.clone())
         }
     }
-    apply_convergence_to_hints(mut hints, check_convergence_impl(shader, plan)?)
+    apply_convergence_to_hints(mut hints, check_convergence_impl(shader, plan, false)?)
     let run_opt = !shader.disable_optimizations
     if run_opt && passes.dead_values {
         let live = compute_liveness(shader)

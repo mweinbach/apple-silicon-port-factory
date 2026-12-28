@@ -420,6 +420,35 @@ priv fn emit_storage_op(
                         out.push_str("  v$res_id = as_type<$mty>($word_expr);\n")
                     }
                     }
+                    if hints.broadcast_loads.contains(res_id) {
+                        let is_shared = match shader.globals.get_view(base) {
+                            .Some(g) => g.initial.is_none()
+                            .None => false
+                        }
+                        if !is_shared {
+                            fail .Invalid("broadcast_loads on non-shared storage load")
+                        }
+                        out.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup, thread_scope_threadgroup);\n")
+                        if is_half {
+                            out.push_str("  v$res_id = as_type<half>(simd_broadcast(as_type<ushort>(v$res_id), 0u));\n")
+                        } else {
+                            let raw_ty = shader_ty(shader, res_id)?
+                            if raw_ty == dxil_parse.MIN_FLOAT && nh {
+                                out.push_str("  v$res_id = as_type<half>(simd_broadcast(as_type<ushort>(v$res_id), 0u));\n")
+                            } else if raw_ty == dxil_parse.BOOL {
+                                out.push_str("  v$res_id = bool(simd_broadcast(uint(v$res_id), 0u));\n")
+                            } else if raw_ty == dxil_parse.FLOAT || raw_ty == dxil_parse.MIN_FLOAT {
+                                out.push_str("  v$res_id = as_type<float>(simd_broadcast(as_type<uint>(v$res_id), 0u));\n")
+                            } else {
+                                let mty = msl_type(raw_ty)?
+                                if mty == "uint" || mty == "ushort" {
+                                    out.push_str("  v$res_id = simd_broadcast(v$res_id, 0u);\n")
+                                } else {
+                                    fail .Unsupported("broadcast_loads on storage load type $mty")
+                                }
+                            }
+                        }
+                    }
                 }
                 .Store => {
                     let val_id = inst.args[1]
@@ -778,6 +807,23 @@ priv fn emit_buffer_op(
         }
         if want_res {
             out.push_str("    v${id}_res = pf_all_res ? 1u : 0u;\n")
+        }
+        if (op == 68u32 || op == 139u32) && hints.broadcast_loads.contains(id) {
+            if r.globally_coherent || r.raster_ordered || r.nonuniform {
+                fail .Invalid("broadcast_loads on coherent, raster-ordered, or nonuniform buffer load")
+            }
+            for j in 0u32..4u32 {
+                if (mask & (1u32 << j)) != 0u32 {
+                    if comp == "float" {
+                        out.push_str("    v$id[$j] = as_type<float>(simd_broadcast(as_type<uint>(v$id[$j]), 0u));\n")
+                    } else {
+                        out.push_str("    v$id[$j] = simd_broadcast(v$id[$j], 0u);\n")
+                    }
+                }
+            }
+            if want_res {
+                out.push_str("    v${id}_res = simd_broadcast(v${id}_res, 0u);\n")
+            }
         }
     } else {
         if a.len() < 8u64 {

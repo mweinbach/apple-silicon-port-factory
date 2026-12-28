@@ -377,3 +377,645 @@ priv fn extend_publication(
     }
     published.len() != before
 }
+
+// --- Barrier-bracketed single-lane TGSM broadcast proofs ---
+//
+// Recognizes a constant-offset `G[off]` written solely by a single-lane-elected
+// store (`guard -> writer -> join`, `guard -> join`, `elects_single_lane`)
+// bracketed between two `sync+shared` barriers, with no other write to `G`
+// (including dynamic GEPs and atomics) between the pre-barrier and the
+// post-barrier, no write to `G` on any post-barrier-to-load path (including
+// loop backedges bypassing the post-barrier), and no conflicting write to
+// `G[off]` (or dynamic `G`) between the load and the next `sync+shared`
+// barrier. Callers must verify iteratively that `guard_block`, `post_block`,
+// and `load_block` are reachable and strictly group-uniform before admitting
+// `load_id` as group-uniform.
+
+@derive(Eq)
+priv struct TgsmBroadcast {
+    pub load_id: u64
+    pub load_block: u64
+    pub guard_block: u64
+    pub post_block: u64
+    /// Optional stored value ID that must be proved group-uniform (for all-lane
+    /// lane-bucketed uniform-value publishes; `.None` for single-lane broadcasts).
+    pub uniform_val: Option<u64>
+    /// Optional shared global base ID promoted to `serialized_shared` (`atomic_uint`)
+    /// when multiple lanes concurrently write the same uniform value to one bucket.
+    pub serialize_base: Option<u64>
+    /// True iff a write to `G[off]` or dynamic `G` occurs strictly after the load
+    /// before the next `sync+shared` barrier; only admitted under single-wave staged
+    /// broadcast, which emits a post-load WAR `threadgroup_barrier` + `simd_broadcast`.
+    pub needs_war_barrier: bool
+}
+
+@derive(Copy)
+priv struct TgsmWriteInfo {
+    pub block: u64
+    pub inst: u64
+    pub offset: Option<u32>
+    pub is_plain_store: bool
+}
+
+@derive(Copy)
+priv struct TgsmLoadInfo {
+    pub block: u64
+    pub inst: u64
+    pub load_id: u64
+    pub offset: u32
+}
+
+priv fn build_value_defs(ir: dxil_parse.Shader) -> Vec<Option<(u64, u64)>> {
+    let defs: Vec<Option<(u64, u64)>> = Vec.with_capacity(ir.values.len())
+    for _ in 0u64..ir.values.len() {
+        defs.push(.None)
+    }
+    for b in 0u64..ir.blocks.len() {
+        let code = ir.blocks[b].code
+        for i in 0u64..code.len() {
+            if code[i].result is .Some(id) && id < defs.len() {
+                defs[id] = .Some((b, i))
+            }
+        }
+    }
+    defs
+}
+
+priv fn tgsm_const_offset(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    ptr: u64,
+    base: u64,
+    depth: u32,
+) -> Option<u32> {
+    if ptr == base {
+        return .Some(0u32)
+    }
+    if depth == 0u32 || ptr >= defs.len() {
+        return .None
+    }
+    if ptr < ir.values.len() {
+        if ir.values[ptr].data is .Address { base: b, bytes } {
+            return if b == base { .Some(bytes) } else { .None }
+        }
+    }
+    let .Some((bi, ii)) = defs[ptr] else { return .None }
+    let inst = ir.blocks[bi].code[ii]
+    match inst.op {
+        .Memory(.Bitcast) if !inst.args.is_empty() => {
+            tgsm_const_offset(ir, defs, inst.args[0], base, depth - 1u32)
+        }
+        .Memory(.Offset { bytes, strides }) if inst.args.len() >= 1u64 + strides.len() => {
+            let cur = tgsm_const_offset(ir, defs, inst.args[0], base, depth - 1u32)?
+            let acc = checked_add_u32_opt(cur, bytes)?
+            for k in 0u64..strides.len() {
+                let .Ok(idx) = try ir.uint(inst.args[1u64 + k]) else { return .None }
+                let prod = checked_mul_u32_opt(idx, strides[k])?
+                acc = checked_add_u32_opt(acc, prod)?
+            }
+            .Some(acc)
+        }
+        _ => .None
+    }
+}
+
+priv fn pre_barrier_clean_at(
+    ir: dxil_parse.Shader,
+    pred: [Vec<u64>],
+    reachable: [bool],
+    sync_shared: Set<(u64, u64)>,
+    writes: Set<(u64, u64)>,
+    start_b: u64,
+    start_limit: u64,
+) -> bool {
+    let code0 = ir.blocks[start_b].code
+    let i0 = if start_limit <= code0.len() { start_limit } else { code0.len() }
+    let hit0 = false
+    while i0 > 0u64 {
+        i0 -= 1u64
+        if sync_shared.contains((start_b, i0)) {
+            hit0 = true
+            break
+        }
+        if writes.contains((start_b, i0)) {
+            return false
+        }
+    }
+    if hit0 {
+        return true
+    }
+    let seen = make_bool_vec(ir.blocks.len(), false)
+    let stack: Vec<u64> = []
+    for p in pred[start_b] {
+        if p < reachable.len() && reachable[p] {
+            stack.push(p)
+        }
+    }
+    if stack.is_empty() {
+        return false
+    }
+    while !stack.is_empty() {
+        let .Ok(b) = try stack.pop() else { break }
+        if b >= seen.len() || seen[b] || !reachable[b] {
+            continue
+        }
+        seen[b] = true
+        let code = ir.blocks[b].code
+        let hit_sync = false
+        let i = code.len()
+        while i > 0u64 {
+            i -= 1u64
+            if sync_shared.contains((b, i)) {
+                hit_sync = true
+                break
+            }
+            if writes.contains((b, i)) {
+                return false
+            }
+        }
+        if !hit_sync {
+            let has_pred = false
+            for p in pred[b] {
+                if p < reachable.len() && reachable[p] {
+                    has_pred = true
+                    stack.push(p)
+                }
+            }
+            if !has_pred {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn find_post_barrier_at(
+    ir: dxil_parse.Shader,
+    pred: [Vec<u64>],
+    reachable: [bool],
+    sync_shared: Set<(u64, u64)>,
+    writes: Set<(u64, u64)>,
+    start_b: u64,
+    start_i: u64,
+) -> Option<(u64, u64)> {
+    let seen = make_bool_vec(ir.blocks.len(), false)
+    let cur = start_b
+    let from_i = start_i
+    loop {
+        if cur >= seen.len() || seen[cur] || !reachable[cur] {
+            return .None
+        }
+        seen[cur] = true
+        let code = ir.blocks[cur].code
+        for i in from_i..code.len() {
+            if sync_shared.contains((cur, i)) {
+                return .Some((cur, i))
+            }
+            if writes.contains((cur, i)) {
+                return .None
+            }
+        }
+        let .Jump(next) = ir.blocks[cur].exit else { return .None }
+        if next >= pred.len() {
+            return .None
+        }
+        let rpreds: u64 = 0u64
+        let only_cur = true
+        for p in pred[next] {
+            if p < reachable.len() && reachable[p] {
+                rpreds += 1u64
+                if p != cur {
+                    only_cur = false
+                }
+            }
+        }
+        if rpreds != 1u64 || !only_cur {
+            return .None
+        }
+        cur = next
+        from_i = 0u64
+    }
+}
+
+/// Match `base + (tid >> k) * unit` (or `base + tid * unit` when `k == 0`) for
+/// flat group thread ID `tid in 0..n`. Returns `(max_word, k)` where every word
+/// in `0..=max_word` is covered when all `n` lanes execute the store.
+priv fn lane_bucket_store_range(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    ptr: u64,
+    base: u64,
+    unit: u32,
+) -> Option<(u32, u32)> {
+    let cur = ptr
+    let depth: u32 = 0u32
+    loop {
+        if depth >= 8u32 || cur >= defs.len() {
+            return .None
+        }
+        let .Some((bi, ii)) = defs[cur] else { return .None }
+        let inst = ir.blocks[bi].code[ii]
+        match inst.op {
+            .Memory(.Bitcast) if !inst.args.is_empty() => {
+                cur = inst.args[0]
+                depth += 1u32
+            }
+            .Memory(.Offset { bytes: 0u32, strides })
+                if strides.len() == 1u64 && strides[0] == unit && inst.args.len() >= 2u64 =>
+            {
+                if tgsm_const_offset(ir, defs, inst.args[0], base, 8u32) != .Some(0u32) {
+                    return .None
+                }
+                let idx = inst.args[1]
+                if single_axis_or_flat_tid(ir, defs, idx) is .Some(n) && n >= 1u32 {
+                    return .Some((n - 1u32, 0u32))
+                }
+                if idx >= defs.len() {
+                    return .None
+                }
+                let .Some((ib, ii2)) = defs[idx] else { return .None }
+                let iinst = ir.blocks[ib].code[ii2]
+                let .Binary { code: 8u32, flags: _ } = iinst.op else { return .None }
+                if iinst.args.len() != 2u64 {
+                    return .None
+                }
+                let n = single_axis_or_flat_tid(ir, defs, iinst.args[0])?
+                if n == 0u32 {
+                    return .None
+                }
+                let .Ok(k) = try ir.uint(iinst.args[1]) else { return .None }
+                if k >= 32u32 {
+                    return .None
+                }
+                return .Some(((n - 1u32) >> k, k))
+            }
+            _ => return .None
+        }
+    }
+}
+
+priv fn no_write_between(
+    ir: dxil_parse.Shader,
+    pred: [Vec<u64>],
+    reachable: [bool],
+    writes: Set<(u64, u64)>,
+    block_has_write: [bool],
+    post_b: u64,
+    post_n: u64,
+    load_b: u64,
+    load_n: u64,
+) -> bool {
+    if load_b == post_b {
+        if load_n <= post_n {
+            return false
+        }
+        for i in (post_n + 1u64)..load_n {
+            if writes.contains((post_b, i)) {
+                return false
+            }
+        }
+        return true
+    }
+    for i in 0u64..load_n {
+        if writes.contains((load_b, i)) {
+            return false
+        }
+    }
+    let seen = make_bool_vec(ir.blocks.len(), false)
+    let stack: Vec<u64> = []
+    for p in pred[load_b] {
+        if p < reachable.len() && reachable[p] {
+            stack.push(p)
+        }
+    }
+    if stack.is_empty() {
+        return false
+    }
+    while !stack.is_empty() {
+        let .Ok(b) = try stack.pop() else { break }
+        if b >= seen.len() || seen[b] || !reachable[b] {
+            continue
+        }
+        seen[b] = true
+        if b == post_b {
+            let plen = ir.blocks[post_b].code.len()
+            for i in (post_n + 1u64)..plen {
+                if writes.contains((post_b, i)) {
+                    return false
+                }
+            }
+        } else {
+            if block_has_write[b] {
+                return false
+            }
+            let pushed = false
+            for pp in pred[b] {
+                if pp < reachable.len() && reachable[pp] {
+                    stack.push(pp)
+                    pushed = true
+                }
+            }
+            if !pushed {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn collect_tgsm_broadcast_candidates(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+) -> Vec<TgsmBroadcast> fails { OptError } {
+    let out: Vec<TgsmBroadcast> = []
+    if !is_compute_shader(ir) || ir.blocks.is_empty() {
+        return out
+    }
+    let shared_meta: Map<u64, (u32, u32)> = Map.new()
+    for gk in ir.globals.keys_view() {
+        if gk >= ir.values.len() {
+            continue
+        }
+        if !(ir.values[gk].ty is .Pointer { space: 3u32, scalar: _ }) {
+            continue
+        }
+        if ir.globals.get_view(gk) is .Some(g) && g.initial.is_none() && g.words >= 1u32 {
+            let unit: u32 = if g.is_half { 2u32 } else { 4u32 }
+            shared_meta.insert(gk, (g.words, unit))
+        }
+    }
+    if shared_meta.is_empty() {
+        return out
+    }
+    let order = match (try dxil_parse.cfg_order(ir.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(ir.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let dom = dxil_parse.cfg_dominators(order, pred)
+    let n_blocks = ir.blocks.len()
+    let reachable = make_bool_vec(n_blocks, false)
+    for b in order {
+        reachable[b] = true
+    }
+    let defs = build_value_defs(ir)
+
+    let sync_shared: Set<(u64, u64)> = Set.new()
+    let has_sync = make_bool_vec(n_blocks, false)
+    let all_writes: Map<u64, Set<(u64, u64)>> = Map.new()
+    let write_infos: Map<u64, Vec<TgsmWriteInfo>> = Map.new()
+    let const_loads: Map<u64, Vec<TgsmLoadInfo>> = Map.new()
+    for base in shared_meta.keys_view() {
+        all_writes.insert(base, Set.new())
+        write_infos.insert(base, [])
+        const_loads.insert(base, [])
+    }
+
+    for b in 0u64..n_blocks {
+        if !reachable[b] {
+            continue
+        }
+        let code = ir.blocks[b].code
+        for n in 0u64..code.len() {
+            let inst = code[n]
+            if inst.op is .Dx { opcode, callee: _ }
+                && (opcode == 80u32 || opcode == 244u32 || opcode == 245u32)
+            {
+                let bi = match (try dxil_bind.decode_barrier(ir, inst, opcode)) {
+                    .Ok(x) => x
+                    .Err(e) => fail OptError.from_bind(e).at(inst.loc.to_string())
+                }
+                if bi.sync {
+                    has_sync[b] = true
+                    if bi.shared && (bi.group || bi.device) {
+                        let _ = sync_shared.insert((b, n))
+                    }
+                }
+                continue
+            }
+            if !(inst.op is .Memory(.Load | .Store | .Atomic(_))) || inst.args.is_empty() {
+                continue
+            }
+            let ptr = inst.args[0]
+            let is_write = inst.op is .Memory(.Store | .Atomic(_))
+            let origin_opt = plan.memory.origin_of(ptr)
+            let .Some(base) = origin_opt else {
+                if is_write && ptr < ir.values.len()
+                    && (ir.values[ptr].ty is .Pointer { space: 3u32, scalar: _ })
+                {
+                    return []
+                }
+                continue
+            }
+            let .Some((words, unit)) = shared_meta.get_cloned(base) else { continue }
+            let raw_off = tgsm_const_offset(ir, defs, ptr, base, 16u32)
+            let valid_off: Option<u32> = match raw_off {
+                .Some(off) if (off % unit) == 0u32 && (off / unit) < words => .Some(off)
+                _ => .None
+            }
+            if is_write {
+                if all_writes.remove(base) is .Some(ws) {
+                    let _ = ws.insert((b, n))
+                    all_writes.insert(base, move ws)
+                }
+                let is_plain = inst.op is .Memory(.Store)
+                    && inst.args.len() >= 2u64
+                    && !ir.undef(inst.args[1])
+                if write_infos.remove(base) is .Some(wl) {
+                    wl.push(TgsmWriteInfo { block: b, inst: n, offset: valid_off, is_plain_store: is_plain })
+                    write_infos.insert(base, move wl)
+                }
+            } else if valid_off is .Some(off) && inst.result is .Some(rid) {
+                if const_loads.remove(base) is .Some(ll) {
+                    ll.push(TgsmLoadInfo { block: b, inst: n, load_id: rid, offset: off })
+                    const_loads.insert(base, move ll)
+                }
+            }
+        }
+    }
+
+    let bases: Vec<u64> = []
+    for k in shared_meta.keys_view() {
+        bases.push(k)
+    }
+    bases.sort()
+    let seen_loads: Set<u64> = Set.new()
+
+    for base in bases {
+        let .Some((words, unit)) = shared_meta.get_cloned(base) else { continue }
+        let .Some(writes) = all_writes.get_view(base) else { continue }
+        let .Some(winfos) = write_infos.get_view(base) else { continue }
+        let .Some(linfos) = const_loads.get_view(base) else { continue }
+        if winfos.is_empty() || linfos.is_empty() {
+            continue
+        }
+        let block_write_count = make_u64_vec(n_blocks, 0u64)
+        let block_has_write = make_bool_vec(n_blocks, false)
+        for wi in winfos {
+            block_write_count[wi.block] += 1u64
+            block_has_write[wi.block] = true
+        }
+        for wi in winfos {
+            if !wi.is_plain_store {
+                continue
+            }
+            let writer = wi.block
+            let write_n = wi.inst
+            if wi.offset is .None {
+                // Barrier-bracketed all-lane uniform-value lane-bucketed store:
+                // `G[tid >> k] = uniform_val` covering `0..=max_word` (e.g.
+                // sub-wave ballot gather in a uniform block).
+                if unit != 4u32 {
+                    continue
+                }
+                let sinst = ir.blocks[writer].code[write_n]
+                if sinst.args.len() < 2u64 {
+                    continue
+                }
+                let .Some((max_word, shift_k)) = lane_bucket_store_range(ir, defs, sinst.args[0], base, unit) else {
+                    continue
+                }
+                if max_word >= words {
+                    continue
+                }
+                if !pre_barrier_clean_at(ir, pred, reachable, sync_shared, writes, writer, write_n) {
+                    continue
+                }
+                let .Some((post_b, post_n)) = find_post_barrier_at(ir, pred, reachable, sync_shared, writes, writer, write_n + 1u64) else {
+                    continue
+                }
+                let ser: Option<u64> = if shift_k > 0u32 { .Some(base) } else { .None }
+                for li in linfos {
+                    let lword = li.offset / unit
+                    if lword > max_word || !dxil_parse.cfg_dominates(dom, post_b, li.block) {
+                        continue
+                    }
+                    if li.block == post_b && li.inst <= post_n {
+                        continue
+                    }
+                    if !no_write_between(ir, pred, reachable, writes, block_has_write, post_b, post_n, li.block, li.inst) {
+                        continue
+                    }
+                    let off_or_dyn: Set<(u64, u64)> = Set.new()
+                    for other in winfos {
+                        if other.offset.is_none() || other.offset == .Some(li.offset) {
+                            let _ = off_or_dyn.insert((other.block, other.inst))
+                        }
+                    }
+                    let needs_war = !stable_until_sync(ir, sync_shared, off_or_dyn, li.block, li.inst)
+                    if seen_loads.insert(li.load_id) {
+                        out.push(TgsmBroadcast {
+                            load_id: li.load_id
+                            load_block: li.block
+                            guard_block: writer
+                            post_block: post_b
+                            uniform_val: .Some(sinst.args[1])
+                            serialize_base: ser
+                            needs_war_barrier: needs_war
+                        })
+                    }
+                }
+                continue
+            }
+            let .Some(off) = wi.offset else { continue }
+            if has_sync[writer] || block_write_count[writer] != 1u64 {
+                continue
+            }
+            let .Jump(join) = ir.blocks[writer].exit else { continue }
+            if join == writer || join >= n_blocks || !reachable[join] {
+                continue
+            }
+            let guard_opt: Option<u64> = .None
+            let w_rpreds: u64 = 0u64
+            for p in pred[writer] {
+                if p < n_blocks && reachable[p] {
+                    w_rpreds += 1u64
+                    guard_opt = .Some(p)
+                }
+            }
+            if w_rpreds != 1u64 {
+                continue
+            }
+            let .Some(guard) = guard_opt else { continue }
+            if guard == writer || guard == join {
+                continue
+            }
+            let j_rpreds: u64 = 0u64
+            let saw_guard = false
+            let saw_writer = false
+            for p in pred[join] {
+                if p < n_blocks && reachable[p] {
+                    j_rpreds += 1u64
+                    if p == guard { saw_guard = true }
+                    if p == writer { saw_writer = true }
+                }
+            }
+            if j_rpreds != 2u64 || !saw_guard || !saw_writer {
+                continue
+            }
+            let .Branch { cond, yes, no } = ir.blocks[guard].exit else { continue }
+            if cond >= defs.len() {
+                continue
+            }
+            let .Some((cb, ci)) = defs[cond] else { continue }
+            let cmp = ir.blocks[cb].code[ci]
+            let .Some((eq_arm, ne_arm)) = (match cmp.op {
+                .Compare { predicate: 32, flags: _ } => .Some((yes, no))
+                .Compare { predicate: 33, flags: _ } => .Some((no, yes))
+                _ => .None
+            }) else {
+                continue
+            }
+            if eq_arm != writer || ne_arm != join || cmp.args.len() != 2u64 {
+                continue
+            }
+            if !elects_single_lane(ir, defs, cmp.args[0], cmp.args[1])
+                && !elects_single_lane(ir, defs, cmp.args[1], cmp.args[0])
+            {
+                continue
+            }
+            if !pre_barrier_clean_at(ir, pred, reachable, sync_shared, writes, guard, ir.blocks[guard].code.len()) {
+                continue
+            }
+            let .Some((post_b, post_n)) = find_post_barrier_at(ir, pred, reachable, sync_shared, writes, join, 0u64) else {
+                continue
+            }
+            let off_or_dyn: Set<(u64, u64)> = Set.new()
+            for other in winfos {
+                if other.offset.is_none() || other.offset == .Some(off) {
+                    let _ = off_or_dyn.insert((other.block, other.inst))
+                }
+            }
+            for li in linfos {
+                if li.offset != off || li.block == writer {
+                    continue
+                }
+                if !dxil_parse.cfg_dominates(dom, post_b, li.block) {
+                    continue
+                }
+                if li.block == post_b && li.inst <= post_n {
+                    continue
+                }
+                if !no_write_between(ir, pred, reachable, writes, block_has_write, post_b, post_n, li.block, li.inst) {
+                    continue
+                }
+                let needs_war = !stable_until_sync(ir, sync_shared, off_or_dyn, li.block, li.inst)
+                if seen_loads.insert(li.load_id) {
+                    out.push(TgsmBroadcast {
+                        load_id: li.load_id
+                        load_block: li.block
+                        guard_block: guard
+                        post_block: post_b
+                        uniform_val: .None
+                        serialize_base: .None
+                        needs_war_barrier: needs_war
+                    })
+                }
+            }
+        }
+    }
+    out
+}

@@ -267,6 +267,22 @@ priv fn is_wave_group_stage(ir: dxil_parse.Shader) -> bool {
     }
 }
 
+priv fn threadgroup_size_u64(ir: dxil_parse.Shader) -> Option<u64> {
+    let ab = (try port_bytes.checked_mul_u64(ir.threads[0].to_u64(), ir.threads[1].to_u64())).ok()?
+    (try port_bytes.checked_mul_u64(ab, ir.threads[2].to_u64())).ok()
+}
+
+priv fn is_single_wave_compute(ir: dxil_parse.Shader) -> bool {
+    if !is_compute_shader(ir) {
+        return false
+    }
+    let .Some(n) = threadgroup_size_u64(ir) else { return false }
+    // `simd_broadcast` operates strictly within one 32-lane hardware simdgroup.
+    n >= 1u64
+        && n <= dxil_wave.APPLE_SIMDGROUP_WIDTH.to_u64()
+        && n <= effective_wave_width(ir).to_u64()
+}
+
 priv fn wave_group_uniform(ir: dxil_parse.Shader, inst: dxil_parse.Inst) -> bool {
     let .Dx { opcode, callee: _ } = inst.op else { return false }
     if !is_wave_group_stage(ir) {
@@ -275,16 +291,28 @@ priv fn wave_group_uniform(ir: dxil_parse.Shader, inst: dxil_parse.Inst) -> bool
     if opcode == 112u32 {
         return true
     }
+    if opcode == 117u32 {
+        if inst.args.len() < 2u64 {
+            return false
+        }
+        let .Some(n) = threadgroup_size_u64(ir) else { return false }
+        if n < 1u64 || n > effective_wave_width(ir).to_u64() {
+            return false
+        }
+        let lane_arg = inst.args[1]
+        if lane_arg >= ir.values.len() || !(ir.values[lane_arg].data is .Zero | .Bits(_)) {
+            return false
+        }
+        return match (try ir.uint(lane_arg)) {
+            .Ok(lane) => lane.to_u64() < n
+            .Err(_) => false
+        }
+    }
     if (opcode >= 113u32 && opcode <= 116u32)
         || (opcode >= 118u32 && opcode <= 120u32)
         || opcode == 135u32
     {
-        let .Some(ab) = (try port_bytes.checked_mul_u64(ir.threads[0].to_u64(), ir.threads[1].to_u64())).ok() else {
-            return false
-        }
-        let .Some(n) = (try port_bytes.checked_mul_u64(ab, ir.threads[2].to_u64())).ok() else {
-            return false
-        }
+        let .Some(n) = threadgroup_size_u64(ir) else { return false }
         return n >= 1u64 && n <= effective_wave_width(ir).to_u64()
     }
     false
@@ -406,6 +434,7 @@ priv fn build_conv_analysis(
     ir: dxil_parse.Shader,
     plan_opt: Option<dxil_bind.BindingPlan>,
     published: Set<u64>,
+    broadcast_loads: Set<u64>,
 ) -> ConvAnalysis fails { OptError } {
     if ir.blocks.is_empty() {
         return ConvAnalysis { loops: Map.new(), sources: [] }
@@ -498,7 +527,7 @@ priv fn build_conv_analysis(
                             .None => false
                         }
                     } else if (opcode == 68u32 || opcode == 139u32)
-                        && has_readonly_buffers
+                        && (has_readonly_buffers || broadcast_loads.contains(id))
                         && !inst.args.is_empty()
                     {
                         match plan_opt {
@@ -506,8 +535,17 @@ priv fn build_conv_analysis(
                                 match p.handles.get_cloned(inst.args[0]) {
                                     .Some(idx) if idx < p.access.len() => {
                                         let r = p.access[idx]
-                                        r.class == .Srv
-                                            && (r.kind == .Raw || r.kind is .Structured { .. })
+                                        let is_raw_or_struct = r.kind == .Raw || r.kind is .Structured { .. }
+                                        if has_readonly_buffers && r.class == .Srv && is_raw_or_struct {
+                                            true
+                                        } else if broadcast_loads.contains(id) {
+                                            is_raw_or_struct
+                                                && !r.globally_coherent
+                                                && !r.raster_ordered
+                                                && !r.nonuniform
+                                        } else {
+                                            false
+                                        }
                                     }
                                     _ => false
                                 }
@@ -663,31 +701,27 @@ pub fn analyze_variation(
     shader: dxil_parse.Shader,
     plan: Option<dxil_bind.BindingPlan>,
 ) -> Variation fails { OptError } {
-    let analysis = build_conv_analysis(shader, plan, Set.new())?
+    let analysis = build_conv_analysis(shader, plan, Set.new(), Set.new())?
     let graph = build_fact_graph(shader, .None)?
     compute_variation(shader, analysis, graph)?
 }
 
 // --- Published single-word TGSM helpers (`memory/barrier.rs`, `broadcast.rs`) ---
 
-priv fn elects_single_lane(
+priv fn single_axis_or_flat_tid(
     ir: dxil_parse.Shader,
     defs: [Option<(u64, u64)>],
     a: u64,
-    b: u64,
-) -> bool {
+) -> Option<u32> {
     if a >= defs.len() {
-        return false
+        return .None
     }
-    let .Some((db, di)) = defs[a] else { return false }
-    let .Ok(lane) = (try ir.uint(b)) else { return false }
+    let .Some((db, di)) = defs[a] else { return .None }
     let inst = ir.blocks[db].code[di]
-    let width: Option<u32> = match inst.op {
+    match inst.op {
         .Dx { opcode: 96, callee: _ } => {
-            match checked_mul_u32_opt(ir.threads[0], ir.threads[1]) {
-                .Some(xy) => checked_mul_u32_opt(xy, ir.threads[2])
-                .None => .None
-            }
+            let xy = checked_mul_u32_opt(ir.threads[0], ir.threads[1])?
+            checked_mul_u32_opt(xy, ir.threads[2])
         }
         .Dx { opcode: 95, callee: _ } if !inst.args.is_empty() => {
             match (try ir.uint(inst.args[0])) {
@@ -706,10 +740,17 @@ priv fn elects_single_lane(
         }
         _ => .None
     }
-    match width {
-        .Some(n) => lane < n
-        .None => false
-    }
+}
+
+priv fn elects_single_lane(
+    ir: dxil_parse.Shader,
+    defs: [Option<(u64, u64)>],
+    a: u64,
+    b: u64,
+) -> bool {
+    let .Some(n) = single_axis_or_flat_tid(ir, defs, a) else { return false }
+    let .Ok(lane) = (try ir.uint(b)) else { return false }
+    lane < n
 }
 
 priv fn collect_single_writers(
@@ -896,9 +937,10 @@ priv fn check_group_barriers(
     ir: dxil_parse.Shader,
     plan: dxil_bind.BindingPlan,
     published: Set<u64>,
+    broadcast_loads: Set<u64>,
     sync: [(u64, dxil_parse.Location, bool)],
 ) -> Option<(u64, u64)> fails { OptError } {
-    let analysis = build_conv_analysis(ir, .Some(plan.clone()), published)?
+    let analysis = build_conv_analysis(ir, .Some(plan.clone()), published, broadcast_loads)?
     let graph = build_fact_graph(ir, .None)?
     let base = compute_variation(ir, analysis, graph)?
     let all_uniform = for site in sync {
@@ -999,6 +1041,7 @@ priv struct ConvergenceResult {
     pub serialized_shared: Set<u64>
     pub entry_words: Set<(u64, u32)>
     pub wave64_uniform_blocks: Set<u64>
+    pub broadcast_loads: Set<u64>
 }
 
 priv fn apply_convergence_to_hints(mut hints: dxil_bind.OptHints, move cr: ConvergenceResult) {
@@ -1009,11 +1052,13 @@ priv fn apply_convergence_to_hints(mut hints: dxil_bind.OptHints, move cr: Conve
         serialized_shared
         entry_words
         wave64_uniform_blocks
+        broadcast_loads
     } = cr
     hints.masked_rendezvous = masked_rendezvous
     hints.fragment_gradients = move fragment_gradients
     hints.varying_blocks = move varying_blocks
     hints.wave64_uniform_blocks = move wave64_uniform_blocks
+    hints.broadcast_loads = move broadcast_loads
     for b in serialized_shared.items_view() {
         let _ = hints.serialized_shared.insert(b)
     }
@@ -1042,11 +1087,448 @@ priv fn apply_convergence(
     apply_convergence_to_hints(mut hints, move cr)
 }
 
+@derive(Copy, Eq)
+priv struct BroadcastCandidate {
+    pub id: u64
+    pub block: u64
+    pub handle: u64
+    pub index_val: Option<u64>
+    pub addr1: u64
+    pub addr2: Option<u64>
+}
+
+priv fn collect_residency_load_ids(ir: dxil_parse.Shader) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for blk in ir.blocks {
+        for inst in blk.code {
+            if inst.op is .Extract(4u32) && inst.args.len() == 1u64 {
+                let src = inst.args[0]
+                if src < ir.values.len() && (ir.values[src].ty is .Resource(_)) {
+                    let _ = out.insert(src)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_broadcast_candidates(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+) -> Vec<BroadcastCandidate> {
+    let out: Vec<BroadcastCandidate> = []
+    let residency = collect_residency_load_ids(ir)
+    for b in 0u64..ir.blocks.len() {
+        for inst in ir.blocks[b].code {
+            let .Dx { opcode, callee: _ } = inst.op else { continue }
+            if (opcode != 68u32 && opcode != 139u32) || inst.args.len() < 3u64 {
+                continue
+            }
+            let .Some(id) = inst.result else { continue }
+            if id >= ir.values.len() || residency.contains(id) {
+                continue
+            }
+            let handle = inst.args[0]
+            let .Some(idx) = plan.handles.get_cloned(handle) else { continue }
+            if idx >= plan.access.len() {
+                continue
+            }
+            let r = plan.access[idx]
+            let is_raw = r.kind == .Raw
+            let is_struct = r.kind is .Structured { .. }
+            if (!is_raw && !is_struct)
+                || r.globally_coherent
+                || r.raster_ordered
+                || r.nonuniform
+            {
+                continue
+            }
+            let index_val: Option<u64> = match r.index_value {
+                .Some(iv) => .Some(iv.to_u64())
+                .None => .None
+            }
+            let addr2: Option<u64> = if is_struct { .Some(inst.args[2]) } else { .None }
+            out.push(BroadcastCandidate {
+                id
+                block: b
+                handle
+                index_val
+                addr1: inst.args[1]
+                addr2
+            })
+        }
+    }
+    out
+}
+
+priv fn shrink_uniform_candidates(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    graph: FactGraph,
+    base_pub: Set<u64>,
+    tgsm_cands: [TgsmBroadcast],
+    mut tgsm_mask: Vec<bool>,
+    bcast_cands: [BroadcastCandidate],
+    mut bcast_mask: Vec<bool>,
+) -> (Set<u64>, Set<u64>, Variation) fails { OptError } {
+    let n_blocks = ir.blocks.len()
+    let n_vals = ir.values.len()
+    loop {
+        let pub_set = base_pub.clone()
+        for i in 0u64..tgsm_cands.len() {
+            if tgsm_mask[i] {
+                let _ = pub_set.insert(tgsm_cands[i].load_id)
+            }
+        }
+        let bcast_set: Set<u64> = Set.new()
+        for i in 0u64..bcast_cands.len() {
+            if bcast_mask[i] {
+                let _ = bcast_set.insert(bcast_cands[i].id)
+            }
+        }
+        let analysis = build_conv_analysis(ir, .Some(plan.clone()), pub_set, bcast_set)?
+        let variation = compute_variation(ir, analysis, graph)?
+        let changed = false
+        for i in 0u64..tgsm_cands.len() {
+            if !tgsm_mask[i] {
+                continue
+            }
+            let gb = tgsm_cands[i].guard_block
+            let pb = tgsm_cands[i].post_block
+            let lb = tgsm_cands[i].load_block
+            let val_ok = match tgsm_cands[i].uniform_val {
+                .Some(vid) => vid < n_vals && !ir.undef(vid) && !variation.values[vid]
+                .None => true
+            }
+            let ok = gb < n_blocks
+                && graph.reachable[gb]
+                && !variation.blocks[gb]
+                && pb < n_blocks
+                && graph.reachable[pb]
+                && !variation.blocks[pb]
+                && lb < n_blocks
+                && graph.reachable[lb]
+                && !variation.blocks[lb]
+                && val_ok
+            if !ok {
+                tgsm_mask[i] = false
+                changed = true
+            }
+        }
+        for i in 0u64..bcast_cands.len() {
+            if !bcast_mask[i] {
+                continue
+            }
+            let c = bcast_cands[i]
+            let idx_ok = match c.index_val {
+                .Some(iv) => iv < n_vals && !variation.values[iv]
+                .None => true
+            }
+            let a2_ok = match c.addr2 {
+                .Some(a2) => a2 < n_vals && !ir.undef(a2) && !variation.values[a2]
+                .None => true
+            }
+            let ok = c.block < n_blocks
+                && graph.reachable[c.block]
+                && !variation.blocks[c.block]
+                && c.id < n_vals
+                && !variation.values[c.id]
+                && c.handle < n_vals
+                && !variation.values[c.handle]
+                && idx_ok
+                && c.addr1 < n_vals
+                && !ir.undef(c.addr1)
+                && !variation.values[c.addr1]
+                && a2_ok
+            if !ok {
+                bcast_mask[i] = false
+                changed = true
+            }
+        }
+        if !changed {
+            return (move pub_set, move bcast_set, move variation)
+        }
+    }
+}
+
+priv fn barrier_feeding_values(
+    ir: dxil_parse.Shader,
+    graph: FactGraph,
+    sync: [(u64, dxil_parse.Location, bool)],
+    tgsm_cands: [TgsmBroadcast],
+    tgsm_mask: [bool],
+) -> Set<u64> fails { OptError } {
+    let n_blocks = ir.blocks.len()
+    let order = match (try dxil_parse.cfg_order(graph.blocks)) {
+        .Ok(o) => move o
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let pred = match (try dxil_parse.cfg_predecessors(graph.blocks)) {
+        .Ok(p) => move p
+        .Err(e) => fail OptError.from_parse(e)
+    }
+    let dom = dxil_parse.cfg_dominators(order, pred)
+    let join = dxil_parse.cfg_joins(graph.blocks, pred)
+    let .Some(loops) = dxil_parse.cfg_natural_loops(graph.blocks, order, pred) else {
+        fail .Unsupported("convergence requires reducible, bounded loop nesting")
+    }
+    let ctrl_deps: Vec<Vec<u64>> = Vec.with_capacity(n_blocks)
+    for _ in 0u64..n_blocks {
+        ctrl_deps.push([])
+    }
+    let visited = make_opt_u64_vec(n_blocks)
+    for br in 0u64..n_blocks {
+        if !graph.reachable[br] || graph.blocks[br].exit.operand().is_none() {
+            continue
+        }
+        let .Some(stop) = join[br] else { continue }
+        let stack = graph.blocks[br].exit.targets()
+        while !stack.is_empty() {
+            let .Ok(b) = try stack.pop() else { break }
+            if b == stop || b >= n_blocks || visited[b] == .Some(br) {
+                continue
+            }
+            visited[b] = .Some(br)
+            if loops.get_view(b) is .Some(members) && members.contains(stop) {
+                stack.push(stop)
+                while members.contains(stop) {
+                    if stop >= join.len() {
+                        break
+                    }
+                    let .Some(next_stop) = join[stop] else { break }
+                    if next_stop == stop {
+                        break
+                    }
+                    stop = next_stop
+                }
+            }
+            ctrl_deps[b].push(br)
+            for tgt in graph.blocks[b].exit.targets() {
+                stack.push(tgt)
+            }
+        }
+    }
+    let defs = build_value_defs(ir)
+    let val_seen: Set<u64> = Set.new()
+    let val_work: Vec<u64> = []
+    let blk_seen = make_bool_vec(n_blocks, false)
+    let blk_work: Vec<u64> = []
+    for site_info in sync {
+        let s = site_info.0
+        blk_work.push(s)
+        // Include dominating branch conditions that `check_group_barriers` may
+        // split on when proving `s` uniform via `FactGraph`.
+        let cur = s
+        while cur != 0u64 && cur < dom.len() {
+            let .Some(up) = dom[cur] else { break }
+            if up == cur {
+                break
+            }
+            cur = up
+            if graph.blocks[cur].exit.operand() is .Some(op_id) {
+                val_work.push(op_id)
+            }
+        }
+    }
+    for i in 0u64..tgsm_cands.len() {
+        if tgsm_mask[i] {
+            blk_work.push(tgsm_cands[i].guard_block)
+            blk_work.push(tgsm_cands[i].post_block)
+            blk_work.push(tgsm_cands[i].load_block)
+            if tgsm_cands[i].uniform_val is .Some(vid) {
+                val_work.push(vid)
+            }
+        }
+    }
+    while !blk_work.is_empty() || !val_work.is_empty() {
+        while !blk_work.is_empty() {
+            let .Ok(b) = try blk_work.pop() else { break }
+            if b >= n_blocks || blk_seen[b] {
+                continue
+            }
+            blk_seen[b] = true
+            for br in ctrl_deps[b] {
+                if graph.blocks[br].exit.operand() is .Some(op_id) {
+                    val_work.push(op_id)
+                }
+                blk_work.push(br)
+            }
+        }
+        while !val_work.is_empty() {
+            let .Ok(v) = try val_work.pop() else { break }
+            if v >= defs.len() || !val_seen.insert(v) {
+                continue
+            }
+            if defs[v] is .Some((db, di)) {
+                blk_work.push(db)
+                for arg in ir.blocks[db].code[di].args {
+                    val_work.push(arg)
+                }
+            }
+        }
+    }
+    val_seen
+}
+
+priv fn solve_staged_broadcast(
+    ir: dxil_parse.Shader,
+    plan: dxil_bind.BindingPlan,
+    graph: FactGraph,
+    base_pub: Set<u64>,
+    tgsm_cands: [TgsmBroadcast],
+    sync: [(u64, dxil_parse.Location, bool)],
+    mut last_err: Option<OptError>,
+) -> Option<(Option<(u64, u64)>, Set<u64>, Set<u64>)> fails { OptError } {
+    let bcast_cands = collect_broadcast_candidates(ir, plan)
+    let has_war_tgsm = for c in tgsm_cands {
+        if c.needs_war_barrier { break true }
+    } else {
+        false
+    }
+    if bcast_cands.is_empty() && !has_war_tgsm {
+        return .None
+    }
+    let cur_tgsm = make_bool_vec(tgsm_cands.len(), true)
+    let cur_bmask = make_bool_vec(bcast_cands.len(), true)
+    let (pub_star, cur_bset, _) = shrink_uniform_candidates(
+        ir,
+        plan,
+        graph,
+        base_pub,
+        tgsm_cands,
+        mut cur_tgsm,
+        bcast_cands,
+        mut cur_bmask,
+    )?
+    let cur_split = match (try check_group_barriers(ir, plan, pub_star, cur_bset, sync)) {
+        .Ok(sp) => sp
+        .Err(.Invalid(msg)) => fail .Invalid(msg)
+        .Err(e) => {
+            last_err = .Some(e)
+            return .None
+        }
+    }
+
+    // Narrow buffer loads to the backward SSA/control-dependence slice of barrier
+    // sites and active TGSM broadcast guards (plus dominating split branches).
+    if !cur_bset.is_empty() {
+        let feeding = barrier_feeding_values(ir, graph, sync, tgsm_cands, cur_tgsm)?
+        let pruned_bmask = cur_bmask.clone()
+        let pruned_any = false
+        for i in 0u64..bcast_cands.len() {
+            if pruned_bmask[i] && !feeding.contains(bcast_cands[i].id) {
+                pruned_bmask[i] = false
+                pruned_any = true
+            }
+        }
+        if pruned_any {
+            let try_tgsm = cur_tgsm.clone()
+            let (try_pub, try_bset, _) = shrink_uniform_candidates(
+                ir,
+                plan,
+                graph,
+                base_pub,
+                tgsm_cands,
+                mut try_tgsm,
+                bcast_cands,
+                mut pruned_bmask,
+            )?
+            if (try check_group_barriers(ir, plan, try_pub, try_bset, sync)) is .Ok(sp)
+                && (sp.is_none() || cur_split.is_some())
+            {
+                cur_tgsm = move try_tgsm
+                cur_bmask = move pruned_bmask
+                cur_bset = move try_bset
+                cur_split = sp
+            }
+        }
+        if cur_bset.len() > 1u64 && cur_bset.len() <= 32u64 {
+            for i in 0u64..bcast_cands.len() {
+                if !cur_bmask[i] {
+                    continue
+                }
+                let try_tgsm = cur_tgsm.clone()
+                let try_bmask = cur_bmask.clone()
+                try_bmask[i] = false
+                let (try_pub, try_bset, _) = shrink_uniform_candidates(
+                    ir,
+                    plan,
+                    graph,
+                    base_pub,
+                    tgsm_cands,
+                    mut try_tgsm,
+                    bcast_cands,
+                    mut try_bmask,
+                )?
+                if (try check_group_barriers(ir, plan, try_pub, try_bset, sync)) is .Ok(sp)
+                    && (sp.is_none() || cur_split.is_some())
+                {
+                    cur_tgsm = move try_tgsm
+                    cur_bmask = move try_bmask
+                    cur_bset = move try_bset
+                    cur_split = sp
+                }
+            }
+        }
+    }
+
+    // Drop any unnecessary `needs_war_barrier` TGSM broadcast so we only inject
+    // post-load WAR `threadgroup_barrier`s when convergence requires them.
+    let war_count: u64 = 0u64
+    for i in 0u64..tgsm_cands.len() {
+        if cur_tgsm[i] && tgsm_cands[i].needs_war_barrier {
+            war_count += 1u64
+        }
+    }
+    if war_count > 0u64 && war_count <= 32u64 {
+        for i in 0u64..tgsm_cands.len() {
+            if !cur_tgsm[i] || !tgsm_cands[i].needs_war_barrier {
+                continue
+            }
+            let try_tgsm = cur_tgsm.clone()
+            let try_bmask = cur_bmask.clone()
+            try_tgsm[i] = false
+            let (try_pub, try_bset, _) = shrink_uniform_candidates(
+                ir,
+                plan,
+                graph,
+                base_pub,
+                tgsm_cands,
+                mut try_tgsm,
+                bcast_cands,
+                mut try_bmask,
+            )?
+            if (try check_group_barriers(ir, plan, try_pub, try_bset, sync)) is .Ok(sp)
+                && (sp.is_none() || cur_split.is_some())
+            {
+                cur_tgsm = move try_tgsm
+                cur_bmask = move try_bmask
+                cur_bset = move try_bset
+                cur_split = sp
+            }
+        }
+    }
+
+    let ser_bases: Set<u64> = Set.new()
+    for i in 0u64..tgsm_cands.len() {
+        if cur_tgsm[i] {
+            if tgsm_cands[i].needs_war_barrier {
+                let _ = cur_bset.insert(tgsm_cands[i].load_id)
+            }
+            if tgsm_cands[i].serialize_base is .Some(sb) {
+                let _ = ser_bases.insert(sb)
+            }
+        }
+    }
+    .Some((cur_split, move cur_bset, move ser_bases))
+}
+
 /// Verify compute barrier convergence and record fragment implicit-derivative
 /// sites requiring quad-wide execution and/or descriptor-index election.
 priv fn check_convergence_impl(
     ir: dxil_parse.Shader,
     plan: dxil_bind.BindingPlan,
+    allow_broadcast: bool,
 ) -> ConvergenceResult fails { OptError } {
     if ir.blocks.is_empty() {
         return ConvergenceResult {
@@ -1056,6 +1538,7 @@ priv fn check_convergence_impl(
             serialized_shared: Set.new()
             entry_words: Set.new()
             wave64_uniform_blocks: Set.new()
+            broadcast_loads: Set.new()
         }
     }
     let sync: Vec<(u64, dxil_parse.Location, bool)> = []
@@ -1122,16 +1605,82 @@ priv fn check_convergence_impl(
     let serialized_shared: Set<u64> = Set.new()
     let entry_words: Set<(u64, u32)> = Set.new()
     let wave64_uniform_blocks: Set<u64> = Set.new()
+    let broadcast_loads: Set<u64> = Set.new()
     if !sync.is_empty() {
         let published = collect_published_loads(ir, plan, candidates)?
-        split = match (try check_group_barriers(ir, plan, published, sync)) {
-            .Ok(m) => m
-            .Err(e) => {
-                if !extend_publication(ir, plan, mut published, mut serialized_shared, mut entry_words)? {
-                    fail e
-                }
-                check_group_barriers(ir, plan, published, sync)?
+        let no_bcast: Set<u64> = Set.new()
+        let resolved = false
+        let last_err: Option<OptError> = .None
+        match (try check_group_barriers(ir, plan, published, no_bcast, sync)) {
+            .Ok(m) => {
+                split = m
+                resolved = true
             }
+            .Err(.Invalid(msg)) => fail .Invalid(msg)
+            .Err(e) => last_err = .Some(e)
+        }
+        if !resolved && extend_publication(ir, plan, mut published, mut serialized_shared, mut entry_words)? {
+            match (try check_group_barriers(ir, plan, published, no_bcast, sync)) {
+                .Ok(m) => {
+                    split = m
+                    resolved = true
+                }
+                .Err(.Invalid(msg)) => fail .Invalid(msg)
+                .Err(e) => last_err = .Some(e)
+            }
+        }
+        if !resolved {
+            let tgsm_cands = collect_tgsm_broadcast_candidates(ir, plan)?
+            let graph = build_fact_graph(ir, .None)?
+            if !tgsm_cands.is_empty() {
+                let tmask: Vec<bool> = Vec.with_capacity(tgsm_cands.len())
+                for c in tgsm_cands {
+                    tmask.push(!c.needs_war_barrier)
+                }
+                let empty_bc: Vec<BroadcastCandidate> = []
+                let empty_bm: Vec<bool> = []
+                let (pub_tgsm, _, _) = shrink_uniform_candidates(
+                    ir,
+                    plan,
+                    graph,
+                    published,
+                    tgsm_cands,
+                    mut tmask,
+                    empty_bc,
+                    mut empty_bm,
+                )?
+                if pub_tgsm.len() > published.len() {
+                    match (try check_group_barriers(ir, plan, pub_tgsm, no_bcast, sync)) {
+                        .Ok(m) => {
+                            split = m
+                            for i in 0u64..tgsm_cands.len() {
+                                if tmask[i] && tgsm_cands[i].serialize_base is .Some(sb) {
+                                    let _ = serialized_shared.insert(sb)
+                                }
+                            }
+                            resolved = true
+                        }
+                        .Err(.Invalid(msg)) => fail .Invalid(msg)
+                        .Err(e) => last_err = .Some(e)
+                    }
+                }
+            }
+            if !resolved && allow_broadcast && is_single_wave_compute(ir) {
+                if solve_staged_broadcast(ir, plan, graph, published, tgsm_cands, sync, mut last_err)? is .Some((sp, bset, ser_bases)) {
+                    split = sp
+                    broadcast_loads = move bset
+                    for sb in ser_bases.items_view() {
+                        let _ = serialized_shared.insert(sb)
+                    }
+                    resolved = true
+                }
+            }
+        }
+        if !resolved {
+            if last_err is .Some(e) {
+                fail e
+            }
+            fail OptError.Unsupported("group synchronization in potentially nonuniform control flow")
         }
         for site_info in sync {
             if site_info.2 {
@@ -1152,7 +1701,7 @@ priv fn check_convergence_impl(
             }
         }
         if !mesh_sites.is_empty() {
-            let analysis = build_conv_analysis(ir, .Some(plan.clone()), Set.new())?
+            let analysis = build_conv_analysis(ir, .Some(plan.clone()), Set.new(), Set.new())?
             let graph = build_fact_graph(ir, .None)?
             let variation = compute_variation(ir, analysis, graph)?
             for (b, opcode, loc) in mesh_sites {
@@ -1173,7 +1722,7 @@ priv fn check_convergence_impl(
         }
     }
     if !derivs.is_empty() {
-        let analysis = build_conv_analysis(ir, .Some(plan.clone()), Set.new())?
+        let analysis = build_conv_analysis(ir, .Some(plan.clone()), Set.new(), Set.new())?
         let graph = build_fact_graph(ir, .None)?
         let variation = compute_variation(ir, analysis, graph)?
         let any_masked = false
@@ -1236,6 +1785,7 @@ priv fn check_convergence_impl(
         serialized_shared: move serialized_shared
         entry_words: move entry_words
         wave64_uniform_blocks: move wave64_uniform_blocks
+        broadcast_loads: move broadcast_loads
     }
 }
 
@@ -1245,5 +1795,5 @@ pub fn check_convergence(
     shader: dxil_parse.Shader,
     plan: dxil_bind.BindingPlan,
 ) fails { OptError } {
-    let _ = check_convergence_impl(shader, plan)?
+    let _ = check_convergence_impl(shader, plan, false)?
 }
