@@ -152,6 +152,73 @@ priv fn hpage_needs_alias_at(
     }
 }
 
+/// Pure read-only 4 KiB subpage code-fetch layer for `x86_jit_exec`
+/// (`JitRunnerLiveTrappedWithSubpage` / `JitExecState.run_burst_trapped_with_subpage`).
+///
+/// Called strictly outside `port_signals.with_fault_trap` while the calling
+/// thread's `JitExecState` mutex is held; never re-enters `JitRunner` or
+/// `JitExecState`, never clears `PAGE_GUARD`, and never dirties `MEM_WRITE_WATCH`.
+/// Acquires locks strictly in the global order `subpage_atomic_rdlock` ->
+/// `hpage_lock(hp)` -> `SLOT_NT` (non-blocking `try_take_slot_mt` so contention
+/// or same-thread re-entrancy returns `.None` cleanly).
+priv layer RunnerSubpageCodeFetch(
+    move h: RunnerHandle,
+): x86_jit_exec.SubpageCodeFetch needs { port_guest_mem.GuestMemSys } {
+    defer close_runner_handle(move h)
+
+    fn fetch_exec_bytes(addr: u64, mut dst: [u8]) -> Option<u64> {
+        if addr == 0u64 || dst.is_empty() {
+            return .None
+        }
+        let gpage = addr & (std.u64.MAX ^ 4095u64)
+        let rem = 4096u64 - (addr & 4095u64)
+        let want = std.num.min(std.num.min(dst.len(), rem), 15u64)
+        if want == 0u64 {
+            return .None
+        }
+        let ps = host_page_bytes()
+        let hp = addr & (std.u64.MAX ^ (ps - 1u64))
+        port_guest_mem.subpage_atomic_rdlock()
+        defer port_guest_mem.subpage_atomic_unlock()
+        port_guest_mem.hpage_lock(hp)
+        defer port_guest_mem.hpage_unlock(hp)
+        let .Some(nt) = std.sync.Shared.with(h.inner) { ri_h => try_take_slot_mt(h, SLOT_NT, ri_h.nt) } else {
+            return .None
+        }
+        let mode = nt.vm.burst_probe_page(gpage, false, true)
+        if mode == SUBPAGE_PROBE_ALIASED_RO {
+            let alias_opt = nt.vm.map_subpage_alias(hp, false)
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            let .Some(al) = alias_opt else {
+                return .None
+            }
+            defer win32_ntdll.unmap_subpage_alias(al)
+            if al.alias_base == 0u64 || addr < al.guest_base || (addr - al.guest_base) + want > al.len {
+                return .None
+            }
+            let src = al.alias_base + (addr - al.guest_base)
+            for i in 0u64..want {
+                dst[i] = port_guest_mem.GuestMemSys.rd_u8(src + i)
+            }
+            return .Some(want)
+        }
+        if mode == SUBPAGE_PROBE_DIRECT_RO || mode == SUBPAGE_PROBE_DIRECT_RW {
+            let ok = for i in 0u64..want {
+                let .Ok(b) = (try port_guest_mem.probe_ld8(addr + i)) else {
+                    break false
+                }
+                dst[i] = b
+            } else {
+                true
+            }
+            put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+            return if ok { .Some(want) } else { .None }
+        }
+        put_slot_with(h, SLOT_NT, move nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        .None
+    }
+}
+
 priv fn map_subpage_alias_locked(
     h: RunnerHandle,
     va: u64,

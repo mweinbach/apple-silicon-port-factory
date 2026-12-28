@@ -2439,6 +2439,66 @@ priv fn push_code_invalidation_range(h: RunnerHandle, base: u64, len: u64) {
     }
 }
 
+/// Synchronize code caches after a successful `VirtualProtect` / `VirtualProtectEx` /
+/// `NtProtectVirtualMemory` call.
+///
+/// `nt_protect_virtual_memory` already queues a 4 KiB-aligned invalidation when
+/// the old or new protection is executable (covering `RX -> RW/RO/NOACCESS/GUARD`).
+/// This helper additionally ensures non-exec -> `PAGE_NOACCESS` / `PAGE_GUARD`
+/// transitions invalidate on 4 KiB granularity and avoids reviving AOT blocks
+/// when `PAGE_GUARD` is set.
+priv fn note_virtual_protect_code_change(
+    h: RunnerHandle,
+    base: u64,
+    size: u64,
+    raw_prot: u32,
+) needs { port_guest_mem.GuestMemSys } {
+    if base == 0u64 || size == 0u64 {
+        return
+    }
+    let is_guard = (raw_prot & win32_ntdll.PAGE_GUARD) != 0u32
+    let is_noaccess = (raw_prot & 0xFFu32) == win32_ntdll.PAGE_NOACCESS
+    if is_guard || is_noaccess {
+        let seq_before = load_code_inv_seq(h)
+        drain_smc_invalidations(h)
+        let start = base & (std.u64.MAX ^ 4095u64)
+        let span: u64 = match (try std.u64.checked_add(base, size)).ok() {
+            .Some(end_raw) => match (try port_bytes.align_up_u64(end_raw, 4096u64)).ok() {
+                .Some(end_aligned) if end_aligned > start => end_aligned - start
+                _ => 0u64
+            }
+            .None => 0u64
+        }
+        if span == 0u64 {
+            push_code_invalidation_range(h, 0u64, 0u64)
+            with_aot_table(h) { mut tbl => let _ = tbl.invalidate_range(0u64, 0u64) }
+        } else {
+            let covered = with_code_inv(h) { mut ring =>
+                if ring.full_clear_seq > seq_before {
+                    return true
+                }
+                if ring.seq <= seq_before || (ring.seq - seq_before) > CODE_INV_RING_CAP {
+                    return false
+                }
+                for s in seq_before..ring.seq {
+                    let e = ring.entries[s & CODE_INV_RING_MASK]
+                    if e.base == start && e.len == span {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if !covered {
+                push_code_invalidation_range(h, start, span)
+                invalidate_aot_range(h, start, span, false)
+            }
+        }
+    } else if win32_ntdll.is_exec_protect(raw_prot) {
+        revive_aot_range(h, base, size)
+    }
+}
+
 priv fn record_drained_code_invalidations(
     h: RunnerHandle,
     inv: [(u64, u64)],
@@ -7384,17 +7444,14 @@ priv fn dispatch_ntdll_call(
     }
     if id == win32_ntdll.EXP_NT_PROTECT_VIRTUAL_MEMORY {
         if outcome is .Return(0u32) {
-            let new_prot = args.u32(3u64) & 0xFFu32
-            if new_prot == 0x10u32 || new_prot == 0x20u32 || new_prot == 0x40u32 || new_prot == 0x80u32 {
-                let p_base = args.arg(1u64)
-                let p_size = args.arg(2u64)
-                if p_base != 0u64 && p_size != 0u64 {
-                    let b = (try port_guest_mem.rd_u64(p_base)).ok() ?? 0u64
-                    let sz = (try port_guest_mem.rd_u64(p_size)).ok() ?? 0u64
-                    if b != 0u64 && sz != 0u64 {
-                        revive_aot_range(h, b, sz)
-                    }
-                }
+            let raw_prot = args.u32(3u64)
+            let p_base = args.arg(1u64)
+            let p_size = args.arg(2u64)
+            if p_base != 0u64 && p_size != 0u64 {
+                let ps = host_page_bytes()
+                let b = (try port_guest_mem.probe_ld64(p_base)).ok() ?? (subpage_read_u64_le(h, p_base, ps) ?? 0u64)
+                let sz = (try port_guest_mem.probe_ld64(p_size)).ok() ?? (subpage_read_u64_le(h, p_size, ps) ?? 0u64)
+                note_virtual_protect_code_change(h, b, sz, raw_prot)
             }
         }
     }
@@ -9225,14 +9282,12 @@ priv fn dispatch_kernel32_call_body(
     }
     if id == win32_kernel32.EXP_VIRTUAL_PROTECT || id == win32_kernel32.EXP_VIRTUAL_PROTECT_EX {
         if outcome is .Return64(ok) && ok != 0u64 {
-            let (vp_base, vp_size, vp_prot) = if id == win32_kernel32.EXP_VIRTUAL_PROTECT {
-                (args.arg(0u64), args.arg(1u64), args.u32(2u64) & 0xFFu32)
+            let (vp_base, vp_size, vp_raw_prot) = if id == win32_kernel32.EXP_VIRTUAL_PROTECT {
+                (args.arg(0u64), args.arg(1u64), args.u32(2u64))
             } else {
-                (args.arg(1u64), args.arg(2u64), args.u32(3u64) & 0xFFu32)
+                (args.arg(1u64), args.arg(2u64), args.u32(3u64))
             }
-            if vp_prot == 0x10u32 || vp_prot == 0x20u32 || vp_prot == 0x40u32 || vp_prot == 0x80u32 {
-                revive_aot_range(h, vp_base, vp_size)
-            }
+            note_virtual_protect_code_change(h, vp_base, vp_size, vp_raw_prot)
         }
     }
     let (k32_is_ret, k32_rv): (bool, u64) = match outcome {
@@ -15068,7 +15123,8 @@ priv fn run_main_guest_body(
                 wave_host_ctx_destroy(wave_ctx_h)
             }
             provide {
-                x86_jit_exec.JitRunnerLiveTrapped(move jit_state),
+                RunnerSubpageCodeFetch(share_runner_handle(handle)),
+                x86_jit_exec.JitRunnerLiveTrappedWithSubpage(move jit_state),
                 RunnerJitObsLive(move jit_obs_arg, aot_only),
             } {
                 match (try make_runner_jit_engine(handle, teb_va, 65536u64)) {
@@ -15464,6 +15520,197 @@ priv fn emit_timeout_fast_exit_reports(
     emit_gpu_and_call_summary_mode(handle, ext, true)
     finalize_aot_session_clean_nonblocking(handle)
     shutdown_pso_cache_nonblocking()
+}
+
+/// Canonical subdirectories created under the active `drive_c` / `TRANSLATOR_HOME`
+/// root on runner startup (matching `crates/win32-rt/src/path.rs` and
+/// `factory-doctor/vfs.blood`).
+priv const STANDARD_TRANSLATOR_DIRS: [str; 36] = [
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Saved Games",
+    "ShaderCache",
+    "Pictures/Screenshots",
+    "Music",
+    "Videos/Captures",
+    "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+    "AppData/Roaming/Microsoft/Windows/Recent",
+    "AppData/Roaming/Microsoft/Windows/Templates",
+    "AppData/Local/Temp",
+    "AppData/Local/Microsoft/Windows/INetCache",
+    "AppData/Local/Microsoft/Windows/INetCookies",
+    "AppData/LocalLow",
+    "Temp",
+    "ProgramData",
+    "Program Files/Common Files",
+    "Program Files/dotnet/host/fxr/8.0.0",
+    "Program Files/dotnet/shared/Microsoft.NETCore.App/8.0.0",
+    "Program Files/dotnet/shared/Microsoft.WindowsDesktop.App/8.0.0",
+    "Program Files (x86)/Common Files",
+    "Public/Documents",
+    "Public/Desktop",
+    "Public/Downloads",
+    "Public/Pictures",
+    "Public/Music",
+    "Public/Videos",
+    "Windows/System32",
+    "Windows/SysWOW64",
+    "Windows/Fonts",
+    "Windows/Temp",
+    "Windows/Microsoft.NET/Framework64/v4.0.30319",
+    "Windows/Microsoft.NET/Framework/v4.0.30319",
+    "Profile/Favorites",
+    "drive_c",
+]
+
+/// Default Windows prefix mounts aligning `win32-com-shell` (`C:\users\user\*`
+/// and `C:\users\Public`) and `C:\ProgramData\ShaderCache` with
+/// `crates/win32-rt/src/path.rs` while leaving `C:\` -> `drive_c`, `C:\Temp`,
+/// `C:\Windows\Temp`, and `C:\users\user\AppData\Local\Temp` unaliased.
+priv const TRANSLATOR_PROFILE_MOUNTS: [(str, str); 14] = [
+    ("C:\\ProgramData\\ShaderCache", "ShaderCache"),
+    ("C:\\users\\Public", "Public"),
+    ("C:\\users\\user", "Profile"),
+    ("C:\\users\\user\\Documents", "Documents"),
+    ("C:\\users\\user\\Desktop", "Desktop"),
+    ("C:\\users\\user\\Downloads", "Downloads"),
+    ("C:\\users\\user\\Saved Games", "Saved Games"),
+    ("C:\\users\\user\\Pictures", "Pictures"),
+    ("C:\\users\\user\\Music", "Music"),
+    ("C:\\users\\user\\Videos", "Videos"),
+    ("C:\\users\\user\\AppData", "AppData"),
+    ("C:\\users\\user\\AppData\\Roaming", "AppData/Roaming"),
+    ("C:\\users\\user\\AppData\\Local", "AppData/Local"),
+    ("C:\\users\\user\\AppData\\LocalLow", "AppData/LocalLow"),
+]
+
+priv fn translator_rel_is_safe(rel: str) -> bool {
+    if rel.is_empty() || str_contains_nul(rel) || rel.starts_with("/") {
+        return false
+    }
+    let n = rel.len()
+    if std.text.find_byte_in(rel, 0u64, n, '\\') < n {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let sep = std.text.find_byte_in(rel, pos, n, '/')
+        let seg: view str = rel[pos..sep]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
+        pos = if sep < n { sep + 1u64 } else { n }
+    }
+    true
+}
+
+priv fn ensure_translator_rel_dir(root: str, rel: str) needs { std.sys.Fs } {
+    if !translator_rel_is_safe(rel) {
+        return
+    }
+    let cur = root.clone()
+    let n = rel.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let sep = std.text.find_byte_in(rel, pos, n, '/')
+        let seg: view str = rel[pos..sep]
+        pos = if sep < n { sep + 1u64 } else { n }
+        cur = std.path.join(cur, seg.to_owned())
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => {
+                if st.kind != .Dir {
+                    return
+                }
+            }
+            .Err(_) => {
+                if (try std.sys.Fs.make_dir_all(cur)) is .Err(_) {
+                    match (try std.sys.Fs.lstat(cur)) {
+                        .Ok(st2) => if st2.kind != .Dir { return }
+                        .Err(_) => return
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Best-effort creation of the standard Translator directory tree under `root`
+/// (the active `drive_c` / `TRANSLATOR_HOME`). Ignores already-exists races and
+/// read-only roots, and refuses symlinks, non-directory entries, `"/"`, and
+/// traversal segments.
+priv fn ensure_translator_dirs(root: str) needs { std.sys.Fs } {
+    if root.is_empty() || str_contains_nul(root) {
+        return
+    }
+    let norm = trim_trailing_posix_slashes(root)
+    if norm.is_empty() || norm == "/" {
+        return
+    }
+    match (try std.sys.Fs.lstat(norm)) {
+        .Ok(st) => {
+            if st.kind != .Dir {
+                return
+            }
+        }
+        .Err(_) => {
+            if (try std.sys.Fs.make_dir_all(norm)) is .Err(_) {
+                match (try std.sys.Fs.lstat(norm)) {
+                    .Ok(st2) => if st2.kind != .Dir { return }
+                    .Err(_) => return
+                }
+            } else {
+                match (try std.sys.Fs.lstat(norm)) {
+                    .Ok(st2) => if st2.kind != .Dir { return }
+                    .Err(_) => return
+                }
+            }
+        }
+    }
+    for rel in STANDARD_TRANSLATOR_DIRS {
+        ensure_translator_rel_dir(norm, rel)
+    }
+}
+
+priv fn translator_rel_has_symlink(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    if !translator_rel_is_safe(rel) {
+        return true
+    }
+    let cur = root.clone()
+    let n = rel.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let sep = std.text.find_byte_in(rel, pos, n, '/')
+        let seg: view str = rel[pos..sep]
+        pos = if sep < n { sep + 1u64 } else { n }
+        cur = std.path.join(cur, seg.to_owned())
+        match (try std.sys.Fs.lstat(cur)) {
+            .Ok(st) => if st.kind == .Symlink { return true }
+            .Err(_) => return false
+        }
+    }
+    false
+}
+
+priv fn add_translator_profile_mounts(
+    mut vfs: win32_rt_base.Vfs,
+    drive_c: str,
+) needs { std.sys.Fs } {
+    if drive_c.is_empty() || str_contains_nul(drive_c) {
+        return
+    }
+    let norm = trim_trailing_posix_slashes(drive_c)
+    if norm.is_empty() || norm == "/" {
+        return
+    }
+    if (try std.sys.Fs.lstat(norm)) is .Ok(rst) && rst.kind == .Symlink {
+        return
+    }
+    for pair in TRANSLATOR_PROFILE_MOUNTS {
+        if !translator_rel_has_symlink(norm, pair.1) {
+            let _ = (try vfs.add_mount(pair.0, std.path.join(norm, pair.1))).is_ok()
+        }
+    }
 }
 
 /// Execute a parsed `RunnerConfig` against an explicit `RunnerEnv`.
@@ -16243,6 +16490,9 @@ priv fn run_config_inner(
     }
 
     // Build all remaining Win32 runtime states.
+    if !offline_aot_mode && !cfg.no_run {
+        ensure_translator_dirs(drive_c)
+    }
     let vfs_cfg = win32_rt_base.VfsConfig.new(drive_c, win_dir, .Some(game_dir.clone()))
     let nt_cfg = win32_ntdll.NtdllConfig {
         vfs: vfs_cfg
@@ -16262,6 +16512,10 @@ priv fn run_config_inner(
     // Default Wine `Z:\ -> /` mount (matching `crates/win32-rt/src/path.rs:264`;
     // overridden if `win_dir`, `PORT_MOUNTS`, or `--mount` explicitly sets `Z:`).
     let _ = (try nt_state.vfs.add_mount("Z:\\", "/")).is_ok()
+    // Standard Translator user-profile and shared-folder mounts aligning
+    // `win32-com-shell` (`C:\users\user\*`) with `crates/win32-rt/src/path.rs`
+    // while keeping `C:\` -> `drive_c`; explicit mounts below still override.
+    add_translator_profile_mounts(mut nt_state.vfs, drive_c)
     // Mount `win_dir` to `game_dir`, optional PSPC SDK, and apply `PORT_MOUNTS` + `--mount`.
     let _ = (try nt_state.vfs.add_mount(win_dir, game_dir)).is_ok()
     if pspc_plan is .Some(pp) {

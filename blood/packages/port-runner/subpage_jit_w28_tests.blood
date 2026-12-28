@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Wave 28 focused tests for:
+/// - `W28-T5b`: `RunnerSubpageCodeFetch` + `JitRunnerLiveTrappedWithSubpage` /
+///   `JitExecState.run_burst_trapped_with_subpage` on mixed 16 KiB host pages,
+///   sibling `PAGE_NOACCESS` / one-shot `PAGE_GUARD` enforcement, cross-16 KiB
+///   straddle into a uniform executable page, `SLOT_NT` contention fail-closed
+///   behavior, and 4 KiB `VirtualProtect` cache invalidation.
+/// - `W28-T6b`: `ensure_translator_dirs` idempotency, traversal/symlink/file
+///   rejection, and `add_translator_profile_mounts` alignment with
+///   `win32_com_shell.known_folder_path`.
+namespace port_runner
+
+priv fn w28_vp(
+    h: RunnerHandle,
+    old_prot_va: u64,
+    addr: u64,
+    size: u64,
+    new_prot: u32,
+) -> bool needs { RunnerHostServices, RunnerBaseLayers } {
+    port_guest_mem.GuestMemSys.wr_u32(old_prot_va, 0u32)
+    let args = win32_ntdll.Win64Args.from_host_call(addr, size, new_prot.to_u64(), old_prot_va, 0u64)
+    let cpu = x86_cpu.Cpu.new()
+    let act = provide {
+        RunnerLoaderHooks(h),
+        RunnerGuestCallbackRunner(h),
+        RunnerGuestDispatch(h),
+    } {
+        dispatch_kernel32_call(h, win32_kernel32.EXP_VIRTUAL_PROTECT, args, 0u64, mut cpu)
+    }
+    act is .Continue { rax: 1u64 }
+}
+
+test "subpage_jit_w28_mixed_page_compile_cache_fault_and_invalidate" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+        OutputSink.Discard,
+    } {
+        let was_sig = port_signals.is_installed()
+        let _ = (try port_signals.install_altstack(0u64)).is_ok()
+        if !was_sig {
+            port_signals.install()?
+        }
+        defer {
+            if !was_sig {
+                let _ = (try port_signals.restore()).is_ok()
+            }
+        }
+
+        let tmp = std.r#test.TempDir.with_prefix("pr-subpage-jit-w28-")?
+        defer { let _ = (try tmp.close()).is_ok() }
+        let lim = RunLimits.new(.Some(100_000u64), .None, std.sys.Clock.now())
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, lim)?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+
+        let ps = host_page_bytes()
+        assert ps >= 16384u64
+
+        // Two contiguous 16 KiB host pages:
+        //   host page 0 (mixed -> PROT_NONE):
+        //     +0x0000: PAGE_EXECUTE_READ (fn_add at +0x00, fn_load_rbx at +0x20)
+        //     +0x1000: PAGE_NOACCESS (sibling data sentinel)
+        //     +0x2000: PAGE_EXECUTE_READ (fn_seven at +0x00)
+        //     +0x3000: PAGE_EXECUTE_READ | PAGE_GUARD (fn_guard at +0x00, straddle at +0xFFE)
+        //   host page 1 (uniform PAGE_EXECUTE_READ -> direct RO mode 1):
+        //     +0x4000: tail of straddling `mov rax, 0x1122334455667788; ret`
+        let base = sf_vm_alloc_rw(h, ps * 2u64)
+        assert base != 0u64
+        defer sf_vm_free(h, base)
+
+        let sp0 = base
+        let sp1 = base + 0x1000u64
+        let sp2 = base + 0x2000u64
+        let sp3 = base + 0x3000u64
+        let hp1 = base + ps
+
+        let fn_add_bytes: [u8; 7] = [0x48u8, 0x89u8, 0xC8u8, 0x48u8, 0x83u8, 0xC0u8, 0x2Au8]
+        sf_write_bytes(sp0, [0x48u8, 0x89u8, 0xC8u8, 0x48u8, 0x83u8, 0xC0u8, 0x2Au8, 0xC3u8])
+        sf_write_bytes(sp0 + 0x20u64, [0x8Bu8, 0x03u8, 0xC3u8])
+        port_guest_mem.GuestMemSys.wr_u32(sp1, 0xDEAD_BEEFu32)
+        sf_write_bytes(sp2, [0xB8u8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])
+        sf_write_bytes(sp3, [0xB8u8, 0x55u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])
+        // Cross-16 KiB straddle at `hp1 - 2` (`48 B8` | `88 77 66 55 44 33 22 11 C3`).
+        let straddle_rip = hp1 - 2u64
+        sf_write_bytes(straddle_rip, [
+            0x48u8, 0xB8u8,
+            0x88u8, 0x77u8, 0x66u8, 0x55u8, 0x44u8, 0x33u8, 0x22u8, 0x11u8,
+            0xC3u8,
+        ])
+
+        let rx = win32_ntdll.PAGE_EXECUTE_READ
+        let guard_rx = rx | win32_ntdll.PAGE_GUARD
+        assert sf_vm_protect(h, sp0, 4096u64, rx) >= 0i32
+        assert sf_vm_protect(h, sp1, 4096u64, win32_ntdll.PAGE_NOACCESS) >= 0i32
+        assert sf_vm_protect(h, sp2, 4096u64, rx) >= 0i32
+        assert sf_vm_protect(h, sp3, 4096u64, guard_rx) >= 0i32
+        assert sf_vm_protect(h, hp1, ps, rx) >= 0i32
+
+        // Enclosing mixed host page 0 must remain strictly `PROT_NONE`.
+        assert (try port_guest_mem.probe_ld8(sp0)).is_err()
+
+        let stack_base = sf_vm_alloc_rw(h, ps)
+        assert stack_base != 0u64
+        defer sf_vm_free(h, stack_base)
+        let orig_rsp = stack_base + 0x2000u64
+
+        let scratch = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(scratch, ps * 2u64)).is_ok() }
+        let teb_page = scratch
+        let cpu_buf = scratch + ps
+        let old_prot_va = scratch + 0x100u64
+
+        let prev_teb = win32_rt_base.tls_get_teb()
+        let prev_err = win32_rt_base.tls_get_last_error()
+        win32_rt_base.tls_set_teb(teb_page)
+        win32_rt_base.tls_set_last_error(0u32)
+        defer {
+            win32_rt_base.tls_set_teb(prev_teb)
+            win32_rt_base.tls_set_last_error(prev_err)
+        }
+
+        // 1. Direct `RunnerSubpageCodeFetch` contract checks (mode 3, mode 0, guard, mode 1, contention).
+        provide { RunnerSubpageCodeFetch(share_runner_handle(h)) } {
+            let fbuf: [u8; 7] = [0u8; 7]
+            assert x86_jit_exec.SubpageCodeFetch.fetch_exec_bytes(sp0, mut fbuf) == .Some(7u64)
+            for i in 0u64..7u64 {
+                assert fbuf[i] == fn_add_bytes[i]
+            }
+            assert (try port_guest_mem.probe_ld8(sp0)).is_err()
+
+            assert x86_jit_exec.SubpageCodeFetch.fetch_exec_bytes(sp1, mut fbuf) == .None
+            assert x86_jit_exec.SubpageCodeFetch.fetch_exec_bytes(sp3, mut fbuf) == .None
+            // Pure RO probe must NOT clear `PAGE_GUARD`.
+            assert sf_vm_query_prot(h, sp3) == guard_rx
+
+            let hbuf: [u8; 2] = [0u8; 2]
+            assert x86_jit_exec.SubpageCodeFetch.fetch_exec_bytes(hp1, mut hbuf) == .Some(2u64)
+            assert hbuf[0] == 0x88u8 && hbuf[1] == 0x77u8
+
+            // Contention / same-thread `SLOT_NT` hold fails closed with `.None`.
+            let .Some(held_nt) = std.sync.Shared.with(h.inner, { ri_h => take_slot_mt(h, SLOT_NT, ri_h.nt) }) else {
+                assert false
+                return
+            }
+            assert x86_jit_exec.SubpageCodeFetch.fetch_exec_bytes(sp0, mut fbuf) == .None
+            put_slot_with(h, SLOT_NT, move held_nt) { ri_h, sg_h => put_slot_staged(ri_h.nt, sg_h) }
+        }
+
+        // 2. Standalone `JitExecState.run_burst_trapped_with_subpage` compiles & caches `sp0`.
+        let solo = make_runner_jit_state(false, 64u32, false)
+        solo.set_hot_threshold(0u32)
+        attach_runner_jit_helpers(solo, false)
+        defer solo.release()
+        defer solo.restore_host_fpcr()
+        let arena = x86_exec.JitArena.with_default_size()?
+        defer { let _ = (try arena.destroy()).is_ok() }
+        let dc = x86_exec.DecodeCache.with_capacity(64u64)
+        let hooks = x86_exec.HookRegistry.new()
+        let sentinel = x86_exec.DEFAULT_RETURN_SENTINEL
+        let ictx = x86_interp.InterpCtx.with_segments(teb_page, 0u64).with_return_sentinel(sentinel)
+
+        let sc = x86_cpu.Cpu.new()
+        sc.rip = sp0
+        sc.gpr[x86_cpu.GPR_RCX] = 5u64
+        sc.gpr[x86_cpu.GPR_RSP] = orig_rsp - 8u64
+        port_guest_mem.GuestMemSys.wr_u64(orig_rsp - 8u64, sentinel)
+        let b1 = provide { RunnerSubpageCodeFetch(share_runner_handle(h)) } {
+            solo.run_burst_trapped_with_subpage(mut sc, ictx, 64u64, cpu_buf, mut dc, mut arena, hooks)
+        }
+        assert b1 is .Stopped { stop: .Returned, stats: st1, .. } && st1.jit_insns > 0u64
+        assert sc.gpr[x86_cpu.GPR_RAX] == 47u64
+        let solo_cs1 = solo.cache_stats()
+        assert solo_cs1.entries >= 1u64
+        assert (try port_guest_mem.probe_ld8(sp0)).is_err()
+        assert sf_vm_query_prot(h, sp3) == guard_rx
+
+        // Second call runs purely from JIT cache with `SubpageCodeFetch.None` and zero new misses.
+        sc.rip = sp0
+        sc.gpr[x86_cpu.GPR_RCX] = 8u64
+        sc.gpr[x86_cpu.GPR_RSP] = orig_rsp - 8u64
+        port_guest_mem.GuestMemSys.wr_u64(orig_rsp - 8u64, sentinel)
+        let b2 = provide { x86_jit_exec.SubpageCodeFetch.None } {
+            solo.run_burst_trapped_with_subpage(mut sc, ictx, 64u64, cpu_buf, mut dc, mut arena, hooks)
+        }
+        assert b2 is .Stopped { stop: .Returned, stats: st2, .. } && st2.jit_insns > 0u64
+        assert sc.gpr[x86_cpu.GPR_RAX] == 50u64
+        let solo_cs2 = solo.cache_stats()
+        assert solo_cs2.entries == solo_cs1.entries && solo_cs2.misses == solo_cs1.misses
+
+        // 3. Full `JitRunnerLiveTrappedWithSubpage` + `run_guest_call` + `VirtualProtect` invalidation.
+        let tl = new_thread_local_state(teb_page, stack_base, stack_base + ps, false, 0u64)
+        defer close_thread_local_handle(move tl)
+
+        let jit_state = make_runner_jit_state(false, 256u32, false)
+        jit_state.set_hot_threshold(0u32)
+        attach_runner_jit_helpers(jit_state, false)
+        let jit_obs = jit_state.share()
+        defer jit_obs.release()
+        defer jit_obs.restore_host_fpcr()
+        let jit_obs_arg = jit_obs.share()
+
+        let stderr_buf = std.sync.Shared.new_mutex(Vec<u8>.new())
+        defer sf_close_stderr(move stderr_buf)
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            RunnerSubpageCodeFetch(share_runner_handle(h)),
+            x86_jit_exec.JitRunnerLiveTrappedWithSubpage(move jit_state),
+            RunnerJitObsLive(move jit_obs_arg, false),
+            RunnerThreadLocalLive(share_thread_local(tl)),
+            W24TestW2Dispatch,
+            ExtDispatchEmpty,
+        } {
+            let eng = make_runner_jit_engine(h, teb_page, 256u64)?
+            put_jit_engine(h, move eng, RunnerFastThunkCfg {})
+            defer destroy_jit_engine(h)
+
+            let cpu = x86_cpu.Cpu.new()
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+            let r1 = run_guest_call(h, mut cpu, sp0, x86_exec.GuestArgs.regs(10u64, 0u64, 0u64, 0u64))
+            assert r1 is .Returned { rax: 52u64 }
+            let cs1 = jit_obs.cache_stats()
+            assert cs1.entries >= 1u64
+            let ji1 = jit_obs.totals().jit_insns
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+            let r2 = run_guest_call(h, mut cpu, sp0, x86_exec.GuestArgs.regs(12u64, 0u64, 0u64, 0u64))
+            assert r2 is .Returned { rax: 54u64 }
+            let cs2 = jit_obs.cache_stats()
+            assert cs2.entries == cs1.entries && cs2.misses == cs1.misses
+            assert jit_obs.totals().jit_insns > ji1
+
+            // Warm subpage 2 so we verify 4 KiB invalidation keeps sibling executable subpages working.
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+            assert run_guest_call(h, mut cpu, sp2, x86_exec.GuestArgs.empty()) is .Returned { rax: 7u64 }
+
+            // `PAGE_GUARD` on subpage 3 must still be armed until actually touched.
+            assert sf_vm_query_prot(h, sp3) == guard_rx
+
+            provide { SfStderrSink(std.sync.Shared.share(stderr_buf)) } {
+                // Sibling `PAGE_NOACCESS` data read from compiled `sp0 + 0x20` faults with 0xc0000005.
+                cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+                cpu.gpr[x86_cpu.GPR_RBX] = sp1
+                let r_na = run_guest_call(h, mut cpu, sp0 + 0x20u64, x86_exec.GuestArgs.empty())
+                assert r_na is .Stopped(.Fault { exit_code: ec_na, .. }) && ec_na == EXIT_FAULT
+
+                // First fetch on `sp3` (`PAGE_EXECUTE_READ | PAGE_GUARD`) fires 0x80000001 and clears guard (one-shot).
+                cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+                let r_g1 = run_guest_call(h, mut cpu, sp3, x86_exec.GuestArgs.empty())
+                assert r_g1 is .Stopped(.Fault { exit_code: ec_g1, .. }) && ec_g1 == EXIT_FAULT
+            }
+            assert sf_vm_query_prot(h, sp3) == rx
+
+            // Second execution on `sp3` now succeeds (still on mixed `PROT_NONE` host page 0).
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+            assert run_guest_call(h, mut cpu, sp3, x86_exec.GuestArgs.empty()) is .Returned { rax: 0x55u64 }
+
+            // Cross-16 KiB straddle from mixed host page 0 (mode 3) into uniform `hp1` (mode 1).
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+            assert run_guest_call(h, mut cpu, straddle_rip, x86_exec.GuestArgs.empty()) is .Returned {
+                rax: 0x1122_3344_5566_7788u64,
+            }
+
+            // `VirtualProtect(sp0, 4096, PAGE_NOACCESS)` invalidates `sp0` (not `sp2`) and raises 0xc0000005.
+            assert w28_vp(h, old_prot_va, sp0, 4096u64, win32_ntdll.PAGE_NOACCESS)
+            provide { SfStderrSink(std.sync.Shared.share(stderr_buf)) } {
+                cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+                let r_inv = run_guest_call(h, mut cpu, sp0, x86_exec.GuestArgs.empty())
+                assert r_inv is .Stopped(.Fault { exit_code: ec_inv, .. }) && ec_inv == EXIT_FAULT
+            }
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+            assert run_guest_call(h, mut cpu, sp2, x86_exec.GuestArgs.empty()) is .Returned { rax: 7u64 }
+
+            // `VirtualProtect(sp2, 4096, PAGE_READONLY)` strips execute permission and raises 0xc0000005.
+            assert w28_vp(h, old_prot_va, sp2, 4096u64, win32_ntdll.PAGE_READONLY)
+            provide { SfStderrSink(std.sync.Shared.share(stderr_buf)) } {
+                cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+                let r_nx = run_guest_call(h, mut cpu, sp2, x86_exec.GuestArgs.empty())
+                assert r_nx is .Stopped(.Fault { exit_code: ec_nx, .. }) && ec_nx == EXIT_FAULT
+            }
+
+            // Non-exec (`PAGE_READWRITE`) -> `PAGE_GUARD` / `PAGE_NOACCESS` invalidates on 4 KiB granularity.
+            let rw_base = sf_vm_alloc_rw(h, ps)
+            assert rw_base != 0u64
+            defer sf_vm_free(h, rw_base)
+            sf_write_bytes(rw_base, [0xB8u8, 0x33u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+            assert run_guest_call(h, mut cpu, rw_base, x86_exec.GuestArgs.empty()) is .Returned { rax: 0x33u64 }
+
+            let seq0 = load_code_inv_seq(h)
+            assert w28_vp(h, old_prot_va, rw_base, 4096u64, win32_ntdll.PAGE_READWRITE | win32_ntdll.PAGE_GUARD)
+            assert load_code_inv_seq(h) > seq0
+            provide { SfStderrSink(std.sync.Shared.share(stderr_buf)) } {
+                cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+                let r_rwg = run_guest_call(h, mut cpu, rw_base, x86_exec.GuestArgs.empty())
+                assert r_rwg is .Stopped(.Fault { exit_code: ec_rwg, .. }) && ec_rwg == EXIT_FAULT
+            }
+            assert sf_vm_query_prot(h, rw_base) == win32_ntdll.PAGE_READWRITE
+            cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+            assert run_guest_call(h, mut cpu, rw_base, x86_exec.GuestArgs.empty()) is .Returned { rax: 0x33u64 }
+
+            let seq1 = load_code_inv_seq(h)
+            assert w28_vp(h, old_prot_va, rw_base, 4096u64, win32_ntdll.PAGE_NOACCESS)
+            assert load_code_inv_seq(h) > seq1
+            provide { SfStderrSink(std.sync.Shared.share(stderr_buf)) } {
+                cpu.gpr[x86_cpu.GPR_RSP] = orig_rsp
+                let r_rwna = run_guest_call(h, mut cpu, rw_base, x86_exec.GuestArgs.empty())
+                assert r_rwna is .Stopped(.Fault { exit_code: ec_rwna, .. }) && ec_rwna == EXIT_FAULT
+            }
+        }
+
+        let log = std.sync.Shared.with_mutex(stderr_buf) { mut out => std.text.from_utf8_lossy(out.view_of()) }
+        assert log.contains("FAULT 0xc0000005")
+        assert log.contains("FAULT 0x80000001")
+    }
+}
+
+test "subpage_jit_w28_ensure_translator_dirs" {
+    provide { std.sys.SystemFs } {
+        let root = "/private/tmp/b28-t5b-drivec"
+        let aux = "/private/tmp/b28-t5b-drivec-aux"
+        let esc = "/private/tmp/b28-t5b-drivec-esc"
+        let _ = (try std.sys.Fs.remove_tree(root)).is_ok()
+        let _ = (try std.sys.Fs.remove_tree(aux)).is_ok()
+        let _ = (try std.sys.Fs.remove_tree(esc)).is_ok()
+        defer {
+            let _ = (try std.sys.Fs.remove_tree(root)).is_ok()
+            let _ = (try std.sys.Fs.remove_tree(aux)).is_ok()
+            let _ = (try std.sys.Fs.remove_tree(esc)).is_ok()
+        }
+
+        // 1. Fresh root creates every canonical directory.
+        ensure_translator_dirs(root)
+        for rel in STANDARD_TRANSLATOR_DIRS {
+            let p = std.path.join(root, rel)
+            let .Ok(st) = try std.sys.Fs.lstat(p) else {
+                assert false
+                return
+            }
+            assert st.kind == .Dir
+        }
+
+        // 2. Idempotent on existing tree and preserves user files.
+        let marker = std.path.join(root, "Documents/marker.txt")
+        std.sys.write_text(marker, "keep-me")?
+        ensure_translator_dirs(root)
+        assert std.sys.Fs.read_text(marker)? == "keep-me"
+        for rel in STANDARD_TRANSLATOR_DIRS {
+            let p = std.path.join(root, rel)
+            assert (try std.sys.Fs.lstat(p)) is .Ok(st) && st.kind == .Dir
+        }
+
+        // 3. Traversal, absolute, backslash, empty, and "/" inputs are ignored.
+        ensure_translator_dirs("")
+        ensure_translator_dirs("/")
+        ensure_translator_rel_dir(root, "../b28-t5b-drivec-esc")
+        ensure_translator_rel_dir(root, "/private/tmp/b28-t5b-drivec-esc")
+        ensure_translator_rel_dir(root, "Documents\\..\\..\\b28-t5b-drivec-esc")
+        assert (try std.sys.Fs.lstat(esc)).is_err()
+
+        // 4. Symlink roots, symlinked subdirectories, and regular-file roots are skipped cleanly.
+        let outside = std.path.join(aux, "outside")
+        let sym_root = std.path.join(aux, "sym_root")
+        let file_root = std.path.join(aux, "file_root")
+        let sym_sub_root = std.path.join(aux, "sym_sub_root")
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, sym_root)?
+        std.sys.write_text(file_root, "not-a-dir")?
+        std.sys.Fs.make_dir_all(sym_sub_root)?
+        std.sys.Fs.symlink(outside, std.path.join(sym_sub_root, "AppData"))?
+
+        ensure_translator_dirs(sym_root)
+        assert (try std.sys.Fs.lstat(std.path.join(outside, "Documents"))).is_err()
+
+        ensure_translator_dirs(file_root)
+        ensure_translator_dirs(std.path.join(file_root, "nested"))
+        assert (try std.sys.Fs.lstat(file_root)) is .Ok(fst) && fst.kind == .File
+
+        ensure_translator_dirs(sym_sub_root)
+        assert (try std.sys.Fs.lstat(std.path.join(outside, "Local"))).is_err()
+        assert (try std.sys.Fs.lstat(std.path.join(sym_sub_root, "Documents"))).is_ok()
+
+        let vfs_sym = win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new(sym_sub_root, "C:\\Game", .None))?
+        add_translator_profile_mounts(mut vfs_sym, sym_sub_root)
+        assert vfs_sym.resolve("C:\\users\\user\\Documents")? == std.path.join(sym_sub_root, "Documents")
+        // Symlinked `AppData` must not be promoted to an independent mount root.
+        assert vfs_sym.resolve("C:\\users\\user\\AppData\\Local")? == std.path.join(sym_sub_root, "Profile/AppData/Local")
+
+        // 5. `add_translator_profile_mounts` aligns `shell32` `FOLDERID_*` paths with `drive_c`.
+        let vfs = win32_rt_base.Vfs.new(win32_rt_base.VfsConfig.new(root, "C:\\Game", .None))?
+        add_translator_profile_mounts(mut vfs, root)
+        let .Some(docs_win) = win32_com_shell.known_folder_path(win32_com_shell.FOLDERID_DOCUMENTS) else {
+            assert false
+            return
+        }
+        assert vfs.resolve(docs_win)? == std.path.join(root, "Documents")
+        let save_dir = vfs.resolve("$docs_win\\SampleTitle\\Default-User")?
+        std.sys.Fs.make_dir_all(save_dir)?
+        assert (try std.sys.Fs.lstat(save_dir)) is .Ok(sst) && sst.kind == .Dir
+        assert vfs.resolve("C:\\users\\user\\Saved Games")? == std.path.join(root, "Saved Games")
+        assert vfs.resolve("C:\\users\\user\\AppData\\Local")? == std.path.join(root, "AppData/Local")
+        assert vfs.resolve("C:\\users\\user\\AppData\\Roaming")? == std.path.join(root, "AppData/Roaming")
+        assert vfs.resolve("C:\\users\\user\\AppData\\Local\\Temp")? == std.path.join(root, "AppData/Local/Temp")
+        assert vfs.resolve("C:\\users\\Public\\Documents")? == std.path.join(root, "Public/Documents")
+        assert vfs.resolve("C:\\ProgramData\\ShaderCache")? == std.path.join(root, "ShaderCache")
+        assert vfs.resolve("C:\\Temp")? == std.path.join(root, "Temp")
+        assert vfs.resolve("C:\\Windows\\System32")? == std.path.join(root, "Windows/System32")
+
+        // Explicit mount overrides default profile mount.
+        let custom_docs = std.path.join(aux, "custom_docs")
+        vfs.add_mount("C:\\users\\user\\Documents", custom_docs)?
+        assert vfs.resolve(docs_win)? == custom_docs
+    }
+}
