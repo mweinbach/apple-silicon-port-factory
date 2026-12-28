@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Focused unit tests for Wave 28B-4 `--dlss*` CLI flags and `PORT_DLSS*` /
+/// `PORT_CUBIN_*` environment projection in `port-runner`.
+namespace port_runner
+
+priv fn assert_cli_err(args: [str], expected: str) {
+    match (try parse_args(args)) {
+        .Err(CliError { message }) => {
+            assert message == expected
+        }
+        .Ok(_) => assert false
+    }
+}
+
+priv fn find_env_pair(pairs: [(str, str)], key: str) -> Option<str> {
+    for pair in pairs {
+        if pair.0 == key {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+test "dlss_cli_all_11_flags_space_and_equals" {
+    let .Run(cfg_sp) = parse_args([
+        "--dlss", "AUTO",
+        "--dlss-dll", "/opt/dlss/nvngx_dlss.dll",
+        "--dlss45",
+        "--dlss45-dll", "/opt/dlss/nvngx_dlss_45.dll",
+        "--dlss45-preset", "m",
+        "--dlss45-precision", "fp8",
+        "--dlssd", "false",
+        "--dlssd-dll", "/opt/dlss/nvngx_dlssd.dll",
+        "--dlssg",
+        "--dlssg-dll", "/opt/dlss/nvngx_dlssg.dll",
+        "--dlssg-multiplier", "3",
+        "--pe", "demo.exe",
+    ])? else { assert false; return }
+    assert cfg_sp.dlss == .Some("1")
+    assert cfg_sp.dlss_dll == .Some("/opt/dlss/nvngx_dlss.dll")
+    assert cfg_sp.dlss45
+    assert cfg_sp.dlss45_dll == .Some("/opt/dlss/nvngx_dlss_45.dll")
+    assert cfg_sp.dlss45_preset == .Some("M")
+    assert cfg_sp.dlss45_precision == .Some("fast")
+    assert cfg_sp.dlssd == .Some("1")
+    assert cfg_sp.dlssd_dll == .Some("/opt/dlss/nvngx_dlssd.dll")
+    assert cfg_sp.dlssg
+    assert cfg_sp.dlssg_dll == .Some("/opt/dlss/nvngx_dlssg.dll")
+    assert cfg_sp.dlssg_multiplier == .Some(3u32)
+
+    let .Run(cfg_eq) = parse_args([
+        "--dlss-dll=/opt/dir=1/nvngx_dlss.dll",
+        "--dlss=OFF",
+        "--dlss45-dll=/opt/dir=2/nvngx_dlss.dll",
+        "--dlss45-preset=12",
+        "--dlss45-precision=fp16",
+        "--dlssd-dll=/opt/dir=3/nvngx_dlssd.dll",
+        "--dlssd=on",
+        "--dlssg-dll=/opt/dir=4/nvngx_dlssg.dll",
+        "--dlssg-multiplier=4",
+    ])? else { assert false; return }
+    assert cfg_eq.dlss == .Some("0")
+    assert cfg_eq.dlss_dll == .Some("/opt/dir=1/nvngx_dlss.dll")
+    assert cfg_eq.dlss45
+    assert cfg_eq.dlss45_dll == .Some("/opt/dir=2/nvngx_dlss.dll")
+    assert cfg_eq.dlss45_preset == .Some("L")
+    assert cfg_eq.dlss45_precision == .Some("half")
+    assert cfg_eq.dlssd == .Some("1")
+    assert cfg_eq.dlssd_dll == .Some("/opt/dir=3/nvngx_dlssd.dll")
+    assert cfg_eq.dlssg
+    assert cfg_eq.dlssg_dll == .Some("/opt/dir=4/nvngx_dlssg.dll")
+    assert cfg_eq.dlssg_multiplier == .Some(4u32)
+
+    let .Run(cfg_ref) = parse_args([
+        "--dlss", "  true ",
+        "--dlssd", "0",
+        "--dlss45-preset", "13",
+        "--dlss45-precision", "ref",
+        "--dlssg-multiplier", "+02",
+    ])? else { assert false; return }
+    assert cfg_ref.dlss == .Some("1")
+    assert cfg_ref.dlssd == .Some("0")
+    assert cfg_ref.dlss45_preset == .Some("M")
+    assert cfg_ref.dlss45_precision == .Some("exact")
+    assert cfg_ref.dlssg
+    assert cfg_ref.dlssg_multiplier == .Some(2u32)
+}
+
+test "dlss_cli_implications_and_flag_order" {
+    let .Run(c_sr) = parse_args(["--dlss-dll", "/a.dll"])? else { assert false; return }
+    assert c_sr.dlss == .Some("1") && !c_sr.dlss45 && !c_sr.dlssg
+
+    let .Run(c_rr) = parse_args(["--dlssd-dll=/b.dll"])? else { assert false; return }
+    assert c_rr.dlssd == .Some("1")
+
+    let .Run(c_45) = parse_args(["--dlss45-dll", "/c.dll"])? else { assert false; return }
+    assert c_45.dlss45 && c_45.dlss.is_none()
+
+    let .Run(c_fg) = parse_args(["--dlssg-dll", "/d.dll"])? else { assert false; return }
+    assert c_fg.dlssg && c_fg.dlssg_multiplier.is_none()
+
+    let .Run(c_mult) = parse_args(["--dlssg-multiplier", "2"])? else { assert false; return }
+    assert c_mult.dlssg && c_mult.dlssg_multiplier == .Some(2u32)
+
+    let .Run(c_override) = parse_args(["--dlss-dll", "/a.dll", "--dlss", "0"])? else { assert false; return }
+    assert c_override.dlss == .Some("0") && c_override.dlss_dll == .Some("/a.dll")
+
+    let .Run(c_reoverride) = parse_args(["--dlss", "0", "--dlss-dll", "/a.dll"])? else { assert false; return }
+    assert c_reoverride.dlss == .Some("1") && c_reoverride.dlss_dll == .Some("/a.dll")
+
+    let .Run(c_auto) = parse_args(["--dlss45-preset", "auto", "--dlss45-precision", "auto"])? else { assert false; return }
+    assert c_auto.dlss45_preset == .Some("auto") && c_auto.dlss45_precision == .Some("auto")
+    assert !c_auto.dlss45
+}
+
+test "dlss_cli_validation_errors_match_rust" {
+    assert_cli_err(["--dlss", "yes"], "invalid --dlss value \"yes\" (expected auto, 1, or 0)")
+    assert_cli_err(["--dlss=bogus"], "invalid --dlss value \"bogus\" (expected auto, 1, or 0)")
+    assert_cli_err(["--dlss="], "invalid --dlss value \"\" (expected auto, 1, or 0)")
+    assert_cli_err(["--dlss", "a\"b"], "invalid --dlss value \"a\\\"b\" (expected auto, 1, or 0)")
+    assert_cli_err(["--dlssd", "no"], "invalid --dlssd value \"no\" (expected auto, 1, or 0)")
+    assert_cli_err(["--dlssd=2"], "invalid --dlssd value \"2\" (expected auto, 1, or 0)")
+    assert_cli_err(["--dlss45-preset", "K"], "invalid --dlss45-preset value \"K\" (expected auto, M, or L)")
+    assert_cli_err(["--dlss45-preset=preset_m"], "invalid --dlss45-preset value \"preset_m\" (expected auto, M, or L)")
+    assert_cli_err(["--dlss45-precision", "fp32"], "invalid --dlss45-precision value \"fp32\" (expected auto, fast, half, or exact)")
+    assert_cli_err(["--dlss45-precision=e4m3"], "invalid --dlss45-precision value \"e4m3\" (expected auto, fast, half, or exact)")
+    assert_cli_err(["--dlssg-multiplier", "abc"], "invalid --dlssg-multiplier value \"abc\" (expected 2, 3, or 4)")
+    assert_cli_err(["--dlssg-multiplier", "-2"], "invalid --dlssg-multiplier value \"-2\" (expected 2, 3, or 4)")
+    assert_cli_err(["--dlssg-multiplier", "+"], "invalid --dlssg-multiplier value \"+\" (expected 2, 3, or 4)")
+    assert_cli_err(["--dlssg-multiplier", "4294967296"], "invalid --dlssg-multiplier value \"4294967296\" (expected 2, 3, or 4)")
+    assert_cli_err(["--dlssg-multiplier", "0"], "invalid --dlssg-multiplier value 0 (expected 2, 3, or 4)")
+    assert_cli_err(["--dlssg-multiplier", "1"], "invalid --dlssg-multiplier value 1 (expected 2, 3, or 4)")
+    assert_cli_err(["--dlssg-multiplier", "5"], "invalid --dlssg-multiplier value 5 (expected 2, 3, or 4)")
+    assert_cli_err(["--dlssg-multiplier=005"], "invalid --dlssg-multiplier value 5 (expected 2, 3, or 4)")
+    assert_cli_err(["--dlss45=1"], "--dlss45 does not take a value")
+    assert_cli_err(["--dlssg=0"], "--dlssg does not take a value")
+    assert_cli_err(["--dlss"], "missing value for --dlss")
+    assert_cli_err(["--dlss-dll"], "missing value for --dlss-dll")
+    assert_cli_err(["--dlssg-multiplier"], "missing value for --dlssg-multiplier")
+    assert_cli_err(["--dlss-unknown"], "unknown argument: --dlss-unknown")
+    assert_cli_err(["--dlss-unknown=1"], "unknown argument: --dlss-unknown=1")
+}
+
+test "dlss_cli_env_all_16_knobs_and_path_aliases" {
+    let empty = provide { SteamSnapshotEnv([]) } { dlss_env_from_host() }
+    assert empty == DlssEnvConfig.empty()
+    assert empty.to_env_pairs().is_empty()
+    assert dlss_env_effective_dlss_mode(empty) == .Auto
+    assert dlss_env_effective_dlssd_mode(empty) == .Auto
+    assert dlss_env_effective_dlssg_mode(empty) == .Auto
+    assert dlss_env_effective_dlss45_preset(empty) == "auto"
+    assert dlss_env_effective_dlss45_precision(empty) == "auto"
+    assert dlss_env_effective_dlss45_exposure(empty) == "auto"
+    assert dlss_env_effective_dlss45_reactive(empty)
+    assert dlss_env_effective_dlssg_multiplier(empty) == 0u32
+    assert dlss_env_effective_dlssg_pacing(empty)
+    assert dlss_env_effective_cubin_nax(empty) == .Auto
+
+    let full = provide {
+        SteamSnapshotEnv([
+            ("PORT_DLSS", "on"),
+            ("PORT_DLSS_DLL", "/can/dlss.dll"),
+            ("PORT_DLSS_PATH", "/alias/dlss.dll"),
+            ("PORT_DLSS45", "1"),
+            ("PORT_DLSS45_DLL", "/can/dlss45.dll"),
+            ("PORT_DLSS45_PATH", "/alias/dlss45.dll"),
+            ("PORT_DLSS45_PRESET", "unfolded"),
+            ("PORT_DLSS45_PRECISION", "scalar"),
+            ("PORT_DLSS45_EXPOSURE", "nvidia"),
+            ("PORT_DLSS45_REACTIVE", "0"),
+            ("PORT_DLSSD", "off"),
+            ("PORT_DLSSD_DLL", "/can/dlssd.dll"),
+            ("PORT_DLSSD_PATH", "/alias/dlssd.dll"),
+            ("PORT_DLSSG", "auto"),
+            ("PORT_DLSSG_DLL", "/can/dlssg.dll"),
+            ("PORT_DLSSG_PATH", "/alias/dlssg.dll"),
+            ("PORT_DLSSG_MULTIPLIER", "4"),
+            ("PORT_DLSSG_PACING", "false"),
+            ("PORT_CUBIN_DUMP_DIR", "/tmp/cubin_dump"),
+            ("PORT_CUBIN_NAX", "yes"),
+        ])
+    } {
+        dlss_env_from_host()
+    }
+    assert full.dlss == .Some("1")
+    assert full.dlss_dll == .Some("/can/dlss.dll")
+    assert full.dlss45 == .Some(true)
+    assert full.dlss45_dll == .Some("/can/dlss45.dll")
+    assert full.dlss45_preset == .Some("L")
+    assert full.dlss45_precision == .Some("exact")
+    assert full.dlss45_exposure == .Some("internal")
+    assert full.dlss45_reactive == .Some(false)
+    assert full.dlssd == .Some("0")
+    assert full.dlssd_dll == .Some("/can/dlssd.dll")
+    assert full.dlssg == .Some("auto")
+    assert full.dlssg_dll == .Some("/can/dlssg.dll")
+    assert full.dlssg_multiplier == .Some(4u32)
+    assert full.dlssg_pacing == .Some(false)
+    assert full.cubin_dump_dir == .Some("/tmp/cubin_dump")
+    assert full.cubin_nax == .Some("1")
+    assert dlss_env_effective_dlssd_mode(full) == .Off
+    assert dlss_env_effective_dlssg_mode(full) == .On
+    assert !dlss_env_effective_dlss45_reactive(full)
+    assert dlss_env_effective_dlssg_multiplier(full) == 4u32
+    assert !dlss_env_effective_dlssg_pacing(full)
+    assert dlss_env_effective_cubin_nax(full) == .On
+
+    let pairs = full.to_env_pairs()
+    assert pairs.len() == 16u64
+    let pv = pairs.view_of()
+    assert find_env_pair(pv, "PORT_DLSS") == .Some("1")
+    assert find_env_pair(pv, "PORT_DLSS_DLL") == .Some("/can/dlss.dll")
+    assert find_env_pair(pv, "PORT_DLSS45") == .Some("1")
+    assert find_env_pair(pv, "PORT_DLSS45_DLL") == .Some("/can/dlss45.dll")
+    assert find_env_pair(pv, "PORT_DLSS45_PRESET") == .Some("L")
+    assert find_env_pair(pv, "PORT_DLSS45_PRECISION") == .Some("exact")
+    assert find_env_pair(pv, "PORT_DLSS45_EXPOSURE") == .Some("internal")
+    assert find_env_pair(pv, "PORT_DLSS45_REACTIVE") == .Some("0")
+    assert find_env_pair(pv, "PORT_DLSSD") == .Some("0")
+    assert find_env_pair(pv, "PORT_DLSSD_DLL") == .Some("/can/dlssd.dll")
+    assert find_env_pair(pv, "PORT_DLSSG") == .Some("auto")
+    assert find_env_pair(pv, "PORT_DLSSG_DLL") == .Some("/can/dlssg.dll")
+    assert find_env_pair(pv, "PORT_DLSSG_MULTIPLIER") == .Some("4")
+    assert find_env_pair(pv, "PORT_DLSSG_PACING") == .Some("0")
+    assert find_env_pair(pv, "PORT_CUBIN_DUMP_DIR") == .Some("/tmp/cubin_dump")
+    assert find_env_pair(pv, "PORT_CUBIN_NAX") == .Some("1")
+
+    // Verify all 16 canonical env pairs validate cleanly in port-manifest knobs.
+    let resolved = provide { SteamSnapshotEnv(move pairs) } {
+        port_manifest.knobs.resolve_all_for_manifest(.None)?
+    }
+    assert !resolved.is_empty()
+
+    // Verify *_PATH aliases are read when canonical vars are unset or blank.
+    let aliases = provide {
+        SteamSnapshotEnv([
+            ("PORT_DLSS_DLL", "   "),
+            ("PORT_DLSS_PATH", "/alias/sr.dll"),
+            ("PORT_DLSS45_PATH", "/alias/sr45.dll"),
+            ("PORT_DLSSD_PATH", "/alias/rr.dll"),
+            ("PORT_DLSSG_PATH", "/alias/fg.dll"),
+            ("PORT_DLSS45_PRESET", "rrlite"),
+            ("PORT_DLSS45_PRECISION", "e4m3"),
+            ("PORT_DLSS45_EXPOSURE", "external"),
+            ("PORT_DLSSG_MULTIPLIER", "5"),
+        ])
+    } {
+        dlss_env_from_host()
+    }
+    assert aliases.dlss_dll == .Some("/alias/sr.dll")
+    assert aliases.dlss45_dll == .Some("/alias/sr45.dll")
+    assert aliases.dlssd_dll == .Some("/alias/rr.dll")
+    assert aliases.dlssg_dll == .Some("/alias/fg.dll")
+    assert dlss_env_effective_dlss_mode(aliases) == .On
+    assert dlss_env_effective_dlssd_mode(aliases) == .On
+    assert dlss_env_effective_dlssg_mode(aliases) == .On
+    assert aliases.dlss45.is_none()
+    assert aliases.dlss45_preset == .Some("M")
+    assert aliases.dlss45_precision == .Some("fast")
+    assert aliases.dlss45_exposure == .Some("game")
+    assert aliases.dlssg_multiplier.is_none()
+}
+
+test "dlss_cli_precedence_and_manifest_and_help" {
+    let man = port_manifest.manifest.GameManifest.parse(
+        "[knobs]\nPORT_DLSS = \"0\"\nPORT_DLSS_DLL = \"/man/sr.dll\"\nPORT_DLSS45 = \"0\"\nPORT_DLSS45_PRESET = \"L\"\nPORT_DLSSG_MULTIPLIER = \"2\"\nPORT_CUBIN_NAX = \"0\"\n",
+    )
+    let dlss = provide {
+        SteamSnapshotEnv([
+            ("PORT_DLSS", "auto"),
+            ("PORT_DLSS45_PRESET", "M"),
+            ("PORT_DLSS45", "0"),
+            ("PORT_DLSSG_MULTIPLIER", "0"),
+        ])
+    } {
+        dlss_env_from_host()
+    }
+    apply_manifest_dlss_knobs(.Some(man), mut dlss)
+    // Env wins over manifest; unset fields inherit from manifest.
+    assert dlss.dlss == .Some("auto")
+    assert dlss.dlss_dll == .Some("/man/sr.dll")
+    assert dlss.dlss45 == .Some(false)
+    assert dlss.dlss45_preset == .Some("M")
+    assert dlss.dlssg_multiplier == .Some(0u32)
+    assert dlss_env_effective_dlssg_multiplier(dlss) == 0u32
+    assert dlss.cubin_nax == .Some("0")
+    assert dlss_env_effective_cubin_nax(dlss) == .Off
+
+    // CLI overrides both env and manifest (including explicit PORT_DLSS45=0 and PORT_DLSS=0).
+    let .Run(cli) = parse_args([
+        "--dlss-dll", "/cli/sr.dll",
+        "--dlss45",
+        "--dlss45-precision", "half",
+        "--dlssg-multiplier", "3",
+    ])? else { assert false; return }
+    let eff = dlss_env_with_cli(dlss, cli)
+    assert eff.dlss == .Some("1")
+    assert eff.dlss_dll == .Some("/cli/sr.dll")
+    assert dlss_env_effective_dlss45_dll(eff) == .Some("/cli/sr.dll")
+    assert eff.dlss45 == .Some(true)
+    assert eff.dlss45_preset == .Some("M")
+    assert eff.dlss45_precision == .Some("half")
+    assert eff.dlssg == .Some("1")
+    assert eff.dlssg_multiplier == .Some(3u32)
+    assert eff.cubin_nax == .Some("0")
+
+    let cli_pairs = project_dlss_cli_env(cli)
+    assert cli_pairs.len() == 6u64
+    let cpv = cli_pairs.view_of()
+    assert find_env_pair(cpv, "PORT_DLSS") == .Some("1")
+    assert find_env_pair(cpv, "PORT_DLSS_DLL") == .Some("/cli/sr.dll")
+    assert find_env_pair(cpv, "PORT_DLSS45") == .Some("1")
+    assert find_env_pair(cpv, "PORT_DLSS45_PRECISION") == .Some("half")
+    assert find_env_pair(cpv, "PORT_DLSSG") == .Some("1")
+    assert find_env_pair(cpv, "PORT_DLSSG_MULTIPLIER") == .Some("3")
+
+    // dlss_env_resolve_from_host keeps explicit PORT_DLSS45=0 when --dlss45 is absent.
+    let .Run(cli_none) = parse_args([])? else { assert false; return }
+    let kept_off = provide {
+        SteamSnapshotEnv([("PORT_DLSS45", "0"), ("PORT_DLSS45_DLL", "/env/45.dll")])
+    } {
+        dlss_env_resolve_from_host(cli_none)
+    }
+    assert kept_off.dlss45 == .Some(false)
+    assert dlss_env_effective_dlss_dll(kept_off) == .Some("/env/45.dll")
+    assert dlss_env_effective_dlss_mode(kept_off) == .On
+
+    // Programmatic RunnerConfig with dll fields still implies enable unless overridden.
+    let prog = dlss_env_with_cli(
+        DlssEnvConfig { dlss: .Some("0"), dlssd: .Some("0"), dlss45: .Some(false), dlssg: .Some("0") },
+        RunnerConfig {
+            dlss_dll: .Some("/p.dll")
+            dlssd_dll: .Some("/d.dll")
+            dlss45_dll: .Some("/f.dll")
+            dlssg_dll: .Some("/g.dll")
+        },
+    )
+    assert prog.dlss == .Some("1") && prog.dlss_dll == .Some("/p.dll")
+    assert prog.dlssd == .Some("1") && prog.dlssd_dll == .Some("/d.dll")
+    assert prog.dlss45 == .Some(true) && prog.dlss45_dll == .Some("/f.dll")
+    assert prog.dlssg == .Some("1") && prog.dlssg_dll == .Some("/g.dll")
+
+    // Empty CLI --dlss-dll= clears an inherited env DLL while still implying PORT_DLSS=1.
+    let .Run(cli_clr) = parse_args(["--dlss-dll="])? else { assert false; return }
+    let clr = dlss_env_with_cli(DlssEnvConfig { dlss_dll: .Some("/env/sr.dll") }, cli_clr)
+    assert clr.dlss == .Some("1") && clr.dlss_dll.is_none()
+
+    // apply_single_dlss_knob ignores unrecognized knobs and handles *_PATH aliases and extra env aliases.
+    let kn = DlssEnvConfig.empty()
+    assert !apply_single_dlss_knob("PORT_UNRELATED", "1", mut kn)
+    assert apply_single_dlss_knob("PORT_DLSS_PATH", "/k/sr.dll", mut kn)
+    assert apply_single_dlss_knob("PORT_DLSS45_PRESET", "preset_m", mut kn)
+    assert apply_single_dlss_knob("PORT_DLSS45_PRECISION", "f16", mut kn)
+    assert apply_single_dlss_knob("PORT_DLSS_DLL", "/k/later.dll", mut kn)
+    assert kn.dlss_dll == .Some("/k/sr.dll")
+    assert kn.dlss45_preset == .Some("M")
+    assert kn.dlss45_precision == .Some("half")
+
+    // Manifest canonical knob wins over *_PATH alias regardless of key order.
+    let man_alias = port_manifest.manifest.GameManifest.parse(
+        "[knobs]\nPORT_DLSSD_PATH = \"/man/alias_rr.dll\"\nPORT_DLSSD_DLL = \"/man/can_rr.dll\"\n",
+    )
+    let ma = DlssEnvConfig.empty()
+    apply_manifest_dlss_knobs(.Some(man_alias), mut ma)
+    assert ma.dlssd_dll == .Some("/man/can_rr.dll")
+
+    // --dlss-dll=/x --dlss=0 keeps PORT_DLSS=0 and disables SR even when DLL is set.
+    let .Run(cli_dis) = parse_args(["--dlss-dll=/x.dll", "--dlss=0"])? else { assert false; return }
+    let dis = dlss_env_with_cli(DlssEnvConfig.empty(), cli_dis)
+    assert dis.dlss == .Some("0") && dis.dlss_dll == .Some("/x.dll") && dlss_env_effective_dlss_mode(dis) == .Off
+
+    // --help documents all 11 CLI flags and key env vars.
+    let help = format_help()
+    assert help.contains("--dlss <mode>")
+    assert help.contains("--dlss-dll <file>")
+    assert help.contains("--dlss45 ")
+    assert help.contains("--dlss45-dll <file>")
+    assert help.contains("--dlss45-preset <mode>")
+    assert help.contains("--dlss45-precision <mode>")
+    assert help.contains("--dlssd <mode>")
+    assert help.contains("--dlssd-dll <file>")
+    assert help.contains("--dlssg ")
+    assert help.contains("--dlssg-dll <file>")
+    assert help.contains("--dlssg-multiplier <n>")
+    assert help.contains("PORT_CUBIN_DUMP_DIR")
+    assert help.contains("PORT_CUBIN_NAX")
+    assert help.contains("PORT_DLSS_PATH")
+    assert help.contains("PORT_DLSS45_PATH")
+    assert help.contains("PORT_DLSSD_PATH")
+    assert help.contains("PORT_DLSSG_PATH")
+    assert help.contains("PORT_DLSSG_PACING")
+}

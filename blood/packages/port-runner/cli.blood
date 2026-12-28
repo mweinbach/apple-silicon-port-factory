@@ -51,6 +51,17 @@ pub struct RunnerConfig {
     pub require_vulkan_package: Option<str> = .None
     pub knobs: bool = false
     pub upscaler: Option<str> = .None
+    pub dlss: Option<str> = .None
+    pub dlss_dll: Option<str> = .None
+    pub dlss45: bool = false
+    pub dlss45_dll: Option<str> = .None
+    pub dlss45_preset: Option<str> = .None
+    pub dlss45_precision: Option<str> = .None
+    pub dlssd: Option<str> = .None
+    pub dlssd_dll: Option<str> = .None
+    pub dlssg: bool = false
+    pub dlssg_dll: Option<str> = .None
+    pub dlssg_multiplier: Option<u32> = .None
     pub json_out: bool = false
     pub trace: bool = false
     pub trace_exceptions: bool = false
@@ -152,6 +163,17 @@ pub fn format_help() -> str {
           --require-vulkan-package <id>  Require matching sealed PortVulkanPackage SHA-256 identity
           --knobs                 Print resolved runtime knobs (respects --manifest/--json)
           --upscaler <mode>       Upscaler policy (temporal|spatial|off)
+          --dlss <mode>           DLSS Super Resolution backend: auto (default, discovers nvngx_dlss.dll), 1 (force DLL), or 0 (MetalFX; PORT_DLSS)
+          --dlss-dll <file>       Path to NVIDIA's nvngx_dlss.dll for any supported DLSS version (PORT_DLSS_DLL; implies --dlss 1)
+          --dlss45                Globally enable native Metal DLSS 4.5 (rrlite M/L) Super Resolution (PORT_DLSS45=1; auto-discovers 310.7+ DLL)
+          --dlss45-dll <file>     Path to NVIDIA's nvngx_dlss.dll 310.7+ / 310.9.16 (PORT_DLSS45_DLL; implies --dlss45)
+          --dlss45-preset <mode>  DLSS 4.5 preset: auto (default), M, or L (PORT_DLSS45_PRESET)
+          --dlss45-precision <mode>  DLSS 4.5 precision: auto (default), fast, half, or exact (PORT_DLSS45_PRECISION)
+          --dlssd <mode>          DLSS Ray Reconstruction backend: auto (default, discovers nvngx_dlssd.dll), 1 (force DLL), or 0 (MetalFX; PORT_DLSSD)
+          --dlssd-dll <file>      Path to NVIDIA's nvngx_dlssd.dll for real DLSS Ray Reconstruction (PORT_DLSSD_DLL; implies --dlssd 1)
+          --dlssg                 Force real nvngx_dlssg.dll (310.x, 2x-4x MFG) via PTX-to-MSL cubin compute (PORT_DLSSG=1; default auto)
+          --dlssg-dll <file>      Path to NVIDIA's nvngx_dlssg.dll 310.x (PORT_DLSSG_DLL; implies --dlssg)
+          --dlssg-multiplier <n>  Override DLSS-G multiplier: 2, 3, or 4 (PORT_DLSSG_MULTIPLIER; implies --dlssg)
           --json                  Emit structured JSON output to stdout
           --trace                 Enable verbose GPU/host-call tracing (same as PORT_TRACE_GPU=1)
           --trace-exceptions      Enable guest exception tracing (same as PORT_TRACE_EXCEPTIONS=1)
@@ -196,6 +218,22 @@ pub fn format_help() -> str {
           PORT_FAIL_ON_UNIMPL_OP          1/true to fail on unsupported opcodes
           PORT_REPORT_JSON                Default JSON summary output path
           PORT_BUILTIN_OVERRIDES          Optional DLL routing override list
+          PORT_DLSS                       DLSS Super Resolution backend (auto|1|0)
+          PORT_DLSS_DLL / PORT_DLSS_PATH  Path to nvngx_dlss.dll (implies PORT_DLSS=1 when unset/auto)
+          PORT_DLSS45                     1/true to enable native Metal DLSS 4.5 globally; 0 disables even under auto
+          PORT_DLSS45_DLL / PORT_DLSS45_PATH  Path to 310.7+ / 310.9.16 nvngx_dlss.dll for DLSS 4.5
+          PORT_DLSS45_PRESET              DLSS 4.5 rrlite preset (auto|M|L)
+          PORT_DLSS45_PRECISION           DLSS 4.5 execution tier (auto|fast|half|exact)
+          PORT_DLSS45_EXPOSURE            DLSS 4.5 HDR exposure mode (auto|internal|game)
+          PORT_DLSS45_REACTIVE            1/true to apply reactive mask to DLSS 4.5 blend weights (default 1)
+          PORT_DLSSD                      DLSS Ray Reconstruction backend (auto|1|0)
+          PORT_DLSSD_DLL / PORT_DLSSD_PATH  Path to nvngx_dlssd.dll (implies PORT_DLSSD=1 when unset/auto)
+          PORT_DLSSG                      DLSS Frame Generation backend (auto|1|0)
+          PORT_DLSSG_DLL / PORT_DLSSG_PATH  Path to nvngx_dlssg.dll (implies PORT_DLSSG=1 when unset/auto)
+          PORT_DLSSG_MULTIPLIER           Override DLSS-G multiplier (0=game, 2, 3, or 4)
+          PORT_DLSSG_PACING               1/true to pace DLSS-G frames via presentAfterMinimumDuration (default 1)
+          PORT_CUBIN_DUMP_DIR             Optional directory to dump translated PTX-to-MSL cubin shaders
+          PORT_CUBIN_NAX                  Lower PTX FP16 MMA to MPP matmul2d (auto|1|0)
         """
     "$s\n"
 }
