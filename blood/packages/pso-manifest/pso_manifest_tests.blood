@@ -876,3 +876,18 @@ test "dedup_and_merge, hydrate_warm_plan, and env batch resolvers" {
     assert custom.stats.missing_entries == 3u64
     assert custom.missing[0].missing_keys.is_empty()
 }
+
+test "w27 default macOS max_archives matches iOS and honors env overrides" {
+    assert DEFAULT_MAX_ARCHIVES_MACOS == 256u64
+    assert DEFAULT_MAX_ARCHIVES_MACOS == DEFAULT_MAX_ARCHIVES_IOS
+    let mac_def = PipelineCacheConfig.resolve_env(.None, .None, .None, .None, .None, false)
+    let ios_def = PipelineCacheConfig.resolve_env(.None, .None, .None, .None, .None, true)
+    assert mac_def.max_archives == 256u64
+    assert ios_def.max_archives == 256u64
+    let custom = PipelineCacheConfig.resolve_env(.None, .None, .None, .Some("96"), .Some("32"), false)
+    assert custom.max_archives == 96u64
+    let legacy = PipelineCacheConfig.resolve_env(.None, .None, .None, .None, .Some("48"), false)
+    assert legacy.max_archives == 48u64
+    let bad = PipelineCacheConfig.resolve_env(.None, .None, .None, .Some("invalid"), .None, false)
+    assert bad.max_archives == 256u64
+}

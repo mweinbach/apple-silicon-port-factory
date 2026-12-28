@@ -1058,3 +1058,237 @@ test "warm hits bypass saturated CompileLimiter and try_flush_nonblocking skips 
         c2.close()
     }
 }
+
+priv fn move_archive_with_sidecar(src_arc: str, dst_arc: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(src_arc, dst_arc)?
+    std.sys.Fs.rename(pso_manifest.idx_path(src_arc), pso_manifest.idx_path(dst_arc))?
+}
+
+priv fn set_archive_mtime(arc_path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times_nofollow(arc_path, .Omit, .At { value: std.time.Timestamp { ns } })?
+}
+
+test "w27 newer lower-PID archive is never shadowed and duplicate indexed slots probe newest-first" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_w27_pid_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = ptest_device()?
+
+        let shared_key = shader_types.Hash128.from_parts(0x270Bu64, 1u64)
+        let msl_old = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w27_k(device uint *o [[buffer(0)]]) { o[0] = 101u; }\n"
+        let msl_new = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w27_k(device uint *o [[buffer(0)]]) { o[0] = 202u + o[1]; }\n"
+
+        // Build two distinct archives indexed under the exact same `ExpectedCacheKey`
+        // but carrying different AIR payloads (simulating cross-run producer change).
+        let root_old = std.path.join(tmp.path(), "old")
+        let root_new = std.path.join(tmp.path(), "new")
+        let root_mix = std.path.join(tmp.path(), "mix")
+        let c_old = PipelineCache.open(dev.dev, pso_manifest.PipelineCacheConfig {
+            dir: .Some(root_old)
+            max_archives: 16u64
+            flush_on_drop: false
+        })?
+        let lib_old = c_old.library_from_source("w27_old", msl_old)?
+        let lib_new = c_old.library_from_source("w27_new", msl_new)?
+        defer port_metal4.release(lib_old.handle())
+        defer port_metal4.release(lib_new.handle())
+        let d_old = ComputePipelineDesc { compute: function_descriptor(lib_old, "w27_k"), label: "w27_old" }
+        let d_new = ComputePipelineDesc { compute: function_descriptor(lib_new, "w27_k"), label: "w27_new" }
+        let p_old = c_old.compute_pipeline(.Some(shared_key), d_old)?
+        port_metal4.release(p_old.handle())
+        let .Some(arc_old_orig) = c_old.flush()? else { assert false; c_old.close(); return }
+        c_old.close()
+
+        let c_new = PipelineCache.open(dev.dev, pso_manifest.PipelineCacheConfig {
+            dir: .Some(root_new)
+            max_archives: 16u64
+            flush_on_drop: false
+        })?
+        let p_new = c_new.compute_pipeline(.Some(shared_key), d_new)?
+        port_metal4.release(p_new.handle())
+        let .Some(arc_new_orig) = c_new.flush()? else { assert false; c_new.close(); return }
+        c_new.close()
+
+        let sub = device_dir_name_with_validation(dev.dev, dev.dev.is_shader_validation_active())
+        let mix_ddir = std.path.join(root_mix, sub)
+        std.sys.Fs.make_dir_all(mix_ddir)?
+        // Same per-process seq `1`, but older Run 1 has higher PID (`p90000`) than newer Run 2 (`p12000`).
+        let hi_pid_old = std.path.join(mix_ddir, "cache-0000000000000001-p90000.mtl4a")
+        let lo_pid_new = std.path.join(mix_ddir, "cache-0000000000000001-p12000.mtl4a")
+        move_archive_with_sidecar(arc_old_orig, hi_pid_old)?
+        move_archive_with_sidecar(arc_new_orig, lo_pid_new)?
+        set_archive_mtime(hi_pid_old, 1_700_000_001_000_000_000i64)?
+        set_archive_mtime(lo_pid_new, 1_700_000_002_000_000_000i64)?
+
+        let ordered = list_archive_names_oldest_first(mix_ddir)?
+        assert ordered == [
+            "cache-0000000000000001-p90000.mtl4a",
+            "cache-0000000000000001-p12000.mtl4a",
+        ]
+
+        // 1. Newer lower-PID archive must hit on the very first probe in archive-only mode.
+        let cfg_mix = pso_manifest.PipelineCacheConfig {
+            dir: .Some(root_mix.clone())
+            max_archives: 16u64
+            flush_on_drop: false
+        }
+        let cm1 = PipelineCache.open(dev.dev, cfg_mix)?
+        let p0 = cm1.archive_probes()
+        let (hn, mn) = run_archive_only() { cm1.compute_pipeline_with_meta(.Some(shared_key), d_new)? }?
+        port_metal4.release(hn.handle())
+        assert mn.outcome == .ArchiveHit
+        assert cm1.archive_probes() - p0 == 1u64
+        cm1.close()
+
+        // 2. Older higher-PID archive remains reachable as a fallback slot (probe 2).
+        let cm2 = PipelineCache.open(dev.dev, cfg_mix)?
+        let p1 = cm2.archive_probes()
+        let (ho, mo) = run_archive_only() { cm2.compute_pipeline_with_meta(.Some(shared_key), d_old)? }?
+        port_metal4.release(ho.handle())
+        assert mo.outcome == .ArchiveHit
+        assert cm2.archive_probes() - p1 == 2u64
+        cm2.close()
+
+        // 3. Even with identical mtimes (lexicographic tie puts `p90000` ahead of `p12000`),
+        //    probing all matching indexed slots still finds `p12000` cleanly.
+        set_archive_mtime(hi_pid_old, 1_700_000_005_000_000_000i64)?
+        set_archive_mtime(lo_pid_new, 1_700_000_005_000_000_000i64)?
+        let cm3 = PipelineCache.open(dev.dev, cfg_mix)?
+        let (ht, mt) = run_archive_only() { cm3.compute_pipeline_with_meta(.Some(shared_key), d_new)? }?
+        port_metal4.release(ht.handle())
+        assert mt.outcome == .ArchiveHit
+        cm3.close()
+
+        // 4. Compaction prunes the older higher-PID archive and preserves the newer lower-PID one.
+        set_archive_mtime(hi_pid_old, 1_700_000_001_000_000_000i64)?
+        set_archive_mtime(lo_pid_new, 1_700_000_002_000_000_000i64)?
+        let cstats = compact_archives_in_dir(mix_ddir, 1u64, true)?
+        assert cstats.archives_pruned == 1u64
+        assert cstats.archives_kept == 1u64
+        assert !std.sys.Fs.exists(hi_pid_old)?
+        assert std.sys.Fs.exists(lo_pid_new)?
+    }
+}
+
+test "w27 over-64 archives preserve default non-compacting mode and compacting mode keeps arc_hits and flushes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        assert pso_manifest.DEFAULT_MAX_ARCHIVES_MACOS == 256u64
+        let tmp = std.r#test.TempDir.with_prefix("metal_core_w27_max64_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dev = ptest_device()?
+
+        let msl0 = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w27_m0(device uint *o [[buffer(0)]]) { o[0] = 1u; }\n"
+        let msl1 = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w27_m1(device uint *o [[buffer(0)]]) { o[0] = 2u; }\n"
+        let msl2 = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w27_m2(device uint *o [[buffer(0)]]) { o[0] = 3u; }\n"
+        let msl3 = "#include <metal_stdlib>\nusing namespace metal;\nkernel void w27_m3(device uint *o [[buffer(0)]]) { o[0] = 4u; }\n"
+        let seed_root = std.path.join(tmp.path(), "seed")
+        let bulk_root = std.path.join(tmp.path(), "bulk")
+        let c_seed = PipelineCache.open(dev.dev, pso_manifest.PipelineCacheConfig {
+            dir: .Some(seed_root)
+            max_archives: 8u64
+            flush_on_drop: false
+        })?
+        let l0 = c_seed.library_from_source("w27_m0", msl0)?
+        let l1 = c_seed.library_from_source("w27_m1", msl1)?
+        let l2 = c_seed.library_from_source("w27_m2", msl2)?
+        let l3 = c_seed.library_from_source("w27_m3", msl3)?
+        defer {
+            port_metal4.release(l3.handle())
+            port_metal4.release(l2.handle())
+            port_metal4.release(l1.handle())
+            port_metal4.release(l0.handle())
+        }
+        let k0 = shader_types.Hash128.from_parts(0x270Cu64, 0u64)
+        let d0 = ComputePipelineDesc { compute: function_descriptor(l0, "w27_m0"), label: "w27_m0" }
+        let ps = c_seed.compute_pipeline(.Some(k0), d0)?
+        port_metal4.release(ps.handle())
+        let .Some(seed_arc) = c_seed.flush()? else { assert false; c_seed.close(); return }
+        c_seed.close()
+
+        let seed_bytes = std.sys.Fs.read(seed_arc)?
+        let seed_len = seed_bytes.len()
+        let sub = device_dir_name_with_validation(dev.dev, dev.dev.is_shader_validation_active())
+        let bulk_ddir = std.path.join(bulk_root, sub)
+        std.sys.Fs.make_dir_all(bulk_ddir)?
+        // Seed 66 (> 64) valid archives with distinct complete M4IX keys.
+        for i in 0u64..66u64 {
+            let seq = std.text.fmt_hex_u64(i + 1u64, 16)
+            let dst = std.path.join(bulk_ddir, "cache-$seq-p1000.mtl4a")
+            let _ = std.sys.Fs.copy_file(seed_arc, dst)?
+            let ki = pso_manifest.ExpectedCacheKey.Compute { key: shader_types.Hash128.from_parts(0x270Cu64, i) }
+            let idx = pso_manifest.encode_archive_index(seed_len, [ki], false)
+            std.sys.Fs.write(pso_manifest.idx_path(dst), idx)?
+        }
+
+        // Default macOS budget (256) stays non-compacting at 66 archives, reports ArchiveHit,
+        // and allows mid-session incremental flushes.
+        let cfg_def = pso_manifest.PipelineCacheConfig {
+            dir: .Some(bulk_root.clone())
+            max_archives: pso_manifest.DEFAULT_MAX_ARCHIVES_MACOS
+            flush_on_drop: false
+        }
+        let c_def = PipelineCache.open(dev.dev, cfg_def)?
+        assert !c_def.is_compacting()
+        assert c_def.should_hydrate()
+        assert c_def.primary_archive_count() == 66u64
+        let (h0, m0) = c_def.compute_pipeline_with_meta(.Some(k0), d0)?
+        port_metal4.release(h0.handle())
+        assert m0.outcome == .ArchiveHit
+        assert c_def.stats().archive_hits == 1u64
+        let k1 = shader_types.Hash128.from_parts(0x270Cu64, 1001u64)
+        let d1 = ComputePipelineDesc { compute: function_descriptor(l1, "w27_m1"), label: "w27_m1" }
+        let (p1, m1) = c_def.compute_pipeline_with_meta(.Some(k1), d1)?
+        port_metal4.release(p1.handle())
+        assert m1.outcome == .Compiled
+        assert c_def.flush_incremental()?.is_some()
+        assert c_def.primary_archive_count() == 67u64
+        c_def.close()
+
+        // When exceeding `max_archives` (automatic compacting mode), archive re-harvests still
+        // report `.ArchiveHit` (without inflating `compiles`), pure re-harvests defer to avoid
+        // fragmenting compaction, and new cold compiles flush mid-session via both
+        // `flush_incremental` and `background_flush_step`.
+        let cfg_over = pso_manifest.PipelineCacheConfig {
+            dir: .Some(bulk_root.clone())
+            max_archives: 64u64
+            flush_on_drop: false
+        }
+        let c_over = PipelineCache.open(dev.dev, cfg_over)?
+        assert c_over.is_compacting()
+        assert !c_over.should_hydrate()
+        let (hc0, mc0) = c_over.compute_pipeline_with_meta(.Some(k0), d0)?
+        port_metal4.release(hc0.handle())
+        assert mc0.outcome == .ArchiveHit
+        assert c_over.stats().archive_hits == 1u64
+        assert c_over.stats().compiles == 0u64
+        assert c_over.dirty_compile_count() == 0u64
+        assert c_over.flush_incremental()?.is_none()
+        let def_step = c_over.background_flush_step()?
+        assert def_step.outcome == .DeferredCompacting
+
+        let k2 = shader_types.Hash128.from_parts(0x270Cu64, 1002u64)
+        let d2 = ComputePipelineDesc { compute: function_descriptor(l2, "w27_m2"), label: "w27_m2" }
+        let (p2, m2) = c_over.compute_pipeline_with_meta(.Some(k2), d2)?
+        port_metal4.release(p2.handle())
+        assert m2.outcome == .Compiled
+        assert c_over.flush_incremental()?.is_some()
+
+        let k3 = shader_types.Hash128.from_parts(0x270Cu64, 1003u64)
+        let d3 = ComputePipelineDesc { compute: function_descriptor(l3, "w27_m3"), label: "w27_m3" }
+        let (p3, m3) = c_over.compute_pipeline_with_meta(.Some(k3), d3)?
+        port_metal4.release(p3.handle())
+        assert m3.outcome == .Compiled
+        let bg_step = c_over.background_flush_step()?
+        assert bg_step.outcome == .Flushed && bg_step.written_path.is_some()
+        c_over.close()
+
+        // Confirm both mid-session flushed PSOs survive reopen without calling `flush()`.
+        let c_chk = PipelineCache.open(dev.dev, cfg_def)?
+        let (h2, mh2) = run_archive_only() { c_chk.compute_pipeline_with_meta(.Some(k2), d2)? }?
+        port_metal4.release(h2.handle())
+        let (h3, mh3) = run_archive_only() { c_chk.compute_pipeline_with_meta(.Some(k3), d3)? }?
+        port_metal4.release(h3.handle())
+        assert mh2.outcome == .ArchiveHit && mh3.outcome == .ArchiveHit
+        c_chk.close()
+    }
+}

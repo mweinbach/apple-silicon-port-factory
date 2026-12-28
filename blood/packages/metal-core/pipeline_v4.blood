@@ -84,11 +84,14 @@ priv fn try_compile_compute_v4_once(
         .Ok(v) => v
         .Err(e) => return .Err(metal_core.err_from_metal(e))
     }
+    let is_reharvest = !lookup_archive.is_null()
     Shared.with_mutex(core.meta) { mut m =>
-        m.stats.compiles += 1u64
+        if !is_reharvest {
+            m.stats.compiles += 1u64
+            m.compiles_since_flush += 1u64
+            m.compiles_since_reset += 1u64
+        }
         m.dirty = true
-        m.compiles_since_flush += 1u64
-        m.compiles_since_reset += 1u64
         match key {
             .Some(k) => {
                 if !m.compute_mem.contains(k) {
@@ -106,12 +109,15 @@ priv fn record_render_v4_compiled(
     core: PipelineCacheCore,
     key: Option<shader_types.Hash128>,
     p: port_metal4.RenderPipeline,
+    is_reharvest: bool,
 ) needs { port_metal4.Metal4Ffi } {
     Shared.with_mutex(core.meta) { mut m =>
-        m.stats.compiles += 1u64
+        if !is_reharvest {
+            m.stats.compiles += 1u64
+            m.compiles_since_flush += 1u64
+            m.compiles_since_reset += 1u64
+        }
         m.dirty = true
-        m.compiles_since_flush += 1u64
-        m.compiles_since_reset += 1u64
         match key {
             .Some(k) => {
                 if !m.render_mem.contains(k) {
@@ -156,7 +162,7 @@ priv fn try_compile_render_v4_once(
         .Ok(v) => v
         .Err(e) => return .Err(metal_core.err_from_metal(e))
     }
-    record_render_v4_compiled(core, key, p)
+    record_render_v4_compiled(core, key, p, !lookup_archive.is_null())
     .Ok(p)
 }
 
@@ -191,7 +197,7 @@ priv fn try_compile_mesh_v4_once(
         .Ok(v) => v
         .Err(e) => return .Err(metal_core.err_from_metal(e))
     }
-    record_render_v4_compiled(core, key, p)
+    record_render_v4_compiled(core, key, p, !lookup_archive.is_null())
     .Ok(p)
 }
 
@@ -280,10 +286,14 @@ priv fn build_compute_v4_core(
                 port_metal4.release(pso.handle())
                 let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_re)
                 Shared.with_mutex(core.meta) { mut m =>
+                    m.stats.archive_hits += 1u64
                     m.stats.lookup_nanos += lookup_ns
                     m.stats.compile_nanos += compile_ns
+                    if key is .Some(k) {
+                        record_indexed_key_slot(mut m.key_to_archive, mut m.key_fallback_archives, .Compute { key: k }, slot)
+                    }
                 }
-                return (re_pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+                return (re_pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns })
             }
         }
         Shared.with_mutex(core.meta) { mut m =>
@@ -293,7 +303,7 @@ priv fn build_compute_v4_core(
                 if !m.compute_mem.contains(k) {
                     m.compute_mem.insert(k, pso.retain())
                 }
-                m.key_to_archive.insert(.Compute { key: k }, slot)
+                record_indexed_key_slot(mut m.key_to_archive, mut m.key_fallback_archives, .Compute { key: k }, slot)
             }
         }
         return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns: 0 })
@@ -438,10 +448,14 @@ priv fn build_render_v4_core(
                 port_metal4.release(pso.handle())
                 let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_re)
                 Shared.with_mutex(core.meta) { mut m =>
+                    m.stats.archive_hits += 1u64
                     m.stats.lookup_nanos += lookup_ns
                     m.stats.compile_nanos += compile_ns
+                    if key is .Some(k) {
+                        record_indexed_key_slot(mut m.key_to_archive, mut m.key_fallback_archives, .Render { key: k }, slot)
+                    }
                 }
-                return (re_pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+                return (re_pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns })
             }
         }
         Shared.with_mutex(core.meta) { mut m =>
@@ -451,7 +465,7 @@ priv fn build_render_v4_core(
                 if !m.render_mem.contains(k) {
                     m.render_mem.insert(k, pso.retain())
                 }
-                m.key_to_archive.insert(.Render { key: k }, slot)
+                record_indexed_key_slot(mut m.key_to_archive, mut m.key_fallback_archives, .Render { key: k }, slot)
             }
         }
         return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns: 0 })
@@ -539,10 +553,14 @@ priv fn build_mesh_v4_core(
                 port_metal4.release(pso.handle())
                 let compile_ns = std.u64.saturating_sub(std.sync.wait_clock_ns(), t_re)
                 Shared.with_mutex(core.meta) { mut m =>
+                    m.stats.archive_hits += 1u64
                     m.stats.lookup_nanos += lookup_ns
                     m.stats.compile_nanos += compile_ns
+                    if key is .Some(k) {
+                        record_indexed_key_slot(mut m.key_to_archive, mut m.key_fallback_archives, .Render { key: k }, slot)
+                    }
                 }
-                return (re_pso, shader_types.CacheBuildMeta { outcome: .Compiled, lookup_ns, wait_ns: waited_ns, compile_ns })
+                return (re_pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns })
             }
         }
         Shared.with_mutex(core.meta) { mut m =>
@@ -552,7 +570,7 @@ priv fn build_mesh_v4_core(
                 if !m.render_mem.contains(k) {
                     m.render_mem.insert(k, pso.retain())
                 }
-                m.key_to_archive.insert(.Render { key: k }, slot)
+                record_indexed_key_slot(mut m.key_to_archive, mut m.key_fallback_archives, .Render { key: k }, slot)
             }
         }
         return (pso, shader_types.CacheBuildMeta { outcome: .ArchiveHit, lookup_ns, wait_ns: waited_ns, compile_ns: 0 })
