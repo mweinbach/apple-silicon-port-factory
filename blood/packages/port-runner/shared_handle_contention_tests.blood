@@ -847,3 +847,234 @@ test "shared_handle_contention_xmsg_enqueue_vs_drain" {
         }
     }
 }
+
+priv layer ShcRecWndProc(log_va: u64): win32_user_gdi_advapi.GuestWndProc needs {
+    port_guest_mem.GuestMemSys,
+} {
+    fn call(wndproc_va: u64, hwnd: u64, msg: u32, wparam: u64, lparam: u64) -> u64 {
+        let _ = lparam
+        if msg == win32_user_gdi_advapi.WM_NCCREATE { return 1u64 }
+        let prev = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, prev + 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 8u64, wndproc_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 16u64, hwnd)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 24u64, msg.to_u64())
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 32u64, wparam)
+        0xBEEF_0000u64 | wparam
+    }
+}
+
+test "shared_handle_contention_uga_slot_dispatch_no_drop" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        OutputSink.Discard,
+        port_guest_mem.GuestMemSys,
+        port_signals.SignalSyms,
+        x86_jit_exec.JitExecSyms,
+        x86_eh.EhCallbackSyms,
+        port_wave_abi.WaveHostSys,
+        RunnerSyms,
+        WaveShardFfi,
+        win32_ws2.Ws2Sys,
+        win32_bcrypt.BcryptAppleFfi,
+        win32_crypt32.Crypt32AppleFfi,
+        win32_net.NetAppleFfi,
+        win32_steam.SteamBridgeSys,
+        win32_audio.CoreAudioSys,
+        port_zlib.Zlib,
+        port_metal4.Metal4Ffi,
+        win32_window.WindowAppkitFfi,
+        win32_input.InputMacosFfi,
+        bink2_vt.VideoToolbox,
+        win32_d2d.DWriteAppleFfi,
+        shader_tools.DxcDylibSys,
+        win32_vulkan.MoltenVkSys,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("pr-shc-uga-")?
+        defer { let _ = (try std.r#test.TempDir.close(move tmp)).is_ok() }
+        let (h, spawn_ch) = make_test_runner_handle(tmp.path(), 2u32, false, RunLimits.new(.None, .None, 0u64))?
+        defer {
+            close_and_drop_spawn_ch(move spawn_ch)
+            destroy_runner_state(h)
+            close_runner_handle(move h)
+        }
+        let .Ok(crt_heap) = try win32_crt.CrtHeap.new() else { assert false; return }
+        defer crt_heap.destroy()
+        let empty_b = empty_w2_init_bundle()
+        defer destroy_w2_init_bundle(mut empty_b)
+        let .Some(shards) = create_shard_table_from_bundle(mut empty_b) else { assert false; return }
+        defer {
+            destroy_all_shard_table(shards)
+            close_w2_shard_handle(move shards)
+        }
+        let .Ok(page) = try port_guest_mem.vm_alloc(0u64, 16384u64, port_guest_mem.PROT_RW, false) else {
+            assert false
+            return
+        }
+        defer { let _ = (try port_guest_mem.vm_free(page, 16384u64)).is_ok() }
+
+        let tl = new_thread_local_state(0u64, page, page + 16384u64, false, 0u64)
+        defer close_thread_local_handle(move tl)
+        let ctx_h = wave_host_ctx_create(make_wave_host_ctx(
+            share_runner_handle(h),
+            crt_heap.share(),
+            share_shard_table(shards),
+            empty_ext_sink_vec(),
+            share_thread_local(tl),
+            empty_jit_state_vec(),
+            false,
+        ))
+        assert ctx_h != 0u64
+        defer wave_host_ctx_destroy(ctx_h)
+        thread_local_set_wave_ctx(tl, ctx_h)
+
+        let expected_vp: u64 = 0x1_4000_9870u64
+        let cls_va = page + 0x10u64
+        let cls_bytes = std.bytes.of_str("ShcUgaCls")
+        for i in 0u64..cls_bytes.len() { port_guest_mem.GuestMemSys.wr_u8(cls_va + i, cls_bytes[i]) }
+        port_guest_mem.GuestMemSys.wr_u8(cls_va + cls_bytes.len(), 0u8)
+        let wc_va = page + 0x40u64
+        port_guest_mem.GuestMemSys.zero(wc_va, 72u64)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 8u64, expected_vp)
+        port_guest_mem.GuestMemSys.wr_u64(wc_va + 64u64, cls_va)
+        let atom = if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+            let a = win32_user_gdi_advapi.register_class_a(mut uga[0].user32, wc_va)
+            put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            a
+        } else { 0u16 }
+        assert atom != 0u16
+
+        let rsp = page + 0x200u64
+        port_guest_mem.GuestMemSys.zero(rsp, 128u64)
+        let msg_va = page + 0x300u64
+        let log_va = page + 0x400u64
+        port_guest_mem.GuestMemSys.zero(log_va, 64u64)
+
+        provide {
+            RunnerRuntimeClock,
+            RunnerStdioSink,
+            RunnerExternalHandleHook(share_runner_handle(h)),
+            RunnerModuleInfoHooks(share_runner_handle(h)),
+            win32_crt.CrtAllocator.Unavailable,
+            RunnerCrtStdio,
+            RunnerEventSignaler(share_runner_handle(h)),
+            RunnerComRegistry(share_runner_handle(h)),
+            RunnerChainHooks(share_runner_handle(h)),
+            x86_exec.JitRunner.Disabled,
+            RunnerJitObsNone,
+            RunnerThreadLocalLive(share_thread_local(tl)),
+            W2DispatchLive(share_shard_table(shards)),
+            ExtDispatchEmpty,
+            ShcRecWndProc(log_va),
+        } {
+            let hwnd: u64 = match dispatch_uga_call(
+                h, win32_user_gdi_advapi.EXPORT_CREATE_WINDOW_EX_A, 0u64, cls_va, 0u64, 0x8000_0000u64, rsp,
+            ) {
+                .Continue { rax } => rax
+                _ => 0u64
+            }
+            assert hwnd != 0u64
+            port_guest_mem.GuestMemSys.zero(log_va, 64u64)
+            let owner_tid = uga_window_owner_tid_mt(h, hwnd)
+            assert owner_tid != 0u64 && owner_tid == win32_user_gdi_advapi.current_tid()
+            assert uga_effective_wndproc_mt(h, hwnd) == expected_vp
+
+            port_guest_mem.GuestMemSys.zero(msg_va, 48u64)
+            port_guest_mem.GuestMemSys.wr_u64(msg_va + win32_user_gdi_advapi.MSG_OFF_HWND, hwnd)
+            port_guest_mem.GuestMemSys.wr_u32(msg_va + win32_user_gdi_advapi.MSG_OFF_MESSAGE, 0x0408u32)
+            port_guest_mem.GuestMemSys.wr_u64(msg_va + win32_user_gdi_advapi.MSG_OFF_WPARAM, 3u64)
+
+            // Queue a posted message so `uga_w25_msg_wait_ready` checks true when `SLOT_UGA` is readable.
+            let posted = if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                let r = win32_user_gdi_advapi.post_message_w_for_tid(mut uga[0].user32, owner_tid, hwnd, 0x0408u32, 3u64, 0u64)
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                r
+            } else { 0i32 }
+            assert posted != 0i32
+
+            // 1. Same-thread re-entrancy returns immediately (no deadlock).
+            if std.sync.Shared.with(h.inner, { ri_h => take_boxed_slot_mt(h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                let t0 = std.sys.Clock.now()
+                assert uga_effective_wndproc_mt(h, hwnd) == 0u64
+                assert uga_window_owner_tid_mt(h, hwnd) == 0u64
+                assert !uga_w25_msg_wait_ready(h, owner_tid, 0x04FFu32, 1u32, 0u32)
+                assert dispatch_uga_call(h, win32_user_gdi_advapi.EXPORT_DISPATCH_MESSAGE_W, msg_va, 0u64, 0u64, 0u64, rsp)
+                    is .Continue { rax: 0u64 }
+                assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 0u64
+                assert std.u64.saturating_sub(std.sys.Clock.now(), t0) < 1_000_000_000u64
+                put_boxed_slot_with(h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+            } else {
+                assert false
+            }
+
+            // 2. Cross-thread `SLOT_UGA` hold: callers wait on `take_boxed_slot_mt` instead of dropping.
+            let main_tid = current_nt_tid_u64()
+            let ch_held = std.sync.Channel.new<u8>(1u64)
+            let ch_done = std.sync.Channel.new<u8>(1u64)
+            let holder_tid = std.sync.Shared.new_atomic(0u64)
+            defer std.sync.Channel.release(move ch_held)
+            defer std.sync.Channel.release(move ch_done)
+            defer std.sync.Shared.release_atomic(move holder_tid)
+
+            for step in 0u64..4u64 {
+                std.sync.Shared.with(holder_tid) { a => a.store(0u64, .Release) }
+                scope {
+                    let holder = fork {
+                        let ht = current_nt_tid_u64()
+                        std.sync.Shared.with(holder_tid) { a => a.store(ht, .Release) }
+                        if wave_host_ctx_clone(ctx_h) is .Some(cw) {
+                            let ok: u8 = if std.sync.Shared.with(cw.h.inner, { ri_h => take_boxed_slot_mt(cw.h, SLOT_UGA, ri_h.uga) }) is .Some(uga) {
+                                let _ = ch_held.try_send(1u8)
+                                sleep_brief_ns(SHC_HOLD_NS)
+                                put_boxed_slot_with(cw.h, SLOT_UGA, move uga) { ri_h, sg_h => put_boxed_slot_staged(ri_h.uga, sg_h) }
+                                1u8
+                            } else {
+                                let _ = ch_held.try_send(0u8)
+                                0u8
+                            }
+                            close_wave_host_ctx(move cw)
+                            let _ = ch_done.try_send(ok)
+                        } else {
+                            let _ = ch_held.try_send(0u8)
+                            let _ = ch_done.try_send(0u8)
+                        }
+                    }
+                    assert (try ch_held.recv()).ok() == .Some(1u8)
+                    assert with_uga_slot(h) { mut s => s.is_empty() }
+                    match step {
+                        0u64 => {
+                            let act = dispatch_uga_call(
+                                h, win32_user_gdi_advapi.EXPORT_DISPATCH_MESSAGE_W, msg_va, 0u64, 0u64, 0u64, rsp,
+                            )
+                            assert act is .Continue { rax: 0xBEEF_0003u64 }
+                            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 1u64
+                            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 8u64) == expected_vp
+                            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 16u64) == hwnd
+                            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 24u64) == 0x0408u64
+                            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 32u64) == 3u64
+                        }
+                        1u64 => {
+                            let rv = uga_w25_send_message(h, hwnd, 0x0408u32, 4u64, 0u64, true)
+                            assert rv == 0xBEEF_0004u64
+                            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 2u64
+                            assert port_guest_mem.GuestMemSys.rd_u64(log_va + 32u64) == 4u64
+                        }
+                        2u64 => {
+                            assert uga_window_owner_tid_mt(h, hwnd) == owner_tid
+                        }
+                        _ => {
+                            assert uga_w25_msg_wait_ready(h, owner_tid, 0x04FFu32, 1u32, 0u32)
+                        }
+                    }
+                    assert (try ch_done.recv()).ok() == .Some(1u8)
+                    std.tasks.Task.join_ok(move holder)
+                }
+                let ht_seen = std.sync.Shared.with(holder_tid) { a => a.load(.Acquire) }
+                assert ht_seen != 0u64 && ht_seen != main_tid
+            }
+        }
+    }
+}

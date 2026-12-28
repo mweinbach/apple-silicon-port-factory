@@ -438,9 +438,7 @@ priv fn uga_w25_send_message(
         let _ = w25_call_u32_5(h, 27u64, 0u64, hwnd, msg.to_u64(), wp, lp)
         win32_rt_base.tls_set_last_error(saved_h)
     }
-    let vp: u64 = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() { win32_user_gdi_advapi.effective_wndproc(slot[0], hwnd) } else { 0u64 }
-    }
+    let vp = uga_effective_wndproc_mt(h, hwnd)
     if !wide && msg == 0x0220u32 && vp == W25_VA_MDI_CLIENT_WNDPROC {
         if w25_call_u32(20u64, hwnd, lp, 1u64, 0u64, 0u64) is .Some(rv) {
             return rv
@@ -606,11 +604,7 @@ priv fn uga_w25_msg_wait_ready(
     }
     if eff_mask == 0u32 || wait_all != 0u32 { return false }
     if w26d_has_pointer_wake(tid, eff_mask) { return true }
-    with_uga_slot(h) { mut slot =>
-        if slot.is_empty() { return false }
-        win32_user_gdi_advapi.t4_promote_delayed_msgs(mut slot[0].user32)
-        win32_user_gdi_advapi.has_queued_message_matching(slot[0].user32, tid, eff_mask)
-    }
+    uga_has_queued_msg_matching_mt(h, tid, eff_mask)
 }
 
 priv fn w25_drain_dde_for_current_thread(

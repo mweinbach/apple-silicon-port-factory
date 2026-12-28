@@ -665,6 +665,63 @@ priv fn runner_xmsg_enqueue(
     if rc == port_wave_abi.WAVE_HOST_OK { .Some(id) } else { .None }
 }
 
+/// Return `effective_wndproc(hwnd)` without silently returning `0` when another
+/// thread transiently holds `SLOT_UGA` via `take_boxed_slot_mt`. Keeps the
+/// in-place `with_uga_slot` fast path when uncontended and falls back to
+/// `t4s_with_uga` (blocking cross-thread wait; immediate `.None` on
+/// same-thread re-entrancy or teardown) only when `ri.uga` is empty.
+priv fn uga_effective_wndproc_mt(h: RunnerHandle, hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let fast: Option<u64> = with_uga_slot(h) { mut slot =>
+        if !slot.is_empty() { .Some(win32_user_gdi_advapi.effective_wndproc(slot[0], hwnd)) } else { .None }
+    }
+    if fast is .Some(vp) { return vp }
+    t4s_with_uga<u64>(h, { mut u => win32_user_gdi_advapi.effective_wndproc(u, hwnd) }) ?? 0u64
+}
+
+/// Return a window's owner thread ID without silently returning `0` when
+/// another thread transiently holds `SLOT_UGA` via `take_boxed_slot_mt`.
+priv fn uga_window_owner_tid_mt(h: RunnerHandle, hwnd: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let fast: Option<u64> = with_uga_slot(h) { mut slot =>
+        if slot.is_empty() {
+            .None
+        } else {
+            .Some(match slot[0].user32.get_window(hwnd) {
+                .Some(w) => w.owner_tid
+                .None => 0u64
+            })
+        }
+    }
+    if fast is .Some(tid) { return tid }
+    t4s_with_uga<u64>(h, { mut u =>
+        match u.user32.get_window(hwnd) {
+            .Some(w) => w.owner_tid
+            .None => 0u64
+        }
+    }) ?? 0u64
+}
+
+/// Promote delayed messages and test `has_queued_message_matching` without
+/// silently returning `false` on a transient cross-thread `SLOT_UGA` hold.
+priv fn uga_has_queued_msg_matching_mt(
+    h: RunnerHandle,
+    tid: u64,
+    eff_mask: u32,
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let fast: Option<bool> = with_uga_slot(h) { mut slot =>
+        if slot.is_empty() {
+            .None
+        } else {
+            win32_user_gdi_advapi.t4_promote_delayed_msgs(mut slot[0].user32)
+            .Some(win32_user_gdi_advapi.has_queued_message_matching(slot[0].user32, tid, eff_mask))
+        }
+    }
+    if fast is .Some(ready) { return ready }
+    t4s_with_uga<bool>(h, { mut u =>
+        win32_user_gdi_advapi.t4_promote_delayed_msgs(mut u.user32)
+        win32_user_gdi_advapi.has_queued_message_matching(u.user32, tid, eff_mask)
+    }) ?? false
+}
+
 priv fn runner_try_xthread_send_message(
     h: RunnerHandle,
     hwnd: u64,
@@ -675,14 +732,7 @@ priv fn runner_try_xthread_send_message(
 ) -> Option<u64> needs { RunnerHostServices, RunnerThreadLocal, W2Dispatch, std.sys.Clock, win32_user_gdi_advapi.GuestWndProc } {
     if hwnd == 0u64 { return .None }
     let cur_tid = win32_user_gdi_advapi.current_tid()
-    let owner_tid: u64 = with_uga_slot(h) { mut slot =>
-        if !slot.is_empty() {
-            match slot[0].user32.get_window(hwnd) {
-                .Some(w) => w.owner_tid
-                .None => 0u64
-            }
-        } else { 0u64 }
-    }
+    let owner_tid = uga_window_owner_tid_mt(h, hwnd)
     if owner_tid == 0u64 || owner_tid == cur_tid { return .None }
     let b = std.bytes.Bytes.with_capacity(40u64)
     b.push_u64_le(hwnd)
