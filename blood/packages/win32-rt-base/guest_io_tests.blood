@@ -40,3 +40,305 @@ test "GuestIo.Direct probes reads writes and scans terminated strings" {
         assert GuestIo.read_cstr_z(0u64, 1u64, 8u64).is_none()
     }
 }
+
+// Mock `GuestIo` state slots (u64) at `stats_va`:
+// 0: allow_len, 1: probe_calls, 2: read_calls, 3: write_calls,
+// 4: max_write_chunk, 5: max_read_end, 6: fail_probe, 7: fail_reads,
+// 8: fail_writes_at (1-based; 0 = never), 9: odd_wstr (1 = return 1-byte raw).
+priv const MOCK_BASE: u64 = 0x0010_0000u64
+priv const MOCK_BACKING_LEN: u64 = 0x3000u64
+
+priv fn mock_stat_get(stats_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.rd_u64(stats_va + slot * 8u64)
+}
+
+priv fn mock_stat_set(stats_va: u64, slot: u64, v: u64) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(stats_va + slot * 8u64, v)
+}
+
+priv fn mock_stat_inc(stats_va: u64, slot: u64) -> u64 needs { port_guest_mem.GuestMemSys } {
+    let next = mock_stat_get(stats_va, slot) + 1u64
+    mock_stat_set(stats_va, slot, next)
+    next
+}
+
+priv fn mock_reset(stats_va: u64, allow_len: u64) needs { port_guest_mem.GuestMemSys } {
+    mock_stat_set(stats_va, 0u64, allow_len)
+    for s in 1u64..10u64 {
+        mock_stat_set(stats_va, s, 0u64)
+    }
+}
+
+priv fn mock_span_ok(stats_va: u64, addr: u64, len: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if len == 0u64 { return true }
+    let allow = mock_stat_get(stats_va, 0u64)
+    if addr < MOCK_BASE { return false }
+    let off = addr - MOCK_BASE
+    off <= allow && len <= (allow - off)
+}
+
+priv fn mock_record_read_end(stats_va: u64, end_va: u64) needs { port_guest_mem.GuestMemSys } {
+    if end_va > mock_stat_get(stats_va, 5u64) {
+        mock_stat_set(stats_va, 5u64, end_va)
+    }
+}
+
+priv fn mock_read_span(
+    backing: u64,
+    stats_va: u64,
+    addr: u64,
+    mut dst: [u8],
+) -> bool needs { port_guest_mem.GuestMemSys } {
+    let _ = mock_stat_inc(stats_va, 2u64)
+    if mock_stat_get(stats_va, 7u64) != 0u64 { return false }
+    let n = dst.len()
+    if n == 0u64 { return true }
+    if !mock_span_ok(stats_va, addr, n) { return false }
+    let .Ok(end_va) = try std.u64.checked_add(addr, n) else { return false }
+    mock_record_read_end(stats_va, end_va)
+    direct_read_into(backing + (addr - MOCK_BASE), mut dst)
+}
+
+priv layer MockGuestIo(
+    backing: u64,
+    stats_va: u64,
+): GuestIo needs { port_guest_mem.GuestMemSys } {
+    fn probe(addr: u64, len: u64, _write: bool) -> bool {
+        let _ = mock_stat_inc(stats_va, 1u64)
+        if mock_stat_get(stats_va, 6u64) != 0u64 { return false }
+        mock_span_ok(stats_va, addr, len)
+    }
+
+    fn read_into(addr: u64, mut dst: [u8]) -> bool {
+        mock_read_span(backing, stats_va, addr, mut dst)
+    }
+
+    fn write_from(addr: u64, src: [u8]) -> bool {
+        let call_n = mock_stat_inc(stats_va, 3u64)
+        let n = src.len()
+        if n > mock_stat_get(stats_va, 4u64) {
+            mock_stat_set(stats_va, 4u64, n)
+        }
+        let fail_at = mock_stat_get(stats_va, 8u64)
+        if fail_at != 0u64 && call_n == fail_at { return false }
+        if n == 0u64 { return true }
+        if !mock_span_ok(stats_va, addr, n) { return false }
+        direct_write_from(backing + (addr - MOCK_BASE), src)
+    }
+
+    fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {
+        if mock_stat_get(stats_va, 9u64) != 0u64 && unit_bytes == 2u64 {
+            return .Some([0x41u8])
+        }
+        if (unit_bytes != 1u64 && unit_bytes != 2u64) || addr < MOCK_BASE || max_units == 0u64 {
+            return .None
+        }
+        let out: Vec<u8> = []
+        let scratch: [u8; 256] = [0u8; 256]
+        let units_read: u64 = 0u64
+        let have_lo = false
+        let pending_lo: u8 = 0u8
+        let cur = addr
+        while units_read < max_units {
+            let gp_rem = GUEST_IO_PAGE_SIZE - (cur & 0xFFFu64)
+            let rem_units = max_units - units_read
+            let rem_bytes_cap = if rem_units >= 256u64 {
+                256u64
+            } else {
+                let b = rem_units * unit_bytes
+                if have_lo && b > 0u64 { b - 1u64 } else { b }
+            }
+            let step = std.num.min(std.num.min(gp_rem, rem_bytes_cap), 256u64)
+            if step == 0u64 || !mock_read_span(backing, stats_va, cur, mut scratch[0u64..step]) {
+                return .None
+            }
+            for k in 0u64..step {
+                let b = scratch[k]
+                if unit_bytes == 1u64 {
+                    if b == 0u8 { return .Some(move out) }
+                    out.push(b)
+                    units_read += 1u64
+                    if units_read == max_units { return .None }
+                } else if !have_lo {
+                    pending_lo = b
+                    have_lo = true
+                } else if pending_lo == 0u8 && b == 0u8 {
+                    return .Some(move out)
+                } else {
+                    out.push(pending_lo)
+                    out.push(b)
+                    have_lo = false
+                    units_read += 1u64
+                    if units_read == max_units { return .None }
+                }
+            }
+            let .Ok(next_cur) = try std.u64.checked_add(cur, step) else { return .None }
+            cur = next_cur
+        }
+        .None
+    }
+}
+
+test "GuestIo typed helpers LE round-trips, strings, zero_io, and PROT_NONE stop" {
+    provide { port_guest_mem.GuestMemSys, GuestIo.Direct } {
+        let ps = port_guest_mem.page_size()
+        let page = port_guest_mem.vm_alloc(0u64, ps * 2u64, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(page, ps * 2u64)).is_ok() }
+
+        // Unaligned LE integer round-trips and raw byte order verification.
+        assert wr_u8_io(page + 1u64, 0xABu8)
+        assert rd_u8_io(page + 1u64) == .Some(0xABu8)
+        assert wr_u16_io(page + 3u64, 0x1234u16)
+        assert rd_u16_io(page + 3u64) == .Some(0x1234u16)
+        assert read_bytes_io(page + 3u64, 2u64) == .Some([0x34u8, 0x12u8])
+        assert wr_u32_io(page + 5u64, 0x89AB_CDEFu32)
+        assert rd_u32_io(page + 5u64) == .Some(0x89AB_CDEFu32)
+        assert read_bytes_io(page + 5u64, 4u64) == .Some([0xEFu8, 0xCDu8, 0xABu8, 0x89u8])
+        assert wr_u64_io(page + 9u64, 0x0123_4567_89AB_CDEFu64)
+        assert rd_u64_io(page + 9u64) == .Some(0x0123_4567_89AB_CDEFu64)
+        assert read_bytes_io(page + 9u64, 8u64) == .Some([0xEFu8, 0xCDu8, 0xABu8, 0x89u8, 0x67u8, 0x45u8, 0x23u8, 0x01u8])
+
+        // Empty, null, low-page, and overflow checks.
+        let empty: [u8; 0] = []
+        assert read_bytes_io(0u64, 0u64) == .Some([])
+        assert write_bytes_io(0u64, empty)
+        assert zero_io(0u64, 0u64)
+        assert rd_u8_io(0u64).is_none() && !wr_u8_io(0u64, 1u8)
+        assert rd_u16_io(0xFFFFu64).is_none() && !wr_u16_io(0xFFFFu64, 1u16)
+        assert rd_u32_io(std.u64.MAX - 2u64).is_none() && !wr_u32_io(std.u64.MAX - 2u64, 1u32)
+        assert rd_u64_io(std.u64.MAX - 4u64).is_none() && !wr_u64_io(std.u64.MAX - 4u64, 1u64)
+        assert read_bytes_io(std.u64.MAX - 1u64, 4u64).is_none()
+        assert !write_bytes_io(std.u64.MAX - 1u64, [1u8, 2u8])
+        assert !zero_io(0u64, 4u64) && !zero_io(std.u64.MAX - 1u64, 4u64)
+
+        // Multi-chunk zero_io preserves surrounding sentinels.
+        let fill: Vec<u8> = Vec.with_capacity(9002u64)
+        for _ in 0u64..9002u64 { fill.push(0xA5u8) }
+        assert write_bytes_io(page + 0x100u64, fill.view_of())
+        assert zero_io(page + 0x101u64, 9000u64)
+        assert rd_u8_io(page + 0x100u64) == .Some(0xA5u8)
+        assert rd_u8_io(page + 0x101u64) == .Some(0u8)
+        assert rd_u8_io(page + 0x101u64 + 4096u64) == .Some(0u8)
+        assert rd_u8_io(page + 0x101u64 + 8999u64) == .Some(0u8)
+        assert rd_u8_io(page + 0x101u64 + 9000u64) == .Some(0xA5u8)
+
+        // Narrow string reads (valid UTF-8, lossy invalid byte, empty, bounds).
+        assert write_bytes_io(page + 0x30u64, ['o', 'k', 0u8])
+        assert read_cstr_io(page + 0x30u64, 8u64) == .Some("ok")
+        assert read_cstr_io(page + 0x30u64, 2u64).is_none()
+        assert write_bytes_io(page + 0x40u64, [0x41u8, 0xFFu8, 0u8])
+        let .Some(lossy_a) = read_cstr_io(page + 0x40u64, 8u64) else { assert false; return }
+        assert lossy_a.starts_with("A") && lossy_a.len() > 1u64
+        assert write_bytes_io(page + 0x50u64, [0u8])
+        assert read_cstr_io(page + 0x50u64, 1u64) == .Some("")
+        assert read_cstr_io(0u64, 8u64).is_none() && read_cstr_io(page + 0x50u64, 0u64).is_none()
+
+        // Wide string write/read round-trips (odd address, surrogate pair, capacity check, lossy).
+        assert wr_u8_io(page + 0x61u64, 0xEEu8)
+        assert write_wstr_io(page + 0x61u64, 4u64, "A\u{1F600}B").is_none()
+        assert rd_u8_io(page + 0x61u64) == .Some(0xEEu8) // untouched when cap is too small
+        assert write_wstr_io(page + 0x61u64, 5u64, "A\u{1F600}B") == .Some(4u64)
+        assert read_wstr_io(page + 0x61u64, 8u64) == .Some("A\u{1F600}B")
+        assert read_wstr_io(page + 0x61u64, 4u64).is_none()
+        assert write_wstr_io(page + 0x80u64, 1u64, "") == .Some(0u64)
+        assert read_wstr_io(page + 0x80u64, 1u64) == .Some("")
+        assert write_wstr_io(page + 0x80u64, 0u64, "").is_none()
+        assert write_wstr_io(0u64, 4u64, "x").is_none()
+        assert write_bytes_io(page + 0x90u64, [0x00u8, 0xD8u8, 0u8, 0u8])
+        assert read_wstr_io(page + 0x90u64, 4u64) == .Some("\u{FFFD}")
+        assert read_wstr_io(0u64, 4u64).is_none() && read_wstr_io(page + 0x90u64, 0u64).is_none()
+
+        // NUL-terminated UTF-16LE ending flush against a real PROT_NONE page must not fault.
+        assert write_wstr_io(page + ps - 6u64, 3u64, "Hi") == .Some(2u64)
+        port_guest_mem.vm_protect(page + ps, ps, port_guest_mem.PROT_NONE)?
+        assert read_wstr_io(page + ps - 6u64, 64u64) == .Some("Hi")
+    }
+}
+
+test "GuestIo typed helpers handle mock faults, truncation, zero_io chunking, and 4 KiB clamping" {
+    provide { port_guest_mem.GuestMemSys } {
+        let ps = port_guest_mem.page_size()
+        let alloc_len = if ps > MOCK_BACKING_LEN + 0x1000u64 { ps } else { MOCK_BACKING_LEN + ps }
+        let mem = port_guest_mem.vm_alloc(0u64, alloc_len, port_guest_mem.PROT_RW, false)?
+        defer { let _ = (try port_guest_mem.vm_free(mem, alloc_len)).is_ok() }
+        let backing = mem
+        let stats = mem + MOCK_BACKING_LEN
+
+        provide { MockGuestIo(backing, stats) } {
+            // zero_io splits 9000 bytes into 3 chunks (4096 + 4096 + 808).
+            mock_reset(stats, MOCK_BACKING_LEN)
+            port_guest_mem.GuestMemSys.fill(backing, 0x5Au8, MOCK_BACKING_LEN)
+            assert zero_io(MOCK_BASE + 0x10u64, 9000u64)
+            assert mock_stat_get(stats, 1u64) == 1u64 // pre-probe
+            assert mock_stat_get(stats, 3u64) == 3u64 // 3 write_from chunks
+            assert mock_stat_get(stats, 4u64) == 4096u64
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 0x0Fu64) == 0x5Au8
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 0x10u64) == 0u8
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 0x10u64 + 8999u64) == 0u8
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 0x10u64 + 9000u64) == 0x5Au8
+
+            // zero_io stops immediately on write failure at chunk 2.
+            mock_reset(stats, MOCK_BACKING_LEN)
+            mock_stat_set(stats, 8u64, 2u64)
+            assert !zero_io(MOCK_BASE + 0x10u64, 9000u64)
+            assert mock_stat_get(stats, 3u64) == 2u64
+
+            // zero_io straddling into denied second 4 KiB page is rejected before any write.
+            mock_reset(stats, GUEST_IO_PAGE_SIZE)
+            port_guest_mem.GuestMemSys.wr_u8(backing + 0xFF0u64, 0x77u8)
+            assert !zero_io(MOCK_BASE + 0xFF0u64, 0x20u64)
+            assert mock_stat_get(stats, 3u64) == 0u64
+            assert port_guest_mem.GuestMemSys.rd_u8(backing + 0xFF0u64) == 0x77u8
+
+            // Large read_bytes_io pre-probes before calling read_into.
+            mock_reset(stats, MOCK_BACKING_LEN)
+            mock_stat_set(stats, 6u64, 1u64)
+            assert read_bytes_io(MOCK_BASE, 8192u64).is_none()
+            assert mock_stat_get(stats, 2u64) == 0u64
+
+            // Straddling scalar reads/writes at 4 KiB boundary fail cleanly.
+            mock_reset(stats, GUEST_IO_PAGE_SIZE)
+            assert rd_u16_io(MOCK_BASE + 0xFFFu64).is_none()
+            assert !wr_u16_io(MOCK_BASE + 0xFFFu64, 1u16)
+            assert rd_u32_io(MOCK_BASE + 0xFFDu64).is_none()
+            assert !wr_u32_io(MOCK_BASE + 0xFFDu64, 1u32)
+            assert rd_u64_io(MOCK_BASE + 0xFF9u64).is_none()
+            assert !wr_u64_io(MOCK_BASE + 0xFF9u64, 1u64)
+            assert read_bytes_io(MOCK_BASE + 0xFFEu64, 4u64).is_none()
+            assert !write_bytes_io(MOCK_BASE + 0xFFEu64, [1u8, 2u8, 3u8, 4u8])
+
+            // Read fault returns .None across all readers.
+            mock_reset(stats, GUEST_IO_PAGE_SIZE)
+            mock_stat_set(stats, 7u64, 1u64)
+            assert rd_u8_io(MOCK_BASE).is_none()
+            assert rd_u16_io(MOCK_BASE).is_none()
+            assert rd_u32_io(MOCK_BASE).is_none()
+            assert rd_u64_io(MOCK_BASE).is_none()
+            assert read_bytes_io(MOCK_BASE, 16u64).is_none()
+            assert read_cstr_io(MOCK_BASE, 16u64).is_none()
+            assert read_wstr_io(MOCK_BASE, 16u64).is_none()
+
+            // Truncated odd-byte UTF-16LE payload from read_cstr_z is rejected.
+            mock_reset(stats, GUEST_IO_PAGE_SIZE)
+            mock_stat_set(stats, 9u64, 1u64)
+            assert read_wstr_io(MOCK_BASE, 8u64).is_none()
+
+            // read_wstr_io & read_cstr_io NUL stop and 4 KiB clamping: never read past 0x1000.
+            mock_reset(stats, GUEST_IO_PAGE_SIZE)
+            assert write_bytes_io(MOCK_BASE + 0xFFAu64, ['H', 0u8, 'i', 0u8, 0u8, 0u8])
+            assert read_wstr_io(MOCK_BASE + 0xFFAu64, 64u64) == .Some("Hi")
+            assert mock_stat_get(stats, 5u64) == MOCK_BASE + GUEST_IO_PAGE_SIZE
+
+            // Without a NUL on the allowed page, crossing into denied page returns .None.
+            mock_reset(stats, GUEST_IO_PAGE_SIZE)
+            assert write_bytes_io(MOCK_BASE + 0xFFCu64, ['A', 0u8, 'B', 0u8])
+            assert read_wstr_io(MOCK_BASE + 0xFFCu64, 64u64).is_none()
+
+            // Narrow string flush against 4 KiB boundary also stops without crossing.
+            mock_reset(stats, GUEST_IO_PAGE_SIZE)
+            assert write_bytes_io(MOCK_BASE + 0xFFDu64, ['o', 'k', 0u8])
+            assert read_cstr_io(MOCK_BASE + 0xFFDu64, 64u64) == .Some("ok")
+            assert mock_stat_get(stats, 5u64) == MOCK_BASE + GUEST_IO_PAGE_SIZE
+        }
+    }
+}

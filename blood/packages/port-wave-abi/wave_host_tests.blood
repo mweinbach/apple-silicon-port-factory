@@ -4,6 +4,149 @@ namespace port_wave_abi
 priv shareable extern service WaveHostTestSyms {
     @c_symbol("aspf_wave_test_host_cb")
     fn test_cb() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+    @c_symbol("aspf_wave_test_chunk_cb")
+    fn chunk_cb() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> i32>
+}
+
+// Control block slots (u64) at `ctx` for `aspf_wave_test_chunk_cb`:
+// 0: base, 1: cap, 2: calls, 3: max_step, 4: short_read_len (0 = full),
+// 5: fail_at_call (0 = never; 1-based).
+@c_fn("aspf_wave_test_chunk_cb")
+priv fn aspf_wave_test_chunk_cb(ctx: u64, op: u32, req_ptr: u64, rep_ptr: u64) -> i32 {
+    provide { port_guest_mem.GuestMemSys } {
+        if ctx == 0u64 { return WAVE_HOST_INVALID_ARG }
+        let .Some(req) = read_host_req(req_ptr) else { return WAVE_HOST_INVALID_ARG }
+        let rep = WaveHostRep.zero()
+        rep.tls3 = req.tls3
+        let base = port_guest_mem.GuestMemSys.rd_u64(ctx + 0u64)
+        let cap = port_guest_mem.GuestMemSys.rd_u64(ctx + 8u64)
+        let calls = port_guest_mem.GuestMemSys.rd_u64(ctx + 16u64) + 1u64
+        port_guest_mem.GuestMemSys.wr_u64(ctx + 16u64, calls)
+        let len = req.a1
+        let prev_max = port_guest_mem.GuestMemSys.rd_u64(ctx + 24u64)
+        if len > prev_max {
+            port_guest_mem.GuestMemSys.wr_u64(ctx + 24u64, len)
+        }
+        let fail_at = port_guest_mem.GuestMemSys.rd_u64(ctx + 40u64)
+        if fail_at != 0u64 && calls == fail_at {
+            let _ = write_host_rep(rep_ptr, rep)
+            return WAVE_HOST_ACCESS_DENIED
+        }
+        let addr = req.a0
+        if addr < base || len > cap || (addr - base) > (cap - len) {
+            let _ = write_host_rep(rep_ptr, rep)
+            return WAVE_HOST_ACCESS_DENIED
+        }
+        if op == WAVE_OP_MEM_READ_SUBPAGE {
+            if req.out_ptr == 0u64 || req.out_cap.to_u64() < len {
+                let _ = write_host_rep(rep_ptr, rep)
+                return WAVE_HOST_BUFFER_TOO_SMALL
+            }
+            let short_len = port_guest_mem.GuestMemSys.rd_u64(ctx + 32u64)
+            let give = if short_len != 0u64 && short_len < len { short_len } else { len }
+            port_guest_mem.GuestMemSys.copy(req.out_ptr, addr, give)
+            rep.out_len = give.to_u32()
+            let _ = write_host_rep(rep_ptr, rep)
+            return WAVE_HOST_OK
+        }
+        if op == WAVE_OP_MEM_WRITE_SUBPAGE {
+            if req.in_ptr == 0u64 || req.in_len.to_u64() < len {
+                let _ = write_host_rep(rep_ptr, rep)
+                return WAVE_HOST_INVALID_ARG
+            }
+            port_guest_mem.GuestMemSys.copy(addr, req.in_ptr, len)
+            let _ = write_host_rep(rep_ptr, rep)
+            return WAVE_HOST_OK
+        }
+        WAVE_HOST_NOT_SUPPORTED
+    }
+}
+
+priv fn reset_chunk_ctrl(
+    ctrl: u64,
+    base: u64,
+    cap: u64,
+    short_len: u64,
+    fail_at: u64,
+) needs { port_guest_mem.GuestMemSys } {
+    port_guest_mem.GuestMemSys.wr_u64(ctrl + 0u64, base)
+    port_guest_mem.GuestMemSys.wr_u64(ctrl + 8u64, cap)
+    port_guest_mem.GuestMemSys.wr_u64(ctrl + 16u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(ctrl + 24u64, 0u64)
+    port_guest_mem.GuestMemSys.wr_u64(ctrl + 32u64, short_len)
+    port_guest_mem.GuestMemSys.wr_u64(ctrl + 40u64, fail_at)
+}
+
+priv fn verify_wave_guest_io_chunking(
+    page: u64,
+) needs { port_guest_mem.GuestMemSys, WaveHostSys, WaveHostTestSyms } {
+    assert WAVE_HOST_MAX_IO_LEN == 64u64 * 1024u64 * 1024u64
+    let ctrl = page + 0x800u64
+    let data_va = page + 0x400u64
+    let chunk_cb_u64 = host_cfn_to_u64(.Some(WaveHostTestSyms.chunk_cb()))
+    assert chunk_cb_u64 != 0u64
+    host_set_cb(chunk_cb_u64)
+    let saved_ctx = host_swap_ctx(ctrl)
+    defer { let _ = host_swap_ctx(saved_ctx) }
+
+    // Non-multiple length (37 bytes @ 16-byte chunks -> 16 + 16 + 5).
+    let src = Vec.zeroed_u8(37u64)
+    for i in 0u64..37u64 {
+        src[i] = ((i * 7u64 + 3u64) & 0xFFu64).to_u8()
+    }
+    reset_chunk_ctrl(ctrl, data_va, 64u64, 0u64, 0u64)
+    assert wave_guest_write_chunked(data_va, src.view_of(), 16u64)
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16u64) == 3u64
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 24u64) == 16u64
+    for i in 0u64..37u64 {
+        assert port_guest_mem.GuestMemSys.rd_u8(data_va + i) == src[i]
+    }
+
+    let dst = Vec.zeroed_u8(37u64)
+    reset_chunk_ctrl(ctrl, data_va, 64u64, 0u64, 0u64)
+    assert wave_guest_read_chunked(data_va, mut dst.view_of_mut(), 16u64)
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16u64) == 3u64
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 24u64) == 16u64
+    assert dst == src
+
+    // Exact multiple length (32 bytes @ 16-byte chunks -> 2 calls).
+    let dst32: [u8; 32] = [0u8; 32]
+    reset_chunk_ctrl(ctrl, data_va, 64u64, 0u64, 0u64)
+    assert wave_guest_read_chunked(data_va, mut dst32, 16u64)
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16u64) == 2u64
+    for i in 0u64..32u64 {
+        assert dst32[i] == src[i]
+    }
+
+    // Empty slice and zero chunk limit.
+    let empty: [u8; 0] = []
+    reset_chunk_ctrl(ctrl, data_va, 64u64, 0u64, 0u64)
+    assert wave_guest_read_chunked(data_va, mut empty, 16u64)
+    assert wave_guest_write_chunked(data_va, empty, 16u64)
+    assert !wave_guest_read_chunked(data_va, mut dst.view_of_mut(), 0u64)
+    assert !wave_guest_write_chunked(data_va, src.view_of(), 0u64)
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16u64) == 0u64
+
+    // Checked VA overflow is rejected before issuing any callback.
+    let wrap_va = std.u64.MAX - 10u64
+    reset_chunk_ctrl(ctrl, data_va, 64u64, 0u64, 0u64)
+    assert !wave_guest_read_chunked(wrap_va, mut dst.view_of_mut(), 16u64)
+    assert !wave_guest_write_chunked(wrap_va, src.view_of(), 16u64)
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16u64) == 0u64
+
+    // Short read on chunk 1 returns false immediately without continuing.
+    reset_chunk_ctrl(ctrl, data_va, 64u64, 8u64, 0u64)
+    assert !wave_guest_read_chunked(data_va, mut dst.view_of_mut(), 16u64)
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16u64) == 1u64
+
+    // Error on chunk 2 stops immediately (never issues chunk 3).
+    reset_chunk_ctrl(ctrl, data_va, 64u64, 0u64, 2u64)
+    assert !wave_guest_read_chunked(data_va, mut dst.view_of_mut(), 16u64)
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16u64) == 2u64
+
+    reset_chunk_ctrl(ctrl, data_va, 64u64, 0u64, 2u64)
+    assert !wave_guest_write_chunked(data_va, src.view_of(), 16u64)
+    assert port_guest_mem.GuestMemSys.rd_u64(ctrl + 16u64) == 2u64
 }
 
 @c_fn("aspf_wave_test_host_cb")
@@ -231,7 +374,14 @@ test "WaveHost callback dispatch depth nesting TLS3 sync subpage flag and WaveGu
         let tag: [u8] = ['A', 'B', 'C', 0u8]
         assert win32_rt_base.GuestIo.write_from(page + 0xFFCu64, tag)
         assert win32_rt_base.GuestIo.read_cstr_z(page + 0xFFCu64, 1u64, 64u64) == .Some(['A', 'B', 'C'])
+        let wtag: [u8] = ['W', 0u8, 0u8, 0u8]
+        assert win32_rt_base.GuestIo.write_from(page + 0xFFCu64, wtag)
+        assert win32_rt_base.read_wstr_io(page + 0xFFCu64, 64u64) == .Some("W")
         assert !win32_rt_base.GuestIo.write_from(page + 0xFFEu64, tag) // straddles into denied 4 KiB
+        assert !win32_rt_base.GuestIo.read_into(std.u64.MAX - 2u64, mut out)
+        assert !win32_rt_base.GuestIo.write_from(std.u64.MAX - 2u64, tag)
+        verify_wave_guest_io_chunking(page)
+        host_set_cb(cb_u64)
 
         // Optional process-spawn callback (`0x0908` hook): defaults to -6, round-trips when set.
         proc_spawn_set_cb(0u64, 0u64)

@@ -405,12 +405,97 @@ pub fn host_call_bufs(
     rc
 }
 
+/// Maximum single `WAVE_OP_MEM_{READ,WRITE}_SUBPAGE` payload accepted by the
+/// runner (`64 MiB`, matching `port_runner.WAVE_HOST_MAX_IO_LEN`).
+priv const WAVE_HOST_MAX_IO_LEN: u64 = 67_108_864u64
+
+priv fn wave_guest_read_chunked(
+    addr: u64,
+    mut dst: [u8],
+    max_chunk: u64,
+) -> bool needs { WaveHostSys, port_guest_mem.GuestMemSys } {
+    let n = dst.len()
+    if n == 0u64 {
+        return true
+    }
+    if max_chunk == 0u64 {
+        return false
+    }
+    let .Ok(_) = try port_bytes.checked_add_u64(addr, n - 1u64) else {
+        return false
+    }
+    let cap = std.num.min(max_chunk, WAVE_HOST_MAX_IO_LEN)
+    let empty: [u8; 0] = []
+    let cur = addr
+    let done: u64 = 0u64
+    while done < n {
+        let step = std.num.min(n - done, cap)
+        let req = WaveHostReq.for_op(WAVE_OP_MEM_READ_SUBPAGE)
+        req.a0 = cur
+        req.a1 = step
+        let rep = WaveHostRep.zero()
+        let rc = host_call_bufs(mut req, mut rep, empty, mut dst[done..(done + step)])
+        if rc != WAVE_HOST_OK || rep.out_len.to_u64() != step {
+            return false
+        }
+        done += step
+        if done < n {
+            let .Ok(next_cur) = try port_bytes.checked_add_u64(cur, step) else {
+                return false
+            }
+            cur = next_cur
+        }
+    }
+    true
+}
+
+priv fn wave_guest_write_chunked(
+    addr: u64,
+    src: [u8],
+    max_chunk: u64,
+) -> bool needs { WaveHostSys, port_guest_mem.GuestMemSys } {
+    let n = src.len()
+    if n == 0u64 {
+        return true
+    }
+    if max_chunk == 0u64 {
+        return false
+    }
+    let .Ok(_) = try port_bytes.checked_add_u64(addr, n - 1u64) else {
+        return false
+    }
+    let cap = std.num.min(max_chunk, WAVE_HOST_MAX_IO_LEN)
+    let empty: [u8; 0] = []
+    let cur = addr
+    let done: u64 = 0u64
+    while done < n {
+        let step = std.num.min(n - done, cap)
+        let req = WaveHostReq.for_op(WAVE_OP_MEM_WRITE_SUBPAGE)
+        req.a0 = cur
+        req.a1 = step
+        let rep = WaveHostRep.zero()
+        let rc = host_call_bufs(mut req, mut rep, src[done..(done + step)], mut empty)
+        if rc != WAVE_HOST_OK {
+            return false
+        }
+        done += step
+        if done < n {
+            let .Ok(next_cur) = try port_bytes.checked_add_u64(cur, step) else {
+                return false
+            }
+            cur = next_cur
+        }
+    }
+    true
+}
+
 /// Subpage-aware `win32_rt_base.GuestIo` layer for staticlib wave shards.
 ///
 /// Fast path: when `host_has_subpage_flag()` is `false` (1 acquire load),
 /// delegates straight to `win32_rt_base.direct_*` with zero callback overhead.
 /// Slow path: routes through `WAVE_OP_MEM_PROBE_SUBPAGE`,
-/// `WAVE_OP_MEM_READ_SUBPAGE`, and `WAVE_OP_MEM_WRITE_SUBPAGE`:
+/// `WAVE_OP_MEM_READ_SUBPAGE`, and `WAVE_OP_MEM_WRITE_SUBPAGE` (chunking reads
+/// and writes at `<= WAVE_HOST_MAX_IO_LEN` = `64 MiB`):
 /// - `PROBE`: `a0 = addr`, `a1 = len`, `a2 = write ? 1 : 0` -> `r0 != 0`.
 /// - `READ`: `a0 = addr`, `a1 = len`, `out_ptr/out_cap = dst` -> `out_len == len`.
 /// - `WRITE`: `a0 = addr`, `a1 = len`, `in_ptr/in_len = src` -> `rc == WAVE_HOST_OK`.
@@ -435,40 +520,14 @@ pub layer WaveGuestIo: win32_rt_base.GuestIo needs { WaveHostSys, port_guest_mem
         if !host_has_subpage_flag() {
             return win32_rt_base.direct_read_into(addr, mut dst)
         }
-        let n = dst.len()
-        if n == 0u64 {
-            return true
-        }
-        if n > std.u32.MAX.to_u64() {
-            return false
-        }
-        let req = WaveHostReq.for_op(WAVE_OP_MEM_READ_SUBPAGE)
-        req.a0 = addr
-        req.a1 = n
-        let rep = WaveHostRep.zero()
-        let empty: [u8; 0] = []
-        let rc = host_call_bufs(mut req, mut rep, empty, mut dst)
-        rc == WAVE_HOST_OK && rep.out_len.to_u64() == n
+        wave_guest_read_chunked(addr, mut dst, WAVE_HOST_MAX_IO_LEN)
     }
 
     fn write_from(addr: u64, src: [u8]) -> bool {
         if !host_has_subpage_flag() {
             return win32_rt_base.direct_write_from(addr, src)
         }
-        let n = src.len()
-        if n == 0u64 {
-            return true
-        }
-        if n > std.u32.MAX.to_u64() {
-            return false
-        }
-        let req = WaveHostReq.for_op(WAVE_OP_MEM_WRITE_SUBPAGE)
-        req.a0 = addr
-        req.a1 = n
-        let rep = WaveHostRep.zero()
-        let empty: [u8; 0] = []
-        let rc = host_call_bufs(mut req, mut rep, src, mut empty)
-        rc == WAVE_HOST_OK
+        wave_guest_write_chunked(addr, src, WAVE_HOST_MAX_IO_LEN)
     }
 
     fn read_cstr_z(addr: u64, unit_bytes: u64, max_units: u64) -> Option<Vec<u8>> {

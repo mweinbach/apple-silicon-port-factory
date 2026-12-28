@@ -80,6 +80,8 @@ def validate_spec(spec: dict) -> None:
                 raise ValueError(f"invalid/duplicate slot {slot!r} in {lpkg}")
             if "lease_service" in leaf and not isinstance(leaf["lease_service"], bool):
                 raise ValueError(f"{lpkg}: lease_service must be a boolean")
+            if not isinstance(leaf.get("needs_guest_io", False), bool):
+                raise ValueError(f"{lpkg}: needs_guest_io must be a boolean")
             seen_slots.add(slot)
     if len(seen_leaves) != spec["sharded_pkg_count"]:
         raise ValueError(

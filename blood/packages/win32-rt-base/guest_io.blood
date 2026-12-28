@@ -156,3 +156,220 @@ pub layer GuestIo.Direct: GuestIo needs { port_guest_mem.GuestMemSys } {
         direct_read_cstr_z(addr, unit_bytes, max_units)
     }
 }
+
+/// Chunk size used by `zero_io` (matches one logical Windows 4 KiB page).
+priv const GUEST_IO_ZERO_CHUNK: u64 = 4096u64
+
+priv fn guest_io_span_ok(addr: u64, len: u64) -> bool {
+    if len == 0u64 {
+        return true
+    }
+    if addr == 0u64 {
+        return false
+    }
+    (try std.u64.checked_add(addr, len)).is_ok()
+}
+
+/// Read one byte from `addr` via `GuestIo`. Returns `.None` on null or fault.
+pub fn rd_u8_io(addr: u64) -> Option<u8> needs { GuestIo } {
+    if addr == 0u64 {
+        return .None
+    }
+    let buf: [u8; 1] = [0u8; 1]
+    if !GuestIo.read_into(addr, mut buf) {
+        return .None
+    }
+    .Some(buf[0u64])
+}
+
+/// Read an unaligned little-endian `u16` from `addr` via `GuestIo`.
+pub fn rd_u16_io(addr: u64) -> Option<u16> needs { GuestIo } {
+    if !guest_io_span_ok(addr, 2u64) {
+        return .None
+    }
+    let buf: [u8; 2] = [0u8; 2]
+    if !GuestIo.read_into(addr, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u16_le(buf, 0u64))
+}
+
+/// Read an unaligned little-endian `u32` from `addr` via `GuestIo`.
+pub fn rd_u32_io(addr: u64) -> Option<u32> needs { GuestIo } {
+    if !guest_io_span_ok(addr, 4u64) {
+        return .None
+    }
+    let buf: [u8; 4] = [0u8; 4]
+    if !GuestIo.read_into(addr, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u32_le(buf, 0u64))
+}
+
+/// Read an unaligned little-endian `u64` from `addr` via `GuestIo`.
+pub fn rd_u64_io(addr: u64) -> Option<u64> needs { GuestIo } {
+    if !guest_io_span_ok(addr, 8u64) {
+        return .None
+    }
+    let buf: [u8; 8] = [0u8; 8]
+    if !GuestIo.read_into(addr, mut buf) {
+        return .None
+    }
+    .Some(std.bytes.load_u64_le(buf, 0u64))
+}
+
+/// Write one byte to `addr` via `GuestIo`. Returns `false` on null or fault.
+pub fn wr_u8_io(addr: u64, v: u8) -> bool needs { GuestIo } {
+    if addr == 0u64 {
+        return false
+    }
+    let buf: [u8; 1] = [v]
+    GuestIo.write_from(addr, buf)
+}
+
+/// Write an unaligned little-endian `u16` to `addr` via `GuestIo`.
+pub fn wr_u16_io(addr: u64, v: u16) -> bool needs { GuestIo } {
+    if !guest_io_span_ok(addr, 2u64) {
+        return false
+    }
+    let buf: [u8; 2] = [0u8; 2]
+    std.bytes.store_u16_le_slice(mut buf, 0u64, v)
+    GuestIo.write_from(addr, buf)
+}
+
+/// Write an unaligned little-endian `u32` to `addr` via `GuestIo`.
+pub fn wr_u32_io(addr: u64, v: u32) -> bool needs { GuestIo } {
+    if !guest_io_span_ok(addr, 4u64) {
+        return false
+    }
+    let buf: [u8; 4] = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut buf, 0u64, v)
+    GuestIo.write_from(addr, buf)
+}
+
+/// Write an unaligned little-endian `u64` to `addr` via `GuestIo`.
+pub fn wr_u64_io(addr: u64, v: u64) -> bool needs { GuestIo } {
+    if !guest_io_span_ok(addr, 8u64) {
+        return false
+    }
+    let buf: [u8; 8] = [0u8; 8]
+    std.bytes.store_u64_le_slice(mut buf, 0u64, v)
+    GuestIo.write_from(addr, buf)
+}
+
+/// Read `len` bytes from `addr` via `GuestIo`. Pre-probes spans larger than
+/// one 4 KiB page before allocating. Returns `.Some([])` when `len == 0`.
+pub fn read_bytes_io(addr: u64, len: u64) -> Option<Vec<u8>> needs { GuestIo } {
+    if len == 0u64 {
+        return .Some([])
+    }
+    if !guest_io_span_ok(addr, len) {
+        return .None
+    }
+    if len > GUEST_IO_PAGE_SIZE && !GuestIo.probe(addr, len, false) {
+        return .None
+    }
+    let out = Vec.zeroed_u8(len)
+    if !GuestIo.read_into(addr, mut out.view_of_mut()) {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Write `src` bytes to `addr` via `GuestIo`. Returns `true` when `src` is empty.
+pub fn write_bytes_io(addr: u64, src: [u8]) -> bool needs { GuestIo } {
+    let n = src.len()
+    if n == 0u64 {
+        return true
+    }
+    if !guest_io_span_ok(addr, n) {
+        return false
+    }
+    GuestIo.write_from(addr, src)
+}
+
+/// Zero `len` bytes starting at `addr` via `GuestIo` in 4 KiB chunks.
+///
+/// Pre-probes the full span writable before writing the first chunk so a
+/// straddling fault fails without partially zeroing earlier pages.
+pub fn zero_io(addr: u64, len: u64) -> bool needs { GuestIo } {
+    if len == 0u64 {
+        return true
+    }
+    if !guest_io_span_ok(addr, len) || !GuestIo.probe(addr, len, true) {
+        return false
+    }
+    let zeros: [u8; 4096] = [0u8; 4096]
+    let done: u64 = 0u64
+    while done < len {
+        let step = std.num.min(len - done, GUEST_IO_ZERO_CHUNK)
+        let .Ok(cur) = try std.u64.checked_add(addr, done) else {
+            return false
+        }
+        if !GuestIo.write_from(cur, zeros[0u64..step]) {
+            return false
+        }
+        done += step
+    }
+    true
+}
+
+/// Read a NUL-terminated narrow string at `addr` via `GuestIo.read_cstr_z`,
+/// inspecting at most `max_bytes` bytes including the terminator, and decode
+/// invalid UTF-8 sequences lossily.
+pub fn read_cstr_io(addr: u64, max_bytes: u64) -> Option<str> needs { GuestIo } {
+    if addr == 0u64 || max_bytes == 0u64 {
+        return .None
+    }
+    let .Some(raw) = GuestIo.read_cstr_z(addr, 1u64, max_bytes) else {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// Read a NUL-terminated UTF-16LE string at `addr` via `GuestIo.read_cstr_z`,
+/// inspecting at most `max_units` 16-bit code units including the terminator,
+/// and decode unpaired surrogates lossily.
+///
+/// Delegates to `GuestIo.read_cstr_z(addr, 2, max_units)`, whose contract
+/// stops at the first NUL and clamps reads to 4 KiB page boundaries so a
+/// trailing `PAGE_NOACCESS` sibling is never read.
+pub fn read_wstr_io(addr: u64, max_units: u64) -> Option<str> needs { GuestIo } {
+    if addr == 0u64 || max_units == 0u64 {
+        return .None
+    }
+    let .Some(raw) = GuestIo.read_cstr_z(addr, 2u64, max_units) else {
+        return .None
+    }
+    if (raw.len() & 1u64) != 0u64 {
+        return .None
+    }
+    (try utf16le_to_utf8_lossy(raw.view_of())).ok()
+}
+
+/// Write `text` as UTF-16LE plus a trailing `0x0000` NUL terminator at `addr`
+/// (`cap_units` 16-bit code units including the terminator) via `GuestIo`.
+///
+/// Returns `.Some(units)` (code units written excluding the terminator) on
+/// success, or `.None` on null address, overflow, insufficient capacity (writing
+/// nothing), or write fault.
+pub fn write_wstr_io(addr: u64, cap_units: u64, text: str) -> Option<u64> needs { GuestIo } {
+    let units = utf16_code_unit_len(text)
+    let .Ok(required) = try std.u64.checked_add(units, 1u64) else {
+        return .None
+    }
+    if addr == 0u64 || cap_units < required {
+        return .None
+    }
+    let .Ok(req_bytes) = try std.u64.checked_mul(required, 2u64) else {
+        return .None
+    }
+    if !guest_io_span_ok(addr, req_bytes) {
+        return .None
+    }
+    let encoded = utf8_to_utf16le_z(text)
+    if !GuestIo.write_from(addr, encoded.view_of()) {
+        return .None
+    }
+    .Some(units)
+}
