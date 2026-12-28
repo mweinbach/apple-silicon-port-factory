@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live-GPU tests for optional `D3d12ComState` UAV metadata tracking
+/// (`UavRecord`, `uav_track_enabled`, `set_uav_track_enabled`, `lookup_uav_record`,
+/// `uav_records_count`, `clear_uav_records`, and `.destroy()` cleanup).
+namespace win32_d3d12_com
+
+priv fn create_test_uav_tex2d(
+    mut st: D3d12ComState,
+    dev: u64,
+    scratch: u64,
+    rsp: u64,
+    width: u64,
+    height: u32,
+    format: u32,
+) -> u64 needs { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+    let hp_va = scratch + 0x40u64
+    let rd_va = scratch + 0x60u64
+    let iid_va = scratch + 0xA0u64
+    let out_va = scratch + 0xB0u64
+    write_heap_props(hp_va, d3d12_types.HEAP_TYPE_DEFAULT)
+    let desc = d3d12_types.ResourceDesc {
+        dimension: d3d12_types.DIM_TEXTURE2D
+        alignment: 0u64
+        width
+        height
+        depth_or_array_size: 1u16
+        mip_levels: 1u16
+        format
+        sample_count: 1u32
+        sample_quality: 0u32
+        layout: d3d12_resources.TEXTURE_LAYOUT_UNKNOWN
+        flags: 0x4u32 // ALLOW_UNORDERED_ACCESS
+    }
+    assert write_resource_desc(rd_va, desc)
+    assert iid_id3d12_resource().write_guest(iid_va)
+    set_stack_args(rsp, [0x8u64, 0u64, iid_va, out_va]) // STATE_UNORDERED_ACCESS
+    assert call_vtbl(mut st, dev, 27, hp_va, 0, rd_va, rsp) == S_OK.to_u64()
+    let res = port_guest_mem.GuestMemSys.rd_u64(out_va)
+    assert res != 0u64
+    res
+}
+
+test "uav_track_disabled_by_default_and_record_size" {
+    assert std.mem.size_of<UavRecord>() == 16u64
+    assert std.mem.size_of<UavRecord>() <= 64u64
+    provide { d3d12_resources.GpuSys, port_guest_mem.GuestMemSys } {
+        let st = D3d12ComState.new()?
+        assert !st.uav_track_enabled
+        assert st.uav_records_count() == 0u64
+        assert st.lookup_uav_record(0u64).is_none()
+        assert st.lookup_uav_record(0x1000u64).is_none()
+
+        let (base, len) = alloc_scratch(4u64)?
+        defer free_scratch(base, len)
+        let rsp = base + 0x200u64
+        let dev = create_test_device(mut st, base, rsp)
+        let inc = call_vtbl(mut st, dev, 15, 0, 0, 0, rsp)
+        assert inc > 0u64
+        let (_heap, cpu0) = create_test_desc_heap(mut st, dev, base + 0x400u64, rsp, 0u32, 8u32, 0u32)
+        let buf = create_test_uav_buffer(mut st, dev, base + 0x600u64, rsp, 256u64)
+        let vd = base + 0x800u64
+
+        // While tracking is disabled, CreateUnorderedAccessView inserts nothing.
+        port_guest_mem.GuestMemSys.zero(vd, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(vd, 42u32)       // DXGI_FORMAT_R32_UINT
+        port_guest_mem.GuestMemSys.wr_u32(vd + 4u64, 1u32) // UAV_DIM_BUFFER
+        port_guest_mem.GuestMemSys.wr_u32(vd + 16u64, 64u32)
+        set_stack_args(rsp, [cpu0])
+        let _ = call_vtbl(mut st, dev, 19, buf, 0, vd, rsp)
+        assert st.void_error_count == 0u64
+        assert st.uav_records_count() == 0u64
+        assert st.lookup_uav_record(cpu0).is_none()
+
+        // Enable tracking: typed buffer records gpu_va, width, and descriptor format.
+        st.set_uav_track_enabled(true)
+        assert st.uav_track_enabled
+        let buf_gpu_va = call_vtbl(mut st, buf, 11, 0, 0, 0, rsp)
+        assert buf_gpu_va != 0u64
+        let _ = call_vtbl(mut st, dev, 19, buf, 0, vd, rsp)
+        assert st.uav_records_count() == 1u64
+        assert st.lookup_uav_record(cpu0) == .Some(UavRecord {
+            gpu_va: buf_gpu_va
+            width: 256u32
+            dxgi_format: 42u32
+        })
+
+        // Structured buffer (format == 0 in desc and resource) still records gpu_va & width.
+        let cpu1 = cpu0 + inc
+        port_guest_mem.GuestMemSys.zero(vd, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(vd, 0u32)
+        port_guest_mem.GuestMemSys.wr_u32(vd + 4u64, 1u32) // UAV_DIM_BUFFER
+        port_guest_mem.GuestMemSys.wr_u32(vd + 16u64, 16u32)
+        port_guest_mem.GuestMemSys.wr_u32(vd + 20u64, 16u32)
+        set_stack_args(rsp, [cpu1])
+        let _ = call_vtbl(mut st, dev, 19, buf, 0, vd, rsp)
+        assert st.uav_records_count() == 2u64
+        assert st.lookup_uav_record(cpu1) == .Some(UavRecord {
+            gpu_va: buf_gpu_va
+            width: 256u32
+            dxgi_format: 0u32
+        })
+
+        // Concrete 2D texture with NULL desc uses the resource's DXGI format.
+        let tex = create_test_uav_tex2d(mut st, dev, base + 0x900u64, rsp, 64u64, 32u32, 28u32)
+        let cpu2 = cpu0 + inc * 2u64
+        set_stack_args(rsp, [cpu2])
+        let _ = call_vtbl(mut st, dev, 19, tex, 0, 0, rsp)
+        assert st.void_error_count == 0u64
+        assert st.lookup_uav_record(cpu2) == .Some(UavRecord {
+            gpu_va: 0u64
+            width: 64u32
+            dxgi_format: 28u32
+        })
+
+        // Typeless 2D texture (27) with explicit desc format (28) records the descriptor format.
+        let typeless = create_test_uav_tex2d(mut st, dev, base + 0xB00u64, rsp, 128u64, 64u32, 27u32)
+        let cpu3 = cpu0 + inc * 3u64
+        port_guest_mem.GuestMemSys.zero(vd, 40u64)
+        port_guest_mem.GuestMemSys.wr_u32(vd, 28u32)       // DXGI_FORMAT_R8G8B8A8_UNORM
+        port_guest_mem.GuestMemSys.wr_u32(vd + 4u64, 4u32) // UAV_DIM_TEXTURE2D
+        set_stack_args(rsp, [cpu3])
+        let _ = call_vtbl(mut st, dev, 19, typeless, 0, vd, rsp)
+        assert st.void_error_count == 0u64
+        assert st.lookup_uav_record(cpu3) == .Some(UavRecord {
+            gpu_va: 0u64
+            width: 128u32
+            dxgi_format: 28u32
+        })
+
+        // Failed CreateUnorderedAccessView (buffer with NULL desc) must not insert a record.
+        let cpu4 = cpu0 + inc * 4u64
+        set_stack_args(rsp, [cpu4])
+        let _ = call_vtbl(mut st, dev, 19, buf, 0, 0, rsp)
+        assert st.void_error_count == 1u64
+        assert st.lookup_uav_record(cpu4).is_none()
+
+        // Null UAV overwrites an existing slot with zeroed metadata.
+        set_stack_args(rsp, [cpu3])
+        let _ = call_vtbl(mut st, dev, 19, 0, 0, 0, rsp)
+        assert st.lookup_uav_record(cpu3) == .Some(UavRecord {
+            gpu_va: 0u64
+            width: 0u32
+            dxgi_format: 0u32
+        })
+        assert st.uav_records_count() == 4u64
+
+        // Disabling tracking preserves existing entries and stops capturing new ones.
+        st.set_uav_track_enabled(false)
+        assert !st.uav_track_enabled
+        assert st.uav_records_count() == 4u64
+        set_stack_args(rsp, [cpu4])
+        let _ = call_vtbl(mut st, dev, 19, tex, 0, 0, rsp)
+        assert st.lookup_uav_record(cpu4).is_none()
+
+        // Explicit clear empties the table without flipping the flag.
+        st.clear_uav_records()
+        assert st.uav_records_count() == 0u64
+        assert st.lookup_uav_record(cpu0).is_none()
+
+        // Re-enable, populate, and verify `.destroy()` clears both flag and records.
+        st.set_uav_track_enabled(true)
+        set_stack_args(rsp, [cpu4])
+        let _ = call_vtbl(mut st, dev, 19, tex, 0, 0, rsp)
+        assert st.uav_records_count() == 1u64
+        st.destroy()
+        assert !st.uav_track_enabled
+        assert st.uav_records_count() == 0u64
+        assert st.lookup_uav_record(cpu4).is_none()
+        // Re-enabling after destroy is a no-op.
+        st.set_uav_track_enabled(true)
+        assert !st.uav_track_enabled
+    }
+}

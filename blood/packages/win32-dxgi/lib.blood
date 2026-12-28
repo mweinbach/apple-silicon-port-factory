@@ -243,6 +243,40 @@ pub layer DxgiRemovalHook.Standalone: DxgiRemovalHook {
     fn set_process_device_removal_support_enabled() -> Option<u32> { .None }
 }
 
+/// Swapchain context passed to `DxgiPresentExtHook.before_present` (64 bytes, `Copy`).
+@derive(Copy, Default, Eq, Show)
+pub struct DxgiPresentInfo {
+    pub swapchain_id: u64 = 0u64
+    pub swapchain_va: u64 = 0u64
+    pub queue_va: u64 = 0u64
+    pub back_buffer_res_id: u64 = 0u64
+    pub back_buffer_index: u32 = 0u32
+    pub sync_interval: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub format: u32 = 0u32
+    pub refresh_hz: u32 = 60u32
+    pub sole_swapchain: bool = true
+}
+
+/// Optional additive pre-present host hook for evaluating queued multi-frame
+/// generation (MFG) interpolated frames and supplying an optional per-present
+/// `min_duration_override` in seconds, without altering existing `dispatch_va`
+/// or `dispatch_va_ext` `needs` sets.
+pub service DxgiPresentExtHook default DxgiPresentExtHook.None {
+    /// Invoked immediately before presenting a live swapchain (skipped for
+    /// `DXGI_PRESENT_TEST`, invalid arguments, stale handles, and removed
+    /// devices). Return `.Some(secs)` (finite, `> 0.0`) to pass `secs` to
+    /// `swapchain_present_with_min_duration`, or `.None` for default pacing.
+    fn before_present(info: DxgiPresentInfo) -> Option<f64>
+}
+
+/// Default fail-closed no-op layer for `DxgiPresentExtHook`.
+pub layer DxgiPresentExtHook.None: DxgiPresentExtHook {
+    fn before_present(_info: DxgiPresentInfo) -> Option<f64> { .None }
+}
+
 // ---------------------------------------------------------------------------
 // Adapter, output & display-mode descriptors
 // ---------------------------------------------------------------------------

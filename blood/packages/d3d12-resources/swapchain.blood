@@ -80,6 +80,12 @@ pub fn swapchain_layer_format(dxgi_fmt: u32) -> Option<u32> {
     }
 }
 
+/// Threshold above which an explicit `min_duration_override` enables
+/// `displaySyncEnabled` so CoreAnimation enforces FIFO pacing; smaller positive
+/// sentinels (such as `1e-6`) still invoke `Drawable.present_min_duration`
+/// without forcing display sync on.
+priv const MIN_DURATION_SYNC_THRESHOLD_SECS: f64 = 1.0e-4
+
 /// Minimum presentation duration in seconds for `Drawable.present_min_duration`
 /// when `sync_interval >= 2`. Returns `.None` for `sync_interval <= 1`.
 pub fn present_min_duration(sync_interval: u32, refresh_hz: u32) -> Option<f64> {
@@ -89,6 +95,33 @@ pub fn present_min_duration(sync_interval: u32, refresh_hz: u32) -> Option<f64> 
     let clamped = std.num.min(sync_interval, SWAPCHAIN_MAX_SYNC_INTERVAL).to_f64()
     let hz = std.num.max(refresh_hz, 1).to_f64()
     .Some(clamped / hz)
+}
+
+/// Resolve the effective `Drawable.present_min_duration` in seconds for a present.
+/// A finite, strictly positive `min_duration_override` takes precedence over
+/// `present_min_duration(sync_interval, refresh_hz)`; non-finite or `<= 0.0`
+/// overrides are ignored and fall back to the `sync_interval` calculation.
+pub fn resolve_present_min_duration(
+    sync_interval: u32,
+    refresh_hz: u32,
+    min_duration_override: Option<f64>,
+) -> Option<f64> {
+    if min_duration_override is .Some(d) {
+        if std.f64.is_finite(d) && d > 0.0 {
+            return .Some(d)
+        }
+    }
+    present_min_duration(sync_interval, refresh_hz)
+}
+
+priv fn present_wants_display_sync(sync_interval: u32, min_duration_override: Option<f64>) -> bool {
+    if sync_interval > 0 {
+        return true
+    }
+    if min_duration_override is .Some(d) {
+        return std.f64.is_finite(d) && d > MIN_DURATION_SYNC_THRESHOLD_SECS
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +214,7 @@ pub fn Swapchain.is_headless(sc: Swapchain) -> bool { sc.layer.is_none() }
 pub fn Swapchain.layer(sc: Swapchain) -> Option<port_metal4.MetalLayer> { sc.layer }
 pub fn Swapchain.current_back_buffer_index(sc: Swapchain) -> u32 { sc.current_index }
 pub fn Swapchain.present_count(sc: Swapchain) -> u64 { sc.present_count }
+pub fn Swapchain.display_sync(sc: Swapchain) -> bool { sc.display_sync }
 pub fn Swapchain.has_pending_drawable(sc: Swapchain) -> bool { sc.pending_drawable.is_some() }
 
 /// Return the `ResourceId` of back buffer `index`.
@@ -281,6 +315,18 @@ pub fn Swapchain.discard_pending_drawable(mut sc: Swapchain) needs { port_metal4
 /// Present the currently acquired drawable (if any) using `sync_interval` (`0..=4`)
 /// and advance `current_back_buffer_index`.
 pub fn Swapchain.present(mut sc: Swapchain, sync_interval: u32, flags: u32) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    sc.present_with_min_duration(sync_interval, flags, .None)?
+}
+
+/// Present the currently acquired drawable (if any) using `sync_interval` (`0..=4`)
+/// and an optional `min_duration_override` in seconds for `Drawable.present_min_duration`,
+/// advancing `current_back_buffer_index`.
+pub fn Swapchain.present_with_min_duration(
+    mut sc: Swapchain,
+    sync_interval: u32,
+    flags: u32,
+    min_duration_override: Option<f64>,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
     if sync_interval > SWAPCHAIN_MAX_SYNC_INTERVAL {
         fail .InvalidArg { message: "sync_interval $sync_interval must be in 0..=4" }
     }
@@ -296,7 +342,7 @@ pub fn Swapchain.present(mut sc: Swapchain, sync_interval: u32, flags: u32) need
         return
     }
     if sc.layer is .Some(l) {
-        let want_sync = sync_interval > 0
+        let want_sync = present_wants_display_sync(sync_interval, min_duration_override)
         if sc.display_sync != want_sync {
             let sync_i32 = if want_sync { 1 } else { 0 }
             try {
@@ -307,7 +353,7 @@ pub fn Swapchain.present(mut sc: Swapchain, sync_interval: u32, flags: u32) need
             sc.display_sync = want_sync
         }
         if std.mem.replace(mut sc.pending_drawable, .None) is .Some(ad) {
-            match present_min_duration(sync_interval, sc.refresh_hz) {
+            match resolve_present_min_duration(sync_interval, sc.refresh_hz, min_duration_override) {
                 .Some(secs) => ad.drawable.present_min_duration(secs)
                 .None => ad.drawable.present()
             }
@@ -317,4 +363,96 @@ pub fn Swapchain.present(mut sc: Swapchain, sync_interval: u32, flags: u32) need
     }
     sc.current_index = (sc.current_index + 1) % sc.buffer_count
     sc.present_count += 1
+}
+
+/// Present swapchain `id` with an optional per-present `Drawable.present_min_duration`
+/// override in seconds (`.None` preserves `D3d12Device.swapchain_present` behavior).
+pub fn D3d12Device.swapchain_present_with_min_duration(
+    mut dev: D3d12Device,
+    id: SwapchainId,
+    sync_interval: u32,
+    flags: u32,
+    min_duration_override: Option<f64>,
+) needs { port_metal4.Metal4Ffi } fails { D3d12Error } {
+    let _ = dev.core()?
+    let i = id.index.to_u64()
+    if id.generation == 0 || i >= dev.swapchains.slots.len() || dev.swapchains.slots[i].generation != id.generation {
+        fail .StaleHandle { kind: "SwapchainId", raw: id.to_raw() }
+    }
+    let .Some(sc) = std.mem.replace(mut dev.swapchains.slots[i].value, .None) else {
+        fail .StaleHandle { kind: "SwapchainId", raw: id.to_raw() }
+    }
+    let out = try sc.present_with_min_duration(sync_interval, flags, min_duration_override)
+    dev.swapchains.slots[i].value = .Some(move sc)
+    match out { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+test "resolve_present_min_duration and display_sync threshold" {
+    assert resolve_present_min_duration(0, 120, .None).is_none()
+    assert resolve_present_min_duration(1, 120, .None).is_none()
+    assert resolve_present_min_duration(2, 120, .None) is .Some(d2) && d2 > 0.016 && d2 < 0.017
+
+    // Positive finite override takes precedence even when sync_interval <= 1.
+    assert resolve_present_min_duration(0, 120, .Some(0.014)) == .Some(0.014)
+    assert resolve_present_min_duration(1, 60, .Some(1.0e-6)) == .Some(1.0e-6)
+    assert resolve_present_min_duration(2, 60, .Some(0.008)) == .Some(0.008)
+
+    // Non-positive or non-finite overrides fall back to sync_interval pacing.
+    assert resolve_present_min_duration(0, 60, .Some(0.0)).is_none()
+    assert resolve_present_min_duration(0, 60, .Some(-0.01)).is_none()
+    assert resolve_present_min_duration(0, 60, .Some(std.f64.NAN)).is_none()
+    assert resolve_present_min_duration(0, 60, .Some(std.f64.INFINITY)).is_none()
+    assert resolve_present_min_duration(0, 60, .Some(std.f64.NEG_INFINITY)).is_none()
+    assert resolve_present_min_duration(2, 120, .Some(0.0)) is .Some(fb) && fb > 0.016 && fb < 0.017
+    assert resolve_present_min_duration(2, 120, .Some(std.f64.NAN)) is .Some(fb2) && fb2 > 0.016 && fb2 < 0.017
+
+    // Display sync enables for sync_interval > 0 or finite override > 1e-4 (not the 1e-6 FIFO sentinel).
+    assert !present_wants_display_sync(0, .None)
+    assert present_wants_display_sync(1, .None)
+    assert present_wants_display_sync(0, .Some(0.014))
+    assert !present_wants_display_sync(0, .Some(1.0e-6))
+    assert !present_wants_display_sync(0, .Some(0.0))
+    assert !present_wants_display_sync(0, .Some(-1.0))
+    assert !present_wants_display_sync(0, .Some(std.f64.NAN))
+    assert !present_wants_display_sync(0, .Some(std.f64.INFINITY))
+    assert present_wants_display_sync(1, .Some(1.0e-6))
+}
+
+test "swapchain_present_with_min_duration headless and layered" {
+    provide { port_metal4.Metal4Ffi, port_guest_mem.GuestMemSys } {
+        let dev = D3d12Device.open()?
+        defer dev.destroy()
+
+        let hsc = dev.create_swapchain(.None, SwapchainDesc { width: 32, height: 16, format: 87, buffer_count: 2 })?
+        dev.swapchain_present_with_min_duration(hsc, 0, DXGI_PRESENT_TEST, .Some(0.014))?
+        assert dev.swapchain_current_back_buffer_index(hsc)? == 0
+        assert dev.get_swapchain(hsc)?.present_count() == 0
+        dev.swapchain_present_with_min_duration(hsc, 0, 0, .Some(0.014))?
+        assert dev.swapchain_current_back_buffer_index(hsc)? == 1
+        assert dev.get_swapchain(hsc)?.present_count() == 1
+        assert (try dev.swapchain_present_with_min_duration(hsc, 5, 0, .Some(0.014))).is_err()
+        assert (try dev.swapchain_present_with_min_duration(hsc, 0, DXGI_PRESENT_ALLOW_TEARING, .Some(0.014))).is_err()
+        dev.destroy_swapchain(hsc)?
+
+        let layer = port_metal4.MetalLayer.new()?
+        defer port_metal4.release(layer.handle())
+        let lsc = dev.create_swapchain(.Some(layer), SwapchainDesc { width: 64, height: 32, format: 87, buffer_count: 2 })?
+        // Paced override enables display_sync even when sync_interval == 0.
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 0, 0, .Some(0.014))?
+        assert dev.get_swapchain(lsc)?.display_sync()
+        assert dev.swapchain_current_back_buffer_index(lsc)? == 1
+
+        // Unpaced FIFO sentinel (1e-6) releases display_sync while honoring present_min_duration.
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 0, 0, .Some(1.0e-6))?
+        assert !dev.get_swapchain(lsc)?.display_sync()
+        assert dev.swapchain_current_back_buffer_index(lsc)? == 0
+
+        // Non-finite override falls back to sync_interval pacing cleanly.
+        let _ = dev.swapchain_acquire_next_drawable(lsc)?
+        dev.swapchain_present_with_min_duration(lsc, 2, 0, .Some(std.f64.NAN))?
+        assert dev.get_swapchain(lsc)?.display_sync()
+        dev.destroy_swapchain(lsc)?
+    }
 }

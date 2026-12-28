@@ -393,15 +393,79 @@ pub fn swapchain_get_device_ext(
     swapchain_get_device_core(mut st, this_va, riid_va, pp_device_va, true)
 }
 
-/// `IDXGISwapChain::Present` (slot 8).
-pub fn swapchain_present(
+priv fn count_live_swapchains(st: DxgiState) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..st.slots.len() {
+        if st.slots[i].entry is .Some(e) && e.payload.kind() == .SwapChain {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn present1_params_valid(p_params_va: u64) -> bool needs { port_guest_mem.GuestMemSys } {
+    if !guest_range_ok(p_params_va, DXGI_PRESENT_PARAMETERS_SIZE) || p_params_va == 0 {
+        return false
+    }
+    let dirty_count = port_guest_mem.GuestMemSys.rd_u32(p_params_va)
+    let dirty_ptr = port_guest_mem.GuestMemSys.rd_u64(p_params_va + 8)
+    !(dirty_count > 0 && dirty_ptr == 0)
+}
+
+priv fn run_before_present_hook(
+    dev: d3d12_resources.D3d12Device,
+    sc: SwapChainData,
+    this_va: u64,
+    sync_interval: u32,
+    flags: u32,
+    fallback_hz: u32,
+    sole_swapchain: bool,
+) -> Option<f64> needs { DxgiPresentExtHook } {
+    if sync_interval > d3d12_resources.SWAPCHAIN_MAX_SYNC_INTERVAL || (flags & DXGI_PRESENT_TEST) != 0u32 {
+        return .None
+    }
+    if (flags & d3d12_resources.DXGI_PRESENT_ALLOW_TEARING) != 0u32
+        && (sync_interval != 0u32 || (sc.desc.flags & d3d12_resources.SWAPCHAIN_FLAG_ALLOW_TEARING) == 0u32)
+    {
+        return .None
+    }
+    let .Ok(bb_idx) = try dev.swapchain_current_back_buffer_index(sc.sc_id) else {
+        return .None
+    }
+    let bb_res = match (try dev.swapchain_get_buffer(sc.sc_id, bb_idx)) {
+        .Ok(rid) => rid.to_raw()
+        .Err(_) => 0u64
+    }
+    let sc_hz = match (try dev.get_swapchain(sc.sc_id)) {
+        .Ok(sview) => sview.refresh_hz()
+        .Err(_) => fallback_hz
+    }
+    DxgiPresentExtHook.before_present(DxgiPresentInfo {
+        swapchain_id: sc.sc_id.to_raw()
+        swapchain_va: this_va
+        queue_va: sc.queue_va
+        back_buffer_res_id: bb_res
+        back_buffer_index: bb_idx
+        sync_interval
+        flags
+        width: sc.desc.width
+        height: sc.desc.height
+        format: sc.desc.format
+        refresh_hz: sc_hz
+        sole_swapchain
+    })
+}
+
+priv fn swapchain_present_core(
     mut st: DxgiState,
     mut dev: d3d12_resources.D3d12Device,
     this_va: u64,
     sync_interval: u32,
     flags: u32,
-) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
+    use_hook: bool,
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiPresentExtHook } {
     let .Some(h) = st.resolve_handle(this_va) else { return E_INVALIDARG }
+    let sole_swapchain = if use_hook { count_live_swapchains(st) <= 1u64 } else { true }
     let .Some(entry) = com_take_entry(mut st,h) else { return E_INVALIDARG }
     let hr: u32 = E_INVALIDARG
     let presented = false
@@ -415,7 +479,12 @@ pub fn swapchain_present(
             if dev.is_destroyed() || dev.device_removed_reason() != S_OK {
                 hr = DXGI_ERROR_DEVICE_REMOVED
             } else {
-                match (try dev.swapchain_present(sc.sc_id, sync_interval, flags)) {
+                let min_dur_override: Option<f64> = if use_hook {
+                    run_before_present_hook(dev, sc, this_va, sync_interval, flags, hz, sole_swapchain)
+                } else {
+                    .None
+                }
+                match (try dev.swapchain_present_with_min_duration(sc.sc_id, sync_interval, flags, min_dur_override)) {
                     .Ok(_) => {
                         hr = S_OK
                         if (flags & DXGI_PRESENT_TEST) == 0 {
@@ -453,6 +522,31 @@ pub fn swapchain_present(
     hr
 }
 
+/// `IDXGISwapChain::Present` (slot 8).
+pub fn swapchain_present(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    sync_interval: u32,
+    flags: u32,
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
+    provide { DxgiPresentExtHook.None } {
+        swapchain_present_core(mut st, mut dev, this_va, sync_interval, flags, false)
+    }
+}
+
+/// `IDXGISwapChain::Present` (slot 8) invoking `DxgiPresentExtHook.before_present`
+/// before presenting and forwarding any returned `min_duration_override`.
+pub fn swapchain_present_ext(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    sync_interval: u32,
+    flags: u32,
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiPresentExtHook } {
+    swapchain_present_core(mut st, mut dev, this_va, sync_interval, flags, true)
+}
+
 /// `IDXGISwapChain1::Present1` (slot 22).
 /// Validates `pPresentParameters != NULL` (and `pDirtyRects != NULL` when
 /// `DirtyRectsCount > 0`) per Microsoft Learn.
@@ -464,15 +558,55 @@ pub fn swapchain_present1(
     flags: u32,
     p_params_va: u64,
 ) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys } {
-    if !guest_range_ok(p_params_va, DXGI_PRESENT_PARAMETERS_SIZE) || p_params_va == 0 {
-        return DXGI_ERROR_INVALID_CALL
-    }
-    let dirty_count = port_guest_mem.GuestMemSys.rd_u32(p_params_va)
-    let dirty_ptr = port_guest_mem.GuestMemSys.rd_u64(p_params_va + 8)
-    if dirty_count > 0 && dirty_ptr == 0 {
+    if !present1_params_valid(p_params_va) {
         return DXGI_ERROR_INVALID_CALL
     }
     swapchain_present(mut st, mut dev, this_va, sync_interval, flags)
+}
+
+/// `IDXGISwapChain1::Present1` (slot 22) invoking `DxgiPresentExtHook.before_present`
+/// after parameter validation and forwarding any returned `min_duration_override`.
+pub fn swapchain_present1_ext(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    this_va: u64,
+    sync_interval: u32,
+    flags: u32,
+    p_params_va: u64,
+) -> u32 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiPresentExtHook } {
+    if !present1_params_valid(p_params_va) {
+        return DXGI_ERROR_INVALID_CALL
+    }
+    swapchain_present_core(mut st, mut dev, this_va, sync_interval, flags, true)
+}
+
+/// Additive dispatcher forwarding `IDXGISwapChain::Present` (slot 8) and
+/// `IDXGISwapChain1::Present1` (slot 22) to `DxgiPresentExtHook`, delegating
+/// all other thunk VAs to `dispatch_va`.
+pub fn dispatch_va_with_present(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    va: u64,
+    args: Win64Args,
+) -> Option<u64> needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook, DxgiPresentExtHook } {
+    if !st.is_dxgi_va(va) {
+        return .None
+    }
+    let method_id = (va - st.dispatch_base) / DISPATCH_STRIDE
+    if method_id >= METHOD_SWAPCHAIN_BASE && method_id < METHOD_PROXY_BASE {
+        let slot = method_id - METHOD_SWAPCHAIN_BASE
+        if slot == SC_PRESENT {
+            return .Some(swapchain_present_ext(
+                mut st, mut dev, args.rcx, args.u32(1), args.u32(2),
+            ).to_u64())
+        }
+        if slot == SC_PRESENT1 {
+            return .Some(swapchain_present1_ext(
+                mut st, mut dev, args.rcx, args.u32(1), args.u32(2), args.r9,
+            ).to_u64())
+        }
+    }
+    dispatch_va(mut st, mut dev, va, args)
 }
 
 /// `IDXGISwapChain::GetBuffer` (slot 9).

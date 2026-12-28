@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// Unit and live headless `D3d12Device` tests for `DxgiPresentExtHook`,
+/// `swapchain_present_ext`, `swapchain_present1_ext`, and `dispatch_va_with_present`.
+namespace win32_dxgi
+
+// Layout of the 72-byte guest-memory scratch record filled by `TestRecordPresentHook`:
+//   +0x00: call_count (u64)
+//   +0x08: swapchain_id (u64)
+//   +0x10: swapchain_va (u64)
+//   +0x18: queue_va (u64)
+//   +0x20: back_buffer_res_id (u64)
+//   +0x28: back_buffer_index (u32), sync_interval (u32)
+//   +0x30: flags (u32), width (u32)
+//   +0x38: height (u32), format (u32)
+//   +0x40: refresh_hz (u32), sole_swapchain (u32)
+priv layer TestRecordPresentHook(log_va: u64, ret_dur: Option<f64>): DxgiPresentExtHook needs { port_guest_mem.GuestMemSys } {
+    fn before_present(info: DxgiPresentInfo) -> Option<f64> {
+        let count = port_guest_mem.GuestMemSys.rd_u64(log_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va, count + 1u64)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 0x08u64, info.swapchain_id)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 0x10u64, info.swapchain_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 0x18u64, info.queue_va)
+        port_guest_mem.GuestMemSys.wr_u64(log_va + 0x20u64, info.back_buffer_res_id)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 0x28u64, info.back_buffer_index)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 0x2Cu64, info.sync_interval)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 0x30u64, info.flags)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 0x34u64, info.width)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 0x38u64, info.height)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 0x3Cu64, info.format)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 0x40u64, info.refresh_hz)
+        port_guest_mem.GuestMemSys.wr_u32(log_va + 0x44u64, if info.sole_swapchain { 1u32 } else { 0u32 })
+        ret_dur
+    }
+}
+
+priv fn create_test_swapchain(
+    mut st: DxgiState,
+    mut dev: d3d12_resources.D3d12Device,
+    fac: u64,
+    queue_va: u64,
+    hwnd: u64,
+    width: u32,
+    height: u32,
+    flags: u32,
+    scratch: u64,
+    rsp: u64,
+) -> u64 needs { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook, DxgiResourceHook } {
+    let desc_va = scratch
+    let out_va = scratch + 0x40u64
+    let desc = SwapChainDesc1 {
+        width
+        height
+        format: 87u32 // DXGI_FORMAT_B8G8R8A8_UNORM
+        sample_count: 1u32
+        buffer_count: 2u32
+        swap_effect: DXGI_SWAP_EFFECT_FLIP_DISCARD
+        flags
+    }
+    assert desc.write_guest(desc_va)
+    make_stack_args(rsp, [0u64, 0u64, out_va])
+    assert call_vtbl(mut st, mut dev, fac, FAC_CREATE_SWAP_CHAIN_FOR_HWND, queue_va, hwnd, desc_va, rsp) == S_OK.to_u64()
+    let .Some(sc) = read_guest_u64(out_va) else {
+        assert false
+        return 0u64
+    }
+    assert sc != 0u64
+    sc
+}
+
+test "dxgi_present_ext_hook_info_size_and_default_layer" {
+    assert std.mem.size_of<DxgiPresentInfo>() <= 64u64
+    provide { DxgiPresentExtHook.None } {
+        assert DxgiPresentExtHook.before_present(DxgiPresentInfo {}).is_none()
+    }
+}
+
+test "dxgi_present_ext_hook_invocation_and_backward_compat" {
+    provide { metal_core.GpuSys, port_guest_mem.GuestMemSys, DxgiSurfaceHook.Headless, DxgiResourceHook.Standalone } {
+        let dev = d3d12_resources.D3d12Device.open()?
+        defer dev.destroy()
+        let st = DxgiState.new(AdapterInfo.default_headless())?
+        defer st.destroy_with_device(mut dev)
+
+        let (mem, mem_len) = alloc_scratch(2u64)?
+        defer free_scratch(mem, mem_len)
+        let iid_va = mem + 0x10u64
+        let out_va = mem + 0x40u64
+        let log_va = mem + 0x100u64
+        let params_va = mem + 0x200u64
+        let rsp = mem + 0x800u64
+
+        assert iid_idxgi_factory2().write_guest(iid_va)
+        assert create_dxgi_factory2(mut st, 0u32, iid_va, out_va) == S_OK
+        let .Some(fac) = read_guest_u64(out_va) else { assert false; return }
+
+        let sc = create_test_swapchain(mut st, mut dev, fac, 0x2000u64, 0x3000u64, 320u32, 180u32, 0u32, mem + 0x300u64, rsp)
+        let .Some(sc_id) = st.swapchain_id(sc) else { assert false; return }
+        let bb0 = dev.swapchain_get_buffer(sc_id, 0u32)?.to_raw()
+        let bb1 = dev.swapchain_get_buffer(sc_id, 1u32)?.to_raw()
+
+        // Default swapchain_present & dispatch_va stay backward compatible and do not invoke the ext hook.
+        provide { TestRecordPresentHook(log_va, .Some(0.014)) } {
+            assert swapchain_present(mut st, mut dev, sc, 0u32, 0u32) == S_OK
+            assert dispatch_va(
+                mut st, mut dev, com_slot_va(.SwapChain, SC_PRESENT),
+                Win64Args.from_host_call(sc, 1u64, 0u64, 0u64, rsp),
+            ) == .Some(S_OK.to_u64())
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 0u64
+        assert dev.swapchain_current_back_buffer_index(sc_id)? == 0u32
+
+        // swapchain_present_ext with default DxgiPresentExtHook.None succeeds with zero behavior change.
+        provide { DxgiPresentExtHook.None } {
+            assert swapchain_present_ext(mut st, mut dev, sc, 0u32, 0u32) == S_OK
+        }
+        assert dev.swapchain_current_back_buffer_index(sc_id)? == 1u32
+
+        // dispatch_va_with_present invokes the hook for Present (slot 8) and passes full context.
+        provide { TestRecordPresentHook(log_va, .Some(0.014)) } {
+            // Non-present slot passes straight through without calling before_present.
+            assert dispatch_va_with_present(
+                mut st, mut dev, com_slot_va(.SwapChain, SC_GET_CURRENT_BACK_BUFFER_INDEX),
+                Win64Args.from_host_call(sc, 0u64, 0u64, 0u64, rsp),
+            ) == .Some(1u64)
+            assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 0u64
+
+            assert dispatch_va_with_present(
+                mut st, mut dev, com_slot_va(.SwapChain, SC_PRESENT),
+                Win64Args.from_host_call(sc, 0u64, 0u64, 0u64, rsp),
+            ) == .Some(S_OK.to_u64())
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 1u64
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x08u64) == sc_id.to_raw()
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x10u64) == sc
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x18u64) == 0x2000u64
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20u64) == bb1
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x28u64) == 1u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x2Cu64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x30u64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x34u64) == 320u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x38u64) == 180u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x3Cu64) == 87u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x40u64) == 60u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x44u64) == 1u32
+        assert dev.swapchain_current_back_buffer_index(sc_id)? == 0u32
+
+        // Creating a second swapchain flips sole_swapchain to false; Present1 (slot 22) passes bb0.
+        let sc2 = create_test_swapchain(mut st, mut dev, fac, 0x2000u64, 0x3001u64, 160u32, 90u32, 0u32, mem + 0x400u64, rsp)
+        port_guest_mem.GuestMemSys.zero(params_va, 32u64)
+        provide { TestRecordPresentHook(log_va, .Some(1.0e-6)) } {
+            assert dispatch_va_with_present(
+                mut st, mut dev, com_slot_va(.SwapChain, SC_PRESENT1),
+                Win64Args.from_host_call(sc, 2u64, 0u64, params_va, rsp),
+            ) == .Some(S_OK.to_u64())
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 2u64
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va + 0x20u64) == bb0
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x28u64) == 0u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x2Cu64) == 2u32
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x44u64) == 0u32
+
+        // Releasing sc2 restores sole_swapchain = true.
+        assert com_release(mut st, mut dev, sc2) == 0u32
+        provide { TestRecordPresentHook(log_va, .None) } {
+            assert swapchain_present_ext(mut st, mut dev, sc, 0u32, 0u32) == S_OK
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 3u64
+        assert port_guest_mem.GuestMemSys.rd_u32(log_va + 0x44u64) == 1u32
+
+        // Skipped for DXGI_PRESENT_TEST, sync_interval > 4, invalid tearing, invalid Present1 params, and bad handle.
+        provide { TestRecordPresentHook(log_va, .Some(0.014)) } {
+            assert swapchain_present_ext(mut st, mut dev, sc, 0u32, DXGI_PRESENT_TEST) == S_OK
+            assert swapchain_present_ext(mut st, mut dev, sc, 5u32, 0u32) == E_INVALIDARG
+            assert swapchain_present_ext(mut st, mut dev, sc, 0u32, d3d12_resources.DXGI_PRESENT_ALLOW_TEARING) == DXGI_ERROR_INVALID_CALL
+            assert swapchain_present1_ext(mut st, mut dev, sc, 0u32, 0u32, 0u64) == DXGI_ERROR_INVALID_CALL
+            port_guest_mem.GuestMemSys.wr_u32(params_va, 1u32)
+            port_guest_mem.GuestMemSys.wr_u64(params_va + 8u64, 0u64)
+            assert swapchain_present1_ext(mut st, mut dev, sc, 0u32, 0u32, params_va) == DXGI_ERROR_INVALID_CALL
+            assert swapchain_present_ext(mut st, mut dev, fac, 0u32, 0u32) == E_INVALIDARG
+            assert swapchain_present_ext(mut st, mut dev, 0u64, 0u32, 0u32) == E_INVALIDARG
+            assert dispatch_va_with_present(mut st, mut dev, 0x1234u64, Win64Args.from_host_call(sc, 0u64, 0u64, 0u64, rsp)).is_none()
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 3u64
+
+        // Non-finite / non-positive return overrides fall back cleanly and do not fail Present.
+        provide { TestRecordPresentHook(log_va, .Some(std.f64.NAN)) } {
+            assert swapchain_present_ext(mut st, mut dev, sc, 0u32, 0u32) == S_OK
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 4u64
+
+        // Skipped once the underlying device is marked removed.
+        dev.mark_device_removed(DXGI_ERROR_DEVICE_REMOVED)
+        provide { TestRecordPresentHook(log_va, .Some(0.014)) } {
+            assert swapchain_present_ext(mut st, mut dev, sc, 0u32, 0u32) == DXGI_ERROR_DEVICE_REMOVED
+        }
+        assert port_guest_mem.GuestMemSys.rd_u64(log_va) == 4u64
+
+        assert com_release(mut st, mut dev, sc) == 0u32
+        assert com_release(mut st, mut dev, fac) == 0u32
+    }
+}

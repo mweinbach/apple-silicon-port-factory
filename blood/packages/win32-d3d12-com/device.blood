@@ -1155,6 +1155,34 @@ pub fn device_create_srv(
     record_res_void(mut st, res)
 }
 
+priv fn record_uav_created(
+    mut st: D3d12ComState,
+    res_opt: Option<d3d12_resources.ResourceId>,
+    desc_opt: Option<d3d12_resources.UavDesc>,
+    dest_ptr: u64,
+) {
+    let (gpu_va, width, res_fmt): (u64, u32, u32) = match res_opt {
+        .Some(rid) => match st.backend.get_view(0) {
+            .Some(be) => match (try be.dev.get_resource(rid)) {
+                .Ok(rv) => {
+                    let d = rv.desc()
+                    let w = if d.width > std.u32.MAX.to_u64() { std.u32.MAX } else { d.width.to_u32() }
+                    (rv.gpu_virtual_address(), w, d.format)
+                }
+                .Err(_) => (0u64, 0u32, 0u32)
+            }
+            .None => (0u64, 0u32, 0u32)
+        }
+        .None => (0u64, 0u32, 0u32)
+    }
+    let desc_fmt: u32 = match desc_opt {
+        .Some(d) => d.format
+        .None => 0u32
+    }
+    let dxgi_format: u32 = if desc_fmt != 0u32 { desc_fmt } else { res_fmt }
+    insert_uav_record(mut st, dest_ptr, UavRecord { gpu_va, width, dxgi_format })
+}
+
 /// `ID3D12Device::CreateUnorderedAccessView` (slot 19).
 pub fn device_create_uav(
     mut st: D3d12ComState,
@@ -1182,6 +1210,9 @@ pub fn device_create_uav(
         let res = try be.dev.create_uav(res_opt, ctr_opt, desc_opt, d3d12_resources.CpuDescriptorHandle { ptr: dest_ptr })
         res
     }) else { return }
+    if st.uav_track_enabled && res.is_ok() {
+        record_uav_created(mut st, res_opt, desc_opt, dest_ptr)
+    }
     if st.trace_enabled { trace_emit_uav(mut st, res_va, counter_va, desc_va, dest_ptr) }
     record_res_void(mut st, res)
 }

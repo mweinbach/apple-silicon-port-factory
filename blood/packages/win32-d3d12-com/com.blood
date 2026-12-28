@@ -679,6 +679,19 @@ pub fn VtableAddresses.for_kind(v: VtableAddresses, kind: ComKind) -> u64 {
     }
 }
 
+/// Maximum number of tracked UAV records retained concurrently before rolling
+/// over (matches Rust `nvapi64::note_uav_created`).
+priv const MAX_UAV_RECORDS: u64 = 16_384u64
+
+/// Tracked UAV metadata recorded inside `CreateUnorderedAccessView` when
+/// `D3d12ComState.uav_track_enabled` is `true` (16 bytes, `Copy`).
+@derive(Copy, Default, Eq, Hash, Show)
+pub struct UavRecord {
+    pub gpu_va: u64 = 0u64
+    pub width: u32 = 0u32
+    pub dxgi_format: u32 = 0u32
+}
+
 /// Owned D3D12 execution backend created on `D3D12CreateDevice` (or supplied
 /// via `D3d12ComState.new_with_backend`).
 pub struct D3d12Backend {
@@ -749,6 +762,11 @@ pub struct D3d12ComState {
     pub trace_enabled: bool = false
     /// Active binary trace recorder (`None` when `trace_enabled == false`).
     pub trace: Option<D3d12TraceRecorder> = .None
+    /// Single-branch fast gate for UAV metadata tracking during scoped NGX host
+    /// calls (off by default; zero overhead when `false`).
+    pub uav_track_enabled: bool = false
+    /// Tracked UAV metadata keyed by CPU descriptor handle (empty when idle).
+    pub uav_records: Map<u64, UavRecord> = Map.new()
     /// Lazily initialized staged GPU copy uploader used by DirectStorage copy hooks.
     pub dstorage_uploader: d3d12_cmdlist.CopyUploader = d3d12_cmdlist.CopyUploader.new()
     /// 0-or-1-element heap-backed slot holding the active `D3d12Backend` so hot
@@ -1050,6 +1068,8 @@ pub fn D3d12ComState.new_at(
         layers: LayerRegistry.new()
         trace_enabled: false
         trace: .None
+        uav_track_enabled: false
+        uav_records: Map.new()
         backend: []
     }
 }
@@ -1203,11 +1223,49 @@ priv fn maybe_destroy_owned_backend(mut st: D3d12ComState) needs { d3d12_resourc
         st.pending_rt_faults = []
         st.queue_ext_waits = []
         st.removal_diagnostic_msg = ""
+        st.uav_records = Map.new()
         st.rt_accels.destroy(be.dev)
         st.rt_faults.destroy(be.dev)
         st.dstorage_uploader.clear_detached()
         destroy_backend(move be)
     }
+}
+
+/// Enable or disable recording UAV metadata inside `CreateUnorderedAccessView`.
+/// Disabling preserves already-recorded entries until `clear_uav_records` or `destroy`.
+pub fn D3d12ComState.set_uav_track_enabled(mut st: D3d12ComState, enabled: bool) {
+    if st.destroyed {
+        return
+    }
+    st.uav_track_enabled = enabled
+}
+
+/// Look up tracked UAV metadata for CPU descriptor handle `cpu_handle`.
+pub fn D3d12ComState.lookup_uav_record(st: D3d12ComState, cpu_handle: u64) -> Option<UavRecord> {
+    if cpu_handle == 0u64 {
+        return .None
+    }
+    st.uav_records.lookup(cpu_handle)
+}
+
+/// Remove all tracked UAV metadata entries.
+pub fn D3d12ComState.clear_uav_records(mut st: D3d12ComState) {
+    st.uav_records = Map.new()
+}
+
+/// Return the number of tracked UAV metadata entries currently stored.
+pub fn D3d12ComState.uav_records_count(st: D3d12ComState) -> u64 {
+    st.uav_records.len()
+}
+
+priv fn insert_uav_record(mut st: D3d12ComState, cpu_handle: u64, rec: UavRecord) {
+    if cpu_handle == 0u64 {
+        return
+    }
+    if !st.uav_records.contains(cpu_handle) && st.uav_records.len() >= MAX_UAV_RECORDS {
+        st.uav_records = Map.new()
+    }
+    st.uav_records.insert(cpu_handle, rec)
 }
 
 /// Return the first diagnostic message recorded when the active device was removed.
@@ -2170,6 +2228,8 @@ pub fn D3d12ComState.destroy(
     }
     st.destroyed = true
     st.disable_trace()
+    st.uav_track_enabled = false
+    st.uav_records = Map.new()
     st.pending_pso_rs = Map.new()
     st.fence_poll.reset_all()
     st.layers.clear()
