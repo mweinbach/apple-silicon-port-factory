@@ -544,6 +544,7 @@ pub fn Import.constants(mut r: Import, block: StreamBlock) fails { DxilParseErro
 
 priv fn import_functions(mut r: Import, module: StreamBlock) fails { DxilParseError } {
     let version: Option<u64> = .None
+    let appending: Vec<u64> = []
     for rec in module.records {
         let code = rec.code
         let len = rec.data.len()
@@ -560,10 +561,13 @@ priv fn import_functions(mut r: Import, module: StreamBlock) fails { DxilParseEr
             }
         } else if code == 7u64 {
             let gid = r.value_types.len()
-            try {
+            let is_appending = try {
                 import_global(mut r, rec.data)?
             } catch {
                 e => fail e.at("global %$gid")
+            }
+            if is_appending {
+                appending.push(gid)
             }
         } else if (code >= 2u64 && code <= 6u64) || (code >= 11u64 && code <= 13u64) {
             // target, data layout, section/GC names, attributes, VST offset
@@ -610,6 +614,12 @@ priv fn import_functions(mut r: Import, module: StreamBlock) fails { DxilParseEr
             }
         } else {
             fail .Invalid("bad module symbol")
+        }
+    }
+    for gid in appending {
+        let is_ctors = if r.ir.values[gid].data is .External(n) { n == "llvm.global_ctors" } else { false }
+        if !is_ctors {
+            fail .Unsupported("global %$gid: appending linkage is only supported for llvm.global_ctors")
         }
     }
     if r.definitions.is_empty() {

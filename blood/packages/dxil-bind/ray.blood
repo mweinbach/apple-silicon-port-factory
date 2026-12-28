@@ -97,13 +97,24 @@ priv fn ray_stage_from_kind(kind: dxbc_core.ProgramKind) -> dxil_ray.RayStageKin
 }
 
 /// Build a covering global `RootSignatureDesc` for all resources referenced by
-/// any export in `lib` (for standalone library compilation without an explicit RS).
+/// any export in `lib` (including SM 6.6 direct-heap flags when used by exports,
+/// for standalone library compilation without an explicit RS).
 pub fn covering_library_root_signature(
     lib: dxil_parse.DecodedLibrary,
 ) -> dxbc_core.RootSignatureDesc {
     let bindings: Vec<dxbc_core.CoveringBinding> = []
     let seen: Set<(u32, u32, u32)> = Set.new()
+    let heap_flags: u32 = 0u32
     for exp in lib.exports {
+        if exp.profile_minor >= 6u8 {
+            let sflags = exp.shader_flags | exp.ir.shader_flags
+            if (sflags & SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP) != 0u64 {
+                heap_flags |= dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            }
+            if (sflags & SHADER_FLAG_SAMPLER_DESCRIPTOR_HEAP) != 0u64 {
+                heap_flags |= dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+            }
+        }
         for r in exp.ir.resources {
             if !seen.insert((r.class.to_raw(), r.space, r.register)) {
                 continue
@@ -129,7 +140,9 @@ pub fn covering_library_root_signature(
             })
         }
     }
-    dxbc_core.RootSignatureDesc.covering_bindings(bindings)
+    let desc = dxbc_core.RootSignatureDesc.covering_bindings(bindings)
+    desc.flags |= heap_flags
+    desc
 }
 
 /// Validate a DXR `RS_LOCAL_ROOT_SIGNATURE` (`0x80`) descriptor and compute its
@@ -232,8 +245,8 @@ pub fn plan_library_export(
         let binding = matches[0].1
         let flags = matches[0].2
         let count = matches[0].3
-        if r.kind is .TypedBuffer { .. } {
-            fail .Unsupported("typed buffer in linked ray stage")
+        if is_local && (r.kind is .TypedBuffer { .. }) {
+            fail .Unsupported("local typed buffer in linked ray stage")
         }
         if is_local && r.kind == .AccelerationStructure {
             fail .Unsupported("local acceleration structures require live TLAS validation")

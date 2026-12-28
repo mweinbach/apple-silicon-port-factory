@@ -257,7 +257,11 @@ priv fn library_entry_meta(
     f: dxbc_core.LibraryFunction,
 ) -> (u64, u64, u64) fails { DxilParseError } {
     md.profile(ir, profile)?
-    let extra_feat = f.features & (~0x10090Cu64)
+    let known_feat: u64 = 0x10090Cu64
+    if profile.minor >= 6u8 {
+        known_feat |= 1u64 << 25
+    }
+    let extra_feat = f.features & (~known_feat)
     if extra_feat != 0u64 {
         fail .Unsupported("ray feature bits ${fmt_hex(extra_feat)}")
     }
@@ -294,6 +298,9 @@ priv fn library_entry_meta(
                 | (1u64 << 23)
                 | (1u64 << 25)
                 | (1u64 << 33)
+            if profile.minor >= 6u8 {
+                known |= ARRAYS_SHADER_FLAGS
+            }
             let extra = flags & (~known)
             if extra != 0u64 {
                 fail .Unsupported("library shader flags ${fmt_hex(extra)}")

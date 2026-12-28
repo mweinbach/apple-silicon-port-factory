@@ -1,0 +1,439 @@
+namespace dxil_parse
+
+// Wave 29 Slice S3 unit tests covering SM 6.6 `lib_6_*` front-end blockers:
+// 1. Empty `llvm.global_ctors` (`AppendingLinkage` = 2) in library `AS0`.
+// 2. Mutable extern `hostlayout.*` cbuffer globals in library `AS0` (`ty = .Other`).
+// 3. SM 6.6+ gating of RDAT feature bit `1 << 25` and `dx.entryPoints` flags `(1 << 30) | (1 << 31)`.
+// 4. Empty `lib_6_6` (`0` functions, `0` globals, `RDAT` lacking part 4) exact error reporting.
+
+priv fn w29_str_words(s: str) -> Vec<u64> {
+    let raw: [u8] = s
+    let out: Vec<u64> = Vec.with_capacity(raw.len())
+    for b in raw {
+        out.push(b.to_u64())
+    }
+    out
+}
+
+priv fn w29_vst_entry(id: u64, name: str) -> StreamRecord {
+    let data: Vec<u64> = Vec.with_capacity(1u64 + name.len())
+    data.push(id)
+    for w in w29_str_words(name) {
+        data.push(w)
+    }
+    StreamRecord { code: 1u64, data }
+}
+
+priv fn w29_make_lib_module(
+    elem_ty_rec: StreamRecord,
+    elem_struct_name: Option<str>,
+    global_fields: Vec<u64>,
+    global_name: Option<str>,
+    with_zero_init: bool,
+    global_space: u32,
+) -> StreamBlock {
+    // Type IDs:
+    // 0: void
+    // 1: i32
+    // 2: void()
+    // 3: elem (possibly identified struct preceded by STRUCT_NAME record 19)
+    // 4: ptr(elem, global_space)
+    let type_recs: Vec<StreamRecord> = [
+        StreamRecord { code: 1u64, data: [5u64] }
+        StreamRecord { code: 2u64, data: [] }
+        StreamRecord { code: 7u64, data: [32u64] }
+        StreamRecord { code: 21u64, data: [0u64, 0u64] }
+    ]
+    if elem_struct_name is .Some(sn) {
+        type_recs.push(StreamRecord { code: 19u64, data: w29_str_words(sn) })
+    }
+    type_recs.push(elem_ty_rec.clone())
+    type_recs.push(StreamRecord { code: 8u64, data: [3u64, global_space.to_u64()] })
+
+    let vst_recs: Vec<StreamRecord> = []
+    if global_name is .Some(gn) {
+        vst_recs.push(w29_vst_entry(0u64, gn))
+    }
+    vst_recs.push(w29_vst_entry(1u64, "RayEntry"))
+
+    let children: Vec<ChildBlock> = [
+        ChildBlock { id: llvm_bitcode.TYPE_BLOCK_NEW, block: StreamBlock { records: type_recs, children: [] } }
+        ChildBlock { id: llvm_bitcode.VALUE_SYMTAB_BLOCK, block: StreamBlock { records: vst_recs, children: [] } }
+        ChildBlock { id: llvm_bitcode.FUNCTION_BLOCK, block: StreamBlock.empty() }
+    ]
+    if with_zero_init {
+        children.push(ChildBlock {
+            id: llvm_bitcode.CONSTANTS_BLOCK
+            block: StreamBlock {
+                records: [
+                    StreamRecord { code: 1u64, data: [3u64] }
+                    StreamRecord { code: 2u64, data: [] }
+                ]
+                children: []
+            }
+        })
+    }
+    let dl_words = w29_str_words(
+        "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+    )
+    StreamBlock {
+        records: [
+            StreamRecord { code: 1u64, data: [1u64] }
+            StreamRecord { code: 3u64, data: dl_words }
+            StreamRecord { code: 7u64, data: global_fields.clone() }
+            StreamRecord { code: 8u64, data: [2u64, 0u64, 0u64] }
+        ]
+        children
+    }
+}
+
+priv fn w29_make_entry_meta(
+    minor: u8,
+    features: u64,
+    shader_flags: u64,
+) -> (dxbc_core.ProgramInfo, dxbc_core.LibraryFunction, Shader, Metadata) {
+    let profile = dxbc_core.ProgramInfo {
+        kind: .Library
+        major: 6u8
+        minor
+        dxil_version: 0x100u32 | minor.to_u32()
+    }
+    let func = dxbc_core.LibraryFunction {
+        name: "RayGen"
+        unmangled_name: "RayGen"
+        kind: .RayGeneration
+        payload_size: 0u32
+        attribute_size: 0u32
+        features
+        min_shader_target: 0x0006_0060u32 | minor.to_u32()
+    }
+    let ir = Shader.new()
+    ir.values.push(Value { ty: .Other, data: .Function("RayGen") })      // %0
+    ir.values.push(Value { ty: UINT, data: .Bits(6u64) })                // %1 = major 6
+    ir.values.push(Value { ty: UINT, data: .Bits(minor.to_u64()) })      // %2 = minor
+    ir.values.push(Value { ty: UINT, data: .Bits(1u64) })                // %3 = dxil major 1
+    ir.values.push(Value { ty: UINT, data: .Bits(0u64) })                // %4 = prop tag 0 (flags)
+    ir.values.push(Value { ty: UINT, data: .Bits(8u64) })                // %5 = prop tag 8 (kind)
+    ir.values.push(Value { ty: UINT, data: .Bits(7u64) })                // %6 = RayGeneration (7)
+    ir.values.push(Value { ty: ULONG, data: .Bits(shader_flags) })       // %7 = shader_flags
+    let names: Map<str, Vec<u64>> = Map.new()
+    names.insert("dx.shaderModel", [10u64]) // node 11 (1-based)
+    names.insert("dx.version", [11u64])     // node 12
+    names.insert("dx.entryPoints", [13u64]) // node 14
+    let md = Metadata {
+        nodes: [
+            StreamRecord { code: MD_STRING, data: w29_str_words("lib") }     // 1
+            StreamRecord { code: MD_STRING, data: w29_str_words("RayGen") }  // 2
+            StreamRecord { code: MD_VALUE, data: [0u64, 0u64] }              // 3: %0
+            StreamRecord { code: MD_VALUE, data: [0u64, 1u64] }              // 4: 6
+            StreamRecord { code: MD_VALUE, data: [0u64, 2u64] }              // 5: minor
+            StreamRecord { code: MD_VALUE, data: [0u64, 3u64] }              // 6: 1
+            StreamRecord { code: MD_VALUE, data: [0u64, 4u64] }              // 7: 0
+            StreamRecord { code: MD_VALUE, data: [0u64, 5u64] }              // 8: 8
+            StreamRecord { code: MD_VALUE, data: [0u64, 6u64] }              // 9: 7
+            StreamRecord { code: MD_VALUE, data: [0u64, 7u64] }              // 10: shader_flags
+            StreamRecord { code: MD_NODE, data: [1u64, 4u64, 5u64] }         // 11: {"lib", 6, minor}
+            StreamRecord { code: MD_NODE, data: [6u64, 5u64] }               // 12: {1, minor}
+            StreamRecord { code: MD_NODE, data: [7u64, 10u64, 8u64, 9u64] }  // 13: {0, flags, 8, 7}
+            StreamRecord { code: MD_NODE, data: [3u64, 2u64, 0u64, 0u64, 13u64] } // 14: entry row
+        ]
+        names
+    }
+    (profile, func, ir, md)
+}
+
+priv fn w29_build_empty_lib_container(with_paq: bool) -> Vec<u8> fails { DxilParseError } {
+    let w = llvm_bitcode.W.with_magic()
+    let bc_res = try {
+        let m = w.enter(2u32, llvm_bitcode.MODULE_BLOCK, 3u32)?
+        w.unabbrev(3u32, 1u64, [1u64])? // MODULE_CODE_VERSION = 1
+        let tb = w.enter(3u32, llvm_bitcode.TYPE_BLOCK_NEW, 4u32)?
+        w.unabbrev(4u32, 1u64, [1u64])? // NUMENTRY = 1
+        w.unabbrev(4u32, 2u64, [])?     // void
+        w.end(4u32, tb)?
+        if with_paq {
+            let mb = w.enter(3u32, llvm_bitcode.METADATA_BLOCK, 4u32)?
+            w.unabbrev(4u32, MD_NODE, [])?
+            w.unabbrev(4u32, MD_NAME, w29_str_words("dx.dxrPayloadAnnotations"))?
+            w.unabbrev(4u32, MD_NAMED_NODE, [0u64])?
+            w.end(4u32, mb)?
+        }
+        w.end(3u32, m)?
+    }
+    let .Ok(_) = bc_res else {
+        fail .Invalid("failed to encode synthetic bitcode")
+    }
+    let bc = w.out
+    while (bc.len() & 3u64) != 0u64 {
+        bc.push(0u8)
+    }
+    let dxil = Vec.with_capacity<u8>(24u64 + bc.len())
+    dxil.push_u32_le(0x0006_0066u32) // ProgramKind.Library (6), SM 6.6
+    dxil.push_u32_le(((24u64 + bc.len()) / 4u64).to_u32())
+    dxil.push_bytes(b"DXIL")
+    dxil.push_u32_le(0x0000_0106u32) // DXIL 1.6
+    dxil.push_u32_le(16u32)
+    dxil.push_u32_le(bc.len().to_u32())
+    dxil.push_bytes(bc)
+
+    // Exact 24-byte RDAT v0x10 with only an empty part 1 (StringTable) and no part 4.
+    let rdat: Vec<u8> = [
+        0x10u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x0cu8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x04u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let sfi0: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    try {
+        dxbc_core.build_container([
+            dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_SFI0, data: sfi0 }
+            dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_RDAT, data: rdat }
+            dxbc_core.PartSlice { fourcc: dxbc_core.FOURCC_DXIL, data: dxil }
+        ])?
+    } catch {
+        e => fail .Invalid(e.message())
+    }
+}
+
+test "library appending global accepts only empty AS0 llvm.global_ctors" {
+    let empty_arr = StreamRecord { code: 11u64, data: [0u64, 1u64] } // [0 x i32]
+    // Implicit pointer type (ty=4, flags=0), init=3 (1-based ref to %2 zeroinitializer), link=2.
+    let ok_mod = w29_make_lib_module(
+        empty_arr,
+        .None,
+        [4u64, 0u64, 3u64, 2u64, 0u64, 0u64],
+        .Some("llvm.global_ctors"),
+        true,
+        ADDR_SPACE_PRIVATE,
+    )
+    let ok_imp = Import.library(ok_mod)?
+    assert ok_imp.ir.values[0].ty == .Other
+    assert ok_imp.ir.values[0].data == .External("llvm.global_ctors")
+    assert ok_imp.ir.globals.len() == 0u64
+
+    // Explicit element type encoding (ty=3, flags=2), init=0, link=2.
+    let ok_explicit = w29_make_lib_module(
+        empty_arr,
+        .None,
+        [3u64, 2u64, 0u64, 2u64, 0u64, 0u64],
+        .Some("llvm.global_ctors"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    let ok_exp_imp = Import.library(ok_explicit)?
+    assert ok_exp_imp.ir.values[0].ty == .Other
+    assert ok_exp_imp.ir.values[0].data == .External("llvm.global_ctors")
+
+    // Non-library modules reject even empty AS0 llvm.global_ctors.
+    assert (try Import.open(ok_mod, .Stage)) is .Err(.Unsupported(_))
+    assert (try Import.open(ok_mod, .Compute)) is .Err(.Unsupported(_))
+
+    // Non-empty [1 x i32] appending global is rejected.
+    let non_empty_mod = w29_make_lib_module(
+        StreamRecord { code: 11u64, data: [1u64, 1u64] },
+        .None,
+        [4u64, 0u64, 0u64, 2u64, 0u64, 0u64],
+        .Some("llvm.global_ctors"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(non_empty_mod)) is .Err(.Unsupported(_))
+
+    // Empty appending global with a different VST name is rejected.
+    let wrong_name_mod = w29_make_lib_module(
+        empty_arr,
+        .None,
+        [4u64, 0u64, 0u64, 2u64, 0u64, 0u64],
+        .Some("llvm.global_dtors"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(wrong_name_mod)) is .Err(.Unsupported(_))
+
+    // Unnamed empty appending global is rejected.
+    let unnamed_mod = w29_make_lib_module(
+        empty_arr,
+        .None,
+        [4u64, 0u64, 0u64, 2u64, 0u64, 0u64],
+        .None,
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(unnamed_mod)) is .Err(.Unsupported(_))
+
+    // Empty appending global in AS3 (threadgroup) is rejected.
+    let shared_mod = w29_make_lib_module(
+        empty_arr,
+        .None,
+        [4u64, 0u64, 0u64, 2u64, 0u64, 0u64],
+        .Some("llvm.global_ctors"),
+        false,
+        ADDR_SPACE_SHARED,
+    )
+    assert (try Import.library(shared_mod)) is .Err(.Unsupported(_))
+
+    // Non-array appending global in AS0 is rejected.
+    let scalar_mod = w29_make_lib_module(
+        StreamRecord { code: 7u64, data: [32u64] },
+        .None,
+        [4u64, 0u64, 0u64, 2u64, 0u64, 0u64],
+        .Some("llvm.global_ctors"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(scalar_mod)) is .Err(.Unsupported(_))
+}
+
+test "library mutable extern AS0 global accepts only hostlayout structs" {
+    let struct_rec = StreamRecord { code: 20u64, data: [0u64, 1u64] } // named { i32 }
+    // Accepted: library, AS0, !is_const (flags=0), init=0, link=0, "hostlayout.*".
+    let hl_mod = w29_make_lib_module(
+        struct_rec,
+        .Some("hostlayout.GlobalViewportCBuffer_legacy"),
+        [4u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        .Some("GlobalViewportCBuffer_legacy"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    let hl_imp = Import.library(hl_mod)?
+    assert hl_imp.ir.values[0].ty == .Other
+    assert hl_imp.ir.values[0].data == .External("GlobalViewportCBuffer_legacy")
+    assert hl_imp.ir.globals.len() == 0u64
+
+    // Accidental direct IR load/store on the `.Other` hostlayout global fails verification.
+    let load_ir = hl_imp.ir.clone()
+    load_ir.threads = [1u32, 1u32, 1u32]
+    let loaded = load_ir.values.len()
+    load_ir.values.push(Value { ty: UINT, data: .Result })
+    load_ir.blocks.push(Block {
+        code: [Inst { loc: Location { block: 0u64, instruction: 0u64 }, result: .Some(loaded), op: .Memory(.Load), args: [0u64] }]
+        exit: .Return
+    })
+    assert (try verify_ordinary(load_ir, .None)) is .Err(.Invalid(_))
+
+    let store_ir = hl_imp.ir
+    store_ir.threads = [1u32, 1u32, 1u32]
+    let val = store_ir.values.len()
+    store_ir.values.push(Value { ty: UINT, data: .Bits(1u64) })
+    store_ir.blocks.push(Block {
+        code: [Inst { loc: Location { block: 0u64, instruction: 0u64 }, result: .None, op: .Memory(.Store), args: [0u64, val] }]
+        exit: .Return
+    })
+    assert (try verify_ordinary(store_ir, .None)) is .Err(.Invalid(_))
+
+    // Rejected in non-library modules.
+    assert (try Import.open(hl_mod, .Stage)) is .Err(.Unsupported(_))
+    assert (try Import.open(hl_mod, .Compute)) is .Err(.Unsupported(_))
+
+    // Rejected for non-`hostlayout.` struct name in library.
+    let non_hl_mod = w29_make_lib_module(
+        struct_rec,
+        .Some("struct.MutableState"),
+        [4u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        .Some("g_state"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(non_hl_mod)) is .Err(.Unsupported(_))
+
+    // Rejected for non-prefix match ("my_hostlayout.*").
+    let bad_prefix_mod = w29_make_lib_module(
+        struct_rec,
+        .Some("my_hostlayout.Foo"),
+        [4u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        .Some("g_foo"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(bad_prefix_mod)) is .Err(.Unsupported(_))
+
+    // Rejected for mutable AS0 scalar in library.
+    let scalar_mod = w29_make_lib_module(
+        StreamRecord { code: 7u64, data: [32u64] },
+        .None,
+        [4u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        .Some("g_scalar"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(scalar_mod)) is .Err(.Unsupported(_))
+
+    // Rejected for `hostlayout.*` with initializer (`init != 0`) or internal linkage (`link == 3`).
+    let init_mod = w29_make_lib_module(
+        struct_rec,
+        .Some("hostlayout.WithInit"),
+        [4u64, 0u64, 3u64, 0u64, 0u64, 0u64],
+        .Some("cb_init"),
+        true,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(init_mod)) is .Err(.Unsupported(_))
+
+    let internal_mod = w29_make_lib_module(
+        struct_rec,
+        .Some("hostlayout.Internal"),
+        [4u64, 0u64, 0u64, 3u64, 0u64, 0u64],
+        .Some("cb_int"),
+        false,
+        ADDR_SPACE_PRIVATE,
+    )
+    assert (try Import.library(internal_mod)) is .Err(.Unsupported(_))
+}
+
+test "library_entry_meta gates RDAT bit 25 and shader flags 30..31 on SM 6.6+" {
+    let f25 = 1u64 << 25
+    let s30 = 1u64 << 30
+    let s31 = 1u64 << 31
+
+    // SM 6.6 accepts RDAT 1<<25 (alone and with existing ray bits) and shader flags 1<<30 | 1<<31.
+    let (p6, fn6, ir6, md6) = w29_make_entry_meta(6u8, f25 | 0x10080Cu64, s30 | s31 | (1u64 << 25))
+    let (fid6, _, flags6) = library_entry_meta(md6, ir6, p6, fn6)?
+    assert fid6 == 0u64
+    assert flags6 == (s30 | s31 | (1u64 << 25))
+
+    let (p6a, fn6a, ir6a, md6a) = w29_make_entry_meta(6u8, f25, s30)
+    assert (try library_entry_meta(md6a, ir6a, p6a, fn6a)).is_ok()
+
+    let (p6b, fn6b, ir6b, md6b) = w29_make_entry_meta(6u8, 0u64, s31)
+    assert (try library_entry_meta(md6b, ir6b, p6b, fn6b)).is_ok()
+
+    // SM 6.6 still rejects unknown RDAT bit 26/27 and unknown shader flag bit 32.
+    let (p6u1, fn6u1, ir6u1, md6u1) = w29_make_entry_meta(6u8, 1u64 << 26, 0u64)
+    assert (try library_entry_meta(md6u1, ir6u1, p6u1, fn6u1)) is .Err(.Unsupported(m)) && m.contains("0x4000000")
+    let (p6u2, fn6u2, ir6u2, md6u2) = w29_make_entry_meta(6u8, 0u64, 1u64 << 32)
+    assert (try library_entry_meta(md6u2, ir6u2, p6u2, fn6u2)) is .Err(.Unsupported(m)) && m.contains("0x100000000")
+
+    // SM 6.5 rejects RDAT bit 25 and shader flags 1<<30 and 1<<31.
+    let (p5f, fn5f, ir5f, md5f) = w29_make_entry_meta(5u8, f25, 0u64)
+    assert (try library_entry_meta(md5f, ir5f, p5f, fn5f)) is .Err(.Unsupported(m)) && m.contains("0x2000000")
+
+    let (p5r, fn5r, ir5r, md5r) = w29_make_entry_meta(5u8, 0u64, s30)
+    assert (try library_entry_meta(md5r, ir5r, p5r, fn5r)) is .Err(.Unsupported(m)) && m.contains("0x40000000")
+
+    let (p5s, fn5s, ir5s, md5s) = w29_make_entry_meta(5u8, 0u64, s31)
+    assert (try library_entry_meta(md5s, ir5s, p5s, fn5s)) is .Err(.Unsupported(m)) && m.contains("0x80000000")
+}
+
+test "empty lib_6_6 lacking RDAT part 4 fails cleanly with exact diagnostics" {
+    let empty_bytes = w29_build_empty_lib_container(false)?
+    let c = dxbc_core.Container.parse(empty_bytes)?
+    assert (try parse_rdat_exports(c)) is .Err(.Invalid(m)) && m == "missing RDAT part 4"
+    let .Err(lib_err) = try parse_library_container(empty_bytes) else {
+        std.r#test.fail_msg("expected empty lib_6_6 to fail parse_library_container")
+        return
+    }
+    assert lib_err == .Invalid("missing RDAT part 4")
+    assert lib_err.to_string() == "invalid DXIL request: missing RDAT part 4"
+
+    assert (try parse_container(empty_bytes)) is .Err(.Unsupported(m)) && m == "shader stage ProgramKind.Library"
+
+    let (_, empty_mod) = parse_container_module(empty_bytes)?
+    assert (try Import.library(empty_mod)) is .Err(.Invalid(m)) && m == "expected one bitcode block 14"
+
+    // If an empty library retains `!dx.dxrPayloadAnnotations`, `parse_library_container`
+    // probes `Import.library` before `parse_rdat_exports` and hits the missing VST block 14.
+    let paq_bytes = w29_build_empty_lib_container(true)?
+    assert (try parse_library_container(paq_bytes)) is .Err(.Invalid(m)) && m == "expected one bitcode block 14"
+}

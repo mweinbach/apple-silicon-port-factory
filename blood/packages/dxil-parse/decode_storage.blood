@@ -192,7 +192,7 @@ priv fn storage_check_cast_for(
     }
 }
 
-priv fn import_global(mut r: Import, fields: [u64]) fails { DxilParseError } {
+priv fn import_global(mut r: Import, fields: [u64]) -> bool fails { DxilParseError } {
     if fields.len() < 6 {
         fail .Invalid("short GLOBALVAR")
     }
@@ -211,7 +211,8 @@ priv fn import_global(mut r: Import, fields: [u64]) fails { DxilParseError } {
     } else {
         false
     }
-    if (link != 0u64 && link != 3u64 && link != 9u64) || section != 0u64 || bad_rest {
+    let is_appending = r.library && link == 2u64
+    if (link != 0u64 && link != 3u64 && link != 9u64 && !is_appending) || section != 0u64 || bad_rest {
         fail .Unsupported("global linkage, section or attributes")
     }
     storage_alignment(align)?
@@ -226,10 +227,24 @@ priv fn import_global(mut r: Import, fields: [u64]) fails { DxilParseError } {
     }
     let (elem, space) = storage_pointer(r.types, ty)?
     let is_const = (flags & 1u64) != 0u64
-    if r.library && space == ADDR_SPACE_PRIVATE && is_const && init == 0u64 && link == 0u64 {
-        let id = r.push(ty, .External(""))?
-        r.ir.values[id].ty = .Other
-        return
+    if is_appending {
+        if space == ADDR_SPACE_PRIVATE && (storage_get_type(r.types, elem)? is .Array(_, 0u64)) {
+            let id = r.push(ty, .External(""))?
+            r.ir.values[id].ty = .Other
+            return true
+        }
+        fail .Unsupported("global linkage, section or attributes")
+    }
+    if r.library && space == ADDR_SPACE_PRIVATE && init == 0u64 && link == 0u64 {
+        let allow_extern = is_const
+        if !allow_extern && storage_get_type(r.types, elem)? is .Struct(name, _) && name.starts_with("hostlayout.") {
+            allow_extern = true
+        }
+        if allow_extern {
+            let id = r.push(ty, .External(""))?
+            r.ir.values[id].ty = .Other
+            return false
+        }
     }
     let allowed = (space == ADDR_SPACE_SHARED && !is_const)
         || (space == ADDR_SPACE_PRIVATE && is_const && init != 0u64 && (link == 3u64 || link == 9u64))
@@ -244,6 +259,7 @@ priv fn import_global(mut r: Import, fields: [u64]) fails { DxilParseError } {
     let base = r.ir.values.len()
     let _ = r.push(ty, .Address { base, bytes: 0u32 })?
     r.ir.globals.insert(base, Global { name: "", words, initial: .None, is_half })
+    false
 }
 
 priv fn module_has_alloca(module: StreamBlock) -> bool {

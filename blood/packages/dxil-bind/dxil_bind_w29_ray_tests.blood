@@ -1,0 +1,228 @@
+namespace dxil_bind
+
+// Wave 29 Slice S3 unit tests covering `dxil-bind/ray.blood`:
+// 1. `covering_library_root_signature` propagates `0x400` / `0x800` for SM 6.6+ direct heaps.
+// 2. `plan_library_export` allows global `TypedBuffer` resources while rejecting local ones.
+
+priv fn w29_ray_export(
+    name: str,
+    minor: u8,
+    export_flags: u64,
+    ir_flags: u64,
+) -> dxil_parse.LibraryExport {
+    let ir = dxil_parse.Shader.new()
+    ir.entry = name.clone()
+    ir.shader_flags = ir_flags
+    ir.blocks = [dxil_parse.Block.empty()]
+    dxil_parse.LibraryExport {
+        func: dxbc_core.LibraryFunction {
+            name: name.clone()
+            unmangled_name: name.clone()
+            kind: .RayGeneration
+            payload_size: 0u32
+            attribute_size: 0u32
+            features: 0u64
+            min_shader_target: 0x0006_0060u32 | minor.to_u32()
+        }
+        ir
+        params: []
+        param_sizes: []
+        record_bytes: Map.new()
+        symbols: Map.new()
+        profile_minor: minor
+        shader_flags: export_flags
+    }
+}
+
+priv fn w29_decoded_lib(minor: u8, move exports: Vec<dxil_parse.LibraryExport>) -> dxil_parse.DecodedLibrary {
+    dxil_parse.DecodedLibrary {
+        profile: dxbc_core.ProgramInfo {
+            kind: .Library
+            major: 6u8
+            minor
+            dxil_version: 0x100u32 | minor.to_u32()
+        }
+        embedded_root: .None
+        exports
+    }
+}
+
+priv fn w29_push_val(mut sh: dxil_parse.Shader, ty: dxil_parse.Ty, move data: dxil_parse.Data) -> u64 {
+    let id = sh.values.len()
+    sh.values.push(dxil_parse.Value { ty, data })
+    id
+}
+
+priv fn w29_loc(i: u64) -> dxil_parse.Location {
+    dxil_parse.Location { block: 0u64, instruction: i }
+}
+
+priv fn w29_local_table_rs(range_type: dxbc_core.DescriptorRangeType) -> dxbc_core.RootSignatureDesc {
+    dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: dxbc_core.RS_LOCAL_ROOT_SIGNATURE
+        parameters: [dxbc_core.RootParameter {
+            visibility: 0u32
+            kind: .DescriptorTable([dxbc_core.DescriptorRange {
+                range_type
+                num_descriptors: 1u32
+                base_shader_register: 0u32
+                register_space: 0u32
+                flags: 0u32
+                offset_in_descriptors_from_table_start: 0u32
+            }])
+        }]
+        static_samplers: []
+    }
+}
+
+test "covering_library_root_signature includes SM 6.6 direct heap flags" {
+    let res_flag = dxbc_core.RS_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    let smp_flag = dxbc_core.RS_SAMPLER_HEAP_DIRECTLY_INDEXED
+
+    // Plain SM 6.6 export without heap flags emits neither 0x400 nor 0x800.
+    let plain_rs = covering_library_root_signature(w29_decoded_lib(6u8, [w29_ray_export("Plain", 6u8, 0u64, 0u64)]))
+    assert (plain_rs.flags & (res_flag | smp_flag)) == 0u32
+
+    // SM 6.6 resource-heap flag on `exp.shader_flags` emits 0x400 only.
+    let e_res = w29_ray_export("UseResHeap", 6u8, SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP, 0u64)
+    let rs_res = covering_library_root_signature(w29_decoded_lib(6u8, [e_res.clone()]))
+    assert (rs_res.flags & res_flag) == res_flag
+    assert (rs_res.flags & smp_flag) == 0u32
+
+    // SM 6.6 sampler-heap flag on `exp.ir.shader_flags` emits 0x800 only.
+    let e_smp = w29_ray_export("UseSmpHeap", 6u8, 0u64, SHADER_FLAG_SAMPLER_DESCRIPTOR_HEAP)
+    let rs_smp = covering_library_root_signature(w29_decoded_lib(6u8, [e_smp.clone()]))
+    assert (rs_smp.flags & res_flag) == 0u32
+    assert (rs_smp.flags & smp_flag) == smp_flag
+
+    // Combining both exports emits 0x400 | 0x800 and unlocks `plan_library_export` heap handles.
+    let e_plan = w29_ray_export("HeapLoad", 6u8, SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP, SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP)
+    let fn_heap = w29_push_val(mut e_plan.ir, .Other, .Function("dx.op.createHandleFromHeap"))
+    let fn_ann = w29_push_val(mut e_plan.ir, .Other, .Function("dx.op.annotateHandle"))
+    let c0 = w29_push_val(mut e_plan.ir, dxil_parse.UINT, .Zero)
+    let c11 = w29_push_val(mut e_plan.ir, dxil_parse.UINT, .Bits(11u64))
+    let c_false = w29_push_val(mut e_plan.ir, dxil_parse.BOOL, .Zero)
+    let prop_raw = w29_push_val(mut e_plan.ir, .Properties, .Aggregate([c11, c0]))
+    let ph = w29_push_val(mut e_plan.ir, .Handle, .Result)
+    let h = w29_push_val(mut e_plan.ir, .Handle, .Result)
+    e_plan.ir.blocks[0].code = [
+        dxil_parse.Inst { loc: w29_loc(0u64), result: .Some(ph), op: .Dx { opcode: 218u32, callee: fn_heap }, args: [c0, c_false, c_false] }
+        dxil_parse.Inst { loc: w29_loc(1u64), result: .Some(h), op: .Dx { opcode: 216u32, callee: fn_ann }, args: [ph, prop_raw] }
+    ]
+    let both_rs = covering_library_root_signature(w29_decoded_lib(6u8, [e_plan.clone(), e_smp]))
+    assert (both_rs.flags & (res_flag | smp_flag)) == (res_flag | smp_flag)
+
+    let planned = plan_library_export(e_plan, .Some(both_rs), .None, 0u32, 0u32)?
+    assert planned.plan.root.has_resource_heap
+    assert planned.plan.config.direct_resource_heap
+    assert planned.local_mask.len() == planned.plan.access.len()
+    assert !planned.local_mask[0]
+
+    // Without the 0x400 flag, `plan_library_export` rejects the direct heap handle.
+    assert (try plan_library_export(e_plan, .Some(plain_rs), .None, 0u32, 0u32)) is .Err(.Invalid(_))
+
+    // SM 6.5 exports do not emit SM 6.6 direct-heap flags.
+    let e_sm65 = w29_ray_export(
+        "OldSm65",
+        5u8,
+        SHADER_FLAG_RESOURCE_DESCRIPTOR_HEAP | SHADER_FLAG_SAMPLER_DESCRIPTOR_HEAP,
+        0u64,
+    )
+    let rs_sm65 = covering_library_root_signature(w29_decoded_lib(5u8, [e_sm65]))
+    assert (rs_sm65.flags & (res_flag | smp_flag)) == 0u32
+}
+
+test "plan_library_export accepts global TypedBuffer and rejects local TypedBuffer" {
+    let exp = w29_ray_export("TypedBufRay", 6u8, 0u64, 0u64)
+    exp.ir.resources.push(dxil_parse.Resource {
+        class: .Srv
+        id: 0u32
+        space: 0u32
+        register: 0u32
+        upper: .Some(0u32)
+        kind: .TypedBuffer { component: 9u32 }
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: "t_buf"
+    })
+    let sym = w29_push_val(mut exp.ir, .Other, .External("t_buf"))
+    exp.symbols.insert(sym, 0u64)
+    let fn_lib = w29_push_val(mut exp.ir, .Other, .Function("dx.op.createHandleForLib.class.Buffer"))
+    let fn_ld = w29_push_val(mut exp.ir, .Other, .Function("dx.op.bufferLoad.f32"))
+    let c0 = w29_push_val(mut exp.ir, dxil_parse.UINT, .Zero)
+    let c_undef = w29_push_val(mut exp.ir, dxil_parse.UINT, .Undef)
+    let loaded = w29_push_val(mut exp.ir, .Other, .Result)
+    let handle = w29_push_val(mut exp.ir, .Handle, .Result)
+    let ret = w29_push_val(mut exp.ir, .Resource(.F32), .Result)
+    exp.ir.blocks[0].code = [
+        dxil_parse.Inst { loc: w29_loc(0u64), result: .Some(loaded), op: .Memory(.DescriptorLoad), args: [sym] }
+        dxil_parse.Inst { loc: w29_loc(1u64), result: .Some(handle), op: .Dx { opcode: dxil_ray.OP_CREATE_HANDLE_FOR_LIB, callee: fn_lib }, args: [loaded] }
+        dxil_parse.Inst { loc: w29_loc(2u64), result: .Some(ret), op: .Dx { opcode: 68u32, callee: fn_ld }, args: [handle, c0, c_undef] }
+    ]
+
+    // Global descriptor table TypedBuffer succeeds.
+    let global_rs = covering_library_root_signature(w29_decoded_lib(6u8, [exp.clone()]))
+    let planned = plan_library_export(exp, .Some(global_rs), .None, 0u32, 0u32)?
+    assert planned.plan.access.len() == 1u64
+    assert !planned.local_mask[0]
+    assert planned.plan.access[0].read
+    assert planned.plan.access[0].texel_load
+
+    // Global TypedBuffer UAV also succeeds via covering descriptor table.
+    let uav_exp = w29_ray_export("TypedUavRay", 6u8, 0u64, 0u64)
+    uav_exp.ir.resources.push(dxil_parse.Resource {
+        class: .Uav
+        id: 0u32
+        space: 0u32
+        register: 1u32
+        upper: .Some(1u32)
+        kind: .TypedBuffer { component: 5u32 }
+        comparison_sampler: false
+        raster_ordered: false
+        globally_coherent: false
+        counter: false
+        name: "u_buf"
+    })
+    let uav_rs = covering_library_root_signature(w29_decoded_lib(6u8, [uav_exp.clone()]))
+    let uav_plan = plan_library_export(uav_exp, .Some(uav_rs), .None, 0u32, 0u32)?
+    assert uav_plan.plan.access.len() == 1u64
+    assert !uav_plan.local_mask[0]
+
+    // Local descriptor table TypedBuffer remains rejected.
+    let local_srv_rs = w29_local_table_rs(.Srv)
+    assert (try plan_library_export(exp, .None, .Some(local_srv_rs.clone()), 0u32, 0u32))
+        is .Err(.Unsupported(m)) && m.contains("typed buffer")
+
+    // Global TypedBuffer bound as a root descriptor (not a table) remains rejected.
+    let root_desc_rs = dxbc_core.RootSignatureDesc {
+        version: .V1_1
+        flags: 0u32
+        parameters: [dxbc_core.RootParameter {
+            visibility: 0u32
+            kind: .Descriptor(.Srv, dxbc_core.RootDescriptor { shader_register: 0u32, register_space: 0u32, flags: 0u32 })
+        }]
+        static_samplers: []
+    }
+    assert (try plan_library_export(exp, .Some(root_desc_rs), .None, 0u32, 0u32)) is .Err(.Invalid(_))
+
+    // Local texture and local sampler remain rejected alongside local TypedBuffer.
+    let tex_exp = w29_ray_export("LocalTex", 6u8, 0u64, 0u64)
+    tex_exp.ir.resources.push(dxil_parse.Resource {
+        class: .Srv, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+        kind: .Texture2d { component: 9u32 }, comparison_sampler: false, raster_ordered: false
+        globally_coherent: false, counter: false, name: "t0"
+    })
+    assert (try plan_library_export(tex_exp, .None, .Some(local_srv_rs), 0u32, 0u32)) is .Err(.Unsupported(_))
+
+    let smp_exp = w29_ray_export("LocalSmp", 6u8, 0u64, 0u64)
+    smp_exp.ir.resources.push(dxil_parse.Resource {
+        class: .Sampler, id: 0u32, space: 0u32, register: 0u32, upper: .Some(0u32)
+        kind: .Sampler, comparison_sampler: false, raster_ordered: false
+        globally_coherent: false, counter: false, name: "s0"
+    })
+    assert (try plan_library_export(smp_exp, .None, .Some(w29_local_table_rs(.Sampler)), 0u32, 0u32))
+        is .Err(.Unsupported(_))
+}
